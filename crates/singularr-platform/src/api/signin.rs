@@ -7,13 +7,14 @@
 //!   throttled, and carries the CSRF cookie's value in `X-CSRF-Token`.
 //! - [`router`]: the signed-in owner's own routes, behind the read check: sign-out, the account,
 //!   the password, the sessions, the second factor and its recovery codes. Each is the owner's
-//!   alone (`api::gates`, `OWNER_ONLY`).
+//!   alone (`api::gates`, `OWNER_ONLY`). A step that takes the password or a code follows the
+//!   same rule of HTTPS or a private network as the sign-in.
 
 use super::PlatformState;
 use crate::auth::Caller;
 use crate::http::{ApiJson, ApiPath, Problem, ProblemDoc};
 use crate::signin::{
-    self, AccountView, NewKey, Overview, OwnerSession, Refused, SessionInfo, Started,
+    self, AccountView, NewKey, OwnerSession, Refused, SessionInfo, SignInOverview, Started,
 };
 use axum::extract::{ConnectInfo, FromRef, Request, State};
 use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -48,6 +49,18 @@ fn refused(r: Refused, step: Step) -> Response {
             "singularr.insecure",
             "Not permitted",
             "Sign in over HTTPS, or from the same network.".into(),
+        ),
+        Refused::NoClient => (
+            StatusCode::FORBIDDEN,
+            "singularr.insecure",
+            "Not permitted",
+            "The proxy must send X-Forwarded-For with the address of the browser.".into(),
+        ),
+        Refused::KeyClosed => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "singularr.unavailable",
+            "Service error",
+            key_closed(step).into(),
         ),
         Refused::Busy(wait) => {
             let seconds = wait.num_seconds().max(1);
@@ -129,6 +142,20 @@ fn refused(r: Refused, step: Step) -> Response {
     let mut problem = Problem::new(status, code, title);
     problem.detail = Some(detail);
     problem.into_response()
+}
+
+/// The words of an authenticator key that does not open with the connection key in force.
+fn key_closed(step: Step) -> &'static str {
+    match step {
+        Step::SignIn => {
+            "The authenticator key cannot be opened with this installation's connection key. \
+             Sign in with a recovery code, or reset the password."
+        }
+        _ => {
+            "The authenticator key cannot be opened with this installation's connection key. \
+             Turn the second factor on again."
+        }
+    }
 }
 
 fn csrf_refused() -> Response {
@@ -250,11 +277,11 @@ pub struct PasswordChanged {
     pub sessions_ended: u64,
 }
 
-/// What the sign-in page needs before anyone signs in: whether password sign-in is on, whether
-/// the account exists or can be made with the setup code, and whether a code is asked. A browser
-/// without a CSRF cookie gets one.
+/// What the sign-in page needs before anyone signs in: whether password sign-in is on, and
+/// whether the account exists or can be made with the setup code. It says nothing of the second
+/// factor. A browser without a CSRF cookie gets one.
 #[utoipa::path(get, path = "/api/v1/signin", tag = "sign-in", security(()),
-    responses((status = 200, body = Overview)))]
+    responses((status = 200, body = SignInOverview)))]
 async fn overview(
     State(state): State<PlatformState>,
     ext: Extensions,
@@ -277,9 +304,12 @@ async fn overview(
 
 /// Sign in. A wrong email address, password or code is refused without saying which.
 /// Repeated failures slow the next attempts of the client and of the account (429 with
-/// `Retry-After`); nothing locks. Over plain HTTP only from the same host or a private network.
+/// `Retry-After`); nothing locks. Over plain HTTP only from the same host or a private network;
+/// through a listed proxy only when it names the client in `X-Forwarded-For`. When the
+/// authenticator key cannot be opened with the connection key in force, a code from the app is
+/// answered 503 and a recovery code still signs in.
 #[utoipa::path(post, path = "/api/v1/signin", tag = "sign-in", security(()), request_body = SignInBody,
-    responses((status = 200, body = SignedIn), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 429, body = ProblemDoc)))]
+    responses((status = 200, body = SignedIn), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 429, body = ProblemDoc), (status = 503, body = ProblemDoc)))]
 async fn sign_in(
     State(state): State<PlatformState>,
     ext: Extensions,
@@ -495,7 +525,7 @@ async fn second_factor_begin(
 /// Turn the second factor on with a code from the app. The ten recovery codes are in this
 /// answer and nowhere else; each works once in place of a code.
 #[utoipa::path(post, path = "/api/v1/account/second-factor/confirm", tag = "sign-in", request_body = CodeBody,
-    responses((status = 200, body = RecoveryCodes), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 409, body = ProblemDoc), (status = 429, body = ProblemDoc)))]
+    responses((status = 200, body = RecoveryCodes), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 409, body = ProblemDoc), (status = 429, body = ProblemDoc), (status = 503, body = ProblemDoc)))]
 async fn second_factor_confirm(
     _caller: Caller,
     State(state): State<PlatformState>,

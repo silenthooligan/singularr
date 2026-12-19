@@ -6,15 +6,18 @@
 //! a day). A read the site did not answer (no connection, none in time, a gateway's 502 to 504:
 //! a proxy in front of a site that is down) keeps its reason too, but is no fault of the title: it
 //! waits 5 minutes, however long the site is down. A scheduled batch reads on past failures; it
-//! stops when the site asks for a pause, when its calls are paused, and after three reads in a row
-//! the site did not answer. The batch fails its job only when no read of it was answered at all,
-//! with the cause. Its line counts every title that waits for its next read after a failed one,
-//! with each reason kept on them.
+//! stops when the site asks for a pause, when its ratings reads are paused, and after three reads
+//! in a row the site did not answer. Ratings reads keep a pause of their own on the way out
+//! (`CallKind::Ratings`): when they fail past its limit, the site's request and account reads go
+//! on. The batch fails its job only when no read of it was answered at all, with the cause. Its
+//! line counts every title that waits for its next read after a failed one, with each reason kept
+//! on them, and says until when the ratings reads are paused.
 use super::store;
 use crate::catalog::model::TitleKind;
 use crate::core::error::{AppError, AppResult};
 use crate::core::outbound::{OutboundError, short_reason};
 use crate::engines::{EngineError, RequestSite};
+use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::PgPool;
 use std::time::Duration;
 
@@ -33,7 +36,33 @@ enum Outcome {
         reason: &'static str,
         answered: bool,
     },
-    Paused,
+    /// The ratings reads pause until then: the site asked for a wait, or they failed past the
+    /// limit of the way out.
+    Paused(DateTime<Utc>),
+}
+
+/// The end of a pause of `seconds` from now.
+fn ends(seconds: u64) -> DateTime<Utc> {
+    let now = Utc::now();
+    i64::try_from(seconds)
+        .ok()
+        .and_then(TimeDelta::try_seconds)
+        .and_then(|wait| now.checked_add_signed(wait))
+        .unwrap_or(now)
+}
+
+/// The words of a pause of the ratings reads: `Ratings reads paused until 14:20 UTC`, the minute
+/// it is over by, with the date when that is another day than `now`'s.
+fn paused_until(until: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = until.timestamp() + i64::from(until.timestamp_subsec_nanos() > 0);
+    let minute = (secs + 59) / 60 * 60;
+    let over = DateTime::from_timestamp(minute, 0).unwrap_or(until);
+    let at = if over.date_naive() == now.date_naive() {
+        over.format("%H:%M")
+    } else {
+        over.format("%Y-%m-%d %H:%M")
+    };
+    format!("Ratings reads paused until {at} UTC")
 }
 
 /// A failed read in short (`docs/copy.md`, rule 5), and whether the site answered it. No answer:
@@ -84,10 +113,11 @@ async fn fetch(
         }
         Ok(Err(EngineError::RateLimited { seconds })) => {
             store::block_rating_site(pool, site.id(), i64::from(seconds)).await?;
-            return Ok(Outcome::Paused);
+            return Ok(Outcome::Paused(ends(u64::from(seconds))));
         }
-        Ok(Err(EngineError::Outbound(OutboundError::CircuitOpen { .. }))) => {
-            return Ok(Outcome::Paused);
+        // The ratings reads' own pause: the site's other reads go on.
+        Ok(Err(EngineError::Outbound(OutboundError::CircuitOpen { seconds, .. }))) => {
+            return Ok(Outcome::Paused(ends(seconds)));
         }
         Ok(Err(e)) => {
             let (reason, answered) = failure(&e);
@@ -145,9 +175,10 @@ async fn waiting(pool: &PgPool, site: &dyn RequestSite) -> Result<(i64, String),
 }
 
 /// A scheduled batch uses one request at a time and caps the attempted titles even if a job
-/// is manually retriggered. A provider pause ends the batch without claiming later titles.
-/// Its line says how many titles of the batch have scores and have none, and how many titles
-/// wait for their next read after a failed one, and why.
+/// is manually retriggered. A pause of the ratings reads ends the batch without claiming later
+/// titles. Its line says how many titles of the batch have scores and have none, how many titles
+/// wait for their next read after a failed one, and why, and until when the ratings reads are
+/// paused.
 pub async fn warm(pool: &PgPool, site: &dyn RequestSite) -> AppResult<String> {
     if !site.supports_ratings() {
         return Ok("Publisher ratings unavailable".into());
@@ -166,7 +197,7 @@ pub async fn warm(pool: &PgPool, site: &dyn RequestSite) -> AppResult<String> {
     }
     let (mut scored, mut empty, mut answered) = (0, 0, false);
     let (mut failed, mut unanswered_in_a_row) = (Vec::new(), 0);
-    let mut paused = false;
+    let mut paused = None;
     for (i, (kind, tmdb)) in due.iter().enumerate() {
         let Some(kind) = TitleKind::parse(kind) else {
             continue;
@@ -196,13 +227,13 @@ pub async fn warm(pool: &PgPool, site: &dyn RequestSite) -> AppResult<String> {
                 }
             }
             Outcome::Skipped => {}
-            Outcome::Paused => {
-                paused = true;
+            Outcome::Paused(until) => {
+                paused = Some(until);
                 break;
             }
         }
     }
-    if !answered && !paused && !failed.is_empty() {
+    if !answered && paused.is_none() && !failed.is_empty() {
         return Err(AppError::Upstream(format!(
             "Publisher ratings not read: {}",
             reasons(&failed)
@@ -210,8 +241,8 @@ pub async fn warm(pool: &PgPool, site: &dyn RequestSite) -> AppResult<String> {
     }
     let (_, waits) = waiting(pool, site).await?;
     let mut line = format!("{scored} with scores · {empty} without scores · {waits}");
-    if paused {
-        line.push_str(" · Provider paused");
+    if let Some(until) = paused {
+        line.push_str(&format!(" · {}", paused_until(until, Utc::now())));
     }
     Ok(line)
 }
@@ -258,5 +289,27 @@ mod tests {
             reasons(&["Service error", "No answer in time", "Service error"]),
             "Service error, No answer in time"
         );
+    }
+
+    /// A pause of the ratings reads names the minute it is over by, and its date when that is
+    /// another day.
+    #[test]
+    fn a_pause_of_the_ratings_reads_says_when_it_is_over() {
+        let at = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().to_utc();
+        let now = at("2026-12-15T14:10:00Z");
+        assert_eq!(
+            paused_until(at("2026-12-15T14:20:00Z"), now),
+            "Ratings reads paused until 14:20 UTC"
+        );
+        assert_eq!(
+            paused_until(at("2026-12-15T14:19:01Z"), now),
+            "Ratings reads paused until 14:20 UTC"
+        );
+        assert_eq!(
+            paused_until(at("2026-12-16T09:00:30Z"), now),
+            "Ratings reads paused until 2026-12-16 09:01 UTC"
+        );
+        let soon = ends(60) - Utc::now();
+        assert!((59..=60).contains(&soon.num_seconds()), "{soon:?}");
     }
 }

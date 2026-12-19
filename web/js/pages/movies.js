@@ -1,7 +1,8 @@
 /* Movies: the movie library as posters or as a table. Saved views (missing, can be upgraded,
    several editions, recently added), the Filter panel (what the files are among the rest: a movie
    matches when any of its files does), sort, columns, selection; a row or a card opens the title
-   page. Genres, studios and collections in a row are links of their own.
+   page. Genres, studios and collections in a row are links of their own. With a server, the list is read from its
+   browse index in blocks as it scrolls (one list; MQ.table, virtual with remote).
    ?library=<id> keeps to one movie library when the server has several. */
 (() => {
   'use strict';
@@ -137,8 +138,8 @@
       /* Bulk actions need write access to the movie manager: without onClick the table draws them as controls that cannot act. */
       const bulk = label => ({ label, needs: 'manager', kind: 'movie' });
       MQ.table(host, {
-        id: '', rows, columns, views, facets, noun: 'movie', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' }, virtual: true,
-        remote, pageSize: MQ.live ? 24 : undefined,
+        id: '', rows, columns, views, facets, noun: 'movie', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' }, virtual: true, keepPlace: true,
+        remote,
         searchPlaceholder: 'Filter by title, studio, release group, codec', terms: MQ.media.terms(words, rows.map(r => r.media)),
         search: r => `${r.title} ${r.year || ''} ${(r.genres || []).join(' ')} ${r.studio || ''} ${r.collection || ''} ${r.group || ''} ${(r.editions || []).join(' ')} ${MQ.media.text(r.media, words)}`,
         bulk: [

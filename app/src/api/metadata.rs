@@ -4,10 +4,13 @@
 //!
 //! The records come from TMDB through `metadata::records` (cached in the module's table). What
 //! the library has is added here, above every module it reads: each card's `state`; a title's
-//! `library` (from the catalog and the media servers' read model), `history` (the journal),
-//! `queue` (the downloads), `requests` and `processing` (the runs of the processing services on
-//! its files, with each file marked by the run that made it or works on it); a season's episodes
-//! with their files from the catalog's copies. Every route needs a caller with `read`.
+//! `library` (from the catalog and the media servers' read model), `history` (the journal, and
+//! each Native grab and import with the library setup it used), `queue` (the downloads),
+//! `requests` and `processing` (the runs of the processing services on its files, with each file
+//! marked by the run that made it or works on it); a season's episodes with their files from the
+//! catalog's copies. Every route needs a caller with `read`.
+
+mod native_history;
 
 use super::pages::labels;
 use super::processing::{FileMarks, title_processing};
@@ -278,6 +281,16 @@ fn copy_path(folder: Option<&str>, relative: &str) -> Option<String> {
     ))
 }
 
+/// The path of a file no manager tracks, as its media server names it: a whole path, never one
+/// below a folder.
+fn server_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let whole = path.starts_with('/')
+        || path.starts_with("\\\\")
+        || (bytes.len() > 2 && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'));
+    whole.then(|| path.to_string())
+}
+
 /// The lines of a resolution as written: `1080p` is 1080, `4K` is 2160.
 pub fn lines(label: &str) -> Option<i32> {
     let t = label.trim().to_ascii_lowercase();
@@ -477,14 +490,15 @@ fn library_file(
             .and_then(runtime_minutes),
         fps: field("videoFps").and_then(serde_json::Value::as_f64),
         group: held.group.clone(),
-        file_path: copy_path(
-            detail
-                .engines
-                .iter()
-                .find(|e| e.engine == c.engine && e.library == c.library)
-                .and_then(|e| e.path.as_deref()),
-            &c.relative_path,
-        ),
+        file_path: match detail
+            .engines
+            .iter()
+            .find(|e| e.engine == c.engine && e.library == c.library)
+        {
+            Some(e) => copy_path(e.path.as_deref(), &c.relative_path),
+            // A file a media server lists is named by its whole path (`catalog::server_files`).
+            None => server_path(&c.relative_path),
+        },
         file_name: file_name(&c.relative_path),
         scene_name: c.scene_name.clone(),
         added: c.date_added,
@@ -806,6 +820,7 @@ fn history_item(e: &Event) -> Option<HistoryItem> {
         from,
         group: copy.and_then(|c| body_text(c, "group")),
         detail,
+        native: None,
     })
 }
 
@@ -938,7 +953,9 @@ async fn movie_companions(
 /// A rich title record: facts, ratings, release dates, cast and crew (up to 40 each, with the
 /// totals), videos, keywords, the collection, where to watch, recommendations and similar
 /// titles, with what the library has (files, seasons, plays, the media server's item), the title's
-/// history, its downloads, its requests, and what the processing services ran on its files.
+/// history (each Native grab and import with the library, revision, quality profile and
+/// destination it used, and the library since), its downloads, its requests, and what the
+/// processing services ran on its files. A season's `aired` counts by the rule a search goes by.
 #[utoipa::path(get, path = "/api/v1/metadata/titles/{kind}/{tmdb}", tag = "metadata",
     params(("kind" = String, Path, description = "`movie` or `show`"), ("tmdb" = i64, Path, description = "The TMDB id")),
     responses((status = 200, body = TitleRecord), (status = 404, body = ProblemDoc), (status = 502, description = "TMDB did not answer and nothing is stored", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
@@ -1023,6 +1040,7 @@ async fn title_record(
         merge_sources(&mut r.rating_sources, readings);
     }
     let catalog_id = catalog_title(pool, kind, tmdb, r.tvdb).await?;
+    let (native_lines, named) = native_history::native_history(&state, kind, tmdb).await?;
     if let Some(id) = catalog_id {
         if kind == TitleKind::Movie {
             crate::catalog::edition_tags::refresh(
@@ -1103,9 +1121,16 @@ async fn title_record(
                 ..EventQuery::default()
             })
             .await?;
+        // A download a Native grab names has the grab's line, with its library setup.
         r.history = events
             .items
             .iter()
+            .filter(|e| {
+                !(e.kind == "download_added"
+                    && e.body["client"].as_str().is_some_and(|client| {
+                        named.contains(&(client.to_owned(), e.subject_id.to_ascii_lowercase()))
+                    }))
+            })
             .filter_map(history_item)
             .take(HISTORY_MAX as usize)
             .collect();
@@ -1114,6 +1139,11 @@ async fn title_record(
             .iter()
             .map(|d| queue_item(d, kind.as_str(), &state.config))
             .collect();
+    }
+    if !native_lines.is_empty() {
+        r.history.extend(native_lines);
+        r.history.sort_by_key(|h| std::cmp::Reverse(h.at));
+        r.history.truncate(HISTORY_MAX as usize);
     }
     r.processing = title_processing(&state, catalog_id).await?;
     r.plays = super::stats::title_plays(&state, &caller, catalog_id).await?;
@@ -1183,7 +1213,11 @@ async fn season_record(
             if let Some(c) = by_episode.get(&ep.number) {
                 let file = library_file(c, &state.policy.current().policy, &detail, &libs, None);
                 let processing = marks.of_file(&file.file_name);
-                ep.state = "available".to_string();
+                // A file can arrive before the air day ends. Keep the server's
+                // search decision alongside the file and count it as held below.
+                if ep.state != "unaired" {
+                    ep.state = "available".to_string();
+                }
                 ep.file = Some(EpisodeFile {
                     copy_id: file.copy_id,
                     manager: file.manager,
@@ -1516,6 +1550,16 @@ mod tests {
             Some(r"D:\Cinema\Extended\Film.mkv")
         );
         assert_eq!(copy_path(None, "Film.mkv"), None);
+        // A file a media server lists is named by its whole path; a relative one is not a path.
+        assert_eq!(
+            server_path("/data/movies/Film (1999)/Film.mkv").as_deref(),
+            Some("/data/movies/Film (1999)/Film.mkv")
+        );
+        assert_eq!(
+            server_path(r"D:\Movies\Film.mkv").as_deref(),
+            Some(r"D:\Movies\Film.mkv")
+        );
+        assert_eq!(server_path("Film (1999)/Film.mkv"), None);
     }
 
     fn in_queue(protocol: &str, state: &str, status: Option<&str>, progress: f64) -> Download {
@@ -1873,6 +1917,7 @@ mod tests {
             "Card",
             "BrowseList",
             "HistoryItem",
+            "NativeUse",
             "QueueItem",
             "TitleRequest",
             "DiscoverPage",

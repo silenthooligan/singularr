@@ -124,6 +124,7 @@ impl Meili {
             headers: Vec::new(),
             body,
             timeout: None,
+            kind: crate::core::outbound::CallKind::Other,
         }
         .header("Authorization", format!("Bearer {}", self.key))
         .header("Accept", "application/json");

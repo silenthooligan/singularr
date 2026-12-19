@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.3.0-dev.1"
+    "version": "0.3.0"
   },
   "paths": {
     "/api/v1/account": {
@@ -380,6 +380,15 @@
             }
           },
           "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
             "content": {
               "application/json": {
                 "schema": {
@@ -2435,6 +2444,123 @@
         ]
       }
     },
+    "/api/v1/hold": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "The hold after a restore: whether one is open, the backup it names, and what waits for the\nowner's resume. While held nothing is sent outward and every API key is refused.",
+        "description": "**Grant:** the owner's alone. While held, every key is refused (409).",
+        "operationId": "hold_view",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HoldView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A key while held (`singularr.held`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/hold/resume": {
+      "post": {
+        "tags": [
+          "system"
+        ],
+        "summary": "End the hold after a restore: the owner, signed in, with the backup's time as the Resume page\nshowed it. The acts and notifications that waited then go by their usual rules, and the keys\nwork again; the journal records `workspace_resumed`. Another time than the open hold's is\nrefused (409 `singularr.conflict`) and changes nothing. With no hold open the answer is 200 and\nnothing changes.",
+        "description": "**Grant:** the owner's alone. While held, every key is refused (409).",
+        "operationId": "hold_resume",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResumeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HoldView"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another backup's time (`singularr.conflict`), or a key while held (`singularr.held`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/home": {
       "get": {
         "tags": [
@@ -3440,6 +3566,15 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -6218,7 +6353,7 @@
         "tags": [
           "metadata"
         ],
-        "summary": "A rich title record: facts, ratings, release dates, cast and crew (up to 40 each, with the\ntotals), videos, keywords, the collection, where to watch, recommendations and similar\ntitles, with what the library has (files, seasons, plays, the media server's item), the title's\nhistory, its downloads, its requests, and what the processing services ran on its files.",
+        "summary": "A rich title record: facts, ratings, release dates, cast and crew (up to 40 each, with the\ntotals), videos, keywords, the collection, where to watch, recommendations and similar\ntitles, with what the library has (files, seasons, plays, the media server's item), the title's\nhistory (each Native grab and import with the library, revision, quality profile and\ndestination it used, and the library since), its downloads, its requests, and what the\nprocessing services ran on its files. A season's `aired` counts by the rule a search goes by.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "title_record",
         "parameters": [
@@ -7378,6 +7513,16 @@
               }
             }
           },
+          "409": {
+            "description": "Held after a restore until the owner resumes (`singularr.held`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "429": {
             "description": "Too many tests this minute: `Retry-After` says when",
             "content": {
@@ -7510,6 +7655,16 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Held after a restore until the owner resumes (`singularr.held`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -8353,6 +8508,111 @@
           },
           "409": {
             "description": "`singularr.flows_folder`: the flows folder is in force; `singularr.busy`: an apply of it is on its way; `singularr.conflict`: the sync is off",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/processing/flows/{key}/adopt": {
+      "post": {
+        "tags": [
+          "processing"
+        ],
+        "summary": "Save an edit read from Tdarr as a new version and apply it. The flow must be\neditable, all replacement actions allowed and the reviewed graph unchanged.",
+        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: flows`.",
+        "operationId": "flows_adopt",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "description": "The flow's key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdoptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyAnswer"
+                }
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyAnswer"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
             "content": {
               "application/json": {
                 "schema": {
@@ -13655,7 +13915,7 @@
         "tags": [
           "sign-in"
         ],
-        "summary": "What the sign-in page needs before anyone signs in: whether password sign-in is on, whether\nthe account exists or can be made with the setup code, and whether a code is asked. A browser\nwithout a CSRF cookie gets one.",
+        "summary": "What the sign-in page needs before anyone signs in: whether password sign-in is on, and\nwhether the account exists or can be made with the setup code. It says nothing of the second\nfactor. A browser without a CSRF cookie gets one.",
         "description": "**Grant:** none; no sign-in. The step before a session: no key calls it.",
         "operationId": "overview",
         "responses": {
@@ -13663,7 +13923,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Overview"
+                  "$ref": "#/components/schemas/SignInOverview"
                 }
               }
             }
@@ -13677,7 +13937,7 @@
         "tags": [
           "sign-in"
         ],
-        "summary": "Sign in. A wrong email address, password or code is refused without saying which.\nRepeated failures slow the next attempts of the client and of the account (429 with\n`Retry-After`); nothing locks. Over plain HTTP only from the same host or a private network.",
+        "summary": "Sign in. A wrong email address, password or code is refused without saying which.\nRepeated failures slow the next attempts of the client and of the account (429 with\n`Retry-After`); nothing locks. Over plain HTTP only from the same host or a private network;\nthrough a listed proxy only when it names the client in `X-Forwarded-For`. When the\nauthenticator key cannot be opened with the connection key in force, a code from the app is\nanswered 503 and a recovery code still signs in.",
         "description": "**Grant:** none; no sign-in. The step before a session: no key calls it.",
         "operationId": "sign_in",
         "requestBody": {
@@ -13728,6 +13988,15 @@
             }
           },
           "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
             "content": {
               "application/json": {
                 "schema": {
@@ -15998,6 +16267,145 @@
         }
       }
     },
+    "/api/v1/titles/{id}/failed-releases": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "A title's releases that failed in their download client, newest first: each refused for its\nscope until it is allowed again.",
+        "description": "**Grant:** `acquire`, whole or narrowed.",
+        "operationId": "failed_releases",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "`movie-603` or `show-1396`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailedReleases"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/titles/{id}/failed-releases/{failure}/allow": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Allow again: the release is no longer refused for its scope. The record stays, so the same\ndownload is never recorded again. With the grab's grant of the failure's client.",
+        "description": "**Grant:** `acquire`, or `acquire` narrowed to the integration's `grab`.",
+        "operationId": "allow",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "`movie-603` or `show-1396`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "failure",
+            "in": "path",
+            "description": "The failure's id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailedRelease"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`singularr.forbidden`: a key whose grants leave the client's `grab` out",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such failure of this title",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/titles/{id}/grab": {
       "post": {
         "tags": [
@@ -17659,6 +18067,24 @@
             "format": "int64"
           }
         }
+      },
+      "AdoptRequest": {
+        "type": "object",
+        "description": "Confirmation of the specific applied version and the compiled settings reviewed.",
+        "required": [
+          "applied",
+          "hash"
+        ],
+        "properties": {
+          "applied": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "hash": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "AlbumCard": {
         "type": "object",
@@ -22999,6 +23425,139 @@
           }
         }
       },
+      "FailedRelease": {
+        "type": "object",
+        "description": "One release that failed for a title's scope.",
+        "required": [
+          "id",
+          "act",
+          "library",
+          "release",
+          "indexer",
+          "client",
+          "clientName",
+          "reason",
+          "failedAt",
+          "search"
+        ],
+        "properties": {
+          "act": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The grab whose download failed."
+          },
+          "allowedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Allow again: the refusal lifted, when and by whom."
+          },
+          "allowedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client": {
+            "type": "string",
+            "description": "The download client, by integration id and by name."
+          },
+          "clientName": {
+            "type": "string"
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A movie's edition, as the grab asked it."
+          },
+          "episode": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "failedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "indexer": {
+            "type": "string"
+          },
+          "library": {
+            "type": "string",
+            "description": "The Native library, by its id."
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The client's own word for the download's state."
+          },
+          "reason": {
+            "type": "string",
+            "description": "What its searches say of the release: `Failed in qBittorrent on 2026-12-15`."
+          },
+          "release": {
+            "type": "string"
+          },
+          "search": {
+            "type": "string",
+            "description": "The search the failure starts: `due`, `started`, `waiting` (a press still searches) or\n`skipped`, with why."
+          },
+          "searchReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "searchedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "A show's season and episode; absent for a movie."
+          }
+        }
+      },
+      "FailedReleases": {
+        "type": "object",
+        "description": "A title's failed releases.",
+        "required": [
+          "title",
+          "failures"
+        ],
+        "properties": {
+          "failures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailedRelease"
+            },
+            "description": "Newest first."
+          },
+          "title": {
+            "type": "string",
+            "description": "`movie-603` or `show-1396`."
+          }
+        }
+      },
       "FailedView": {
         "type": "object",
         "description": "An apply that failed, and why: the act that failed, what it did and its reason.",
@@ -25864,7 +26423,7 @@
           },
           "event": {
             "type": "string",
-            "description": "`added`, `grabbed`, `downloaded`, `imported`, `upgraded`, `removed`, `failed`."
+            "description": "`added`, `grabbed`, `downloaded`, `imported`, `upgraded`, `removed`, `failed`; a Native\nimport also `importing`, `waiting`, `refused`, `declined`, `canceled`, and a Native grab\n`canceled`."
           },
           "from": {
             "type": [
@@ -25877,6 +26436,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "native": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NativeUse",
+                "description": "The Native grab or import this line stands for, with the library setup it used."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "quality": {
@@ -25976,6 +26546,77 @@
           },
           "title": {
             "$ref": "#/components/schemas/TitleCard"
+          }
+        }
+      },
+      "HoldView": {
+        "type": "object",
+        "description": "The hold as the Resume page shows it. `held` false: nothing waits on a resume.",
+        "required": [
+          "held",
+          "waiting"
+        ],
+        "properties": {
+          "backupSha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The SHA-256 of that backup's dump, in hex."
+          },
+          "backupTakenAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the backup the restore loaded was taken. A resume sends it back."
+          },
+          "held": {
+            "type": "boolean"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the hold was set: the first start after the restore."
+          },
+          "waiting": {
+            "$ref": "#/components/schemas/HoldWaiting"
+          }
+        }
+      },
+      "HoldWaiting": {
+        "type": "object",
+        "description": "What waits for the resume, counted when asked.",
+        "required": [
+          "acts",
+          "notifications",
+          "runs",
+          "keys"
+        ],
+        "properties": {
+          "acts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Acts written and not sent: they go after the resume."
+          },
+          "keys": {
+            "type": "integer",
+            "format": "int64",
+            "description": "API keys not revoked. While held each one is refused."
+          },
+          "notifications": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Notifications written and not sent."
+          },
+          "runs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Processing runs queued and not started."
           }
         }
       },
@@ -30375,6 +31016,77 @@
           },
           "title": {
             "type": "string"
+          }
+        }
+      },
+      "NativeUse": {
+        "type": "object",
+        "description": "The library setup a Native grab or import used, as the grab and the import recorded it, never\nread again from the library's settings now (GitHub #20); and whether the library changed since.",
+        "required": [
+          "kind",
+          "id",
+          "library",
+          "libraryName",
+          "revision",
+          "profile",
+          "destination",
+          "actions"
+        ],
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What can be done from the line: `use-current` (Use current settings) on an import held\nunder an earlier revision. A grab, and an import that ended, offer none."
+          },
+          "changed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The library since, in words: `Library changed: revision 3 now`, or `Library archived`.\nNull while it is as used."
+          },
+          "current": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The library's revision now; null when the library is gone."
+          },
+          "destination": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Where it goes, each folder in full: a grab's, the library's folders at its revision; an\nimport's, the folders of its files, else the library's at its revision."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The grab's act, or the import, by id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`grab` or `import`."
+          },
+          "library": {
+            "type": "string",
+            "description": "The library, by id."
+          },
+          "libraryName": {
+            "type": "string",
+            "description": "The library's name at the revision used."
+          },
+          "profile": {
+            "type": "string",
+            "description": "The quality profile, by its name."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The library's revision the grab or the import went by."
           }
         }
       },
@@ -37360,6 +38072,20 @@
           }
         }
       },
+      "ResumeBody": {
+        "type": "object",
+        "description": "A resume: the backup's time as the Resume page showed it.",
+        "required": [
+          "backupTakenAt"
+        ],
+        "properties": {
+          "backupTakenAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": false
+      },
       "RetainedView": {
         "type": "object",
         "description": "The originals the placement worker keeps: how many, their bytes, and how long each is kept\nonce the manager confirmed its replacement (`jobs.processing.keepOriginals`, seconds; 0: until\na time is set).",
@@ -40041,6 +40767,34 @@
           }
         }
       },
+      "SignInOverview": {
+        "type": "object",
+        "description": "What the sign-in page needs to know before anyone signs in.",
+        "required": [
+          "password",
+          "proxy",
+          "account",
+          "setup"
+        ],
+        "properties": {
+          "account": {
+            "type": "boolean",
+            "description": "The owner account exists."
+          },
+          "password": {
+            "type": "boolean",
+            "description": "Password sign-in is on."
+          },
+          "proxy": {
+            "type": "boolean",
+            "description": "An authenticating proxy is configured (`SINGULARR_EDGE_TOKEN`)."
+          },
+          "setup": {
+            "type": "boolean",
+            "description": "The account can be made with the setup code now."
+          }
+        }
+      },
       "SignedIn": {
         "type": "object",
         "description": "The answer of a step that started a session.",
@@ -41511,6 +42265,23 @@
           "replaces"
         ],
         "properties": {
+          "adopt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AdoptRequest",
+                "description": "Confirmation for a supported edit, or why the edit cannot be adopted."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "adoptReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "applied": {
             "oneOf": [
               {

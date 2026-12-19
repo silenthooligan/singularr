@@ -1702,6 +1702,59 @@ async fn a_read_with_no_answer_does_not_back_off_its_title() {
     t.drop_db().await;
 }
 
+/// GitHub #151: ratings reads the site does not answer, past the limit of failures, pause the
+/// ratings reads alone. The request and account reads of the same site are still sent and
+/// answered, and the ratings job's line names the pause and when it ends.
+#[tokio::test]
+async fn failing_ratings_reads_pause_the_ratings_alone_and_requests_and_accounts_go_on() {
+    use singularr::requests::ratings;
+    let Some(t) = TestDb::new("ratings_pause_alone").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let site = seerr_site(&outbound(recorded.clone()));
+    // A gateway answers the ratings reads 503: the providers behind the site are down.
+    recorded.answer(Method::Get, "/ratingscombined", 503, "{}");
+    for tmdb in 4101..=4105 {
+        ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, tmdb)
+            .await
+            .unwrap();
+    }
+    assert_eq!(recorded.urls_seen().len(), 5);
+
+    record_seerr(&recorded, &listing(&[request(1, 1, 2)]), 100);
+    let config = PassConfig {
+        page_size: 100,
+        lookups: 0,
+    };
+    let (_, report) = requests_pass(&t.pool, &journal, &site, config)
+        .await
+        .expect("the request reads go on");
+    assert_eq!(report.added, 1);
+    answer_accounts(&recorded, &[account(1)], true);
+    users_pass(&t.pool, &journal, &site, &request_rules())
+        .await
+        .expect("the account reads go on");
+    assert_eq!(account_ids(&t.pool).await, vec![1]);
+
+    sqlx::raw_sql(
+        "INSERT INTO discover_items (list, position, kind, tmdb_id, title)
+         VALUES ('popular', 0, 'movie', 4106, 'Paused 4106')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let sent = recorded.urls_seen().len();
+    let line = ratings::warm(&t.pool, site.as_ref())
+        .await
+        .expect("a pause fails no job");
+    assert!(line.contains(" · Ratings reads paused until "), "{line}");
+    assert!(line.ends_with(" UTC"), "{line}");
+    assert_eq!(recorded.urls_seen().len(), sent, "nothing was sent");
+    t.drop_db().await;
+}
+
 /// The S6 decision: a request Seerr approved and made available between two reads is told as
 /// both, the approval and then the availability, once each.
 #[tokio::test]

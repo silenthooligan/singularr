@@ -44,7 +44,7 @@ use crate::store as store_keys;
 
 use crate::journal::{Journal, JournalTx, NewEvent, event};
 use crate::model::{Area, Need, covers};
-use crate::runtime::{Cx, Done, Failed, Handler, Retry};
+use crate::runtime::{Cx, Done, Failed, Handler, LeaseError, Retry};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
@@ -132,6 +132,12 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(300);
 pub const SWEEP_AFTER: Duration = Duration::from_secs(600);
 /// The acts one sweep settles at most.
 pub const SWEEP_MAX: i64 = 100;
+
+/// The line of a send's job that found the workspace held after a restore (`crate::hold`): the
+/// act stays pending and its job waits on its queue.
+pub const HELD: &str = "Held after a restore: the act waits for the owner's resume";
+/// How long a held send's job waits before it looks again. A resume brings it forward at once.
+pub const HELD_WAIT: Duration = Duration::from_secs(60);
 
 /// The events of an act's changes.
 pub const ACT_REQUESTED: &str = "act_requested";
@@ -640,10 +646,19 @@ pub async fn rested(
     let began = Instant::now();
     let mut delay = Duration::from_millis(25);
     let mut sent: Option<Instant> = None;
+    let mut first = true;
     loop {
         let Some(act) = store::get(pool, id).await? else {
             return Ok(None);
         };
+        // Held after a restore, a pending act stays so until the owner resumes: no wait ends it.
+        // A hold never begins while the process runs, so one look is enough.
+        if std::mem::take(&mut first)
+            && act.state == PENDING
+            && crate::hold::held(pool).await?.is_some()
+        {
+            return Ok(Some(act));
+        }
         let rested = match act.state.as_str() {
             PENDING | SENDING => false,
             SENT => sent.get_or_insert_with(Instant::now).elapsed() >= settle,
@@ -813,15 +828,51 @@ impl Outbox {
     }
 
     /// The work of a send's job: send a pending act once. An act its job finds `sending` was in
-    /// hand of a run that lost its lease: it is unknown now. Returns the job's line.
+    /// hand of a run that lost its lease: it is unknown now. Returns the job's line. While the
+    /// workspace is held after a restore a pending act is not taken: it stays pending
+    /// ([`HELD`]).
     pub async fn send(&self, id: i64) -> Result<String, String> {
+        self.send_unless_held(id).await.map(|(line, _)| line)
+    }
+
+    /// [`Outbox::send`], and whether the act was left pending because the workspace is held.
+    async fn send_unless_held(&self, id: i64) -> Result<(String, bool), String> {
         let Some(act) = store::get(&self.pool, id).await.map_err(db)? else {
-            return Ok("No such act".to_string());
+            return Ok(("No such act".to_string(), false));
         };
         match act.state.as_str() {
-            PENDING => self.deliver_now(act).await,
-            SENDING => self.lost(&act).await,
-            state => Ok(format!("Already {state}")),
+            PENDING => {
+                if crate::hold::held(&self.pool).await.map_err(db)?.is_some() {
+                    return Ok((HELD.to_string(), true));
+                }
+                self.deliver_now(act).await.map(|line| (line, false))
+            }
+            SENDING => self.lost(&act).await.map(|line| (line, false)),
+            state => Ok((format!("Already {state}"), false)),
+        }
+    }
+
+    /// A held send's job back on its queue, its attempt returned, due after [`HELD_WAIT`]; due
+    /// at once when a resume committed meanwhile. The hold is read under a share lock in the same
+    /// transaction: a resume that commits after it waits for this commit, then brings the job
+    /// forward ([`crate::hold::resume`]). The job stays queued, so the sweep leaves its act.
+    async fn wait_for_resume(&self, cx: &Cx) -> Result<(), String> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        let still = crate::hold::held_locked(&mut *tx).await.map_err(db)?;
+        let wait = if still.is_some() {
+            HELD_WAIT
+        } else {
+            Duration::ZERO
+        };
+        match cx
+            .lease
+            .defer(&mut tx, wait, HELD, crate::hold::WAITING)
+            .await
+        {
+            Ok(()) => tx.commit().await.map_err(db),
+            // The job is not this run's any more: its next run looks again.
+            Err(LeaseError::Lost) => Ok(()),
+            Err(LeaseError::Db(e)) => Err(db(e)),
         }
     }
 
@@ -1366,7 +1417,11 @@ pub struct SendJob(pub Arc<Outbox>);
 impl Handler for SendJob {
     async fn run(&self, cx: Cx) -> Result<Done, Failed> {
         let id = payload_number(&cx, "act").ok_or_else(|| Failed::from("the job names no act"))?;
-        self.0.send(id).await.map(Done::from).map_err(Failed::from)
+        let (line, held) = self.0.send_unless_held(id).await.map_err(Failed::from)?;
+        if held {
+            self.0.wait_for_resume(&cx).await.map_err(Failed::from)?;
+        }
+        Ok(Done::from(line))
     }
 
     fn retry(&self) -> Retry {

@@ -300,6 +300,7 @@
     [/^notifications\.json$/, '/notifications', j => Array.isArray(j.channels)],
     [/^collections\.json$/, '/collections', j => !!j && !Array.isArray(j) && !j.items],
     [/^monitoring\/((?:movie|show)-\d+)\.json$/, m => '/titles/' + m[1] + '/monitoring', j => Array.isArray(j.libraries)],
+    [/^failed-releases\/((?:movie|show)-\d+)\.json$/, m => '/titles/' + m[1] + '/failed-releases', j => Array.isArray(j.failures)],
   ];
   /* A cover inside the client is {local: path}. The server may send {live: url} or a plain path: both are read into that. */
   const fixCovers = j => {
@@ -844,7 +845,18 @@
       if ((restore || hadFocus) && anchor.isConnected && !anchor.closest('[inert]')) anchor.focus({ preventScroll: true });
     };
     const away = e => { if (!inMenuTree(el, e.target) && !anchor.contains(e.target)) close(); };
-    const scrolled = e => { if (!inMenuTree(el, e.target)) close(); };
+    // Focusing an offscreen button scrolls it before we measure it. Its scroll event can
+    // arrive after activation, while the menu is still at the correct position.
+    let opening = true;
+    requestAnimationFrame(() => { opening = false; });
+    const scrolled = e => {
+      if (inMenuTree(el, e.target)) return;
+      if (opening && anchor.isConnected) {
+        const now = anchor.getBoundingClientRect();
+        if (now.top === r.top && now.left === r.left) return;
+      }
+      close();
+    };
     doc.addEventListener('pointerdown', away, true);
     addEventListener('scroll', scrolled, true);
     el.addEventListener('click', e => {
@@ -1635,7 +1647,7 @@
     }
     return 'down';
   }
-  /* How the owner signs in here: {password, proxy, account, setup, secondFactor}, or null without a server. */
+  /* How the owner signs in here: {password, proxy, account, setup}, or null without a server. */
   const signInWay = () => fetch('/api/v1/signin', { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).catch(() => null);
   /** The sign-in page, coming back to this page after. */
   const signInAddress = () => {
@@ -1668,7 +1680,17 @@
      a page shows, because the frame is drawn again from the server's answer before the page is. */
   const keptWorkspace = () => { try { const w = JSON.parse(stored('mq:ws') || 'null'); return w && Array.isArray(w.libraries) ? w : null; } catch { return null; } };
   const forgetWorkspace = () => { try { localStorage.removeItem('mq:ws'); } catch { /* private mode */ } };
-  /** Starts a page. opts: id (the sidebar item), title, flush (no page padding), render(root, workspace). */
+  /* Held after a restore: a banner above each owner page, leading to the Resume page. Nothing is sent and every API
+     key is refused until the owner resumes there. The page draws without waiting for it. */
+  const holdBanner = page => {
+    MQ.api('/hold').then(h => {
+      if (!h?.held || !page.isConnected || $('.mq-hold')) return;
+      const banner = MQ.el(html`<div class="mq-hold" role="status">${MQ.callout('Held after a restore', `Backup of ${fmt.datetime(h.backupTakenAt)}. Nothing is sent and API keys are refused.`, 'warn', html`<a class="mq-btn mq-btn--sm" href="${MQ.to('resume')}">Review and resume</a>`)}</div>`);
+      page.before(banner);
+    });
+  };
+  /** Starts a page. opts: id (the sidebar item), title, flush (no page padding), render(root, workspace), holdBanner
+      (false: no banner while held, for the Resume page itself). */
   MQ.page = async opts => {
     /* A page used to stay blank for two round trips: who is signed in, then the workspace. With a kept workspace the
        frame stands at once and both questions go out together. */
@@ -1743,6 +1765,7 @@
       doc.body.innerHTML = String(html`<div class="mq-app">${sidebar(ws, opts.id)}<div class="mq-main">${topbar(ws)}</div></div>${tabbar(opts.id)}`);
       $('.mq-main').append(page);
       wireShell(ws);
+      if (MQ.live && MQ.caller?.kind === 'owner' && opts.holdBanner !== false) holdBanner(page);
     } else {
       doc.body.append(page);
     }

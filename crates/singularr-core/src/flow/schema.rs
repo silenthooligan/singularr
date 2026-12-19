@@ -41,10 +41,27 @@ use super::{
 use crate::release::{self, HdrFormat, MediaKind, Resolution, Source, VideoCodec};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
+
+/// The same files an owner can import. The server never reads a template from an installation.
+static TEMPLATES: LazyLock<Vec<super::Flow>> = LazyLock::new(|| {
+    [
+        include_str!("../../../../rules/flows/health-quick.toml"),
+        include_str!("../../../../rules/flows/convert-hevc.toml"),
+        include_str!("../../../../rules/flows/convert-av1.toml"),
+        include_str!("../../../../rules/flows/downscale-1080p.toml"),
+        include_str!("../../../../rules/flows/remove-image-subtitles.toml"),
+    ]
+    .into_iter()
+    .map(|text| super::Flow::from_toml(text).expect("shipped flow template"))
+    .collect()
+});
 
 /// The form of every flow.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Schema {
+    /// Starting points in New flow, in display order. Saving a copy gives it its own key.
+    pub templates: &'static [super::Flow],
     /// The flow's own settings: its key and its name.
     pub flow: Vec<Field>,
     /// What it applies to, beside the condition: the managers whose files it takes and the queue
@@ -97,7 +114,8 @@ pub struct StepForm {
 
 /// A setting that moves a step elsewhere. It holds where the setting is one of `values`, or,
 /// with no `values`, where it is set to anything but one of `except`. For a group with columns
-/// it holds where any column or override of `by_condition` sets it so.
+/// it holds where any column or override of `by_condition` sets it so, but in a column of the
+/// height `not_at_height`; with `with`, only where that other setting is one of its values too.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Move {
     /// Where the setting sits in the step's settings: `["cap", "of_source"]`.
@@ -106,6 +124,14 @@ pub struct Move {
     pub values: Vec<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub except: Vec<Value>,
+    /// A column of this height never holds it: there the setting is made where the kind runs
+    /// (a scale set for 2160p files alone, [`super::native::video_cannot_at`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_at_height: Option<&'static str>,
+    /// This other setting must also match after the height, kind, kind at that height and
+    /// condition have been applied in order (10 bit with H.264).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with: Option<With>,
     /// Where the step then runs.
     pub runs: Runs,
 }
@@ -288,6 +314,8 @@ fn to_runner(path: Vec<&'static str>, values: Vec<Value>) -> Move {
         path,
         values,
         except: Vec::new(),
+        not_at_height: None,
+        with: None,
         runs: Runs::Runner,
     }
 }
@@ -298,6 +326,8 @@ fn set_but(path: Vec<&'static str>, except: Vec<Value>, runs: Runs) -> Move {
         path,
         values: Vec::new(),
         except,
+        not_at_height: None,
+        with: None,
         runs,
     }
 }
@@ -524,15 +554,42 @@ fn video_form() -> StepForm {
     }
 }
 
-/// What moves video to the step runner: a cap that is a share of the source's bitrate, and
-/// Dolby Vision copied or dropped to its base layer.
+/// What moves video to the step runner: a cap that is a share of the source's bitrate, Dolby
+/// Vision copied or dropped to its base layer, and what Tdarr's Set video encoder takes no input
+/// for (`super::native::video_cannot_at`): a cap of a bitrate, a constant quantizer, a bitrate,
+/// a preset outside x264's and x265's words (AV1 takes none there), a scale but for 2160p files
+/// alone (Tdarr's Set video resolution scales up as well as down), and 10 bit with H.264.
 fn video_moves() -> Vec<Move> {
+    let mut native = super::PRESETS.to_vec();
+    native.retain(|p| !super::native::presets(super::Codec::Hevc).contains(p));
     vec![
         set_but(vec!["cap", "of_source"], Vec::new(), Runs::Runner),
         to_runner(
             vec!["dolby_vision"],
             vec![value(DolbyVision::Copy), value(DolbyVision::DropRpu)],
         ),
+        set_but(vec!["cap", "max_kbps"], Vec::new(), Runs::Runner),
+        set_but(vec!["quality", "qp"], Vec::new(), Runs::Runner),
+        set_but(vec!["quality", "vbr_kbps"], Vec::new(), Runs::Runner),
+        to_runner(vec!["preset"], native.into_iter().map(value).collect()),
+        Move {
+            with: Some(With {
+                key: "codec",
+                values: vec![value(Codec::Av1)],
+            }),
+            ..set_but(vec!["preset"], Vec::new(), Runs::Runner)
+        },
+        Move {
+            not_at_height: Some(Height::P2160.label()),
+            ..to_runner(vec!["scale"], vec![value(Scale::P1080)])
+        },
+        Move {
+            with: Some(With {
+                key: "codec",
+                values: vec![value(Codec::H264)],
+            }),
+            ..to_runner(vec!["bit_depth"], vec![value(BitDepth::Ten)])
+        },
     ]
 }
 
@@ -644,6 +701,7 @@ fn audio_form() -> StepForm {
             set_but(vec!["languages"], Vec::new(), Runs::Runner),
             to_runner(vec!["commentary"], vec![value(Tracks::Drop)]),
             to_runner(vec!["asr"], vec![json!(true)]),
+            to_runner(vec!["never_above_source"], vec![json!(true)]),
         ],
         start: json!({"kind": "audio", "codec": "opus"}),
         groups: vec![Group {
@@ -712,7 +770,9 @@ fn audio_form() -> StepForm {
                             ..number("kbps", "Bitrate", 1.0, Some(1536.0), 1.0)
                         }),
                     ],
-                    help: Some("A second track beside the target one"),
+                    help: Some(
+                        "A second track beside the target one. On Tdarr's own plugins it is made from English audio, else from untagged audio; a file with neither gets none, and its plan says so",
+                    ),
                     ..field("compat", "Compatibility track", "parts")
                 },
                 help(
@@ -1321,6 +1381,7 @@ fn condition() -> Vec<Field> {
 /// The form of every flow.
 pub fn schema() -> Schema {
     Schema {
+        templates: &TEMPLATES,
         flow: vec![
             required(Field {
                 max: Some(48.0),

@@ -12,7 +12,8 @@
 # `singularrd reset-password` a code for a new password. A session ends after 12 hours without use
 # and 30 days after sign-in (SINGULARR_SESSION_IDLE_SECS, SINGULARR_SESSION_MAX_SECS). The password
 # crosses HTTPS, or plain HTTP from this host or a private network: list a TLS proxy in front of it
-# in SINGULARR_TRUSTED_PROXY_IPS, or sign-in answers 403 (singularr.insecure).
+# in SINGULARR_TRUSTED_PROXY_IPS and have it send X-Forwarded-For, or sign-in answers 403
+# (singularr.insecure). A listed proxy is believed for X-Forwarded-For and X-Forwarded-Proto.
 # Or put a sign-in proxy in front of it: Singularr takes the signed-in address only from that proxy,
 # and only with the edge token (README, "Sign-in"). SINGULARR_PASSWORD_SIGN_IN=off turns the built-in
 # sign-in off. For a proxy on another host, set SINGULARR_BIND to the address the proxy reaches this
@@ -96,7 +97,7 @@ services:
   # changes (MEILI_UPGRADE_DB); a version it cannot upgrade leaves search on Singularr's built-in
   # index until the volume is removed and refilled.
   meilisearch:
-    image: getmeili/meilisearch:v1.60.1@sha256:886ac790377daf1aa13a837c59591bd763c3d4917c22e098fa86d684dfdba9e3
+    image: getmeili/meilisearch:v1.60.2@sha256:b157ba34b1b66bd0a9bfe88a67b50bcd75048a33eea23d5b3a421b42de9fcc64
     restart: unless-stopped
     environment:
       MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY in .env}
@@ -116,7 +117,7 @@ services:
       retries: 10
 
   db:
-    image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    image: postgres:18@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f
     restart: unless-stopped
     environment:
       POSTGRES_USER: singularr

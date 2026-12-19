@@ -418,6 +418,15 @@ async fn queue_rows(
         grabbed.entry(key).or_insert(g);
     }
     let grab_of = |d: &Download| grabbed.get(&(d.client.clone(), d.hash.clone()));
+    // The failures recorded of those grabs (`acquire::failed`): each such download reads Failed.
+    let acts: Vec<i64> = grabbed.values().map(|g| g.act_id).collect();
+    let failures: HashMap<i64, crate::acquire::failed::Failure> =
+        crate::acquire::failed::of_acts(pool, &acts)
+            .await?
+            .into_iter()
+            .map(|f| (f.act_id, f))
+            .collect();
+    let failure_of = |d: &Download| grab_of(d).and_then(|g| failures.get(&g.act_id));
     // The Native import of each, and with `full` what it holds: its files and what it waits for.
     let import_rows = import_store::of_downloads(pool, &pairs).await?;
     let import_views = if full {
@@ -523,7 +532,14 @@ async fn queue_rows(
                 let by = integration_name(state, Some(owner)).unwrap_or_default();
                 refusal::read(&by, &messages)
             });
-        let attention = if let Some(r) = &refusal {
+        let failure = failure_of(d);
+        let attention = if let Some(f) = failure {
+            Some(QueueAttention {
+                reason: f.reason(),
+                since: Some(f.failed_at),
+                message: f.message.clone(),
+            })
+        } else if let Some(r) = &refusal {
             Some(QueueAttention {
                 reason: refusal::words(r),
                 since: last_of(evs, "download_stuck"),
@@ -629,8 +645,9 @@ async fn queue_rows(
                     .or_else(|| grab.map(|g| g.indexer.clone())),
                 client: Some(client.clone()),
                 manager: integration_name(state, d.owner.as_deref()),
-                stage: import_of(d)
-                    .and_then(import_stage)
+                stage: failure
+                    .map(|_| "failed")
+                    .or_else(|| import_of(d).and_then(import_stage))
                     .unwrap_or_else(|| {
                         labels::queue_stage(
                             d.orphan,

@@ -317,10 +317,14 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge_from(super::profiles::openapi())
         .merge_from(super::naming::openapi())
         .merge_from(super::acquire::openapi())
+        // Failed downloads of Native grabs (GitHub #12).
+        .merge_from(super::failed_releases::openapi())
         .merge_from(super::acts::openapi())
         .merge_from(super::guides::openapi())
         .merge_from(super::imports::openapi())
-        .merge_from(super::monitoring::openapi());
+        .merge_from(super::monitoring::openapi())
+        // The hold after a restore (backup part B2).
+        .merge_from(super::hold::openapi());
     // Each operation says which grant it needs.
     super::gates::annotate(&mut doc);
     doc
@@ -390,10 +394,14 @@ pub fn router_with_plex_authority(
         .merge(super::profiles::router())
         .merge(super::naming::router())
         .merge(super::acquire::router())
+        // Failed downloads of Native grabs (GitHub #12).
+        .merge(super::failed_releases::router())
         .merge(super::acts::router())
         .merge(super::guides::router())
         .merge(super::imports::router())
         .merge(super::monitoring::router())
+        // The hold after a restore (backup part B2).
+        .merge(super::hold::router())
         .fallback(|| async { AppError::not_found("Unknown route.") });
     let protected = match plex {
         Some((id, authority)) => protected.layer(axum::middleware::from_fn_with_state(

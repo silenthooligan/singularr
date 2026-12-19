@@ -215,6 +215,7 @@ async fn look_up(
                 .await
             }
             // The site's calls pause after repeated failures: the rest waits for the next pass.
+            // Its ratings reads keep a pause of their own, which stops none of these.
             Err(EngineError::Outbound(OutboundError::CircuitOpen { .. })) => break,
             Err(EngineError::Outbound(OutboundError::Transport { .. })) => {
                 // The site stopped answering: the rest waits for the next pass.

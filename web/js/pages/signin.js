@@ -1,6 +1,7 @@
 /* Sign in: the owner's way into the workspace where no proxy signs them in. One card without the shell: the owner
-   account made with the setup code the server printed, sign-in (with a code when two-factor authentication is on),
-   and a password reset with the code of `singularrd reset-password`. Each step comes back to the page asked for. */
+   account made with the setup code the server printed, sign-in (with a code when two-factor authentication is on:
+   the field is always there, since the page is not told), and a password reset with the code of
+   `singularrd reset-password`. Each step comes back to the page asked for. */
 (() => {
   'use strict';
   const { html, raw } = MQ;
@@ -21,10 +22,10 @@
       ${field('password', 'Password', 'type="password" autocomplete="new-password" minlength="12" required', PASSWORD_HELP)}
       <p class="si-error" role="alert"></p>
       <button class="mq-btn mq-btn--primary" type="submit">Create account</button></form>`),
-    signin: view => card('Sign in', html`<form data-step="signin" novalidate>
+    signin: () => card('Sign in', html`<form data-step="signin" novalidate>
       ${field('email', 'Email', 'type="email" autocomplete="username" required autofocus')}
       ${field('password', 'Password', 'type="password" autocomplete="current-password" required')}
-      ${view.secondFactor ? field('code', 'Code', 'autocomplete="one-time-code" spellcheck="false" required', 'Authenticator code or recovery code') : ''}
+      ${field('code', 'Code', 'autocomplete="one-time-code" spellcheck="false"', 'Authenticator or recovery code, when two-factor authentication is on')}
       <p class="si-error" role="alert"></p>
       <button class="mq-btn mq-btn--primary" type="submit">Sign in</button></form>
       <button class="mq-btn mq-btn--ghost mq-btn--sm si-other" type="button" data-to="reset">Reset password</button>`),

@@ -3,7 +3,8 @@
 //! Endpoints used, all GET, with the token in `X-Plex-Token` and `Accept: application/json`:
 //! `/` (the server's name, version and Plex Pass), `/library/sections`,
 //! `/library/sections/{key}/all?includeGuids=1&type=` (paged with `X-Plex-Container-Start` and
-//! `X-Plex-Container-Size`), `/status/sessions`, `/status/sessions/history/all` (the server's
+//! `X-Plex-Container-Size`; the episodes of a show section, `type=4`, for their files),
+//! `/status/sessions`, `/status/sessions/history/all` (the server's
 //! own history of plays, paged the same way, newest first), `/accounts` and `/devices` (the
 //! names behind that history), `/library/metadata/{key}` (the file of an item that is being
 //! transcoded), and `/photo/:/transcode` (an image resized by the server, for album covers and
@@ -15,8 +16,9 @@
 
 use super::{
     Delivery, EngineError, EpisodeIdentity, ItemLink, ItemMedia, MediaServer, ServerAccount,
-    ServerAlbum, ServerArtist, ServerDevice, ServerIdentity, ServerImage, ServerItem, ServerPlay,
-    ServerPlayPage, ServerSection, ServerSession, ServerTrack, ServerVideo, height_word,
+    ServerAlbum, ServerArtist, ServerDevice, ServerFile, ServerIdentity, ServerImage, ServerItem,
+    ServerPlay, ServerPlayPage, ServerSection, ServerSession, ServerTrack, ServerVideo,
+    height_word,
 };
 use crate::core::config::MediaServerConfig;
 use crate::core::outbound::{Calls, OutRequest, Outbound, encode_component, expect_ok};
@@ -119,13 +121,16 @@ fn raster_poster_type(declared: Option<&str>, bytes: &[u8]) -> Option<&'static s
     Some(mime)
 }
 
-/// Items asked for per page, and the most pages read of one section.
+/// Items asked for per page, and the most pages read of one section: of its movies, shows or
+/// music, and of its episodes.
 const PAGE: usize = 500;
 const MAX_PAGES: usize = 200;
+const MAX_EPISODE_PAGES: usize = 1000;
 
-/// Plex's metadata types for `type=`: movie, show, artist, album, track.
+/// Plex's metadata types for `type=`: movie, show, episode, artist, album, track.
 pub const TYPE_MOVIE: u32 = 1;
 pub const TYPE_SHOW: u32 = 2;
+pub const TYPE_EPISODE: u32 = 4;
 pub const TYPE_ARTIST: u32 = 8;
 pub const TYPE_ALBUM: u32 = 9;
 pub const TYPE_TRACK: u32 = 10;
@@ -340,10 +345,13 @@ fn ratings(
 
 pub fn item(v: &Value) -> Option<ServerItem> {
     let (imdb, tmdb, tvdb, listed) = guids(v);
+    let rating_key = text(v, "ratingKey")?;
+    let kind = text(v, "type").unwrap_or_default();
     Some(ServerItem {
         rating_sources: ratings(v, imdb.as_deref(), tmdb),
-        rating_key: text(v, "ratingKey")?,
-        kind: text(v, "type").unwrap_or_default(),
+        files: (kind == "movie").then(|| files(v, &rating_key, None, None)),
+        rating_key,
+        kind,
         title: text(v, "title")?,
         year: int(v, "year").and_then(|y| i32::try_from(y).ok()),
         imdb,
@@ -363,6 +371,114 @@ pub fn item(v: &Value) -> Option<ServerItem> {
         watched_episodes: int(v, "viewedLeafCount"),
         thumb: text(v, "thumb"),
     })
+}
+
+/// The languages of a part's streams of one type (2 audio, 3 subtitle), each once, where the
+/// listing gives its streams.
+fn stream_languages(part: &Value, stream_type: i64) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in list(part, "Stream") {
+        if int(s, "streamType") != Some(stream_type) {
+            continue;
+        }
+        if let Some(language) = text(s, "language")
+            && !out.iter().any(|l| l.eq_ignore_ascii_case(&language))
+        {
+            out.push(language);
+        }
+    }
+    out
+}
+
+/// The files of a movie or an episode row: each part of each of its versions (`Media`), with
+/// the version's facts and the movie's edition title. A row with no version lists none, and a
+/// part with no id or no path is not one.
+pub fn files(
+    v: &Value,
+    item_key: &str,
+    season: Option<i32>,
+    episode: Option<i32>,
+) -> Vec<ServerFile> {
+    let mut out = Vec::new();
+    for media in list(v, "Media") {
+        for part in list(media, "Part") {
+            let (Some(id), Some(path)) = (int(part, "id").filter(|n| *n > 0), text(part, "file"))
+            else {
+                continue;
+            };
+            out.push(ServerFile {
+                id,
+                item_key: item_key.to_string(),
+                season,
+                episodes: episode.into_iter().collect(),
+                path,
+                size: int(part, "size").filter(|n| *n >= 0),
+                container: text(part, "container").or_else(|| text(media, "container")),
+                width: int(media, "width").filter(|n| *n > 0),
+                height: int(media, "height").filter(|n| *n > 0),
+                video_codec: text(media, "videoCodec"),
+                audio_codec: text(media, "audioCodec"),
+                audio_profile: text(media, "audioProfile"),
+                audio_channels: channels(media, "audioChannels"),
+                bitrate: int(media, "bitrate").filter(|n| *n > 0),
+                duration_ms: int(part, "duration")
+                    .or_else(|| int(media, "duration"))
+                    .filter(|n| *n > 0),
+                frame_rate: text(media, "videoFrameRate"),
+                audio_languages: stream_languages(part, 2),
+                subtitle_languages: stream_languages(part, 3),
+                edition: text(v, "editionTitle"),
+                added: unix(v, "addedAt"),
+            });
+        }
+    }
+    out
+}
+
+/// The files of a row of a section's episode listing, under its show, season and number: none
+/// for a row that names no show, season or number.
+fn episode_row_files(v: &Value) -> Vec<ServerFile> {
+    let number = |key| {
+        int(v, key)
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|n| *n >= 0)
+    };
+    match (
+        text(v, "grandparentRatingKey").filter(|k| is_key(k)),
+        number("parentIndex"),
+        number("index"),
+    ) {
+        (Some(show), Some(season), Some(episode)) => files(v, &show, Some(season), Some(episode)),
+        _ => Vec::new(),
+    }
+}
+
+/// Add the files of a page of episode rows to `out`: a part listed under several episodes (one
+/// file of two episodes) is one file holding each of them. `at`: where each part is in `out`.
+fn add_episode_files(
+    rows: &[Value],
+    out: &mut Vec<ServerFile>,
+    at: &mut std::collections::HashMap<i64, usize>,
+) {
+    for row in rows {
+        for file in episode_row_files(row) {
+            match at.get(&file.id) {
+                Some(&i) => {
+                    let held = &mut out[i];
+                    for e in file.episodes {
+                        if !held.episodes.contains(&e) {
+                            held.episodes.push(e);
+                        }
+                    }
+                    held.episodes.sort_unstable();
+                }
+                None => {
+                    at.insert(file.id, out.len());
+                    out.push(file);
+                }
+            }
+        }
+    }
 }
 
 pub fn artist(v: &Value) -> Option<ServerArtist> {
@@ -817,20 +933,52 @@ impl Plex {
         section: &str,
         kind: u32,
     ) -> Result<Vec<Value>, EngineError> {
-        let mut out = Vec::new();
-        let mut expected = None;
-        let mut seen = std::collections::HashSet::new();
         let ratings = if matches!(kind, TYPE_MOVIE | TYPE_SHOW) {
             "&includeOptionalElements=Rating"
         } else {
             ""
         };
-        for _ in 0..MAX_PAGES {
-            let start = out.len();
-            let answer = self.get(what, &format!(
-                "/library/sections/{}/all?includeGuids=1&type={kind}&X-Plex-Container-Start={start}&X-Plex-Container-Size={PAGE}{ratings}",
+        let mut out = Vec::new();
+        self.pages(
+            what,
+            &format!(
+                "/library/sections/{}/all?includeGuids=1&type={kind}",
                 encode_component(section)
-            )).await?;
+            ),
+            ratings,
+            kind,
+            MAX_PAGES,
+            |items| out.extend_from_slice(items),
+        )
+        .await?;
+        Ok(out)
+    }
+
+    /// A section's listing read page by page (`query`, then the page, then `suffix`), each page
+    /// handed to `take` as it is read. A short or malformed reply is an error, whatever pages
+    /// came before it.
+    async fn pages(
+        &self,
+        what: &'static str,
+        query: &str,
+        suffix: &str,
+        kind: u32,
+        max_pages: usize,
+        mut take: impl FnMut(&[Value]) + Send,
+    ) -> Result<(), EngineError> {
+        let mut read = 0usize;
+        let mut expected = None;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..max_pages {
+            let start = read;
+            let answer = self
+                .get(
+                    what,
+                    &format!(
+                        "{query}&X-Plex-Container-Start={start}&X-Plex-Container-Size={PAGE}{suffix}"
+                    ),
+                )
+                .await?;
             let container = answer
                 .get("MediaContainer")
                 .filter(|v| v.is_object())
@@ -854,7 +1002,7 @@ impl Plex {
                 || total.is_some_and(|n| n < 0 || n < (start + items.len()) as i64)
                 || items.iter().any(|row| {
                     text(row, "ratingKey").is_none_or(|key| {
-                        (matches!(kind, TYPE_MOVIE | TYPE_SHOW) && !is_key(&key))
+                        (matches!(kind, TYPE_MOVIE | TYPE_SHOW | TYPE_EPISODE) && !is_key(&key))
                             || !seen.insert(key)
                     })
                 })
@@ -862,11 +1010,12 @@ impl Plex {
                 return Err(self.invalid_listing(what));
             }
             expected = expected.or(total);
-            out.extend_from_slice(items);
-            if expected.is_some_and(|n| n == out.len() as i64)
+            read += items.len();
+            take(items);
+            if expected.is_some_and(|n| n == read as i64)
                 || (expected.is_none() && items.len() < PAGE)
             {
-                return Ok(out);
+                return Ok(());
             }
             if items.is_empty() {
                 return Err(self.invalid_listing(what));
@@ -926,6 +1075,28 @@ impl MediaServer for Plex {
                     .ok_or_else(|| self.invalid_listing("items"))
             })
             .collect()
+    }
+
+    async fn episode_files(
+        &self,
+        section: &ServerSection,
+    ) -> Result<Option<Vec<ServerFile>>, EngineError> {
+        // Mapped page by page: a section of many episodes is never held as listed.
+        let mut out = Vec::new();
+        let mut at = std::collections::HashMap::new();
+        self.pages(
+            "episodes",
+            &format!(
+                "/library/sections/{}/all?type={TYPE_EPISODE}",
+                encode_component(&section.key)
+            ),
+            "",
+            TYPE_EPISODE,
+            MAX_EPISODE_PAGES,
+            |rows| add_episode_files(rows, &mut out, &mut at),
+        )
+        .await?;
+        Ok(Some(out))
     }
 
     async fn artists(&self, section: &str) -> Result<Vec<ServerArtist>, EngineError> {
@@ -1515,6 +1686,172 @@ mod tests {
                 .urls_seen()
                 .iter()
                 .any(|u| u.contains("/metadata/100"))
+        );
+    }
+
+    /// The files of a movie row and of the episode listing: each part with its version's facts,
+    /// a part listed under two episodes one file of both, a row with no part or no place none.
+    #[tokio::test]
+    async fn the_files_of_movies_and_episodes_are_each_part_once() {
+        use serde_json::json;
+        let movie = json!({"ratingKey":"1605","type":"movie","title":"Second","editionTitle":"Director's Cut",
+            "addedAt":1765000100,"Media":[{"width":1920,"height":1080,"videoCodec":"h264","audioCodec":"dca",
+            "audioProfile":"ma","audioChannels":6,"videoFrameRate":"24p","container":"mkv",
+            "Part":[{"id":26051,"file":"/m/Second.mkv","size":3,"duration":7200000,
+                "Stream":[{"streamType":2,"language":"English"},{"streamType":2,"language":"english"},
+                          {"streamType":3,"language":"Spanish"}]},
+                    {"file":"/m/no-id.mkv"}]}]});
+        let read = item(&movie).unwrap();
+        let files = read.files.unwrap();
+        assert_eq!(files.len(), 1);
+        let f = &files[0];
+        assert_eq!(
+            (
+                f.id,
+                f.item_key.as_str(),
+                f.path.as_str(),
+                f.size,
+                f.edition.as_deref()
+            ),
+            (
+                26051,
+                "1605",
+                "/m/Second.mkv",
+                Some(3),
+                Some("Director's Cut")
+            )
+        );
+        assert_eq!(
+            (
+                f.width,
+                f.height,
+                f.audio_profile.as_deref(),
+                f.audio_channels
+            ),
+            (Some(1920), Some(1080), Some("ma"), Some(6))
+        );
+        assert_eq!(
+            (f.audio_languages.clone(), f.subtitle_languages.clone()),
+            (vec!["English".to_string()], vec!["Spanish".to_string()])
+        );
+        let show = json!({"ratingKey":"1396","type":"show","title":"Show"});
+        assert_eq!(item(&show).unwrap().files, None);
+        let bare = json!({"ratingKey":"1606","type":"movie","title":"Bare"});
+        assert_eq!(item(&bare).unwrap().files, Some(vec![]));
+        let part = |id: i64| json!([{"Part":[{"id":id,"file":format!("/t/{id}.mkv")}]}]);
+        let rows = [
+            json!({"ratingKey":"11","grandparentRatingKey":"1396","parentIndex":2,"index":2,"Media":part(7)}),
+            json!({"ratingKey":"12","grandparentRatingKey":"1396","parentIndex":2,"index":1,"Media":part(7)}),
+            json!({"ratingKey":"13","grandparentRatingKey":"1396","parentIndex":1,"index":1,"Media":part(8)}),
+            json!({"ratingKey":"14","grandparentRatingKey":"1396","parentIndex":1,"index":2}),
+            json!({"ratingKey":"15","parentIndex":1,"index":3,"Media":part(9)}),
+        ];
+        let (mut out, mut at) = (Vec::new(), std::collections::HashMap::new());
+        add_episode_files(&rows, &mut out, &mut at);
+        let read: Vec<(i64, &str, Option<i32>, Vec<i32>)> = out
+            .iter()
+            .map(|f| (f.id, f.item_key.as_str(), f.season, f.episodes.clone()))
+            .collect();
+        assert_eq!(
+            read,
+            vec![
+                (7, "1396", Some(2), vec![1, 2]),
+                (8, "1396", Some(1), vec![1])
+            ]
+        );
+    }
+
+    /// The measure of the read (GitHub #20): 10,000 movies are read in the 20 calls the pass
+    /// sends today, their files in the same answers; 50,000 episodes in 100 more calls, mapped
+    /// page by page. The time is this adapter's own over recorded answers, in the build that
+    /// runs the test; Plex's time to answer is not in it.
+    #[tokio::test]
+    async fn movies_and_episodes_are_read_in_twenty_and_a_hundred_calls() {
+        fn page(kind: &str, start: usize, total: usize, row: impl Fn(usize) -> String) -> String {
+            let rows: Vec<String> = (start..(start + PAGE).min(total)).map(row).collect();
+            format!(
+                r#"{{"MediaContainer":{{"size":{},"totalSize":{total},"offset":{start},"librarySectionID":"{kind}","Metadata":[{}]}}}}"#,
+                rows.len(),
+                rows.join(",")
+            )
+        }
+        let media = |n: usize| {
+            format!(
+                r#""Media":[{{"id":{n},"duration":2700000,"bitrate":9800,"width":1920,"height":1080,"audioChannels":6,"audioCodec":"eac3","videoCodec":"hevc","videoResolution":"1080","container":"mkv","videoFrameRate":"24p","Part":[{{"id":{n},"key":"/library/parts/{n}/1/file.mkv","duration":2700000,"file":"/data/library/Title {n}/Title.{n}.1080p.WEB-DL.x265-GRP.mkv","size":4294967296,"container":"mkv"}}]}}]"#
+            )
+        };
+        let recorded = Recorded::new();
+        let (movies, episodes) = (10_000, 50_000);
+        for start in (0..movies).step_by(PAGE) {
+            recorded.answer(
+                Method::Get,
+                &format!("type={TYPE_MOVIE}&X-Plex-Container-Start={start}&"),
+                200,
+                &page("1", start, movies, |n| {
+                    format!(
+                        r#"{{"ratingKey":"{}","type":"movie","title":"Title {n}","year":2001,"addedAt":1765000000,"Guid":[{{"id":"tmdb://{}"}}],{}}}"#,
+                        n + 1,
+                        n + 1,
+                        media(n + 1)
+                    )
+                }),
+            );
+        }
+        for start in (0..episodes).step_by(PAGE) {
+            recorded.answer(
+                Method::Get,
+                &format!("type={TYPE_EPISODE}&X-Plex-Container-Start={start}&"),
+                200,
+                &page("2", start, episodes, |n| {
+                    format!(
+                        r#"{{"ratingKey":"{}","type":"episode","title":"Episode","grandparentRatingKey":"{}","parentIndex":{},"index":{},"addedAt":1765000000,{}}}"#,
+                        100_000 + n,
+                        1 + n / 100,
+                        1 + (n % 100) / 10,
+                        1 + n % 10,
+                        media(100_000 + n)
+                    )
+                }),
+            );
+        }
+        let plex = plex(recorded.clone());
+        let section = |key: &str, kind: &str| ServerSection {
+            key: key.into(),
+            kind: kind.into(),
+            title: "Section".into(),
+            agent: None,
+            locations: vec![],
+        };
+        let clock = std::time::Instant::now();
+        let listed = plex.items(&section("1", "movie")).await.unwrap();
+        let movies_took = clock.elapsed();
+        let movie_calls = recorded.urls_seen().len();
+        let files: usize = listed
+            .iter()
+            .map(|i| i.files.as_ref().map_or(0, Vec::len))
+            .sum();
+        assert_eq!((listed.len(), files, movie_calls), (movies, movies, 20));
+        let clock = std::time::Instant::now();
+        let held = plex
+            .episode_files(&section("2", "show"))
+            .await
+            .unwrap()
+            .unwrap();
+        let episodes_took = clock.elapsed();
+        let episode_calls = recorded.urls_seen().len() - movie_calls;
+        assert_eq!((held.len(), episode_calls), (episodes, 100));
+        assert!(
+            recorded
+                .urls_seen()
+                .iter()
+                .filter(|u| u.contains("type=4"))
+                .all(|u| !u.contains("includeGuids")),
+            "the episodes are listed without their ids"
+        );
+        println!(
+            "MEASURE movies={movies} calls={movie_calls} took_ms={} episodes={episodes} calls={episode_calls} took_ms={}",
+            movies_took.as_millis(),
+            episodes_took.as_millis()
         );
     }
 

@@ -4,11 +4,14 @@
 //! One pass reads the server's identity, its sections (written as libraries, each mapped to
 //! the Radarr or Sonarr integration whose folders it holds), the items of every movie and show
 //! section (matched to the catalog's titles: Rotten Tomatoes ratings, plays, the edition) and
-//! the music of every music section (artists, albums, tracks). Everything is written in one
-//! transaction; a pass that fails writes nothing and the loop goes on.
+//! the music of every music section (artists, albums, tracks). On the Native path, the files of
+//! the movies and episodes of each section a Native library stands for (`catalog::server_files`):
+//! a section whose episode listing fails keeps its files, and the pass goes on. Everything is
+//! written in one transaction; a pass that fails writes nothing and the loop goes on.
 
 use super::sync::SyncDeps;
-use crate::catalog::model::Library;
+use crate::catalog::model::{Library, TitleKind};
+use crate::catalog::server_files::{self, SectionFiles};
 use crate::catalog::service as catalog;
 use crate::catalog::store::{self as catalog_store, ServerLibraryWrite, TitleServerWrite};
 use crate::engines::service::PassOk;
@@ -138,6 +141,17 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
         .iter()
         .map(|s| section_library(server.id(), s, &arr_libraries))
         .collect();
+    let native = server.kind() == "plex"
+        && deps.settings.text("general.managementPath").as_deref() == Some("native");
+    // The sections Native libraries stand for: their files are read on the Native path alone.
+    let sources = if native {
+        server_files::native_sources(&deps.pool, server.id())
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    let mut held: Vec<SectionFiles> = Vec::new();
     let mut titles: Vec<TitleServerWrite> = Vec::new();
     let mut artists = Vec::new();
     let mut albums = Vec::new();
@@ -145,9 +159,16 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
     for (s, lib) in sections.iter().zip(&libraries) {
         match lib.kind.as_str() {
             "movie" | "show" => {
+                let source = sources
+                    .iter()
+                    .find(|n| n.stands_for(identity.machine_id.as_deref(), &s.key, &lib.kind));
+                let mut files: Option<Vec<_>> = source.map(|_| Vec::new());
                 for item in server.items(s).await.map_err(|e| e.to_string())? {
                     if item.kind != lib.kind {
                         continue;
+                    }
+                    if let (Some(all), Some(listed)) = (files.as_mut(), item.files) {
+                        all.extend(listed);
                     }
                     titles.push(TitleServerWrite {
                         title: item.title,
@@ -169,6 +190,28 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
                         last_played: item.last_played,
                         edition: item.edition,
                         added_at: item.added,
+                    });
+                }
+                if let Some(source) = source {
+                    let kind = if lib.kind == "show" {
+                        // A listing of the episodes that fails keeps the section's files.
+                        files = match server.episode_files(s).await {
+                            Ok(listed) => listed,
+                            Err(e) => {
+                                tracing::warn!(server = server.id(), section = %s.key,
+                                    error = %e, "the episodes' files could not be read");
+                                None
+                            }
+                        };
+                        TitleKind::Show
+                    } else {
+                        TitleKind::Movie
+                    };
+                    held.push(SectionFiles {
+                        library: lib.id.clone(),
+                        kind,
+                        lane: source.profile.clone(),
+                        files,
                     });
                 }
             }
@@ -202,10 +245,10 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
             catalog_store::write_server_libraries(tx.conn(), server.id(), &libraries).await?;
         catalog_store::write_server_machine(tx.conn(), server.id(), identity.machine_id.as_deref())
             .await?;
-        let native = server.kind() == "plex"
-            && deps.settings.text("general.managementPath").as_deref() == Some("native");
         let inventory =
             catalog_store::write_title_server(tx.conn(), server.id(), &titles, native).await?;
+        let files =
+            server_files::write_server_files(tx.conn(), server.id(), held, &deps.assess).await?;
         music_store::replace_server_music(tx.conn(), server.id(), &artists, &albums, &tracks)
             .await?;
         let actor = format!("sync:{}", server.id());
@@ -240,9 +283,9 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
             }
         }
         tx.commit().await?;
-        Ok::<(u64, u64), sqlx::Error>((gone, inventory.matched))
+        Ok::<_, sqlx::Error>((gone, inventory.matched, files))
     };
-    let (gone, matched) = write.await.map_err(|e| e.to_string())?;
+    let (gone, matched, files) = write.await.map_err(|e| e.to_string())?;
     Ok(PassOk {
         took,
         version: identity.version,
@@ -254,6 +297,8 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
             "artists": artists.len(),
             "albums": albums.len(),
             "tracks": tracks.len(),
+            // The files of the sections Native libraries stand for (`catalog::server_files`).
+            "files": server_files::counts(&files),
             "plex_pass": identity.plex_pass,
             // The server's own name and platform, for the workspace (`server.name`).
             "name": identity.name,

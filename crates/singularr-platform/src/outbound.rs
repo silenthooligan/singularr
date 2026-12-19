@@ -14,6 +14,10 @@
 //!   and 502 to 504 pause an integration's calls once they repeat. Each call counts once, on its
 //!   final outcome. One trial call then ends the pause or starts another. A trial its caller
 //!   drops lets the next call be the trial. An answer is read up to the profile's size.
+//! - Each kind of call (`CallKind`, chosen by its caller) keeps its own pause: ratings reads that
+//!   fail pause the ratings reads, and the integration's other calls go on. What the service
+//!   says for its whole API stays the integration's: a `Retry-After` defers every kind, and the
+//!   rate and the calls at once are shared.
 //! - Redirects are never followed here; the caller decides, through this module again.
 //! - Every call is logged with method, host, path, status and duration. The query string is
 //!   not logged, and neither is the path of a target, which may be its secret.
@@ -29,11 +33,11 @@ pub use singularr_sdk::error::{
     ConnectorError, OutboundError, Refusal, TIMED_OUT, TOO_LARGE, UNREACHABLE, short_reason,
 };
 pub use singularr_sdk::http::{
-    Access, AccessSwitch, ActCall, Allowlist, Body, BodyRule, BodyTest, Breaker, Calls, Class,
-    Expect, GetCall, Grant, HostRule, HttpProfile, Method, OutRequest, OutResponse, PLEX_PIN_PATH,
-    PLEX_SIGN_OUT_PATH, PLEX_TV_HOST, Part, QueryRule, QueryValue, Rate, ReadCall, Retry,
-    SendCheck, TARGET_ADDRESS, TMDB_HOST, TVDB_HOST, TVMAZE_HOST, Target, Targets, Transport,
-    multipart, retry_after,
+    Access, AccessSwitch, ActCall, Allowlist, Body, BodyRule, BodyTest, Breaker, CallKind, Calls,
+    Class, Expect, GetCall, Grant, HostRule, HttpProfile, Method, OutRequest, OutResponse,
+    PLEX_PIN_PATH, PLEX_SIGN_OUT_PATH, PLEX_TV_HOST, Part, QueryRule, QueryValue, Rate, ReadCall,
+    Retry, SendCheck, TARGET_ADDRESS, TMDB_HOST, TVDB_HOST, TVMAZE_HOST, Target, Targets,
+    Transport, multipart, retry_after,
 };
 /// The recorded transport of the SDK's test kit, at its old path.
 pub use singularr_sdk::testkit as recorded;
@@ -359,8 +363,9 @@ pub trait DispatchAdmission: Send + Sync {
     async fn acquire(&self) -> Option<Box<dyn Send>>;
 }
 
-/// What one integration's profile keeps between calls: the calls at once, the next turn and the
-/// breaker. The next turn is the rate's or the end of a `Retry-After`.
+/// What one integration's profile keeps between calls: the calls at once, the next turn and a
+/// breaker for each kind of call. The next turn is the rate's or the end of a `Retry-After`, for
+/// every kind.
 struct Guard {
     /// The label the integration is called under: what a pause names.
     label: String,
@@ -371,11 +376,18 @@ struct Guard {
 
 #[derive(Default)]
 struct GuardState {
-    /// No call starts before then.
+    /// No call starts before then, whatever its kind.
     next: Option<Instant>,
-    /// Calls that failed in a row.
+    /// The breaker of each kind of call, made at its first call.
+    kinds: HashMap<CallKind, Breaking>,
+}
+
+/// The breaker of one kind of call of an integration.
+#[derive(Default)]
+struct Breaking {
+    /// Calls of the kind that failed in a row.
     failures: u16,
-    /// Calls pause until then.
+    /// Calls of the kind pause until then.
     open_until: Option<Instant>,
     /// The trial call after a pause is on its way.
     trial: bool,
@@ -395,18 +407,26 @@ enum Count {
     Neither,
 }
 
-/// The trial call after a pause while it is on its way. Dropped before it is settled (its
-/// caller gave up), it lets the next call be the trial.
+/// The trial call after a pause of its kind while it is on its way. Dropped before it is settled
+/// (its caller gave up), it lets the next call of the kind be the trial.
 struct Trial<'a> {
     guard: &'a Guard,
+    kind: CallKind,
     settled: bool,
 }
 
 impl Drop for Trial<'_> {
     fn drop(&mut self) {
         if !self.settled {
-            self.guard.state().trial = false;
+            self.guard.state().kind(self.kind).trial = false;
         }
+    }
+}
+
+impl GuardState {
+    /// The breaker of this kind of call.
+    fn kind(&mut self, kind: CallKind) -> &mut Breaking {
+        self.kinds.entry(kind).or_default()
     }
 }
 
@@ -436,15 +456,17 @@ impl Guard {
         start.saturating_duration_since(now)
     }
 
-    /// Whether a call may go: `Some` for the trial after a pause. A pause refuses it with the
-    /// time it has left.
-    fn admit(&self) -> Result<Option<Trial<'_>>, OutboundError> {
-        let mut s = self.state();
+    /// Whether a call of this kind may go: `Some` for the trial after a pause. A pause of its kind
+    /// refuses it with the time it has left. A pause of another kind does not.
+    fn admit(&self, kind: CallKind) -> Result<Option<Trial<'_>>, OutboundError> {
+        let mut state = self.state();
+        let s = state.kind(kind);
         let now = Instant::now();
         let paused = |left: Duration, cause: &Option<String>| {
-            tracing::warn!(target: "singularr::outbound", integration = %self.label, "paused after repeated failures");
+            tracing::warn!(target: "singularr::outbound", integration = %self.label, kind = ?kind, "paused after repeated failures");
             OutboundError::CircuitOpen {
                 integration: self.label.clone(),
+                kind,
                 seconds: left.as_secs().max(1),
                 cause: cause.clone().unwrap_or_else(|| "no answer".to_string()),
             }
@@ -456,6 +478,7 @@ impl Guard {
                 s.trial = true;
                 Ok(Some(Trial {
                     guard: self,
+                    kind,
                     settled: false,
                 }))
             }
@@ -470,14 +493,22 @@ impl Guard {
         s.next = Some(s.next.map_or(until, |t| t.max(until)));
     }
 
-    /// What a call's final outcome does: a failure counts toward a pause (a trial's starts one
-    /// at once). An answer ends the count and the pause. Neither leaves them as they are.
-    fn settle(&self, count: Count, cause: Option<String>, trial: Option<Trial<'_>>) {
+    /// What a call's final outcome does to the breaker of its kind: a failure counts toward a
+    /// pause (a trial's starts one at once). An answer ends the count and the pause. Neither
+    /// leaves them as they are. The other kinds' breakers stay as they are.
+    fn settle(
+        &self,
+        kind: CallKind,
+        count: Count,
+        cause: Option<String>,
+        trial: Option<Trial<'_>>,
+    ) {
         let was_trial = trial.is_some();
         if let Some(mut trial) = trial {
             trial.settled = true;
         }
-        let mut s = self.state();
+        let mut state = self.state();
+        let s = state.kind(kind);
         if was_trial {
             s.trial = false;
         }
@@ -840,7 +871,7 @@ impl Outbound {
         // callers have their own attempts.
         let breaks = checked.class != Class::Own;
         self.wait(guard.turn()).await;
-        let trial = if breaks { guard.admit()? } else { None };
+        let trial = if breaks { guard.admit(req.kind)? } else { None };
         // A read is sent again after a failure. A trial, a long call, an act and a call of
         // Singularr's own go once.
         let again =
@@ -884,7 +915,7 @@ impl Outbound {
                 continue;
             }
             if breaks {
-                guard.settle(count, cause, trial);
+                guard.settle(req.kind, count, cause, trial);
             }
             return result;
         }
@@ -904,7 +935,7 @@ impl Outbound {
         let guard = self.guard(&checked.waits);
         let breaks = checked.class != Class::Own;
         self.wait(guard.turn()).await;
-        let trial = if breaks { guard.admit()? } else { None };
+        let trial = if breaks { guard.admit(req.kind)? } else { None };
         let permit = guard.permits.acquire().await.ok();
         // The waits are over: what they may have changed is read again.
         let checked = self.admit(&req, None)?;
@@ -927,7 +958,7 @@ impl Outbound {
             guard.defer(wait);
         }
         if breaks {
-            guard.settle(count, cause, trial);
+            guard.settle(req.kind, count, cause, trial);
         }
         result
     }
@@ -944,7 +975,7 @@ impl Outbound {
         let guard = self.guard(&checked.waits);
         let breaks = checked.class != Class::Own;
         self.wait(guard.turn()).await;
-        let trial = if breaks { guard.admit()? } else { None };
+        let trial = if breaks { guard.admit(req.kind)? } else { None };
         let permit = guard.permits.acquire().await.ok();
         let result = self
             .dispatch(&req, &checked, Sink::Into(sink), usize::MAX, 0)
@@ -956,7 +987,7 @@ impl Outbound {
             guard.defer(wait);
         }
         if breaks {
-            guard.settle(count, cause, trial);
+            guard.settle(req.kind, count, cause, trial);
         }
         result
     }
@@ -1977,6 +2008,170 @@ mod tests {
             out.send(tag()).await,
             Err(OutboundError::CircuitOpen { .. })
         ));
+    }
+
+    const SEERR: &str = "http://192.0.2.62:5055/api/v1";
+
+    /// A request site whose calls pause after five failures, for a minute.
+    fn seerr() -> Allowlist {
+        let mut allow = Allowlist::default();
+        allow
+            .allow_engine("seerr", "http://192.0.2.62:5055", &[])
+            .unwrap();
+        allow.set_profile(
+            "seerr",
+            HttpProfile {
+                breaker: Breaker {
+                    failures: 5,
+                    open_for: Duration::from_secs(60),
+                },
+                ..quick(1)
+            },
+        );
+        allow
+    }
+
+    /// A ratings read as the Seerr adapter sends it: once, with a limit of its own, of its kind.
+    fn rating(tmdb: u32) -> OutRequest {
+        OutRequest::get(format!("{SEERR}/movie/{tmdb}/ratingscombined"))
+            .timeout(Duration::from_secs(3))
+            .kind(CallKind::Ratings)
+    }
+
+    fn request_page() -> OutRequest {
+        OutRequest::get(format!("{SEERR}/request?take=100&skip=0"))
+    }
+
+    fn account_page() -> OutRequest {
+        OutRequest::get(format!("{SEERR}/user?take=100&skip=0"))
+    }
+
+    /// GitHub #151: ratings reads that fail past the limit pause the ratings reads, and the
+    /// pause says so. The request and account reads of the same site are still sent and
+    /// answered, and an answer of theirs ends no pause of the ratings reads.
+    #[tokio::test]
+    async fn failing_ratings_reads_pause_the_ratings_reads_alone() {
+        let recorded = Recorded::new();
+        recorded.answer(Method::Get, "/ratingscombined", 503, "busy");
+        recorded.answer(Method::Get, "/api/v1/request", 200, r#"{"results":[]}"#);
+        recorded.answer(Method::Get, "/api/v1/user", 200, r#"{"results":[]}"#);
+        let out = Outbound::with_transport(seerr(), recorded.clone());
+        for tmdb in 1..=5 {
+            assert_eq!(out.send(rating(tmdb)).await.unwrap().status, 503);
+        }
+        let paused = out.send(rating(6)).await.unwrap_err();
+        assert!(
+            matches!(paused, OutboundError::CircuitOpen { .. }),
+            "{paused:?}"
+        );
+        let said = paused.to_string();
+        assert!(
+            said.starts_with("seerr ratings reads are paused for ")
+                && said.ends_with(" s after repeated failures: 192.0.2.62 answered 503"),
+            "{said}"
+        );
+        assert_eq!(recorded.urls_seen().len(), 5, "the sixth was not sent");
+
+        let requests = out.send(request_page()).await;
+        assert_eq!(
+            requests.map(|r| r.status),
+            Ok(200),
+            "the request read is sent"
+        );
+        let accounts = out.send(account_page()).await;
+        assert_eq!(
+            accounts.map(|r| r.status),
+            Ok(200),
+            "the account read is sent"
+        );
+        assert_eq!(recorded.urls_seen().len(), 7);
+        let still = out.send(rating(7)).await.unwrap_err();
+        assert!(
+            still.to_string().starts_with("seerr ratings reads are"),
+            "{still}"
+        );
+        assert_eq!(recorded.urls_seen().len(), 7);
+    }
+
+    /// The other way round: request reads that fail past the limit pause the site's calls, and
+    /// the ratings reads go on.
+    #[tokio::test]
+    async fn failing_request_reads_leave_the_ratings_reads_going() {
+        let recorded = Recorded::new();
+        recorded.answer(Method::Get, "/api/v1/request", 504, "");
+        recorded.answer(Method::Get, "/ratingscombined", 200, "{}");
+        let out = Outbound::with_transport(seerr(), recorded.clone());
+        for _ in 0..5 {
+            assert_eq!(out.send(request_page()).await.unwrap().status, 504);
+        }
+        let paused = out.send(account_page()).await.unwrap_err();
+        assert!(
+            paused.to_string().starts_with("seerr is paused for "),
+            "{paused}"
+        );
+        assert_eq!(recorded.urls_seen().len(), 5);
+        assert_eq!(out.send(rating(1)).await.map(|r| r.status), Ok(200));
+        assert_eq!(recorded.urls_seen().len(), 6, "the ratings read was sent");
+    }
+
+    /// What the service says for its whole API reaches every kind, as before kinds had pauses of
+    /// their own: a `Retry-After` on a ratings read defers the request read, and one on a request
+    /// read defers the ratings read. A refused key is the service's answer to every call: each
+    /// kind is refused alike, and it pauses none of them (a 401 or 403 never counted toward a
+    /// pause: a client such as qBittorrent answers 403 when its session ends and is signed in
+    /// again).
+    #[tokio::test]
+    async fn a_retry_after_and_a_refused_key_reach_every_kind() {
+        let recorded = Recorded::new();
+        recorded.answer_once(
+            Method::Get,
+            "/ratingscombined",
+            429,
+            "",
+            &[("retry-after", "7")],
+        );
+        recorded.answer(Method::Get, "/api/v1/request", 200, r#"{"results":[]}"#);
+        let out = Outbound::with_transport(seerr(), recorded.clone());
+        assert_eq!(out.send(rating(1)).await.unwrap().status, 429);
+        assert!(out.turn_in("seerr") > Duration::from_secs(6));
+        assert_eq!(out.send(request_page()).await.unwrap().status, 200);
+        let waits = recorded.waits();
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert!(
+            waits[0] > Duration::from_secs(6) && waits[0] <= Duration::from_secs(7),
+            "the request read waited out the ratings read's Retry-After: {waits:?}"
+        );
+
+        let recorded = Recorded::new();
+        recorded.answer_once(
+            Method::Get,
+            "/api/v1/request",
+            429,
+            "",
+            &[("retry-after", "7")],
+        );
+        recorded.answer(Method::Get, "/ratingscombined", 200, "{}");
+        let out = Outbound::with_transport(seerr(), recorded.clone());
+        assert_eq!(out.send(request_page()).await.unwrap().status, 429);
+        assert_eq!(out.send(rating(1)).await.unwrap().status, 200);
+        let waits = recorded.waits();
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert!(
+            waits[0] > Duration::from_secs(6) && waits[0] <= Duration::from_secs(7),
+            "the ratings read waited out the request read's Retry-After: {waits:?}"
+        );
+
+        let refused = Recorded::new();
+        for path in ["/ratingscombined", "/api/v1/request", "/api/v1/user"] {
+            refused.answer(Method::Get, path, 401, "");
+        }
+        let out = Outbound::with_transport(seerr(), refused.clone());
+        for tmdb in 1..=6 {
+            assert_eq!(out.send(rating(tmdb)).await.map(|r| r.status), Ok(401));
+            assert_eq!(out.send(request_page()).await.map(|r| r.status), Ok(401));
+            assert_eq!(out.send(account_page()).await.map(|r| r.status), Ok(401));
+        }
+        assert_eq!(refused.urls_seen().len(), 18, "each was sent");
     }
 
     /// A command a service takes on GET is an act: refused while the access is `read`, sent

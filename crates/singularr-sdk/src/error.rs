@@ -1,5 +1,7 @@
 //! What the way out says of a call it refused, or of a call that got no usable answer.
 
+use crate::http::CallKind;
+
 /// What a transport says of a call that got no answer in time.
 pub const TIMED_OUT: &str = "timed out";
 const AUTHORITY_UNAVAILABLE: &str = "The current connection could not be verified before sending.";
@@ -44,17 +46,31 @@ pub enum OutboundError {
     },
     #[error("the answer could not be read: {0}")]
     Decode(String),
-    /// The integration's calls pause after repeated failures. Nothing was sent. The cause is
-    /// what the last failure said.
-    #[error("{integration} is paused for {seconds} s after repeated failures: {cause}")]
+    /// The integration's calls of this kind pause after repeated failures. Nothing was sent.
+    /// The cause is what the last failure said. A kind of its own is named after the
+    /// integration: `seerr ratings reads are paused for 60 s ...`; the calls without one name the
+    /// integration alone: `radarr is paused for 60 s ...`.
+    #[error(
+        "{} paused for {seconds} s after repeated failures: {cause}",
+        paused(.integration, .kind)
+    )]
     CircuitOpen {
         integration: String,
+        kind: CallKind,
         seconds: u64,
         cause: String,
     },
     /// The answer was larger than the profile allows. It was not read further.
     #[error("{host} sent an answer larger than {} MB", .limit >> 20)]
     TooLarge { host: String, limit: usize },
+}
+
+/// Who a pause holds: the integration, and the kind of its calls when it has words of its own.
+fn paused(integration: &str, kind: &CallKind) -> String {
+    match kind.words() {
+        Some(words) => format!("{integration} {words} are"),
+        None => format!("{integration} is"),
+    }
 }
 
 /// What a transport says of an answer it stopped reading at the profile's limit.
@@ -76,7 +92,8 @@ pub fn short_reason(error: &str) -> Option<&'static str> {
             .and_then(|(_, read)| short_reason(read));
         return Some(read.unwrap_or("Not sent"));
     }
-    let paused = text.contains(" is paused for ") && text.contains(" s after repeated failures");
+    let paused = (text.contains(" is paused for ") || text.contains(" are paused for "))
+        && text.contains(" s after repeated failures");
     let words = if text == AUTHORITY_UNAVAILABLE {
         "Connection unconfirmed"
     } else if paused {
@@ -367,8 +384,19 @@ mod tests {
             (
                 OutboundError::CircuitOpen {
                     integration: "radarr".into(),
+                    kind: CallKind::Other,
                     seconds: 30,
                     cause: transport(TIMED_OUT).to_string(),
+                }
+                .to_string(),
+                "Paused after failures",
+            ),
+            (
+                OutboundError::CircuitOpen {
+                    integration: "seerr".into(),
+                    kind: CallKind::Ratings,
+                    seconds: 30,
+                    cause: status(503).to_string(),
                 }
                 .to_string(),
                 "Paused after failures",

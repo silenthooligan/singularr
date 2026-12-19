@@ -123,6 +123,7 @@ const SERIES: i64 = 77;
 #[derive(Default)]
 struct FakeTdarr {
     docs: Mutex<BTreeMap<(String, String), Value>>,
+    flow_read_down: Mutex<bool>,
     calls: Mutex<Vec<(String, Value)>>,
     nodes: Mutex<Value>,
     /// The nodes cannot be read: the connection is refused.
@@ -464,6 +465,11 @@ impl Transport for FakeTdarr {
                             .collect(),
                     )
                     .to_string()),
+                    "getById"
+                        if collection == "FlowsJSONDB" && *self.flow_read_down.lock().unwrap() =>
+                    {
+                        Err("Flow unavailable".into())
+                    }
                     "getById" => ok(docs
                         .get(&(collection, id))
                         .map(Value::to_string)
@@ -1159,6 +1165,19 @@ async fn a_run_goes_from_process_to_its_hand_back_with_every_step_s_evidence() {
     );
     assert_eq!(steps[0].tdarr_job.as_deref(), Some("JOB1"));
 
+    // Editing a worker graph changes the next delivery only. This worker already
+    // owns its file and the evidence stays on the plan it started with.
+    let (doc_key, applied) = {
+        let mut docs = fake.docs.lock().unwrap();
+        let (key, graph) = docs
+            .iter_mut()
+            .find(|((_, id), _)| id == "singularr-convert-hevc")
+            .unwrap();
+        let applied = graph.clone();
+        graph["flowPlugins"][0]["fpEnabled"] = json!(false);
+        (key.clone(), applied)
+    };
+    assert!(frame["steps_hash"].is_string());
     // Every step's evidence and an ok result, Tdarr reads it not required: handing back.
     for (i, kind) in ["video", "audio", "join", "verify", "result"]
         .iter()
@@ -1182,6 +1201,15 @@ async fn a_run_goes_from_process_to_its_hand_back_with_every_step_s_evidence() {
     let run = store::one(&st.pool, &id).await.unwrap().unwrap();
     assert_eq!(run.state, "handing_back", "{:?}", run.detail);
     assert_eq!(run.output_size, Some(output_size));
+    let finished = store::papers(&st.pool, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap();
+    assert_eq!(finished["frame"]["steps_hash"], frame["steps_hash"]);
+    assert_eq!(fake.paths("scan"), std::slice::from_ref(&queue_path));
+    fake.docs.lock().unwrap().insert(doc_key, applied);
     let (status, detail) = call(&app, "GET", &format!("/api/v1/processing/runs/{id}"), None).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     let shown = detail["controller"]["steps"].as_array().unwrap();
@@ -3219,6 +3247,7 @@ async fn inserted_run(
                 library: &library,
                 run_folder: &folder,
                 queue_path: &queue_path,
+                variant: None,
             },
         )
         .await
@@ -5362,6 +5391,127 @@ async fn applied(
     acts.stop().await;
     let deps = deps_of(&st, place);
     (fake, st, app, deps)
+}
+
+#[tokio::test]
+async fn a_changed_flow_holds_the_staged_run_until_the_same_graph_is_back() {
+    let Some(t) = TestDb::new("changed_flow").await else {
+        return;
+    };
+    let place = Place::new("changed-flow");
+    let (fake, st, app, deps) = applied(&t, &place, None, "convert-hevc", true).await;
+    let start =
+        json!({"title": "movie-603", "file": NAME, "flow": "convert-hevc", "service": "tdarr"});
+    let (status, started) = call(&app, "POST", "/api/v1/processing/runs", Some(start)).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["run"]["id"].as_str().unwrap();
+    let worker = st.engines.processor("tdarr").unwrap().clone();
+    let (key, original) = {
+        let docs = fake.docs.lock().unwrap();
+        let (key, doc) = docs
+            .iter()
+            .find(|((_, id), _)| id == "singularr-convert-hevc")
+            .unwrap();
+        (key.clone(), doc.clone())
+    };
+    let mut edit = original.clone();
+    edit["flowPlugins"][0]["fpEnabled"] = json!(false);
+    let put = |doc: &Value| {
+        fake.docs.lock().unwrap().insert(key.clone(), doc.clone());
+    };
+
+    // Changed before staging. The next pass must not queue another attempt while held.
+    put(&edit);
+    for _ in 0..2 {
+        runs::pass(&deps, &worker).await.unwrap();
+        let held = store::one(&st.pool, id).await.unwrap().unwrap();
+        assert_eq!(held.state, "staged");
+        assert_eq!(held.detail.as_deref(), Some("Changed in Tdarr"));
+        assert!(held.act_id.is_none());
+    }
+    let (status, detail) = call(&app, "GET", &format!("/api/v1/processing/runs/{id}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["detail"], "Changed in Tdarr");
+    assert_eq!(detail["controller"]["run"]["flow"], "convert-hevc");
+
+    // The original graph is back but the library now points at a different owned flow.
+    // Rechecking cannot issue a new act or take the only available worker slot.
+    put(&original);
+    let staged = store::one(&st.pool, id).await.unwrap().unwrap();
+    let library = staged.library.as_deref().unwrap();
+    let (lib_key, lib) = {
+        let docs = fake.docs.lock().unwrap();
+        let (k, doc) = docs.iter().find(|((_, id), _)| id == library).unwrap();
+        (k.clone(), doc.clone())
+    };
+    let mut remapped = lib.clone();
+    remapped["flowId"] = json!("singularr-other");
+    fake.docs.lock().unwrap().insert(lib_key.clone(), remapped);
+    let mut limits = runs::QueueSettings::of(&deps.settings);
+    limits.all = 1;
+    for _ in 0..2 {
+        runs::pass(&deps, &worker).await.unwrap();
+        let held = store::one(&st.pool, id).await.unwrap().unwrap();
+        assert_eq!(held.detail.as_deref(), Some("Changed in Tdarr"));
+        assert!(held.act_id.is_none());
+        let mut other = held.clone();
+        other.id = "tdarr:other".into();
+        other.flow = "singularr-other".into();
+        other.state = "queued".into();
+        other.detail = None;
+        assert_eq!(runs::admit(&[held, other], &limits, 1), ["tdarr:other"]);
+    }
+    fake.docs.lock().unwrap().insert(lib_key, lib);
+
+    // Changed after the pass but before delivery. Never scan the file with the edited graph.
+    put(&original);
+    runs::pass(&deps, &worker).await.unwrap();
+    let ready = store::one(&st.pool, id).await.unwrap().unwrap();
+    put(&edit);
+    st.outbox().send(ready.act_id.unwrap()).await.unwrap();
+    let held = store::one(&st.pool, id).await.unwrap().unwrap();
+    assert_eq!(held.state, "staged");
+    assert_eq!(held.detail.as_deref(), Some("Changed in Tdarr"));
+    assert!(held.act_id.is_none());
+    assert!(fake.paths("scan").is_empty());
+
+    // A failed read, before or during delivery, must never be taken for a successful check.
+    put(&original);
+    runs::pass(&deps, &worker).await.unwrap();
+    let pending = store::one(&st.pool, id).await.unwrap().unwrap();
+    *fake.flow_read_down.lock().unwrap() = true;
+    st.outbox().send(pending.act_id.unwrap()).await.unwrap();
+    for _ in 0..2 {
+        let held = store::one(&st.pool, id).await.unwrap().unwrap();
+        assert_eq!(held.state, "staged");
+        assert_eq!(
+            held.detail.as_deref(),
+            Some("Could not check the flow in Tdarr")
+        );
+        assert!(held.act_id.is_none());
+        runs::pass(&deps, &worker).await.unwrap();
+    }
+    assert!(fake.paths("scan").is_empty());
+    *fake.flow_read_down.lock().unwrap() = false;
+
+    // Missing is held too. Restoring the original lets the existing run proceed exactly once.
+    fake.docs.lock().unwrap().remove(&key);
+    runs::pass(&deps, &worker).await.unwrap();
+    assert!(
+        store::one(&st.pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .act_id
+            .is_none()
+    );
+    put(&original);
+    runs::pass(&deps, &worker).await.unwrap();
+    let ready = store::one(&st.pool, id).await.unwrap().unwrap();
+    assert!(ready.detail.is_none());
+    st.outbox().send(ready.act_id.unwrap()).await.unwrap();
+    assert_eq!(fake.paths("scan"), [ready.queue_path.unwrap()]);
+    t.drop_db().await;
 }
 
 /// A run of Convert to HEVC started and staged, its enqueue sent, Tdarr writing the file's record

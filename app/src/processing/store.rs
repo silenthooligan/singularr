@@ -1247,14 +1247,26 @@ pub struct FlowApply {
     /// Why it failed: `{act, label, reason}`, the act left out when another change of one of
     /// its libraries held it.
     pub failure: Option<serde_json::Value>,
+    /// The Tdarr version the native form wrote against; `None` for the other forms.
+    pub tdarr_version: Option<String>,
+    /// The plugin versions the native form wrote, by plugin: `{}` for the other forms.
+    pub plugins: serde_json::Value,
+    /// The flows of the other variants, in order: `[]` for a flow of one.
+    pub more_flows: serde_json::Value,
 }
 
-const APPLY_COLUMNS: &str = "id, key, version, integration, flow, libraries, hash, act_id,
-        applied_at, applied_by, kind, state, acts, confirmed, removed, settled_at, failure";
+/// Every column `FlowApply` decodes: each read and each `RETURNING` of an apply names them all.
+macro_rules! apply_columns {
+    () => {
+        "id, key, version, integration, flow, libraries, hash, act_id,
+        applied_at, applied_by, kind, state, acts, confirmed, removed, settled_at, failure,
+        tdarr_version, plugins, more_flows"
+    };
+}
 
-const APPLY: &str = "SELECT id, key, version, integration, flow, libraries, hash, act_id,
-        applied_at, applied_by, kind, state, acts, confirmed, removed, settled_at, failure
-     FROM processing_flow_applies";
+const APPLY_COLUMNS: &str = apply_columns!();
+
+const APPLY: &str = concat!("SELECT ", apply_columns!(), " FROM processing_flow_applies");
 
 /// The last apply of each flow that went through.
 pub async fn last_applies(pool: &PgPool) -> Result<Vec<FlowApply>, sqlx::Error> {
@@ -1275,20 +1287,81 @@ pub async fn lock_flow(conn: &mut PgConnection, key: &str) -> Result<(), sqlx::E
     Ok(())
 }
 
-pub async fn open_stock_run(
+/// Under the flow lock, reject a second confirmation, a newer edit, a pending
+/// write or a run still pinned to the old settings. No version is written on refusal.
+pub async fn can_adopt(
+    conn: &mut PgConnection,
+    key: &str,
+    version: i32,
+    apply: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM processing_flows WHERE key=$1 AND removed_at IS NULL AND current_version=$2)
+            AND EXISTS (SELECT 1 FROM processing_flow_applies WHERE key=$1 AND id=$3 AND version=$2 AND state='applied')
+            AND NOT EXISTS (SELECT 1 FROM processing_flow_applies WHERE key=$1 AND (id>$3 OR state='pending'))
+            AND NOT EXISTS (SELECT 1 FROM processing_runs WHERE controller AND flow_key=$1 AND state=ANY($4))"
+    ).bind(key).bind(version).bind(apply).bind(open_states()).fetch_one(conn).await
+}
+
+/// An open check always prevents a new Apply. Only the exact version and documents a
+/// never-sent check is waiting for can be restored while it remains staged.
+#[derive(sqlx::FromRow)]
+pub struct StockUse {
+    pub open: bool,
+    pub blocks_restore: bool,
+}
+
+pub async fn stock_use(
     conn: &mut PgConnection,
     key: &str,
     service: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM processing_runs WHERE controller AND flow_key=$1
-        AND integration=$2 AND state=ANY($3) AND plan #>> '{output,to}'='check_only')",
+    target: Option<(i32, &str)>,
+) -> Result<StockUse, sqlx::Error> {
+    let (version, hash) = target.unzip();
+    sqlx::query_as(
+        "WITH last_applied AS (
+            SELECT version, hash, integration, flow FROM processing_flow_applies
+            WHERE key=$1 AND state='applied' ORDER BY applied_at DESC, id DESC LIMIT 1
+         )
+         SELECT count(*) > 0 AS open, count(*) FILTER (WHERE (
+            r.state='staged' AND r.detail=$4 AND r.act_id IS NULL
+            AND r.handed_at IS NULL AND r.seen_in_tdarr_at IS NULL
+            AND NOT r.record_first AND r.cancel_asked_at IS NULL
+            AND EXISTS (
+                SELECT 1 FROM last_applied a
+                JOIN processing_flow_versions v ON v.key=$1 AND v.version=a.version
+                WHERE a.integration=$2 AND a.version=$5 AND a.hash=$6
+                AND a.flow->>'_id'=r.flow
+                AND EXISTS (SELECT 1 FROM processing_flow_versions saved
+                            WHERE saved.key=$1 AND saved.version=r.flow_version
+                              AND saved.steps_hash=v.steps_hash)
+                AND v.steps_hash=r.plan #>> '{frame,steps_hash}'
+            )
+         ) IS NOT TRUE) > 0 AS blocks_restore
+         FROM processing_runs r WHERE r.controller AND r.flow_key=$1
+         AND r.integration=$2 AND r.state=ANY($3) AND r.plan #>> '{output,to}'='check_only'",
     )
     .bind(key)
     .bind(service)
     .bind(open_states())
+    .bind(super::controller::CHANGED)
+    .bind(version)
+    .bind(hash)
     .fetch_one(conn)
     .await
+}
+
+/// Saved settings for a run that names a different version from the last apply.
+pub async fn version_body(
+    pool: &PgPool,
+    key: &str,
+    version: i32,
+) -> Result<Option<serde_json::Value>, sqlx::Error> {
+    sqlx::query_scalar("SELECT body FROM processing_flow_versions WHERE key=$1 AND version=$2")
+        .bind(key)
+        .bind(version)
+        .fetch_optional(pool)
+        .await
 }
 
 /// The native graph pinned by a run. Other runs have their own toolkit evidence.
@@ -1432,14 +1505,18 @@ pub struct NewApply<'a> {
     /// `apply` or `restore`.
     pub kind: &'a str,
     pub removed: &'a [String],
+    pub tdarr_version: Option<&'a str>,
+    pub plugins: &'a serde_json::Value,
+    pub more_flows: &'a serde_json::Value,
 }
 
 /// Write an apply as `pending`, in the transaction that enqueues its acts. Answers its id.
 pub async fn insert_apply(conn: &mut PgConnection, a: &NewApply<'_>) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "INSERT INTO processing_flow_applies
-             (key, version, integration, flow, libraries, hash, applied_by, kind, state, removed)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9)
+             (key, version, integration, flow, libraries, hash, applied_by, kind, state, removed,
+              tdarr_version, plugins, more_flows)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10, $11, $12)
          RETURNING id",
     )
     .bind(a.key)
@@ -1451,6 +1528,9 @@ pub async fn insert_apply(conn: &mut PgConnection, a: &NewApply<'_>) -> Result<i
     .bind(a.by)
     .bind(a.kind)
     .bind(a.removed)
+    .bind(a.tdarr_version)
+    .bind(Json(a.plugins))
+    .bind(Json(a.more_flows))
     .fetch_one(conn)
     .await
 }
@@ -1565,6 +1645,8 @@ pub struct NewControllerRun<'a> {
     pub library: &'a str,
     pub run_folder: &'a str,
     pub queue_path: &'a str,
+    /// The variant whose flow and library the run is enqueued in (S3 of #254).
+    pub variant: Option<&'a str>,
 }
 
 /// Store a run queued. `false` when an open run of the controller's holds the source already
@@ -1579,9 +1661,9 @@ pub async fn insert_controller_run(
                                       source_size, raw, title_id, season_number,
                                       episode_number, controller, flow_key, flow_version,
                                       class, plan, chosen, run_folder, root, library,
-                                      requested_by, flow_name)
+                                      requested_by, flow_name, variant)
          VALUES ($1, $2, $3, $4, $6, 'queued', now(), now(), $5, $7, $8, '{}', $9, $10, $11,
-                 true, $12, $13, $6, $14, $15, $16, $17, $18, $19, $20)
+                 true, $12, $13, $6, $14, $15, $16, $17, $18, $19, $20, $21)
          ON CONFLICT DO NOTHING
          RETURNING id",
     )
@@ -1605,6 +1687,7 @@ pub async fn insert_controller_run(
     .bind(r.library)
     .bind(r.requested_by)
     .bind(r.flow_name)
+    .bind(r.variant)
     .fetch_optional(conn)
     .await?;
     Ok(stored.is_some())
@@ -1943,6 +2026,27 @@ pub async fn hand_back_again(
         r.failed_step = None;
         r
     }))
+}
+
+/// Refresh an unsent run after a worker read. A cancel, handoff or newer read wins.
+pub(super) async fn flow_hold_detail(
+    pool: &PgPool,
+    run: &Run,
+    why: &str,
+) -> Result<(), sqlx::Error> {
+    if run.detail.as_deref() != Some(why) {
+        sqlx::query(
+            "UPDATE processing_runs SET detail = $3, updated_at = now()
+             WHERE id = $1 AND controller AND state = 'staged' AND act_id IS NULL
+               AND cancel_asked_at IS NULL AND detail IS NOT DISTINCT FROM $2",
+        )
+        .bind(&run.id)
+        .bind(run.detail.as_deref())
+        .bind(why)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 /// A controller run moved from one of `from` to `to`, with why when it says. A closed state ends

@@ -118,6 +118,14 @@ pub const GATES: &[Gate] = &[
         Does::Change("indexers"),
     ),
     gate_of("get", "/titles/{id}/native-releases", ACQUIRE, Does::Read),
+    // Failed downloads of Native grabs: the list is acquire's read; Allow again is the grab's.
+    gate_of("get", "/titles/{id}/failed-releases", ACQUIRE, Does::Read),
+    gate_of(
+        "post",
+        "/titles/{id}/failed-releases/{failure}/allow",
+        ACQUIRE,
+        Does::Act(&["grab"]),
+    ),
     gate_of("get", "/titles/{id}/releases", ACQUIRE, Does::Read),
     gate_of("post", "/titles/{id}/grab", ACQUIRE, Does::Act(&["grab"])),
     gate_of(
@@ -290,6 +298,12 @@ pub const GATES: &[Gate] = &[
     gate_of(
         "delete",
         "/processing/flows/{key}",
+        PROCESSING,
+        Does::Change("flows"),
+    ),
+    gate_of(
+        "post",
+        "/processing/flows/{key}/adopt",
         PROCESSING,
         Does::Change("flows"),
     ),
@@ -552,6 +566,9 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("delete", "/account/second-factor"),
     ("post", "/account/second-factor/confirm"),
     ("post", "/account/recovery-codes"),
+    // The hold after a restore: its view and its resume.
+    ("get", "/hold"),
+    ("post", "/hold/resume"),
 ];
 
 /// The steps that start the owner's session (`singularr_platform::signin`): before any caller,
@@ -764,6 +781,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Installation setup"
         } else if path == "/signout" || path.starts_with("/account") {
             "The owner's account"
+        } else if path.starts_with("/hold") {
+            "The hold after a restore and its resume"
         } else {
             "API keys"
         });
@@ -833,6 +852,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     }
     if path == "/setup" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner controls installation setup.".to_string();
+    }
+    if path.starts_with("/hold") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. While held, every key is refused (409).".to_string();
     }
     if OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. A key never makes, widens or revokes a key."

@@ -17,8 +17,8 @@
 //!   plan ([`super::verify`]).
 
 use super::{
-    After, Condition, FileFacts, Flow, Height, ImportMode, Kind, Step, StepKind, Then, To,
-    check_step,
+    After, Codec, Condition, DolbyVision, FileFacts, Flow, Height, ImportMode, Installation, Kind,
+    Step, StepKind, Then, To, Video, check_step, native,
 };
 use crate::policy::EvalContext;
 use crate::release::ParsedRelease;
@@ -75,6 +75,8 @@ pub struct Facts {
     /// As the file's extension writes it: `mkv`.
     pub container: Option<String>,
     pub audio_languages: Vec<String>,
+    /// An audio track has no language tag, or the tag `und`.
+    pub audio_untagged: bool,
     pub default_audio_language: Option<String>,
     /// Movie or episode, as its manager holds it. `None` for a file no manager tracks.
     pub kind: Option<Kind>,
@@ -131,6 +133,9 @@ pub struct PlannedStep {
     pub settings: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
+    /// What the step will not make for this file, and why, where its settings say it would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// One check of the flow and what the plan found for the file.
@@ -204,6 +209,25 @@ pub struct Plan {
     pub checks: Vec<PlannedCheck>,
     pub steps: Vec<PlannedStep>,
     pub output: PlannedOutput,
+    /// The variant the file's settings make, when the native form makes the flow in more than
+    /// one (`native::variants`): the Tdarr flow and library the run is enqueued in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    /// The flow as applied is of the native form: the run goes to its variant's flow and
+    /// library, under a queue file the graph's output never replaces. The plan alone never
+    /// sets it: the caller that read the apply does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
+}
+
+impl Plan {
+    /// The video step's settings as resolved for the file, when the flow has one.
+    pub fn video(&self) -> Option<Video> {
+        self.steps
+            .iter()
+            .find(|s| s.kind == StepKind::Video)
+            .and_then(|s| serde_json::from_value(s.settings.clone()).ok())
+    }
 }
 
 /// Why a plan cannot be made.
@@ -212,6 +236,76 @@ pub enum PlanError {
     /// A setting a person chose does not read as the step's.
     #[error("{0}")]
     Chosen(String),
+    /// The flow `key` as stored fails the checks a save holds it to: a version saved before
+    /// them, with a free-text preset or a language outside the list. Nothing of it reaches
+    /// `run.json` or a plugin input. The text names the flow and its setting and says how to put
+    /// it right.
+    #[error("{why}")]
+    Stored { key: String, why: String },
+}
+
+/// Hold a stored flow to the checks of its fields at save before any of it is planned, staged
+/// or compiled: a flow saved before them may hold a free-text preset or a language outside the
+/// list. Its installation's own refusals are Apply's; these are the fields' alone. The error
+/// names the flow's own setting and the remedy.
+pub fn check_stored(flow: &Flow) -> Result<(), PlanError> {
+    let at = Installation {
+        toolkit: true,
+        roots: &[],
+        folder_libraries: &[],
+    };
+    flow.check_fields(&at).map_err(|e| {
+        let field = e.spot().and_then(|s| s.field);
+        let name = &flow.name;
+        PlanError::Stored {
+            key: flow.key.clone(),
+            why: match field {
+                Some(field) => format!(
+                    "The flow {name}'s setting `{field}` is refused: {e} Edit the flow and save it again."
+                ),
+                None => format!("The flow {name} is refused: {e} Edit the flow and save it again."),
+            },
+        }
+    })
+}
+
+/// Why a file with Dolby Vision stops in a native run whose video is encoded with no Dolby Vision
+/// setting, or `stop`.
+pub const NATIVE_DOLBY_VISION: &str = "The file has Dolby Vision, and the flow's video setting stops it: Tdarr's encoder would make the video without it";
+
+/// The plan of a run of a flow applied in the native form (S3 of #254). Tdarr's plugins make its
+/// steps with fixed inputs, so what a toolkit node decides by the file is the plan's here:
+/// - a file with a Dolby Vision profile stops where an encoding video step's `dolby_vision` is
+///   `stop` or unset;
+/// - Tdarr's Ensure audio stream makes a compatibility track from English audio, else from
+///   untagged audio, else makes none: for a file with neither the audio step says so.
+pub fn hold_native(plan: &mut Plan, facts: &Facts) {
+    plan.native = true;
+    if plan.outcome == RUN
+        && let Some(profile) = facts.dolby_vision_profile
+        && let Some(v) = plan.video()
+        && v.codec.is_some_and(|c| c != Codec::Copy)
+        && matches!(v.dolby_vision, None | Some(DolbyVision::Stop))
+    {
+        plan.outcome = STOP.to_string();
+        plan.reason = Some(format!("{NATIVE_DOLBY_VISION} (profile {profile})."));
+    }
+    // As Ensure audio stream matches: a language tag holding `en`, case aside.
+    let english = facts
+        .audio_languages
+        .iter()
+        .any(|l| l.to_ascii_lowercase().contains("en"));
+    if facts.audio_languages.is_empty() || english || facts.audio_untagged {
+        return;
+    }
+    for step in plan.steps.iter_mut().filter(|s| s.kind == StepKind::Audio) {
+        if step.settings.get("compat").is_some_and(|c| !c.is_null()) {
+            step.note = Some(format!(
+                "No compatibility track will be added: Tdarr makes it from English or untagged audio, and this file's audio is {}.",
+                facts.audio_languages.join(", ")
+            ));
+        }
+    }
 }
 
 /// The settings a person may choose for one run, by step kind, laid over the flow's: the audio
@@ -385,6 +479,7 @@ fn lay_chosen(step: &Step, over: &Map<String, Value>, n: usize) -> Result<Step, 
 /// The plan of one file through one flow. `chosen` holds the settings a person chose, by step
 /// kind ([`CHOOSABLE`]); the checks and every `grainy_when` are evaluated against `facts`.
 pub fn plan(flow: &Flow, facts: &Facts, chosen: &Chosen) -> Result<Plan, PlanError> {
+    check_stored(flow)?;
     for kind in chosen.keys() {
         if !CHOOSABLE.contains(&kind.as_str()) {
             return Err(PlanError::Chosen(format!(
@@ -407,6 +502,7 @@ pub fn plan(flow: &Flow, facts: &Facts, chosen: &Chosen) -> Result<Plan, PlanErr
                 kind: rs.kind,
                 settings: Value::Object(Map::new()),
                 verdict: None,
+                note: None,
             });
             continue;
         };
@@ -495,6 +591,7 @@ pub fn plan(flow: &Flow, facts: &Facts, chosen: &Chosen) -> Result<Plan, PlanErr
             kind: rs.kind,
             settings: settings_of(&step),
             verdict,
+            note: None,
         });
     }
     let applies = (!flow.applies.is_empty()).then(|| {
@@ -510,7 +607,14 @@ pub fn plan(flow: &Flow, facts: &Facts, chosen: &Chosen) -> Result<Plan, PlanErr
         }
     });
     let o = &flow.output;
+    let video: Option<Video> = steps
+        .iter()
+        .find(|s| s.kind == StepKind::Video)
+        .and_then(|s| serde_json::from_value(s.settings.clone()).ok());
+    let variant = native::variant_of(flow, video.as_ref());
     Ok(Plan {
+        variant,
+        native: false,
         fits: applies.as_ref().is_none_or(|a| a.holds.is_some()),
         applies,
         outcome,

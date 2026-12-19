@@ -76,7 +76,7 @@ def check(browser, base, width):
     page.route("**/api/v1/**", api)
 
     # A page without a session goes to the sign-in, and comes back after.
-    state["view"] = {"password": True, "proxy": False, "account": False, "setup": True, "secondFactor": False}
+    state["view"] = {"password": True, "proxy": False, "account": False, "setup": True}
     page.goto(base + "/movies?sort=year")
     page.wait_for_url(re.compile(r"/signin\?next=%2Fmovies%3Fsort%3Dyear$"))
 
@@ -100,11 +100,13 @@ def check(browser, base, width):
     page.get_by_role("button", name="Create account").click()
     page.wait_for_url(re.compile(r"/setup$"), wait_until="commit")
 
-    # The returning owner, two-factor authentication on: one answer for any wrong part, a wait, then in.
-    state["view"] = {"password": True, "proxy": False, "account": True, "setup": False, "secondFactor": True}
+    # The returning owner: the sign-in read says nothing of two-factor authentication, so the code field is always
+    # there and optional. One answer for any wrong part, a wait, then in.
+    state["view"] = {"password": True, "proxy": False, "account": True, "setup": False}
     page.goto(base + "/signin?next=/title%3Fid%3Dmovie-3")
     expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
     expect(page.get_by_label("Code")).to_be_visible()
+    assert page.get_by_label("Code").get_attribute("required") is None, "the code field is required"
     layout()
     shoot(page, "signin", width)
     state["reply"]["signin"] = (401, {"code": "singularr.sign_in_refused", "detail": "Wrong email, password or code."}, None)
@@ -115,6 +117,13 @@ def check(browser, base, width):
     expect(page.get_by_role("alert")).to_have_text("Wrong email, password or code.")
     expect(page.get_by_label("Password")).to_have_value("")
     assert last_write()[2] == {"email": "owner@example.com", "password": "test password wrong", "code": "123456"}
+    # Without a code: none is sent, and the answer is the same.
+    page.get_by_label("Code").fill("")
+    page.get_by_label("Password").fill("test password wrong")
+    with page.expect_request(lambda r: r.method == "POST" and urlsplit(r.url).path == "/api/v1/signin"):
+        page.get_by_role("button", name="Sign in").click()
+    expect(page.get_by_role("alert")).to_have_text("Wrong email, password or code.")
+    assert last_write()[2] == {"email": "owner@example.com", "password": "test password wrong"}
     state["reply"]["signin"] = (429, {"code": "singularr.busy", "detail": "Try again in 4 s."}, None)
     page.get_by_label("Password").fill("test password one")
     page.get_by_role("button", name="Sign in").click()
@@ -154,7 +163,7 @@ def check(browser, base, width):
 
     # Signed in: the account page.
     state["signed"] = True
-    state["view"] = {"password": True, "proxy": False, "account": True, "setup": False, "secondFactor": False}
+    state["view"] = {"password": True, "proxy": False, "account": True, "setup": False}
     page.goto(base + "/account")
     expect(page.get_by_role("heading", name="Account", exact=True)).to_be_visible()
     expect(page.get_by_text("Safari on iPhone")).to_be_visible()

@@ -46,6 +46,11 @@ async fn change(
     edit: Edit,
     test: bool,
 ) -> Result<Response, AppError> {
+    // A save or a test reaches the acquisition worker, which signs in to the tracker: nothing
+    // goes while the workspace is held after a restore.
+    if let Some(hold) = crate::core::hold::held(pool).await? {
+        return Err(AppError::Held(hold.refusal()));
+    }
     let base = base()?.ok_or_else(unavailable)?;
     if !route_ok(&id) {
         return Err(AppError::bad_request("Unknown provider route."));
@@ -117,7 +122,7 @@ pub(super) async fn save(
     change(&s.pool, id, edit, false).await
 }
 
-#[utoipa::path(post,path="/api/v1/indexer-accounts/{id}/test",tag="settings",request_body=Edit,params(("id"=String,Path)),responses((status=200,body=Account),(status=422,body=ProblemDoc),(status=502,body=ProblemDoc)))]
+#[utoipa::path(post,path="/api/v1/indexer-accounts/{id}/test",tag="settings",request_body=Edit,params(("id"=String,Path)),responses((status=200,body=Account),(status=409,body=ProblemDoc),(status=422,body=ProblemDoc),(status=502,body=ProblemDoc)))]
 pub(super) async fn test(
     axum::extract::State(s): axum::extract::State<super::state::AppState>,
     ApiPath(id): ApiPath<String>,

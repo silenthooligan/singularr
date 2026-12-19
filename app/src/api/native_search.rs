@@ -112,8 +112,9 @@ pub(super) struct Found {
 }
 
 /// One Native search: the title and what the library holds, then every offer of the source
-/// judged by the policy in force with the library's quality profile. The interactive list and
-/// the automatic search (`native_auto`) both search through it. `source`: `collected`, `direct`
+/// judged by the policy in force with the library's quality profile, a release that failed for
+/// the scope refused (`acquire::failed::refuse`). The interactive list and the automatic search
+/// (`native_auto`) both search through it. `source`: `collected`, `direct`
 /// or `prowlarr`; `asked`: which of Prowlarr's indexers, those set for interactive search (the
 /// list) or for automatic search.
 #[allow(clippy::too_many_arguments)]
@@ -178,6 +179,23 @@ pub(super) async fn discover(
         }
         results
     };
+    // A release that failed in its download client for this scope is refused for it
+    // (`acquire::failed`), here and so in the automatic search.
+    let mut results = results;
+    let (season, episodes) = match episode {
+        Some((season, number)) => (Some(season), vec![number]),
+        None => (None, Vec::new()),
+    };
+    let cut = crate::acquire::grabs::cut_of(&editions, wanted.edition.as_deref());
+    let open_key = crate::acquire::grabs::open_key_of(
+        &library.id,
+        kind.as_str(),
+        tmdb,
+        season,
+        &episodes,
+        cut.as_deref(),
+    );
+    crate::acquire::failed::refuse(&s.pool, &mut results, &open_key).await?;
     Ok(Found {
         wanted,
         title_id,

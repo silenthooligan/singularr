@@ -27,7 +27,12 @@ pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
     platform::migrate(pool, &MIGRATOR).await?;
     // Again after the migrations: a restore that took the lock before this start did and
     // stopped while this start waited for it.
-    restore_finished(pool).await.map_err(refused)
+    restore_finished(pool).await.map_err(refused)?;
+    // The hold a restore asked for, written before anything runs (singularr_platform::hold).
+    singularr_platform::hold::take_up(pool)
+        .await
+        .map_err(sqlx::migrate::MigrateError::Execute)?;
+    Ok(())
 }
 
 /// The table a restore (`singularrd restore`, `restore-check`; singularr::backup) commits before

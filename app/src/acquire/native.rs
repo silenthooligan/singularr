@@ -370,11 +370,30 @@ pub fn decide(
                 offer: None,
             }
         }
-        Choice::Hold { reason, index } => DecisionView {
-            action: "hold".into(),
-            reason: reason_view(&reason),
-            offer: index.and_then(place),
-        },
+        Choice::Hold { reason, index } => {
+            // Nothing accepted, and the best release it could have taken failed in its download
+            // client before (`acquire::failed`): the hold names that release and where it failed.
+            let failed = (reason.code == "none_accepted")
+                .then(|| {
+                    places.iter().copied().find(|i| {
+                        let reasons = &results.offers[*i].candidate.reasons;
+                        reasons.len() == 1 && reasons[0].code == super::failed::CODE
+                    })
+                })
+                .flatten();
+            match failed {
+                Some(i) => DecisionView {
+                    action: "hold".into(),
+                    reason: reason_view(&results.offers[i].candidate.reasons[0]),
+                    offer: Some(i),
+                },
+                None => DecisionView {
+                    action: "hold".into(),
+                    reason: reason_view(&reason),
+                    offer: index.and_then(place),
+                },
+            }
+        }
     }
 }
 

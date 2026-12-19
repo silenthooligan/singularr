@@ -799,8 +799,18 @@ pub async fn settle_unnamed(
 }
 
 /// The marks of the torrents of one client a read named in the last hour, each taken off once,
-/// best effort: a mark left on is one more tag in the client. The act stays as it is.
+/// best effort: a mark left on is one more tag in the client. The act stays as it is. While the
+/// workspace is held after a restore every mark stays on; the passes after the resume take off
+/// those a read named within their hour.
 async fn unmark(pool: &PgPool, engines: &EngineSet, client: &Arc<dyn DownloadClient>) {
+    match crate::core::hold::held(pool).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return,
+        Err(e) => {
+            tracing::warn!(target: "singularr::grabs", client = client.id(), error = %e, "the hold could not be read: the marks stay on");
+            return;
+        }
+    }
     let marked = match store::marked(pool, client.id()).await {
         Ok(marked) => marked,
         Err(e) => {

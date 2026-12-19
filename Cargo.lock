@@ -3150,7 +3150,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "singularr"
-version = "0.3.0-dev.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3196,7 +3196,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-api"
-version = "0.3.0-dev.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3206,7 +3206,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-connector-prowlarr"
-version = "0.3.0-dev.1"
+version = "0.3.0"
 dependencies = [
  "hex",
  "serde",
@@ -3218,7 +3218,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-connector-tautulli"
-version = "0.3.0-dev.1"
+version = "0.3.0"
 dependencies = [
  "singularr-sdk",
  "tokio",
@@ -3226,7 +3226,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-connector-znab"
-version = "0.3.0-dev.1"
+version = "0.3.0"
 dependencies = [
  "hex",
  "roxmltree",
@@ -3237,8 +3237,9 @@ dependencies = [
 
 [[package]]
 name = "singularr-core"
-version = "0.3.0-dev.1"
+version = "0.3.0"
 dependencies = [
+ "chrono",
  "fancy-regex",
  "regex",
  "serde",
@@ -3250,7 +3251,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-platform"
-version = "0.3.0-dev.1"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "async-stream",
@@ -3289,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-sdk"
-version = "0.3.0-dev.1"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3303,7 +3304,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-ui"
-version = "0.3.0-dev.1"
+version = "0.3.0"
 dependencies = [
  "any_spawner",
  "axum",

@@ -33,6 +33,8 @@ use crate::engines::hush_flows;
 use crate::settings::Settings;
 use serde_json::{Value, json};
 use singularr_core::flow::compile::{self, Compiled, Controller, Form, Root, Target};
+use singularr_core::flow::native::Catalog;
+use singularr_core::flow::run::check_stored;
 use singularr_core::flow::words::{self, Setting};
 use singularr_core::flow::{Flow, Height, Installation, Replaced};
 use sqlx::PgPool;
@@ -540,6 +542,37 @@ pub async fn in_force(
     })
 }
 
+/// The version and its journal entry share the caller's transaction.
+pub(super) async fn save_in(
+    tx: &mut crate::core::journal::JournalTx,
+    flow: &Flow,
+    source: &str,
+    author: &str,
+) -> Result<i32, sqlx::Error> {
+    let body = body_of(flow);
+    let hash = flow.steps_hash();
+    let version = store::save_flow(
+        tx.conn(),
+        &flow.key,
+        &flow.name,
+        &body,
+        &hash,
+        source,
+        author,
+    )
+    .await?;
+    tx.append_one(event(
+        SAVED,
+        "flow",
+        &flow.key,
+        author,
+        json!({"key": flow.key, "name": flow.name, "version": version, "source": source,
+                   "steps_hash": hash}),
+    ))
+    .await?;
+    Ok(version)
+}
+
 /// Save flows as their next versions, each with its event, in one transaction: all of them or
 /// none. Answers each one's version, in the order given.
 pub async fn save_all(
@@ -552,27 +585,7 @@ pub async fn save_all(
     let mut tx = journal.begin(pool).await?;
     let mut versions = Vec::with_capacity(flows.len());
     for flow in flows {
-        let body = body_of(flow);
-        let hash = flow.steps_hash();
-        let version = store::save_flow(
-            tx.conn(),
-            &flow.key,
-            &flow.name,
-            &body,
-            &hash,
-            source,
-            author,
-        )
-        .await?;
-        tx.append_one(event(
-            SAVED,
-            "flow",
-            &flow.key,
-            author,
-            json!({"key": flow.key, "name": flow.name, "version": version, "source": source,
-                   "steps_hash": hash}),
-        ))
-        .await?;
+        let version = save_in(&mut tx, flow, source, author).await?;
         versions.push(version);
     }
     tx.commit().await?;
@@ -634,35 +647,57 @@ pub fn installation(controller: Option<&Controller>) -> Installation<'_> {
     }
 }
 
+/// The flow compiles to the native form on this folder (S3 of #254): its controller names no
+/// launcher, and Tdarr's own plugins make every step of it. Its Apply reads Tdarr's plugin catalog
+/// first.
+pub fn native_on(flow: &Flow, folder: Option<&Folder>) -> bool {
+    folder
+        .and_then(|f| f.controller.as_ref())
+        .is_some_and(|c| c.launcher.is_none())
+        && flow.native()
+}
+
 /// What the compiler writes for the flow, with the folder's controller and template; why not
-/// when it cannot. A draft (a step that needs the step runner, where no node runs it) is never
-/// written: "Needs the step runner". Nothing is written while the flows folder or its controller
-/// file does not read: Apply then neither writes nor removes a library.
-pub fn written(flow: &Flow, folder: Option<&Folder>) -> Result<Compiled, String> {
+/// when it cannot. A stored flow is held to the checks of its fields first, so nothing it holds
+/// that a save would refuse reaches a plugin input: the refusal names the flow's setting. A
+/// draft (a step that needs the step runner, where no node runs it) is never written: "Needs the
+/// step runner". The native form takes Tdarr's plugin catalog, as read ([`native_on`]). Nothing
+/// is written while the flows folder or its controller file does not read: Apply then neither
+/// writes nor removes a library.
+pub fn written(
+    flow: &Flow,
+    folder: Option<&Folder>,
+    catalog: Option<&Catalog>,
+) -> Result<Compiled, String> {
     let folder = folder.ok_or("No flows folder")?;
     if let Some(why) = folder.pins.why_unread() {
         return Err(why);
     }
     let controller = folder.controller.as_ref().ok_or("No controller file")?;
+    check_stored(flow).map_err(|e| e.to_string())?;
     if let Some(draft) = flow.draft(&installation(Some(controller))) {
         return Err(draft.to_string());
     }
     let stock = flow.output.to == singularr_core::flow::To::CheckOnly;
+    let native = native_on(flow, Some(folder));
     let launcher = match controller.launcher.as_deref() {
         Some(path) => path,
-        None if stock => "",
+        None if stock || native => "",
         None => return Err("No toolkit launcher. Stock Tdarr supports one Verify step with the Check only destination.".into()),
     };
     let template = folder.template.as_ref().ok_or("No library template")?;
     let target = Target {
         form: if stock {
             Form::StockHealth
+        } else if native {
+            Form::Native
         } else {
             Form::Toolkit
         },
         launcher,
         template,
         roots: &controller.roots,
+        catalog,
     };
     compile::compile(flow, &target).map_err(|e| e.to_string())
 }

@@ -77,6 +77,13 @@ mod callers;
 mod catalog_and_libraries;
 #[path = "db_cases/episode_workflow.rs"]
 mod episode_workflow;
+
+// Failed downloads of Native grabs (GitHub #12).
+#[path = "db_cases/failed_downloads.rs"]
+mod failed_downloads;
+#[path = "db_cases/failed_downloads_down.rs"]
+mod failed_downloads_down;
+
 #[path = "db_cases/library_configuration.rs"]
 mod library_configuration;
 #[path = "db_cases/library_folders.rs"]
@@ -105,6 +112,8 @@ mod native_auto_search;
 mod native_catalog;
 #[path = "db_cases/native_decision.rs"]
 mod native_decision;
+#[path = "db_cases/native_flows_down.rs"]
+mod native_flows_down;
 #[path = "db_cases/native_fulfillments_down.rs"]
 mod native_fulfillments_down;
 #[path = "db_cases/native_grab.rs"]
@@ -120,6 +129,8 @@ mod native_monitoring_holds;
 #[cfg(target_os = "linux")]
 #[path = "db_cases/native_place.rs"]
 mod native_place;
+#[path = "db_cases/native_plex_files.rs"]
+mod native_plex_files;
 #[path = "db_cases/native_requests.rs"]
 mod native_requests;
 #[path = "db_cases/native_requests_down.rs"]
@@ -131,6 +142,8 @@ mod native_server;
 mod outbound_calls;
 #[path = "db_cases/outbox_and_jobs.rs"]
 mod outbox_and_jobs;
+#[path = "db_cases/owner_second_factor_sealed_down.rs"]
+mod owner_second_factor_sealed_down;
 #[path = "db_cases/pages.rs"]
 mod pages;
 #[path = "db_cases/path_change.rs"]
@@ -165,10 +178,14 @@ mod requests_portal;
 mod requests_recovery;
 #[path = "db_cases/requests_speed.rs"]
 mod requests_speed;
+#[path = "db_cases/restore_hold.rs"]
+mod restore_hold;
 #[path = "db_cases/settings.rs"]
 mod settings;
 #[path = "db_cases/support.rs"]
 mod support;
+#[path = "db_cases/title_history.rs"]
+mod title_history;
 #[path = "db_cases/viewer_access.rs"]
 mod viewer_access;
 

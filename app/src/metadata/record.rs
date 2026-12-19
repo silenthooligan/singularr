@@ -360,7 +360,9 @@ pub struct EpisodeRef {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct HistoryItem {
     pub at: DateTime<Utc>,
-    /// `added`, `grabbed`, `downloaded`, `imported`, `upgraded`, `removed`, `failed`.
+    /// `added`, `grabbed`, `downloaded`, `imported`, `upgraded`, `removed`, `failed`; a Native
+    /// import also `importing`, `waiting`, `refused`, `declined`, `canceled`, and a Native grab
+    /// `canceled`.
     pub event: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode: Option<EpisodeRef>,
@@ -373,6 +375,40 @@ pub struct HistoryItem {
     /// The source part of the quality: `Bluray`, `WEBDL`.
     pub source: Option<String>,
     pub detail: Option<String>,
+    /// The Native grab or import this line stands for, with the library setup it used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeUse>,
+}
+
+/// The library setup a Native grab or import used, as the grab and the import recorded it, never
+/// read again from the library's settings now (GitHub #20); and whether the library changed since.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct NativeUse {
+    /// `grab` or `import`.
+    pub kind: String,
+    /// The grab's act, or the import, by id.
+    pub id: i64,
+    /// The library, by id.
+    pub library: String,
+    /// The library's name at the revision used.
+    pub library_name: String,
+    /// The library's revision the grab or the import went by.
+    pub revision: i64,
+    /// The library's revision now; null when the library is gone.
+    pub current: Option<i64>,
+    /// The quality profile, by its name.
+    pub profile: String,
+    /// Where it goes, each folder in full: a grab's, the library's folders at its revision; an
+    /// import's, the folders of its files, else the library's at its revision.
+    pub destination: Vec<String>,
+    /// The library since, in words: `Library changed: revision 3 now`, or `Library archived`.
+    /// Null while it is as used.
+    pub changed: Option<String>,
+    /// What can be done from the line: `use-current` (Use current settings) on an import held
+    /// under an earlier revision. A grab, and an import that ended, offer none.
+    pub actions: Vec<String>,
 }
 
 /// One download of a title that is not done.

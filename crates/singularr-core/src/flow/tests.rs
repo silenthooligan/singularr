@@ -1265,6 +1265,7 @@ fn stock_health_checks_compile_only_the_verified_native_graph() {
         launcher: "",
         roots: &roots[..1],
         template: &template,
+        catalog: None,
     };
     let make = |mode| {
         Flow::from_json(json!({"key":"health","name":"Check health",
@@ -1359,6 +1360,7 @@ fn the_compiler_writes_one_flow_and_a_library_per_root() {
         launcher: "/toolkit/run",
         template: &template,
         roots: &roots,
+        catalog: None,
     };
     let out = compile::compile(&flow, &target).expect("compiles");
     let f = &out.flow;
@@ -2005,7 +2007,34 @@ fn moved_value(m: &schema::Move) -> serde_json::Value {
         Some("languages") => json!("original"),
         Some("keep_text") => json!(["eng"]),
         Some("health") => json!("thorough"),
+        Some("qp") => json!(20),
+        Some("preset") => json!("slow"),
+        Some("vbr_kbps" | "max_kbps") => json!(8000),
         other => panic!("no value for {other:?}"),
+    }
+}
+
+#[test]
+fn video_presets_move_the_step_for_the_same_codecs_in_the_form_and_model() {
+    let form = schema::schema();
+    let video = form.steps.iter().find(|s| s.kind == "video").unwrap();
+    for codec in ["hevc", "h264", "av1"] {
+        for preset in PRESETS {
+            let step = json!({"kind": "video", "codec": codec, "preset": preset});
+            let moved = video.moves.iter().find(|m| {
+                m.path == ["preset"]
+                    && (m.values.is_empty() || m.values.contains(&step["preset"]))
+                    && !m.except.contains(&step["preset"])
+                    && m.with
+                        .as_ref()
+                        .is_none_or(|w| w.values.contains(&step[w.key]))
+            });
+            assert_eq!(
+                moved.map_or(video.runs, |m| m.runs),
+                runs_of(step.clone()),
+                "{step}"
+            );
+        }
     }
 }
 
@@ -2039,20 +2068,44 @@ fn every_kind_of_the_form_says_where_it_runs_as_the_model_does() {
         assert_eq!(runs_of(bare.clone()), f.runs, "{} with no move", f.kind);
         outcomes.entry(f.kind).or_default().push(f.runs);
         for m in &f.moves {
+            // A move that holds with another setting: that setting at the step, as the form says.
+            let bare = match &m.with {
+                Some(w) => with_setting(&bare, &[w.key], w.values[0].clone()),
+                None => bare.clone(),
+            };
+            if let Some(w) = &m.with {
+                // Without the other setting it does not move the step.
+                let alone = with_setting(&f.start, &m.path, moved_value(m));
+                assert_ne!(
+                    alone[w.key], w.values[0],
+                    "{} starts without {}",
+                    f.kind, w.key
+                );
+                assert_eq!(runs_of(alone), f.runs, "{} with {:?} alone", f.kind, m.path);
+            }
             let step = with_setting(&bare, &m.path, moved_value(m));
             let runs = runs_of(step.clone());
             assert_eq!(runs, m.runs, "{} with {:?}: {step}", f.kind, m.path);
             outcomes.entry(f.kind).or_default().push(runs);
-            // A setting that moves video moves it from any column too.
+            // A setting that moves video moves it from any column too, but a column of the height
+            // the move is not at.
             if f.groups.iter().any(|g| g.at.is_empty() && g.columns) {
                 for column in [
                     vec!["by_height", "2160p"],
                     vec!["by_kind", "episode"],
                     vec!["by_kind", "movie", "by_height", "1080p"],
+                    vec!["by_kind", "movie", "by_height", "2160p"],
                 ] {
                     let path: Vec<&str> = column.iter().chain(m.path.iter()).copied().collect();
                     let step = with_setting(&bare, &path, moved_value(m));
-                    assert_eq!(runs_of(step), m.runs, "{} in {column:?}", f.kind);
+                    let height =
+                        (column[column.len() - 2] == "by_height").then(|| column[column.len() - 1]);
+                    let want = if m.not_at_height.is_some() && m.not_at_height == height {
+                        f.runs
+                    } else {
+                        m.runs
+                    };
+                    assert_eq!(runs_of(step), want, "{} in {column:?}", f.kind);
                 }
                 let mut step = bare.clone();
                 step["by_condition"] = json!([with_setting(
@@ -2253,6 +2306,7 @@ fn a_hostile_reason_name_or_template_is_data_that_never_reaches_a_compiled_docum
             launcher: "/toolkit/run",
             template: &template_json,
             roots: &r,
+            catalog: None,
         };
         let out = compile::compile(&f, &target).expect("compiles");
         let docs = json!([
@@ -2471,11 +2525,12 @@ fn a_flow_with_a_runner_step_saves_as_a_draft_that_apply_refuses() {
 }
 
 #[test]
-fn a_flow_whose_join_runs_in_the_step_runner_is_a_draft_without_a_launcher() {
+fn a_flow_whose_parts_tdarr_makes_needs_no_join_and_is_no_draft_without_a_launcher() {
     let r = roots();
     let none = without_runner(&r);
-    // Every step of its own runs on Tdarr, but video and audio are made apart: the compiler adds
-    // a join, which runs in the step runner.
+    // Every step of its own runs on Tdarr, and video and audio are made apart: the plan adds a
+    // join, which the toolkit form runs in the step runner. The native form makes video, audio
+    // and the container in one ffmpeg command, so the flow is no draft (S3 of #254).
     let flow = Flow::from_json(json!({"key": "new-flow", "name": "New flow",
         "steps": [{"kind": "video", "codec": "hevc", "quality": {"cq": 23}},
                   {"kind": "audio", "codec": "copy"},
@@ -2485,24 +2540,36 @@ fn a_flow_whose_join_runs_in_the_step_runner_is_a_draft_without_a_launcher() {
     assert!(flow.steps.iter().all(|s| s.runs() == Runs::Tdarr));
     assert!(flow.joins());
     assert_eq!(flow.needs_runner(), Some((None, StepKind::Join)));
+    assert!(flow.native());
     assert_eq!(flow.check_save(&none), Ok(()));
-    let draft = flow.draft(&none).expect("a draft");
-    assert_eq!(
-        draft,
-        Refusal::NeedsRunner {
-            step: None,
-            kind: StepKind::Join
-        }
-    );
+    assert_eq!(flow.draft(&none), None);
+    assert_eq!(flow.draft(&with_toolkit(&r)), None);
+    // The refusal a join would give still reads at the steps.
+    let draft = Refusal::NeedsRunner {
+        step: None,
+        kind: StepKind::Join,
+    };
     assert_eq!(draft.to_string(), "Needs the step runner");
     assert_eq!(draft.spot(), spot(None, None, None, Some("steps")));
-    // With a launcher it is no draft.
-    assert_eq!(flow.draft(&with_toolkit(&r)), None);
-    // Without the audio step nothing is joined: no draft.
+    // Without the audio step nothing is joined.
     let mut alone = flow.clone();
     alone.steps.remove(1);
     assert_eq!(alone.needs_runner(), None);
     assert_eq!(alone.draft(&none), None);
+    // A step the native form cannot make keeps the draft, at that step.
+    let capped = Flow::from_json(json!({"key": "new-flow", "name": "New flow",
+        "steps": [{"kind": "video", "codec": "hevc", "quality": {"qp": 20}},
+                  {"kind": "audio", "codec": "copy"}],
+        "output": {"to": "manager"}}))
+    .expect("reads");
+    assert!(!capped.native());
+    assert_eq!(
+        capped.draft(&none),
+        Some(Refusal::NeedsRunner {
+            step: Some(1),
+            kind: StepKind::Video
+        })
+    );
 }
 
 #[test]
@@ -2715,6 +2782,7 @@ fn the_container_is_a_step_of_its_own() {
         launcher: "/toolkit/run",
         template: &template,
         roots: &r,
+        catalog: None,
     };
     let e = compile::compile(&f, &target).unwrap_err();
     assert_eq!(e.spot(), Some(spot(Some(4), None, None, None)));

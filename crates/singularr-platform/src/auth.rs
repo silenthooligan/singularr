@@ -297,6 +297,11 @@ pub async fn identify(
             if !matches || row.revoked_at.is_some() {
                 return Err(AppError::Unauthorized);
             }
+            // After a restore every key waits for the owner's resume, reads too: a key revoked
+            // after the backup is active again. Its last use stays as it was.
+            if let Some(hold) = crate::hold::held(pool).await? {
+                return Err(AppError::Held(hold.refusal()));
+            }
             // A key made before grants without `read` was refused every route: it still is.
             if !row.reads() {
                 return Err(AppError::Forbidden("This key cannot read.".to_string()));

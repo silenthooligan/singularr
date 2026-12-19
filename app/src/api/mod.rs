@@ -21,9 +21,13 @@ mod direct_indexers;
 #[cfg(feature = "ssr")]
 pub mod episode_requests;
 #[cfg(feature = "ssr")]
+pub mod failed_releases;
+#[cfg(feature = "ssr")]
 pub mod gates;
 #[cfg(feature = "ssr")]
 pub mod guides;
+#[cfg(feature = "ssr")]
+pub mod hold;
 #[cfg(feature = "ssr")]
 pub mod imports;
 #[cfg(feature = "ssr")]

@@ -26,7 +26,7 @@ use super::{
 };
 use crate::catalog::model::TitleKind;
 use crate::core::config::SeerrConfig;
-use crate::core::outbound::{OutRequest, OutResponse, Outbound, expect_ok};
+use crate::core::outbound::{CallKind, OutRequest, OutResponse, Outbound, expect_ok};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -562,10 +562,13 @@ impl RequestSite for Seerr {
             TitleKind::Movie => format!("/movie/{tmdb_id}/ratingscombined"),
             TitleKind::Show => format!("/tv/{tmdb_id}/ratings"),
         };
-        // The ratings cache owns retries. A single attempt also preserves Retry-After.
+        // The ratings cache owns retries. A single attempt also preserves Retry-After. Ratings
+        // reads keep a pause of their own: when the providers behind the site fail, the site's
+        // request and account reads go on.
         let req = OutRequest::get(self.url(&path))
             .header("X-Api-Key", self.api_key.clone())
-            .timeout(std::time::Duration::from_secs(3));
+            .timeout(std::time::Duration::from_secs(3))
+            .kind(CallKind::Ratings);
         let res = self.out.send(req).await?;
         if res.status == 429 {
             return Err(EngineError::RateLimited {

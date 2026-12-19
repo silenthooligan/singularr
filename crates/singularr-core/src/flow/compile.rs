@@ -19,13 +19,20 @@
 //! A container step is one of them (Set container): the toolkit's join writes Matroska on its
 //! own, so the toolkit's form takes no container step.
 //!
+//! The native form ([`Form::Native`], `super::native`) is for an installation with no step
+//! runner: Tdarr's Community plugins with fixed inputs, one Tdarr flow per variant, each node at
+//! the version Tdarr's catalog holds. Its libraries are one per variant and root, all watching the
+//! flow's folder of the root, so a run's folder lies in each.
+//!
 //! A library Singularr writes takes files only as Singularr sends them: no folder watching, no
 //! scan at start or by the hour, no holding of new files, and the run folders' work folders out
 //! of every scan. It runs no health check of Tdarr's either: the toolkit's verify checks the file,
 //! and Tdarr's own would decode every queue file again.
 
+use super::native::{self, Catalog};
 use super::{
-    Day, Flow, FlowError, LONGEST, LONGEST_TEXT, MOST_ITEMS, RunStep, Spot, StepKind, valid_root_id,
+    Day, Flow, FlowError, LONGEST, LONGEST_TEXT, MOST_ITEMS, RunStep, Spot, StepKind, Video,
+    valid_root_id,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -168,10 +175,13 @@ impl Controller {
 }
 
 /// The toolkit runs arbitrary supported flows. Stock health uses two verified Community plugins.
+/// Native compiles the steps Tdarr's Community plugins make with fixed inputs, one flow per
+/// variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
     Toolkit,
     StockHealth,
+    Native,
 }
 
 /// What the compiler is given beside the flow.
@@ -184,15 +194,39 @@ pub struct Target<'a> {
     pub template: &'a Value,
     /// The installation's queue roots; the flow serves those it names, or all of them.
     pub roots: &'a [Root],
+    /// Tdarr's catalog of Community flow plugins: the native form writes each node at its
+    /// plugin's version there, and is refused for a plugin it lacks. The other forms write
+    /// `1.0.0`.
+    pub catalog: Option<&'a Catalog>,
 }
 
 /// What the compiler writes for one flow version.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Compiled {
+    /// The flow, or the first variant's.
     pub flow: Value,
-    /// One library per root the flow serves, in the installation's order of roots.
+    /// One library per root the flow serves, in the installation's order of roots; for a flow
+    /// of more variants, one per variant and root, the variants in order.
     pub libraries: Vec<CompiledLibrary>,
     pub steps_hash: String,
+    /// The flows of the second variant on, in order. Empty for a flow of one variant.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<Value>,
+    /// The variants' names, in order, the first's included. Empty for a flow of one variant.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+    /// Each plugin's version the nodes name, by plugin: the catalog's, for the native form.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, String>,
+}
+
+impl Compiled {
+    /// Every flow it writes, the first variant's first.
+    pub fn flows(&self) -> Vec<&Value> {
+        std::iter::once(&self.flow)
+            .chain(self.more.iter())
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -207,6 +241,68 @@ pub fn flow_id(key: &str) -> String {
 
 pub fn library_id(key: &str, root: &str) -> String {
     format!("{ID_PREFIX}{key}-{root}")
+}
+
+/// A variant's flow: `singularr-<key>-<variant>`; the flow's own id for none.
+pub fn variant_flow_id(key: &str, variant: Option<&str>) -> String {
+    match variant {
+        Some(v) => format!("{ID_PREFIX}{key}-{v}"),
+        None => flow_id(key),
+    }
+}
+
+/// A variant's library at a root: `singularr-<key>-<variant>-<root>`; the flow's own for none.
+pub fn variant_library_id(key: &str, variant: Option<&str>, root: &str) -> String {
+    match variant {
+        Some(v) => format!("{ID_PREFIX}{key}-{v}-{root}"),
+        None => library_id(key, root),
+    }
+}
+
+/// The variant and the root of a library of the flow `key`, by its id: `(None, root)` for a
+/// flow of one variant. `None` for an id that is not one of the flow's libraries.
+pub fn library_parts(key: &str, id: &str) -> Option<(Option<String>, String)> {
+    let rest = id.strip_prefix(&format!("{ID_PREFIX}{key}-"))?;
+    match rest.split_once('-') {
+        Some((v, root)) if native::is_variant(v) && valid_root_id(root) => {
+            Some((Some(v.to_string()), root.to_string()))
+        }
+        None if valid_root_id(rest) => Some((None, rest.to_string())),
+        _ => None,
+    }
+}
+
+/// The variant of a flow document of the flow `key`, by its id: `Some(None)` for the flow's own.
+/// The whole remainder after `singularr-<key>-` is the variant's name, so a variant of the flow
+/// `a-b` is never read as one of the flow `a`.
+pub fn flow_variant(key: &str, id: &str) -> Option<Option<String>> {
+    if id == flow_id(key) {
+        return Some(None);
+    }
+    let v = id.strip_prefix(&format!("{ID_PREFIX}{key}-"))?;
+    native::is_variant(v).then(|| Some(v.to_string()))
+}
+
+/// The flows an apply of the native form wrote still make the flow as it is now: for each
+/// variant the flow makes, the written flow of its id holds the same plugins with the same
+/// inputs, in order (versions left out). A setting saved since, or a variant the written flows
+/// lack, is not applied; nor is a flow the native form cannot make now.
+pub fn native_written_now(flow: &Flow, written: &[&Value]) -> bool {
+    let all = native::variants(flow);
+    if all.len() > native::MOST_VARIANTS {
+        return false;
+    }
+    let named = native::variant_names(&all);
+    all.iter().zip(&named).all(|(video, variant)| {
+        let Ok(graph) = native::graph(flow, video.as_ref()) else {
+            return false;
+        };
+        let id = variant_flow_id(&flow.key, variant.as_deref());
+        written
+            .iter()
+            .find(|d| d["_id"] == id.as_str())
+            .is_some_and(|d| native::written_nodes(d) == native::graph_nodes(&graph))
+    })
 }
 
 /// A library template from a library Tdarr holds: its own fields, counters, statistics and
@@ -242,13 +338,24 @@ fn node_names(steps: &[RunStep]) -> Vec<String> {
 }
 
 fn node(id: &str, name: &str, plugin: &str, inputs: Value, row: usize) -> Value {
+    versioned(id, name, plugin, "1.0.0", inputs, row)
+}
+
+fn versioned(
+    id: &str,
+    name: &str,
+    plugin: &str,
+    version: &str,
+    inputs: Value,
+    row: usize,
+) -> Value {
     let y = ROW * row as i64;
     json!({
         "id": id,
         "name": name,
         "sourceRepo": "Community",
         "pluginName": plugin,
-        "version": "1.0.0",
+        "version": version,
         "inputsDB": inputs,
         "fpEnabled": true,
         "position": {"x": 0, "y": y},
@@ -291,6 +398,181 @@ pub fn description(key: &str, steps_hash: &str) -> String {
     format!("Singularr flow {key}, steps {steps_hash}")
 }
 
+/// The id of a native node: its place in the graph and its plugin.
+pub fn native_node_id(row: usize, plugin: &str) -> String {
+    format!("n{row}-{plugin}")
+}
+
+/// One variant's native graph: its nodes with the catalog's versions, and the plugins they name.
+fn native_flow(
+    flow: &Flow,
+    video: Option<&Video>,
+    catalog: &Catalog,
+    plugins: &mut BTreeMap<String, String>,
+) -> Result<(Vec<Value>, Vec<Value>), FlowError> {
+    let graph = native::graph(flow, video)?;
+    let mut nodes = Vec::with_capacity(graph.len());
+    for (row, n) in graph.iter().enumerate() {
+        let version = catalog.version(n.plugin)?;
+        catalog.check_inputs(n)?;
+        plugins.insert(n.plugin.to_string(), version.to_string());
+        nodes.push(versioned(
+            &native_node_id(row, n.plugin),
+            n.plugin,
+            n.plugin,
+            version,
+            n.inputs.clone(),
+            row,
+        ));
+    }
+    Ok((nodes.clone(), edges(&nodes)))
+}
+
+/// One column of nodes, each to the next by its first output.
+fn edges(nodes: &[Value]) -> Vec<Value> {
+    nodes
+        .windows(2)
+        .enumerate()
+        .map(|(i, pair)| {
+            json!({
+                "id": format!("e{}", i + 1),
+                "source": pair[0]["id"],
+                "sourceHandle": "1",
+                "target": pair[1]["id"],
+            })
+        })
+        .collect()
+}
+
+/// The native form: a Tdarr flow per variant, libraries per variant and root.
+fn compile_native(
+    flow: &Flow,
+    target: &Target<'_>,
+    template: &Map<String, Value>,
+    served: &[&Root],
+) -> Result<Compiled, FlowError> {
+    let catalog = target
+        .catalog
+        .ok_or_else(|| FlowError::Invalid("Tdarr's plugin catalog was not read.".to_string()))?;
+    if served.is_empty() {
+        return Err(FlowError::Invalid(
+            "Configure a queue root for this flow.".to_string(),
+        ));
+    }
+    let all = native::variants(flow);
+    if all.len() > native::MOST_VARIANTS {
+        return Err(FlowError::Invalid(native::TOO_MANY_VARIANTS.to_string()));
+    }
+    let named = native::variant_names(&all);
+    let steps_hash = flow.steps_hash();
+    let display = format!("{} (Singularr)", flow.name);
+    let mut plugins = BTreeMap::new();
+    let mut flows = Vec::with_capacity(all.len());
+    let mut libraries = Vec::new();
+    for (video, variant) in all.iter().zip(&named) {
+        let (nodes, edges) = native_flow(flow, video.as_ref(), catalog, &mut plugins)?;
+        let id = variant_flow_id(&flow.key, variant.as_deref());
+        let name = match variant {
+            Some(v) => format!("{} (Singularr, {v})", flow.name),
+            None => display.clone(),
+        };
+        flows.push(json!({
+            "_id": id,
+            "name": name,
+            "description": description(&flow.key, &steps_hash),
+            "tags": "",
+            "priority": 1,
+            "flowPlugins": nodes,
+            "flowEdges": edges,
+        }));
+        for root in served {
+            let mut map = library(flow, template, root, &name, &id);
+            map.insert(
+                "_id".into(),
+                json!(variant_library_id(&flow.key, variant.as_deref(), &root.id)),
+            );
+            // Run as a transcode job: the graph makes the output and moves it beside the queue
+            // file, in the run folder. Nothing is copied or converted folder to folder.
+            map.insert("processTranscodes".into(), json!(true));
+            map.insert("folderToFolderConversion".into(), json!(false));
+            map.insert("folderToFolderConversionDeleteSource".into(), json!(false));
+            map.insert("copyIfConditionsMet".into(), json!(false));
+            // The queue file of a native run is `<stem>.source` (no container's extension), so
+            // the output moved beside it never takes its place, or a ts, avi or mpg source's own
+            // name: the library takes them.
+            let mut filter: Vec<String> = map
+                .get("containerFilter")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .split(',')
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            for c in std::iter::once(native::INPUT_EXTENSION).chain(native::GENPTS_CONTAINERS) {
+                if !filter.iter().any(|f| f == c) {
+                    filter.push(c.to_string());
+                }
+            }
+            map.insert("containerFilter".into(), json!(filter.join(",")));
+            libraries.push(CompiledLibrary {
+                root: root.id.clone(),
+                library: Value::Object(map),
+            });
+        }
+    }
+    let first = flows.remove(0);
+    Ok(Compiled {
+        flow: first,
+        libraries,
+        steps_hash,
+        more: flows,
+        variants: named.into_iter().flatten().collect(),
+        plugins,
+    })
+}
+
+/// A library of the flow at a root, from the template: the fields every form writes.
+fn library(
+    flow: &Flow,
+    template: &Map<String, Value>,
+    root: &Root,
+    name: &str,
+    flow_id: &str,
+) -> Map<String, Value> {
+    let mut map: Map<String, Value> = template.clone();
+    for key in NOT_IN_A_TEMPLATE {
+        map.remove(key);
+    }
+    map.insert("_id".into(), json!(library_id(&flow.key, &root.id)));
+    map.insert("name".into(), json!(name));
+    map.insert(
+        "folder".into(),
+        json!(format!("{}/{}", root.path.trim_end_matches('/'), flow.key)),
+    );
+    map.insert("cache".into(), json!(root.cache));
+    map.insert("output".into(), json!("."));
+    // Files reach the library as Singularr sends them, one run at a time.
+    map.insert("folderWatching".into(), json!(false));
+    map.insert("scanOnStart".into(), json!(false));
+    map.insert("scheduledScanFindNew".into(), json!(false));
+    map.insert("holdNewFiles".into(), json!(false));
+    map.insert("foldersToIgnore".into(), json!(WORK_FOLDERS));
+    // The toolkit's verify checks the file: Tdarr's own health check would decode every queue
+    // file again.
+    map.insert("processHealthChecks".into(), json!(false));
+    map.insert("processLibrary".into(), json!(true));
+    map.insert("flowId".into(), json!(flow_id));
+    map.insert("schedule".into(), schedule(flow));
+    let decision = map.entry("decisionMaker").or_insert_with(|| json!({}));
+    if let Some(d) = decision.as_object_mut() {
+        d.insert("settingsFlows".into(), json!(true));
+        d.insert("settingsPlugin".into(), json!(false));
+        d.insert("settingsVideo".into(), json!(false));
+        d.insert("settingsAudio".into(), json!(false));
+    }
+    map
+}
+
 /// The Tdarr flow and libraries of a flow.
 pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> {
     let template = target
@@ -311,6 +593,14 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
             out
         }
     };
+    if target.form == Form::Native {
+        if flow.output.to == super::To::CheckOnly {
+            return Err(FlowError::Invalid(
+                "Check only uses the stock Tdarr health check.".into(),
+            ));
+        }
+        return compile_native(flow, target, template, &served);
+    }
     let stock = if target.form == Form::StockHealth {
         if template
             .get("decisionMaker")
@@ -375,18 +665,7 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
             None => toolkit_node(target.launcher, s, name, row),
         });
     }
-    let edges: Vec<Value> = nodes
-        .windows(2)
-        .enumerate()
-        .map(|(i, pair)| {
-            json!({
-                "id": format!("e{}", i + 1),
-                "source": pair[0]["id"],
-                "sourceHandle": "1",
-                "target": pair[1]["id"],
-            })
-        })
-        .collect();
+    let edges = edges(&nodes);
     let id = flow_id(&flow.key);
     let display = format!("{} (Singularr)", flow.name);
     let tdarr_flow = json!({
@@ -401,43 +680,13 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
     let libraries = served
         .into_iter()
         .map(|root| {
-            let mut map: Map<String, Value> = template.clone();
-            for key in NOT_IN_A_TEMPLATE {
-                map.remove(key);
-            }
-            map.insert("_id".into(), json!(library_id(&flow.key, &root.id)));
-            map.insert("name".into(), json!(display));
-            map.insert(
-                "folder".into(),
-                json!(format!("{}/{}", root.path.trim_end_matches('/'), flow.key)),
-            );
-            map.insert("cache".into(), json!(root.cache));
-            map.insert("output".into(), json!("."));
-            // Files reach the library as Singularr sends them, one run at a time.
-            map.insert("folderWatching".into(), json!(false));
-            map.insert("scanOnStart".into(), json!(false));
-            map.insert("scheduledScanFindNew".into(), json!(false));
-            map.insert("holdNewFiles".into(), json!(false));
-            map.insert("foldersToIgnore".into(), json!(WORK_FOLDERS));
-            // The toolkit's verify checks the file: Tdarr's own health check would decode every
-            // queue file again.
-            map.insert("processHealthChecks".into(), json!(false));
-            map.insert("processLibrary".into(), json!(true));
+            let mut map = library(flow, template, root, &display, &id);
             if stock.is_some() {
                 // Run the graph as a transcode job. The graph only reads the source.
                 map.insert("processTranscodes".into(), json!(true));
                 map.insert("folderToFolderConversion".into(), json!(false));
                 map.insert("folderToFolderConversionDeleteSource".into(), json!(false));
                 map.insert("copyIfConditionsMet".into(), json!(false));
-            }
-            map.insert("flowId".into(), json!(id));
-            map.insert("schedule".into(), schedule(flow));
-            let decision = map.entry("decisionMaker").or_insert_with(|| json!({}));
-            if let Some(d) = decision.as_object_mut() {
-                d.insert("settingsFlows".into(), json!(true));
-                d.insert("settingsPlugin".into(), json!(false));
-                d.insert("settingsVideo".into(), json!(false));
-                d.insert("settingsAudio".into(), json!(false));
             }
             CompiledLibrary {
                 root: root.id.clone(),
@@ -449,5 +698,8 @@ pub fn compile(flow: &Flow, target: &Target<'_>) -> Result<Compiled, FlowError> 
         flow: tdarr_flow,
         libraries,
         steps_hash,
+        more: Vec::new(),
+        variants: Vec::new(),
+        plugins: BTreeMap::new(),
     })
 }

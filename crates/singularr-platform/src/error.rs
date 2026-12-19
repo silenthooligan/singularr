@@ -18,6 +18,10 @@ pub enum AppError {
     /// An engine or a metadata provider did not answer as expected.
     #[error("{0}")]
     Upstream(String),
+    /// The workspace is held after a restore until the owner resumes (`crate::hold`): the words
+    /// name the backup.
+    #[error("{0}")]
+    Held(String),
     #[error("the database did not answer: {0}")]
     Db(#[from] sqlx::Error),
     #[error("{0}")]
@@ -43,6 +47,7 @@ impl AppError {
             AppError::Unauthorized => "singularr.unauthorized",
             AppError::Forbidden(_) => "singularr.forbidden",
             AppError::Upstream(_) => "singularr.upstream",
+            AppError::Held(_) => crate::hold::CODE,
             AppError::Db(_) => "singularr.database",
             AppError::Internal(_) => "singularr.internal",
         }
@@ -55,6 +60,7 @@ impl AppError {
             AppError::Unauthorized => StatusCode::UNAUTHORIZED,
             AppError::Forbidden(_) => StatusCode::FORBIDDEN,
             AppError::Upstream(_) => StatusCode::BAD_GATEWAY,
+            AppError::Held(_) => StatusCode::CONFLICT,
             AppError::Db(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -67,6 +73,7 @@ impl AppError {
             AppError::Unauthorized => "Sign in required",
             AppError::Forbidden(_) => "Not permitted",
             AppError::Upstream(_) => "Service error",
+            AppError::Held(_) => "Held after a restore",
             AppError::Db(_) => "Database unavailable",
             AppError::Internal(_) => "Internal error",
         };

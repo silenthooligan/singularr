@@ -158,7 +158,7 @@
   const AUTO = 'Native automatic search';
   function nativeAutoButton(t, scope, compact = false) {
     if (!MQ.releases.nativeLibraries(t).length) return '';
-    const why = scope.unaired ? 'Not aired' : MQ.releases.autoUnavailable();
+    const why = scope.waiting || (scope.unaired ? 'Not aired' : MQ.releases.autoUnavailable());
     const detail = scope.season != null && scope.episode == null
       ? 'Searches each wanted episode, sends what the quality profile takes' : 'Sends the release the quality profile takes';
     const name = compact ? `${AUTO} for ${scope.label}` : AUTO;
@@ -332,6 +332,63 @@
     monitorTake(r.data, {});
     monitorPaint();
     mon.root?.querySelector(`[data-mon="${CSS.escape(library.id)}"]:not([data-mon-s]):not([data-mon-e])`)?.focus({ preventScroll: true });
+  }
+
+  /* ------------------------------------------------------------- failed releases */
+  /* Failed downloads of Native grabs (`/titles/{id}/failed-releases`): each release whose download failed in its
+     client, refused for its scope (the movie and its cut, or one episode) until the owner allows it again. */
+  const fail = { view: null, root: null, busy: false };
+  /** A failure's scope in a few words: the episode, the cut; nothing for a movie's any cut. */
+  const failScope = f => (f.episode != null ? fmt.ep(f.season, f.episode) : f.edition || '');
+  /** One failed release: the release and where it failed, when, the search it started, and Allow again. */
+  function failRow(f) {
+    const why = monitorTip();
+    const scope = failScope(f);
+    const search = f.allowedAt ? '' : f.search === 'waiting' || f.search === 'skipped' ? f.searchReason || '' : '';
+    const action = f.allowedAt
+      ? html`<span class="mq-badge mq-badge--line" data-tip="${fmt.datetime(f.allowedAt)}">Allowed again</span>`
+      : html`<button type="button" class="mq-btn mq-btn--sm" data-allow="${f.id}"${raw(why ? ` aria-disabled="true" data-tip="${MQ.esc(why)}"` : '')}>Allow again</button>`;
+    return html`<li class="mq-failrel-row" data-failure="${f.id}">
+      <span class="mq-failrel-release mono">${f.release}</span>
+      <span class="mq-failrel-why"><span class="mq-failrel-state"${raw(f.message ? ` data-tip="${MQ.esc(f.message)}"` : '')}>${MQ.stateDot('failed', `Failed in ${f.clientName}`)}</span>${scope ? html`<small>${scope}</small>` : ''}<time datetime="${f.failedAt}" data-tip="${fmt.datetime(f.failedAt)}">${fmt.rel(f.failedAt)}</time>${search ? html`<small class="mq-failrel-search">${search}</small>` : ''}</span>
+      <span class="mq-failrel-action">${action}</span></li>`;
+  }
+  /** The title's failed releases, newest first; nothing when none failed. */
+  function failBlock() {
+    const failures = fail.view?.failures || [];
+    if (!failures.length) return '';
+    return html`<section class="mq-failrel" aria-labelledby="mq-failrel-h"><h3 id="mq-failrel-h" class="mq-failrel-h">Failed releases</h3>
+      <ul class="mq-failrel-list">${failures.map(failRow)}</ul></section>`;
+  }
+  function failPaint() {
+    const block = fail.root && $('[data-failed-releases]', fail.root);
+    if (block) block.innerHTML = String(failBlock());
+  }
+  /** Read the title's failed releases and draw them. A read that fails draws nothing: the list is an aside. */
+  async function wireFailed(t, root) {
+    if (!monitors(t)) return;
+    fail.root = root;
+    fail.view = await MQ.maybe(`failed-releases/${id}.json`);
+    failPaint();
+  }
+  /** Allow again pressed: the refusal lifted; the row is drawn from the answer. */
+  async function failAllow(button) {
+    if (button.getAttribute('aria-disabled') === 'true' || fail.busy) return;
+    const fid = Number(button.dataset.allow);
+    fail.busy = true; button.setAttribute('aria-busy', 'true');
+    const r = await MQ.send('POST', `/titles/${encodeURIComponent(id)}/failed-releases/${fid}/allow`);
+    fail.busy = false; button.removeAttribute('aria-busy');
+    if (!r.ok || r.data?.id !== fid) {
+      const word = 'Couldn’t allow again';
+      MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">${word}</span>` : word, 'bad');
+      return;
+    }
+    fail.view.failures = fail.view.failures.map(f => (f.id === fid ? r.data : f));
+    failPaint();
+    MQ.toast('Allowed again', 'ok');
+    // The control is gone: focus stays on its row's word.
+    const badge = fail.root?.querySelector(`[data-failure="${fid}"] .mq-badge`);
+    if (badge) { badge.tabIndex = -1; badge.focus({ preventScroll: true }); }
   }
 
   async function runSearch(anchor, t, scopes) {
@@ -665,7 +722,7 @@
   function filesBand(t) {
     const lib = t.library;
     const rows = fileRows(t);
-    const monitoring = html`${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div>` : ''}`;
+    const monitoring = html`${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div><div data-failed-releases></div>` : ''}`;
     if (plexOnly(t) && !rows.some(r => !r.missing)) return band('library', 'Files', html`${monitoring}<p class="mq-file-summary">${plexLibraries(lib)} <span>File details unknown</span></p>`);
     if (!lib || !rows.length) return band('library', 'Files', html`${monitoring}<div class="mq-files-empty">${askBox(t)}</div>`);
     const real = rows.filter(r => !r.missing);
@@ -784,11 +841,13 @@
     const seasons = (t.seasons || []).length;
     const counts = episodeCounts(t);
     const tracked = lib && !plexOnly(t);
-    const summary = plexOnly(t) ? [plexLibraries(lib), 'Episode availability unverified']
-      : [lib?.library, tracked && counts.total > 0 ? `${fmt.num(counts.have)} of ${fmt.num(counts.total)} episodes available` : '', lib?.size ? fileSize(lib.size) : ''];
+    /* A show Plex holds reads as unverified until a pass has read the files of its episodes. */
+    const read = plexOnly(t) && counts.have > 0;
+    const summary = plexOnly(t) && !read ? [plexLibraries(lib), 'Episode availability unverified']
+      : [read ? plexLibraries(lib) : lib?.library, (tracked || read) && counts.total > 0 ? `${fmt.num(counts.have)} of ${fmt.num(counts.total)} episodes available` : '', lib?.size ? fileSize(lib.size) : ''];
     const opened = (tracked && counts.have > 0) || MQ.hash.get('season') != null || ['episodes', 'files'].includes(MQ.hash.get('tab')) || MQ.hash.get('at') === 'library' || location.hash.includes('ep.f.');
     return band('library', 'Files', html`${lib ? html`<p class="mq-file-summary">${MQ.join(summary.filter(Boolean), ' · ')}</p>` : html`<div class="mq-files-empty">${askBox(t)}</div>`}
-      ${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div>` : ''}
+      ${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div><div data-failed-releases></div>` : ''}
       <details class="mq-episode-inventory"${raw(opened ? ' open' : '')}><summary>Browse seasons and episodes${seasons ? html`<span>${MQ.plural(seasons, 'season')}</span>` : ''}</summary>
         <div id="seasons"></div>${folderLine(lib, true)}
         ${tracked ? MQ.kv([['Quality profile', lib.profile], ['Monitored', lib.monitored == null || monitors(t) ? '' : lib.monitored ? 'Yes' : 'No'],
@@ -797,13 +856,16 @@
   function wireSeasons(t, root) {
     const host = $('#seasons', root); if (!host) return;
     /* A season comes with its episodes, with the numbers of the episodes the library has, or with counts alone.
-       With counts alone its rows are placeholders until the season is opened and the server lists them. */
+       With counts alone its rows are placeholders until the season is opened and the server lists them. Whether an
+       episode has aired is the server's to say: a listed episode carries its state, and past the season's aired count
+       an episode the library lacks is not aired, so it is searched exactly when a search would take it. */
     const tracksEpisodes = !!t.library && !plexOnly(t);
     const seasons = (t.seasons || []).map(s => {
       const have = new Set(s.inLibrary || []);
       const listed = !!(s.episodes?.length || s.inLibrary);
+      const unaired = n => s.aired != null && n > s.aired;
       const eps = s.episodes?.length ? s.episodes : Array.from({ length: s.total || 0 }, (_, i) => (
-        s.inLibrary ? { number: i + 1, state: have.has(i + 1) ? 'available' : tracksEpisodes ? 'missing' : null } : { number: i + 1, placeholder: true }));
+        s.inLibrary ? { number: i + 1, waiting: MQ.live ? 'Waiting for episode details' : '', state: have.has(i + 1) ? 'available' : unaired(i + 1) ? 'unaired' : tracksEpisodes ? 'missing' : null } : { number: i + 1, placeholder: true }));
       return { ...s, eps, listed, name: s.name || (s.number === 0 ? 'Specials' : `Season ${s.number}`) };
     }).sort((a, b) => (a.number || 99) - (b.number || 99));
     if (!seasons.length) { host.innerHTML = String(MQ.empty('No seasons', '', 'show')); return; }
@@ -823,7 +885,7 @@
     const initial = seasons.find(s => String(s.number) === wanted) || latest;
     const open = new Set([initial.number]);
     const keyOf = (s, e) => `${s}:${e}`;
-    const stateOfEp = e => e.state || (e.placeholder ? '' : tracksEpisodes ? 'missing' : '');
+    const stateOfEp = e => e.file ? 'available' : e.state || (e.placeholder ? '' : tracksEpisodes ? 'missing' : '');
     const askable = e => !['available', 'requested', 'approved', 'searching', 'downloading', 'importing', 'processing'].includes(stateOfEp(e));
     const haveOf = s => (s.listed || s.have == null ? s.eps.filter(e => stateOfEp(e) === 'available').length : s.have);
     const totalOf = s => (s.listed || s.total == null ? s.eps.length : s.total);
@@ -862,7 +924,7 @@
         <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
         <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>
         <td class="c-num hide-md">${e.file ? fileSize(e.file.size) : ''}</td>
-        <td class="c-actions m-sub">${managerControls(t) && !e.placeholder ? searchButtons('episode', t, [episodeScope(s, e)], true) : ''}${e.placeholder ? '' : nativeAutoButton(t, { season: s.number, episode: e.number, label: fmt.ep(s.number, e.number), unaired: st === 'unaired' }, true)}${!e.placeholder && MQ.releases.nativeLibraries(t).length ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-native-search data-season="${s.number}" data-episode="${e.number}" aria-label="Native interactive search for ${fmt.ep(s.number,e.number)}">${icon('table','mq-icon--sm')}</button>` : ''}</td></tr>`;
+        <td class="c-actions m-sub">${managerControls(t) && !e.placeholder ? searchButtons('episode', t, [episodeScope(s, e)], true) : ''}${e.placeholder ? '' : nativeAutoButton(t, { season: s.number, episode: e.number, label: fmt.ep(s.number, e.number), unaired: e.state === 'unaired', waiting: e.waiting }, true)}${!e.placeholder && MQ.releases.nativeLibraries(t).length ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-native-search data-season="${s.number}" data-episode="${e.number}" aria-label="Native interactive search for ${fmt.ep(s.number,e.number)}">${icon('table','mq-icon--sm')}</button>` : ''}</td></tr>`;
     };
     const pickedScopes = () => seasons.flatMap(s => s.eps.filter(ep => picked.has(keyOf(s.number, ep.number))).map(ep => episodeScope(s, ep)));
     const seasonBlock = (s, only) => {
@@ -919,6 +981,11 @@
       const r = await MQ.season(id, s.number);
       const eps = r?.episodes || (Array.isArray(r) ? r : null);
       if (eps?.length) { s.eps = eps; s.episodes = eps; s.listed = true; paint(); }
+      else if (MQ.live) {
+        s.asked = false;
+        s.eps.forEach(e => { e.waiting = 'Episode details unavailable. Reopen the season to retry.'; });
+        paint();
+      }
     };
     /* The chosen Native library's choice and state of each episode of an open season, read once it is opened. An
        answer a change has overtaken is dropped. */
@@ -1009,7 +1076,7 @@
       if (el.closest('[data-toggle]')) {
         open.has(s.number) ? open.delete(s.number) : open.add(s.number);
         paint(); if (el.closest('[data-season-open]')) host.querySelector(`[data-s="${s.number}"] [data-season-open]`)?.focus({ preventScroll: true });
-        fill(s); if (open.has(s.number)) monFill(s); return;
+        if (open.has(s.number)) { fill(s); monFill(s); } return;
       }
       const tr = el.closest('tr[data-e]'); if (!tr || (el.closest('button, a, input') && !el.closest('[data-episode-open]'))) return;
       episodeDrawer(t, s, s.eps.find(x => x.number === Number(tr.dataset.e)), stateOfEp);
@@ -1039,8 +1106,8 @@
         ${ep.overview ? html`<h4>Episode overview</h4><p>${ep.overview}</p>` : ''}
         ${ep.still ? html`<img class="mq-episode-image" src="${MQ.img(ep.still, 'w780')}" alt="">` : ''}`,
       foot: f
-        ? html`${managerControls(t) ? searchButtons('episode', t, [episodeScope(s, ep)]) : ''}${nativeAutoButton(t, { ...episodeScope(s, ep), unaired: st === 'unaired' })}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process>${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}`
-        : html`<button class="mq-btn mq-btn--primary" data-close data-one>${icon('plus')}Request episode</button>${managerControls(t) ? searchButtons('episode', t, [episodeScope(s, ep)]) : ''}${nativeAutoButton(t, { ...episodeScope(s, ep), unaired: st === 'unaired' })}`,
+        ? html`${managerControls(t) ? searchButtons('episode', t, [episodeScope(s, ep)]) : ''}${nativeAutoButton(t, { ...episodeScope(s, ep), unaired: ep.state === 'unaired', waiting: ep.waiting })}${t.processing && MQ.proc ? html`<button type="button" class="mq-btn" data-process>${icon('refresh', 'mq-icon--sm')}Send to processing</button>` : ''}`
+        : html`<button class="mq-btn mq-btn--primary" data-close data-one>${icon('plus')}Request episode</button>${managerControls(t) ? searchButtons('episode', t, [episodeScope(s, ep)]) : ''}${nativeAutoButton(t, { ...episodeScope(s, ep), unaired: ep.state === 'unaired', waiting: ep.waiting })}`,
     });
     d.el.querySelector('[data-one]')?.addEventListener('click', () => MQ.request.open(t, { preset: { [s.number]: [ep.number] } }));
     d.el.addEventListener('change', async e => {
@@ -1127,7 +1194,16 @@
   }
 
   /* ----------------------------------------------------------------- history */
-  const EVENTS = { grabbed: ['Grabbed', 'info'], downloaded: ['Downloaded', 'info'], imported: ['Imported', 'ok'], upgraded: ['Upgraded', 'ok'], processed: ['Processed', 'proc'], failed: ['Failed', 'bad'], removed: ['Removed', 'mute'], requested: ['Requested', 'warn'], approved: ['Approved', 'info'], added: ['Added', 'ok'], processing: ['Processing', 'proc'], processing_failed: ['Processing failed', 'bad'], processing_refused: ['Processing refused', 'bad'] };
+  const EVENTS = { unconfirmed: ['Unconfirmed', 'warn'], pending: ['Pending', 'info'], grabbed: ['Grabbed', 'info'], downloaded: ['Downloaded', 'info'], imported: ['Imported', 'ok'], upgraded: ['Upgraded', 'ok'], processed: ['Processed', 'proc'], failed: ['Failed', 'bad'], removed: ['Removed', 'mute'], requested: ['Requested', 'warn'], approved: ['Approved', 'info'], added: ['Added', 'ok'], processing: ['Processing', 'proc'], processing_failed: ['Processing failed', 'bad'], processing_refused: ['Processing refused', 'bad'],
+    importing: ['Importing', 'info'], waiting: ['Waiting', 'warn'], refused: ['Refused', 'bad'], declined: ['Declined', 'mute'], canceled: ['Canceled', 'mute'] };
+  /* A Native grab's or import's line: the library setup it used, as it recorded it, and the library since. An import
+     held under an earlier revision offers Use current settings; a grab, and an import that ended, only say it. */
+  const nativeUse = n => html`<dl class="mq-hist-used" data-native="${n.kind}" data-native-id="${n.id}">
+      <div><dt>Library</dt><dd>${n.libraryName}</dd></div><div><dt>Revision</dt><dd>${n.revision}</dd></div>
+      <div><dt>Quality profile</dt><dd>${n.profile}</dd></div>
+      ${n.destination.map(d => html`<div class="mq-hist-dest"><dt>Destination</dt><dd><code>${d}</code></dd></div>`)}</dl>
+    ${n.changed ? html`<p class="mq-hist-changed"><span>${n.changed}</span>${n.actions.includes('use-current')
+      ? html`<button type="button" class="mq-btn mq-btn--sm" data-use-current="${n.id}">Use current settings</button>` : ''}</p>` : ''}`;
   function historyBand(t) {
     return band('history', 'History', html`<div class="mq-cols mb-5" id="histside" hidden></div><div id="histtable"></div>`);
   }
@@ -1138,7 +1214,7 @@
     const queue = t.queue || (act?.queue || []).filter(q => q.title.id === id);
     const events = t.history?.length ? t.history : (act?.history || []).filter(h => h.title.id === id);
     const asked = t.requests || [];
-    const rows = events.map((h, i) => ({ id: 'e' + i, at: h.at, event: h.event, episode: h.episode, quality: fmt.quality(h.quality), from: fmt.quality(h.from), source: h.source, detail: h.detail, group: h.group }));
+    const rows = events.map((h, i) => ({ id: 'e' + i, at: h.at, event: h.event, episode: h.episode, quality: fmt.quality(h.quality), from: fmt.quality(h.from), source: h.source, detail: h.detail, group: h.group, native: h.native }));
     /* What processing did to the title's files stands in the same table: a run that was imported, one that is open, one that failed or was refused. */
     const procEvent = r => (r.state === 'imported' ? 'processed' : MQ.proc.isOpen(r) ? 'processing' : ['failed', 'refused'].includes(r.state) ? 'processing_' + r.state : null);
     if (t.processing && MQ.proc) {
@@ -1161,6 +1237,7 @@
         ${asked.length ? html`<section class="mq-panel"><div class="mq-panel-head"><h3>Requests</h3><span class="mq-count">${asked.length}</span></div><div class="mq-list">${asked.map(request)}</div></section>` : ''}`);
       side.hidden = false;
     }
+    host.replaceChildren();
     MQ.table(host, {
       id: 'hist', toolbar: false, rows, pageSize: 25, sort: { key: 'at', dir: 'desc' },
       empty: { title: 'No history', icon: 'clock' },
@@ -1171,9 +1248,19 @@
         { key: 'event', label: 'Event', width: '130px', m: show ? 'side' : 'main', value: r => (EVENTS[r.event] || [fmt.cap(r.event)])[0], render: r => { const e = EVENTS[r.event] || [fmt.cap(r.event), 'mute']; return html`<span class="mq-state" data-tone="${e[1]}"><span class="mq-dot"></span>${e[0]}</span>`; } },
         { key: 'quality', label: 'Quality', render: r => (r.from ? html`<span class="mq-inline" style="gap:5px"><span class="muted">${r.from}</span>${icon('right', 'mq-icon--sm')}<b style="font-weight:550">${r.quality}</b></span>` : r.quality || '') },
         { key: 'group', label: 'Release group', cls: 'hide-lg c-dim' },
-        { key: 'detail', label: 'Detail', cls: 'c-dim', td: 'c-wrap', sort: false, m: 'sub' },
+        { key: 'detail', label: 'Detail', cls: 'c-dim', td: 'c-wrap', sort: false, m: 'sub', render: r => (r.native ? html`<span class="mono">${r.detail || ''}</span>${nativeUse(r.native)}` : r.detail || '') },
       ].filter(Boolean),
     });
+    /* Use current settings: the import goes by the library's revision now; its line is read again. */
+    host.onclick = async e => {
+      const use = e.target.closest('[data-use-current]'); if (!use) return;
+      use.disabled = true;
+      const r = await MQ.send('POST', `/imports/${encodeURIComponent(use.dataset.useCurrent)}/use-current`);
+      if (!r.ok) { use.disabled = false; MQ.toast(r.data?.title || r.data?.detail || "Couldn't change the import", 'bad'); return; }
+      MQ.toast('Current settings in use', 'ok');
+      const fresh = await MQ.title(id);
+      if (fresh) { t.history = fresh.history; wireHistory(t, root); }
+    };
   }
 
   /* ------------------------------------------------------------- section bar */
@@ -1233,6 +1320,7 @@
       if (t.processing && MQ.proc) MQ.proc.summary();
       show ? wireSeasons(t, root) : wireFiles(t, root);
       wireMonitoring(t, root);
+      wireFailed(t, root);
       wireHistory(t, root);
       wireTitleFacts(root);
       fitCast(root);
@@ -1245,6 +1333,8 @@
         const remove = e.target.closest('[data-mon-remove]');
         if (remove) { monitorRemove(remove, t); return; }
         if (e.target.closest('[data-mon-retry]')) { wireMonitoring(t, root); return; }
+        const allow = e.target.closest('[data-allow]');
+        if (allow) { failAllow(allow); return; }
         const rq = e.target.closest('[data-request]');
         if (rq) { MQ.request.open(t, rq.dataset.request === '4K' ? { targets: ['4K'] } : {}); return; }
         if (e.target.closest('[data-credits]')) { fullCredits(t); return; }

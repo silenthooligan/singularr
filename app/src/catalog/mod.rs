@@ -16,6 +16,8 @@ pub mod ingest;
 #[cfg(feature = "ssr")]
 pub mod scan;
 #[cfg(feature = "ssr")]
+pub mod server_files;
+#[cfg(feature = "ssr")]
 mod server_identity;
 #[cfg(feature = "ssr")]
 pub mod service;

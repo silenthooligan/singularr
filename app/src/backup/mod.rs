@@ -18,6 +18,7 @@ mod tools;
 
 use crate::core::config::Config;
 use crate::core::db::MIGRATOR;
+use crate::core::hold;
 use crate::core::journal::{self, Journal};
 use crate::core::outbox;
 use chrono::{DateTime, Utc};
@@ -37,10 +38,19 @@ pub const LEFT_OUT: &[&str] = &["search_documents", "search_state"];
 /// and the checks of them.
 pub const RECORDS: &[&str] = &["backups", "restore_checks"];
 
+/// The sign-in's tables whose rows a backup leaves out (#282): its sessions, its known devices
+/// and its pending setup and reset codes. A restored installation has no session in force and
+/// knows no device; its start makes a setup code when it needs one, and `singularrd
+/// reset-password` a reset code. The owner account, the second factor and the recovery codes
+/// stay in the backup. A backup made before holds their rows, and still restores.
+pub const SIGN_IN: &[&str] = &["owner_codes", "owner_devices", "owner_sessions"];
+
 /// The sealed columns, as `table.column`: each value opens with the connection key under the
 /// context its owner builds.
 pub const SEALED: &[&str] = &[
     "native_indexers.sealed_key",
+    "owner_account.totp_key_sealed",
+    "owner_account.totp_pending_sealed",
     "plex_connection.sealed_token",
     "release_links.sealed",
 ];
@@ -252,8 +262,7 @@ async fn backup_key(
     }
     let mut sealed = 0i64;
     for column in SEALED {
-        let table = column.split_once('.').map_or(*column, |(t, _)| t);
-        if store::has_table(conn, table)
+        if store::has_column(conn, column)
             .await
             .map_err(|e| read_failed(target, e))?
         {
@@ -560,6 +569,7 @@ async fn dump_in_snapshot(
     let mut left_out: Vec<String> = LEFT_OUT
         .iter()
         .chain(RECORDS)
+        .chain(SIGN_IN)
         .filter(|t| listed.iter().any(|l| l.name == **t))
         .map(|t| t.to_string())
         .collect();
@@ -615,7 +625,7 @@ async fn dump_in_snapshot(
         manifest.taken_at.to_rfc3339()
     ));
     lines.push(format!(
-        "Tables: {} with {rows} rows. Rows left out: {} (refilled at the first start, or this host's records)",
+        "Tables: {} with {rows} rows. Rows left out: {} (refilled at the first start, this host's records, or the sign-in's sessions, known devices and pending codes)",
         manifest.tables.len(),
         manifest.left_out.join(", ")
     ));
@@ -671,7 +681,7 @@ async fn read_manifest(
     let mut sealed = Vec::new();
     for column in SEALED {
         let table = column.split_once('.').map_or(*column, |(t, _)| t);
-        if listed.iter().any(|l| l.name == table) {
+        if listed.iter().any(|l| l.name == table) && store::has_column(conn, column).await? {
             sealed.push(manifest::Sealed {
                 column: column.to_string(),
                 values: store::sealed_count(conn, column).await?,
@@ -886,6 +896,9 @@ pub async fn restore(
     };
     lines.push(
         "Next: start Singularr on this database. It applies the migrations newer than the backup's and sets the portal's role again.".to_string(),
+    );
+    lines.push(
+        "Held: every session ended, and from that start nothing is sent and no API key is taken until the owner resumes on the Resume page, at /resume or through the banner at the top of every owner page.".to_string(),
     );
     Ok(Restored {
         manifest: opened.manifest,
@@ -1123,21 +1136,28 @@ async fn finish(
         let versions: Vec<i64> = manifest.migrations.iter().map(|m| m.version).collect();
         store::set_privileges(tx.conn(), &versions).await?;
         let acts = outbox::restored(&mut tx, ACTOR).await?;
+        // Every session of the backup ends: the owner and each viewer sign in again.
+        let (owner, viewers) = store::end_sessions(tx.conn()).await?;
         store::close_restore(tx.conn()).await?;
+        let mut body = serde_json::json!({
+            "folder": folder.display().to_string(),
+            "taken_at": manifest.taken_at,
+            "program": manifest::shown(&manifest.program),
+            "dump_sha256": manifest.dump.sha256,
+            "verified": verified,
+            "unverified_source": unverified_source,
+            "acts_unknown": acts.len(),
+            "sessions_ended": owner,
+            "viewer_sessions_ended": viewers,
+        });
+        // The hold: nothing is sent until the owner resumes. The first start writes it.
+        body[hold::ASKED] = serde_json::Value::Bool(true);
         tx.append_one(journal::event(
-            "workspace_restored",
+            hold::RESTORED,
             "workspace",
             manifest.installation.as_deref().unwrap_or("workspace"),
             ACTOR,
-            serde_json::json!({
-                "folder": folder.display().to_string(),
-                "taken_at": manifest.taken_at,
-                "program": manifest::shown(&manifest.program),
-                "dump_sha256": manifest.dump.sha256,
-                "verified": verified,
-                "unverified_source": unverified_source,
-                "acts_unknown": acts.len(),
-            }),
+            body,
         ))
         .await?;
         tx.commit().await?;
@@ -1384,6 +1404,11 @@ async fn open_sealed(
             sealed.push((context, link));
         }
     }
+    if store::has_column(conn, "owner_account.totp_key_sealed").await? {
+        for value in store::owner_keys(conn).await? {
+            sealed.push((singularr_platform::signin::KEY_CONTEXT.to_string(), value));
+        }
+    }
     let open = match key {
         Some(key) => sealed
             .iter()
@@ -1547,6 +1572,47 @@ pub async fn doctor_lines(setup: &Setup, pool: Option<&sqlx::PgPool>) -> Vec<Doc
             hint: "Mount a volume at /backups (SINGULARR_BACKUP_DIR), writable by uid 10001. Run singularrd backup from the host's scheduler, and check a backup now and then with singularrd restore-check",
         },
     ]
+}
+
+/// The doctor's line on the hold after a restore (`core::hold`, part B2): open, with its backup
+/// and since when; asked for by a restore the next start takes up; or none. `None` without a
+/// database, or with one the hold's migration (0092) has not reached.
+pub async fn hold_line(pool: Option<&sqlx::PgPool>) -> Option<DoctorLine> {
+    let pool = pool?;
+    let ready: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.workspace_holds') IS NOT NULL")
+            .fetch_one(pool)
+            .await
+            .ok()?;
+    if !ready {
+        return None;
+    }
+    let shown = |at: DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let (warn, found) = match (hold::held(pool).await, hold::asked(pool).await) {
+        (Ok(Some(h)), _) => (
+            true,
+            format!(
+                "held since {}: restored from the backup of {}; nothing is sent and every API key is refused until the owner resumes",
+                shown(h.set_at),
+                shown(h.backup_taken_at)
+            ),
+        ),
+        (Ok(None), Ok(Some(a))) => (
+            true,
+            format!(
+                "the restore of the backup of {} holds from the next start",
+                shown(a.backup_taken_at)
+            ),
+        ),
+        (Ok(None), Ok(None)) => (false, "none".to_string()),
+        (Err(e), _) | (_, Err(e)) => (true, format!("not read: {e}")),
+    };
+    Some(DoctorLine {
+        warn,
+        what: "Hold after a restore",
+        found,
+        hint: "Signed in as the owner, open the Resume page (the banner at the top of every owner page, or /resume) and resume once the restored workspace looks right",
+    })
 }
 
 /// The three commands as `singularrd` runs them: `args` from the command's name on. Exit 0 when

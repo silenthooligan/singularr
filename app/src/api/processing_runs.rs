@@ -381,9 +381,19 @@ async fn standing(
         .await?
         .filter(|a| a.integration == service);
     let expected = singularr_core::flow::compile::description(&flow.key, &flow.steps_hash());
-    let applied = apply
-        .as_ref()
-        .is_some_and(|a| a.flow["description"].as_str() == Some(expected.as_str()));
+    // A flow applied in the native form holds its settings as plugin inputs: it is applied while
+    // every variant it makes now is written with the same plugins and inputs (S3 of #254). The
+    // description holds only the steps' kinds, so a quality saved since reads the same there.
+    let applied = apply.as_ref().is_some_and(|a| {
+        let documents = Documents::of_apply(a);
+        a.flow["description"].as_str() == Some(expected.as_str())
+            && (flow.output.to == singularr_core::flow::To::CheckOnly
+                || !documents.native()
+                || singularr_core::flow::compile::native_written_now(
+                    flow,
+                    &documents.flows().collect::<Vec<_>>(),
+                ))
+    });
     let served: Vec<String> = flow
         .served_roots(&installed.root_ids)
         .into_iter()
@@ -466,6 +476,8 @@ const OPEN_RUN: &str = crate::processing::rules::OPEN_RUN;
 const NOT_RECORDED: &str = triggers::NOT_RECORDED;
 const NEEDS_APPLY: &str = triggers::NEEDS_APPLY;
 const NO_ROOT: &str = "No queue root for this file";
+/// Why a run of a flow applied in the native form takes no settings chosen for it.
+const NATIVE_CHOSEN: &str = "This flow runs on Tdarr's own plugins with the settings it was applied with: a run takes no chosen settings. Edit the flow and apply it to change them.";
 const NOT_READABLE: &str = "File not readable";
 
 /// A file's value as a plan says it, in the pages' words: a video codec by its name (`HEVC`, not
@@ -629,10 +641,24 @@ async fn plan_read(
         .ok_or_else(|| AppError::not_found(format!("There is no flow `{}`.", key.trim())))?;
     let flow = in_force.flow.clone();
     let standing = standing(state, service, &flow, &read.path, &installed).await?;
+    // The flow as applied is of the native form: the run takes its plan's variant (S3 of #254).
+    let native = flow.output.to != singularr_core::flow::To::CheckOnly
+        && standing
+            .apply
+            .as_ref()
+            .is_some_and(|a| Documents::of_apply(a).native());
     let (path, copy, facts) = (&read.path, &read.copy, &read.facts);
     let probed = read.probe.is_some();
+    // A flow Tdarr's own plugins run takes its settings from the graph's fixed inputs: a setting
+    // chosen for one run would never reach it.
+    if let Some(why) = chosen_refused(native, chosen) {
+        return Err(AppError::bad_request(why));
+    }
     let mut plan =
         flow_run::plan(&flow, facts, chosen).map_err(|e| AppError::bad_request(e.to_string()))?;
+    if native {
+        flow_run::hold_native(&mut plan, facts);
+    }
 
     let integration = state.config.integration(&copy.engine);
     let manager_type = integration.map(|i| i.kind.as_str().to_string());
@@ -889,10 +915,13 @@ async fn plan_read(
             protections: copy.protections.clone(),
         },
         root: standing.root.as_ref().map(|r| r.id.clone()),
-        library: standing
-            .root
-            .as_ref()
-            .map(|r| singularr_core::flow::compile::library_id(&flow.key, &r.id)),
+        library: standing.root.as_ref().map(|r| {
+            singularr_core::flow::compile::variant_library_id(
+                &flow.key,
+                plan.variant.as_deref().filter(|_| native),
+                &r.id,
+            )
+        }),
         probed,
         facts: PlanFacts {
             width: facts.width,
@@ -969,14 +998,29 @@ pub(super) async fn options(
     let mut options = Vec::new();
     for f in &installed.flows {
         let flow = &f.flow;
-        let plan = flow_run::plan(flow, &read.facts, &Chosen::new())
-            .map_err(|e| AppError::bad_request(e.to_string()))?;
+        // A flow whose stored version fails its checks cannot run: it is listed with why, and
+        // the other flows are planned as ever.
+        let mut plan = match planned_or_refused(f, &read.facts) {
+            Ok(plan) => plan,
+            Err(refused) => {
+                options.push(*refused);
+                continue;
+            }
+        };
         let off_manager = flow
             .managers
             .as_ref()
             .is_some_and(|m| !m.iter().any(|id| id == &copy.engine));
-        let unfit = misfit(&plan, off_manager.then_some(manager.as_str()));
         let at = standing(state, &service, flow, &read.path, &installed).await?;
+        let native = flow.output.to != singularr_core::flow::To::CheckOnly
+            && at
+                .apply
+                .as_ref()
+                .is_some_and(|a| Documents::of_apply(a).native());
+        if native {
+            flow_run::hold_native(&mut plan, &read.facts);
+        }
+        let unfit = misfit(&plan, off_manager.then_some(manager.as_str()));
         // Why a run of a flow that takes the file would not start now, by code and in words. A
         // run that would stop at staged is none: Tdarr's `enqueue` is the act that starts it.
         let blocked: Option<(&str, String)> = if held.is_some() {
@@ -996,13 +1040,7 @@ pub(super) async fn options(
         let stat = stats
             .iter()
             .find(|s| s.integration == service && s.flow == worker_flow);
-        let audio = plan
-            .steps
-            .iter()
-            .find(|s| s.kind == singularr_core::flow::StepKind::Audio)
-            .map(|s| OptionAudio {
-                languages: s.settings.get("languages").cloned(),
-            });
+        let audio = audio_choice(&plan, native);
         options.push(FlowOption {
             flow: flow.key.clone(),
             label: flow.name.clone(),
@@ -1061,6 +1099,67 @@ pub(super) async fn options(
         options,
         dual_audio: flow_run::language_code_of_tag(&language).map(|c| vec![c.to_string()]),
     })
+}
+
+/// Why a run of a flow applied in the native form refuses settings chosen for it: they would never
+/// reach the graph's fixed inputs (finding 6 of review 1). `None`: the run takes them.
+fn chosen_refused(native: bool, chosen: &Chosen) -> Option<&'static str> {
+    (native && chosen.values().any(|m| !m.is_empty())).then_some(NATIVE_CHOSEN)
+}
+
+/// The audio choice the options offer for a flow's plan: its audio step's languages. None for a
+/// flow applied in the native form, which takes no chosen settings.
+fn audio_choice(plan: &flow_run::Plan, native: bool) -> Option<OptionAudio> {
+    if native {
+        return None;
+    }
+    plan.steps
+        .iter()
+        .find(|s| s.kind == singularr_core::flow::StepKind::Audio)
+        .map(|s| OptionAudio {
+            languages: s.settings.get("languages").cloned(),
+        })
+}
+
+/// A flow's plan for the options with nothing chosen, or, where its stored version fails the
+/// checks a save holds it to, its option as not runnable with why (finding 5 of review 1).
+fn planned_or_refused(
+    f: &flows::InForce,
+    facts: &flow_run::Facts,
+) -> Result<flow_run::Plan, Box<FlowOption>> {
+    flow_run::plan(&f.flow, facts, &Chosen::new())
+        .map_err(|e| Box::new(refused_option(f, e.to_string())))
+}
+
+/// The option of a flow that cannot be planned: its stored version fails the checks a save holds
+/// it to. It never runs, and says why.
+fn refused_option(f: &flows::InForce, why: String) -> FlowOption {
+    FlowOption {
+        flow: f.flow.key.clone(),
+        label: f.flow.name.clone(),
+        about: None,
+        fits: false,
+        would_send: Some(false),
+        unfit: Some(why.clone()),
+        mode: None,
+        reason: Some("flow_refused".to_string()),
+        why: Some(why),
+        open_run: None,
+        queue: None,
+        worker: None,
+        runs: 0,
+        saved_percent: None,
+        median_seconds: None,
+        last_run: None,
+        version: f.version,
+        steps: f
+            .flow
+            .steps
+            .iter()
+            .map(|s| s.kind().label().to_string())
+            .collect(),
+        audio: None,
+    }
 }
 
 fn chosen_of(settings: &Option<BTreeMap<String, Map<String, Value>>>) -> Chosen {
@@ -1542,7 +1641,10 @@ async fn queue(state: &AppState) -> AppResult<QueueView> {
                 .collect();
             let running: Vec<ControllerRunView> = of
                 .iter()
-                .filter(|r| crate::processing::model::IN_TDARR.contains(&r.state.as_str()))
+                .filter(|r| {
+                    crate::processing::model::IN_TDARR.contains(&r.state.as_str())
+                        && !runs::held_for_flow(r)
+                })
                 .map(|r| ControllerRunView::of(r))
                 .collect();
             QueueClass {
@@ -1552,7 +1654,9 @@ async fn queue(state: &AppState) -> AppResult<QueueView> {
                 in_tdarr: running.len(),
                 queued: of
                     .iter()
-                    .filter(|r| r.state == crate::processing::model::QUEUED)
+                    .filter(|r| {
+                        r.state == crate::processing::model::QUEUED || runs::held_for_flow(r)
+                    })
                     .map(|r| ControllerRunView::of(r))
                     .collect(),
                 running,
@@ -1874,5 +1978,64 @@ mod grants_tests {
             assert!(handback_grants(&caller(&["import-file"]), &plan, Some(&manager)).is_ok());
             assert!(handback_grants(&caller(&["import-file"]), &plan, None).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+
+    fn in_force(flow: Value) -> flows::InForce {
+        flows::InForce {
+            flow: Flow::from_json(flow).expect("reads"),
+            version: Some(3),
+            stored: None,
+            file: None,
+        }
+    }
+
+    /// Finding 5 of review 1: a flow whose stored version fails the checks a save holds it to is
+    /// one option, not runnable, with words that name it; a flow that passes plans as ever.
+    #[test]
+    fn a_stored_flow_that_fails_its_checks_is_an_option_that_cannot_run() {
+        let old = in_force(
+            json!({"key": "old", "name": "Old", "output": {"to": "manager"},
+            "steps": [{"kind": "audio", "codec": "copy", "languages": {"original_and": ["english"]}}]}),
+        );
+        let refused = *planned_or_refused(&old, &Facts::default()).unwrap_err();
+        assert_eq!(refused.flow, "old");
+        assert_eq!(refused.reason.as_deref(), Some("flow_refused"));
+        assert_eq!(refused.would_send, Some(false));
+        assert!(!refused.fits);
+        let why = refused.why.clone().unwrap_or_default();
+        assert!(
+            why.starts_with("The flow Old's setting `languages`"),
+            "{why}"
+        );
+        assert_eq!(refused.version, Some(3));
+        let fine = in_force(
+            json!({"key": "fine", "name": "Fine", "output": {"to": "manager"},
+            "steps": [{"kind": "video", "codec": "hevc", "quality": {"cq": 22}}]}),
+        );
+        assert!(planned_or_refused(&fine, &Facts::default()).is_ok());
+    }
+
+    /// Finding 6 of review 1: a run of a flow applied in the native form takes no chosen
+    /// settings, and its options offer no audio choice; any other flow keeps both.
+    #[test]
+    fn a_native_run_takes_no_chosen_settings_and_offers_no_audio_choice() {
+        let chosen = Chosen::from([(
+            "audio".to_string(),
+            json!({"commentary": "keep"}).as_object().unwrap().clone(),
+        )]);
+        assert_eq!(chosen_refused(true, &chosen), Some(NATIVE_CHOSEN));
+        assert_eq!(chosen_refused(false, &chosen), None);
+        assert_eq!(chosen_refused(true, &Chosen::new()), None);
+        let flow = Flow::from_json(json!({"key": "a", "name": "A", "output": {"to": "manager"},
+            "steps": [{"kind": "audio", "codec": "copy", "lossless": "drop"}]}))
+        .unwrap();
+        let plan = flow_run::plan(&flow, &Facts::default(), &Chosen::new()).unwrap();
+        assert!(audio_choice(&plan, false).is_some());
+        assert!(audio_choice(&plan, true).is_none());
     }
 }

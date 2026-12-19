@@ -1,0 +1,26 @@
+[flow]
+key = "downscale-1080p"
+name = "Downscale to 1080p"
+
+[[step]]
+kind = "check"
+when = { height = { max = 1440 } }
+then = "skip"
+reason = "Video height is 1440 pixels or less"
+
+[[step]]
+kind = "video"
+codec = "hevc"
+quality = { cq = 25 }
+by_height."2160p" = { scale = "1080p" }
+
+[[step]]
+kind = "container"
+format = "mkv"
+
+[[step]]
+kind = "verify"
+video_coverage = 0.9
+
+[output]
+to = "in_place"

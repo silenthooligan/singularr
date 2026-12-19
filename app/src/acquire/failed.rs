@@ -1,0 +1,587 @@
+//! Failed downloads of Native grabs (GitHub #12).
+//!
+//! - **The record.** The downloads pass gives each client's listing here ([`observe`]). A
+//!   confirmed grab of a library that is Native now, whose download the listing shows as Failed, is
+//!   noted at the first such read (`native_grabs.failed_seen_at`); a read that lists it in another
+//!   status takes the note off. A read [`CONFIRM_MINUTES`] or more after the note records the
+//!   failure, once for the grab however many reads follow (`failed_releases`), journaled as
+//!   `download_failed` by the client's read. A client that cannot be read gives no listing: nothing
+//!   is noted or recorded, and its grabs keep holding their scopes (`api::native_auto`). A grab
+//!   whose import placed its download is never recorded, whatever its client says of it later.
+//! - **The release** is the grab's: its offer at its source (the indexer's guid), its torrent's
+//!   info hash, the id of its job in the client, its name of the same protocol the last fallback
+//!   ([`Failure::matches`]); an offer's protocol is its kept link's when the offer names none.
+//! - **The refusal.** A release on its scope's failed list, not allowed again, is refused for that
+//!   scope ([`refuse`]): in the interactive list and in the automatic search alike, as both search
+//!   through `api::native_search::discover`. Its first reason says where and when it failed
+//!   ([`Failure::reason`]). The owner may still grab it by confirming; a key cannot. The list is a
+//!   scope's (a movie and its cut, one episode), never a release's everywhere.
+//! - **The hold.** A recorded failure no longer holds its scope (`grabs::store::named_of_scope`).
+//!   The download stays in its client; Activity shows it Failed with the reason.
+//! - **The search again** (`api::failed_releases`): one automatic search of the scope a failure,
+//!   while the scope is wanted; [`SEARCHES_PER_DAY`] a scope in a day at most, then the failure
+//!   waits ([`SEARCH_CAPPED`]) and a press still searches.
+//! - **Allow again** ([`allow`]) lifts the refusal, journaled. The record stays: no later read
+//!   records the same grab again.
+//! - Connected libraries are their managers': nothing here reads a grab of a library that is not
+//!   Native now, nor a download no grab names.
+
+use crate::core::journal::{Journal, event};
+use crate::engines::{ClientDownload, DownloadStatus};
+use chrono::{DateTime, Utc};
+use serde_json::json;
+use singularr_core::decision::{self, Kind, Reason};
+use sqlx::PgPool;
+use std::collections::{HashMap, HashSet};
+
+use super::native::Results;
+
+/// How long a download stays Failed, from the first read that listed it so to a later one, before
+/// its failure is recorded.
+pub const CONFIRM_MINUTES: i32 = 5;
+/// The automatic searches of one scope its failures start in a day.
+pub const SEARCHES_PER_DAY: i64 = 3;
+/// Why a failure starts no search: its scope had [`SEARCHES_PER_DAY`] in the last day.
+pub const SEARCH_CAPPED: &str = "Failed three times today: search again by hand";
+/// The channel a recorded failure wakes the searches again on.
+pub const CHANNEL: &str = "failed_downloads";
+/// The reason's code a refused release carries.
+pub const CODE: &str = "failed_download";
+/// The journal's kinds.
+pub const RECORDED: &str = "download_failed";
+pub const ALLOWED: &str = "failed_release_allowed";
+/// The states of an import that placed its download: placed, in the media server, imported.
+const IMPORT_DONE: [&str; 3] = ["placed", "in_server", "imported"];
+
+/// One recorded failure.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Failure {
+    pub id: i64,
+    pub act_id: i64,
+    pub open_key: String,
+    pub library_id: String,
+    pub kind: String,
+    pub tmdb_id: i64,
+    pub title_id: Option<i64>,
+    pub title: String,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    pub edition: Option<String>,
+    pub source: String,
+    pub indexer_id: i64,
+    pub indexer: String,
+    pub release_key: String,
+    pub info_hash: Option<String>,
+    pub download_id: String,
+    pub release: String,
+    pub protocol: String,
+    pub client: String,
+    pub client_name: String,
+    pub message: Option<String>,
+    pub failed_at: DateTime<Utc>,
+    pub search: String,
+    pub search_reason: Option<String>,
+    pub searched_at: Option<DateTime<Utc>>,
+    pub allowed_at: Option<DateTime<Utc>>,
+    pub allowed_by: Option<String>,
+}
+
+const COLUMNS: &str = "id, act_id, open_key, library_id, kind, tmdb_id, title_id, title, season,
+    episodes, edition, source, indexer_id, indexer, release_key, info_hash, download_id, release,
+    protocol, client, client_name, message, failed_at, search, search_reason, searched_at,
+    allowed_at, allowed_by";
+
+/// An offer as a search found it, by what names its release.
+pub struct Offered<'a> {
+    pub source: &'a str,
+    pub indexer: i64,
+    pub key: &'a str,
+    pub name: &'a str,
+    pub protocol: Option<&'a str>,
+    pub info_hash: Option<&'a str>,
+}
+
+impl Failure {
+    /// Why its release is refused: `Failed in qBittorrent on 2026-12-15`.
+    pub fn reason(&self) -> String {
+        format!(
+            "Failed in {} on {}",
+            self.client_name,
+            self.failed_at.format("%Y-%m-%d")
+        )
+    }
+
+    /// The refusal a search gives its release.
+    pub fn refusal(&self) -> Reason {
+        Reason {
+            kind: Kind::Source,
+            code: CODE.to_string(),
+            label: self.reason(),
+            detail: None,
+        }
+    }
+
+    /// Whether an offer is the release that failed: the same offer at the same source; else, when
+    /// both name an info hash, the same hash; else the same name, of the same protocol. An offer
+    /// whose protocol is not known is never the one that failed by its name alone.
+    pub fn matches(&self, o: &Offered<'_>) -> bool {
+        if o.source == self.source && o.indexer == self.indexer_id && o.key == self.release_key {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (o.info_hash, self.info_hash.as_deref()) {
+            return a.eq_ignore_ascii_case(b);
+        }
+        o.protocol == Some(self.protocol.as_str()) && o.name.eq_ignore_ascii_case(&self.release)
+    }
+}
+
+/// One read of a download client by the downloads pass, its listing in hand: the failures it
+/// recorded. A grab's download listed as Failed is noted on its first such read and recorded by a
+/// read [`CONFIRM_MINUTES`] after it; one listed in another status is no longer noted.
+pub async fn observe(
+    pool: &PgPool,
+    journal: &Journal,
+    client: &str,
+    downloads: &[ClientDownload],
+) -> Result<usize, sqlx::Error> {
+    if downloads.is_empty() {
+        return Ok(0);
+    }
+    let mut seen = HashSet::new();
+    let (mut ids, mut failed, mut states) = (Vec::new(), Vec::new(), Vec::new());
+    for d in downloads {
+        let id = d.download_id.trim().to_ascii_uppercase();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        ids.push(id);
+        failed.push(d.status == DownloadStatus::Failed);
+        states.push(d.state.trim().to_string());
+    }
+    // The first read that lists a download as Failed; a read in another status takes it off.
+    sqlx::query(
+        "UPDATE native_grabs g SET failed_seen_at = CASE WHEN d.failed THEN now() END
+         FROM acts a, defined_libraries l, unnest($2::text[], $3::bool[]) AS d(id, failed)
+         WHERE g.client = $1 AND g.download_id = d.id AND a.id = g.act_id AND l.id = g.library_id
+           AND a.state = 'confirmed' AND NOT l.archived
+           AND l.definition #>> '{choices,mode}' = 'native'
+           AND (g.failed_seen_at IS NULL) = d.failed
+           AND NOT EXISTS (SELECT 1 FROM failed_releases f WHERE f.act_id = g.act_id)",
+    )
+    .bind(client)
+    .bind(&ids)
+    .bind(&failed)
+    .execute(pool)
+    .await?;
+    // Nothing listed as Failed: nothing to record, and the journal is not taken.
+    if !failed.contains(&true) {
+        return Ok(0);
+    }
+    let mut tx = journal.begin(pool).await?;
+    // A grab whose import placed its download is never recorded, whatever its client says of it
+    // later (`error`, `missingFiles` once its files were cleaned): the import stands placed, in
+    // the media server or imported, or it placed a file it keeps (`import::model::KEPT`), as an
+    // import examined again or closed beside a file it placed does.
+    let recorded: Vec<Failure> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO failed_releases (act_id, open_key, library_id, kind, tmdb_id, title_id, title,
+             season, episodes, edition, source, indexer_id, indexer, release_key, info_hash,
+             download_id, release, protocol, client, client_name, message)
+         SELECT g.act_id, a.open_key, g.library_id, g.kind, g.tmdb_id, g.title_id, g.title,
+             g.season, g.episodes, g.edition, g.source, g.indexer_id, g.indexer, g.release_key,
+             g.info_hash, g.download_id, g.release, g.protocol, g.client,
+             coalesce(nullif(a.request->>'client_name', ''), g.client), nullif(d.state, '')
+         FROM native_grabs g
+         JOIN acts a ON a.id = g.act_id
+         JOIN defined_libraries l ON l.id = g.library_id
+         JOIN unnest($2::text[], $3::bool[], $4::text[]) AS d(id, failed, state)
+           ON d.id = g.download_id
+         WHERE g.client = $1 AND d.failed AND a.state = 'confirmed' AND a.open_key IS NOT NULL
+           AND NOT l.archived AND l.definition #>> '{{choices,mode}}' = 'native'
+           AND g.failed_seen_at <= now() - make_interval(mins => $5)
+           AND NOT EXISTS (
+               SELECT 1 FROM native_imports i
+               WHERE i.grab_act_id = g.act_id
+                 AND (i.state = ANY($6)
+                      OR EXISTS (SELECT 1 FROM native_import_files n
+                                 WHERE n.import_id = i.id AND n.state = ANY($7))))
+         ON CONFLICT (act_id) DO NOTHING
+         RETURNING {COLUMNS}"
+    )))
+    .bind(client)
+    .bind(&ids)
+    .bind(&failed)
+    .bind(&states)
+    .bind(CONFIRM_MINUTES)
+    .bind(IMPORT_DONE.as_slice())
+    .bind(crate::import::model::KEPT.as_slice())
+    .fetch_all(tx.conn())
+    .await?;
+    for f in &recorded {
+        tx.append_one(recorded_event(f, client)).await?;
+    }
+    if !recorded.is_empty() {
+        sqlx::query("SELECT pg_notify($1, '')")
+            .bind(CHANNEL)
+            .execute(tx.conn())
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(recorded.len())
+}
+
+/// The title a failure's events are about: the catalog's, else `movie-603`.
+fn subject(f: &Failure) -> String {
+    f.title_id
+        .map_or_else(|| format!("{}-{}", f.kind, f.tmdb_id), |id| id.to_string())
+}
+
+fn recorded_event(f: &Failure, client: &str) -> crate::core::journal::NewEvent {
+    event(
+        RECORDED,
+        "title",
+        subject(f),
+        &format!("sync:{client}"),
+        json!({
+            "failure": f.id,
+            "act": f.act_id,
+            "title_id": f.title_id,
+            "title": f.title,
+            "kind": f.kind,
+            "tmdb_id": f.tmdb_id,
+            "season": f.season,
+            "episodes": f.episodes,
+            "edition": f.edition,
+            "library": f.library_id,
+            "release": f.release,
+            "indexer": f.indexer,
+            "client": f.client,
+            "client_name": f.client_name,
+            "download_id": f.download_id,
+            "message": f.message,
+        }),
+    )
+}
+
+/// The release that failed for a scope, refused in a search of it: the reason first among its
+/// reasons, and not accepted. The offers are ordered again (`decision::prefer`), so a refused one
+/// goes after every release that can be taken. `open_key`: the scope, as a grab of it names it
+/// (`grabs::open_key_of`).
+pub async fn refuse(
+    pool: &PgPool,
+    results: &mut Results,
+    open_key: &str,
+) -> Result<(), sqlx::Error> {
+    if results.offers.is_empty() {
+        return Ok(());
+    }
+    let failures = refusals(pool, open_key).await?;
+    if failures.is_empty() {
+        return Ok(());
+    }
+    // What each offer's kept link names: its protocol, and a torrent's info hash. An offer of the
+    // collected releases carries no link of its own when it is judged (its protocol is filled in
+    // after this, by the grab's options), so its kept link is the only word on its protocol.
+    let sources: Vec<&str> = results
+        .offers
+        .iter()
+        .map(|f| f.connector.as_str())
+        .collect();
+    let indexers: Vec<i64> = results.offers.iter().map(|f| f.indexer).collect();
+    let keys: Vec<&str> = results.offers.iter().map(|f| f.release.as_str()).collect();
+    let links: HashMap<(String, i64, String), (String, Option<String>)> =
+        sqlx::query_as::<_, (String, i64, String, String, Option<String>)>(
+            "SELECT l.source, l.indexer, l.item_key, l.protocol, l.info_hash
+         FROM release_links l
+         JOIN unnest($1::text[], $2::bigint[], $3::text[]) AS o(source, indexer, key)
+           ON l.source = o.source AND l.indexer = o.indexer AND l.item_key = o.key",
+        )
+        .bind(&sources)
+        .bind(&indexers)
+        .bind(&keys)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|(s, i, k, p, h)| ((s, i, k), (p, h)))
+        .collect();
+    let mut refused = false;
+    for found in &mut results.offers {
+        let link = links.get(&(
+            found.connector.clone(),
+            found.indexer,
+            found.release.clone(),
+        ));
+        let offered = Offered {
+            source: &found.connector,
+            indexer: found.indexer,
+            key: &found.release,
+            name: &found.candidate.offer.name,
+            protocol: found
+                .protocol
+                .as_deref()
+                .or_else(|| link.map(|(p, _)| p.as_str())),
+            info_hash: link.and_then(|(_, h)| h.as_deref()),
+        };
+        let Some(f) = failures.iter().find(|f| f.matches(&offered)) else {
+            continue;
+        };
+        let c = &mut found.candidate;
+        if c.reasons.iter().any(|r| r.code == CODE) {
+            continue;
+        }
+        c.reasons.insert(0, f.refusal());
+        c.accepted = false;
+        refused = true;
+    }
+    if refused {
+        results
+            .offers
+            .sort_by(|a, b| decision::prefer(&a.candidate, &b.candidate));
+    }
+    Ok(())
+}
+
+// The store ---------------------------------------------------------------------------------------
+
+/// A scope's failures not allowed again, newest first.
+pub async fn refusals(pool: &PgPool, open_key: &str) -> Result<Vec<Failure>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM failed_releases
+         WHERE open_key = $1 AND allowed_at IS NULL
+         ORDER BY id DESC LIMIT 200"
+    )))
+    .bind(open_key)
+    .fetch_all(pool)
+    .await
+}
+
+/// A title's failures in every library, newest first.
+pub async fn of_title(pool: &PgPool, kind: &str, tmdb: i64) -> Result<Vec<Failure>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM failed_releases
+         WHERE kind = $1 AND tmdb_id = $2
+         ORDER BY id DESC LIMIT 200"
+    )))
+    .bind(kind)
+    .bind(tmdb)
+    .fetch_all(pool)
+    .await
+}
+
+/// The failures of these grabs.
+pub async fn of_acts(pool: &PgPool, acts: &[i64]) -> Result<Vec<Failure>, sqlx::Error> {
+    if acts.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM failed_releases WHERE act_id = ANY($1)"
+    )))
+    .bind(acts)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn one(pool: &PgPool, id: i64) -> Result<Option<Failure>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM failed_releases WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Allow again: the refusal lifted by `actor`, journaled. One already allowed is as it was.
+pub async fn allow(
+    pool: &PgPool,
+    journal: &Journal,
+    id: i64,
+    actor: &str,
+) -> Result<Option<Failure>, sqlx::Error> {
+    let mut tx = journal.begin(pool).await?;
+    let allowed: Option<Failure> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE failed_releases SET allowed_at = now(), allowed_by = $2
+         WHERE id = $1 AND allowed_at IS NULL
+         RETURNING {COLUMNS}"
+    )))
+    .bind(id)
+    .bind(actor)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(f) = allowed else {
+        drop(tx);
+        return one(pool, id).await;
+    };
+    tx.append_one(event(
+        ALLOWED,
+        "title",
+        subject(&f),
+        actor,
+        json!({
+            "failure": f.id,
+            "act": f.act_id,
+            "title_id": f.title_id,
+            "title": f.title,
+            "kind": f.kind,
+            "tmdb_id": f.tmdb_id,
+            "season": f.season,
+            "episodes": f.episodes,
+            "edition": f.edition,
+            "library": f.library_id,
+            "release": f.release,
+            "client": f.client,
+            "client_name": f.client_name,
+        }),
+    ))
+    .await?;
+    tx.commit().await?;
+    Ok(Some(f))
+}
+
+/// The failures whose search is due, oldest first.
+pub async fn due(pool: &PgPool, limit: i64) -> Result<Vec<Failure>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM failed_releases WHERE search = 'due' ORDER BY id LIMIT $1"
+    )))
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// The searches a scope's failures started in the last day.
+pub async fn searches_today(pool: &PgPool, open_key: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM failed_releases
+         WHERE open_key = $1 AND search = 'started' AND searched_at > now() - interval '1 day'",
+    )
+    .bind(open_key)
+    .fetch_one(pool)
+    .await
+}
+
+/// A due failure's search as it came out: `started`, `waiting` or `skipped`, with why. Once.
+pub async fn settle_search(
+    pool: &PgPool,
+    id: i64,
+    search: &str,
+    reason: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE failed_releases
+         SET search = $2, search_reason = $3,
+             searched_at = CASE WHEN $2 = 'started' THEN now() END
+         WHERE id = $1 AND search = 'due'",
+    )
+    .bind(id)
+    .bind(search)
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// The request a failed grab served (its portal intent): the search again serves it too.
+pub async fn intent_of(pool: &PgPool, act: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT intent_id FROM native_grabs WHERE act_id = $1")
+        .bind(act)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAME: &str = "Fixture.Film.1999.1080p.WEB-DL.x265-GRP";
+    const HASH: &str = "C12FE1C06BBA254A9DC9F519B335AA7C1367A88A";
+    const OTHER_HASH: &str = "D23FE1C06BBA254A9DC9F519B335AA7C1367A88B";
+
+    /// The failure of the offer `rel-1` at `feed-1`, named [`NAME`].
+    fn failure(protocol: &str, info_hash: Option<&str>) -> Failure {
+        Failure {
+            id: 1,
+            act_id: 7,
+            open_key: "films/movie/603".into(),
+            library_id: "films".into(),
+            kind: "movie".into(),
+            tmdb_id: 603,
+            title_id: None,
+            title: "Fixture Film".into(),
+            season: None,
+            episodes: Vec::new(),
+            edition: None,
+            source: "feed-1".into(),
+            indexer_id: 1,
+            indexer: "Fixture feed".into(),
+            release_key: "rel-1".into(),
+            info_hash: info_hash.map(str::to_string),
+            download_id: "JOB-1".into(),
+            release: NAME.into(),
+            protocol: protocol.into(),
+            client: "client".into(),
+            client_name: "Client".into(),
+            message: None,
+            failed_at: Utc::now(),
+            search: "due".into(),
+            search_reason: None,
+            searched_at: None,
+            allowed_at: None,
+            allowed_by: None,
+        }
+    }
+
+    /// An offer at `feed-1`.
+    fn offered<'a>(
+        key: &'a str,
+        name: &'a str,
+        protocol: Option<&'a str>,
+        info_hash: Option<&'a str>,
+    ) -> Offered<'a> {
+        Offered {
+            source: "feed-1",
+            indexer: 1,
+            key,
+            name,
+            protocol,
+            info_hash,
+        }
+    }
+
+    #[test]
+    fn the_same_offer_is_the_release_that_failed_whatever_it_names() {
+        let usenet = failure("usenet", None);
+        assert!(usenet.matches(&offered("rel-1", "Renamed", None, None)));
+        assert!(usenet.matches(&offered("rel-1", NAME, Some("torrent"), Some(HASH))));
+        let other_source = Offered {
+            source: "feed-2",
+            ..offered("rel-1", "Renamed", Some("usenet"), None)
+        };
+        assert!(!usenet.matches(&other_source));
+    }
+
+    #[test]
+    fn when_both_name_an_info_hash_the_hashes_decide() {
+        let torrent = failure("torrent", Some(HASH));
+        assert!(!torrent.matches(&offered("rel-2", NAME, Some("torrent"), Some(OTHER_HASH))));
+        let lower = HASH.to_ascii_lowercase();
+        assert!(torrent.matches(&offered(
+            "rel-2",
+            "Renamed",
+            Some("torrent"),
+            Some(lower.as_str())
+        )));
+        // Without the offer's hash, its name of the same protocol.
+        assert!(torrent.matches(&offered("rel-2", NAME, Some("torrent"), None)));
+    }
+
+    #[test]
+    fn by_name_only_a_release_of_the_same_protocol_is_the_one_that_failed() {
+        let usenet = failure("usenet", None);
+        let upper = NAME.to_ascii_uppercase();
+        assert!(usenet.matches(&offered("nzb-2", &upper, Some("usenet"), None)));
+        assert!(!usenet.matches(&offered("rel-2", NAME, Some("torrent"), None)));
+        // An offer whose protocol is not known is not refused by its name alone.
+        assert!(!usenet.matches(&offered("rel-2", NAME, None, None)));
+        assert!(!failure("torrent", None).matches(&offered("rel-2", NAME, None, None)));
+        assert!(!usenet.matches(&offered("nzb-2", "Other.Name", Some("usenet"), None)));
+    }
+}

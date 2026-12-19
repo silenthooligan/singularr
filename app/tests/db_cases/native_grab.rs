@@ -2803,3 +2803,59 @@ async fn a_grab_goes_out_only_while_its_access_and_grant_hold() {
     assert_eq!(held(pool, PASSKEY).await, 0);
     fx.t.drop_db().await;
 }
+
+/// The hold after a restore (#313): a grab's mark stays on its torrent while held, and is taken
+/// off at the first pass after the owner resumes.
+#[tokio::test]
+async fn a_grab_s_mark_stays_on_while_held() {
+    let Some(fx) = fixture("native_grab_held_mark").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    searchable(
+        &fx,
+        "rel-h",
+        "Fixture.Film.1999.1080p.WEB-DL-GRP",
+        &format!("https://tracker.example/dl/5?passkey={PASSKEY}"),
+        603,
+    )
+    .await;
+    fx.recorded.answer(Method::Post, ADD, 200, "Ok.");
+    let running = acts_runtime(&fx.st);
+    let (status, _, answer) = call(
+        &fx.app,
+        "POST",
+        "/api/v1/titles/movie-603/native-grab",
+        &OWNER,
+        Some(&ask(&fx, &fx.torrents, "rel-h")),
+    )
+    .await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let id = answer["act"].as_i64().unwrap();
+    let mark = grabs_store::one(pool, id).await.unwrap().unwrap().mark;
+    fx.recorded.answer(
+        Method::Get,
+        &format!("tag={mark}"),
+        200,
+        &json!([torrent(HASH, &format!("singularr,{mark}"))]).to_string(),
+    );
+    deliver_acts(&fx.st).await;
+    assert_eq!(act_of(pool, id).await.state, "confirmed");
+    let hold = super::restore_hold::held_by_restore(pool, &fx.journal).await;
+    fx.recorded.answer(Method::Post, DELETE_TAGS, 200, "");
+    assert!(!settle(&fx, "qbittorrent", &[HASH.to_string()]).await);
+    assert_eq!(sent(&fx.recorded, Method::Post, DELETE_TAGS), 0);
+    singularr::core::hold::resume(
+        pool,
+        &fx.journal,
+        "user:owner@example.com",
+        hold.backup_taken_at,
+    )
+    .await
+    .unwrap();
+    assert!(!settle(&fx, "qbittorrent", &[HASH.to_string()]).await);
+    assert_eq!(sent(&fx.recorded, Method::Post, DELETE_TAGS), 1);
+    assert_eq!(part_of(&fx.recorded, DELETE_TAGS, "tags"), mark);
+    fx.t.drop_db().await;
+}

@@ -861,6 +861,18 @@ impl Handler for DownloadsJob {
                         true
                     }
                 };
+                // A grab's download Failed on reads five minutes apart is recorded once: its
+                // release is refused for its title and the title is free (`acquire::failed`).
+                if let Err(e) = crate::acquire::failed::observe(
+                    &sync.deps.pool,
+                    &journal,
+                    &id,
+                    &listing.downloads,
+                )
+                .await
+                {
+                    tracing::warn!(client = %id, error = %e, "the failed downloads of a client could not be read");
+                }
                 match store_listing(&sync.deps, &journal, &id, listing, settled, unnamed).await {
                     Ok(r) => Ok(PassOk::new(
                         latency,

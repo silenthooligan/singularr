@@ -390,6 +390,8 @@ pub struct GrabRow {
     pub settled_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub library_id: String,
+    /// The library's revision the grab went by.
+    pub library_revision: i64,
     pub library_name: String,
     pub kind: String,
     pub tmdb_id: i64,
@@ -414,7 +416,7 @@ pub struct GrabRow {
 }
 
 const ROW: &str = "SELECT g.act_id, a.state, a.error, a.error_class, a.settled_at, g.created_at,
-        g.library_id, g.library_name, g.kind, g.tmdb_id, g.title_id, g.title, g.year, g.season,
+        g.library_id, g.library_revision, g.library_name, g.kind, g.tmdb_id, g.title_id, g.title, g.year, g.season,
         g.episodes, g.edition, g.profile, g.request_id, g.indexer, g.release, g.size_bytes,
         g.protocol, g.info_hash, g.client, g.category, g.mark, g.download_id, g.listed_at
     FROM native_grabs g JOIN acts a ON a.id = g.act_id";
@@ -449,6 +451,24 @@ pub async fn claimed(
     .await
 }
 
+/// The grabs of a title, by kind and TMDB id, newest first: the title page's history names each
+/// with the library setup it used.
+pub async fn of_title(
+    pool: &PgPool,
+    kind: &str,
+    tmdb: i64,
+    limit: i64,
+) -> Result<Vec<GrabRow>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{ROW} WHERE g.kind = $1 AND g.tmdb_id = $2 ORDER BY g.act_id DESC LIMIT $3"
+    )))
+    .bind(kind)
+    .bind(tmdb)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
 /// The grabs of one client sent (or asked, while pending) within the last hour and not settled
 /// yet: their act is open, or the owner marked it done and no read has named its download. The
 /// downloads pass reads them again. An older one is the owner's to settle: it holds nothing.
@@ -468,7 +488,7 @@ pub async fn unsettled(pool: &PgPool, client: &str) -> Result<Vec<GrabRow>, sqlx
 /// The grabs of a title's scope (their act's open key) confirmed with their download named,
 /// newest first, by act, client, download and release name: each holds the scope while its
 /// client lists the download (`api::native_auto`). A grab no read named, done by hand, holds
-/// nothing.
+/// nothing, nor one whose download's failure is recorded (`acquire::failed`).
 pub async fn named_of_scope(
     pool: &PgPool,
     open_key: &str,
@@ -477,6 +497,7 @@ pub async fn named_of_scope(
         "SELECT g.act_id, g.client, g.download_id, g.release
          FROM acts a JOIN native_grabs g ON g.act_id = a.id
          WHERE a.open_key = $1 AND a.state = 'confirmed' AND g.download_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM failed_releases f WHERE f.act_id = g.act_id)
          ORDER BY a.id DESC
          LIMIT 20",
     )

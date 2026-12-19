@@ -21,6 +21,7 @@ use singularr::processing::service::ProcessingDeps;
 use singularr::releases::assess::Assessor;
 use singularr::requests::service::Requests;
 use singularr::settings::Settings;
+use singularr_platform::credentials::KeyPlace;
 use singularr_platform::signin::{self, SignIn};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -200,6 +201,10 @@ async fn serve_owner() -> Result<(), String> {
         signin::Settings::from_bootstrap(&config.bootstrap),
         edge.token_configured(),
         edge.trusted().to_vec(),
+        Some(KeyPlace {
+            dir: std::path::PathBuf::from(&config.geoip.data_dir),
+            deployment: config.connection_key.clone(),
+        }),
     );
     announce_sign_in(&sign_in).await;
     let gauges = sync::spawn_gauges(pool.clone());
@@ -397,6 +402,8 @@ struct Generation {
     browse: tokio::task::JoinHandle<()>,
     /// The requests' fulfillment, with the jobs (#66).
     fulfillment: Option<tokio::task::JoinHandle<()>>,
+    /// The searches again of failed downloads, with the jobs (GitHub #12).
+    failed_searches: Option<tokio::task::JoinHandle<()>>,
     jobs: Option<singularr::lifecycle::jobs::Jobs>,
     sync: Option<sync::SyncHandle>,
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
@@ -423,6 +430,10 @@ impl Generation {
         if let Some(fulfillment) = self.fulfillment {
             fulfillment.abort();
             let _ = fulfillment.await;
+        }
+        if let Some(searches) = self.failed_searches {
+            searches.abort();
+            let _ = searches.await;
         }
         if let Some(sync) = &self.sync {
             sync.stop();
@@ -462,10 +473,14 @@ pub async fn owner_code(reset: bool) -> Result<String, String> {
 }
 
 /// Say how the owner signs in. With no owner account yet, print the setup code on the console,
-/// where only someone who runs the server reads it; it never goes to the log.
+/// where only someone who runs the server reads it; it never goes to the log. An authenticator
+/// key an earlier version stored as it is is sealed first, with password sign-in on or off.
 async fn announce_sign_in(sign_in: &SignIn) {
     if !sign_in.password_on() {
         tracing::info!("password sign-in is off (SINGULARR_PASSWORD_SIGN_IN)");
+        if let Err(e) = sign_in.seal_stored_keys().await {
+            tracing::warn!(error = %e, "the authenticator key could not be sealed");
+        }
         return;
     }
     match sign_in.prepare().await {
@@ -966,11 +981,16 @@ async fn owner_generation(
     let fulfillment = jobs
         .is_some()
         .then(|| singularr::api::native_requests::spawn(state.clone()));
+    // So do the searches again of failed downloads.
+    let failed_searches = jobs
+        .is_some()
+        .then(|| singularr::api::failed_releases::spawn(state.clone()));
     let router = front::workspace(state, admission, &metrics, client);
     Ok(Generation {
         router,
         browse,
         fulfillment,
+        failed_searches,
         jobs,
         sync,
         lease,
@@ -1001,6 +1021,7 @@ mod tests {
             browse: tokio::spawn(async {}),
             jobs: None,
             fulfillment: None,
+            failed_searches: None,
             sync: None,
             lease: None,
             fenced: Some(fenced.clone()),

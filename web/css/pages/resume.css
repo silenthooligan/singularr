@@ -1,0 +1,20 @@
+/* Resume: the hold after a restore, its backup, what waits, the keys with their revoke, and the Resume action. */
+@layer pages {
+  .rs { max-inline-size: 880px; display: grid; gap: var(--s5); }
+  .rs .mq-panel-body { display: grid; gap: var(--s4); }
+  .rs-digest { word-break: break-all; }
+  .rs-keys { inline-size: 100%; border-collapse: collapse; }
+  .rs-keys th, .rs-keys td { padding: 10px 14px; text-align: start; border-block-end: 1px solid var(--line); vertical-align: middle; }
+  .rs-keys th { color: var(--text-2); font-size: var(--fs-sm); font-weight: 550; }
+  .rs-keys td:last-child { text-align: end; }
+  .rs-keys tr:last-child td { border-block-end: 0; }
+  .rs-act { display: flex; justify-content: flex-end; }
+  @media (max-width: 720px) {
+    .rs-keys thead { display: none; }
+    .rs-keys tr { display: grid; gap: 2px; padding: 10px 14px; border-block-end: 1px solid var(--line); }
+    .rs-keys td { padding: 0; border: 0; }
+    .rs-keys td:last-child { text-align: start; padding-block-start: 6px; }
+    .rs-act { justify-content: stretch; }
+    .rs-act .mq-btn { flex: 1; }
+  }
+}

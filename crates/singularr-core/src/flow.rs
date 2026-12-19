@@ -26,6 +26,7 @@ pub mod compile;
 mod condition;
 pub mod languages;
 pub mod name;
+pub mod native;
 pub mod run;
 pub mod schema;
 pub mod verify;
@@ -209,6 +210,9 @@ pub enum Refusal {
     /// saves as a draft, and Apply refuses it ([`Flow::draft`]). `step` counts from 1; `None`
     /// for a step the compiler adds (`join`).
     NeedsRunner { step: Option<usize>, kind: StepKind },
+    /// A flow the native form makes, whose video settings resolve more ways than
+    /// [`native::MOST_VARIANTS`]: one Tdarr flow each is too many. `step` counts from 1.
+    TooManyVariants { step: usize, count: usize },
 }
 
 /// What Apply of a draft answers, and what a step that needs the step runner reads where no node
@@ -234,6 +238,12 @@ impl fmt::Display for Refusal {
                 f.write_str("The output goes to a manager, and the flow serves a folder library.")
             }
             Refusal::NeedsRunner { .. } => f.write_str(NEEDS_RUNNER),
+            Refusal::TooManyVariants { step, count } => write!(
+                f,
+                "{}. Step {step} makes {count} variants; a stock Tdarr takes {} at most.",
+                native::TOO_MANY_VARIANTS,
+                native::MOST_VARIANTS
+            ),
         }
     }
 }
@@ -246,7 +256,8 @@ impl Refusal {
             | Refusal::NeedsRunner {
                 step: Some(step), ..
             }
-            | Refusal::QualitySearchWithDolbyVisionCopy { step } => Spot::step(*step),
+            | Refusal::QualitySearchWithDolbyVisionCopy { step }
+            | Refusal::TooManyVariants { step, .. } => Spot::step(*step),
             // A step the compiler adds follows from the steps: the flow's `steps`.
             Refusal::NeedsRunner { step: None, .. } => Spot::field("steps"),
             Refusal::CopyWithScale { step } => Spot {
@@ -1513,42 +1524,31 @@ impl Step {
     }
 
     /// Where the step runs, by its settings (`.agent/topics/processing-pipelines.md`, sections
-    /// 4 and 5). A check and the checks of the output are Singularr's. Video runs on Tdarr unless
-    /// a setting of it, or of one of its overrides, caps by the source's bitrate or copies or
-    /// drops Dolby Vision's RPU (a file Dolby Vision stops is stopped at the plan). Audio runs on
-    /// Tdarr when it copies, adds a compatibility track and drops tracks by codec; encoding,
-    /// the original language's default, the languages kept, dropping commentary and a language
-    /// by speech run in the step runner. Subtitles run on Tdarr to drop tracks by codec, in the
-    /// step runner for languages, a forced flag and a retry without them. Verify decodes on
-    /// Tdarr (its health check); its other checks are Singularr's at the hand-back. A probe and
-    /// a quality search run in the step runner; the container on Tdarr.
+    /// 4 and 5): on Tdarr where its own plugins make it with fixed inputs ([`native::cannot`]),
+    /// else in the step runner. A check and the checks of the output are Singularr's. Video runs
+    /// on Tdarr unless a setting of it, for any height, kind or condition, caps the bitrate,
+    /// takes a constant quantizer or a bitrate, copies or drops Dolby Vision's RPU, or names a
+    /// preset Tdarr's encoder does not offer for its codec (a file Dolby Vision stops is stopped
+    /// at the plan). Audio runs on Tdarr when it copies, adds one compatibility track and drops
+    /// lossless tracks by codec; encoding, the original language's default, the languages kept,
+    /// dropping commentary, a source bitrate limit and a language by speech run in the step
+    /// runner. Subtitles run on Tdarr to drop tracks by codec, in the step runner for languages,
+    /// a forced flag and a retry without them. Verify decodes on Tdarr (its health check); its
+    /// other checks are Singularr's at the hand-back. A probe and a quality search run in the
+    /// step runner; the container on Tdarr.
     pub fn runs(&self) -> Runs {
         match self {
             Step::Check(_) => Runs::Singularr,
-            Step::ChooseByProbe(_) | Step::QualitySearch(_) => Runs::Runner,
-            Step::Video(v) => {
-                let runner = v.overrides().into_iter().any(|o| {
-                    o.cap.is_some_and(|c| c.of_source.is_some())
-                        || matches!(
-                            o.dolby_vision,
-                            Some(DolbyVision::Copy | DolbyVision::DropRpu)
-                        )
-                });
-                if runner { Runs::Runner } else { Runs::Tdarr }
-            }
-            Step::Audio(a) => {
-                let runner = a.codec == Some(AudioCodec::Opus)
-                    || a.default == Some(AudioDefault::Original)
-                    || a.languages.is_some()
-                    || a.commentary == Some(Tracks::Drop)
-                    || a.asr == Some(true);
-                if runner { Runs::Runner } else { Runs::Tdarr }
-            }
-            Step::Subtitles(s) => {
-                let runner = matches!(s.keep_text, Some(TextTracks::Languages(_)))
-                    || s.flag_forced == Some(true)
-                    || s.retry_without == Some(true);
-                if runner { Runs::Runner } else { Runs::Tdarr }
+            Step::Video(_)
+            | Step::Audio(_)
+            | Step::Subtitles(_)
+            | Step::ChooseByProbe(_)
+            | Step::QualitySearch(_) => {
+                if native::cannot(self).is_some() {
+                    Runs::Runner
+                } else {
+                    Runs::Tdarr
+                }
             }
             Step::Container(_) => Runs::Tdarr,
             Step::Verify(v) => {
@@ -1734,6 +1734,15 @@ impl Video {
     /// Every way this setting resolves: for no height and no kind, and for each height and kind,
     /// each alone and with each override of `by_condition` laid over it.
     fn resolutions(&self) -> Vec<Video> {
+        self.resolutions_by_height()
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    /// [`Self::resolutions`], each with the height class it is resolved for (`None`: a file whose
+    /// height is not known).
+    pub(crate) fn resolutions_by_height(&self) -> Vec<(Option<Height>, Video)> {
         let heights = [None, Some(Height::P1080), Some(Height::P2160)];
         let kinds = [None, Some(Kind::Movie), Some(Kind::Episode)];
         let mut out = Vec::new();
@@ -1743,9 +1752,9 @@ impl Video {
                 for o in &self.by_condition {
                     let mut laid = base.clone();
                     laid.lay(o);
-                    out.push(laid);
+                    out.push((h, laid));
                 }
-                out.push(base);
+                out.push((h, base));
             }
         }
         out
@@ -1945,13 +1954,22 @@ impl Flow {
     }
 
     /// The flow is a draft on this installation: a step of it runs in the step runner, and no
-    /// node runs it. It saves; Apply refuses it with [`NEEDS_RUNNER`].
+    /// node runs it. It saves; Apply refuses it with [`NEEDS_RUNNER`]. A flow every step of
+    /// which runs on Tdarr or in Singularr is no draft: the native form makes it, video, audio
+    /// and subtitles in one ffmpeg command, so its parts need no join.
     pub fn draft(&self, at: &Installation<'_>) -> Option<Refusal> {
-        if at.toolkit {
+        if at.toolkit || self.native() {
             return None;
         }
         self.needs_runner()
             .map(|(step, kind)| Refusal::NeedsRunner { step, kind })
+    }
+
+    /// Every step of the flow runs on Tdarr's own plugins or in Singularr
+    /// ([`native::cannot`]): the native form compiles it, one Tdarr flow per variant. A flow to
+    /// Check only is the stock health check's.
+    pub fn native(&self) -> bool {
+        self.output.to != To::CheckOnly && self.steps.iter().all(|s| s.runs() != Runs::Runner)
     }
 
     fn check_fields(&self, at: &Installation<'_>) -> Result<(), FlowError> {
@@ -1960,6 +1978,17 @@ impl Flow {
                 "key",
                 format!(
                     "`key` is lowercase letters, digits and hyphens, at most 48, not `{}`.",
+                    self.key
+                ),
+            ));
+        }
+        // A variant's Tdarr ids end in `-v` and eight hex digits: no key does, so no flow's ids
+        // are another flow's variant's.
+        if native::ends_like_a_variant(&self.key) {
+            return Err(invalid_at(
+                "key",
+                format!(
+                    "`key` does not end in `-v` and eight hex digits, as `{}` does: Tdarr's ids of a variant end so.",
                     self.key
                 ),
             ));
@@ -2212,6 +2241,19 @@ impl Flow {
                 .any(|l| at.folder_libraries.contains(l));
         if self.output.to == To::Manager && takes_folders {
             return Err(Refusal::ManagerForFolderLibrary);
+        }
+        // Where the native form makes the flow, each distinct result of its video overrides is a
+        // Tdarr flow of its own (`.agent/topics/processing-pipelines.md`, section 5.1).
+        if !at.toolkit && self.native() {
+            let count = native::variants(self).len();
+            if count > native::MOST_VARIANTS {
+                let step = self
+                    .steps
+                    .iter()
+                    .position(|s| matches!(s, Step::Video(_)))
+                    .map_or(1, |i| i + 1);
+                return Err(Refusal::TooManyVariants { step, count });
+            }
         }
         Ok(())
     }
@@ -2837,11 +2879,9 @@ fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
             let Some(codec) = a.codec else {
                 return Err(at("codec", "`codec` is opus or copy."));
             };
-            if codec == AudioCodec::Copy && (!a.bitrates.is_empty() || a.compat.is_some()) {
-                return Err(at(
-                    "codec",
-                    "audio that is copied takes no bitrates or compat track.",
-                ));
+            // Copied audio may add one compatibility track (Ensure audio stream on Tdarr).
+            if codec == AudioCodec::Copy && !a.bitrates.is_empty() {
+                return Err(at("codec", "audio that is copied takes no bitrates."));
             }
             if a.bitrates.len() > MOST_ITEMS {
                 return Err(at(

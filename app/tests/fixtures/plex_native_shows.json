@@ -1,0 +1,28 @@
+{
+ "MediaContainer": {
+  "size": 1,
+  "totalSize": 1,
+  "offset": 0,
+  "librarySectionID": 2,
+  "Metadata": [
+   {
+    "ratingKey": "1396",
+    "key": "/library/metadata/1396/children",
+    "type": "show",
+    "title": "Fixture Show",
+    "year": 2008,
+    "addedAt": 1765000300,
+    "leafCount": 4,
+    "viewedLeafCount": 0,
+    "Guid": [
+     {
+      "id": "tmdb://1396"
+     },
+     {
+      "id": "tvdb://81189"
+     }
+    ]
+   }
+  ]
+ }
+}

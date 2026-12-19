@@ -10,7 +10,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// No error contains a key, ciphertext, endpoint or token.
@@ -125,6 +125,33 @@ impl CredentialKey {
         let len = plain.len();
         sealed.truncate(len);
         Ok(sealed)
+    }
+}
+
+/// Where the connection key is read: the deployment's own (`SINGULARR_CONNECTION_KEY`), else
+/// `connection.key` in the data folder. Read at each use, as the other sealed values read it.
+#[derive(Clone)]
+pub struct KeyPlace {
+    /// The data folder.
+    pub dir: PathBuf,
+    /// The deployment's key in hex, when it gives one.
+    pub deployment: Option<String>,
+}
+
+/// The deployment's key is never shown.
+impl std::fmt::Debug for KeyPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyPlace")
+            .field("dir", &self.dir)
+            .field("deployment", &self.deployment.as_ref().map(|_| "set"))
+            .finish()
+    }
+}
+
+impl KeyPlace {
+    /// The key. `create`: a missing local key is made, as the first value sealed makes it.
+    pub fn load(&self, create: bool) -> Result<CredentialKey, CredentialError> {
+        CredentialKey::load(&self.dir, self.deployment.as_deref(), create)
     }
 }
 

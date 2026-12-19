@@ -7,16 +7,26 @@ Requires Docker on Linux. No ports, host mounts or existing service credentials 
 """
 import json
 import os
+import re
 import secrets
+import struct
 import subprocess
 import sys
 import time
+import traceback
+from pathlib import Path
 
 # The official Docker Hub image and its versioned manifest, including the bundled CLI tools.
 TDARR = "haveagitgat/tdarr:3.10.00@sha256:98137b694eed678f14ebc5f1d594d87ff8086df5cbc04203a15a53d95fe518b7"
 PG = "postgres:18-alpine"
 MOVIE = "Fixture.2001.720p.mkv"
 SOURCE = f"/stock/movies/{MOVIE}"
+TEMPLATES = Path(__file__).resolve().parents[1] / "rules" / "flows"
+
+
+def import_template(owner, key):
+    text = (TEMPLATES / (key + ".toml")).read_text(encoding="utf-8")
+    owner("processing/flows/import", {"file": text}, "POST")
 
 
 def docker(*args, stdin=None, check=True, timeout=150):
@@ -40,17 +50,19 @@ def wait(label, read, seconds=150):
     raise RuntimeError(f"{label} timed out, last observation {last!r}")
 
 
-def run_detail(owner, started, state):
+def run_detail(owner, started, state, seconds=210, seen=None):
     def finished():
         detail = owner("processing/runs/" + started["id"])["controller"]
         actual = detail["run"]["state"]
+        if seen is not None and (not seen or seen[-1] != actual):
+            seen.append(actual)
         if actual == state:
             return detail
-        if actual in ("failed", "refused", "checked", "cancelled"):
+        if actual in ("failed", "refused", "checked", "cancelled", "imported", "placed"):
             raise AssertionError(str(detail["run"]))
         return None
 
-    return wait("Singularr native run to reach " + state, finished, 210)
+    return wait("Singularr native run to reach " + state, finished, seconds)
 
 
 def settings_setup(owner, inside, app):
@@ -87,10 +99,346 @@ def settings_setup(owner, inside, app):
     print("PASS processing setup in Settings: roots saved, refused at the field and checked", flush=True)
 
 
+# The native runs' library: one folder per title, as Radarr keeps them, beside the queue on the
+# one volume. The fixture Radarr below reports these titles and their files.
+LIBRARY = "/stock/library"
+QUALITY = {"quality": {"id": 4, "name": "HDTV-720p", "source": "television", "resolution": 720},
+           "revision": {"version": 1, "real": 0, "isRepack": False}}
+NATIVE_TITLES = [
+    {"id": 124, "tmdb": 604, "file": 458, "title": "Native", "year": 2001,
+     "name": "Native.2001.720p.mkv", "size": "128x96"},
+    {"id": 125, "tmdb": 605, "file": 459, "title": "Small", "year": 2002,
+     "name": "Small.2002.720p.mkv", "size": "128x96"},
+    {"id": 126, "tmdb": 606, "file": 460, "title": "Large", "year": 2003,
+     "name": "Large.2003.2160p.mkv", "size": "3840x2160"},
+    {"id": 127, "tmdb": 607, "file": 461, "title": "Convert", "year": 2004,
+     "name": "Convert.2004.720p.mkv", "size": "128x96", "template": "convert-hevc"},
+    {"id": 128, "tmdb": 608, "file": 462, "title": "Encode", "year": 2005,
+     "name": "Encode.2005.720p.mkv", "size": "256x144", "template": "convert-av1"},
+    {"id": 129, "tmdb": 609, "file": 463, "title": "Scale", "year": 2006,
+     "name": "Scale.2006.2160p.mkv", "size": "3840x2160", "template": "downscale-1080p"},
+    {"id": 130, "tmdb": 610, "file": 464, "title": "Captions", "year": 2007,
+     "name": "Captions.2007.720p.mkv", "size": "128x96", "template": "remove-image-subtitles"},
+]
+for _t in NATIVE_TITLES:
+    _t["folder"] = f"{LIBRARY}/{_t['title']} ({_t['year']})"
+
+# A Radarr for the native runs' hand-back, standard library only, run in the Tdarr container: it
+# reports each title's file as it is on disk now (so a placed file is the title's at the rescan),
+# parses a name as the title's with one quality, and completes every command at once.
+FIXTURE_RADARR = r"""
+import json, os, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+with open(sys.argv[1]) as given:
+    FIXTURE = json.load(given)
+MOVIES, QUALITY = FIXTURE["movies"], FIXTURE["quality"]
+COMMANDS = {}
+LANGUAGES = [{"id": 1, "name": "English"}]
+STAMP = "2026-12-01T00:00:00Z"
+
+def record(m):
+    path = os.path.join(m["folder"], m["name"])
+    if not os.path.isfile(path):
+        return None
+    return {"id": m["file"], "movieId": m["id"], "relativePath": m["name"], "path": path,
+            "size": os.path.getsize(path), "dateAdded": STAMP, "quality": QUALITY,
+            "languages": LANGUAGES, "customFormats": [], "customFormatScore": 0}
+
+def movie(m):
+    f = record(m)
+    out = {"id": m["id"], "title": m["title"], "sortTitle": m["title"].lower(), "year": m["year"],
+           "tmdbId": m["tmdb"], "path": m["folder"], "rootFolderPath": os.path.dirname(m["folder"]),
+           "hasFile": f is not None, "monitored": True, "qualityProfileId": 1, "status": "released",
+           "originalLanguage": LANGUAGES[0], "tags": [], "added": STAMP,
+           "sizeOnDisk": f["size"] if f else 0}
+    if f:
+        out["movieFile"] = f
+    return out
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        sys.stdout.write(time.strftime("%H:%M:%S ") + (fmt % args) + "\n")
+        sys.stdout.flush()
+
+    def answer(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        q, p = parse_qs(url.query), url.path
+        by_id = {m["id"]: m for m in MOVIES}
+        if p == "/api/v3/system/status":
+            return self.answer(200, {"appName": "Radarr", "version": "5.26.2.10099"})
+        if p == "/api/v3/movie":
+            return self.answer(200, [movie(m) for m in MOVIES])
+        if p.startswith("/api/v3/movie/"):
+            m = by_id.get(int(p.rsplit("/", 1)[1] or 0))
+            return self.answer(200, movie(m)) if m else self.answer(404, {"message": "NotFound"})
+        if p == "/api/v3/moviefile":
+            wanted = {int(x) for v in q.get("movieFileIds", []) for x in v.split(",") if x}
+            if wanted:
+                files = [record(m) for m in MOVIES if m["file"] in wanted]
+            else:
+                files = [record(by_id[int(i)]) for i in q.get("movieId", []) if int(i) in by_id]
+            return self.answer(200, [f for f in files if f])
+        if p == "/api/v3/parse":
+            title = q.get("title", [""])[0]
+            m = next((m for m in MOVIES if m["name"].rsplit(".", 1)[0] == title
+                      or title.startswith(m["title"] + ".")), None)
+            body = {"title": title, "languages": LANGUAGES, "customFormats": [],
+                    "customFormatScore": 0,
+                    "parsedMovieInfo": {"movieTitles": [m["title"]] if m else [],
+                                        "year": m["year"] if m else 0, "quality": QUALITY}}
+            if m:
+                body["movie"] = movie(m)
+            return self.answer(200, body)
+        if p.startswith("/api/v3/command/"):
+            c = COMMANDS.get(int(p.rsplit("/", 1)[1] or 0))
+            return self.answer(200, c) if c else self.answer(404, {"message": "NotFound"})
+        if p in ("/api/v3/queue", "/api/v3/history"):
+            return self.answer(200, {"page": 1, "pageSize": 50, "totalRecords": 0, "records": []})
+        if p == "/api/v3/rootfolder":
+            return self.answer(200, [{"id": 1, "path": os.path.dirname(MOVIES[0]["folder"]),
+                                      "accessible": True, "freeSpace": 1 << 34, "unmappedFolders": []}])
+        if p == "/api/v3/qualityprofile":
+            return self.answer(200, [{"id": 1, "name": "Any", "cutoff": 4, "upgradeAllowed": False,
+                                      "items": []}])
+        if p == "/api/v3/config/naming":
+            return self.answer(200, {"renameMovies": False})
+        return self.answer(200, [])
+
+    def do_POST(self):
+        size = int(self.headers.get("content-length") or 0)
+        body = json.loads(self.rfile.read(size) or b"null")
+        if urlsplit(self.path).path != "/api/v3/command" or not isinstance(body, dict):
+            return self.answer(405, {"message": "Not served by the fixture"})
+        cid = 1000 + len(COMMANDS)
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        COMMANDS[cid] = {"id": cid, "name": body.get("name"), "status": "completed",
+                         "message": "Completed", "body": body, "queued": now, "started": now,
+                         "ended": now}
+        return self.answer(201, COMMANDS[cid])
+
+ThreadingHTTPServer(("127.0.0.1", 7878), Handler).serve_forever()
+"""
+
+
+def bitmap_subtitle():
+    """A small PGS display set with a single white rectangle, then a clear at one second."""
+    def segment(ticks, kind, data):
+        return struct.pack(">2sIIBH", b"PG", ticks, ticks, kind, len(data)) + data
+
+    size = struct.pack(">HH", 128, 96)
+    rect = struct.pack(">HHHH", 8, 8, 16, 8)
+    lines = b"\x00\x90\x01\x00\x00" * 8
+    return b"".join([
+        segment(0, 0x16, size + bytes.fromhex("10 0000 80 00 00 01 0000 00 00 0008 0008")),
+        segment(0, 0x17, b"\x01\x00" + rect),
+        segment(0, 0x14, bytes.fromhex("0000 01 eb 80 80 ff")),
+        segment(0, 0x15, bytes.fromhex("0000 00 c0") + (4 + len(lines)).to_bytes(3, "big") + rect[4:] + lines),
+        segment(0, 0x80, b""),
+        segment(90000, 0x16, size + bytes.fromhex("10 0001 00 00 00 00")),
+        segment(90000, 0x80, b""),
+    ])
+
+
+def native_setup(inside, sql, td):
+    """The native runs' titles: each file in its folder of the library, owned by the placement
+    worker's account (a replacement keeps the original's owner), and a catalog row as if read
+    from Radarr. The fixture Radarr is started in the Tdarr container, on 127.0.0.1:7878 of the
+    network Singularr shares."""
+    inside("mkdir", "-p", LIBRARY)
+    for t in NATIVE_TITLES:
+        inside("mkdir", "-p", t["folder"])
+        rate = "2" if t["size"] == "3840x2160" else "12"
+        tracks = []
+        if t.get("template") == "remove-image-subtitles":
+            inside("python3", "-c", "import sys; open('/tmp/image.sup','wb').write(bytes.fromhex(sys.stdin.read()))",
+                   stdin=bitmap_subtitle().hex())
+            inside("sh", "-c", "cat > /tmp/text.srt", stdin="1\n00:00:00,000 --> 00:00:01,000\nHello\n\n")
+            tracks = ["-i", "/tmp/image.sup", "-i", "/tmp/text.srt", "-map", "0:v", "-map", "1:a",
+                      "-map", "2:s", "-map", "3:s", "-c:s", "copy"]
+        inside("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={t['size']}:rate={rate}",
+               "-f", "lavfi", "-i", "sine=frequency=410", *tracks, "-t", "2", "-c:v", "libx264", "-preset", "ultrafast",
+               "-c:a", "aac", t["folder"] + "/" + t["name"])
+    inside("chown", "-R", "10001:10001", LIBRARY)
+    inside("chmod", "-R", "u=rwX,g=rwX,o=rX", LIBRARY)
+    # The rows as Radarr's sync writes them (a movie's key is movie:tmdb:<id>), so the sync from
+    # the fixture Radarr updates these rows and makes no second title of the same movie.
+    for t in NATIVE_TITLES:
+        size = int(inside("stat", "-c", "%s", t["folder"] + "/" + t["name"]))
+        sql(f"""
+            INSERT INTO titles (ext_key,kind,tmdb_id,title,sort_title,year,original_language)
+              VALUES ('movie:tmdb:{t['tmdb']}','movie',{t['tmdb']},'{t['title']}','{t['title'].lower()}',
+                      {t['year']},'English');
+            INSERT INTO title_engines (engine,engine_title_id,title_id,library_id,path)
+              SELECT 'radarr',{t['id']},id,'radarr','{t['folder']}' FROM titles WHERE ext_key='movie:tmdb:{t['tmdb']}';
+            INSERT INTO copies (title_id,library_id,engine,engine_title_id,engine_file_id,relative_path,
+                                release_name,name_source,parsed,held,size_bytes)
+              SELECT id,'radarr','radarr',{t['id']},{t['file']},'{t['name']}','{t['name']}','file','{{}}','{{}}',
+                     {size}
+              FROM titles WHERE ext_key='movie:tmdb:{t['tmdb']}';
+        """)
+    inside("sh", "-c", "cat > /tmp/fixture_radarr.py", stdin=FIXTURE_RADARR)
+    inside("sh", "-c", "cat > /tmp/fixture_radarr.json",
+           stdin=json.dumps({"movies": NATIVE_TITLES, "quality": QUALITY}))
+    docker("exec", "-d", td, "sh", "-c",
+           "python3 /tmp/fixture_radarr.py /tmp/fixture_radarr.json > /tmp/fixture_radarr.log 2>&1")
+    wait("the fixture Radarr", lambda: json.loads(inside(
+        "curl", "-fsS", "http://127.0.0.1:7878/api/v3/system/status")).get("appName") == "Radarr", 60)
+
+
+def native_flows(owner, inside, report):
+    """The native form (#254 S3) on stock Tdarr, through Singularr's own runs: Singularr reads the
+    plugin catalog, compiles a flow of Tdarr's own plugins and applies it, one flow per variant
+    with its libraries. Each run is planned and started through the API, as the health checks
+    above are; the plan names its variant's library, the run is staged with its queue file
+    <stem>.source, enqueued, converted by Tdarr, read back from the output moved beside the queue
+    file, verified, placed by the placement worker in the title's folder and confirmed by the
+    manager's rescan: it closes placed."""
+    def probe(path):
+        return json.loads(inside("ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width,height",
+                                 "-select_streams", "v:0", "-of", "json", path))["streams"][0]
+
+    # The lines of Tdarr's own plugins, as this Tdarr serves them, that the native form's choices
+    # rest on (finding 9 of review 1): when the resolution plugin scales, the 10 bit profile, the
+    # encoder's hardware switch, where Set container reads the container, Remove stream by
+    # property's codecType. Printed for the record; the runs below are the check.
+    print(inside("sh", "-c", r"""
+for name in ffmpegCommandSetVdeoResolution ffmpegCommandSet10Bit ffmpegCommandSetVideoEncoder \
+            ffmpegCommandSetContainer ffmpegCommandRemoveStreamByProperty; do
+  for f in $(find /app -path "*CommunityFlowPlugins/ffmpegCommand/$name/*/index.js" 2>/dev/null | head -2); do
+    echo "== $f"
+    grep -n -E "video_resolution|main10|hardwareEncoding|getContainer|inputFileObj.container|codecType" "$f" | head -12
+  done
+done""", check=False), flush=True)
+
+    def run_to_placed(key, t):
+        ask = {"service": "tdarr", "flow": key, "title": f"movie-{t['tmdb']}", "file": t["name"]}
+        plan = owner("processing/plans", ask, "POST")
+        assert plan["canRun"], (key, t["name"], plan.get("why"), plan.get("plan"))
+        started = owner("processing/runs", ask, "POST")["run"]
+        seen = []
+        try:
+            detail = run_detail(owner, started, "placed", seconds=300, seen=seen)
+        except (AssertionError, RuntimeError):
+            report(started, key, seen)
+            raise
+        run = detail["run"]
+        # The queue file was the run's input to the end: the output was read beside it as
+        # <stem>.<container>, never in its place.
+        result = detail["result"] or {}
+        assert result.get("ok") is True and result.get("form") == "native", result
+        queued = t["name"].rsplit(".", 1)[0]
+        assert result["output"]["path"].endswith("/" + queued + ".mkv"), result
+        assert (run.get("queuePath") or queued + ".source").endswith(queued + ".source"), run
+        placed = (detail["handback"] or {}).get("placed") or {}
+        assert placed.get("by") == "placement-worker", detail["handback"]
+        return plan, detail
+
+    base = {"kind": "video", "codec": "hevc", "quality": {"cq": 32}, "preset": "ultrafast"}
+    verify = {"kind": "verify", "video_coverage": 0.9}
+    flows = {
+        "native-hevc": [base, verify],
+        # 2160p files: H.264 scaled to 1080p; every other file the base HEVC. A scale only for
+        # 2160p files is Tdarr's own (its plugin scales up as well as down), so the small file
+        # is never scaled up.
+        "native-two": [{**base, "by_height": {"2160p": {"codec": "h264", "quality": {"cq": 30},
+                                                         "scale": "1080p"}}}, verify],
+    }
+    cards = {}
+    for key, steps in flows.items():
+        at = "processing/flows/" + key
+        owner(at, {"key": key, "name": "Native " + key, "steps": steps, "output": {"to": "in_place"}}, "PUT")
+        card = owner(at + "/tdarr")
+        assert card["apply"]["enabled"], card.get("writtenError") or card["apply"]
+        written = card["written"]
+        plugins = [n["pluginName"] for n in written["flow"]["flowPlugins"]]
+        assert plugins[0] == "inputFile" and plugins[-1] == "moveToOriginalDirectory", plugins
+        assert "runCli" not in plugins and written["plugins"]["ffmpegCommandSetVideoEncoder"], written
+        applied = owner(at + "/apply", {"hash": card["apply"]["hash"]}, "POST")
+        if applied.get("state") != "available":
+            # Each variant's flow, then the libraries: past the route's wait, the card says.
+            wait(f"{key} applied", lambda: owner(at + "/tdarr")["state"] == "available", seconds=120)
+        cards[key] = written
+    one = cards["native-hevc"]
+    assert one["flow"]["_id"] == "singularr-native-hevc" and not one.get("more"), one["flow"]["_id"]
+    two = cards["native-two"]
+    variants = two["variants"]
+    assert len(variants) == 2 and len(two["more"]) == 1, variants
+    libraries = {l["library"]["_id"]: l["library"]["flowId"] for l in two["libraries"]}
+    assert set(libraries) == {f"singularr-native-two-{v}-media" for v in variants}, libraries
+
+    # One variant: today's ids, the run placed, the library file now HEVC.
+    native, small, large = NATIVE_TITLES[:3]
+    plan, _ = run_to_placed("native-hevc", native)
+    assert plan["library"] == "singularr-native-hevc-media", plan["library"]
+    got = probe(native["folder"] + "/" + native["name"])
+    assert got["codec_name"] == "hevc", got
+    print("PASS stock Tdarr 3.10.00 native HEVC run: planned, converted beside its queue file, "
+          "verified, placed and confirmed by the rescan", flush=True)
+
+    # Two variants: each file's plan names its own variant's library, and each placed output is
+    # that variant's: HEVC at the small file's size, H.264 scaled to 1080p for the 2160p file.
+    planned = {}
+    for t, codec, height in ((small, "hevc", 96), (large, "h264", 1080)):
+        plan, _ = run_to_placed("native-two", t)
+        planned[t["name"]] = plan["library"]
+        assert plan["library"] in libraries, (plan["library"], libraries)
+        got = probe(t["folder"] + "/" + t["name"])
+        assert (got["codec_name"], got["height"]) == (codec, height), (t["name"], got)
+    assert len(set(planned.values())) == 2, planned
+    print("PASS stock Tdarr 3.10.00 native flow of two variants: each run in its own variant's "
+          "library, placed; the file below 1080p not scaled up", flush=True)
+
+    def streams(path):
+        return json.loads(inside("ffprobe", "-v", "error", "-show_entries",
+                                 "stream=codec_name,width,height,pix_fmt", "-of", "json", path))["streams"]
+
+    # Import each shipped file without altering the destination or substituting easier settings.
+    for t in NATIVE_TITLES[3:]:
+        key = t["template"]
+        print(f"Checking stock template {key}", flush=True)
+        path = t["folder"] + "/" + t["name"]
+        if key == "remove-image-subtitles":
+            assert [s["codec_name"] for s in streams(path)] == ["h264", "aac", "hdmv_pgs_subtitle", "subrip"]
+        import_template(owner, key)
+        at = "processing/flows/" + key
+        card = owner(at + "/tdarr")
+        assert card["apply"]["enabled"], (key, card.get("writtenError") or card["apply"])
+        owner(at + "/apply", {"hash": card["apply"]["hash"]}, "POST")
+        wait(f"{key} applied", lambda: owner(at + "/tdarr")["state"] == "available", seconds=120)
+        run_to_placed(key, t)
+        result = streams(path)
+        video = result[0]
+        if key == "remove-image-subtitles":
+            assert [s["codec_name"] for s in result] == ["h264", "aac", "subrip"], result
+        elif key == "convert-av1":
+            assert video["codec_name"] == "av1" and video["pix_fmt"] == "yuv420p10le", result
+        else:
+            assert video["codec_name"] == "hevc", result
+            if key == "downscale-1080p":
+                assert (video["width"], video["height"]) == (1920, 1080), result
+        if key in ("convert-hevc", "convert-av1"):
+            # After placement the file name can still describe the old input.
+            ask = {"service": "tdarr", "flow": key, "title": f"movie-{t['tmdb']}", "file": t["name"]}
+            again = owner("processing/plans", ask, "POST")
+            reason = "Already HEVC" if key == "convert-hevc" else "Already AV1"
+            assert not again["canRun"] and again["plan"]["reason"] == reason, (key, again)
+            print(f"PASS stock template {key} skipped its own output", flush=True)
+        print(f"PASS stock template {key} placed: {result}", flush=True)
+
+
 def check(image):
     name = "singularr-stock-" + os.environ.get("SINGULARR_CHECK_PREFIX", "") + secrets.token_hex(6)
-    td, pg, app, vol = [f"{name}-{suffix}" for suffix in ("td", "pg", "app", "media")]
-    edge, password = secrets.token_hex(24), secrets.token_hex(24)
+    td, pg, app, vol, writer, ipc = [f"{name}-{suffix}" for suffix in ("td", "pg", "app", "media", "writer", "ipc")]
+    edge, password, radarr_key = secrets.token_hex(24), secrets.token_hex(24), secrets.token_hex(16)
 
     def inside(*args, **kwargs):
         return docker("exec", "-i", td, *args, **kwargs)
@@ -111,6 +459,83 @@ def check(image):
         return docker("exec", "-i", pg, "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
                       "-U", "singularr", "-d", "singularr", stdin=stmt)
 
+    def start_app(*more):
+        docker("run", "-d", "--name", app, "--network", "container:" + td, "-v", vol + ":/stock",
+               "-e", f"DATABASE_URL=postgres://singularr:{password}@{pg}:5432/singularr",
+               "-e", "SINGULARR_OWNER_EMAILS=owner@example.com", "-e", "SINGULARR_EDGE_TOKEN=" + edge,
+               "-e", "SINGULARR_TRUSTED_PROXY_IPS=127.0.0.1", "-e", "TDARR_URL=http://127.0.0.1:8266",
+               "-e", "SINGULARR_SYNC_PROCESSING_SECS=15", *more, image)
+        wait("Singularr", lambda: inside("curl", "-fsS", "http://127.0.0.1:3000/healthz"))
+
+    def report_run(started, key, seen):
+        """What a native run that did not close placed left: its detail, the logs of Singularr,
+        the placement worker and the fixture Radarr, and Tdarr's job reports. Its few telling
+        lines are kept for the failure block: the states it went through, the run, its steps,
+        result and hand-back, the job as Tdarr gives it, and the run's folder."""
+        notes.append(f"run {started['id']} of {key}, states: {' > '.join(seen) or 'none read'}")
+        try:
+            whole = owner("processing/runs/" + started["id"])
+            d = whole.get("controller") or {}
+            notes.append("  run " + json.dumps(d.get("run"))[:300])
+            notes.append("  steps " + json.dumps([(x.get("kind"), x.get("state"), x.get("evidence"))
+                                                  for x in d.get("steps") or []])[:300])
+            notes.append("  result " + json.dumps(d.get("result"))[:200] + "; handback "
+                         + json.dumps(d.get("handback"))[:200])
+            queue = (d.get("run") or {}).get("queuePath") or ""
+            for path in (queue, queue.rsplit(".", 1)[0] + ".mkv"):
+                ask = json.dumps({"data": {"collection": "FileJSONDB", "mode": "getById", "docID": path}})
+                held = inside("curl", "-sS", "-X", "POST", "-H", "content-type: application/json", "--data-binary",
+                              "@-", "http://127.0.0.1:8266/api/v2/cruddb", stdin=ask, check=False).strip()
+                record = json.loads(held) if held.startswith("{") else {}
+                notes.append(f"  Tdarr's record of {path.rsplit('/', 1)[-1]}: "
+                             + (json.dumps({k: record.get(k) for k in ("TranscodeDecisionMaker", "DB", "container")})
+                                if record else repr(held[:80])))
+        except Exception as err:  # the report is best effort: the assertion stays the failure
+            notes.append(f"  not read ({err})")
+        listing = inside("sh", "-c", f"find /stock/queue/{key} -mindepth 1 -maxdepth 3 -printf '%M %u:%g %s %P\\n'"
+                         " | head -6", check=False)
+        notes.extend("  " + line for line in listing.splitlines())
+        for label, read in (
+            ("run", lambda: json.dumps(owner("processing/runs/" + started["id"]), indent=1)[:12000]),
+            ("singularr log", lambda: docker("logs", "--tail", "150", app, check=False)),
+            ("placement worker log", lambda: docker("logs", "--tail", "60", writer, check=False)),
+            ("fixture radarr log", lambda: inside("tail", "-n", "80", "/tmp/fixture_radarr.log", check=False)),
+            ("run folders", lambda: inside("ls", "-laR", "/stock/queue", check=False)[:6000]),
+            ("library", lambda: inside("ls", "-laR", LIBRARY, check=False)),
+            ("Tdarr job reports", lambda: inside("sh", "-c", "for f in $(ls -t $(find /app/server/Tdarr/DB2/JobReports "
+                                                 "-name '*.txt') | head -3); do echo \"== $f\"; tail -n 60 \"$f\"; done",
+                                                 check=False)),
+        ):
+            try:
+                text = read()
+            except Exception as err:  # the report is best effort: the assertion stays the failure
+                text = f"(not read: {err})"
+            print(f"--- {label}\n{text}", flush=True)
+
+    def failed(err):
+        """The failure in few lines, from a line that starts `error: `: tools/ci-check.sh shows a
+        failed job's log from the first such line, 40 lines at most."""
+        print(f"error: the stock Tdarr check failed at {stage[0]}: {type(err).__name__}: {str(err)[:500]}",
+              flush=True)
+        for f in traceback.extract_tb(err.__traceback__)[-3:]:
+            print(f"  at {os.path.basename(f.filename)}:{f.lineno} in {f.name}", flush=True)
+        for note in notes[-13:]:
+            print("  " + note[:320], flush=True)
+        job = subprocess.run(["docker", "exec", td, "sh", "-c", "f=$(ls -t $(find /app/server/Tdarr/DB2/JobReports "
+                              "-name '*.txt') 2>/dev/null | head -1); [ -n \"$f\" ] && tail -n 5 \"$f\""],
+                             capture_output=True, text=True).stdout.strip().splitlines()
+        print("  Tdarr's last job report:", flush=True)
+        for line in job[-5:]:
+            print("    " + line[:220], flush=True)
+        for label, container, pick, lines in (("Singularr", app, "WARN|ERROR", 6), ("Tdarr", td, "rror|ail", 3),
+                                              ("placement worker", writer, ".", 2)):
+            p = subprocess.run(["docker", "logs", "--tail", "400", container], capture_output=True, text=True)
+            text = [line for line in (p.stdout + p.stderr).splitlines() if re.search(pick, line)][-lines:]
+            print(f"  {label} log ({pick}):", flush=True)
+            for line in text:
+                print("    " + re.sub(r"\x1b\[[0-9;]*m", "", line)[:220], flush=True)
+
+    stage, notes = ["start"], []
     try:
         docker("network", "create", name)
         docker("volume", "create", vol)
@@ -121,7 +546,12 @@ def check(image):
                "-e", "serverIP=127.0.0.1", "-e", "serverPort=8266", "-e", "webUIPort=8265",
                "-e", "inContainer=true", "-e", "openBrowser=false", "-e", "auth=false",
                "-e", "transcodecpuWorkers=1", "-e", "transcodegpuWorkers=0",
-               "-e", "healthcheckcpuWorkers=0", "-e", "healthcheckgpuWorkers=0", TDARR)
+               "-e", "healthcheckcpuWorkers=0", "-e", "healthcheckgpuWorkers=0",
+               # Tdarr as Singularr's account (the image's user and group), as an installation
+               # shares the queue's group: it reads a staged input (mode 0440) and its output
+               # in the run folder is Singularr's to keep.
+               "-e", "PUID=10001", "-e", "PGID=10001", "-e", "UMASK=002", "-e", "UMASK_SET=002", TDARR)
+        stage[0] = "Tdarr's start"
         wait("Tdarr server", lambda: json.loads(inside("curl", "-fsS", "http://127.0.0.1:8266/api/v2/status")).get("version") == "3.10.00")
         wait("Tdarr CPU node", lambda: json.loads(inside("curl", "-fsS", "http://127.0.0.1:8266/api/v2/get-nodes")))
         for folder in ("queue", "cache", "movies"):
@@ -130,12 +560,8 @@ def check(image):
         inside("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=12",
                "-f", "lavfi", "-i", "sine=frequency=410", "-t", "2", "-c:v", "mpeg4", "-c:a", "aac", SOURCE)
         original, size = digest(), int(inside("stat", "-c", "%s", SOURCE))
-        docker("run", "-d", "--name", app, "--network", "container:" + td, "-v", vol + ":/stock",
-               "-e", f"DATABASE_URL=postgres://singularr:{password}@{pg}:5432/singularr",
-               "-e", "SINGULARR_OWNER_EMAILS=owner@example.com", "-e", "SINGULARR_EDGE_TOKEN=" + edge,
-               "-e", "SINGULARR_TRUSTED_PROXY_IPS=127.0.0.1", "-e", "TDARR_URL=http://127.0.0.1:8266",
-               "-e", "SINGULARR_SYNC_PROCESSING_SECS=15", image)
-        wait("Singularr", lambda: inside("curl", "-fsS", "http://127.0.0.1:3000/healthz"))
+        stage[0] = "Singularr's start"
+        start_app()
         # Supply a fixture catalog row as if read from a manager. The test runs no manager.
         sql(f"""
             INSERT INTO libraries (id,name) VALUES ('radarr','Movies') ON CONFLICT DO NOTHING;
@@ -155,9 +581,13 @@ def check(image):
             "integrations.processing.containers": ["mkv"], "integrations.processing.scanThreads": 1}}, "PATCH")
         for mode in ("quick", "thorough"):
             key = "health-" + mode
+            stage[0] = "the health check " + mode
             at = "processing/flows/" + key
-            owner(at, {"key": key, "name": "Fixture " + mode, "steps": [{"kind": "verify", "health": mode}],
-                       "output": {"to": "check_only"}}, "PUT")
+            if mode == "quick":
+                import_template(owner, key)
+            else:
+                owner(at, {"key": key, "name": "Fixture " + mode, "steps": [{"kind": "verify", "health": mode}],
+                           "output": {"to": "check_only"}}, "PUT")
             card = owner(at + "/tdarr")
             assert card["apply"]["enabled"], card.get("writtenError") or card["apply"]
             nodes = card["written"]["flow"]["flowPlugins"]
@@ -169,10 +599,77 @@ def check(image):
             ask = {"service": "tdarr", "flow": key, "title": "movie-603", "file": MOVIE}
             plan = owner("processing/plans", ask, "POST")
             assert plan["canRun"], plan.get("why")
+            if mode == "quick":
+                # Pause the hand queue so the worker edit lands after admission, before staging.
+                owner("processing/queue", {"limits": {"all": 1}, "paused": {"hand": True}}, "PATCH")
+                before = int(sql("SELECT count(*) FROM acts WHERE action='enqueue'"))
             started = owner("processing/runs", ask, "POST")["run"]
             assert started["state"] == "queued"
+            if mode == "quick":
+                # Change the fixture flow only, on this test's disposable Tdarr.
+                flow = card["written"]["flow"]
+                assert flow["_id"] == "singularr-health-quick"
+                flow["flowPlugins"][1]["inputsDB"]["type"] = "thorough"
+                edit = {"collection": "FlowsJSONDB", "mode": "update", "docID": flow["_id"], "obj": flow}
+                inside("curl", "-fsS", "--max-time", "20", "-H", "content-type: application/json",
+                       "--data-binary", "@-", "http://127.0.0.1:8266/api/v2/cruddb",
+                       stdin=json.dumps({"data": edit}))
+                wait("changed health flow", lambda: owner(at + "/tdarr")["state"] == "degraded")
+                owner("processing/queue", {"paused": {"hand": False}}, "PATCH")
+
+                def held():
+                    run = owner("processing/runs/" + started["id"])["controller"]["run"]
+                    assert run["state"] in ("queued", "staged"), run
+                    return run["state"] == "staged" and run.get("detail") == "Changed in Tdarr"
+
+                wait("held check", held)
+                assert int(sql("SELECT count(*) FROM acts WHERE action='enqueue'")) == before
+                held_card = owner(at + "/tdarr")
+                assert not held_card["apply"]["enabled"] and held_card["restore"]["enabled"], held_card["restore"]
+                assert held_card.get("adopt") is None, "an admitted plan cannot be silently replaced"
+                # The edited flow cannot hold a different file in a different flow.
+                second = "Other.2001.720p.mkv"
+                inside("cp", SOURCE, "/stock/movies/" + second)
+                sql(f"""
+                    INSERT INTO copies (title_id,library_id,engine,engine_title_id,engine_file_id,
+                                        relative_path,release_name,name_source,parsed,held,size_bytes)
+                      SELECT title_id,library_id,engine,engine_title_id,455,'{second}','{second}',
+                             'file','{{}}','{{}}',{size} FROM copies WHERE engine_file_id=456;
+                """)
+                other = "processing/flows/health-independent"
+                owner(other, {"key": "health-independent", "name": "Independent check",
+                              "steps": [{"kind": "verify", "health": "quick"}],
+                              "output": {"to": "check_only"}}, "PUT")
+                owner(other + "/apply", {"hash": owner(other + "/tdarr")["apply"]["hash"]}, "POST")
+                request = {**ask, "file": second, "flow": "health-independent"}
+                initial = owner("processing/plans", request, "POST")["flow"]
+                independent = owner("processing/runs", request, "POST")["run"]
+                # Save a different draft after enqueue. It must not replace the running plan.
+                wait("independent enqueue", lambda:
+                     int(sql("SELECT count(*) FROM acts WHERE action='enqueue'")) == before + 1)
+                snapshot = """SELECT flow_version, plan->'frame'->>'steps_hash'
+                              FROM processing_runs WHERE flow_key='health-independent'"""
+                pinned = f"{initial['version']}|{initial['stepsHash']}"
+                assert sql(snapshot).strip() == pinned
+                saved = owner(other, {"key": "health-independent", "name": "Independent check",
+                                      "steps": [{"kind": "verify", "health": "thorough"}],
+                                      "output": {"to": "check_only"}}, "PUT")
+                assert saved["version"] == initial["version"] + 1
+                run_detail(owner, independent, "checked")
+                assert sql(snapshot).strip() == pinned
+                assert held(), "the edited flow was released by an unrelated check"
+                assert int(sql("SELECT count(*) FROM acts WHERE action='enqueue'")) == before + 1
+                before += 1
+                print("PASS stock Tdarr kept the independent run's starting version and hash while the edited flow stayed held", flush=True)
+                owner(at + "/restore", None, "POST")
+                wait("restored health flow", lambda: owner(at + "/tdarr")["state"] == "available")
 
             detail = run_detail(owner, started, "checked")
+            if mode == "quick":
+                assert detail["run"]["id"] == started["id"]
+                assert int(sql("SELECT count(*) FROM acts WHERE action='enqueue'")) == before + 1
+                print("PASS stock Tdarr held the changed health check and resumed the same run once after Restore",
+                      flush=True)
             assert detail["handback"] is None and detail["result"] is None
             step, = detail["steps"]
             assert step["state"] == "done" and step["evidence"]["plugin"] == "runHealthCheck"
@@ -184,8 +681,30 @@ def check(image):
             cli = "HandBrakeCLI" if mode == "quick" else "ffmpeg"
             assert f"Running health check of type {mode}" in report and cli in report, mode
             print(f"PASS stock Tdarr 3.10.00 {mode}, original SHA-256 {original}", flush=True)
+        # The old quick run is closed. Adopt a worker edit and start a fresh plan.
+        stage[0] = "adopting an edited health flow"
+        at = "processing/flows/health-quick"
+        worker_edit = owner(at + "/tdarr")["written"]["flow"]
+        worker_edit["flowPlugins"][1]["inputsDB"]["type"] = "thorough"
+        edit = {"collection": "FlowsJSONDB", "mode": "update", "docID": worker_edit["_id"], "obj": worker_edit}
+        inside("curl", "-fsS", "--max-time", "20", "-H", "content-type: application/json",
+               "--data-binary", "@-", "http://127.0.0.1:8266/api/v2/cruddb", stdin=json.dumps({"data": edit}))
+        preview = owner(at + "/tdarr")
+        assert preview.get("adopt"), preview.get("adoptReason")
+        adopted = owner(at + "/adopt", preview["adopt"], "POST")
+        assert adopted["state"] == "available" and adopted["apply"]["version"] == 2, adopted
+        ask = {"service": "tdarr", "flow": "health-quick", "title": "movie-603", "file": MOVIE}
+        started = owner("processing/runs", ask, "POST")["run"]
+        confirmed = run_detail(owner, started, "checked")
+        checked, = confirmed["steps"]
+        report = inside("python3", "-c",
+            "from pathlib import Path; import sys; root=Path('/app/server/Tdarr/DB2/JobReports'); "
+            "print(next(p for p in root.rglob('*.txt') if sys.argv[1] in p.name).read_text())", checked["tdarrJob"])
+        assert "Running health check of type thorough" in report and digest() == original
+        print("PASS stock Tdarr adopted quick to thorough as version 2 and checked a fresh plan", flush=True)
         # Keep the Matroska headers readable so the catalog probe succeeds. Damage every
         # coded video packet, then independently confirm FFmpeg returns a hard decoding error.
+        stage[0] = "the damaged file"
         bad_name = "Damaged.2001.720p.mkv"
         bad_path = "/stock/movies/" + bad_name
         inside("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=12",
@@ -222,10 +741,52 @@ assert result.returncode != 0, "fixture was still decodable"
         assert detail["handback"] is None and detail["result"] is None
         assert inside("sha256sum", bad_path).split()[0] == damaged_digest and digest() == original
         print("PASS stock Tdarr failed damaged video and preserved both original files", flush=True)
+        # A failed file is retried on the same run. A second poll must not queue it again.
+        stage[0] = "retry of damaged file"
+        before = int(sql("SELECT count(*) FROM acts WHERE action='enqueue'"))
+        owner("processing/runs/" + started["id"] + "/retry", None, "POST")
+        retried = run_detail(owner, started, "failed")
+        assert retried["run"]["id"] == started["id"]
+        assert int(sql("SELECT count(*) FROM acts WHERE action='enqueue'")) == before + 1, retried["run"]
+        assert inside("sha256sum", bad_path).split()[0] == damaged_digest and digest() == original
+        print("PASS stock Tdarr retried the damaged file once and preserved both source files", flush=True)
+        stage[0] = "the Settings checks"
         settings_setup(owner, inside, app)
+        stage[0] = "the native runs' setup"
+        # The native runs hand back to a manager and are placed by the placement worker: the
+        # fixture Radarr, the worker with the library and the queue as its roots, and Singularr
+        # again with both (its database and settings stay).
+        native_setup(inside, sql, td)
+        inside("mkdir", "-p", "/stock/placement")
+        inside("sh", "-c", "cat > /stock/placement/roots.json",
+               stdin=json.dumps({"libraries": [LIBRARY], "staging": ["/stock/queue"]}))
+        inside("chmod", "0644", "/stock/placement/roots.json")
+        docker("volume", "create", ipc)
+        docker("run", "-d", "--name", writer, "--network", "none", "--user", "10001:10001",
+               "--group-add", "10001", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL",
+               "--security-opt", "no-new-privileges:true", "-v", ipc + ":/run/singularr-placement",
+               "-v", vol + ":/stock", "-e", "SINGULARR_PLACEMENT_CONFIG=/stock/placement/roots.json",
+               "-e", "SINGULARR_PLACEMENT_SOCKET=/run/singularr-placement/worker.sock",
+               image, "/app/singularrd", "placement-worker")
+        try:
+            wait("the placement worker", lambda: docker("exec", writer, "/app/singularrd", "placement-health",
+                                                        timeout=30) is not None, 60)
+        except RuntimeError:
+            print(docker("logs", "--tail", "40", writer, check=False), flush=True)
+            raise
+        docker("rm", "-f", app)
+        start_app("-v", ipc + ":/run/singularr-placement:ro",
+                  "-e", "SINGULARR_PLACEMENT_SOCKET=/run/singularr-placement/worker.sock",
+                  "-e", "RADARR_URL=http://127.0.0.1:7878", "-e", "RADARR_API_KEY=" + radarr_key,
+                  "-e", "RADARR_ACCESS=import-file")
+        stage[0] = "the native runs"
+        native_flows(owner, inside, report_run)
+    except BaseException as err:
+        failed(err)
+        raise
     finally:
-        docker("rm", "-fv", app, td, pg, check=False)
-        docker("volume", "rm", vol, check=False)
+        docker("rm", "-fv", app, writer, td, pg, check=False)
+        docker("volume", "rm", vol, ipc, check=False)
         docker("network", "rm", name, check=False)
 
 

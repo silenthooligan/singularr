@@ -420,6 +420,7 @@ fn refused(e: ChangeError) -> Result<Response, AppError> {
             }
             Ok(res)
         }
+        ChangeError::Held(why) => Err(AppError::Held(why)),
         ChangeError::Db(e) => Err(AppError::Db(e)),
     }
 }
@@ -516,6 +517,7 @@ async fn remove(
 #[utoipa::path(post, path = "/api/v1/notifications/channels/{id}/test", tag = "notifications",
     params(("id" = i64, Path, description = "The channel's id")),
     responses((status = 200, body = TestOutcome), (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc),
+        (status = 409, description = "Held after a restore until the owner resumes (`singularr.held`)", body = ProblemDoc),
         (status = 429, description = "Too many tests this minute: `Retry-After` says when", body = ProblemDoc)))]
 async fn test_saved(
     State(state): State<AppState>,
@@ -535,6 +537,7 @@ async fn test_saved(
 #[utoipa::path(post, path = "/api/v1/notifications/test", tag = "notifications", request_body = TestInput,
     responses((status = 200, body = TestOutcome), (status = 422, description = "Not a channel: why, by key", body = ChannelRefused),
         (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc),
+        (status = 409, description = "Held after a restore until the owner resumes (`singularr.held`)", body = ProblemDoc),
         (status = 429, description = "Too many tests this minute: `Retry-After` says when", body = ProblemDoc)))]
 async fn test_unsaved(
     State(state): State<AppState>,

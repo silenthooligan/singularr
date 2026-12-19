@@ -1,8 +1,10 @@
 //! Where a sign-in comes from, and whether a password may cross that path. A password goes
-//! over HTTPS, or over plain HTTP from the same host or a private network. From a proxy listed
-//! in `SINGULARR_TRUSTED_PROXY_IPS` the scheme is its `X-Forwarded-Proto` and the client the
-//! last address of its `X-Forwarded-For`; a request that names a forwarded client without
-//! coming from a listed proxy cannot be placed and is refused.
+//! over HTTPS, or over plain HTTP from the same host or a private network. A proxy listed in
+//! `SINGULARR_TRUSTED_PROXY_IPS` is believed for `X-Forwarded-For` and `X-Forwarded-Proto`: that
+//! is what listing it means. From it the scheme is its `X-Forwarded-Proto` and the client the last
+//! address of its `X-Forwarded-For`, which it must send: a listed proxy is never taken for the
+//! client itself. A request that names a forwarded client without coming from a listed proxy
+//! cannot be placed and is refused.
 
 use axum::http::HeaderMap;
 use std::net::IpAddr;
@@ -22,8 +24,11 @@ pub struct Source {
     pub client: Option<IpAddr>,
     /// The request reached the server or its listed proxy over HTTPS.
     pub https: bool,
-    /// It names a forwarded client but no listed proxy sent it.
+    /// It names a forwarded client but no listed proxy sent it, or a listed proxy sent it and
+    /// named no single client.
     pub unplaced: bool,
+    /// A listed proxy sent it without `X-Forwarded-For`: the proxy must name the client.
+    pub unnamed: bool,
 }
 
 /// On the same host or a private network: loopback, 10/8, 172.16/12, 192.168/16, link-local,
@@ -63,6 +68,7 @@ pub fn source(peer: Option<IpAddr>, headers: &HeaderMap, trusted: &[IpAddr]) -> 
             client: None,
             https: false,
             unplaced: true,
+            unnamed: false,
         };
     };
     let listed = trusted.iter().any(|t| t.to_canonical() == peer);
@@ -72,12 +78,15 @@ pub fn source(peer: Option<IpAddr>, headers: &HeaderMap, trusted: &[IpAddr]) -> 
             client: Some(peer),
             https: false,
             unplaced: forwarded,
+            unnamed: false,
         };
     }
     let https =
         single(headers, "x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("https"));
-    let client = match headers.get_all("x-forwarded-for").iter().count() {
-        0 => Some(peer),
+    // A listed proxy is not the client: without the header it names nobody.
+    let named = headers.get_all("x-forwarded-for").iter().count();
+    let client = match named {
+        0 => None,
         1 => single(headers, "x-forwarded-for")
             .and_then(|list| list.rsplit(',').next())
             .and_then(|last| last.trim().parse::<IpAddr>().ok())
@@ -88,6 +97,7 @@ pub fn source(peer: Option<IpAddr>, headers: &HeaderMap, trusted: &[IpAddr]) -> 
         client,
         https,
         unplaced: client.is_none(),
+        unnamed: named == 0,
     }
 }
 
@@ -200,5 +210,38 @@ mod tests {
             .allows_a_password()
         );
         assert!(!source(None, &HeaderMap::new(), &trusted).allows_a_password());
+    }
+
+    /// A listed proxy that sends no `X-Forwarded-For` is not taken for the client, even over
+    /// HTTPS: it names nobody, and says so apart from a header it sent twice.
+    #[test]
+    fn a_listed_proxy_without_the_header_names_no_client() {
+        let trusted: Vec<IpAddr> =
+            vec!["192.0.2.10".parse().unwrap(), "172.16.0.1".parse().unwrap()];
+        for proxy in ["192.0.2.10", "172.16.0.1"] {
+            for pairs in [&[][..], &[("x-forwarded-proto", "https")][..]] {
+                let s = source(Some(proxy.parse().unwrap()), &headers(pairs), &trusted);
+                assert_eq!(s.client, None, "{proxy} {pairs:?}");
+                assert!(s.unnamed && s.unplaced, "{proxy} {pairs:?}");
+                assert!(!s.allows_a_password(), "{proxy} {pairs:?}");
+            }
+        }
+        let twice = source(
+            Some("192.0.2.10".parse().unwrap()),
+            &headers(&[
+                ("x-forwarded-for", "172.16.5.20"),
+                ("x-forwarded-for", "172.16.5.21"),
+            ]),
+            &trusted,
+        );
+        assert!(twice.unplaced && !twice.unnamed);
+        // A peer that is not listed is the client, as before.
+        let direct = source(
+            Some("172.16.0.2".parse().unwrap()),
+            &HeaderMap::new(),
+            &trusted,
+        );
+        assert_eq!(direct.client, Some("172.16.0.2".parse().unwrap()));
+        assert!(!direct.unnamed && direct.allows_a_password());
     }
 }

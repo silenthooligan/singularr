@@ -578,6 +578,8 @@ struct Ask {
     starter: String,
     /// The Native request the search serves (its portal intent): its grabs carry it.
     request: Option<i64>,
+    /// The failed download whose failure started the search (`acquire::failed`).
+    failure: Option<i64>,
 }
 
 impl Ask {
@@ -1120,6 +1122,7 @@ async fn record(
         "client": out.grab.as_ref().map(|g| &g.client),
         "not_sent": out.not_sent.as_ref().map(|n| &n.reason),
         "request": ask.request,
+        "failure": ask.failure,
     });
     let actor = caller.actor();
     let e = match title_id {
@@ -1261,6 +1264,7 @@ pub(super) async fn for_request(
         library,
         starter: starter(caller),
         request: Some(request),
+        failure: None,
     };
     let begun = begin_request(s, caller, &ask, request, seasons, episode)?;
     begun.ending.await;
@@ -1269,6 +1273,110 @@ pub(super) async fn for_request(
         return Some(RequestSearch::Failed(why));
     }
     Some(request_outcome(&ended.searches))
+}
+
+/// What the search again of a failed download's scope came to (`acquire::failed`).
+pub(super) enum FailureSearch {
+    /// The scope was searched and decided: the search's result says what it took.
+    Searched,
+    /// Nothing was searched, with why: the scope is no longer wanted or cannot be searched now.
+    Skipped(String),
+}
+
+/// The automatic search one failed download starts of its scope (`acquire::failed`): the movie
+/// and its cut, or the one episode, in the grab's library, from the collected releases, as
+/// `caller`, through the same decision, checks and grab as a press; its grab serves the request
+/// the failed one served. Only while the scope is wanted: the sync on, the library Native with
+/// its quality profile, a client to send to, a movie or an aired episode the library holds
+/// nothing of, and no other grab holding it ([`held`]). Waits for the run to end.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn for_failure(
+    s: &AppState,
+    caller: &Caller,
+    library: DefinedLibrary,
+    tmdb: i64,
+    edition: Option<String>,
+    episode: Option<(i32, i32)>,
+    request: Option<i64>,
+    failure: i64,
+) -> AppResult<FailureSearch> {
+    let skipped = |why: &str| Ok(FailureSearch::Skipped(why.to_string()));
+    if !s.config.sync.enabled {
+        return skipped("Integration sync is off");
+    }
+    if library.archived || library.definition.choices.mode != Mode::Native {
+        return skipped("The library is no longer Native");
+    }
+    let kind = if library.definition.kind == "show" {
+        TitleKind::Show
+    } else {
+        TitleKind::Movie
+    };
+    if (kind == TitleKind::Show) != episode.is_some() {
+        return skipped("Not a movie or one episode");
+    }
+    let policy = s.policy.current();
+    let Some(lane) = library
+        .definition
+        .choices
+        .profile
+        .as_deref()
+        .and_then(|id| policy.policy.lane(id))
+    else {
+        return skipped("Quality profile unavailable");
+    };
+    if let Some(problem) = sendable(s, caller) {
+        return Ok(FailureSearch::Skipped(
+            problem.detail.unwrap_or(problem.title),
+        ));
+    }
+    let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
+        .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
+    // A movie or an episode the library holds is no longer wanted by its failure: a failed
+    // upgrade is not tried again.
+    let (wanted, title_id) = target(s, kind, tmdb, episode, edition.clone()).await?;
+    let holds = holding(
+        &s.pool,
+        &library,
+        title_id,
+        episode,
+        &editions.list,
+        &wanted.tags,
+    )
+    .await?;
+    if !matches!(holds, Holding::Nothing) {
+        return skipped("In the library");
+    }
+    let ask = Ask {
+        kind,
+        tmdb,
+        cut: grabs::cut_of(&editions.list, edition.as_deref()),
+        edition,
+        source: "collected".to_string(),
+        profile: lane.label.clone(),
+        library,
+        starter: starter(caller),
+        request,
+        failure: Some(failure),
+    };
+    let Some(begun) = begin_one(s, caller, &ask, episode, Duration::ZERO, false) else {
+        return skipped(SEARCH_BUSY);
+    };
+    begun.ending.await;
+    let ended = begun.run.view();
+    if let Some(why) = ended.error {
+        return Ok(FailureSearch::Skipped(why));
+    }
+    let Some(search) = ended.searches.into_iter().next() else {
+        return skipped(STOPPED);
+    };
+    if let Some(why) = search.error {
+        return Ok(FailureSearch::Skipped(why));
+    }
+    if let Some(held) = search.held {
+        return Ok(FailureSearch::Skipped(held.reason));
+    }
+    Ok(FailureSearch::Searched)
 }
 
 /// The run of a Native request's whole search, joined while it runs, else begun: its movie, its
@@ -1493,6 +1601,7 @@ pub(super) async fn native_search(
         library,
         starter: starter(&caller),
         request: None,
+        failure: None,
     };
     let begun = match season {
         Some(season) => begin_season(&s, &caller, &ask, season, true),

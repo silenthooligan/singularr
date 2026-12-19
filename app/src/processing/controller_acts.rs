@@ -28,7 +28,7 @@
 //! library's folder as Tdarr holds it and in the folder that was written; a file Tdarr already
 //! holds a record of is not handed over again.
 
-use super::controller::Documents;
+use super::controller::{self, Documents};
 use super::store;
 use super::worker_acts::{NOT_OFFERED, UNREACHABLE};
 use crate::core::journal::{Journal, JournalTx, event};
@@ -80,6 +80,8 @@ pub const OPEN_RUN: &str = "open_run";
 pub const IN_USE: &str = "in_use";
 /// The class of an act whose library Tdarr does not hold.
 pub const NO_LIBRARY: &str = "no_library";
+/// The selected flow could not be confirmed before sending. No file left the queue.
+pub(super) const FLOW_HELD: &str = "flow_held";
 /// The class of an act of an apply one of whose acts failed before it: it sends nothing.
 pub const STOPPED: &str = "stopped";
 /// The class of a file handed to a library while Tdarr holds a record of it already.
@@ -432,6 +434,7 @@ impl ControllerActs {
         library: &str,
         enqueue: bool,
         expected_verify: &[String],
+        expected_flow: Option<&Value>,
     ) -> Result<(Option<String>, Option<String>), Delivered> {
         if !owned(library) {
             return Err(no("Not Singularr's library", NOT_OWNED));
@@ -443,7 +446,23 @@ impl ControllerActs {
                         .as_str()
                         .filter(|id| owned(id))
                         .ok_or_else(|| no("Not Singularr's flow", NOT_OWNED))?;
+                    if expected_flow.is_some_and(|f| f["_id"] != flow_id) {
+                        return Err(no(controller::CHANGED, FLOW_HELD));
+                    }
                     match processor.document(DocumentKind::Flow, flow_id).await {
+                        Ok(DocumentAnswer::Known(flow))
+                            if expected_flow.is_some_and(|f| {
+                                !compare::same(&compare::flow_differences(f, &flow))
+                            }) =>
+                        {
+                            return Err(no(controller::CHANGED, FLOW_HELD));
+                        }
+                        Ok(DocumentAnswer::Absent) if expected_flow.is_some() => {
+                            return Err(no(controller::CHANGED, FLOW_HELD));
+                        }
+                        Ok(DocumentAnswer::NotOffered) | Err(_) if expected_flow.is_some() => {
+                            return Err(no(controller::UNCHECKED, FLOW_HELD));
+                        }
                         Ok(DocumentAnswer::Known(flow))
                             if guarded_graph(&flow, expected_verify) => {}
                         Err(e) => return Err(unread(&e)),
@@ -579,9 +598,16 @@ impl ControllerActs {
         Ok(())
     }
 
-    /// An apply's flow confirmed: its libraries and removals enqueued now, in the transaction that
-    /// confirms it, and named among its acts. A library another change holds fails the apply.
-    async fn rest_of_apply(&self, tx: &mut JournalTx, apply: i64) -> Result<(), sqlx::Error> {
+    /// An apply's flow confirmed (`flow`, the act): once every variant's flow is, its libraries
+    /// and removals are enqueued, in the transaction that confirms the last, and named among its
+    /// acts. A library another change holds fails the apply. The apply's row is locked here, so
+    /// two flows confirmed at once see each other.
+    async fn rest_of_apply(
+        &self,
+        tx: &mut JournalTx,
+        apply: i64,
+        flow: i64,
+    ) -> Result<(), sqlx::Error> {
         let Some(row) = store::apply_for_update(tx.conn(), apply).await? else {
             return Ok(());
         };
@@ -589,6 +615,15 @@ impl ControllerActs {
             return Ok(());
         }
         let written = Documents::of_apply(&row);
+        let flows = 1 + written.more.len();
+        if row
+            .acts
+            .iter()
+            .take(flows)
+            .any(|a| *a != flow && !row.confirmed.contains(a))
+        {
+            return Ok(());
+        }
         let sender = with(
             Outbox::new(self.pool.clone(), self.journal.clone()),
             &self.pool,
@@ -767,12 +802,15 @@ impl ControllerActs {
                 let library = text(act, "library").ok_or_else(broken)?.to_string();
                 let path = text(act, "path").ok_or_else(broken)?.to_string();
                 let mut expected_verify = Vec::new();
+                let mut expected_flow = None;
                 if act.action == ENQUEUE
                     && let Some(run) = text(act, "run")
-                    && let Some(papers) = store::papers(&self.pool, run)
+                {
+                    let papers = store::papers(&self.pool, run)
                         .await
                         .map_err(|e| no(&e.to_string(), "error"))?
-                {
+                        .ok_or_else(broken)?;
+                    let native = papers.plan.as_ref().is_some_and(super::runs::native_plan);
                     let plan = papers
                         .plan
                         .and_then(|p| {
@@ -782,7 +820,28 @@ impl ControllerActs {
                     if let Some(reason) = super::runs::placement_plan_issue(&plan) {
                         return Err(no(reason, OUTSIDE));
                     }
-                    if plan.output.to != singularr_core::flow::To::CheckOnly {
+                    let staged = store::one(&self.pool, run)
+                        .await
+                        .map_err(|e| no(&e.to_string(), "error"))?
+                        .filter(|r| {
+                            r.integration == processor.id() && r.library.as_ref() == Some(&library)
+                        })
+                        .ok_or_else(broken)?;
+                    expected_flow = Some(
+                        controller::applied_graph(&self.pool, &staged)
+                            .await
+                            .map_err(|e| no(&e.to_string(), "error"))?
+                            .ok_or_else(|| no(controller::CHANGED, FLOW_HELD))?,
+                    );
+                    if native {
+                        // The native form: Tdarr's health check, where the plan asks for it.
+                        if plan.steps.iter().any(|s| {
+                            s.kind == singularr_core::flow::StepKind::Verify
+                                && s.settings.get("health").is_some_and(|h| !h.is_null())
+                        }) {
+                            expected_verify.push(native_health());
+                        }
+                    } else if plan.output.to != singularr_core::flow::To::CheckOnly {
                         expected_verify.extend(
                             plan.steps
                                 .iter()
@@ -792,7 +851,13 @@ impl ControllerActs {
                     }
                 }
                 let (now, written) = self
-                    .folders_of(processor, &library, act.action == ENQUEUE, &expected_verify)
+                    .folders_of(
+                        processor,
+                        &library,
+                        act.action == ENQUEUE,
+                        &expected_verify,
+                        expected_flow.as_ref(),
+                    )
                     .await?;
                 let Some(written) = written else {
                     return Err(no("The library was never applied", NO_LIBRARY));
@@ -826,7 +891,10 @@ impl ControllerActs {
                             processor, &key, &root, &hash, &applied,
                         )
                         .await
-                        .map_err(|e| no(&e, REFUSED))?;
+                        .map_err(|e| match e.as_str() {
+                            controller::CHANGED | controller::UNCHECKED => no(&e, FLOW_HELD),
+                            _ => no(&e, REFUSED),
+                        })?;
                     }
                     return Ok(Some(WorkerAct::Enqueue {
                         library,
@@ -1048,8 +1116,22 @@ impl Deliver for ControllerActs {
                     },
                 )
             }
-            ENQUEUE => Ok(
-                match processor.file(path).await.map_err(|e| e.to_string())? {
+            ENQUEUE => {
+                let mut answer = processor.file(path).await.map_err(|e| e.to_string())?;
+                // A native flow can end before this read: Tdarr then holds its record under the
+                // output the graph moved beside the queue file.
+                if matches!(answer, FileAnswer::Absent)
+                    && let Some(run) = text(act, "run")
+                {
+                    let plan = store::papers(&self.pool, run)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .and_then(|p| p.plan);
+                    if let Some(output) = super::runs::native_enqueue_record(plan.as_ref(), path) {
+                        answer = processor.file(&output).await.map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(match answer {
                     FileAnswer::Known(f) if f.library.as_deref() == text(act, "library") => {
                         Confirmation::Done(json!({"state": f.state, "words": f.words}))
                     }
@@ -1057,8 +1139,8 @@ impl Deliver for ControllerActs {
                     FileAnswer::Absent if act.request["run"].is_string() => Confirmation::NotYet,
                     FileAnswer::Absent => Confirmation::Absent,
                     FileAnswer::NotOffered => Confirmation::NotYet,
-                },
-            ),
+                })
+            }
             RECORD_REMOVE => Ok(
                 match processor.file(path).await.map_err(|e| e.to_string())? {
                     FileAnswer::Absent => Confirmation::Done(json!({"absent": true})),
@@ -1129,7 +1211,7 @@ impl Deliver for ControllerActs {
         // The flow Tdarr kept: its apply's libraries and removals go now, in this transaction, and
         // are named among its acts before this one counts.
         if confirmed && act.action == FLOW_WRITE {
-            self.rest_of_apply(tx, apply).await?;
+            self.rest_of_apply(tx, apply, act.id).await?;
         }
         let failure = (!confirmed).then(|| {
             json!({"act": act.id, "label": label(act),
@@ -1172,12 +1254,21 @@ impl Deliver for ControllerActs {
     }
 }
 
+/// The live graph still holds the checks the plan expects, and places nothing. A graph of the
+/// toolkit form holds each verify node, a `runCli` that is on. A graph of the native form (no
+/// `runCli` at all) runs no toolkit verify; `expected_verify` is empty for it, and a stock health
+/// check its plan asks for is [`native_health`]'s.
 fn guarded_graph(flow: &Value, expected_verify: &[String]) -> bool {
     flow["flowPlugins"].as_array().is_some_and(|nodes| {
         nodes
             .iter()
             .all(|n| !n["id"].as_str().is_some_and(|id| id.ends_with("-place")))
             && expected_verify.iter().all(|id| {
+                if let Some(plugin) = id.strip_prefix(NATIVE) {
+                    return nodes
+                        .iter()
+                        .any(|n| n["pluginName"] == plugin && n["fpEnabled"] == true);
+                }
                 nodes.iter().any(|n| {
                     n["id"].as_str() == Some(id.as_str())
                         && n["fpEnabled"] == true
@@ -1187,8 +1278,30 @@ fn guarded_graph(flow: &Value, expected_verify: &[String]) -> bool {
     })
 }
 
+/// An expected node of the native form: a Community plugin of this name, on.
+const NATIVE: &str = "native:";
+
+/// What the guard expects of a native graph whose plan asks for Tdarr's health check.
+fn native_health() -> String {
+    format!("{NATIVE}{}", singularr_core::flow::native::HEALTH)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_native_graph_is_guarded_by_its_health_check() {
+        let expected = vec![super::native_health()];
+        let mut live = serde_json::json!({"flowPlugins":[
+            {"id":"n1-inputFile","pluginName":"inputFile","fpEnabled":true},
+            {"id":"n2-runHealthCheck","pluginName":"runHealthCheck","fpEnabled":true}]});
+        assert!(super::guarded_graph(&live, &expected));
+        assert!(super::guarded_graph(&live, &[]));
+        live["flowPlugins"][1]["fpEnabled"] = false.into();
+        assert!(!super::guarded_graph(&live, &expected));
+        live["flowPlugins"][1]["id"] = "step-1-place".into();
+        assert!(!super::guarded_graph(&live, &[]));
+    }
+
     #[test]
     fn controlled_enqueue_requires_each_live_verify_node() {
         let planned = vec!["step-3-verify".to_string()];

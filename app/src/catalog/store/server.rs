@@ -81,6 +81,36 @@ pub async fn legacy_plex_servers(conn: &mut PgConnection) -> Result<Vec<String>,
 /// anchor manager-owned files stay, without their server attribution.
 pub async fn clear_server_inventory(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
     lock_inventory(conn).await?;
+    // Part numbers and file details belong to the old authority. Keep the titles
+    // and any files from other sources even if the next listing never succeeds.
+    let affected: Vec<i64> =
+        sqlx::query_scalar("DELETE FROM copies WHERE engine = $1 RETURNING title_id")
+            .bind(id)
+            .fetch_all(&mut *conn)
+            .await?;
+    if !affected.is_empty() {
+        sqlx::query(
+            "DELETE FROM title_editions e WHERE e.title_id = ANY($1) AND e.set_by IS NULL
+             AND NOT EXISTS (SELECT 1 FROM copies c
+                             WHERE c.title_id = e.title_id AND c.edition_key = e.key)
+             AND NOT EXISTS (SELECT 1 FROM untracked_files u
+                             WHERE u.title_id = e.title_id AND u.edition_key = e.key)",
+        )
+        .bind(&affected)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE title_editions e SET is_default = true, updated_at = now()
+             FROM (SELECT DISTINCT ON (title_id) title_id, key FROM title_editions
+                   WHERE title_id = ANY($1) ORDER BY title_id, rank, key) chosen
+             WHERE e.title_id = chosen.title_id AND e.key = chosen.key
+               AND NOT EXISTS (SELECT 1 FROM title_editions d
+                               WHERE d.title_id = e.title_id AND d.is_default)",
+        )
+        .bind(&affected)
+        .execute(&mut *conn)
+        .await?;
+    }
     sqlx::query("DELETE FROM title_server WHERE server = $1 AND NOT native_holding")
         .bind(id)
         .execute(&mut *conn)
