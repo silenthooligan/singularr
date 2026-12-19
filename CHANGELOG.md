@@ -3,6 +3,8 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
+## Unreleased
+
 ## 0.3.0 (beta)
 
 **Before upgrading**, back up PostgreSQL, keep the connection key separately and take the updated Compose file. This version adds database migrations and a volume for backups. To roll back after migrating, restore your pre-upgrade database. See [Back up and restore](docs/backup.md).
