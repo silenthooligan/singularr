@@ -172,6 +172,8 @@ pub(super) struct BrowseQuery {
     size: Option<i64>,
     /// JSON object of facet keys and selected string values. Rating ranges use min=N and max=N.
     filters: Option<String>,
+    /// Set to false to skip filter counts and return an empty facets object. Defaults to true.
+    facets: Option<bool>,
     /// Set to ids for every matching selectionId, including local titles without a TMDB ID.
     select: Option<String>,
 }
@@ -328,6 +330,7 @@ struct Search {
     page: i64,
     size: i64,
     filters: BTreeMap<String, Filter>,
+    facets: bool,
     ids: bool,
     since: DateTime<Utc>,
 }
@@ -382,6 +385,7 @@ impl Search {
             page,
             size,
             filters: filters(q.filters.as_deref())?,
+            facets: q.facets.unwrap_or(true),
             ids: q.select.is_some(),
             since: Utc::now() - TimeDelta::days(30),
         })
@@ -489,6 +493,7 @@ impl Search {
         self.library.is_none()
             && self.terms.is_empty()
             && self.filters.is_empty()
+            && self.facets
             && !self.ids
             && self.page == 1
             && self.sort == "b.sort_key"
@@ -629,7 +634,9 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
     result.views.clone_from(&summary.views);
     result.sources.clone_from(&summary.sources);
     if result.library_total > 0 {
-        facet_counts(&mut tx, &q, &mut result).await?;
+        if q.facets {
+            facet_counts(&mut tx, &q, &mut result).await?;
+        }
         result.total = if q.terms.is_empty() && q.filters.is_empty() {
             result.views[&q.view]
         } else {

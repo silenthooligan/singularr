@@ -5386,6 +5386,15 @@
             }
           },
           {
+            "name": "facets",
+            "in": "query",
+            "description": "Set to false to skip filter counts and return an empty facets object. Defaults to true.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "select",
             "in": "query",
             "description": "Set to ids for every matching selectionId, including local titles without a TMDB ID.",

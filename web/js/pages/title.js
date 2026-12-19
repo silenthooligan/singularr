@@ -238,9 +238,8 @@
   /** The reason a library's choices read without states when TMDB has no record of the title, as the server words
       it: the seasons' choices are not read then, so the page cannot tell whether anything is monitored. */
   const NO_RECORD = 'TMDB record unavailable';
-  /** Draw what the view says: Monitor or the switches, the Unmonitored flag (left as the title record gives it
-      without TMDB's record, since the seasons' choices are not read then), and the seasons, with the episodes of
-      each open season read when the page has not read them. */
+  /** A confirmed choice in any library rules out Unmonitored. Without one, keep the title's flag while
+      any library lacks the season choices needed to tell. */
   function monitorPaint() {
     const root = mon.root; if (!root) return;
     const slot = $('[data-monitor-slot]', root);
@@ -249,9 +248,10 @@
     if (block) block.innerHTML = String(monitorBlock());
     const flags = $('.mq-hero-flags', root);
     const flag = $('[data-unmonitored]', flags);
-    if (flags && mon.view?.titleId != null && !(mon.view.libraries || []).some(l => l.reason === NO_RECORD)) {
+    if (flags && mon.view?.titleId != null) {
+      const unknownSeasons = show && (mon.view.libraries || []).some(l => l.reason === NO_RECORD);
       if (monitorAny()) flag?.remove();
-      else if (!flag) flags.insertAdjacentHTML('beforeend', String(html`<span class="mq-badge mq-badge--line" data-unmonitored>Unmonitored</span>`));
+      else if (!flag && !unknownSeasons) flags.insertAdjacentHTML('beforeend', String(html`<span class="mq-badge mq-badge--line" data-unmonitored>Unmonitored</span>`));
     }
     mon.repaint?.();
   }

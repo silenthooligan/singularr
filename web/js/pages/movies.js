@@ -22,6 +22,7 @@
     if (library) params.set('library', library);
     if (Object.keys(s.f).length) params.set('filters', JSON.stringify(s.f));
     if (ids) params.set('select', 'ids');
+    if (ids || s.facets === false) params.set('facets', 'false');
     return '/library/movies/browse?' + params;
   }
 

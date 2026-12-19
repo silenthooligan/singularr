@@ -51,7 +51,8 @@
                 was. A place past the end is the last item. A new search, view, filter or sort drops it
      remote     { page(state, signal), ids(state, signal), loaded(result) } for server-side
                 rows, totals, view and facet counts, available rating sources and selection by ID. A block is
-                page(state) with state.page and state.size set to the block's
+                page(state) with state.page and state.size set to the block's. After the initial read,
+                state.facets is false so the route can skip counts until the list restarts
      onSize     () -> page size changed, including while already on page one
      onShow     (rows) -> void, called after each draw with the rows now on screen (a page loads what only those rows need)
    returns { el, update(rows), patch(row), state, visible(), selected(), mode(), setMode(m) } */
@@ -150,13 +151,13 @@
     const selected = new Set();
     const remote = cfg.remote;
     const virtual = !!cfg.virtual && !cfg.pageTotal && !cfg.pinnedRow;
-    /* A remote virtual list is read in blocks: each block's state by its number ('loading', 'failed' or 'done'; a block
-       not asked for is absent), each read row's place by its ID, how many blocks are being read, and the epoch the
-       reads belong to (a new query or a list read again starts one, and a read of an earlier epoch is dropped). */
+    /* A remote virtual list tracks completed and failed blocks, the place of each row by ID, and the
+       controller for each outstanding read. A canceled read may finish after its replacement. */
     const blocks = virtual && !!remote;
     const BLOCK = cfg.blockSize || 100;
     const blockState = new Map(); const placeOf = new Map();
-    let reading = 0; let epoch = 0; let blockQuery = null;
+    const reading = new Map();
+    let blockQuery = null;
     /* The place kept in the address ({i, px}), to go back to once the list is drawn; and the timer that writes the
        place once the screen rests. The browser does not put the screen back itself (scrollRestoration): it would do
        so before the list is drawn. */
@@ -238,7 +239,9 @@
       const query = JSON.stringify(s);
       if (query === queryKey) return;
       const criteria = JSON.stringify([s.q, s.view, s.f]);
-      if (criteria !== criteriaKey) { cancelSelectionRequest(); selected.clear(); }
+      /* Select all returns IDs in query order. A sort invalidates that read but keeps manual picks. */
+      if (blocks || criteria !== criteriaKey) cancelSelectionRequest();
+      if (criteria !== criteriaKey) selected.clear();
       const debounce = lastSearch != null && s.q !== lastSearch;
       /* A list read in blocks starts again at its top: the first block is what a new query reads. A kept place is
          dropped with it. The first query's first read is the block of the kept place. */
@@ -291,8 +294,12 @@
     }
 
     /* ---- a remote list read in blocks */
-    /** Forgets every block: a new query, or the list read again. Reads still on their way are dropped when they come. */
-    function dropBlocks() { blockState.clear(); placeOf.clear(); reading = 0; epoch += 1; }
+    function dropBlocks() {
+      for (const request of reading.values()) request.abort();
+      reading.clear();
+      blockState.clear();
+      placeOf.clear();
+    }
     /** Puts a block's rows in their places. False when the answer does not fit the list read so far: its total is
         another, it has fewer or more rows than its place, or one of its rows is already in another place (the library
         changed between two blocks). `fresh` puts it whatever the rest holds. */
@@ -304,29 +311,34 @@
       blockState.set(k, 'done');
       return true;
     }
-    /** Reads block k of the current query. An answer that does not fit the list starts it again from that answer: its
-        total, and its rows in their place; the screen stays where it is and the other blocks are read again. */
+    function restartBlocks() {
+      /* A changed list needs fresh counts and new choices. Read the visible block as a first page,
+         using the same position restore as Back, even when the list shrank past this place. */
+      if (selectionRequest || selected.size) {
+        cancelSelectionRequest();
+        selected.clear();
+        MQ.toast('The library changed. Your selection was cleared.');
+      }
+      const was = win && seen(placeBox(win.grid));
+      restoring = was && { i: was[0], px: Math.max(0, -was[1]) };
+      queryKey = null;
+      draw();
+    }
     async function readBlock(k) {
-      const request = pageRequest; const at = epoch;
-      blockState.set(k, 'loading'); reading += 1;
+      const request = new AbortController();
+      reading.set(k, request);
       let next = null;
       try {
-        next = await remote.page({ ...blockQuery, page: k + 1, size: BLOCK }, request.signal);
+        next = await remote.page({ ...blockQuery, page: k + 1, size: BLOCK, facets: false }, request.signal);
         if (next?.ready === false) throw new Error('The index is being prepared');
       } catch {
         next = null;
       }
-      if (at !== epoch || request !== pageRequest || request.signal.aborted || !el.isConnected) return;
-      reading -= 1;
+      if (reading.get(k) !== request || !el.isConnected) return;
+      reading.delete(k);
       if (!next) blockState.set(k, 'failed');
       else if (!place(k, next)) {
-        dropBlocks();
-        rows = new Array(next.total);
-        /* A block past the new end is answered with the last block. */
-        place(Math.min(k, Math.max(0, Math.ceil(next.total / BLOCK) - 1)), next, true);
-        result = metadata = next;
-        remote.loaded?.(next);
-        draw();
+        restartBlocks();
         return;
       }
       offsets = null;
@@ -340,9 +352,17 @@
       const hi = Math.floor((Math.min(rows.length, win.to + BLOCK / 4) - 1) / BLOCK);
       const mid = (win.from + win.to) / 2 / BLOCK;
       const missing = [];
-      for (let k = lo; k <= hi; k += 1) if (!blockState.has(k)) missing.push(k);
+      for (let k = lo; k <= hi; k += 1) if (!blockState.has(k) && !reading.has(k)) missing.push(k);
+      for (const [k, request] of reading) {
+        if (k >= lo && k <= hi) continue;
+        /* Row measurements can move the edge back across a block boundary. Let a neighboring read
+           finish if the window still has room for every missing block. */
+        if (k >= lo - 1 && k <= hi + 1 && reading.size + missing.length <= 2) continue;
+        reading.delete(k);
+        request.abort();
+      }
       missing.sort((x, y) => Math.abs(x + 0.5 - mid) - Math.abs(y + 0.5 - mid));
-      for (const k of missing) { if (reading >= 2) break; readBlock(k); }
+      for (const k of missing) { if (reading.size >= 2) break; readBlock(k); }
     }
     /** Of the items whose block failed, the first one wholly on screen (below the top bar and the table's head) shows
         the retry; the others stay blank. */
@@ -366,7 +386,7 @@
       const state = failed ? 'failed' : 'loading';
       const size = h > 0 ? raw(` style="block-size:${h}px"`) : '';
       const body = failed
-        ? html`<span class="mq-vfail">${icon('alert', 'mq-icon--sm')}<span>Couldn't load ${cfg.nouns || (cfg.noun ? cfg.noun + 's' : 'rows')}</span><button type="button" class="mq-btn mq-btn--sm" data-retry-blocks>${icon('refresh', 'mq-icon--sm')}Retry</button></span>`
+        ? html`<span class="mq-vfail">${icon('alert', 'mq-icon--sm')}<span>Couldn't load ${cfg.nouns || (cfg.noun ? cfg.noun + 's' : 'rows')}</span><button type="button" class="mq-btn mq-btn--sm" data-retry-blocks="${Math.floor(i / BLOCK)}">${icon('refresh', 'mq-icon--sm')}Retry</button></span>`
         : html`<span class="mq-skeleton mq-vpend-bar"></span>`;
       const busy = failed ? 'false' : 'true';
       if (!win.grid) return String(html`<tr data-i="${i}" data-pending="${state}" aria-rowindex="${i + 2}" tabindex="-1" aria-busy="${busy}"${size}><td class="m-main m-wide" colspan="${win.span}">${body}</td></tr>`);
@@ -382,6 +402,12 @@
         /* A list read in blocks asks for one row beside the IDs (a size the route takes). */
         const ids = await remote.ids(blocks ? { ...st(), page: 1, size: 1 } : st(), request.signal);
         if (request.signal.aborted || !el.isConnected) return;
+        /* The ID read can be the first to see a changed list, even when its total stayed the same.
+           The server returns IDs in the same order as the blocks. */
+        if (blocks) {
+          if (ids.length !== rows.length) return restartBlocks();
+          for (const [id, i] of placeOf) if (ids[i] !== id) return restartBlocks();
+        }
         selected.clear();
         ids.forEach(id => selected.add(id));
       } catch {
@@ -811,7 +837,12 @@
       addEventListener('resize', onScroll);
       /* The focus on an item near the window's edge (Tab, the keyboard) draws the items beyond it at once, before the
          next key can ask for one of them. */
-      el.addEventListener('focusin', e => { if (!win) return; const i = indexOf(e.target.closest?.(win.grid ? '[data-grid] > [data-vi]' : 'tbody tr[data-i]')); if (i >= 0) paint(false, i); });
+      el.addEventListener('focusin', e => {
+        /* Retry is already on screen. Redrawing around it on focus can move it between press and release. */
+        if (!win || e.target.closest('[data-retry-blocks]')) return;
+        const i = indexOf(e.target.closest?.(win.grid ? '[data-grid] > [data-vi]' : 'tbody tr[data-i]'));
+        if (i >= 0) paint(false, i);
+      });
     }
 
     /* ---- events */
@@ -832,7 +863,12 @@
       if (t.closest('button[data-density]')) { density = density === 'compact' ? 'comfortable' : 'compact'; keep('density', density); draw(); return; }
       if (t.closest('button[data-api]')) { apiMenu(t.closest('button[data-api]')); return; }
       if (remote && t.closest('[data-retry]')) { queryKey = null; draw(); return; }
-      if (t.closest('[data-retry-blocks]')) { for (const [k, v] of blockState) if (v === 'failed') blockState.delete(k); paint(true); return; }
+      const retry = t.closest('[data-retry-blocks]');
+      if (retry) {
+        const k = Number(retry.dataset.retryBlocks);
+        if (blockState.get(k) === 'failed') { blockState.delete(k); paint(true); }
+        return;
+      }
       if (t.closest('[data-matches]')) { selectMatches(); return; }
       if (t.closest('[data-none]')) { cancelSelectionRequest(); selected.clear(); draw(); return; }
       const bk = t.closest('button[data-bulk]'); if (bk) { const b = cfg.bulk[bk.dataset.bulk]; const picked = remote ? [...selected] : rows.filter(r => selected.has(rowId(r))); if (!b.keepSelection) selected.clear(); (remote ? b.onIds : b.onClick)(picked); draw(); return; }

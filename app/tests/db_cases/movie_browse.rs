@@ -88,6 +88,15 @@ async fn movie_browse_pages_filters_counts_and_selection() {
             "local-movie-4"
         ])
     );
+    // A light block skips only the counts, even when a full first page is already cached.
+    for args in ["size=100", "size=1&page=2&select=ids", "size=1&q=echo"] {
+        let mut full = get_ok(&app, &query(args)).await;
+        assert!(full["facets"]["genre"].is_object());
+        let block = get_ok(&app, &query(&format!("{args}&facets=false"))).await;
+        assert_eq!(get_ok(&app, &query(args)).await, full);
+        full["facets"] = json!({});
+        assert_eq!(block, full);
+    }
     let last = get_ok(&app, &query("size=1&page=9223372036854775807")).await;
     assert_eq!(rows(&last), ["local-movie-4"]);
     assert_eq!(
