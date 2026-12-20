@@ -527,6 +527,8 @@ pub const REQUEST_GUIDANCE: &str = r#"<p class="rq-note">Single episodes go to t
 /// One season on a show's page, with its state.
 pub struct SeasonRow<'a> {
     pub number: i32,
+    /// The viewer's previous choice when the form needs confirmation.
+    pub selected: Option<bool>,
     pub name: Option<&'a str>,
     pub episodes: i32,
     pub state: Option<&'a str>,
@@ -641,7 +643,8 @@ pub fn title(
                     return format!(r#"<div class="rq-season-row"><span class="rq-season"><span class="rq-season-name">{}{episodes}</span></span><a href="{}/season/0" aria-label="Choose an episode in Specials">Choose a special</a></div>"#, esc(&name), title_href("show", t.tmdb_id));
                 }
                 let input = if matches!(s.state, None | Some("partial")) {
-                    format!(r#"<input type="checkbox" name="seasons" value="{}" id="season-{}">"#, s.number, s.number)
+                    let checked = if s.selected.unwrap_or(open.len() == 1) { " checked" } else { "" };
+                    format!(r#"<input type="checkbox" name="seasons" value="{}" id="season-{}"{checked}>"#, s.number, s.number)
                 } else {
                     format!(r#"<input type="checkbox" disabled id="season-{}">"#, s.number)
                 };
@@ -669,18 +672,10 @@ pub fn title(
             )
         } else {
             // The button names the action and its scope: the one season open, or the ones picked.
-            let (rows, button) = if open.len() == 1 {
-                let only = format!(
-                    r#"<input type="checkbox" name="seasons" value="{0}" id="season-{0}">"#,
-                    open[0].number
-                );
-                let picked = format!(
-                    r#"<input type="checkbox" name="seasons" value="{0}" id="season-{0}" checked>"#,
-                    open[0].number
-                );
-                (rows.replacen(&only, &picked, 1), "Request this season")
+            let button = if open.len() == 1 {
+                "Request this season"
             } else {
-                (rows, "Request selected seasons")
+                "Request selected seasons"
             };
             format!(
                 r#"<form method="post" action="{action}"><fieldset class="rq-seasons"><legend>Choose seasons to request</legend>{rows}</fieldset><p class="rq-facts">{}</p><button class="rq-button" type="submit">{button}</button></form>"#,
@@ -1233,6 +1228,7 @@ mod tests {
         assert!(movie.contains(r#"href="/manifest.webmanifest""#));
 
         let row = |number, state| SeasonRow {
+            selected: None,
             number,
             name: None,
             episodes: 8,
@@ -1268,6 +1264,39 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "render pages for the desktop season confirmation check"]
+    fn desktop_season_example() {
+        let viewer = person(false);
+        let shell = Shell {
+            person: &viewer,
+            owner_url: None,
+            poster_sources: None,
+            here: Here::Title,
+        };
+        let row = |number, state, selected| SeasonRow {
+            number,
+            state,
+            selected: Some(selected),
+            name: None,
+            episodes: 8,
+        };
+        let page = title(
+            &shell,
+            &a_title(crate::catalog::model::TitleKind::Show),
+            &[],
+            None,
+            &[
+                row(1, None, true),
+                row(2, Some("requested"), false),
+                row(3, None, false),
+            ],
+            None,
+            Some("Some seasons could not be requested. Review your selection. Nothing was sent."),
+        );
+        println!("DESKTOP_SEASON {}", serde_json::to_string(&page).unwrap());
+    }
+
+    #[test]
     fn native_movies_are_held_and_native_series_keep_episode_requests_open() {
         use crate::catalog::model::TitleKind;
         let viewer = person(false);
@@ -1289,6 +1318,7 @@ mod tests {
         assert!(movie.contains("disabled>In Plex</button>"));
         assert!(!movie.contains(">Request this movie<"));
         let season = SeasonRow {
+            selected: None,
             number: 1,
             name: None,
             episodes: 1,
@@ -1330,6 +1360,7 @@ mod tests {
             .seasons
             .iter()
             .map(|s| SeasonRow {
+                selected: None,
                 number: s.number,
                 name: s.name.as_deref(),
                 episodes: s.episodes,
@@ -1735,6 +1766,7 @@ mod tests {
         )
         .unwrap();
         let rows = [SeasonRow {
+            selected: None,
             number: 1,
             name: Some("Season one"),
             episodes: 2,

@@ -1071,6 +1071,73 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
             && page.contains("Request S01E01")
     );
 
+    // Two seasons selected. A different viewer requests one before submission.
+    recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/tv/876124",
+        200,
+        r#"{"id":876124,"name":"Seasons","seasons":[{"season_number":1,"episode_count":2},{"season_number":2,"episode_count":3},{"season_number":3,"episode_count":1}]}"#,
+    );
+    let (_, _, before) = send("GET", "/show/876124", Some(&session), None).await;
+    assert!(before.contains(r#"name="seasons" value="2""#));
+    sqlx::query(
+        "INSERT INTO requests (site, seerr_id, kind, tmdb_id, is_4k, request_status, media_status,
+                               status, requested_by, requested_by_id, requested_at,
+                               seerr_updated_at, seasons)
+         VALUES ('plex', 9989, 'show', 876124, false, 'pending', 'pending', 'pending',
+                 'other', 42, now(), now(), ARRAY[2])",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    for form in [
+        "seasons=1&seasons=2",
+        "seasons=1&seasons=99",
+        "seasons=1&seasons=bad",
+    ] {
+        let (status, _, confirmation) =
+            send("POST", "/show/876124/request", Some(&session), Some(form)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(confirmation.contains("Review your selection"));
+        assert!(confirmation.contains(r#"id="season-1" checked"#));
+        assert!(confirmation.contains(r#"disabled id="season-2""#));
+        assert!(!confirmation.contains(r#"id="season-3" checked"#));
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM request_intents WHERE tmdb_id = 876124")
+                .fetch_one(&t.pool)
+                .await
+                .unwrap();
+        assert_eq!(pending, 0);
+    }
+    // With only one season left, an empty selection must stay empty.
+    sqlx::query(
+        "UPDATE requests SET seasons = ARRAY[2, 3] WHERE site = 'plex' AND seerr_id = 9989",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    for form in ["seasons=2", ""] {
+        let (status, _, confirmation) =
+            send("POST", "/show/876124/request", Some(&session), Some(form)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(confirmation.contains(r#"id="season-1">"#));
+        assert!(confirmation.contains(r#"disabled id="season-3""#));
+    }
+    let (status, _, _) = send(
+        "POST",
+        "/show/876124/request",
+        Some(&session),
+        Some("seasons=1&seasons=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let asked: Vec<Vec<i32>> =
+        sqlx::query_scalar("SELECT seasons FROM request_intents WHERE tmdb_id = 876124")
+            .fetch_all(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(asked, [vec![1]]);
+
     // Sign-out ends it.
     let (status, headers, _) = send("POST", "/signout", Some(&session), Some("")).await;
     assert_eq!(status, StatusCode::SEE_OTHER);

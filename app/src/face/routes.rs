@@ -538,6 +538,17 @@ async fn title_page(
     tmdb_id: i64,
     message: Option<&str>,
 ) -> Response {
+    title_page_with_selection(state, headers, kind, tmdb_id, message, None).await
+}
+
+async fn title_page_with_selection(
+    state: &FaceState,
+    headers: &HeaderMap,
+    kind: TitleKind,
+    tmdb_id: i64,
+    message: Option<&str>,
+    selection: Option<&[i32]>,
+) -> Response {
     let (me, _) = signed_in!(state, headers);
     let rules = rules(state).await;
     let mut shell = shell(&me, rules.as_ref(), Here::Title);
@@ -618,6 +629,7 @@ async fn title_page(
             name: s.name.as_deref(),
             episodes: s.episodes,
             state: season_states.get(&s.number).map(String::as_str),
+            selected: selection.map(|numbers| numbers.contains(&s.number)),
         })
         .collect();
     html_response(
@@ -876,25 +888,44 @@ async fn request_title(
                 Ok(rows) => rows.into_iter().collect(),
                 Err(e) => return failed(e, "the season availability could not be read"),
             };
-        seasons = pairs
-            .iter()
-            .filter(|(k, _)| k == "seasons")
-            .filter_map(|(_, v)| v.trim().parse::<i32>().ok())
-            .filter(|n| {
+        let mut changed = false;
+        for (_, value) in pairs.iter().filter(|(key, _)| key == "seasons") {
+            let number = value.trim().parse::<i32>().ok().filter(|n| {
                 listed.contains(n)
                     && (episode_number.is_some()
                         || matches!(taken.get(n).map(String::as_str), None | Some("partial")))
-            })
-            .collect();
+            });
+            if let Some(n) = number {
+                seasons.push(n);
+            } else {
+                changed = true;
+            }
+        }
         seasons.sort_unstable();
         seasons.dedup();
+        // Season availability can change after the viewer opens the
+        // form. Never turn a selection into a smaller request silently.
+        if changed && episode_number.is_none() {
+            return title_page_with_selection(
+                state,
+                headers,
+                kind,
+                tmdb_id,
+                Some(
+                    "Some seasons could not be requested. Review your selection. Nothing was sent.",
+                ),
+                Some(&seasons),
+            )
+            .await;
+        }
         if seasons.is_empty() {
-            return title_page(
+            return title_page_with_selection(
                 state,
                 headers,
                 kind,
                 tmdb_id,
                 Some("Choose a season that is not available or requested."),
+                Some(&seasons),
             )
             .await;
         }
