@@ -17,12 +17,38 @@
   const EVENT = { grabbed: ['Grabbed', 'info'], imported: ['Imported', 'ok'], upgraded: ['Upgraded', 'ok'], processed: ['Processed', 'proc'], failed: ['Failed', 'bad'], removed: ['Removed', 'mute'] };
   const epLine = x => (x.episode ? html`<span class="mq-cell-two"><b class="mq-coord">${fmt.ep(x.episode.season, x.episode.number)}</b><small>${x.episode.title || ''}</small></span>` : x.pack ? html`<span class="mq-cell-two"><b style="font-weight:550">Season ${x.pack.season}</b><small>Full season</small></span>` : '');
   const epText = x => (x.episode ? `${fmt.ep(x.episode.season, x.episode.number)} ${x.episode.title || ''}` : x.pack ? `Season ${x.pack.season}` : '');
-  const more = () => html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-queue-actions aria-label="More actions">${icon('more')}</button>`;
+  /* A removal is about one copy of a download. Keep the normal stage and any import reason intact. */
+  const downloadKey = q => JSON.stringify([q.id, q.instance, q.client, q.added]);
+  const submitting = new Set();
+  const removalOf = q => submitting.size && submitting.has(downloadKey(q)) ? 'pending' : q.removal;
+  const locked = q => ['pending', 'unconfirmed'].includes(removalOf(q));
+  const REMOVAL = {
+    pending: ['Removing', 'info', 'Waiting for the manager to confirm removal.'],
+    unconfirmed: ['Removal unconfirmed', 'warn', 'Check the manager to see if the download was removed.'],
+    failed: ['Removal failed', 'bad', 'The manager did not remove this download. Check the queue before trying again.'],
+    cancelled: ['Removal canceled', 'mute', 'The removal was canceled.'],
+    stillListed: ['Still in client', 'warn', 'The manager removed its entry, but the download client still lists this download.'],
+  };
+  const removal = q => REMOVAL[removalOf(q)];
+  const more = q => html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-queue-actions aria-label="More actions"${raw(locked(q) ? ' disabled' : '')}>${icon('more')}</button>`;
   const kindOf = q => (q.kind === 'show' ? 'show' : 'movie');
 
   /* What is asked of a download's manager: asked first, said in a toast, and the queue read again (the page sets
      reread). */
   let reread = () => {};
+  let currentDownload = () => null;
+  let updateRemoval = () => {};
+  let queueVersion = 0;
+  /* A menu or confirmation can outlive its row. Recheck the current copy before sending. */
+  function actionable(q) {
+    const row = currentDownload(q);
+    if (!row || row.manager !== q.manager) {
+      MQ.toast('This download changed. Check the queue.', 'warn');
+      return false;
+    }
+    if (locked(row)) { MQ.toast(removal(row)[2], 'info'); return false; }
+    return true;
+  }
   /* An act that outlasts the route's wait: followed until it rests, then answered as the route would. The reads end
      with `el`, what shows the act: a drawer, the page's view. */
   async function rested(r, el) {
@@ -66,6 +92,7 @@
   }
 
   async function importAnyway(q, d) {
+    if (!actionable(q)) return;
     const base = `/activity/queue/${encodeURIComponent(q.id)}/import`;
     let url = base;
     if (kindOf(q) === 'movie') {
@@ -77,20 +104,36 @@
       if (!token) return;
       url += '?selection=' + encodeURIComponent(token);
     } else if (!(await MQ.ask('Import this download anyway?', 'Replaces the file in the library', 'Import anyway'))) return;
+    if (!actionable(q)) return;
     const r = await rested(await MQ.send('POST', url), d?.el);
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't import", 'bad'); return; }
     MQ.toast(`${r.data?.state === 'confirmed' ? 'Imported by' : 'Import requested from'} ${q.manager || 'the manager'}`, 'ok');
     d?.close(); reread();
   }
   async function removeDownload(q, blocklist, d) {
+    if (!actionable(q)) return;
     const asked = blocklist
       ? await MQ.ask('Remove and blocklist this download?', 'Its release is not grabbed again', 'Remove and blocklist', { danger: true })
       : await MQ.ask('Remove this download?', 'Removes it from the queue and the download client', 'Remove', { danger: true });
-    if (!asked) return;
-    const r = await rested(await MQ.send('DELETE', `/activity/queue/${encodeURIComponent(q.id)}?blocklist=${blocklist}`), d?.el);
-    if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't remove", 'bad'); return; }
-    MQ.toast(r.data?.state === 'confirmed' ? (blocklist ? 'Removed and blocklisted' : 'Removed') : 'Removal requested', 'ok');
-    d?.close(); reread();
+    if (!asked || !actionable(q)) return;
+    d?.close();
+    const key = downloadKey(q);
+    submitting.add(key);
+    updateRemoval(q);
+    const instance = q.instance ? '&instance=' + encodeURIComponent(q.instance) : '';
+    const r = await MQ.send('DELETE', `/activity/queue/${encodeURIComponent(q.id)}?blocklist=${blocklist}${instance}`);
+    submitting.delete(key);
+    /* Queue reads follow the same outbox record through reloads. Never repeat the DELETE to poll it. */
+    const waiting = r.status === 202 && Number.isSafeInteger(r.data?.id) && r.data.id > 0;
+    if (waiting || (r.ok && MQ.managerReceipt(r.data))) {
+      const gone = !waiting && r.data.state === 'confirmed';
+      updateRemoval(q, gone ? 'confirmed' : 'pending');
+      MQ.toast(gone ? (blocklist ? 'Removed and blocklisted' : 'Removed') : 'Removal requested', gone ? 'ok' : 'info');
+    } else {
+      const uncertain = r.ok || !r.status || r.status === 504 || r.data?.code === 'singularr.unconfirmed';
+      updateRemoval(q, uncertain ? 'unconfirmed' : null);
+      MQ.toast(r.data?.detail || r.data?.title || "Couldn't confirm removal. Check the queue.", 'bad');
+    }
   }
   /* The actions of a download's drawer and menu: Import anyway for a download its manager refused, and Remove with or
      without blocklist for one a manager owns. Each acts while Singularr may act on the manager. */
@@ -168,6 +211,7 @@
       ? MQ.actBtn(IMPORT_ACT.scan[0], { icon: IMPORT_ACT.scan[1], primary: true, needs: 'plex', action: 'scan', data: 'data-import-act="scan"' })
       : html`<button type="button" class="mq-btn${a === 'retry' && imp.reason && !imp.expected ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`)));
   async function importAct(q, act, d) {
+    if (!actionable(q)) return;
     const r = await MQ.send('POST', `/imports/${encodeURIComponent(q.import.id)}/${act}`);
     if (!r.ok) { MQ.toast(r.data?.title || r.data?.detail || "Couldn't change the import", 'bad'); return; }
     MQ.toast(act === 'use-current' ? 'Current settings in use' : IMPORT_ACT[act][2], 'ok');
@@ -183,7 +227,8 @@
       kind === 'show' && { key: 'episode', label: 'Episode', width: '17%', m: 'sub', value: r => epText(r), sortValue: r => (r.episode ? r.episode.season * 1000 + r.episode.number : r.pack ? r.pack.season * 1000 : 0), render: epLine },
       kind === 'movie' && { key: 'edition', label: 'Edition', cls: 'hide-lg', value: r => r.edition || 'Theatrical', render: r => (r.edition && r.edition !== 'Theatrical' ? r.edition : html`<span class="faint">Theatrical</span>`) },
       { key: 'quality', label: 'Quality', value: r => `${r.resolution || ''} ${r.source || ''}`, sortValue: r => r.resolution || 0, render: r => MQ.quality(r) },
-      { key: 'stage', label: 'Status', value: r => MQ.state(stageOf(r)).label, render: r => MQ.stateDot(stageOf(r)) },
+      { key: 'stage', label: 'Status', value: r => removal(r)?.[0] || MQ.state(stageOf(r)).label,
+        render: r => { const status = removal(r); return status ? dot(status[0], status[1]) : MQ.stateDot(stageOf(r)); } },
       { key: 'progress', label: 'Progress', type: 'progress', live: true, width: '150px', value: r => r.progress, render: r => MQ.progress(r.progress, TONE[stageOf(r)]) },
       { key: 'size', label: 'Size', type: 'size' },
       { key: 'speed', label: 'Speed', align: 'end', live: true, cls: 'hide-lg', value: r => r.speed || 0, render: r => (r.speed ? fmt.speed(r.speed) : '') },
@@ -198,7 +243,9 @@
     ].filter(Boolean);
   }
   function queueDrawer(q) {
+    if (!actionable(q)) return;
     const st = stageOf(q);
+    const status = removal(q);
     const kind = q.kind === 'show' ? 'show' : 'movie';
     const t = q.title;
     const imp = q.import;
@@ -210,6 +257,7 @@
       art: MQ.art(t.poster, 'w154', t.title),
       head: html`<div class="mq-row" style="margin-top:6px">${MQ.badge(st)}${q.request ? html`<a class="mq-tag" href="${MQ.to('requests', null, { q: t.title })}">Requested</a>` : ''}<a class="mq-link" style="font-size:13px" href="${MQ.link(t.id)}">Open title</a></div>`,
       body: html`
+        ${status ? MQ.callout(status[0], status[2], status[1]) : ''}
         ${q.attention ? html`<div style="margin-top:14px">${MQ.callout(q.attention.reason, html`${q.attention.fix || ''} ${q.attention.since ? html`<span class="nowrap">Since ${fmt.rel(q.attention.since)}</span>` : ''}`, q.stage === 'unassigned' ? 'warn' : 'bad')}${q.attention.message ? html`<details class="mq-why"><summary>Details</summary><code>${q.attention.message}</code></details>` : ''}</div>` : ''}
         ${q.refusal ? refusalFacts(q.refusal) : ''}
         ${imp ? importSection(q, imp) : ''}
@@ -234,6 +282,7 @@
     });
   }
   const rowMenu = (btn, q) => {
+    if (!actionable(q)) return;
     const kind = kindOf(q);
     const canImport = !!q.manager && MQ.mayAct('manager', kind, 'import');
     const canRemove = !!q.manager && MQ.mayAct('manager', kind, 'remove');
@@ -458,15 +507,37 @@
         if (SETS.queue.state === 'ready') tabsCtl.setCount('queue', data.queue.filter(q => !done(q)).length, data.queue.some(q => q.attention) ? 'bad' : '');
         if (SETS.wanted.state === 'ready') tabsCtl.setCount('wanted', data.wanted.filter(w => !notOut(w)).length);
       };
+      currentDownload = q => data.queue.find(row => row.id === q.id && downloadKey(row) === downloadKey(q));
+      function repaintQueue() {
+        const m = $('.mq-head-meta', root);
+        if (m) m.innerHTML = String(headMeta());
+        countTabs();
+        if (draw.tables) draw.pick?.();
+      }
+      updateRemoval = (q, state) => {
+        queueVersion += 1;
+        const row = currentDownload(q);
+        if (!row) return;
+        if (state === 'confirmed') data.queue.splice(data.queue.indexOf(row), 1);
+        else if (state) row.removal = state;
+        repaintQueue();
+      };
       function loadPart(set) {
         if (set.pending) return set.pending;
+        const version = set.part === 'queue' ? ++queueVersion : null;
         set.state = 'loading'; set.error = null;
         if (SETS[draw.tab] === set) draw(draw.tab);
         set.pending = (async () => {
           try {
             const rows = (await MQ.fetchJson(`/activity/${set.part}`))?.[set.part];
             if (!Array.isArray(rows)) throw Object.assign(new Error('Incomplete answer'), { kind: 'parse', url: `/api/v1/activity/${set.part}` });
-            data[set.part] = rows; set.rows = rows; set.state = 'ready';
+            // An import can start a reread before a simultaneous removal finishes.
+            // Its older answer cannot restore a confirmed row or clear a pending one.
+            if (version == null || version === queueVersion) {
+              data[set.part] = rows;
+              set.rows = rows;
+            }
+            set.state = 'ready';
             if (set.part === 'queue') { queueRead = true; const m = $('.mq-head-meta', root); if (m) m.innerHTML = String(headMeta()); }
           } catch (e) {
             console.error(e);
@@ -576,13 +647,12 @@
         const tick = async () => {
           if (draw.tables && !document.hidden && SETS.queue.state === 'ready') {
             const t0 = performance.now();
+            const version = queueVersion;
             const fresh = await MQ.api('/activity/queue');
             pace = Math.min(60000, Math.max(10000, (performance.now() - t0) * 4));
-            if (Array.isArray(fresh?.queue)) {
+            if (version === queueVersion && Array.isArray(fresh?.queue)) {
               data.queue.splice(0, data.queue.length, ...fresh.queue);
-              const m = $('.mq-head-meta', root); if (m) m.innerHTML = String(headMeta());
-              countTabs();
-              draw.pick?.();
+              repaintQueue();
             }
           }
           setTimeout(tick, pace);

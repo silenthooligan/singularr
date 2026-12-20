@@ -954,11 +954,53 @@ async fn a_removal_the_queue_still_lists_is_sent_three_times_at_most() {
             ("idempotency-key", key),
         ]
     };
-    let (status, _, removed) = call(&app, "DELETE", &path, &keyed("rm-1"), None).await;
+    let queue = "/api/v1/activity/queue";
+    let only = format!("{queue}?ids=q-{}", REFUSED_HASH.to_ascii_lowercase());
+    let instance = get_ok(&app, &only).await["queue"][0]["instance"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(instance.len(), 64);
+    let stale = format!("{path}&instance=stale");
+    let (status, _, _) = call(&app, "DELETE", &stale, &keyed("rm-1"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let guarded = format!("{path}&instance={instance}");
+    let (status, _, removed) = call(&app, "DELETE", &guarded, &keyed("rm-1"), None).await;
     acts_running.stop().await;
     assert_eq!(status, StatusCode::OK, "{removed}");
     assert_eq!(removed["act"], "remove");
     let act = removed["act_id"].as_i64().unwrap();
+    let detail = get_ok(&app, &format!("/api/v1/acts/{act}")).await;
+    assert!(detail["request"].get("instance").is_none());
+    // Two tabs can share an identical request, but removing is not blocklisting.
+    let (status, _, repeated) = call(&app, "DELETE", &guarded, &keyed("rm-same"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(repeated["act_id"], act);
+    let blocked = guarded.replace("blocklist=false", "blocklist=true");
+    let (status, _, _) = call(&app, "DELETE", &blocked, &keyed("rm-block"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // A different copy must not inherit an open act or get a second send.
+    sqlx::query("UPDATE downloads SET added_at = now() WHERE hash = $1")
+        .bind(REFUSED_HASH)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let fresh = get_ok(&app, &only).await;
+    let changed = fresh["queue"][0]["instance"].as_str().unwrap();
+    assert_ne!(changed, instance);
+    let next = format!("{path}&instance={changed}");
+    let (status, _, _) = call(&app, "DELETE", &next, &keyed("rm-new"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    sqlx::query("UPDATE downloads SET added_at = NULL WHERE hash = $1")
+        .bind(REFUSED_HASH)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    for route in [queue, &only] {
+        let list = get_ok(&app, route).await;
+        assert_eq!(list["queue"][0]["removal"], "pending");
+        assert!(list["queue"][0]["refusal"].is_object());
+    }
     let removals = || {
         acts_sent(&recorded)
             .iter()
@@ -980,6 +1022,9 @@ async fn a_removal_the_queue_still_lists_is_sent_three_times_at_most() {
         ),
         ("failed", Some("absent"), Some("Still in queue"), 3)
     );
+    let row = &get_ok(&app, &only).await["queue"][0];
+    assert_eq!(row["removal"], "failed");
+    assert!(row["refusal"].is_object());
     assert_eq!(removals(), 3, "three sends at most");
     assert_eq!(
         bodies_of(&t.pool, "act_resent").await.len(),
@@ -1007,7 +1052,7 @@ async fn a_removal_the_queue_still_lists_is_sent_three_times_at_most() {
         )
     );
     // The same key is that act: it answers as it ended.
-    let (status, _, same) = call(&app, "DELETE", &path, &keyed("rm-1"), None).await;
+    let (status, _, same) = call(&app, "DELETE", &guarded, &keyed("rm-1"), None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{same}");
     assert_eq!(
         (&same["title"], &same["detail"], &same["act"]),
@@ -1028,6 +1073,7 @@ async fn a_removal_the_queue_still_lists_is_sent_three_times_at_most() {
         200,
         &queue_page(&[]),
     );
+    let earlier = chrono::Utc::now();
     deliver_acts(&st).await;
     let confirmed = singularr::core::outbox::act(&t.pool, second["act_id"].as_i64().unwrap())
         .await
@@ -1043,6 +1089,50 @@ async fn a_removal_the_queue_still_lists_is_sent_three_times_at_most() {
         (&gone[0]["hash"], &gone[0]["blocklist"], &gone[0]["title"]),
         (&json!(REFUSED_HASH), &json!(false), &json!("Damsel"))
     );
+    // A listing started before confirmation can arrive after it. Neither a no-op
+    // nor a changed row written from that listing can resurrect this download.
+    assert_eq!(get_ok(&app, &only).await["queue"], json!([]));
+    refused_in_queue_at(&t, &journal, &recorded, earlier).await;
+    assert_eq!(get_ok(&app, &only).await["queue"], json!([]));
+    sqlx::query("UPDATE downloads SET state = 'paused' WHERE hash = $1")
+        .bind(REFUSED_HASH)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    refused_in_queue_at(&t, &journal, &recorded, earlier).await;
+    assert_eq!(get_ok(&app, &only).await["queue"], json!([]));
+    // A later unchanged listing counts once.
+    refused_in_queue(&t, &journal, &recorded).await;
+    assert_eq!(
+        get_ok(&app, &only).await["queue"][0]["removal"],
+        "stillListed"
+    );
+    let observed = || {
+        sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+            "SELECT updated_at FROM downloads WHERE hash = $1",
+        )
+        .bind(REFUSED_HASH)
+        .fetch_one(&t.pool)
+    };
+    let first = observed().await.unwrap();
+    refused_in_queue(&t, &journal, &recorded).await;
+    assert_eq!(observed().await.unwrap(), first, "do not write every poll");
+    // The ID can be reused. Neither a new first sighting nor a new added time inherits this removal.
+    for update in [
+        "UPDATE downloads SET added_at = now() WHERE hash = $1",
+        "UPDATE downloads SET added_at = NULL, first_seen_at = now() WHERE hash = $1",
+    ] {
+        sqlx::query(update)
+            .bind(REFUSED_HASH)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        let row = &get_ok(&app, &only).await["queue"][0];
+        assert!(row.is_object() && row.get("removal").is_none());
+        assert_ne!(row["instance"], instance);
+        let (status, _, _) = call(&app, "DELETE", &guarded, &keyed("rm-stale"), None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
     assert_eq!(removals(), 4);
     t.drop_db().await;
 }

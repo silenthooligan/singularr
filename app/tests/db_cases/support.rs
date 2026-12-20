@@ -1502,6 +1502,15 @@ pub(super) async fn acting_managers(
 /// The refused download of 24 Nov in the queue as the downloads pass stores it: Radarr's, for
 /// Damsel. Radarr's queue lists it.
 pub(super) async fn refused_in_queue(t: &TestDb, journal: &Journal, recorded: &Recorded) {
+    refused_in_queue_at(t, journal, recorded, chrono::Utc::now()).await;
+}
+
+pub(super) async fn refused_in_queue_at(
+    t: &TestDb,
+    journal: &Journal,
+    recorded: &Recorded,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) {
     let torrent = singularr::engines::ClientDownload {
         id: REFUSED_HASH.to_ascii_lowercase(),
         download_id: REFUSED_HASH.to_string(),
@@ -1541,9 +1550,16 @@ pub(super) async fn refused_in_queue(t: &TestDb, journal: &Journal, recorded: &R
             indexer: Some("TorrentDownload (Prowlarr)".to_string()),
         }],
     );
-    reconcile(&t.pool, journal, "qbittorrent", vec![torrent], &claims)
-        .await
-        .unwrap();
+    singularr::lifecycle::downloads::reconcile_at(
+        &t.pool,
+        journal,
+        "qbittorrent",
+        vec![torrent],
+        &claims,
+        observed_at,
+    )
+    .await
+    .unwrap();
     let queue = format!(
         r#"{{"page": 1, "pageSize": 500, "totalRecords": 1, "records": {}}}"#,
         fixture("radarr_queue_import_refused.json")

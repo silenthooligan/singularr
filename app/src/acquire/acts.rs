@@ -195,9 +195,13 @@ pub fn wanted_ask(items: &[crate::acquire::service::WantedItem]) -> Value {
         .collect::<Vec<_>>()})
 }
 
-/// What a removal asks: the download and the blocklist.
-pub fn remove_ask(hash: &str, blocklist: bool) -> Value {
-    json!({"download": hash.to_ascii_uppercase(), "blocklist": blocklist})
+/// Leave old keyed requests intact when the caller did not supply a precondition.
+pub fn remove_ask(hash: &str, blocklist: bool, instance: Option<&str>) -> Value {
+    let mut ask = json!({"download": hash.to_ascii_uppercase(), "blocklist": blocklist});
+    if let Some(instance) = instance {
+        ask["instance"] = instance.into();
+    }
+    ask
 }
 
 /// A grab of a release a search found. Its key comes from the caller.
@@ -565,7 +569,7 @@ pub fn remove(
         kind: KIND.to_string(),
         action: REMOVE.to_string(),
         key: String::new(),
-        ask: Some(remove_ask(download.hash, blocklist)),
+        ask: Some(remove_ask(download.hash, blocklist, None)),
         open_key: Some(format!("remove:{manager}:{}", download.hash)),
         request: json!({
             "download": {"hash": download.hash, "name": download.name},

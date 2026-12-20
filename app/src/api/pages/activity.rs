@@ -6,8 +6,8 @@ use super::cards::Cards;
 use super::labels::{self, HeldFacts};
 use super::managers;
 use super::model::{
-    Activity, EpisodeLine, HistoryRow, Pack, QueueAttention, QueueRow, TimelineStep, TitleCard,
-    TraceStep, WantedRow,
+    Activity, EpisodeLine, HistoryRow, Pack, QueueAttention, QueueRemoval, QueueRow, TimelineStep,
+    TitleCard, TraceStep, WantedRow,
 };
 use crate::acquire::grabs::store::{self as grabs, GrabRow};
 use crate::acquire::refusal;
@@ -341,6 +341,8 @@ async fn grab_rows(
                 client: integration_name(state, Some(&g.client)),
                 manager: None,
                 stage: stage.to_string(),
+                instance: None,
+                removal: None,
                 attention,
                 refusal: None,
                 progress: 0.0,
@@ -375,6 +377,35 @@ pub async fn selected_queue(state: &AppState, hashes: &[String]) -> AppResult<Ac
         history: None,
         wanted: None,
     })
+}
+
+/// Only project the outcome, never the actor, raw manager response or action ID. Use the
+/// subject index for a single batch read, including downloads shown by the selected IDs route.
+async fn removal_states(
+    pool: &sqlx::PgPool,
+    downloads: &[Download],
+    instances: &[String],
+) -> AppResult<HashMap<String, (String, Option<DateTime<Utc>>)>> {
+    let hashes: Vec<_> = downloads.iter().map(|d| d.hash.as_str()).collect();
+    let outcomes: Vec<(String, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT d.hash, a.state, a.settled_at
+         FROM unnest($1::text[], $2::text[]) AS d(hash, instance)
+         CROSS JOIN LATERAL (
+             SELECT state, settled_at FROM acts
+             WHERE subject_type = 'download' AND subject_id = d.hash
+               AND kind = 'manager' AND action = 'remove'
+               AND request->>'instance' = d.instance
+             ORDER BY id DESC LIMIT 1
+         ) a",
+    )
+    .bind(hashes)
+    .bind(instances)
+    .fetch_all(pool)
+    .await?;
+    Ok(outcomes
+        .into_iter()
+        .map(|(hash, state, at)| (hash, (state, at)))
+        .collect())
 }
 
 async fn queue_rows(
@@ -496,7 +527,20 @@ async fn queue_rows(
     let active = state.policy.current();
     let policy = &active.policy;
     let mut out = Vec::with_capacity(downloads.len());
-    for (d, p) in downloads.iter().zip(&parsed) {
+    let instances: Vec<_> = downloads.iter().map(Download::instance).collect();
+    let removals = removal_states(pool, &downloads, &instances).await?;
+    for ((d, p), instance) in downloads.iter().zip(&parsed).zip(instances) {
+        let removal = match removals.get(&d.hash).map(|(s, at)| (s.as_str(), *at)) {
+            Some(("pending" | "sending" | "sent", _)) => Some(QueueRemoval::Pending),
+            Some(("unknown", _)) => Some(QueueRemoval::Unconfirmed),
+            Some(("failed", _)) => Some(QueueRemoval::Failed),
+            Some(("cancelled", _)) => Some(QueueRemoval::Cancelled),
+            // A confirmed manager removal supersedes an older snapshot. Do not hide a
+            // download the client actually reports again after that confirmation.
+            Some(("confirmed", Some(at))) if d.updated_at <= at => continue,
+            Some(("confirmed", _)) => Some(QueueRemoval::StillListed),
+            _ => None,
+        };
         // The download client that lists it, by its name.
         let client = integration_name(state, Some(&d.client))
             .unwrap_or_else(|| "the download client".to_string());
@@ -658,6 +702,8 @@ async fn queue_rows(
                         )
                     })
                     .to_string(),
+                instance: Some(instance),
+                removal,
                 attention,
                 refusal,
                 progress,

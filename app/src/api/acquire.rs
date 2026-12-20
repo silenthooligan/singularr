@@ -82,6 +82,8 @@ pub struct SearchRequest {
 pub struct RemoveQuery {
     /// Keep the release from being grabbed again. Default false.
     pub blocklist: Option<bool>,
+    /// If supplied, only remove the copy identified by the queue row.
+    pub instance: Option<String>,
 }
 
 /// One title of a search from the wanted list: a movie, or one episode of a show.
@@ -216,6 +218,18 @@ async fn settle(
                     "Download is in use",
                     "An episode request is importing a file from this download.",
                 )));
+            }
+            // A manager and hash share one open key. Only join a removal of the same
+            // copy with the same blocklist choice. Never claim the other receipt.
+            Ok(enqueued)
+                if ask.act.action == manager_acts::REMOVE
+                    && ["instance", "blocklist"].iter().any(|field| {
+                        enqueued.act().request.get(*field) != ask.act.request.get(*field)
+                    }) =>
+            {
+                return Err(Box::new(refused(AcquireError::Busy(
+                    "A different removal is on record. Check the queue again.".into(),
+                ))));
             }
             Ok(enqueued) => ids.push(enqueued.act().id),
             Err(EnqueueError::Mismatch(found)) => return Err(Box::new(mismatch(&found))),
@@ -725,6 +739,7 @@ async fn queue_import(
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The manager has not answered within 30 s: the act goes on", body = ActView),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
+        (status = 409, description = "The download changed or another removal conflicts with this one", body = ProblemDoc),
         (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
         (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
@@ -747,14 +762,17 @@ async fn queue_remove(
         &actor,
         None,
         manager_acts::REMOVE,
-        &manager_acts::remove_ask(hash_of(&id), blocklist),
+        &manager_acts::remove_ask(hash_of(&id), blocklist, q.instance.as_deref()),
     )
     .await
     {
         return r;
     }
     let ask = asker(&state, &policy, &caller, &actor);
-    match ask.remove(hash_of(&id), blocklist).await {
+    match ask
+        .remove(hash_of(&id), blocklist, q.instance.as_deref())
+        .await
+    {
         Ok(one) => answer_one(&state, &headers, &actor, one).await,
         Err(e) => refused(e),
     }

@@ -78,9 +78,23 @@ pub struct Activity {
     pub wanted: Option<Vec<WantedRow>>,
 }
 
+/// Status of the latest removal for this specific download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum QueueRemoval {
+    Pending,
+    Unconfirmed,
+    Failed,
+    Cancelled,
+    StillListed,
+}
+
 /// One download the server tracks.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct QueueRow {
+    /// Opaque identity of this client's copy. Pass to DELETE to guard against ID reuse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
     /// `q-<download id>`: a torrent's hash, a usenet client's job id, lower case.
     pub id: String,
     /// `movie` or `show`.
@@ -115,6 +129,9 @@ pub struct QueueRow {
     /// `downloading`, `importing`, `seeding` (a torrent that is done), `completed` and `failed`
     /// (a usenet download its client is done with), or `unassigned` (no manager owns it).
     pub stage: String,
+    /// A sent removal is pending until confirmed. A newer client listing can still show the download.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removal: Option<QueueRemoval>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attention: Option<QueueAttention>,
     /// A finished download its manager refused to import: who refused, why, and the two

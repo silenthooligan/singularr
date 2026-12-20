@@ -806,6 +806,14 @@ async fn an_act_its_reads_cannot_see_is_unconfirmed_and_never_sent_again() {
             count(Method::Post, "/api/v3/command"),
         )
     };
+    let only = format!(
+        "/api/v1/activity/queue?ids=q-{}",
+        REFUSED_HASH.to_ascii_lowercase()
+    );
+    assert_eq!(
+        get_ok(&app, &only).await["queue"][0]["removal"],
+        "unconfirmed"
+    );
     assert_eq!(sent(), (1, 1, 1), "each sent once");
     // The bell offers Mark not sent.
     let item = act_item(&app, grab_id).await;

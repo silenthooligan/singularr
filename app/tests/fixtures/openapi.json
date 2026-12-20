@@ -594,6 +594,15 @@
             }
           },
           {
+            "name": "instance",
+            "in": "query",
+            "description": "If supplied, only remove the copy identified by the queue row.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "Idempotency-Key",
             "in": "header",
             "description": "The act's key: the same key is the same removal",
@@ -645,6 +654,16 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The download changed or another removal conflicts with this one",
             "content": {
               "application/json": {
                 "schema": {
@@ -36160,6 +36179,17 @@
         },
         "additionalProperties": false
       },
+      "QueueRemoval": {
+        "type": "string",
+        "description": "Status of the latest removal for this specific download.",
+        "enum": [
+          "pending",
+          "unconfirmed",
+          "failed",
+          "cancelled",
+          "stillListed"
+        ]
+      },
       "QueueRow": {
         "type": "object",
         "description": "One download the server tracks.",
@@ -36269,6 +36299,13 @@
             ],
             "description": "The indexer the release came from, as the manager's queue named it."
           },
+          "instance": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque identity of this client's copy. Pass to DELETE to guard against ID reuse."
+          },
           "kind": {
             "type": "string",
             "description": "`movie` or `show`."
@@ -36331,6 +36368,17 @@
           "release": {
             "type": "string",
             "description": "The release name."
+          },
+          "removal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QueueRemoval",
+                "description": "A sent removal is pending until confirmed. A newer client listing can still show the download."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "request": {
             "type": [

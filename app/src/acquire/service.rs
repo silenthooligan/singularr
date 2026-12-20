@@ -880,8 +880,19 @@ impl<'a> Asker<'a> {
 
     /// A removal of a download from its manager's queue and the download client, ready for the
     /// outbox. With `blocklist` its release is not grabbed again.
-    pub async fn remove(&self, hash: &str, blocklist: bool) -> Result<Ask, AcquireError> {
+    pub async fn remove(
+        &self,
+        hash: &str,
+        blocklist: bool,
+        expected: Option<&str>,
+    ) -> Result<Ask, AcquireError> {
         let (d, owner) = self.owned(hash, acts::REMOVE).await?;
+        let instance = d.instance();
+        if expected.is_some_and(|copy| copy != instance) {
+            return Err(NotOffered(
+                "This download changed. Check the queue again.".into(),
+            ));
+        }
         let engine = self.manager(&owner)?;
         let name = self.name(&owner);
         let entries = engine
@@ -892,19 +903,24 @@ impl<'a> Asker<'a> {
             .first()
             .ok_or_else(|| NotFound(format!("Not in the queue of {name}.")))?;
         let (card, title) = self.title_of(d.title_id).await?;
+        let mut act = acts::remove(
+            &owner,
+            &name,
+            title,
+            acts::DownloadRef {
+                hash: &d.hash,
+                name: &d.name,
+            },
+            entry.queue_id,
+            blocklist,
+            self.actor,
+        );
+        // Record the copy even on legacy calls. Only callers supplying a precondition
+        // include it in the idempotency ask. Neither field goes to the manager.
+        act.request["instance"] = instance.into();
+        act.ask = Some(acts::remove_ask(&d.hash, blocklist, expected));
         Ok(Ask {
-            act: acts::remove(
-                &owner,
-                &name,
-                title,
-                acts::DownloadRef {
-                    hash: &d.hash,
-                    name: &d.name,
-                },
-                entry.queue_id,
-                blocklist,
-                self.actor,
-            ),
+            act,
             answer: ActAnswer {
                 act: acts::REMOVE.to_string(),
                 manager: owner,

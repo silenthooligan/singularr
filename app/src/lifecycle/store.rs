@@ -77,6 +77,28 @@ pub async fn request_queue(
     .await
 }
 
+/// Confirmed removals that still predate the next observation of that copy.
+/// Reconcile only refreshes a matching row if the listing actually includes it.
+pub(super) async fn awaiting_observation(
+    pool: &PgPool,
+    client: &str,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let copies: Vec<String> = sqlx::query_scalar(
+        "SELECT a.request->>'instance' FROM downloads d
+         JOIN acts a ON a.subject_type = 'download' AND a.subject_id = d.hash
+         WHERE d.client = $1 AND d.absent_since IS NULL
+           AND a.kind = 'manager' AND a.action = 'remove' AND a.state = 'confirmed'
+           AND a.settled_at >= d.updated_at AND a.settled_at < $2
+           AND a.request->>'instance' IS NOT NULL",
+    )
+    .bind(client)
+    .bind(observed_at)
+    .fetch_all(pool)
+    .await?;
+    Ok(copies.into_iter().collect())
+}
+
 /// Every stored download of one client. Its pass compares the client's list against this.
 pub async fn of_client(pool: &PgPool, client: &str) -> Result<Vec<Download>, sqlx::Error> {
     let mut qb = QueryBuilder::<Postgres>::new(SELECT);
@@ -304,9 +326,9 @@ pub async fn upsert(conn: &mut PgConnection, d: &Download) -> Result<(), sqlx::E
                                 title_id, queue_status, queue_state, queue_health, queue_messages,
                                 stuck, stuck_reason, orphan, orphan_reason, speed_bytes,
                                 eta_seconds, seeds, peers, indexer, client, protocol, item_id,
-                                status, first_seen_at, content_path)
+                                status, first_seen_at, content_path, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                 $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
+                 $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)
          ON CONFLICT (client, hash) DO UPDATE SET
              absent_since = NULL, content_path = EXCLUDED.content_path,
              protocol = EXCLUDED.protocol, item_id = EXCLUDED.item_id, status = EXCLUDED.status,
@@ -321,7 +343,7 @@ pub async fn upsert(conn: &mut PgConnection, d: &Download) -> Result<(), sqlx::E
              queue_state = EXCLUDED.queue_state, queue_health = EXCLUDED.queue_health,
              queue_messages = EXCLUDED.queue_messages, stuck = EXCLUDED.stuck,
              stuck_reason = EXCLUDED.stuck_reason, orphan = EXCLUDED.orphan,
-             orphan_reason = EXCLUDED.orphan_reason, updated_at = now()",
+             orphan_reason = EXCLUDED.orphan_reason, updated_at = EXCLUDED.updated_at",
     )
     .bind(&d.hash)
     .bind(&d.name)
@@ -355,6 +377,7 @@ pub async fn upsert(conn: &mut PgConnection, d: &Download) -> Result<(), sqlx::E
     .bind(&d.status)
     .bind(d.first_seen_at)
     .bind(&d.content_path)
+    .bind(d.updated_at)
     .execute(conn)
     .await
     .map(|_| ())

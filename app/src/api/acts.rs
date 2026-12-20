@@ -179,6 +179,13 @@ pub struct ActList {
 
 impl ActView {
     pub fn of(a: &Act) -> ActView {
+        let mut request = a.request.clone();
+        if a.kind == "manager"
+            && a.action == "remove"
+            && let Some(fields) = request.as_object_mut()
+        {
+            fields.remove("instance");
+        }
         ActView {
             download: None,
             id: a.id,
@@ -194,7 +201,7 @@ impl ActView {
                 }),
                 _ => None,
             },
-            request: a.request.clone(),
+            request,
             result: a.result.clone().map(|mut result| {
                 if let Some(by) = result.pointer_mut("/confirmed/by")
                     && let Some(actor) = by.as_str()

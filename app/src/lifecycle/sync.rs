@@ -14,7 +14,7 @@
 //! from its first page alone. A start whose last full file pass is recent makes none.
 
 use super::claims;
-use super::downloads::{DownloadsReport, reconcile};
+use super::downloads::{DownloadsReport, reconcile_at};
 use super::formats;
 use crate::catalog::ingest::Assess;
 use crate::catalog::store as catalog_store;
@@ -444,13 +444,14 @@ pub fn downloads_counts(protocol: Protocol, listed: usize, settled: bool) -> ser
 }
 
 /// Judge one client's listing by what the arrs and the native grabs claim of the ids it holds,
-/// then store it ([`reconcile`]). `unnamed`: a grab of the client is not named yet. The grabs
+/// then store it ([`reconcile_at`]). `unnamed`: a grab of the client is not named yet. The grabs
 /// whose downloads it lists are listed from now on.
 async fn store_listing(
     deps: &SyncDeps,
     journal: &Journal,
     client: &str,
     listing: ClientListing,
+    observed_at: DateTime<Utc>,
     settled: bool,
     unnamed: bool,
 ) -> Result<DownloadsReport, sqlx::Error> {
@@ -471,7 +472,7 @@ async fn store_listing(
         crate::acquire::grabs::store::claimed(&deps.pool, client, &ids).await?,
     );
     claims.unnamed_grab = unnamed;
-    let report = reconcile(&deps.pool, journal, client, listing, &claims).await?;
+    let report = reconcile_at(&deps.pool, journal, client, listing, &claims, observed_at).await?;
     let grabbed: Vec<String> = claims.grabbed.keys().cloned().collect();
     let mut conn = deps.pool.acquire().await?;
     crate::acquire::grabs::store::listed(&mut conn, client, &grabbed).await?;
@@ -833,6 +834,9 @@ impl Handler for DownloadsJob {
         let id = client.id().to_string();
         let journal = sync.deps.journal.fenced(Arc::new(cx.lease.clone()));
         let started = Instant::now();
+        // The listing can wait on several other reads before storage. It cannot
+        // establish what remained after a later removal.
+        let observed_at = Utc::now();
         let outcome = match client.listing().await {
             Ok(listing) => {
                 let latency = started.elapsed();
@@ -873,7 +877,17 @@ impl Handler for DownloadsJob {
                 {
                     tracing::warn!(client = %id, error = %e, "the failed downloads of a client could not be read");
                 }
-                match store_listing(&sync.deps, &journal, &id, listing, settled, unnamed).await {
+                match store_listing(
+                    &sync.deps,
+                    &journal,
+                    &id,
+                    listing,
+                    observed_at,
+                    settled,
+                    unnamed,
+                )
+                .await
+                {
                     Ok(r) => Ok(PassOk::new(
                         latency,
                         downloads_counts(client.protocol(), r.listed, settled),
