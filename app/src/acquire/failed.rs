@@ -13,10 +13,10 @@
 //!   ([`Failure::matches`]); an offer's protocol is its kept link's when the offer names none.
 //! - **The refusal.** A release on its scope's failed list, not allowed again, is refused for that
 //!   scope ([`refuse`]): in the interactive list and in the automatic search alike, as both search
-//!   through `api::native_search::discover`. Its first reason says where and when it failed
-//!   ([`Failure::reason`]). The owner may still grab it by confirming; a key cannot. The list is a
-//!   scope's (a movie and its cut, one episode), never a release's everywhere. Creating a grab
-//!   from an accepted offer rechecks the list inside the journal transaction.
+//!   through `api::native_search::discover`. The first reason names the client.
+//!   The title page formats the time from the failure record. Only the owner can confirm
+//!   a grab despite a refusal. Each list covers a movie and its cut or one episode.
+//!   Creating a grab from an accepted offer rechecks the list inside the journal transaction.
 //! - **The hold.** A recorded failure no longer holds its scope (`grabs::store::named_of_scope`).
 //!   Activity shows the failure until a later import of that grab takes over the row.
 //! - **The search again** (`api::failed_releases`): one automatic search of the scope a failure,
@@ -103,13 +103,9 @@ pub struct Offered<'a> {
 }
 
 impl Failure {
-    /// Why its release is refused: `Failed in qBittorrent on 2026-12-15`.
+    /// A refusal names the download client. The display formats the timestamp separately.
     pub fn reason(&self) -> String {
-        format!(
-            "Failed in {} on {}",
-            self.client_name,
-            self.failed_at.format("%Y-%m-%d")
-        )
+        format!("Failed in {}", self.client_name)
     }
 
     /// The refusal a search gives its release.
@@ -186,11 +182,45 @@ pub async fn observe(
     if !failed.contains(&true) {
         return Ok(0);
     }
-    let mut tx = journal.begin(pool).await?;
     // A grab whose import placed its download is never recorded, whatever its client says of it
     // later (`error`, `missingFiles` once its files were cleaned): the import stands placed, in
     // the media server or imported, or it placed a file it keeps (`import::model::KEPT`), as an
     // import examined again or closed beside a file it placed does.
+    const ELIGIBLE: &str = "
+         FROM native_grabs g
+         JOIN acts a ON a.id = g.act_id
+         JOIN defined_libraries l ON l.id = g.library_id
+         JOIN unnest($2::text[], $3::bool[], $4::text[]) AS d(id, failed, state)
+           ON d.id = g.download_id
+         WHERE g.client = $1 AND d.failed AND a.state = 'confirmed' AND a.open_key IS NOT NULL
+           AND NOT l.archived AND l.definition #>> '{choices,mode}' = 'native'
+           AND g.failed_seen_at <= now() - make_interval(mins => $5)
+           AND NOT EXISTS (SELECT FROM failed_releases f WHERE f.act_id = g.act_id)
+           AND NOT EXISTS (
+               SELECT 1 FROM native_imports i
+               WHERE i.grab_act_id = g.act_id
+                 AND (i.state = ANY($6)
+                      OR EXISTS (SELECT 1 FROM native_import_files n
+                                 WHERE n.import_id = i.id AND n.state = ANY($7))))";
+    // The client can keep listing the same failed download for weeks.
+    // Skip the journal on a quiet read. Recheck the same conditions at
+    // insertion and keep the unique constraint for competing writers.
+    let pending: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 {ELIGIBLE})"
+    )))
+    .bind(client)
+    .bind(&ids)
+    .bind(&failed)
+    .bind(&states)
+    .bind(CONFIRM_MINUTES)
+    .bind(IMPORT_DONE.as_slice())
+    .bind(crate::import::model::KEPT.as_slice())
+    .fetch_one(pool)
+    .await?;
+    if !pending {
+        return Ok(0);
+    }
+    let mut tx = journal.begin(pool).await?;
     let recorded: Vec<Failure> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO failed_releases (act_id, open_key, library_id, kind, tmdb_id, title_id, title,
              season, episodes, edition, source, indexer_id, indexer, release_key, info_hash,
@@ -201,20 +231,7 @@ pub async fn observe(
                  AND g.download_id ~ '^[0-9A-F]{{40}}$' THEN g.download_id END),
              g.download_id, g.release, g.protocol, g.client,
              coalesce(nullif(a.request->>'client_name', ''), g.client), nullif(d.state, '')
-         FROM native_grabs g
-         JOIN acts a ON a.id = g.act_id
-         JOIN defined_libraries l ON l.id = g.library_id
-         JOIN unnest($2::text[], $3::bool[], $4::text[]) AS d(id, failed, state)
-           ON d.id = g.download_id
-         WHERE g.client = $1 AND d.failed AND a.state = 'confirmed' AND a.open_key IS NOT NULL
-           AND NOT l.archived AND l.definition #>> '{{choices,mode}}' = 'native'
-           AND g.failed_seen_at <= now() - make_interval(mins => $5)
-           AND NOT EXISTS (
-               SELECT 1 FROM native_imports i
-               WHERE i.grab_act_id = g.act_id
-                 AND (i.state = ANY($6)
-                      OR EXISTS (SELECT 1 FROM native_import_files n
-                                 WHERE n.import_id = i.id AND n.state = ANY($7))))
+         {ELIGIBLE}
          ON CONFLICT (act_id) DO NOTHING
          RETURNING {COLUMNS}"
     )))

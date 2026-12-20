@@ -23893,7 +23893,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "What its searches say of the release: `Failed in qBittorrent on 2026-12-15`."
+            "description": "The client where the release failed. Display the time from `failedAt` using the workspace clock."
           },
           "release": {
             "type": "string"

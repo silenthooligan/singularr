@@ -175,10 +175,11 @@ async fn failures(fx: &Fx, title: &str) -> Vec<Value> {
     answer["failures"].as_array().cloned().unwrap_or_default()
 }
 
-/// The reason a failure gives, by its day.
+/// Clients format the instant with the workspace clock.
 fn reason(client: &str, failure: &Value) -> String {
-    let day = &failure["failedAt"].as_str().expect("when it failed")[..10];
-    format!("Failed in {client} on {day}")
+    let at = failure["failedAt"].as_str().expect("when it failed");
+    chrono::DateTime::parse_from_rfc3339(at).expect("a timestamp with an offset");
+    format!("Failed in {client}")
 }
 
 /// The automatic search of `movie-603` with only `WEB_DL` found: its grab sent, confirmed by a
@@ -229,6 +230,28 @@ async fn a_failed_torrent_read_once_records_nothing() {
         (Some("Failed in qBittorrent"), Some(act)),
         "{answer}"
     );
+    fx.t.drop_db().await;
+}
+
+async fn quiet_read(fx: &Fx) {
+    let writer = fx.st.journal.begin(&fx.t.pool).await.unwrap();
+    let recorded = tokio::time::timeout(std::time::Duration::from_secs(3), read(fx, "qbittorrent"))
+        .await
+        .expect("an unchanged observation should not wait for the journal");
+    assert_eq!(recorded, 0);
+    writer.commit().await.unwrap();
+}
+
+/// Keeping a failed torrent in the client must not serialize every read with writers.
+#[tokio::test]
+async fn a_recorded_failure_does_not_need_the_journal_again() {
+    let Some(fx) = setup("failed_downloads_journal").await else {
+        return;
+    };
+    grabbed(&fx).await;
+    fails(&fx, HASH_1).await;
+    quiet_read(&fx).await;
+    assert_eq!(events(&fx.t.pool, "download_failed").await.len(), 1);
     fx.t.drop_db().await;
 }
 
@@ -994,7 +1017,7 @@ async fn a_grab_whose_import_is_done_is_never_recorded_as_failed() {
         lists(&fx, &[torrent(HASH_1, word)]);
         assert_eq!(read(&fx, "qbittorrent").await, 0, "{state}");
         later(pool).await;
-        assert_eq!(read(&fx, "qbittorrent").await, 0, "{state}");
+        quiet_read(&fx).await;
     }
     assert!(failures(&fx, "movie-603").await.is_empty());
     assert!(events(pool, "download_failed").await.is_empty());

@@ -62,7 +62,7 @@ pub(super) struct FailedRelease {
     /// The download client, by integration id and by name.
     client: String,
     client_name: String,
-    /// What its searches say of the release: `Failed in qBittorrent on 2026-12-15`.
+    /// The client where the release failed. Display the time from `failedAt` using the workspace clock.
     reason: String,
     /// The client's own word for the download's state.
     message: Option<String>,

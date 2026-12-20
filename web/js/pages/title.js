@@ -346,7 +346,7 @@
     const scope = failScope(f);
     const search = f.allowedAt ? '' : f.search === 'waiting' || f.search === 'skipped' ? f.searchReason || '' : '';
     const action = f.allowedAt
-      ? html`<span class="mq-badge mq-badge--line" data-tip="${fmt.datetime(f.allowedAt)}">Allowed again</span>`
+      ? html`<span data-allowed tabindex="-1">Allowed again <time datetime="${f.allowedAt}" data-tip="${fmt.datetime(f.allowedAt)}">${fmt.rel(f.allowedAt)}</time></span>`
       : html`<button type="button" class="mq-btn mq-btn--sm" data-allow="${f.id}"${raw(why ? ` aria-disabled="true" data-tip="${MQ.esc(why)}"` : '')}>Allow again</button>`;
     return html`<li class="mq-failrel-row" data-failure="${f.id}">
       <span class="mq-failrel-release mono">${f.release}</span>
@@ -384,11 +384,13 @@
       return;
     }
     fail.view.failures = fail.view.failures.map(f => (f.id === fid ? r.data : f));
-    failPaint();
+    // A delayed reply must leave the other rows and their focus intact.
+    const row = button.closest('[data-failure]');
+    const focused = document.activeElement === button;
+    if (row) row.outerHTML = String(failRow(r.data));
     MQ.toast('Allowed again', 'ok');
-    // The control is gone: focus stays on its row's word.
-    const badge = fail.root?.querySelector(`[data-failure="${fid}"] .mq-badge`);
-    if (badge) { badge.tabIndex = -1; badge.focus({ preventScroll: true }); }
+    // Keep keyboard focus on the replacement, unless the owner moved on.
+    if (focused) fail.root?.querySelector(`[data-failure="${fid}"] [data-allowed]`)?.focus({ preventScroll: true });
   }
 
   async function runSearch(anchor, t, scopes) {
