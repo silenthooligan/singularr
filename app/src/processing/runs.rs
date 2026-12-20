@@ -538,6 +538,18 @@ pub fn native_plan(plan: &Value) -> bool {
     plan[FRAME]["native"] == true
 }
 
+/// Recheck a resolved plan, including plans saved before the launcher
+/// restriction was enforced. Native runs use Tdarr's own audio plugins.
+pub fn launcher_audio_issue(plan: &Plan, native: bool) -> Option<&'static str> {
+    (!native
+        && plan.steps.iter().any(|s| {
+            s.kind == singularr_core::flow::StepKind::Audio
+                && s.settings["codec"] == "copy"
+                && !s.settings["compat"].is_null()
+        }))
+    .then_some("Copied audio with a compatibility track needs native Tdarr plugins.")
+}
+
 /// How a start ended.
 #[derive(Debug, Clone)]
 pub enum Started {
@@ -1097,7 +1109,9 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         tx.commit().await.map_err(db)?;
     }
     let size = run.source_size.unwrap_or_default();
-    if let Some(reason) = placement_plan_issue(&plan) {
+    if let Some(reason) =
+        launcher_audio_issue(&plan, frame["native"] == true).or_else(|| placement_plan_issue(&plan))
+    {
         fail_stage(deps, run, reason).await?;
         return Ok(false);
     }
@@ -2005,6 +2019,12 @@ pub async fn retry(
     }
     let mut tx = deps.journal.begin(&deps.pool).await?;
     let stored = store::papers_in(tx.conn(), id).await?.and_then(|p| p.plan);
+    if let Some(value) = &stored
+        && let Ok(plan) = serde_json::from_value::<Plan>(value.clone())
+        && let Some(reason) = launcher_audio_issue(&plan, native_plan(value))
+    {
+        return Err(Refused::NotNow(reason.to_string()).into());
+    }
     if let Some(plan) = &stored
         && plan["output"]["to"] == "check_only"
     {

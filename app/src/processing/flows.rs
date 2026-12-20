@@ -296,6 +296,14 @@ fn read_folder_in(path: &str, saved: Option<&Saved>) -> Folder {
             ));
             continue;
         }
+        if singularr_core::flow::native::ends_like_a_variant(&flow.key) {
+            out.problems.push(FolderProblem::new(
+                &name,
+                "Reserved key. Copy the file under a new name and use that name as the key.",
+                Some("Choose a name unrelated to the old key. Verify the copy before retiring the old flow.".into()),
+            ));
+            continue;
+        }
         if let Err(e) = flow.check_save(&at) {
             out.problems
                 .push(FolderProblem::new(&name, "Refused", Some(e.to_string())));

@@ -22,6 +22,9 @@ const APPLIED: &str = r#"
                 'user:owner@example.com', 'apply', 'applied', '{}', '3.10.00',
                 '{"ffmpegCommandSetVideoEncoder": "2.0.0"}',
                 '[{"_id": "singularr-convert-v00000002"}]');
+    INSERT INTO processing_runs (id, integration, job_id, flow, state, created_at, queue_path, raw, variant)
+        VALUES ('tdarr:r1', 'tdarr', 'r1', 'singularr-convert-v00000002', 'staged', now(),
+                '/queue/convert/file.mkv', '{}', 'v00000002');
     COMMIT;
 "#;
 
@@ -55,8 +58,26 @@ async fn the_down_script_of_0091_gives_back_the_schema_before_it_and_the_upgrade
         .await
         .unwrap();
     assert_eq!(kept, 1, "the apply stays");
+    let run: (String, String) =
+        sqlx::query_as("SELECT flow, state FROM processing_runs WHERE id='tdarr:r1'")
+            .fetch_one(p)
+            .await
+            .unwrap();
+    assert_eq!(
+        run,
+        (
+            "singularr-convert-v00000002".to_string(),
+            "staged".to_string()
+        )
+    );
 
     db::migrate(p).await.expect("the upgrade applies again");
     assert!(applied(p, 91).await);
+    let variant: Option<String> =
+        sqlx::query_scalar("SELECT variant FROM processing_runs WHERE id='tdarr:r1'")
+            .fetch_one(p)
+            .await
+            .unwrap();
+    assert_eq!(variant, None, "the previous schema did not store variants");
     t.drop_db().await;
 }

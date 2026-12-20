@@ -261,6 +261,9 @@ pub fn check_stored(flow: &Flow) -> Result<(), PlanError> {
         PlanError::Stored {
             key: flow.key.clone(),
             why: match field {
+                Some(field) if field == "key" && super::native::ends_like_a_variant(&flow.key) => format!(
+                    "The flow {name} uses a key reserved for worker variants. Use New flow to copy it under another key. Check the new flow before retiring the old one."
+                ),
                 Some(field) => format!(
                     "The flow {name}'s setting `{field}` is refused: {e} Edit the flow and save it again."
                 ),

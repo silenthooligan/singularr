@@ -212,6 +212,8 @@ pub enum Refusal {
     NeedsRunner { step: Option<usize>, kind: StepKind },
     /// A stored audio step needs speech recognition the selected worker lacks.
     NeedsSpeech { step: usize },
+    /// A launcher cannot add a compatibility track to copied audio.
+    CopyWithCompat { step: usize },
     /// A flow the native form makes, whose video settings resolve more ways than
     /// [`native::MOST_VARIANTS`]: one Tdarr flow each is too many. `step` counts from 1.
     TooManyVariants { step: usize, count: usize },
@@ -244,6 +246,10 @@ impl fmt::Display for Refusal {
                 f,
                 "Step {step}: `asr` needs an integration that offers speech recognition."
             ),
+            Refusal::CopyWithCompat { step } => write!(
+                f,
+                "Step {step} copies audio. Remove the compatibility track or use native Tdarr plugins."
+            ),
             Refusal::TooManyVariants { step, count } => write!(
                 f,
                 "{}. Step {step} makes {count} variants; a stock Tdarr takes {} at most.",
@@ -267,6 +273,7 @@ impl Refusal {
             // A step the compiler adds follows from the steps: the flow's `steps`.
             Refusal::NeedsRunner { step: None, .. } => Spot::field("steps"),
             Refusal::NeedsSpeech { step } => Spot::in_step(*step, "", "asr"),
+            Refusal::CopyWithCompat { step } => Spot::in_step(*step, "", "compat"),
             Refusal::CopyWithScale { step } => Spot {
                 field: Some("scale".to_string()),
                 ..Spot::step(*step)
@@ -1984,6 +1991,9 @@ impl Flow {
     /// which runs on Tdarr or in Singularr is no draft: the native form makes it, video, audio
     /// and subtitles in one ffmpeg command, so its parts need no join.
     pub fn draft(&self, at: &Installation<'_>) -> Option<Refusal> {
+        if let Some(problem) = self.launcher_audio_refusal(at) {
+            return Some(problem);
+        }
         if let Some(problem) = self.speech_refusal(at.runner) {
             return Some(problem);
         }
@@ -1992,6 +2002,19 @@ impl Flow {
         }
         self.needs_runner()
             .map(|(step, kind)| Refusal::NeedsRunner { step, kind })
+    }
+
+    fn launcher_audio_refusal(&self, at: &Installation<'_>) -> Option<Refusal> {
+        if !at.toolkit {
+            return None;
+        }
+        self.steps
+            .iter()
+            .position(|step| {
+                matches!(step, Step::Audio(a)
+            if a.codec == Some(AudioCodec::Copy) && a.compat.is_some())
+            })
+            .map(|i| Refusal::CopyWithCompat { step: i + 1 })
     }
 
     fn speech_refusal(&self, runner: StepRunner) -> Option<Refusal> {
@@ -2027,7 +2050,7 @@ impl Flow {
             return Err(invalid_at(
                 "key",
                 format!(
-                    "`key` does not end in `-v` and eight hex digits, as `{}` does: Tdarr's ids of a variant end so.",
+                    "Choose another key. The ending of `{}` is reserved for worker variants. Use a key without -v followed by eight hexadecimal digits at the end.",
                     self.key
                 ),
             ));
@@ -2243,6 +2266,9 @@ impl Flow {
 
     /// The refusals at save but the toolkit's.
     fn check_kept(&self, at: &Installation<'_>) -> Result<(), Refusal> {
+        if let Some(problem) = self.launcher_audio_refusal(at) {
+            return Err(problem);
+        }
         let mut dolby_vision_copied = false;
         for (i, step) in self.steps.iter().enumerate() {
             for v in step.video_settings() {

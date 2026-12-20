@@ -1408,6 +1408,58 @@ pub async fn last_apply(pool: &PgPool, key: &str) -> Result<Option<FlowApply>, s
     .await
 }
 
+/// A removal pass can be resumed after the owner has saved the key again.
+pub async fn still_removed(conn: &mut PgConnection, key: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM processing_flows WHERE key=$1 AND removed_at IS NOT NULL)",
+    )
+    .bind(key)
+    .fetch_one(conn)
+    .await
+}
+
+/// The last successful write on this worker. Another worker can have a
+/// newer apply without changing the documents in use here.
+pub async fn worker_apply(
+    pool: &PgPool,
+    key: &str,
+    service: &str,
+) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "{APPLY} WHERE key = $1 AND integration = $2 AND state = 'applied' ORDER BY applied_at DESC, id DESC LIMIT 1"
+    )))
+    .bind(key).bind(service).fetch_optional(pool).await
+}
+
+/// A pre-variant literal key can own the same documents as a parent's variant.
+/// Protect the literal while active, even if a new parent would see it only
+/// during cleanup. In the other direction a retired literal must never clean
+/// a variant the active parent has written. Include pending and partial writes.
+pub async fn overlapping_flow(
+    conn: &mut PgConnection,
+    key: &str,
+    service: &str,
+) -> Result<bool, sqlx::Error> {
+    use singularr_core::flow::compile::{flow_id, flow_variant};
+    let id = flow_id(key);
+    let parent = key
+        .rsplit_once('-')
+        .map(|(k, _)| k)
+        .filter(|k| matches!(flow_variant(k, &id), Some(Some(_))));
+    let others = sqlx::query_scalar::<_,String>(
+        "SELECT f.key FROM processing_flows f
+         WHERE f.removed_at IS NULL AND (starts_with(f.key, $1 || '-') OR f.key = $2)
+           AND EXISTS (SELECT FROM processing_flow_applies a
+                   WHERE a.key=f.key AND a.integration=$3
+                     AND (f.key <> $2 OR $2 IS NULL OR a.flow->>'_id'=$4
+                          OR a.more_flows @> jsonb_build_array(jsonb_build_object('_id',$4::text))))"
+    ).bind(key).bind(parent).bind(service).bind(&id).fetch_all(conn).await?;
+    Ok(others.iter().any(|other| {
+        parent == Some(other.as_str())
+            || matches!(flow_variant(key, &flow_id(other)), Some(Some(_)))
+    }))
+}
+
 /// The apply of a flow whose acts are on their way, when there is one.
 pub async fn open_apply(pool: &PgPool, key: &str) -> Result<Option<FlowApply>, sqlx::Error> {
     sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(

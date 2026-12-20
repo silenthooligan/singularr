@@ -590,9 +590,32 @@ fn variants_are_counted_at_save_named_by_their_settings_and_planned() {
         folder_libraries: &[],
     };
     assert_eq!(nine.check_save(&toolkit), Ok(()));
+    // Only the native plugins add a compatibility track beside copied audio.
+    let copy = flow(
+        json!([{"kind":"audio","codec":"copy","compat":{"codec":"aac","channels":"2.0","kbps":192}}]),
+    );
+    assert_eq!(copy.check_save(&none), Ok(()));
+    assert!(copy.draft(&none).is_none());
+    assert_eq!(
+        copy.check_save(&toolkit)
+            .unwrap_err()
+            .spot()
+            .and_then(|s| s.field)
+            .as_deref(),
+        Some("compat")
+    );
+    assert!(
+        copy.draft(&toolkit)
+            .unwrap()
+            .to_string()
+            .contains("compatibility")
+    );
     // No key ends as a variant's id does.
     let mut odd = one.clone();
     odd.key = "native-v0123abcd".to_string();
+    let refused = run::check_stored(&odd).unwrap_err().to_string();
+    assert!(refused.contains("New flow"), "{refused}");
+    assert!(!refused.contains("Edit the flow"), "{refused}");
     assert_eq!(
         odd.check_save(&none)
             .unwrap_err()

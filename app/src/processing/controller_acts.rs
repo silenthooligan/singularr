@@ -45,7 +45,7 @@ use crate::processing::sends::{NO_CLEAR_ANSWER, NO_SYNC, SYNC_IS_OFF};
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use singularr_core::flow::compare;
-use singularr_core::flow::compile::ID_PREFIX;
+use singularr_core::flow::compile::{ID_PREFIX, flow_variant};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -500,37 +500,54 @@ impl ControllerActs {
         let Some(key) = flow.strip_prefix(ID_PREFIX) else {
             return Ok(Vec::new());
         };
-        let last = store::last_apply(&self.pool, key)
-            .await
-            .map_err(|e| no(&e.to_string(), "error"))?;
-        Ok(last
-            .filter(|a| a.integration == service)
-            .map(|a| {
-                Documents::of_apply(&a)
-                    .libraries
-                    .iter()
-                    .filter_map(|(_, d)| folder_in(d))
-                    .collect()
-            })
-            .unwrap_or_default())
+        // The apply is stored under the parent key. A legacy literal key
+        // can look like a variant, so check both sets of folders in that case.
+        let parent = key
+            .rsplit_once('-')
+            .map(|(k, _)| k)
+            .filter(|k| matches!(flow_variant(k, flow), Some(Some(_))));
+        let mut folders = Vec::new();
+        for candidate in std::iter::once(key).chain(parent) {
+            let last = store::worker_apply(&self.pool, candidate, service)
+                .await
+                .map_err(|e| no(&e.to_string(), "error"))?;
+            if let Some(a) = last {
+                folders.extend(
+                    Documents::of_apply(&a)
+                        .libraries
+                        .iter()
+                        .filter_map(|(_, d)| folder_in(d)),
+                );
+            }
+        }
+        Ok(folders)
     }
 
-    /// The open runs that lie in any of these folders.
-    async fn open_runs_in_any(&self, folders: &[String]) -> Result<usize, Delivered> {
-        if folders.is_empty() {
-            return Ok(0);
+    /// A direct run keeps the flow on its worker even after a folder move.
+    /// Folder checks also protect other workers sharing a queue.
+    async fn in_use(
+        &self,
+        folders: &[String],
+        flow: Option<(&str, &str)>,
+    ) -> Result<bool, Delivered> {
+        if folders.is_empty() && flow.is_none() {
+            return Ok(false);
         }
         let open = store::open(&self.pool)
             .await
             .map_err(|e| no(&e.to_string(), "error"))?;
-        Ok(open
-            .iter()
-            .filter(|r| {
-                r.queue_path
-                    .as_deref()
-                    .is_some_and(|p| folders.iter().any(|f| lies_in(p, f)))
-            })
-            .count())
+        Ok(open.iter().any(|r| {
+            flow.is_some_and(|(service, id)| {
+                r.integration == service
+                    && (r.flow == id
+                        || r.flow_key
+                            .as_deref()
+                            .is_some_and(|key| flow_variant(key, id).is_some()))
+            }) || r
+                .queue_path
+                .as_deref()
+                .is_some_and(|p| folders.iter().any(|f| lies_in(p, f)))
+        }))
     }
 
     /// One call to the worker, its answer as an act's: `Err` with how the act ends.
@@ -589,7 +606,8 @@ impl ControllerActs {
                 folders.extend(self.written_folders_of_flow(processor.id(), id).await?);
             }
         }
-        if self.open_runs_in_any(&folders).await? > 0 {
+        let flow = matches!(kind, DocumentKind::Flow).then_some((processor.id(), id));
+        if self.in_use(&folders, flow).await? {
             return Err(no(
                 "A run is open: the document is not replaced while Tdarr works on it",
                 OPEN_RUN,
@@ -712,6 +730,31 @@ impl ControllerActs {
         act: &Act,
     ) -> Result<Option<WorkerAct>, Delivered> {
         let broken = || no("The act names no change", "error");
+        // Recheck older queued acts too, including turning off a library.
+        if matches!(
+            act.action.as_str(),
+            FLOW_WRITE | LIBRARY_WRITE | FLOW_REMOVE | LIBRARY_REMOVE
+        ) {
+            let key = text(act, "key").ok_or_else(broken)?;
+            let mut conn = self
+                .pool
+                .acquire()
+                .await
+                .map_err(|e| no(&e.to_string(), "error"))?;
+            if act.request["retiring"] == true
+                && !store::still_removed(&mut conn, key)
+                    .await
+                    .map_err(|e| no(&e.to_string(), "error"))?
+            {
+                return Err(no("The flow is active again", IN_USE));
+            }
+            if store::overlapping_flow(&mut conn, key, processor.id())
+                .await
+                .map_err(|e| no(&e.to_string(), "error"))?
+            {
+                return Err(no("An older flow shares this worker ID", IN_USE));
+            }
+        }
         match act.action.as_str() {
             FLOW_WRITE | LIBRARY_WRITE => {
                 let id = text(act, "id").ok_or_else(broken)?.to_string();
@@ -770,7 +813,7 @@ impl ControllerActs {
                     .await
                     .map_err(|e| no(&e.to_string(), "error"))?;
                 folders.extend(written.as_ref().and_then(folder_in));
-                if self.open_runs_in_any(&folders).await? > 0 {
+                if self.in_use(&folders, None).await? {
                     return Err(no("A run is open in the library's folder", OPEN_RUN));
                 }
                 Ok(Some(WorkerAct::LibraryRemove { id }))
@@ -793,8 +836,8 @@ impl ControllerActs {
                 }
                 // Nor while a run is open in a folder its libraries were written with.
                 let folders = self.written_folders_of_flow(processor.id(), &id).await?;
-                if self.open_runs_in_any(&folders).await? > 0 {
-                    return Err(no("A run is open in a folder of the flow's", OPEN_RUN));
+                if self.in_use(&folders, Some((processor.id(), &id))).await? {
+                    return Err(no("A run is open for the flow or its folders", OPEN_RUN));
                 }
                 Ok(Some(WorkerAct::FlowRemove { id }))
             }
@@ -817,7 +860,9 @@ impl ControllerActs {
                             serde_json::from_value::<singularr_core::flow::run::Plan>(p).ok()
                         })
                         .ok_or_else(|| no("The stored plan is incomplete. Reapply the flow and start a new plan.", OUTSIDE))?;
-                    if let Some(reason) = super::runs::placement_plan_issue(&plan) {
+                    if let Some(reason) = super::runs::launcher_audio_issue(&plan, native)
+                        .or_else(|| super::runs::placement_plan_issue(&plan))
+                    {
                         return Err(no(reason, OUTSIDE));
                     }
                     let staged = store::one(&self.pool, run)

@@ -364,6 +364,7 @@ async fn installed(state: &AppState) -> AppResult<Installed> {
 /// A flow's standing on a worker for one file: its last apply there, whether that apply holds the
 /// flow's steps, and the queue root the file would be staged under.
 struct Standing {
+    toolkit: bool,
     runner: StepRunner,
     draft: Option<Refusal>,
     apply: Option<store::FlowApply>,
@@ -418,6 +419,7 @@ async fn standing(
         .unwrap_or_default();
     let root_applied = matches!(&root, Some(r) if applied_roots.contains(&r.id));
     Ok(Standing {
+        toolkit: at.toolkit,
         runner: at.runner,
         draft: flow.draft(&at),
         apply,
@@ -568,8 +570,18 @@ fn misfit(plan: &Plan, manager: Option<&str>) -> Option<Misfit> {
 fn worker_refusal(
     plan: &Plan,
     runner: StepRunner,
+    toolkit: bool,
     draft: Option<&Refusal>,
 ) -> Option<(&'static str, &'static str)> {
+    if toolkit
+        && (matches!(draft, Some(Refusal::CopyWithCompat { .. }))
+            || runs::launcher_audio_issue(plan, false).is_some())
+    {
+        return Some((
+            "flow_refused",
+            "Copied audio with a compatibility track needs native Tdarr plugins.",
+        ));
+    }
     if matches!(draft, Some(Refusal::NeedsSpeech { .. }))
         || !runner.speech()
             && plan
@@ -600,7 +612,12 @@ fn unready(
         Some(("not_recorded", NOT_RECORDED))
     } else if !standing.applied {
         Some(("not_applied", NEEDS_APPLY))
-    } else if let Some(reason) = worker_refusal(plan, standing.runner, standing.draft.as_ref()) {
+    } else if let Some(reason) = worker_refusal(
+        plan,
+        standing.runner,
+        standing.toolkit,
+        standing.draft.as_ref(),
+    ) {
         Some(reason)
     } else if !standing.root_applied {
         Some(("no_root", NO_ROOT))
@@ -2156,17 +2173,37 @@ mod native_tests {
         let worker = at.runner;
         let absent = singularr_core::flow::Installation::default();
         let plan = flow_run::plan(&flow, &Facts::default(), &Chosen::new()).unwrap();
-        assert!(worker_refusal(&plan, worker, flow.draft(&at).as_ref()).is_none());
-        let lost = worker_refusal(&plan, absent.runner, flow.draft(&absent).as_ref()).unwrap();
+        assert!(worker_refusal(&plan, worker, at.toolkit, flow.draft(&at).as_ref()).is_none());
+        let lost = worker_refusal(
+            &plan,
+            absent.runner,
+            absent.toolkit,
+            flow.draft(&absent).as_ref(),
+        )
+        .unwrap();
         assert_eq!(lost.1, singularr_core::flow::NEEDS_RUNNER);
         let chosen = Chosen::from([(
             "audio".to_string(),
             json!({"asr":true}).as_object().unwrap().clone(),
         )]);
         let spoken = flow_run::plan(&flow, &Facts::default(), &chosen).unwrap();
-        let problem = worker_refusal(&spoken, worker, None).unwrap();
+        let problem = worker_refusal(&spoken, worker, false, None).unwrap();
         assert!(problem.1.contains("speech recognition"));
-        assert!(worker_refusal(&spoken, StepRunner::WithSpeech, None).is_none());
+        assert!(worker_refusal(&spoken, StepRunner::WithSpeech, true, None).is_none());
+        let mut copy = plan.clone();
+        copy.steps
+            .iter_mut()
+            .find(|s| s.kind == StepKind::Audio)
+            .unwrap()
+            .settings =
+            json!({"codec":"copy","compat":{"codec":"aac","channels":"2.0","kbps":192}});
+        assert!(
+            worker_refusal(&copy, StepRunner::WithSpeech, true, None)
+                .unwrap()
+                .1
+                .contains("compatibility")
+        );
+        assert!(worker_refusal(&copy, StepRunner::Unavailable, false, None).is_none());
     }
 
     /// Finding 6 of review 1: a run of a flow applied in the native form takes no chosen

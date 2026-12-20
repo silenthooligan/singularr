@@ -519,6 +519,141 @@ async fn sent(st: &AppState, act: NewAct) -> outbox::Act {
     outbox::act(&st.pool, act.id).await.unwrap().unwrap()
 }
 
+/// Neither a new parent nor a retired literal can claim the other's documents.
+#[tokio::test]
+async fn a_legacy_literal_and_a_variant_cannot_remove_each_other() {
+    let Some(t) = TestDb::new("legacy_variant").await else {
+        return;
+    };
+    let dir = flows_folder("legacy_variant");
+    let path: &'static str = Box::leak(dir.to_string_lossy().into_owned().into_boxed_str());
+    let journal = Journal::new();
+    let fake = Arc::new(FakeTdarr::default());
+    let st = state(&t.pool, journal.clone(), &fake, path);
+    allow_every_action(&st).await;
+    let worker = st.engines.processor("tdarr").unwrap().clone();
+    let parent = "convert-hevc";
+    let legacy = "convert-hevc-v0123abcd";
+    let id = "singularr-convert-hevc-v0123abcd";
+    let library = "singularr-convert-hevc-v0123abcd-lib";
+    std::fs::write(
+        dir.join(format!("{legacy}.toml")),
+        CONVERT.replace(parent, legacy),
+    )
+    .unwrap();
+    let folder = flows::read_folder(path);
+    assert!(
+        folder
+            .problems
+            .iter()
+            .any(|p| p.what.contains("Copy the file")),
+        "{:?}",
+        folder.problems
+    );
+    flows::record_pinned(&t.pool, &journal, &folder)
+        .await
+        .unwrap();
+    let flow = json!({"_id":id,"name":"Old flow"});
+    let lib =
+        json!({"_id":library,"flowId":id,"processLibrary":true,"folder":"/srv/lib/queue/old"});
+    fake.put(FLOWS, flow.clone());
+    fake.put(LIBRARIES, lib.clone());
+    let mut conn = t.pool.acquire().await.unwrap();
+    store::save_flow(
+        &mut conn,
+        legacy,
+        "Old flow",
+        &json!({}),
+        "h",
+        "saved",
+        ACTOR,
+    )
+    .await
+    .unwrap();
+    let record = |key: &'static str| {
+        sqlx::query(
+            "INSERT INTO processing_flow_applies
+        (key,version,integration,flow,libraries,hash,applied_by,kind,state)
+        VALUES ($1,1,'tdarr',$2,$3,'h',$4,'apply','applied')",
+        )
+        .bind(key)
+        .bind(&flow)
+        .bind(json!([{"root":"lib","id":library,"document":lib}]))
+        .bind(ACTOR)
+    };
+    record(legacy).execute(&mut *conn).await.unwrap();
+    assert!(
+        store::overlapping_flow(&mut conn, parent, "tdarr")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store::overlapping_flow(&mut conn, "replacement", "tdarr")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store::overlapping_flow(&mut conn, parent, "other-worker")
+            .await
+            .unwrap()
+    );
+    drop(conn);
+    let app = routes::router(st.clone());
+    let (status, why) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/convert-hevc/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{why}");
+    assert!(
+        why["detail"]
+            .as_str()
+            .unwrap()
+            .contains("shares a worker ID"),
+        "{why}"
+    );
+    let act = sent(
+        &st,
+        new::library_remove("tdarr", None, parent, library, ACTOR),
+    )
+    .await;
+    assert_eq!(act.error_class.as_deref(), Some(acts::IN_USE), "{act:?}");
+    assert!(fake.writes().is_empty());
+
+    let mut conn = t.pool.acquire().await.unwrap();
+    assert!(store::remove_flow(&mut conn, legacy, ACTOR).await.unwrap());
+    assert!(
+        !store::overlapping_flow(&mut conn, parent, "tdarr")
+            .await
+            .unwrap()
+    );
+    record(parent).execute(&mut *conn).await.unwrap();
+    drop(conn);
+    for _ in 0..2 {
+        assert_eq!(
+            controller::carry_removals(&t.pool, &journal, &st.engines, &worker)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    let act = sent(&st, new::flow_remove("tdarr", None, legacy, id, ACTOR)).await;
+    assert_eq!(act.error_class.as_deref(), Some(acts::IN_USE), "{act:?}");
+    assert_eq!(fake.doc(FLOWS, id).unwrap(), flow);
+    assert_eq!(fake.doc(LIBRARIES, library).unwrap(), lib);
+    assert!(fake.writes().is_empty());
+    // A removal that was already queued when the key was restored is stale.
+    let mut stale = new::library_remove("tdarr", None, parent, library, ACTOR);
+    stale.request["retiring"] = json!(true);
+    let act = sent(&st, stale).await;
+    assert_eq!(act.error_class.as_deref(), Some(acts::IN_USE), "{act:?}");
+    assert!(fake.writes().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+    t.drop_db().await;
+}
+
 /// An open run of the worker waiting at `path`.
 async fn open_run(pool: &PgPool, id: &str, path: &str) {
     sqlx::query(
@@ -1212,8 +1347,48 @@ async fn each_act_does_its_one_thing_and_refuses_what_is_not_its() {
     .await;
     assert_eq!(act.error_class.as_deref(), Some(acts::IN_USE), "{act:?}");
     assert_eq!(writes(), before, "nothing removed");
-    // The run closed: the library goes, then the flow.
+    // A variant without a current library still uses the last apply's
+    // folders. The parent key contains a hyphen and must be kept intact.
+    let variant = "singularr-convert-hevc-v0123abcd";
+    let mut doc = flow.clone();
+    doc["_id"] = json!(variant);
+    fake.put(FLOWS, doc);
+    let remove = || new::flow_remove("tdarr", None, "convert-hevc", variant, ACTOR);
+    // A later apply on a different worker does not replace this worker's folders.
+    sqlx::query(
+        "INSERT INTO processing_flow_applies
+        (key,version,integration,flow,libraries,hash,applied_by,kind,state)
+        SELECT key,version,'other-worker',flow,'[]',hash,applied_by,kind,state
+        FROM processing_flow_applies WHERE id=$1",
+    )
+    .bind(applied)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE processing_runs SET flow='older-name' WHERE id='tdarr:r1'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let act = sent(&st, remove()).await;
+    assert_eq!(act.error_class.as_deref(), Some(acts::OPEN_RUN), "{act:?}");
+    assert!(fake.doc(FLOWS, variant).is_some());
+    assert_eq!(writes(), before);
+    // A run on the variant at a previous root still holds the graph.
+    sqlx::query("UPDATE processing_runs SET flow=$1, queue_path='/previous/root/movie.mkv' WHERE id='tdarr:r1'")
+        .bind(variant).execute(&t.pool).await.unwrap();
+    let act = sent(&st, remove()).await;
+    assert_eq!(act.error_class.as_deref(), Some(acts::OPEN_RUN), "{act:?}");
+    assert_eq!(writes(), before);
     close_run(&t.pool, "tdarr:r1").await;
+    let act = sent(&st, remove()).await;
+    assert_eq!(act.state, "sent", "{act:?}");
+    assert_eq!(
+        st.outbox().confirm(act.id, 1, 1).await.unwrap(),
+        "Confirmed"
+    );
+    assert!(fake.doc(FLOWS, variant).is_none());
+    // With the run closed the library can go, then the main flow.
+    let before = writes();
     fake.docs.lock().unwrap().remove(&(
         LIBRARIES.to_string(),
         "singularr-convert-hevc-lib".to_string(),
@@ -1966,12 +2141,11 @@ async fn restore_replaces_a_document_an_update_leaves_otherwise() {
     let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
     assert_eq!(card["state"], "degraded", "{card}");
 
-    // While a run is open in one of its libraries, the flow is not replaced: Restore fails with
-    // the reason, and Tdarr keeps the node.
+    // Even after a root move, Restore cannot remove the graph of an open run.
     open_run(
         &t.pool,
         "tdarr:r1",
-        "/srv/media/queue/convert-hevc/20261128T090000Z-1a2b3c4d/a.mkv",
+        "/previous/root/convert-hevc/20261128T090000Z-1a2b3c4d/a.mkv",
     )
     .await;
     let before = fake.writes().len();
@@ -2088,6 +2262,38 @@ async fn a_flow_deleted_turns_its_libraries_off_and_leaves_tdarr() {
             .is_some()
     );
     allow_every_action(&st).await;
+
+    // An ambiguous parent must still be active if its libraries cannot be retired.
+    let old = "convert-hevc-v0123abcd";
+    let mut conn = t.pool.acquire().await.unwrap();
+    store::save_flow(&mut conn, old, "Old flow", &json!({}), "h", "saved", ACTOR)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO processing_flow_applies
+        (key,version,integration,flow,libraries,hash,applied_by,kind,state)
+        VALUES ($1,1,'tdarr',$2,'[]','h',$3,'apply','applied')",
+    )
+    .bind(old)
+    .bind(json!({"_id":"singularr-convert-hevc-v0123abcd"}))
+    .bind(ACTOR)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+    let (status, conflict) = call(&app, "DELETE", at, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert!(conflict["detail"].as_str().unwrap().contains("older flow"));
+    assert!(
+        store::flow(&t.pool, "convert-hevc")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(fake.writes().len(), before);
+    let mut conn = t.pool.acquire().await.unwrap();
+    assert!(store::remove_flow(&mut conn, old, ACTOR).await.unwrap());
+    drop(conn);
 
     // A run open in the media library's folder. Deleted: both libraries turned off at once, the
     // other one removed; the media library and the flow wait.

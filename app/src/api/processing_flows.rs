@@ -1616,6 +1616,12 @@ fn written_answer(key: &str, name: &str, outcome: Outcome) -> Response {
             "Flow changed",
             "Review the current flow and finish or cancel any open runs before adopting.",
         ),
+        Outcome::OverlappingFlow => problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Worker key in use",
+            "An older flow shares a worker ID with this flow. Copy it under an unrelated key and verify the copy before retiring the old flow.",
+        ),
         Outcome::StockRunOpen => problem(
             StatusCode::CONFLICT,
             "singularr.busy",
@@ -2013,6 +2019,18 @@ async fn flows_remove(
     };
     let actor = caller.actor();
     let mut tx = state.journal.begin(&state.pool).await?;
+    store::lock_flow(tx.conn(), &key).await?;
+    if let Some(worker) = &writer_of
+        && !singularr_core::flow::native::ends_like_a_variant(&key)
+        && store::overlapping_flow(tx.conn(), &key, worker.id()).await?
+    {
+        return Ok(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Worker key in use",
+            "Copy and retire the older flow with a variant ending before removing this flow.",
+        ));
+    }
     if !store::remove_flow(tx.conn(), &key, &actor).await? {
         return Err(AppError::not_found(format!("There is no flow `{key}`.")));
     }

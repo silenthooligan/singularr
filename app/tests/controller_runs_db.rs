@@ -1371,6 +1371,53 @@ async fn a_failed_run_is_retried_a_cancelled_one_leaves_and_a_lost_one_fails() {
         "kept for a retry"
     );
 
+    // A plan saved before the launcher restriction cannot be sent on retry.
+    // The same resolved steps are supported by a native worker.
+    let original = store::papers(&st.pool, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap();
+    let mut legacy = original.clone();
+    legacy["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"audio","index":99,
+        "settings":{"codec":"copy","compat":{"codec":"aac"}}}));
+    let plan = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(runs::launcher_audio_issue(&plan, true).is_none());
+    assert!(runs::launcher_audio_issue(&plan, false).is_some());
+    sqlx::query("UPDATE processing_runs SET plan=$2 WHERE id=$1")
+        .bind(&id)
+        .bind(&legacy)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let (refused, why) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/processing/runs/{id}/retry"),
+        None,
+    )
+    .await;
+    assert_eq!(refused, StatusCode::CONFLICT, "{why}");
+    assert!(
+        why["detail"]
+            .as_str()
+            .unwrap()
+            .contains("compatibility track"),
+        "{why}"
+    );
+    assert_eq!(fake.paths("scan").len(), 1);
+    assert!(fake.paths("removeOne").is_empty());
+    sqlx::query("UPDATE processing_runs SET plan=$2 WHERE id=$1")
+        .bind(&id)
+        .bind(&original)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+
     // Retry: the record goes, then the run is handed over again; the steps done stay done.
     let (status, retried) = call(
         &app,
@@ -6125,6 +6172,35 @@ async fn a_changed_flow_holds_the_staged_run_until_the_same_graph_is_back() {
         assert_eq!(runs::admit(&[held, other], &limits, 1), ["tdarr:other"]);
     }
     fake.docs.lock().unwrap().insert(lib_key, lib);
+
+    // The worker holds a launcher. A saved native run cannot use it, even
+    // with matching graph IDs and step kinds. Check both sides of the outbox.
+    let saved = store::papers(&st.pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap();
+    assert!(!runs::native_plan(&saved));
+    let mut native = saved.clone();
+    native["frame"]["native"] = json!(true);
+    let set_plan = |value: Value| {
+        sqlx::query("UPDATE processing_runs SET plan=$2 WHERE id=$1")
+            .bind(id)
+            .bind(value)
+    };
+    set_plan(native.clone()).execute(&st.pool).await.unwrap();
+    runs::pass(&deps, &worker).await.unwrap();
+    let held = store::one(&st.pool, id).await.unwrap().unwrap();
+    assert!(held.act_id.is_none());
+    assert_eq!(held.detail.as_deref(), Some("Changed in Tdarr"));
+    set_plan(saved.clone()).execute(&st.pool).await.unwrap();
+    runs::pass(&deps, &worker).await.unwrap();
+    let waiting = store::one(&st.pool, id).await.unwrap().unwrap();
+    set_plan(native).execute(&st.pool).await.unwrap();
+    st.outbox().send(waiting.act_id.unwrap()).await.unwrap();
+    assert!(fake.paths("scan").is_empty());
+    set_plan(saved).execute(&st.pool).await.unwrap();
 
     // Changed after the pass but before delivery. Never scan the file with the edited graph.
     put(&original);
