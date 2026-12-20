@@ -1,6 +1,9 @@
 //! Local artwork for a trusted instance data directory. Call from a blocking worker.
 //! No network requests, catalog paths or viewer input determine a file name.
 //! The caller decides which entries a principal may see and how long to keep them.
+mod retention;
+pub use retention::Budget;
+
 use super::thumbhash;
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
@@ -152,25 +155,32 @@ fn read_file(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn read_index(entry: &Path, id: &str) -> io::Result<Index> {
+    let raw = read_file(&entry.join("index.json"), INDEX_LIMIT)?;
+    if digest(&raw) != id {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&raw).map_err(|_| invalid())
+}
+
 /// A read never creates the store or calls the provider. Verify the index
 /// and the requested rendition before returning either image or placeholder.
 pub fn read(data: &Path, id: &str, size: Size) -> io::Result<Picture> {
-    if id.len() != 64
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    if !valid_id(id) {
         return Err(invalid());
     }
     let root = data.join("artwork");
     directory(&root)?;
     let entry = root.join(id);
     directory(&entry)?;
-    let raw = read_file(&entry.join("index.json"), INDEX_LIMIT)?;
-    if digest(&raw) != id {
-        return Err(invalid());
-    }
-    let index: Index = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    let index = read_index(&entry, id)?;
     let (name, expected) = match size {
         Size::Card => ("card", index.card),
         Size::Detail => ("detail", index.detail),
@@ -212,7 +222,7 @@ impl Pending {
 
 /// Publish both sizes and the placeholder by a single rename on the same
 /// volume. An interrupted write never provides a readable content id.
-pub fn keep(data: &Path, declared: &str, bytes: &[u8]) -> io::Result<Artwork> {
+pub fn keep(data: &Path, declared: &str, bytes: &[u8], budget: Budget) -> io::Result<Artwork> {
     let source = premultiply(decode(declared, bytes)?);
     let tiny = resize(&source, 100, 100).into_rgba8();
     let thumbhash = thumbhash::encode(tiny.width() as usize, tiny.height() as usize, &tiny)
@@ -234,6 +244,15 @@ pub fn keep(data: &Path, declared: &str, bytes: &[u8]) -> io::Result<Artwork> {
     }
     #[cfg(unix)]
     File::open(data)?.sync_all()?;
+    let size = (raw.len() + card.len() + detail.len()) as u64;
+    let reservation = retention::reserve(data, &root, &id, size, budget)?;
+    if reservation.present {
+        reservation.retire(&root)?;
+        return Ok(Artwork {
+            id,
+            thumbhash: index.thumbhash,
+        });
+    }
     let path = root.join(format!(".pending-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&path)?;
     let pending = Pending(path);
@@ -242,14 +261,14 @@ pub fn keep(data: &Path, declared: &str, bytes: &[u8]) -> io::Result<Artwork> {
     pending.write("index.json", &raw)?;
     #[cfg(unix)]
     File::open(&pending.0)?.sync_all()?;
-    if let Err(error) = fs::rename(&pending.0, root.join(&id)) {
-        // Existing entry or another writer won. Accept only an intact pair.
-        if read(data, &id, Size::Card).is_err() || read(data, &id, Size::Detail).is_err() {
-            return Err(error);
-        }
-    }
+    // Keep the lock through publication. A failed retirement leaves this
+    // write private and Pending removes it before the next writer enters.
+    reservation.retire(&root)?;
+    fs::rename(&pending.0, root.join(&id))?;
     #[cfg(unix)]
     File::open(&root)?.sync_all()?;
+    drop(pending);
+    drop(reservation);
     Ok(Artwork {
         id,
         thumbhash: index.thumbhash,
@@ -281,6 +300,213 @@ mod tests {
         let mut png = Cursor::new(Vec::new());
         source.write_to(&mut png, ImageFormat::Png).unwrap();
         png.into_inner()
+    }
+
+    fn keep(data: &Path, declared: &str, bytes: &[u8]) -> io::Result<Artwork> {
+        super::keep(
+            data,
+            declared,
+            bytes,
+            Budget {
+                entries: 8,
+                bytes: 16 * 1024 * 1024,
+            },
+        )
+    }
+
+    fn bounded(data: &Path, png: &[u8], entries: usize, bytes: u64) -> io::Result<Artwork> {
+        super::keep(data, "image/png", png, Budget { entries, bytes })
+    }
+
+    fn illustration(red: u8) -> Vec<u8> {
+        let photo = image::RgbImage::from_pixel(16, 20, image::Rgb([red, 80, 220]));
+        let mut data = Cursor::new(Vec::new());
+        photo.write_to(&mut data, ImageFormat::Png).unwrap();
+        data.into_inner()
+    }
+
+    fn stored(data: &Path, id: &str) -> u64 {
+        let directory = data.join("artwork").join(id);
+        ["card", "detail", "index.json"]
+            .into_iter()
+            .map(|file| fs::metadata(directory.join(file)).unwrap().len())
+            .sum()
+    }
+
+    #[test]
+    fn a_restart_and_a_duplicate_do_not_reset_the_image_limit() {
+        let home = Scratch::new();
+        let insert = |red| bounded(&home.0, &illustration(red), 2, 1_000_000).unwrap();
+        let first = insert(12);
+        let second = insert(130);
+        let index = File::options()
+            .write(true)
+            .open(home.0.join("artwork").join(&first.id).join("index.json"))
+            .unwrap();
+        index
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000))
+            .unwrap();
+        drop(index);
+        assert_eq!(insert(130), second);
+        assert!(read(&home.0, &first.id, Size::Card).is_ok());
+        let third = insert(250);
+        assert!(!home.0.join("artwork").join(&first.id).exists());
+        for entry in [second, third] {
+            for size in [Size::Card, Size::Detail] {
+                assert_eq!(read(&home.0, &entry.id, size).unwrap().artwork, entry);
+            }
+        }
+    }
+
+    #[test]
+    fn the_byte_limit_includes_both_sizes_and_the_index() {
+        let home = Scratch::new();
+        let one = illustration(12);
+        let two = illustration(220);
+        let first = bounded(&home.0, &one, 8, 1_000_000).unwrap();
+        let separate = Scratch::new();
+        let second = bounded(&separate.0, &two, 8, 1_000_000).unwrap();
+        let need = stored(&separate.0, &second.id);
+        let total = stored(&home.0, &first.id) + need;
+        assert!(bounded(&home.0, &two, 8, need - 1).is_err());
+        assert!(bounded(&home.0, &two, 0, total).is_err());
+        assert!(read(&home.0, &first.id, Size::Detail).is_ok());
+        assert!(read(&home.0, &second.id, Size::Card).is_err());
+        assert_eq!(bounded(&home.0, &two, 8, total).unwrap(), second);
+        assert!(read(&home.0, &first.id, Size::Detail).is_ok());
+        assert_eq!(bounded(&home.0, &two, 8, total - 1).unwrap(), second);
+        assert!(read(&home.0, &first.id, Size::Card).is_err());
+        assert_eq!(stored(&home.0, &second.id), need);
+    }
+
+    #[test]
+    fn one_budget_applies_to_all_writers_and_abandoned_entries() {
+        let home = Scratch::new();
+        let old = home
+            .0
+            .join("artwork")
+            .join(format!(".pending-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("card"), b"partial").unwrap();
+        let other = home.0.join("artwork").join("notes.txt");
+        fs::write(&other, b"leave alone").unwrap();
+        let ids = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (1..=6u8)
+                .map(|i| {
+                    let data = &home.0;
+                    scope.spawn(move || {
+                        bounded(data, &illustration(32 * i), 2, 1_000_000)
+                            .unwrap()
+                            .id
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut found = 0;
+        for id in ids {
+            if home.0.join("artwork").join(&id).exists() {
+                found += 1;
+                assert!(read(&home.0, &id, Size::Card).is_ok());
+                assert!(read(&home.0, &id, Size::Detail).is_ok());
+            }
+        }
+        assert_eq!(found, 2);
+        assert!(!old.exists());
+        assert_eq!(fs::read(other).unwrap(), b"leave alone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_leaves_links_and_unrecognized_files_alone() {
+        use std::os::unix::fs::symlink;
+        let home = Scratch::new();
+        let outside = Scratch::new();
+        let old = bounded(&home.0, &poster(), 1, 1_000_000).unwrap();
+        let entry = home.0.join("artwork").join(old.id);
+        let unrelated = entry.join("notes.txt");
+        fs::write(&unrelated, b"notes").unwrap();
+        assert!(bounded(&home.0, &illustration(42), 1, 1_000_000).is_err());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"notes");
+        fs::remove_file(unrelated).unwrap();
+        fs::write(outside.0.join("card"), b"outside").unwrap();
+        let fake = home.0.join("artwork").join("e".repeat(64));
+        symlink(&outside.0, &fake).unwrap();
+        assert!(bounded(&home.0, &illustration(42), 1, 1_000_000).is_err());
+        assert!(fake.is_symlink());
+        assert_eq!(fs::read(outside.0.join("card")).unwrap(), b"outside");
+        assert!(entry.join("index.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unusable_lock_does_not_touch_the_store_or_block_readers() {
+        let home = Scratch::new();
+        let first = bounded(&home.0, &poster(), 1, 1_000_000).unwrap();
+        let lock = home.0.join(".artwork.lock");
+        if lock.exists() {
+            fs::remove_file(&lock).unwrap();
+        }
+        let other = home.0.join("unrelated");
+        fs::write(&other, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&other, &lock).unwrap();
+        assert!(bounded(&home.0, &illustration(2), 1, 1_000_000).is_err());
+        assert_eq!(fs::read(other).unwrap(), b"untouched");
+        assert_eq!(read(&home.0, &first.id, Size::Card).unwrap().artwork, first);
+    }
+
+    #[test]
+    fn an_invalid_duplicate_is_refused_before_retiring_the_previous_image() {
+        let home = Scratch::new();
+        let first = bounded(&home.0, &poster(), 2, 1_000_000).unwrap();
+        let second = bounded(&home.0, &illustration(24), 2, 1_000_000).unwrap();
+        fs::write(
+            home.0.join("artwork").join(second.id).join("detail"),
+            b"invalid",
+        )
+        .unwrap();
+        assert!(bounded(&home.0, &illustration(24), 1, 1_000_000).is_err());
+        assert_eq!(
+            read(&home.0, &first.id, Size::Detail).unwrap().artwork,
+            first
+        );
+    }
+
+    #[test]
+    fn retirement_checks_ownership_and_both_images_before_deleting_anything() {
+        for part in ["index.json", "card", "detail"] {
+            let home = Scratch::new();
+            let old = bounded(&home.0, &poster(), 2, 1_000_000).unwrap();
+            let second = bounded(&home.0, &illustration(30), 2, 1_000_000).unwrap();
+            let path = home.0.join("artwork").join(&second.id).join(part);
+            fs::write(&path, b"not a stored image").unwrap();
+            assert!(
+                bounded(&home.0, &illustration(90), 1, 1_000_000).is_err(),
+                "{part}"
+            );
+            assert_eq!(fs::read(path).unwrap(), b"not a stored image");
+            assert_eq!(read(&home.0, &old.id, Size::Detail).unwrap().artwork, old);
+            assert_eq!(fs::read_dir(home.0.join("artwork")).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn repeated_retirement_failure_cannot_accumulate_new_images() {
+        let home = Scratch::new();
+        let first = bounded(&home.0, &poster(), 1, 1_000_000).unwrap();
+        let bytes = stored(&home.0, &first.id);
+        for red in [10, 220] {
+            retention::FAIL_RETIRE.set(true);
+            assert!(bounded(&home.0, &illustration(red), 1, 1_000_000).is_err());
+            assert!(!retention::FAIL_RETIRE.get());
+        }
+        assert_eq!(fs::read_dir(home.0.join("artwork")).unwrap().count(), 1);
+        assert_eq!(stored(&home.0, &first.id), bytes);
+        let after = bounded(&home.0, &illustration(128), 1, 1_000_000).unwrap();
+        assert_eq!(read(&home.0, &after.id, Size::Card).unwrap().artwork, after);
+        assert!(!home.0.join("artwork").join(&first.id).exists());
     }
 
     #[test]
