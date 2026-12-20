@@ -302,7 +302,7 @@ pub async fn refuse(
     if results.offers.is_empty() {
         return Ok(());
     }
-    let failures = refusals(pool, open_key).await?;
+    let mut failures = refusal_page(pool, open_key, None).await?;
     if failures.is_empty() {
         return Ok(());
     }
@@ -332,33 +332,44 @@ pub async fn refuse(
         .map(|(s, i, k, p, h)| ((s, i, k), (p, h)))
         .collect();
     let mut refused = false;
-    for found in &mut results.offers {
-        let link = links.get(&(
-            found.connector.clone(),
-            found.indexer,
-            found.release.clone(),
-        ));
-        let offered = Offered {
-            source: &found.connector,
-            indexer: found.indexer,
-            key: &found.release,
-            name: &found.candidate.offer.name,
-            protocol: found
-                .protocol
-                .as_deref()
-                .or_else(|| link.map(|(p, _)| p.as_str())),
-            info_hash: link.and_then(|(_, h)| h.as_deref()),
-        };
-        let Some(f) = failures.iter().find(|f| f.matches(&offered)) else {
-            continue;
-        };
-        let c = &mut found.candidate;
-        if c.reasons.iter().any(|r| r.code == CODE) {
-            continue;
+    loop {
+        for found in &mut results.offers {
+            if found.candidate.reasons.iter().any(|r| r.code == CODE) {
+                continue;
+            }
+            let link = links.get(&(
+                found.connector.clone(),
+                found.indexer,
+                found.release.clone(),
+            ));
+            let offered = Offered {
+                source: &found.connector,
+                indexer: found.indexer,
+                key: &found.release,
+                name: &found.candidate.offer.name,
+                protocol: found
+                    .protocol
+                    .as_deref()
+                    .or_else(|| link.map(|(p, _)| p.as_str())),
+                info_hash: link.and_then(|(_, h)| h.as_deref()),
+            };
+            let Some(f) = failures.iter().find(|f| f.matches(&offered)) else {
+                continue;
+            };
+            let c = &mut found.candidate;
+            c.reasons.insert(0, f.refusal());
+            c.accepted = false;
+            refused = true;
         }
-        c.reasons.insert(0, f.refusal());
-        c.accepted = false;
-        refused = true;
+        if failures.len() < REFUSAL_PAGE
+            || results
+                .offers
+                .iter()
+                .all(|f| f.candidate.reasons.iter().any(|r| r.code == CODE))
+        {
+            break;
+        }
+        failures = refusal_page(pool, open_key, failures.last().map(|f| f.id)).await?;
     }
     if refused {
         results
@@ -370,17 +381,41 @@ pub async fn refuse(
 
 // The store ---------------------------------------------------------------------------------------
 
-/// A scope's failures not allowed again, newest first.
-pub async fn refusals<'e>(
+const REFUSAL_PAGE: usize = 200;
+
+/// Check a saved selection on the same connection as its grab.
+pub async fn refuses(
+    conn: &mut sqlx::PgConnection,
+    open_key: &str,
+    offered: &Offered<'_>,
+) -> Result<bool, sqlx::Error> {
+    let mut before = None;
+    loop {
+        let page = refusal_page(&mut *conn, open_key, before).await?;
+        if page.iter().any(|f| f.matches(offered)) {
+            return Ok(true);
+        }
+        if page.len() < REFUSAL_PAGE {
+            return Ok(false);
+        }
+        before = page.last().map(|f| f.id);
+    }
+}
+
+/// A page of active refusals in this scope, newest first. The title's
+/// history window does not set the lifetime of a refusal.
+async fn refusal_page<'e>(
     db: impl sqlx::PgExecutor<'e>,
     open_key: &str,
+    before: Option<i64>,
 ) -> Result<Vec<Failure>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM failed_releases
-         WHERE open_key = $1 AND allowed_at IS NULL
-         ORDER BY id DESC LIMIT 200"
+         WHERE open_key = $1 AND allowed_at IS NULL AND ($2::bigint IS NULL OR id < $2)
+         ORDER BY id DESC LIMIT {REFUSAL_PAGE}"
     )))
     .bind(open_key)
+    .bind(before)
     .fetch_all(db)
     .await
 }

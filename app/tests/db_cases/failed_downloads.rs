@@ -546,6 +546,32 @@ async fn an_unusual_torrent_job_id_keeps_both_failures_in_a_batch() {
     fx.t.drop_db().await;
 }
 
+/// A busy scope pushes its original failure off the title history page.
+async fn newer_failures(pool: &PgPool) {
+    sqlx::query(
+        "WITH more AS (
+            INSERT INTO acts (integration, action, idempotency_key, request_hash, request,
+                              state, actor, kind)
+            SELECT 'qbittorrent', 'grab', 'newer-' || n, 'h', '{}', 'confirmed',
+                   'user:owner', 'client' FROM generate_series(1, 200) n RETURNING id
+         )
+         INSERT INTO failed_releases (act_id, open_key, library_id, kind, tmdb_id, title,
+                   source, indexer_id, indexer, release_key, download_id, release, protocol,
+                   client, client_name, search)
+         SELECT m.id, f.open_key, f.library_id, f.kind, f.tmdb_id, f.title,
+                f.source, f.indexer_id, f.indexer, 'other-' || m.id, 'job-' || m.id,
+                'Another.Release.' || m.id, f.protocol, f.client, f.client_name, 'skipped'
+         FROM more m CROSS JOIN failed_releases f",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        failed::of_title(pool, "movie", 603).await.unwrap().len(),
+        200
+    );
+}
+
 /// The owner kept a search open while the accepted URL torrent failed. A new grab has to
 /// see the failure even inside the verdict window. The same release in another library is fine.
 #[tokio::test]
@@ -569,6 +595,8 @@ async fn a_saved_acceptance_obeys_failures_in_its_own_scope_until_allowed_again(
     };
     let path = "/api/v1/titles/movie-603/native-grab";
     let failure = fails(&fx, HASH_1).await;
+    newer_failures(pool).await;
+    let seeded = grabs(pool).await.0;
     let before = events(pool, "act_requested").await;
     let (key, _) = granted(
         &fx.st,
@@ -582,7 +610,7 @@ async fn a_saved_acceptance_obeys_failures_in_its_own_scope_until_allowed_again(
         assert_eq!(answer["title"], "Search again", "{answer}");
     }
     assert_eq!(events(pool, "act_requested").await, before);
-    assert_eq!((adds(&fx), grabs(pool).await.0), (1, 1));
+    assert_eq!((adds(&fx), grabs(pool).await.0), (1, seeded));
 
     sqlx::query(
         "INSERT INTO defined_libraries (id, creation_key, definition)
@@ -613,7 +641,7 @@ async fn a_saved_acceptance_obeys_failures_in_its_own_scope_until_allowed_again(
         matches!(status, StatusCode::OK | StatusCode::ACCEPTED),
         "{answer}"
     );
-    assert_eq!((adds(&fx), grabs(pool).await.0), (3, 3));
+    assert_eq!((adds(&fx), grabs(pool).await.0), (3, seeded + 2));
     fx.t.drop_db().await;
 }
 
@@ -723,6 +751,8 @@ async fn after_a_failure_the_title_is_free_and_its_release_is_refused() {
     grabbed(&fx).await;
     let failure = fails(&fx, HASH_1).await;
     let why = reason("qBittorrent", &failure);
+    newer_failures(pool).await;
+    let seeded = grabs(pool).await.0;
     // The automatic search: not held, the release refused, nothing sent.
     let (_, answer) = press(&fx, "movie-603", films()).await;
     let one = only(&answer);
@@ -735,7 +765,7 @@ async fn after_a_failure_the_title_is_free_and_its_release_is_refused() {
         (&json!("hold"), &json!(why)),
         "{answer}"
     );
-    assert_eq!((adds(&fx), grabs(pool).await.0), (1, 1));
+    assert_eq!((adds(&fx), grabs(pool).await.0), (1, seeded));
     // The interactive list: Refused, with the reason first.
     let list = get_ok(
         &fx.app,
@@ -778,7 +808,7 @@ async fn after_a_failure_the_title_is_free_and_its_release_is_refused() {
         status == StatusCode::OK || status == StatusCode::ACCEPTED,
         "{status}: {taken}"
     );
-    assert_eq!((adds(&fx), grabs(pool).await.0), (2, 2));
+    assert_eq!((adds(&fx), grabs(pool).await.0), (2, seeded + 1));
     fx.t.drop_db().await;
 }
 

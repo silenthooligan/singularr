@@ -496,11 +496,7 @@ pub(super) async fn take(
                     protocol: Some(&release.protocol),
                     info_hash: release.info_hash.as_deref(),
                 };
-                if failed::refusals(tx.conn(), &g.open_key())
-                    .await?
-                    .iter()
-                    .any(|f| f.matches(&offered))
-                {
+                if failed::refuses(tx.conn(), &g.open_key(), &offered).await? {
                     return Ok(Taken::Refused(conflict(
                         "Search again",
                         "Verdict out of date. Search again.",
