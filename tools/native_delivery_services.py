@@ -12,8 +12,8 @@ from urllib.parse import parse_qs, urlsplit
 # Each add has a unique torrent identity. The second movie result must not
 # be a replay of the refused first action.
 RELEASES = {
-    "1": ("Fixture.Film.1999.1080p.HDTV.x264-AAA", "movies"),
-    "2": ("Fixture.Film.1999.1080p.WEB-DL.x265-BBB", "movies"),
+    "1": ("Fixture.Film.1999.Extended.1080p.HDTV.x264-AAA", "movies"),
+    "2": ("Fixture.Film.1999.Extended.1080p.WEB-DL.x265-BBB", "movies"),
     "3": ("Fixture.Series.S01E01.1080p.WEB-DL.x265-CCC", "tv"),
 }
 ROOT = Path("/downloads/complete")
@@ -116,6 +116,7 @@ def plex(path, query):
         if file.parent == FILM:
             if (STATE / "list-movie").is_file():
                 movies.append({"type": "movie", "ratingKey": "60", "title": "Fixture Film", "year": 1999,
+                               "editionTitle": "Extended" if (STATE / "match-edition").exists() else "Unrated",
                                "Guid": [{"id": "tmdb://603"}], "Media": part(file, 601)})
             elif path == "/library/sections/1/all":
                 (STATE / "absent-movie").touch()

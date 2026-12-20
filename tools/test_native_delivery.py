@@ -29,6 +29,8 @@ def both(kind, identity, state):
     link = f'href="/{kind}/{TITLES[kind]}"'
     row, = [li for li in page("/requests")[1].split("<li>")[1:] if link in li.split("</li>")[0]]
     row = row.split("</li>")[0]
+    if kind == "movie" and state != "requested":
+        assert item["nativeEdition"] == "Extended", "Owner lost the approved edition"
     if state != "available":
         assert item["nativeState"] != "available" and 'data-status="available"' not in row, "Premature Available"
     return item["nativeState"] == state and f'data-status="{state}">{state.title()}</span>' in row
@@ -41,6 +43,8 @@ def collect(kind, retry):
     path = f"/titles/{kind}-{TITLES[kind]}/native-releases?library={library}&revision=1"
     if kind == "show":
         path += "&season=1&episode=1"
+    else:
+        path += "&edition=Extended"
     key = "3" if kind == "show" else ("2" if retry else "1")
     expected = RELEASES[key][0]
     direct = owner(path + "&source=direct")
@@ -70,7 +74,14 @@ def exercise(action, kind=None, identity=None, state=None):
             assert kind == "movie" and ADDS.read_text().splitlines() == ["1"]
             NEXT.touch()
         collect(kind, action == "search")
-        owner(f"/requests/intents/{int(identity)}/{action}", "POST")
+        path = f"/requests/intents/{int(identity)}/{action}"
+        if kind == "movie" and action == "approve":
+            answer = owner(path + "?edition=extended&editionLabel=Extended", "POST")
+            assert answer["edition"] == "Extended"
+        else:
+            owner(path, "POST")
+    elif action == "match":
+        (STATE / "match-edition").touch()
     elif action == "list":
         (STATE / f"list-{kind}").touch()
     else:
@@ -124,6 +135,17 @@ def identity_check(sql, kind, identity):
       AND (SELECT count(*)=1 FROM events WHERE kind='request_status_changed'
            AND body->>'intent_id'='{identity}' AND body->>'to'='available');""")
     assert result == "t", f"Lost {kind} request identity or duplicate transition"
+    if kind == "movie":
+        edition = sql(f"""SELECT
+          (SELECT approved_edition='Extended' AND library_id='films'
+             FROM native_requests WHERE intent_id={identity})
+          AND (SELECT count(*)=2 FROM native_grabs WHERE intent_id={identity} AND edition='Extended'
+               AND library_id='films' AND library_revision=1)
+          AND (SELECT count(*)=1 FROM native_imports i JOIN native_import_files f ON i.id=f.import_id
+               WHERE i.intent_id={identity} AND i.edition='Extended' AND i.library_id='films'
+                 AND i.library_revision=1 AND f.kind='video' AND f.cut_label='Extended'
+                 AND f.plex_edition='Extended')""")
+        assert edition == "t", "Lost the selected movie edition or library revision"
 
 
 def run(image, folder):
@@ -311,6 +333,16 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
             assert sql(f"""SELECT count(*) FROM events WHERE kind='request_status_changed'
                            AND body->>'intent_id'='{identity}' AND body->>'to'='available'""") == "0"
             phase("list", kind)
+            if kind == "movie":
+                # Plex can list the exact file under a different cut. Wait for
+                # the importer to reject that listing before correcting it.
+                eventually("Plex reports the wrong edition", lambda: sql(
+                    f"SELECT wait_class FROM native_imports WHERE intent_id={identity}") == "plex_other_edition",
+                    seconds=120)
+                receipt(kind, identity, "importing")
+                assert sql(f"""SELECT count(*) FROM events WHERE kind='request_status_changed'
+                               AND body->>'intent_id'='{identity}' AND body->>'to'='available'""") == "0"
+                phase("match")
             receipt(kind, identity, "available")
             identity_check(sql, kind, identity)
         assert sql("SELECT count(*) FROM request_intents") == "2"
@@ -330,9 +362,11 @@ assert NEIGHBOR in files and len(files) == 3
 assert file_hash(NEIGHBOR) == sys.argv[1]
 for name, expected in zip(("movies", "shows"), sys.argv[2:]):
     placed, = [p for p in files if name in p.parts and p != NEIGHBOR]
+    if name == "movies":
+        assert "{edition-Extended}" in placed.name
     assert file_hash(placed) == expected
 """, *digests)
-        print("Native delivery passed movie retry, episode isolation, placement, both receipts and Plex availability.")
+        print("Native delivery passed Extended retry, wrong edition hold, episode isolation, placement, both receipts and Plex availability.")
     finally:
         docker("rm", "-fv", portal, app, worker, services, setup, pg, check=False)
         docker("volume", "rm", storage, ipc, config, data, staging, check=False)
