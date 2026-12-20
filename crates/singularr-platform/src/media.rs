@@ -472,7 +472,7 @@ pub async fn primary_video_seconds(file: &std::fs::File, path: &Path) -> Result<
 /// [`primary_video_seconds`] with the probe it read the file's streams from: the tracks the
 /// hand-back's checks compare come from the same read of the same file.
 pub async fn measure_video(file: &std::fs::File, path: &Path) -> Result<(Probe, f64), MediaError> {
-    let measured = measure_streams(file, path, false).await?;
+    let measured = measure_streams(file, path, false, false).await?;
     Ok((measured.probe, measured.video_seconds))
 }
 
@@ -481,23 +481,37 @@ pub async fn measure_tracks(
     file: &std::fs::File,
     path: &Path,
 ) -> Result<MeasuredTracks, MediaError> {
-    measure_streams(file, path, true).await
+    measure_streams(file, path, true, false).await
+}
+
+/// Interactive measurement of the primary picture in an imported file. Both
+/// reads use the open descriptor and the same restrictions as probe_untrusted.
+#[cfg(target_os = "linux")]
+pub async fn untrusted_video_seconds(file: &std::fs::File) -> Result<f64, MediaError> {
+    let measured = measure_streams(file, Path::new("/proc/self/fd/0"), false, true).await?;
+    Ok(measured.video_seconds)
 }
 
 async fn measure_streams(
     file: &std::fs::File,
     path: &Path,
     include_audio: bool,
+    untrusted: bool,
 ) -> Result<MeasuredTracks, MediaError> {
     let before = file
         .metadata()
         .map_err(|e| MediaError::Unreadable(e.to_string()))?;
     #[cfg(target_os = "linux")]
-    let probed = probe_open(
-        file.try_clone()
-            .map_err(|e| MediaError::Unreadable(e.to_string()))?,
-    )
-    .await?;
+    let probed = {
+        let input = file
+            .try_clone()
+            .map_err(|e| MediaError::Unreadable(e.to_string()))?;
+        if untrusted {
+            probe_untrusted(input).await?
+        } else {
+            probe_open(input).await?
+        }
+    };
     #[cfg(not(target_os = "linux"))]
     let probed = probe(path).await?;
     let video = probed
@@ -543,6 +557,9 @@ async fn measure_streams(
         }
     }
     let mut args = words(&["-v", "error"]);
+    if untrusted {
+        args.extend(untrusted_args());
+    }
     if timelines.audio.is_empty() {
         args.extend(words(&["-select_streams", &index.to_string()]));
     }
@@ -555,7 +572,7 @@ async fn measure_streams(
     ]));
     args.extend(input_args(input)?);
     let limits = Limits {
-        time: Duration::from_secs(3600),
+        time: Duration::from_secs(if untrusted { 120 } else { 3600 }),
         ..Limits::default()
     };
     let (status, span, errors, _) = run_reading(

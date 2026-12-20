@@ -544,6 +544,7 @@ pub const PLAIN: &[(&str, &str)] = &[
 /// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
 pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/home-movies/{id}/facts"),
+    ("get", "/journal/{id}/movie-duration"),
     ("get", "/requests/viewers"),
     ("put", "/requests/viewers/{plex_account_id}"),
     ("post", "/requests/removals"),
@@ -774,6 +775,11 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         return Ok(());
     }
     if OWNER_ONLY.contains(&(method, path)) {
+        if path == "/journal/{id}/movie-duration" {
+            return caller.owner_only("Movie file length").map_err(|_| {
+                AppError::Forbidden("Only the owner may measure a movie file.".to_owned())
+            });
+        }
         if path == "/home-movies/{id}/facts" {
             return caller.owner_only("Recording media details").map_err(|_| {
                 AppError::Forbidden("Only the owner may read recording media details.".to_owned())
@@ -861,6 +867,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path == "/integrations/plex/connection" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages Plex connection credentials."
             .to_owned();
+    }
+    if path == "/journal/{id}/movie-duration" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Only the owner may measure a movie file."
+            .to_string();
     }
     if path == "/home-movies/{id}/facts" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Only the owner may read recording media details."

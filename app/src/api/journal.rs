@@ -6,7 +6,8 @@
 //! The kinds are the page's words, `<subject>.<verb>` (`request.created`, `file.upgraded`); the
 //! stored kind is `code`. `GET /api/v1/events` and the event stream keep the stored kinds.
 
-use super::routes::ApiQuery;
+mod duration;
+use super::routes::{ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::catalog::store::{self as catalog_store, TitleRef};
 use crate::core::auth::Caller;
@@ -1669,13 +1670,28 @@ async fn journal(
     }))
 }
 
+/// Measure the currently mounted file for a recorded movie import preview.
+#[utoipa::path(get, path = "/api/v1/journal/{id}/movie-duration", tag = "journal",
+    params(("id" = i64, Path, description = "Journal sequence number")),
+    responses((status = 200, body = duration::MovieDuration),
+              (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc),
+              (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc)))]
+async fn movie_duration(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<duration::MovieDuration>, AppError> {
+    Ok(Json(duration::measure(&state, id).await?))
+}
+
 /// The journal route, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/journal", get(journal))
+    Router::new()
+        .route("/journal", get(journal))
+        .route("/journal/{id}/movie-duration", get(movie_duration))
 }
 
 #[derive(OpenApi)]
-#[openapi(paths(journal))]
+#[openapi(paths(journal, movie_duration))]
 struct JournalDoc;
 
 /// The journal route's part of the OpenAPI document.

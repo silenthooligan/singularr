@@ -10,8 +10,8 @@
       missingRuntime: 'The expected length is unknown.',
       belowMinimum: `Skipped movies under ${r.minimumMinutes} minutes.`,
       missingDuration: 'Radarr supplied no usable duration.',
-      longEnough: `The file meets the ${r.shortPercent}% threshold.`,
-      shortReported: `Below ${r.shortPercent}%. Check the file before deciding. Radarr supplied the duration.`,
+      longEnough: `Radarr's report meets the ${r.shortPercent}% threshold.`,
+      shortReported: `Radarr's report is below ${r.shortPercent}%. Check the file before deciding.`,
       short: 'The file may be short. Check the original import.',
     }[r.outcome] || 'Check the recorded duration.';
     return MQ.join([minutes, file, outcome], ' · ');
@@ -33,12 +33,37 @@
       list(t.unknown) && `Missing evidence for ${list(t.unknown)}`].filter(Boolean);
     return MQ.join([facts, changes.length ? changes.join('. ') : 'No tag changes.'], ' · ');
   };
+  const owner = () => MQ.live && MQ.caller?.kind === 'owner';
+  const measure = (seq, id) => !owner() || !Number.isSafeInteger(seq) || seq < 1 || !id ? '' :
+    html`<span class="mq-import-check"><button type="button" class="mq-btn mq-btn--sm" data-movie-length="${seq}">Check file length</button><span role="status"></span></span>`;
+  document.addEventListener('click', async event => {
+    const button = event.target.closest('.mq-import-check [data-movie-length]');
+    if (!button || button.getAttribute('aria-disabled') === 'true' || !owner()) return;
+    const seq = Number(button.dataset.movieLength);
+    if (!Number.isSafeInteger(seq) || seq < 1) return;
+    const status = button.nextElementSibling;
+    button.setAttribute('aria-disabled', 'true');
+    status.textContent = 'Checking file...';
+    try {
+      const result = await MQ.fetchJson(`/journal/${seq}/movie-duration`, { tries: 1, timeout: 190000, cache: 'no-store' });
+      const ms = result?.measuredMs;
+      if (!Number.isSafeInteger(ms) || ms <= 0) throw new Error();
+      const seconds = Math.floor(ms / 1000);
+      status.textContent = seconds ? `${Math.floor(seconds / 60)} min ${seconds % 60} s measured` : 'Under 1 s measured';
+    } catch (error) {
+      status.textContent = error.status === 404 ? 'File unavailable or changed.' :
+        error.status === 400 ? 'No readable video length.' :
+        error.kind === 'auth' ? 'Sign in again to check the file.' : 'Could not check the file. Try again.';
+    } finally {
+      button.removeAttribute('aria-disabled');
+    }
+  });
   MQ.moviePreview = e => {
     const p = e.body?.movieImport;
     if (p?.mode !== 'shadow' || !['file.added', 'file.upgraded', 'file.replaced'].includes(e.kind)
       || !matchMedia('(min-width: 721px)').matches) return null;
     const rows = [['Length', p.runtime && runtime(p.runtime)], ['Folder', p.folder && folder(p.folder)],
       ['Tags', p.tags && tags(p.tags)]].filter(([, text]) => text);
-    return !rows.length ? null : html`<dl class="mq-import-preview">${rows.map(([label, text]) => html`<dt>${label}</dt><dd>${text}</dd>`)}</dl>`;
+    return !rows.length ? null : html`<dl class="mq-import-preview">${rows.map(([label, text]) => html`<dt>${label}</dt><dd>${text}${label === 'Length' ? measure(e.seq, p.runtime?.sourceId) : ''}</dd>`)}</dl>`;
   };
 })();

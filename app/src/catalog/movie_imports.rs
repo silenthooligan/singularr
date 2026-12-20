@@ -90,6 +90,11 @@ pub fn configured(saved: &crate::settings::Settings) -> Option<Rules> {
     Rules::new(settings).ok()
 }
 
+/// Bind the preview to the recorded catalog facts without adding a folder to the Journal.
+pub(crate) fn source_id(folder: &str, name: &str, size: i64, title: i64, file: i64) -> String {
+    super::ingest::hash_json(&(folder, name, size, title, file))
+}
+
 /// Compare only facts already on this sync. Keep the manager's clock separate
 /// from a measured duration. A parsed name can supply positive matches, but an
 /// incomplete record cannot justify removing tags.
@@ -181,6 +186,7 @@ pub(crate) fn preview(
             DurationMs::Measured(ms) | DurationMs::Reported(ms) => ms,
         });
         result["runtime"] = json!({
+            "sourceId": title.path.as_deref().map(|folder| source_id(folder, &file.relative_path, file.size_bytes, title.engine_title_id, file.engine_file_id)),
             "outcome": outcome, "movieMinutes": minutes, "reportedMs": ms,
             "minimumMinutes": rules.minimum_minutes(), "shortPercent": rules.short_percent(),
         });

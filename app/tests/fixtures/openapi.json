@@ -4696,6 +4696,75 @@
         }
       }
     },
+    "/api/v1/journal/{id}/movie-duration": {
+      "get": {
+        "tags": [
+          "journal"
+        ],
+        "summary": "Measure the currently mounted file for a recorded movie import preview.",
+        "description": "**Grant:** the owner's alone. Only the owner may measure a movie file.",
+        "operationId": "movie_duration",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Journal sequence number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MovieDuration"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/keys": {
       "get": {
         "tags": [
@@ -30839,6 +30908,19 @@
             "propertyNames": {
               "type": "string"
             }
+          }
+        }
+      },
+      "MovieDuration": {
+        "type": "object",
+        "required": [
+          "measuredMs"
+        ],
+        "properties": {
+          "measuredMs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           }
         }
       },

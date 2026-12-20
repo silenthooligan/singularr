@@ -2025,6 +2025,237 @@ async fn movie_previews_only_travel_with_new_and_replaced_files_after_the_first_
     t.drop_db().await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn measured_import_length_requires_the_recorded_copy_and_the_owner() {
+    use super::native_import::{template, video};
+    use serde_json::json;
+    use singularr::catalog::movie_imports;
+    use singularr::engines::FormatBook;
+    use singularr::settings::INSTANCE;
+    if template().is_none() {
+        return;
+    }
+    let Some(t) = TestDb::new("measured_import").await else {
+        return;
+    };
+    let root = Folder::new("duration");
+    let path = root.0.join("Film/Selected.mkv");
+    video(&path);
+    let mut movies: serde_json::Value =
+        serde_json::from_str(&fixture("radarr_movie.json")).unwrap();
+    movies[0]["path"] = json!(path.parent().unwrap());
+    movies[0]["runtime"] = json!(100);
+    movies[0]["movieFile"]["mediaInfo"] = json!({"runTime":"00:40:00"});
+    movies[0]["movieFile"]["relativePath"] = json!("Selected.mkv");
+    movies[0]["movieFile"]["size"] = json!(path.metadata().unwrap().len());
+    let recorded = Recorded::new();
+    record_radarr(
+        &recorded,
+        RADARR,
+        &movies.to_string(),
+        &fixture("radarr_moviefile.json"),
+    );
+    let out = outbound(recorded.clone());
+    let engine: Arc<dyn LibraryEngine> = Arc::new(Radarr::new(arr(
+        "radarr",
+        ArrKind::Radarr,
+        "radarr",
+        RADARR,
+        &out,
+    )));
+    let engines = Arc::new(EngineSet::new(
+        vec![engine.clone()],
+        None,
+        slots(&[("radarr", "radarr", Some("radarr"))]),
+    ));
+    let journal = Journal::new();
+    let deps = deps(
+        &t.pool,
+        &journal,
+        engines,
+        &Arc::new(ActivePolicy::builtin()),
+    );
+    deps.settings
+        .remember(INSTANCE, movie_imports::RUNTIME, json!(true));
+    lifecycle_sync::titles_pass_since(
+        &deps,
+        &engine,
+        false,
+        &FormatBook::default(),
+        Some(chrono::Utc::now()),
+    )
+    .await
+    .unwrap();
+    let events = core_store::events_after(&t.pool, 0, 100).await.unwrap();
+    let preview = events
+        .iter()
+        .find(|e| e.kind == "copy_added" && e.body["movieImport"]["runtime"]["movieMinutes"] == 100)
+        .unwrap();
+    assert_eq!(preview.body["relative_path"], "Selected.mkv");
+    assert_eq!(
+        preview.body["movieImport"]["runtime"]["reportedMs"],
+        2_400_000
+    );
+    let st = state_with(&t.pool, journal, &[("SINGULARR_MOVIE_ROOTS", &root.root())]);
+    let (key, _) = granted(&st, "Read", vec![Grant::only(Area::Library, &[])]).await;
+    let app = routes::router(st);
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let uri = format!("/api/v1/journal/{}/movie-duration", preview.id);
+    let read = || call(&app, "GET", &uri, &owner, None);
+    let last = core_store::latest_event_id(&t.pool).await.unwrap();
+    let (status, _, answer) = read().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer, json!({"measuredMs":1000}));
+    assert_eq!(
+        call(&app, "GET", &uri, &[("authorization", key.as_str())], None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            "/api/v1/journal/-1/movie-duration",
+            &owner,
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let moved = path.with_extension("saved");
+    std::fs::rename(&path, &moved).unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    std::os::unix::fs::symlink(&moved, &path).unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&moved, &path).unwrap();
+    let copy = preview.body["copy_id"].as_i64().unwrap();
+    let initial: String = sqlx::query_scalar("SELECT facts_hash FROM copies WHERE id=$1")
+        .bind(copy)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    // Tags and profile context can change the assessment without a new file.
+    sqlx::query("UPDATE copies SET facts_hash=repeat('f',64) WHERE id=$1")
+        .bind(copy)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let refreshed = read().await.0;
+    sqlx::query("UPDATE copies SET facts_hash=$2 WHERE id=$1")
+        .bind(copy)
+        .bind(initial)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO libraries (id, name) VALUES ('other-video', 'Second shelf')")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE title_engines SET library_id='other-video' WHERE title_id=(SELECT title_id FROM copies WHERE id=$1)")
+        .bind(copy).execute(&t.pool).await.unwrap();
+    let reassigned = read().await.0;
+    sqlx::query("UPDATE title_engines SET library_id=(SELECT library_id FROM copies WHERE id=$1) WHERE title_id=(SELECT title_id FROM copies WHERE id=$1)")
+        .bind(copy).execute(&t.pool).await.unwrap();
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes+1 WHERE id=$1")
+        .bind(copy)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes-1 WHERE id=$1")
+        .bind(copy)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await.0, StatusCode::OK);
+    video(&root.0.join("Other/Selected.mkv"));
+    sqlx::query(
+        "UPDATE title_engines SET path=$1 WHERE title_id=(SELECT title_id FROM copies WHERE id=$2)",
+    )
+    .bind(root.0.join("Other").to_str().unwrap())
+    .bind(copy)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    assert_eq!(core_store::latest_event_id(&t.pool).await.unwrap(), last);
+    assert!(recorded.methods_seen().iter().all(|m| *m == Method::Get));
+
+    // A new sync can replace the file in the same catalog slot. Only the new
+    // preview may measure it.
+    let next_file = root.0.join("Film/Updated.mkv");
+    // A long audio track must not extend a one-second picture.
+    assert!(
+        std::process::Command::new(singularr_platform::media::FFMPEG)
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(template().unwrap())
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1000:sample_rate=48000:duration=40",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "flac"
+            ])
+            .arg(&next_file)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut updated: serde_json::Value =
+        serde_json::from_str(&fixture("radarr_movie_upgraded.json")).unwrap();
+    updated[0]["path"] = movies[0]["path"].clone();
+    updated[0]["runtime"] = json!(100);
+    updated[0]["movieFile"]["relativePath"] = json!("Updated.mkv");
+    updated[0]["movieFile"]["size"] = json!(next_file.metadata().unwrap().len());
+    let upgraded = Recorded::new();
+    record_radarr(
+        &upgraded,
+        RADARR,
+        &updated.to_string(),
+        &fixture("radarr_moviefile_upgraded.json"),
+    );
+    let out = outbound(upgraded.clone());
+    let next: Arc<dyn LibraryEngine> = Arc::new(Radarr::new(arr(
+        "radarr",
+        ArrKind::Radarr,
+        "radarr",
+        RADARR,
+        &out,
+    )));
+    lifecycle_sync::titles_pass_since(
+        &deps,
+        &next,
+        false,
+        &FormatBook::default(),
+        Some(chrono::Utc::now()),
+    )
+    .await
+    .unwrap();
+    let events = core_store::events_after(&t.pool, last, 100).await.unwrap();
+    let replacement = events.iter().find(|e| e.kind == "copy_replaced").unwrap();
+    let latest = format!("/api/v1/journal/{}/movie-duration", replacement.id);
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    let (status, _, result) = call(&app, "GET", &latest, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        (result, refreshed, reassigned),
+        (answer, StatusCode::OK, StatusCode::NOT_FOUND)
+    );
+    assert!(upgraded.methods_seen().iter().all(|m| *m == Method::Get));
+    t.drop_db().await;
+}
+
 /// Permission to act on the owner's other requests must never arm an import preview.
 #[tokio::test]
 async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {

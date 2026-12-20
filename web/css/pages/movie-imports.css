@@ -10,6 +10,13 @@
   }
   .mq-import-preview dt { font-weight: 550; color: var(--text-2); }
   .mq-import-preview dd { margin: 0; overflow-wrap: anywhere; }
+  .mq-import-check {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    margin-block-start: 6px;
+  }
   #more-imports { grid-column: 1 / -1; }
   #more-imports .mq-panel-head { justify-content: space-between; }
   #more-imports [data-import-previews] > p { margin: 0 0 12px; }
