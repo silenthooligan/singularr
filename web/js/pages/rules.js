@@ -143,6 +143,27 @@
       }
 
       /* ============================================================ More */
+      function importHistory(previews) {
+        if (!previews.length) return '';
+        const checks = [['Length', 'runtime'], ['Folder', 'folder'], ['Tags', 'tags']];
+        const dated = previews.map(([event]) => event)
+          .filter(e => typeof e.at === 'string' && Number.isFinite(Date.parse(e.at)))
+          .sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || b.seq - a.seq);
+        const when = e => html`<a href="${MQ.to('journal', null, { ev: e.id })}"><time datetime="${e.at}">${MQ.fmt.datetime(e.at)}</time></a>`;
+        return html`<details class="mq-import-history">
+          <summary>When did each check run?</summary>
+          <p>Only dated previews in these file changes count. They can span different settings and libraries. They cannot confirm a continuous week of checks.</p>
+          <table aria-label="Recorded movie import checks">
+            <thead><tr><th scope="col">Check</th><th scope="col">Previews</th><th scope="col">Oldest</th><th scope="col">Newest</th></tr></thead>
+            <tbody>${checks.map(([label, key]) => {
+              const items = dated.filter(e => e.body.movieImport[key]);
+              return html`<tr><th scope="row">${label}</th><td>${items.length}</td>
+                ${items.length > 1 ? html`<td>${when(items.at(-1))}</td><td>${when(items[0])}</td>` :
+                  html`<td colspan="2">${items.length ? when(items[0]) : 'No dated previews'}</td>`}</tr>`;
+            })}</tbody>
+          </table>
+        </details>`;
+      }
       function importsSection(pane) {
         if (!MQ.live || !matchMedia('(min-width: 721px)').matches) return;
         const host = $('#more-imports', pane);
@@ -156,8 +177,10 @@
             $('[data-retry-previews]', body).addEventListener('click', read);
             return;
           }
-          const recent = page.events.map(e => [e, MQ.moviePreview(e)]).filter(([, preview]) => preview).slice(0, 5);
+          const previews = page.events.map(e => [e, MQ.moviePreview(e)]).filter(([, preview]) => preview);
+          const recent = previews.slice(0, 5);
           body.innerHTML = String(html`<p class="muted">Up to 5 previews from the latest 100 file additions and replacements across all libraries. No changes sent to Radarr.</p>
+            ${importHistory(previews)}
             ${recent.length ? recent.map(([e, preview]) => html`<article>
               <h4><a href="${MQ.to('journal', null, { ev: e.id })}">${e.body.title || e.subject?.label || 'Movie import'}</a></h4>
               <small>${MQ.fmt.datetime(e.at)}</small>${preview}
