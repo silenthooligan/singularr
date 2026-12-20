@@ -845,6 +845,36 @@ pub async fn fail_intent(
         == 1)
 }
 
+/// Compare the original requester with the portal's current account selection.
+/// This is a preview at intake, never permission to dispatch a request later.
+pub(super) async fn connected_requester_matches(
+    conn: &mut PgConnection,
+    intent: &RequestIntent,
+) -> Result<bool, sqlx::Error> {
+    // Show intake already holds this viewer lock. Take it for movies too,
+    // then read admission in a fresh statement after any pending change.
+    if intent.kind != "show" {
+        sqlx::query(
+            "SELECT lock_request_viewer(plex_account_id) FROM request_intents WHERE id = $1",
+        )
+        .bind(intent.id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM request_intents i
+            JOIN request_viewer_access a USING (plex_account_id)
+            WHERE i.id = $1 AND i.site = 'plex' AND a.allowed
+              AND i.seerr_user_id = $2 AND a.seerr_user_id = i.seerr_user_id
+        )",
+    )
+    .bind(intent.id)
+    .bind(intent.seerr_user_id)
+    .fetch_one(conn)
+    .await
+}
+
 /// Settle a viewer's outstanding receipts for this show through the selected one. Both
 /// scheduled intake and an immediate owner approval take the same lock as portal inserts.
 pub(super) async fn pending_show_through(

@@ -34,6 +34,101 @@ async fn ask_show(face: &PgPool, cookie: &str, seasons: &[i32], episode: Option<
     rs::face_my_requests(face, cookie).await.unwrap()[0].id
 }
 
+#[tokio::test]
+async fn connected_preview_requires_the_same_allowed_requester_at_intake() {
+    let Some(t) = TestDb::new("connected_preview").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let changed = sign_viewer(&face, 1_000_007).await.unwrap();
+    let removed = sign_viewer(&face, 1_000_009).await.unwrap();
+    let blocked = sign_viewer(&face, 1_000_001).await.unwrap();
+    rs::insert_intent(
+        &face,
+        &changed,
+        &rs::IntentWrite {
+            kind: "movie",
+            tmdb_id: 603,
+            seasons: &[],
+            episode_number: None,
+            episode_tmdb_id: None,
+            episode_tvdb_id: None,
+            title: Some("Example movie"),
+            year: None,
+        },
+    )
+    .await
+    .unwrap();
+    let show = ask_show(&face, &removed, &[2], None).await;
+    let owner = ask_show(&face, &blocked, &[3], None).await;
+    sqlx::raw_sql(
+        "UPDATE seerr_users SET seerr_user_id=70 WHERE seerr_user_id=7;
+         DELETE FROM seerr_users WHERE seerr_user_id=9;",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    rs::set_portal_viewer(&t.pool, 1_000_001, "Owner", false)
+        .await
+        .unwrap();
+    let current = sign_viewer(&face, 1_000_007).await.unwrap();
+    let good = ask_show(&face, &current, &[4], None).await;
+
+    let journal = Journal::new();
+    for expected in [4, 0] {
+        assert_eq!(
+            singularr::requests::intents::process_new(&t.pool, &journal, &request_rules())
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let page = singularr::requests::intents::list(&t.pool, Some("shadow"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(page.total, 4);
+    for receipt in page.items {
+        let outcome = receipt.outcome.unwrap();
+        assert_eq!(outcome["sent"], false);
+        let events: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT body FROM events WHERE kind='request_intent_shadowed' AND subject_id=$1",
+        )
+        .bind(receipt.id.to_string())
+        .fetch_all(&t.pool)
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["would_send"], outcome["would_send"]);
+        if receipt.id == good {
+            assert_eq!(outcome["would_send"]["body"]["userId"], 70);
+            assert_eq!(
+                outcome["would_send"]["body"]["seasons"],
+                serde_json::json!([4])
+            );
+            continue;
+        }
+        let original = if receipt.id == show {
+            assert_eq!(receipt.seasons, vec![2]);
+            9
+        } else if receipt.id == owner {
+            assert_eq!(receipt.seasons, vec![3]);
+            1
+        } else {
+            assert_eq!(receipt.tmdb_id, 603);
+            7
+        };
+        assert_eq!(receipt.seerr_user_id, Some(original));
+        assert!(
+            outcome["would_send"].is_null(),
+            "stale requester {original}"
+        );
+        assert_eq!(outcome["hold"], "requester_changed");
+        assert_eq!(events[0]["hold"], outcome["hold"]);
+    }
+    drop_role(t, &role, face).await;
+}
+
 async fn saved_gate(pool: &PgPool, id: i64) -> serde_json::Value {
     sqlx::query_scalar("SELECT outcome -> 'gate' FROM request_intents WHERE id = $1")
         .bind(id)

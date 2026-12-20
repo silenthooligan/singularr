@@ -244,6 +244,15 @@ pub async fn process_one(
             Vec::new()
         };
         let mut outcome = shadow_outcome(&queued, rules, &others, held);
+        // Keep the receipt and season decision. Never substitute a newer account.
+        if !outcome["would_send"].is_null()
+            && !store::connected_requester_matches(tx.conn(), &queued).await?
+        {
+            outcome["would_send"] = Value::Null;
+            outcome["hold"] = json!("requester_changed");
+            outcome["note"] =
+                json!("Viewer access or the linked account changed. Nothing was sent.");
+        }
         // A request of a viewer set to automatic approval is marked to be approved at once: the
         // fulfillment, woken at the commit, reads the title's record (TMDB may take seconds, so
         // never in this transaction) and approves it under the rules' outcome, as the owner's
@@ -290,6 +299,7 @@ async fn record_outcome(
                 "episode_number": intent.episode_number,
                 "gate": outcome["gate"]["result"],
                 "would_send": outcome["would_send"],
+                "hold": outcome["hold"],
             }),
         ))
         .await?;
