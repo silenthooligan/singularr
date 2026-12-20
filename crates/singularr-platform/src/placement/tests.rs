@@ -591,13 +591,51 @@ fn served(roots: &WriterRoots) -> (Library, PathBuf) {
     let socket = dir.join("writer.sock");
     let (path, serving) = (socket.clone(), roots.clone());
     std::thread::spawn(move || super::socket::serve(&path, serving));
-    for _ in 0..150 {
-        if socket.exists() {
-            break;
+    let ipc = Library(dir);
+    wait_for_worker(std::time::Duration::from_secs(3), || {
+        super::socket::ping(&socket)
+    })
+    .expect("placement worker did not answer its startup ping");
+    (ipc, socket)
+}
+
+// The socket path may appear before the worker is listening.
+fn wait_for_worker(
+    timeout: std::time::Duration,
+    mut ping: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    use io::ErrorKind::{ConnectionRefused, NotFound};
+    let start = std::time::Instant::now();
+    loop {
+        match ping() {
+            Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => {
+                let delay = std::time::Duration::from_millis(20);
+                if timeout.saturating_sub(start.elapsed()) <= delay {
+                    return Err(e);
+                }
+                std::thread::sleep(delay);
+            }
+            result => return result,
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    (Library(dir), socket)
+}
+
+#[test]
+fn startup_waits_for_an_answer_even_after_the_socket_appears() {
+    use io::ErrorKind::{ConnectionRefused, NotFound, PermissionDenied};
+    use std::time::Duration;
+
+    let mut replies = [Err(NotFound.into()), Err(ConnectionRefused.into()), Ok(())].into_iter();
+    wait_for_worker(Duration::from_secs(3), || replies.next().unwrap()).unwrap();
+    assert_eq!(replies.len(), 0);
+
+    let mut refused = [Err(ConnectionRefused.into())].into_iter();
+    let err = wait_for_worker(Duration::ZERO, || refused.next().unwrap()).unwrap_err();
+    assert_eq!(err.kind(), ConnectionRefused);
+
+    let mut denied = [Err(PermissionDenied.into())].into_iter();
+    let err = wait_for_worker(Duration::from_secs(3), || denied.next().unwrap()).unwrap_err();
+    assert_eq!(err.kind(), PermissionDenied);
 }
 
 /// One request line to the worker and its answer line.
