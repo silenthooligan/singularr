@@ -1166,6 +1166,117 @@ async fn a_slot_taken_between_the_check_and_the_link_is_never_written() {
     fx.db.drop_db().await;
 }
 
+/// Startup prunes retired integrations before the import pass reads its
+/// own access book. A socket is listed separately from remote clients.
+#[tokio::test]
+async fn restart_keeps_placement_only_while_the_worker_is_listed() {
+    use singularr::api::state::prune_unconfigured;
+
+    let Some(fx) = fixture_with(
+        "place_restart",
+        &[
+            ("SINGULARR_PLACEMENT_SOCKET", "/run/fixture/worker.sock"),
+            ("QBIT_URL", "http://downloads.example:8080"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let config = &fx.st.config;
+    let journal = &fx.st.journal;
+    assert!(!config.integrations.is_empty());
+    let fresh = || deps_of(&fx.st).access;
+    let initial = fresh();
+    initial.load(fx.pool()).await.unwrap();
+    assert!(!initial.allows("placement", "place"));
+
+    switch_on(&fx).await;
+    let kept = prune_unconfigured(fx.pool(), journal, config)
+        .await
+        .unwrap();
+    assert_eq!(kept.access, 0, "{kept:?}");
+    let restarted = fresh();
+    restarted.load(fx.pool()).await.unwrap();
+    assert!(restarted.allows("placement", "place"));
+
+    let mut without = config.clone();
+    without.placement_socket = None;
+    let removed = prune_unconfigured(fx.pool(), journal, &without)
+        .await
+        .unwrap();
+    assert_eq!(removed.access, 1, "{removed:?}");
+    // Listing the worker again must not restore the old grant.
+    let returned = fresh();
+    returned.load(fx.pool()).await.unwrap();
+    assert!(!returned.allows("placement", "place"));
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_remote_client_named_placement_cannot_share_the_workers_permission() {
+    use singularr::api::state::prune_unconfigured;
+    use singularr::engines::store;
+
+    let Some(fx) = fixture_with(
+        "place_shared_id",
+        &[
+            ("SINGULARR_PLACEMENT_SOCKET", "/run/fixture/worker.sock"),
+            ("QBIT_URL", "http://downloads.example:8080"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let journal = &fx.st.journal;
+    switch_on(&fx).await;
+    // A remote connector can use this ID in the instance file. Its own
+    // grant stays while it is listed, even if the socket is also configured.
+    let mut remote = fx.st.config.clone();
+    remote
+        .integrations
+        .iter_mut()
+        .find(|i| i.id == "qbittorrent")
+        .unwrap()
+        .id = "placement".to_string();
+    let mut conn = fx.pool().acquire().await.unwrap();
+    store::save_access(&mut conn, "placement", "grab", "act", "user:owner")
+        .await
+        .unwrap();
+    drop(conn);
+    let removed = prune_unconfigured(fx.pool(), journal, &remote)
+        .await
+        .unwrap();
+    assert_eq!(removed.access, 1);
+    let saved = store::saved_access(fx.pool()).await.unwrap();
+    assert_eq!(
+        saved,
+        vec![(
+            "placement".to_string(),
+            "grab".to_string(),
+            "act".to_string()
+        )]
+    );
+
+    // A legacy all-actions row predates the worker. It must never be
+    // expanded into permission to place files when the worker returns.
+    let mut conn = fx.pool().acquire().await.unwrap();
+    store::save_access(&mut conn, "placement", "*", "act", "user:owner")
+        .await
+        .unwrap();
+    drop(conn);
+    let clean = prune_unconfigured(fx.pool(), journal, &fx.st.config)
+        .await
+        .unwrap();
+    assert_eq!(clean.access, 2);
+    let returned = deps_of(&fx.st).access;
+    returned.load(fx.pool()).await.unwrap();
+    assert!(!returned.allows("placement", "place"));
+    assert!(store::saved_access(fx.pool()).await.unwrap().is_empty());
+    fx.db.drop_db().await;
+}
+
 #[tokio::test]
 async fn switching_place_on_is_the_owner_s_alone() {
     let Some((fx, _top, _worker)) = with_worker("place_switch").await else {

@@ -327,7 +327,24 @@ pub async fn prune_unconfigured(
     let (requests, accounts) = crate::requests::store::prune_sites(tx.conn(), site).await?;
     (report.requests, report.accounts) = (requests, accounts.len() as u64);
     report.engine_state = crate::engines::store::prune(tx.conn(), &keep).await?;
-    report.access = crate::engines::store::prune_access(tx.conn(), &keep).await?;
+    // Placement has a permission but no catalog rows or downloads. A remote
+    // connector may use the same ID. Never transfer its legacy all-actions
+    // grant to the worker, or carry a worker grant through that connector.
+    let mut access_ids = keep;
+    let worker = crate::engines::access::placement(config);
+    if let Some(entry) = &worker {
+        access_ids.push(entry.id.clone());
+    }
+    report.access = crate::engines::store::prune_access(tx.conn(), &access_ids).await?;
+    report.access += sqlx::query(
+        "DELETE FROM integration_access WHERE integration = $1 AND (action = $2) <> $3",
+    )
+    .bind(crate::engines::access::PLACEMENT)
+    .bind(crate::engines::access::PLACE)
+    .bind(worker.is_some())
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
     if !report.is_empty() {
         let mut events = vec![event(
             "integrations_pruned",
