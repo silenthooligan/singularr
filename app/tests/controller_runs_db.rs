@@ -531,6 +531,10 @@ struct Place {
 
 impl Place {
     fn new(test: &str) -> Place {
+        Self::with_storage(test, false)
+    }
+
+    fn with_storage(test: &str, second: bool) -> Place {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -547,10 +551,16 @@ impl Place {
         let ipc = top.join("ipc");
         std::fs::create_dir(&ipc).unwrap();
         let roots = top.join("roots.json");
-        let selected = json!({
-            "libraries": [top.join("media/movies"), top.join("media/shows")],
-            "staging": [top.join("media/hush/queue")],
-        });
+        let mut libraries = vec![top.join("media/movies"), top.join("media/shows")];
+        let mut staging = vec![top.join("media/hush/queue")];
+        if second {
+            for dir in ["other/movies", "other/queue"] {
+                std::fs::create_dir_all(top.join(dir)).unwrap();
+            }
+            libraries.push(top.join("other/movies"));
+            staging.push(top.join("other/queue"));
+        }
+        let selected = json!({"libraries":libraries,"staging":staging});
         std::fs::write(&roots, selected.to_string()).unwrap();
         let socket = ipc.join("writer.sock");
         let mut worker = std::process::Command::new(env!("CARGO_BIN_EXE_singularrd"))
@@ -2251,12 +2261,32 @@ async fn ruled(name: &str) -> Option<Ruled> {
 
 async fn ruled_sources(name: &str, second: bool) -> Option<Ruled> {
     let t = TestDb::new(name).await?;
-    let place = Place::new(name);
+    let place = Place::with_storage(name, second);
     if !make_movie(&place.source()) {
         t.drop_db().await;
         return None;
     }
     write_flows(&place);
+    if second {
+        use std::io::Write;
+        let queue = place.at("other/queue");
+        let cache = place.at("other/cache");
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(place.at("flows/_controller.toml"))
+            .unwrap();
+        writeln!(
+            config,
+            r#"
+[[root]]
+id = "second"
+path = "{queue}"
+cache = "{cache}""#
+        )
+        .unwrap();
+    }
     catalog(&t.pool, &place).await;
     let fake = Arc::new(FakeTdarr::default());
     let size = std::fs::metadata(place.source()).unwrap().len();
@@ -2308,10 +2338,24 @@ impl Ruled {
     /// A second record of the movie under the same file name, in another library and folder:
     /// Radarr's movie 124 and its file 457. Its whole path.
     async fn second_copy(&self) -> String {
-        let folder = self.place.at("media/movies/Film (2001) Other");
+        let second = self.st.config.integration("radarr-other").is_some();
+        let folder = self.place.at(if second {
+            "other/movies/Film (2001) Other"
+        } else {
+            "media/movies/Film (2001) Other"
+        });
         std::fs::create_dir_all(&folder).unwrap();
         let path = format!("{folder}/{NAME}");
-        std::fs::copy(self.place.source(), &path).unwrap();
+        if second {
+            // A wrong source with the same file name must fail the byte check.
+            assert!(make_movie_with_picture(
+                &path,
+                "testsrc2=size=384x216:rate=25:duration=1"
+            ));
+        } else {
+            std::fs::copy(self.place.source(), &path).unwrap();
+        }
+        let size = std::fs::metadata(&path).unwrap().len();
         let pool = &self.t.pool;
         sqlx::query("INSERT INTO libraries (id, name) VALUES ('radarr-other', 'Other movies')")
             .execute(pool)
@@ -2329,13 +2373,13 @@ impl Ruled {
             "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
                                  relative_path, release_name, name_source, parsed, held, size_bytes)
              SELECT title_id, 'radarr-other', 'radarr', 124, 457, relative_path, release_name,
-                    name_source, parsed, held, size_bytes
+                    name_source, parsed, held, $1
              FROM copies WHERE engine_file_id = 456",
         )
+        .bind(size as i64)
         .execute(pool)
         .await
         .unwrap();
-        let size = std::fs::metadata(&path).unwrap().len();
         let mut record = source_record(&path, size);
         record["id"] = json!(457);
         self.fake
@@ -2582,7 +2626,49 @@ async fn selected_copy_keeps_the_second_manager_through_options_plan_and_run() {
         .unwrap()
         .unwrap();
     assert_eq!(run.source_path.as_deref(), Some(other.as_str()));
-    assert_eq!(queued().await.unwrap(), vec![other]);
+    assert_eq!(queued().await.unwrap(), vec![other.clone()]);
+    let deps = RunsDeps {
+        pool: r.st.pool.clone(),
+        journal: r.st.journal.clone(),
+        engines: r.st.engines.clone(),
+        settings: r.st.settings.clone(),
+        flows: Some(r.place.at("flows")),
+        sync: true,
+    };
+    let tdarr = r.st.engines.processor("tdarr").unwrap().clone();
+    let done = runs::pass(&deps, &tdarr).await.unwrap();
+    assert_eq!((done.staged, done.handed), (1, 1));
+    let run = store::one(pool, started["run"]["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let queue = r.place.at("other/queue");
+    let folder = run.run_folder.unwrap();
+    assert!(
+        folder.starts_with(&format!("{queue}/convert-hevc/")),
+        "{folder}"
+    );
+    assert!(std::fs::read_dir(r.place.queue()).unwrap().next().is_none());
+    let staged = run.queue_path.unwrap();
+    assert_eq!(staged, format!("{folder}/{NAME}"));
+    assert_ne!(
+        std::fs::read(&staged).unwrap(),
+        std::fs::read(r.place.source()).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(&staged).unwrap(),
+        std::fs::read(&other).unwrap()
+    );
+    let doc: Value =
+        serde_json::from_slice(&std::fs::read(format!("{folder}/run.json")).unwrap()).unwrap();
+    assert_eq!(doc["source"]["path"], other);
+    assert_eq!(doc["source"]["root"], "second");
+    assert_eq!(doc["manager"]["integration"], "radarr-other");
+    assert_eq!(doc["manager"]["movie"], 124);
+    assert_eq!(doc["manager"]["file"], 457);
+    let waiting = wait_for(pool, &run.id, "waiting").await;
+    assert!(waiting.handed_at.is_some());
+    assert_eq!(r.fake.paths("scan"), std::slice::from_ref(&staged));
     r.done().await;
 }
 
