@@ -12,6 +12,8 @@ pub mod service;
 #[cfg(feature = "ssr")]
 pub mod store;
 #[cfg(feature = "ssr")]
+pub mod thumbhash;
+#[cfg(feature = "ssr")]
 pub mod tmdb;
 #[cfg(feature = "ssr")]
 pub mod tvdb;
