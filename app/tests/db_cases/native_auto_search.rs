@@ -1462,6 +1462,9 @@ async fn a_season_episode_that_fails_is_reported_and_the_rest_go_on() {
         json!({"library": "series", "revision": 1, "season": 1}),
     )
     .await;
+    // The season ends when its decisions are in. The second episode's
+    // send can still be queued when the answer reaches us.
+    acts_rest(pool).await;
     running.stop().await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["state"], "done", "{answer}");
@@ -2015,6 +2018,8 @@ async fn a_press_answers_with_its_run_and_its_caller_follows_it() {
         "{now}"
     );
     let ended = follow(&fx.app, &OWNER, "show-1396", run).await;
+    // Count the season's sends only after the worker has delivered them.
+    acts_rest(&fx.t.pool).await;
     running.stop().await;
     assert_eq!(ended["state"], "done", "{ended}");
     assert_eq!(ended["searches"].as_array().unwrap().len(), 2, "{ended}");
