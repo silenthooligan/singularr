@@ -1153,7 +1153,16 @@
         paint(); return;
       }
       if (el.closest('[data-clear]')) { picked.clear(); wholeSeasons.clear(); paint(); return; }
-      if (el.closest('[data-reqsel]')) { MQ.request.open(t, { wholeSeasons: [...wholeSeasons], preset: presetOf(picked.keys()) }); return; }
+      if (el.closest('[data-reqsel]')) {
+        const preset = presetOf(picked.keys());
+        // The table selects held rows too. Match the season Request button
+        // without changing an individual episode selection.
+        for (const s of seasons) {
+          if (wholeSeasons.has(s.number)) preset[s.number] = s.eps.filter(askable).map(x => x.number);
+        }
+        MQ.request.open(t, { wholeSeasons: [...wholeSeasons], preset });
+        return;
+      }
       /* Native automatic search of an episode, or of a season's wanted episodes: aired, no file in the library. */
       const auto = el.closest('[data-native-auto]');
       if (auto) {

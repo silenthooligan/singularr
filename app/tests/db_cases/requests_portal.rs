@@ -1080,6 +1080,12 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
     );
     let (_, _, before) = send("GET", "/show/876124", Some(&session), None).await;
     assert!(before.contains(r#"name="seasons" value="2""#));
+    let (status, _, preview) = send("GET", "/show/876124?season=2", Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(preview.contains("Review the selected season"));
+    assert!(preview.contains(r#"id="season-2" checked"#));
+    assert!(!preview.contains(r#"id="season-1" checked"#));
+    assert!(!preview.contains(r#"id="season-3" checked"#));
     sqlx::query(
         "INSERT INTO requests (site, seerr_id, kind, tmdb_id, is_4k, request_status, media_status,
                                status, requested_by, requested_by_id, requested_at,
@@ -1116,6 +1122,42 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
     .execute(&t.pool)
     .await
     .unwrap();
+    for query in [
+        "season=2",
+        "season=4",
+        "season=0",
+        "season=",
+        "season=no",
+        "season=1&season=2",
+        "season=1&episode=2",
+        "season=1&seasons=2",
+        "season=1&quality=4K",
+        "episode=2",
+        "quality=4K",
+        "season=01",
+    ] {
+        let (status, _, preview) = send(
+            "GET",
+            &format!("/show/876124?{query}"),
+            Some(&session),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            preview.contains("That season cannot be requested"),
+            "{query}"
+        );
+        assert!(!preview.contains(r#"id="season-1" checked"#), "{query}");
+    }
+    let (_, _, ready) = send("GET", "/show/876124?season=1", Some(&session), None).await;
+    assert!(ready.contains(r#"id="season-1" checked"#));
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM request_intents WHERE tmdb_id = 876124")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 0);
     for form in ["seasons=2", ""] {
         let (status, _, confirmation) =
             send("POST", "/show/876124/request", Some(&session), Some(form)).await;

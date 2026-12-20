@@ -632,6 +632,21 @@ async fn title_page_with_selection(
             selected: selection.map(|numbers| numbers.contains(&s.number)),
         })
         .collect();
+    // A link from the workspace only proposes a season. Use the same
+    // availability rules as the form and leave confirmation to the viewer.
+    let message = message.or_else(|| {
+        selection.map(|_| {
+            if seasons.iter().any(|s| {
+                s.selected == Some(true)
+                    && s.number > 0
+                    && matches!(s.state, None | Some("partial"))
+            }) {
+                "Review the selected season before sending your request."
+            } else {
+                "That season cannot be requested. Nothing was sent."
+            }
+        })
+    });
     html_response(
         StatusCode::OK,
         html::title(
@@ -658,8 +673,27 @@ async fn show_page(
     State(state): State<FaceState>,
     headers: HeaderMap,
     Path(tmdb): Path<i64>,
+    Query(query): Query<Vec<(String, String)>>,
 ) -> Response {
-    title_page(&state, &headers, TitleKind::Show, tmdb, None).await
+    // Only a single season parameter can propose a whole HD season.
+    // An ambiguous link must also suppress the single-season default.
+    let season = match query.as_slice() {
+        [] => return title_page(&state, &headers, TitleKind::Show, tmdb, None).await,
+        [(key, value)] if key == "season" => value
+            .parse::<i32>()
+            .ok()
+            .filter(|n| *n > 0 && n.to_string() == *value),
+        _ => None,
+    };
+    title_page_with_selection(
+        &state,
+        &headers,
+        TitleKind::Show,
+        tmdb,
+        None,
+        Some(season.as_slice()),
+    )
+    .await
 }
 
 async fn season_metadata(
