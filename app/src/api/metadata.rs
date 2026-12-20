@@ -684,6 +684,7 @@ fn library_facts(
     });
     let counts = (!is_movie && engine.is_some()).then(|| show_counts(detail));
     LibraryFacts {
+        catalog_id: Some(detail.id),
         native_holdings: detail.native_holdings.clone(),
         manager: detail
             .engines

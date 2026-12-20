@@ -17608,6 +17608,75 @@
         }
       }
     },
+    "/api/v1/titles/{id}/rename-preview": {
+      "get": {
+        "tags": [
+          "policy"
+        ],
+        "summary": "Compare a single title's catalog filenames with its saved local rule or the detailed\npreset. Checks the first 2,000 physical files. A partial check cannot clear conflicts.",
+        "description": "**Grant:** none. The owner and every key may call it.",
+        "operationId": "preview",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "movie-{tmdb}, show-{tmdb} or title-{local id}",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rule source, checked count, partial flag and one row per file with basenames, ownership and collision status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/titles/{id}/search": {
       "post": {
         "tags": [
@@ -28717,6 +28786,14 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "catalogId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The local catalog title whose files and counts are shown, including TVDB matches."
           },
           "editions": {
             "type": [

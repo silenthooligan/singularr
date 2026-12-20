@@ -865,8 +865,62 @@ pub async fn held_files_of_title(
     title_id: i64,
     limit: i64,
 ) -> Result<Vec<HeldFile>, sqlx::Error> {
-    sqlx::query_as::<_, HeldFile>(
-        "SELECT c.id AS copy_id, c.title_id, t.title, t.year, t.kind, t.tmdb_id, t.tvdb_id,
+    Ok(title_file_inventory(pool, title_id, limit)
+        .await?
+        .into_iter()
+        .map(|row| row.file)
+        .collect())
+}
+
+/// A copy with the local facts needed to compare names inside one folder.
+/// Server files are held in the section of the Native library. Other copies
+/// are matched to their own manager's title, never by the filename alone.
+#[derive(Debug, sqlx::FromRow)]
+pub struct RenameFile {
+    #[sqlx(flatten)]
+    pub file: HeldFile,
+    pub library_id: String,
+    pub engine: String,
+    pub managed: bool,
+    pub native: bool,
+}
+
+/// A cataloged video in a movie folder that no manager tracks. Its name
+/// still occupies a slot even though we have no owner to rename it.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ScannedFile {
+    pub id: i64,
+    pub library_id: String,
+    pub engine: String,
+    pub path: String,
+    pub edition: Option<String>,
+}
+
+pub async fn scanned_files_of_title(
+    pool: &PgPool,
+    title_id: i64,
+    limit: i64,
+) -> Result<Vec<ScannedFile>, sqlx::Error> {
+    sqlx::query_as::<_, ScannedFile>(
+        "SELECT id, library_id, engine, path,
+                CASE WHEN edition_marked THEN edition_label END AS edition
+         FROM untracked_files WHERE title_id = $1 ORDER BY id LIMIT $2",
+    )
+    .bind(title_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn title_file_inventory(
+    pool: &PgPool,
+    title_id: i64,
+    limit: i64,
+) -> Result<Vec<RenameFile>, sqlx::Error> {
+    sqlx::query_as::<_, RenameFile>(
+        "SELECT c.library_id, c.engine, te.title_id IS NOT NULL AS managed,
+                (l.integration IS NOT DISTINCT FROM c.engine AND l.section_key IS NOT NULL) AS native,
+                c.id AS copy_id, c.title_id, t.title, t.year, t.kind, t.tmdb_id, t.tvdb_id,
                 t.imdb_id, c.season_number, c.episode_numbers, c.relative_path,
                 te.path AS folder, e.name AS episode_title, c.size_bytes,
                 c.edition_label, c.edition_marked, c.held, c.indexer_flags, c.media_info, c.languages,
@@ -874,8 +928,10 @@ pub async fn held_files_of_title(
                 c.arr_proper, c.arr_repack, c.arr_group, c.arr_edition, c.arr_custom_formats
          FROM copies c
          JOIN titles t ON t.id = c.title_id
+         LEFT JOIN libraries l ON l.id = c.library_id
          LEFT JOIN title_engines te
                 ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
+               AND te.title_id = c.title_id
          LEFT JOIN episodes e
                 ON e.title_id = c.title_id AND e.season_number = c.season_number
                AND e.episode_number = c.episode_numbers[1]

@@ -498,6 +498,9 @@ pub struct PlexLink {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryFacts {
+    /// The local catalog title whose files and counts are shown, including TVDB matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<i64>,
     /// Plex inventory observations by library and edition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_holdings: Vec<crate::catalog::model::NativeHolding>,

@@ -719,6 +719,87 @@
       <div class="mq-row">${MQ.act('Add edition', { sm: true, icon: 'plus', needs: 'manager', kind })}${MQ.act('Import manually', { sm: true, icon: 'folder', ghost: true, needs: 'manager', kind })}</div>`;
   }
 
+  const previewButton = hasFiles => MQ.live && hasFiles ? html`<button type="button" class="mq-btn mq-btn--sm" data-rename-preview>Preview names</button>` : '';
+
+  /* The server checks neighbors across the title before we filter, so selecting
+     a single file cannot hide a conflict. Keep one row per physical copy. */
+  function previewNames(t) {
+    const controller = new AbortController();
+    const { el } = MQ.dialog({
+      title: 'Preview file names', wide: true,
+      body: html`<div class="mq-rename" data-rename></div>`,
+      foot: html`<button type="button" class="mq-btn" data-close>Cancel</button>`,
+      onClose: () => controller.abort(),
+    });
+    const host = $('[data-rename]', el);
+    const fileKey = r => r.copyId == null ? `scan-${r.untrackedId}` : `file-${r.copyId}`;
+    const label = r => [r.edition, r.season == null ? '' : `Season ${r.season} · ${r.episodes.length === 1 ? 'Episode' : 'Episodes'} ${r.episodes.join(', ')}`, r.owner].filter(Boolean).join(' · ');
+    const row = r => html`<tr data-status="${r.status}">
+      <td><span>${label(r)}</span>${r.current}</td>
+      <td>${r.proposed || 'Unavailable'}</td>
+      <td>${r.status === 'changed' ? html`<button type="button" class="mq-btn mq-btn--sm" data-copy-name="${r.copyId}" aria-label="Copy proposed name for ${r.current}">Copy name</button>`
+        : html`${r.status === 'unchanged' ? '' : html`<strong>${r.status === 'conflict' ? 'Conflict' : 'Skipped'}</strong>`}${r.reason}`}</td>
+    </tr>`;
+    const load = async () => {
+      host.innerHTML = '<p role="status">Checking file names...</p>';
+      const key = t.library?.catalogId ? `title-${t.library.catalogId}` : id;
+      const res = await MQ.send('GET', `/titles/${encodeURIComponent(key)}/rename-preview`, undefined, controller.signal);
+      if (controller.signal.aborted) return;
+      if (!res.ok || !Array.isArray(res.data?.items)) {
+        host.innerHTML = String(html`<p role="alert">${res.status === 404 ? 'Title not found in the library.' : 'Could not check file names.'}</p>
+          <button type="button" class="mq-btn" data-retry>Retry</button>`);
+        $('[data-retry]', host).onclick = load;
+        return;
+      }
+      const { items, checked, source, partial } = res.data;
+      if (!items.length) {
+        host.innerHTML = '<p role="status">No files recorded for this title.</p>';
+        return;
+      }
+      const seasons = [...new Set(items.map(r => r.season).filter(n => n != null))].sort((a, b) => a - b);
+      host.innerHTML = String(html`<p><b>${t.title}</b> · ${source === 'saved' ? 'Saved naming rule' : 'Detailed preset (no saved rule, manager settings excluded)'}</p>
+        <p>Checks names in this title's catalog only. No files or settings change.</p>
+        ${partial ? html`<p class="mq-rename-limit" role="alert">Only the first ${fmt.num(checked)} files were checked. Conflicts may be missing.</p>` : ''}
+        <div class="mq-rename-bar"><label>Show <select class="mq-select" data-scope>
+          <option value="all">All files (${fmt.num(checked)})</option>
+          ${seasons.map(n => html`<option value="season-${n}">Season ${n}</option>`)}
+          <optgroup label="Individual files">${items.map((r, i) => html`<option value="${fileKey(r)}">${i + 1}. ${r.current} (${label(r)})</option>`)}</optgroup>
+        </select></label>
+        <span data-range role="status"></span>
+        <button type="button" class="mq-btn mq-btn--sm" data-prev>Previous</button>
+        <button type="button" class="mq-btn mq-btn--sm" data-next>Next</button></div>
+        <div class="mq-rename-list" tabindex="0" role="region" aria-label="File names"><table><thead><tr><th>Current name</th><th>Proposed name</th><th>Result</th></tr></thead><tbody></tbody></table></div>`);
+      const select = $('[data-scope]', host);
+      const prev = $('[data-prev]', host);
+      const next = $('[data-next]', host);
+      const size = 50;
+      let start = 0;
+      const draw = offset => {
+        const scope = select.value;
+        const rows = items.filter(r => scope === 'all' || scope === fileKey(r) || scope === `season-${r.season}`);
+        start = offset;
+        $('.mq-rename-list', host).scrollTop = 0;
+        const page = rows.slice(start, start + size);
+        $('tbody', host).innerHTML = String(html`${page.map(row)}`);
+        $('[data-range]', host).textContent = `${fmt.num(start + 1)} to ${fmt.num(start + page.length)} of ${fmt.num(rows.length)} · ${fmt.num(checked)} checked`;
+        prev.hidden = next.hidden = rows.length <= size;
+        prev.disabled = !start;
+        next.disabled = start + size >= rows.length;
+      };
+      select.onchange = () => draw(0);
+      prev.onclick = () => draw(start - size);
+      next.onclick = () => draw(start + size);
+      $('tbody', host).onclick = e => {
+        const button = e.target.closest('[data-copy-name]');
+        if (!button) return;
+        const file = items.find(r => String(r.copyId) === button.dataset.copyName);
+        if (file?.status === 'changed') MQ.copy(file.proposed, 'File name');
+      };
+      draw(0);
+    };
+    load();
+  }
+
   function filesBand(t) {
     const lib = t.library;
     const rows = fileRows(t);
@@ -734,7 +815,7 @@
       ${otherRuns(t, real)}</div>
       ${MQ.live && lib.manager ? html`<div data-companions aria-live="polite"></div>` : ''}
       ${!real.length ? html`<button type="button" class="mq-file-details-btn" data-library-open>Library details</button>` : ''}`, {
-        count: real.length, tools: real.length > 1 && bytes ? html`<small class="mq-copy-total">${fileSize(bytes)} total</small>` : '',
+        count: real.length, tools: html`${real.length > 1 && bytes ? html`<small class="mq-copy-total">${fileSize(bytes)} total</small>` : ''}${previewButton(real.length)}`,
       });
   }
   function wireFiles(t, root) {
@@ -851,7 +932,7 @@
       <details class="mq-episode-inventory"${raw(opened ? ' open' : '')}><summary>Browse seasons and episodes${seasons ? html`<span>${MQ.plural(seasons, 'season')}</span>` : ''}</summary>
         <div id="seasons"></div>${folderLine(lib, true)}
         ${tracked ? MQ.kv([['Quality profile', lib.profile], ['Monitored', lib.monitored == null || monitors(t) ? '' : lib.monitored ? 'Yes' : 'No'],
-          ['Added', fmt.date(lib.added)], ['Plays', lib.plays ? fmt.num(lib.plays.count) : '']]) : ''}</details>`);
+          ['Added', fmt.date(lib.added)], ['Plays', lib.plays ? fmt.num(lib.plays.count) : '']]) : ''}</details>`, { tools: previewButton(lib && (counts.have || lib.have || t.seasons?.some(s => s.have || s.inLibrary?.length))) });
   }
   function wireSeasons(t, root) {
     const host = $('#seasons', root); if (!host) return;
@@ -1319,6 +1400,7 @@
         ${show ? seasonsBand(t) : filesBand(t)}${overviewBand(t)}${castBand(t)}${crewBand(t)}${videosBand(t)}${relatedBand(t)}${historyBand(t)}`);
       if (t.processing && MQ.proc) MQ.proc.summary();
       show ? wireSeasons(t, root) : wireFiles(t, root);
+      $('[data-rename-preview]', root)?.addEventListener('click', () => previewNames(t));
       wireMonitoring(t, root);
       wireFailed(t, root);
       wireHistory(t, root);
