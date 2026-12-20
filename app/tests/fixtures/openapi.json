@@ -2980,6 +2980,75 @@
         }
       }
     },
+    "/api/v1/home-movies/{id}/facts": {
+      "get": {
+        "tags": [
+          "home_movies"
+        ],
+        "summary": "Read the current file's media tracks for the owner, without changing the recording.",
+        "description": "**Grant:** the owner's alone. Only the owner may read recording media details.",
+        "operationId": "video_facts",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Recording id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VideoFacts"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/imports": {
       "get": {
         "tags": [
@@ -45002,6 +45071,52 @@
             ],
             "format": "double",
             "description": "Minutes from the start, when set."
+          }
+        }
+      },
+      "VideoFacts": {
+        "type": "object",
+        "required": [
+          "audioTracks",
+          "subtitleTracks"
+        ],
+        "properties": {
+          "audioTracks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "codec": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "durationSeconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "height": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "subtitleTracks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "width": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
           }
         }
       },

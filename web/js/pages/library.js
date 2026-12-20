@@ -37,8 +37,22 @@
     if (t) r.notes = t.notes || '';
     return r;
   }
+  function details(r, facts) {
+    const seconds = facts?.durationSeconds;
+    const length = !seconds ? fmt.dur(r.duration) : seconds < 60 ? `${Math.max(1, Math.round(seconds))} s` : fmt.dur(seconds / 60);
+    const picture = facts?.width && facts.height ? `${facts.width} × ${facts.height}` : res(r);
+    return MQ.kv([
+      ['Date', when(r)], ['Length', length], ['Size', fmt.size(r.size)],
+      ['Video', MQ.join([picture, facts?.codec || r.codec], ', ')],
+      facts && ['Tracks', MQ.join([MQ.plural(facts.audioTracks, 'audio track'), MQ.plural(facts.subtitleTracks, 'subtitle track')], ', ')],
+      ['File', html`<span class="mono" style="font-size:12px">${r.file || ''}</span>`], ['Added', fmt.date(r.added)],
+    ]);
+  }
+
   async function open(r) {
     await withNotes(r);
+    const canRead = MQ.live && MQ.caller?.kind === 'owner' && Number.isSafeInteger(r.tape) && r.tape > 0 && r.id === 'tape-' + r.tape;
+    const controller = new AbortController();
     const d = MQ.drawer({
       title: r.title, wide: true, label: r.title,
       sub: MQ.join([when(r), fmt.dur(r.duration), res(r)], raw(' · ')),
@@ -52,7 +66,11 @@
         ${r.sample?.length && !MQ.live ? html`<p class="faint lv-sample"><span class="mq-badge mq-badge--line">Sample</span> ${fmt.cap(r.sample.map(s => ({ events: 'chapters' }[s] || s)).join(', '))}</p>` : ''}
         ${r.notes ? html`<h4>Notes</h4><p class="lv-notes">${r.notes}</p>` : ''}
         <h4>Details</h4>
-        ${MQ.kv([['Date', when(r)], ['Length', fmt.dur(r.duration)], ['Size', fmt.size(r.size)], ['Video', MQ.join([res(r), r.codec], ', ')], ['File', html`<span class="mono" style="font-size:12px">${r.file || ''}</span>`], ['Added', fmt.date(r.added)]])}
+        <div data-recording-details>${details(r)}</div>
+        ${canRead ? html`<div class="mq-row mt-3">
+          <button type="button" class="mq-btn mq-btn--sm" data-read-details>Read media details</button>
+          <span class="muted" role="status" data-read-status></span>
+        </div>` : ''}
         <h4>Edit</h4>
         <form class="lv-form" id="lv-form" autocomplete="off">
           <div class="mq-field lv-wide"><label for="lv-title">Title</label><input class="mq-input" id="lv-title" value="${r.title}"></div>
@@ -63,7 +81,25 @@
           <div class="mq-field lv-wide"><label for="lv-notes">Notes</label><textarea class="mq-textarea" id="lv-notes">${r.notes || ''}</textarea></div>
         </form>`,
       foot: html`<button class="mq-btn mq-btn--primary" data-save${MQ.live ? '' : MQ.off()}>${icon('check', 'mq-icon--sm')}Save</button><button class="mq-btn mq-btn--ghost" data-reset>Discard</button><span class="mq-spacer"></span>${MQ.act('Play', { needs: 'server', icon: 'play' })}`,
-      onClose: () => { if (MQ.hash.get('rec') === r.id) MQ.hash.set({ rec: null }); MQ.table.unmark(); },
+      onClose: () => { controller.abort(); if (MQ.hash.get('rec') === r.id) MQ.hash.set({ rec: null }); MQ.table.unmark(); },
+    });
+    const read = $('[data-read-details]', d.el);
+    read?.addEventListener('click', async () => {
+      if (read.hasAttribute('aria-disabled')) return;
+      read.setAttribute('aria-disabled', 'true');
+      const status = $('[data-read-status]', d.el);
+      status.textContent = 'Reading media details…';
+      const result = await MQ.send('GET', '/home-movies/' + encodeURIComponent(r.tape) + '/facts', undefined, controller.signal, { cache: 'no-store' });
+      if (controller.signal.aborted || !read.isConnected || MQ.hash.get('rec') !== r.id) return;
+      read.removeAttribute('aria-disabled');
+      if (result.ok && result.data) {
+        $('[data-recording-details]', d.el).innerHTML = String(details(r, result.data));
+        status.textContent = 'Media details updated.';
+      } else {
+        $('[data-recording-details]', d.el).innerHTML = String(details(r));
+        status.textContent = result.status === 404 ? 'Recording changed or unavailable. Scan the library again.'
+          : result.status === 400 ? 'No readable video track was found.' : 'Could not read media details. Try again.';
+      }
     });
     const form = $('#lv-form', d.el);
     form.addEventListener('submit', e => e.preventDefault());

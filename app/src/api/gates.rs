@@ -543,6 +543,7 @@ pub const PLAIN: &[(&str, &str)] = &[
 /// Installation setup and API key administration are the owner's alone. Who the owners are is
 /// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
 pub const OWNER_ONLY: &[(&str, &str)] = &[
+    ("get", "/home-movies/{id}/facts"),
     ("get", "/requests/viewers"),
     ("put", "/requests/viewers/{plex_account_id}"),
     ("post", "/requests/removals"),
@@ -773,6 +774,11 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         return Ok(());
     }
     if OWNER_ONLY.contains(&(method, path)) {
+        if path == "/home-movies/{id}/facts" {
+            return caller.owner_only("Recording media details").map_err(|_| {
+                AppError::Forbidden("Only the owner may read recording media details.".to_owned())
+            });
+        }
         return caller.owner_only(if path.starts_with("/requests/intents/{id}/episode") {
             "Episode request fulfillment"
         } else if path.starts_with("/requests/intents/{id}/") {
@@ -855,6 +861,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path == "/integrations/plex/connection" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages Plex connection credentials."
             .to_owned();
+    }
+    if path == "/home-movies/{id}/facts" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Only the owner may read recording media details."
+            .to_string();
     }
     if path == "/setup" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner controls installation setup.".to_string();

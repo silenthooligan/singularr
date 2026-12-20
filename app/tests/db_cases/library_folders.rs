@@ -1948,3 +1948,127 @@ async fn a_section_page_finds_each_file_s_notes_by_its_path() {
     );
     t.drop_db().await;
 }
+
+/// Read only a current recording. Nothing from the media file is stored in its notes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn indexed_video_details_require_the_current_file_and_library() {
+    use super::native_import::{template, video};
+    if template().is_none() {
+        return;
+    }
+    let Some(t) = TestDb::new("video_read").await else {
+        return;
+    };
+    let root = Folder::new("read-video");
+    let path = root.0.join("Family/1986 - Holiday.mkv");
+    video(&path);
+    root.file("Family/Broken.mkv", 16);
+    let family = folder_library(
+        &t.pool,
+        "homevideo",
+        "Family",
+        &[&format!("{}/Family", root.root())],
+    )
+    .await;
+    let st = state_with(
+        &t.pool,
+        Journal::new(),
+        &[("SINGULARR_HOME_MOVIES_ROOT", &root.root())],
+    );
+    let jobs = start_jobs(&st).await;
+    let (key, _) = granted(&st, "Read", vec![Grant::only(Area::Library, &[])]).await;
+    let app = routes::router(st);
+    let (status, report) = post(&app, "/api/v1/home-movies/scan").await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    jobs.stop().await;
+    let id = |name: &'static str| {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM home_movies WHERE path=$1")
+            .bind(name)
+            .fetch_one(&t.pool)
+    };
+    let tape = id("1986 - Holiday.mkv").await.unwrap();
+    let uri = format!("/api/v1/home-movies/{tape}/facts");
+    let (status, _, facts) = call(&app, "GET", &uri, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{facts}");
+    assert_eq!(facts["width"], 320);
+    assert_eq!(facts["height"], 240);
+    assert_eq!(facts["codec"], "ffv1");
+    assert_eq!(facts["audioTracks"], 1);
+    assert_eq!(facts["subtitleTracks"], 0);
+    assert_eq!(facts["durationSeconds"], 1.0);
+    assert!(!facts.to_string().contains(&root.root()));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        std::fs::read(template().unwrap()).unwrap()
+    );
+    let as_key = [("authorization", key.as_str())];
+    let (status, _, denied) = call(&app, "GET", &uri, &as_key, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        denied["detail"],
+        "Only the owner may read recording media details."
+    );
+    assert_eq!(
+        call(&app, "GET", "/api/v1/home-movies/-1/facts", OWNER, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let invalid = format!(
+        "/api/v1/home-movies/{}/facts",
+        id("Broken.mkv").await.unwrap()
+    );
+    assert_eq!(
+        call(&app, "GET", &invalid, OWNER, None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let read = || call(&app, "GET", &uri, OWNER, None);
+    std::fs::rename(&path, path.with_extension("saved")).unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    std::os::unix::fs::symlink(path.with_extension("saved"), &path).unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(path.with_extension("saved"), &path).unwrap();
+    sqlx::query("UPDATE home_movies SET size_bytes=size_bytes+1 WHERE id=$1")
+        .bind(tape)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE home_movies SET size_bytes=size_bytes-1 WHERE id=$1")
+        .bind(tape)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let move_folder = |folder: &'static str| {
+        sqlx::query(
+            "UPDATE defined_libraries SET definition=jsonb_set(definition, '{destinations,0,root}', to_jsonb($1::text)), revision=revision+1 WHERE id=$2",
+        )
+        .bind(format!("{}/{folder}", root.root()))
+        .bind(&family)
+        .execute(&t.pool)
+    };
+    move_folder("Moved").await.unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    move_folder("Family").await.unwrap();
+    assert_eq!(read().await.0, StatusCode::OK);
+    sqlx::query("UPDATE home_movies SET modified_at=modified_at - interval '1 second' WHERE id=$1")
+        .bind(tape)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE home_movies SET modified_at=modified_at + interval '1 second' WHERE id=$1")
+        .bind(tape)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE defined_libraries SET archived=true, revision=revision+1 WHERE id=$1")
+        .bind(&family)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    t.drop_db().await;
+}

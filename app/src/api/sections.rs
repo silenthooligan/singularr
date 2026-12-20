@@ -15,6 +15,7 @@ use crate::core::model::{Page, ScanReport};
 use crate::core::schema::ProblemDoc;
 use crate::core::store as core_store;
 use crate::engines::service::statuses;
+use crate::homemovies::facts::{self, VideoFacts};
 use crate::homemovies::model::{InboxQuery, Tape, TapePage, TapePatch, TapeQuery};
 use crate::homemovies::service as homemovies;
 use crate::lifecycle::service as downloads;
@@ -180,6 +181,16 @@ async fn home_movie(State(state): State<AppState>, ApiPath(id): ApiPath<i64>) ->
     Ok(Json(homemovies::get(&state.pool, id).await?))
 }
 
+/// Read the current file's media tracks for the owner, without changing the recording.
+#[utoipa::path(get, path = "/api/v1/home-movies/{id}/facts", tag = "home_movies", params(("id" = i64, Path, description = "Recording id")),
+    responses((status = 200, body = VideoFacts), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc)))]
+async fn video_facts(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> ApiResult<VideoFacts> {
+    Ok(Json(facts::facts(&state.pool, &state.config, id).await?))
+}
+
 /// Annotate a tape: title, years, uncertain, chapters, people, places, private, notes. A
 /// field left out keeps its value, `null` goes back to what the file name says. Any patch, an
 /// empty one too, takes the tape out of the inbox. Writes only to
@@ -264,6 +275,7 @@ pub fn router() -> Router<AppState> {
         .route("/home-movies/inbox", get(home_movies_inbox))
         .route("/home-movies/scan", post(home_movies_scan))
         .route("/home-movies/{id}", get(home_movie).patch(home_movie_patch))
+        .route("/home-movies/{id}/facts", get(video_facts))
         .route("/summary", get(summary))
 }
 
@@ -271,7 +283,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(
     paths(
         request_intents, request_one, music_artists, music_albums, music_cover, music_scan,
-        home_movies_list, home_movies_inbox, home_movie,
+        home_movies_list, home_movies_inbox, home_movie, video_facts,
         home_movie_patch, home_movies_scan, summary
     ),
     tags(
@@ -306,6 +318,7 @@ mod tests {
             ("/api/v1/home-movies", "get"),
             ("/api/v1/home-movies/inbox", "get"),
             ("/api/v1/home-movies/{id}", "get"),
+            ("/api/v1/home-movies/{id}/facts", "get"),
             ("/api/v1/home-movies/{id}", "patch"),
             ("/api/v1/home-movies/scan", "post"),
             ("/api/v1/summary", "get"),

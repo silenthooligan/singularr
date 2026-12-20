@@ -3,6 +3,8 @@
 //! the owner's annotations, kept in Singularr's own tables, correct it. Nothing is written to a
 //! folder. No outside metadata is used and nothing about the recordings leaves the server.
 
+#[cfg(feature = "ssr")]
+pub mod facts;
 pub mod model;
 pub mod scan;
 
