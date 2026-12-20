@@ -1006,7 +1006,15 @@ impl MediaServer for Jellyfin {
             Dialect::Jellyfin => format!("/Sessions?ActiveWithinSeconds={ACTIVE_WITHIN}"),
             Dialect::Emby => "/Sessions".to_string(),
         };
-        Ok(records(&self.get("sessions", &path).await?)
+        let response = self.get("sessions", &path).await?;
+        if !response.is_array() && !response.get("Items").is_some_and(Value::is_array) {
+            return Err(EngineError::Decode {
+                engine: self.id.clone(),
+                what: "sessions",
+                message: "Expected a session list.".into(),
+            });
+        }
+        Ok(records(&response)
             .iter()
             .filter_map(session)
             .map(|s| ServerSession {

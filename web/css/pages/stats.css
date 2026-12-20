@@ -11,6 +11,20 @@
   .mq-drawer [data-s="s3"] { --st: var(--warn); }
   .mq-drawer [data-s="s4"] { --st: var(--mute); }
 
+  .st [data-reading] { color: var(--text-2); font-size: var(--fs-sm); margin-inline-end: 8px; }
+  .st-notice { margin-block-end: 12px; }
+  .st-current-table { table-layout: fixed; width: 100%; text-align: start; border-spacing: 0; font-size: var(--fs-md); }
+  .st-current-table th, .st-current-table td { padding: 12px 10px; overflow-wrap: anywhere; text-align: start; }
+  .st-current-table th { color: var(--text-2); font-size: var(--fs-sm); font-weight: 500; }
+  .st-current-table td { border-top: 1px solid var(--line); }
+  .st-current-table th:first-child { width: 27%; }
+  .st-current-table th:nth-child(4) { width: 18%; }
+  .st-current-table th:last-child, .st-current-table td:last-child { text-align: end; }
+  .st-current-table small { display: block; color: var(--text-2); font-size: var(--fs-sm); margin-block-start: 4px; }
+  .st-progress { display: flex; gap: 8px; align-items: center; font-variant-numeric: tabular-nums; }
+  .st-progress progress { flex: 1; min-width: 0; height: 8px; accent-color: var(--accent); }
+  .st-history-links { display: flex; align-items: center; gap: 20px; }
+  .st-history-links h3 { font-size: var(--fs-lg); }
   .st-tiles { margin-block-end: var(--s5); }
   .st-panel { margin-block-end: var(--s5); }
   .st-panel .mq-panel-body { padding: 14px 16px; }

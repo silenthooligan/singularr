@@ -13837,7 +13837,7 @@
         "tags": [
           "server"
         ],
-        "summary": "What is playing on the media servers: title, person, progress, how each stream is delivered\n(direct play, direct stream or transcode, with the file's and the stream's resolution and\nbitrate) and the bandwidth it takes. 502 when no server answers; a server that does not\nanswer while another does plays nothing as far as the answer knows.",
+        "summary": "What is playing on the media servers: title, person, progress, how each stream is delivered\n(direct play, direct stream or transcode, with the file's and the stream's resolution and\nbitrate) and the bandwidth it takes. Returns 502 when all servers fail.\nA partial answer identifies unavailable servers in sources.",
         "description": "**Grant:** `stats`, whole or narrowed.",
         "operationId": "sessions",
         "responses": {
@@ -40613,6 +40613,7 @@
         "type": "object",
         "description": "One thing playing on a media server.",
         "required": [
+          "server",
           "kind",
           "title",
           "decision",
@@ -40693,6 +40694,10 @@
             ],
             "format": "int32"
           },
+          "server": {
+            "type": "string",
+            "description": "The integration id used by Statistics and History."
+          },
           "show": {
             "type": [
               "string",
@@ -40755,9 +40760,26 @@
           }
         }
       },
+      "SessionSource": {
+        "type": "object",
+        "description": "Whether a configured media server answered this reading. A server can\nanswer successfully with no viewers.",
+        "required": [
+          "id",
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          }
+        }
+      },
       "Sessions": {
         "type": "object",
         "required": [
+          "sources",
           "configured",
           "sessions"
         ],
@@ -40772,6 +40794,12 @@
               "$ref": "#/components/schemas/Session"
             },
             "description": "What plays on every media server, server by server."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionSource"
+            }
           }
         }
       },

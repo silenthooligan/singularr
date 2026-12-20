@@ -412,6 +412,92 @@ fn session(state: &str, offset: i64) -> String {
 }
 
 #[tokio::test]
+async fn current_streams_history_starts_at_workspace_midnight() {
+    let Some(t) = TestDb::new("streams_history").await else {
+        return;
+    };
+    let app = app(&t.pool, &Journal::new(), &Recorded::new());
+    // Select a non-UTC zone well away from a day change while this test runs.
+    let zone = if (14..=15).contains(&chrono::Timelike::hour(&Utc::now())) {
+        "Pacific/Honolulu"
+    } else {
+        "Asia/Tokyo"
+    };
+    let (status, saved) = owner_send(
+        &app,
+        "PATCH",
+        "/api/v1/settings",
+        json!({"values":{"general.timeZone":zone}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    sqlx::query(
+        "INSERT INTO plays (server, kind, title, started_at)
+         SELECT 'plex', 'movie', 'Play ' || n,
+            (date_trunc('day', now() AT TIME ZONE $1) - n * interval '1 second') AT TIME ZONE $1
+         FROM unnest(ARRAY[0,1,518400,518401]) n",
+    )
+    .bind(zone)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    for (days, count) in [(1, 1), (7, 3)] {
+        let path = format!("/api/v1/stats/plays?server=plex&kind=movie&days={days}");
+        let history = owner_get(&app, &path).await;
+        assert_eq!(history["total"], count, "{history}");
+    }
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn live_sessions_distinguish_empty_partial_and_recovered_servers() {
+    let Some(t) = TestDb::new("live_sources").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let first = format!("{PLEX}/status/sessions");
+    let second = "http://10.0.0.31:32400";
+    let east = format!("{second}/status/sessions");
+    let none = r#"{"MediaContainer":{"size":0,"Metadata":[]}}"#;
+    recorded.answer(Method::Get, &first, 200, none);
+    recorded.answer(Method::Get, &east, 502, "unavailable");
+    let journal = Journal::new();
+    let app = app_with_servers(&t.pool, &journal, &recorded, Some(second)).0;
+    let path = "/api/v1/server/sessions";
+    let reading = owner_get(&app, path).await;
+    assert_eq!(reading["sessions"], json!([]));
+    assert_eq!(
+        reading["sources"],
+        json!([{"id":"plex","available":true},{"id":"east","available":false}])
+    );
+    for body in [
+        "{}",
+        r#"{"MediaContainer":{}}"#,
+        r#"{"MediaContainer":{"size":"1"}}"#,
+        r#"{"MediaContainer":{"size":1,"Metadata":[]}}"#,
+        r#"{"MediaContainer":{"size":"bad","Metadata":[]}}"#,
+    ] {
+        recorded.answer(Method::Get, &east, 200, body);
+        let malformed = owner_get(&app, path).await;
+        assert_eq!(malformed["sources"][1]["available"], false, "{body}");
+    }
+    recorded.answer(Method::Get, &east, 200, r#"{"MediaContainer":{"size":0}}"#);
+    let idle = owner_get(&app, path).await;
+    assert_eq!(idle["sources"][1]["available"], true);
+    assert_eq!(idle["sessions"], json!([]));
+    recorded.answer(Method::Get, &east, 200, &session("paused", 12));
+    let reading = owner_get(&app, path).await;
+    assert_eq!(reading["sources"][1]["available"], true);
+    assert_eq!(reading["sessions"][0]["server"], "east");
+    assert_eq!(reading["sessions"][0]["state"], "paused");
+    recorded.answer(Method::Get, &first, 502, "unavailable");
+    recorded.answer(Method::Get, &east, 502, "unavailable");
+    assert_eq!(get(&app, path, &[OWNER]).await.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(get(&app, path, &[]).await.0, StatusCode::UNAUTHORIZED);
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn live_sessions_share_delivery_but_only_the_owner_sees_a_retained_network() {
     let Some(t) = TestDb::new("plays_session_privacy").await else {
         return;
@@ -449,6 +535,8 @@ async fn live_sessions_share_delivery_but_only_the_owner_sees_a_retained_network
     assert_eq!(status, StatusCode::OK);
     let owner = owner_get(&app, path).await;
     assert_eq!(owner["sessions"][0]["network"], "outside");
+    assert_eq!(owner["sessions"][0]["server"], "plex");
+    assert_eq!(owner["sources"], json!([{"id":"plex","available":true}]));
     assert_eq!(
         delegated["sessions"][0]["title"],
         owner["sessions"][0]["title"]
@@ -897,8 +985,23 @@ fn app_with(
     journal: &Journal,
     recorded: &Arc<Recorded>,
 ) -> (axum::Router, Arc<EngineSet>) {
+    app_with_servers(pool, journal, recorded, None)
+}
+
+fn app_with_servers(
+    pool: &PgPool,
+    journal: &Journal,
+    recorded: &Arc<Recorded>,
+    second: Option<&str>,
+) -> (axum::Router, Arc<EngineSet>) {
     let env = env(&[("SINGULARR_TMDB_TOKEN", "tmdb-token")]);
-    let config = Config::from(&env).unwrap();
+    let mut config = Config::from(&env).unwrap();
+    if let Some(url) = second {
+        let mut east = config.media_servers[0].clone();
+        east.id = "east".into();
+        east.url = Some(url.into());
+        config.media_servers.push(east);
+    }
     let out = Outbound::with_transport(allowlist(&config).unwrap(), recorded.clone());
     let settings = Arc::new(Settings::new(&config, &env, None));
     let engines = Arc::new(EngineSet::from_config(&config, &out));

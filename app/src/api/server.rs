@@ -14,7 +14,7 @@ use crate::core::auth::Caller;
 use crate::core::error::AppError;
 use crate::core::outbound::encode_component;
 use crate::core::schema::ProblemDoc;
-use crate::engines::{MediaServer, ServerSession};
+use crate::engines::{EngineError, MediaServer, ServerSession};
 use crate::homemovies::model::Tape;
 use crate::homemovies::service as homemovies;
 use crate::lifecycle::server::plain_video;
@@ -54,6 +54,8 @@ pub struct StillQuery {
 /// One thing playing on a media server.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct Session {
+    /// The integration id used by Statistics and History.
+    pub server: String,
     /// `movie`, `episode`, `track`.
     pub kind: String,
     pub title: String,
@@ -83,8 +85,17 @@ pub struct Session {
     pub product: Option<String>,
 }
 
+/// Whether a configured media server answered this reading. A server can
+/// answer successfully with no viewers.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct SessionSource {
+    pub id: String,
+    pub available: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct Sessions {
+    pub sources: Vec<SessionSource>,
     /// False when no media server is configured; the list is then empty.
     pub configured: bool,
     /// What plays on every media server, server by server.
@@ -522,42 +533,65 @@ async fn photo(
         .into_response())
 }
 
+/// Keep each server inside the desktop's twelve-second request deadline.
+/// One slow server must not discard a healthy server's reading.
+async fn session_answers<F>(
+    requests: impl IntoIterator<Item = F>,
+    limit: std::time::Duration,
+) -> Result<Vec<Result<Vec<ServerSession>, String>>, AppError>
+where
+    F: Future<Output = Result<Vec<ServerSession>, EngineError>>,
+{
+    let answers = futures::future::join_all(requests.into_iter().map(|request| async move {
+        match tokio::time::timeout(limit, request).await {
+            Ok(answer) => answer.map_err(|e| e.to_string()),
+            Err(_) => Err("The media server did not answer in time.".to_string()),
+        }
+    }))
+    .await;
+    if answers.iter().all(Result::is_err)
+        && let Some(message) = answers.iter().find_map(|a| a.as_ref().err())
+    {
+        return Err(AppError::Upstream(message.clone()));
+    }
+    Ok(answers)
+}
+
 /// What is playing on the media servers: title, person, progress, how each stream is delivered
 /// (direct play, direct stream or transcode, with the file's and the stream's resolution and
-/// bitrate) and the bandwidth it takes. 502 when no server answers; a server that does not
-/// answer while another does plays nothing as far as the answer knows.
+/// bitrate) and the bandwidth it takes. Returns 502 when all servers fail.
+/// A partial answer identifies unavailable servers in sources.
 #[utoipa::path(get, path = "/api/v1/server/sessions", tag = "server",
     responses((status = 200, body = Sessions), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 async fn sessions(State(state): State<AppState>, caller: Caller) -> ApiResult<Sessions> {
     if state.engines.media_servers.is_empty() {
         return Ok(Json(Sessions {
             configured: false,
+            sources: Vec::new(),
             sessions: Vec::new(),
         }));
     }
-    let asked = futures::future::join_all(
+    let asked = session_answers(
         state
             .engines
             .media_servers
             .iter()
             .map(|server| server.sessions()),
+        std::time::Duration::from_secs(8),
     )
-    .await;
-    let failed = asked.iter().find_map(|a| a.as_ref().err()).cloned();
-    if let Some(e) = failed.filter(|_| asked.iter().all(Result::is_err)) {
-        return Err(AppError::Upstream(e.to_string()));
-    }
+    .await?;
     let show_network =
         viewer_network_owner(&caller) && crate::plays::service::keep_addresses(&state.settings);
-    let list: Vec<ServerSession> = asked
-        .into_iter()
-        .flat_map(Result::unwrap_or_default)
-        .collect();
-    Ok(Json(Sessions {
-        configured: true,
-        sessions: list
-            .into_iter()
-            .map(|s| Session {
+    let mut sources = Vec::with_capacity(asked.len());
+    let mut sessions = Vec::new();
+    for (server, result) in state.engines.media_servers.iter().zip(asked) {
+        sources.push(SessionSource {
+            id: server.id().to_string(),
+            available: result.is_ok(),
+        });
+        if let Ok(rows) = result {
+            sessions.extend(rows.into_iter().map(|s| Session {
+                server: server.id().to_string(),
                 delivery: session_delivery(&s.delivery, &s.decision),
                 bandwidth: s.bandwidth,
                 network: network(s.local, show_network),
@@ -573,8 +607,13 @@ async fn sessions(State(state): State<AppState>, caller: Caller) -> ApiResult<Se
                 state: s.state,
                 progress: s.progress,
                 decision: s.decision,
-            })
-            .collect(),
+            }));
+        }
+    }
+    Ok(Json(Sessions {
+        configured: true,
+        sources,
+        sessions,
     }))
 }
 
@@ -1094,6 +1133,26 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stalled_server_does_not_hide_another_servers_session_reading() {
+        async fn read(stall: bool) -> Result<Vec<ServerSession>, EngineError> {
+            if stall {
+                return std::future::pending().await;
+            }
+            Ok(Vec::new())
+        }
+        let limit = std::time::Duration::from_millis(20);
+        let answers = session_answers([read(true), read(false)], limit)
+            .await
+            .unwrap();
+        assert!(answers[0].is_err());
+        assert!(answers[1].as_ref().unwrap().is_empty());
+        assert!(matches!(
+            session_answers([read(true), read(true)], limit).await,
+            Err(AppError::Upstream(_))
+        ));
+    }
 
     fn album(codecs: &[&str], bitrates: (i64, i64), thumb: bool) -> music_store::ServerAlbumRow {
         music_store::ServerAlbumRow {

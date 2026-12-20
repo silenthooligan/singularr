@@ -1127,7 +1127,21 @@ impl MediaServer for Plex {
     }
 
     async fn sessions(&self) -> Result<Vec<ServerSession>, EngineError> {
-        Ok(metadata(&self.get("sessions", "/status/sessions").await?)
+        let response = self.get("sessions", "/status/sessions").await?;
+        let container = response
+            .get("MediaContainer")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| self.invalid_listing("sessions"))?;
+        let size = int(container, "size");
+        let rows = match container.get("Metadata") {
+            Some(Value::Array(items)) => items.as_slice(),
+            None if size == Some(0) => &[],
+            _ => return Err(self.invalid_listing("sessions")),
+        };
+        if container.get("size").is_some() && size != i64::try_from(rows.len()).ok() {
+            return Err(self.invalid_listing("sessions"));
+        }
+        Ok(rows
             .iter()
             .filter_map(session)
             .map(|s| ServerSession {
