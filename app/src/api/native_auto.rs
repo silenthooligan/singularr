@@ -46,7 +46,7 @@ use super::native_search::{Found, discover, target};
 use super::processing::{SEND_WAIT, titled};
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
-use crate::acquire::failed::Retry;
+use crate::acquire::failed::{self, Retry, RetryCheck};
 use crate::acquire::grabs::{self, GRAB, scope_of};
 use crate::acquire::native::{self, Asked, DecisionView, Results};
 use crate::acquire::wanted::{aired, holding};
@@ -1303,7 +1303,9 @@ pub(super) enum FailureSearch {
     Queued,
     /// The scope was searched and decided: the search's result says what it took.
     Searched,
-    /// Nothing was searched, with why: the scope is no longer wanted or cannot be searched now.
+    /// A temporary problem before the search started.
+    Interrupted(String),
+    /// A final refusal or an error after the search started.
     Skipped(String),
 }
 
@@ -1325,7 +1327,9 @@ pub(super) async fn for_failure(
 ) -> AppResult<FailureSearch> {
     let skipped = |why: &str| Ok(FailureSearch::Skipped(why.to_string()));
     if !s.config.sync.enabled {
-        return skipped("Integration sync is off");
+        return Ok(FailureSearch::Interrupted(
+            "Integration sync is off".to_string(),
+        ));
     }
     if library.archived || library.definition.choices.mode != Mode::Native {
         return skipped("The library is no longer Native");
@@ -1348,13 +1352,54 @@ pub(super) async fn for_failure(
     else {
         return skipped("Quality profile unavailable");
     };
+    if let Some(only) = retry.only_client.as_deref() {
+        if let Some(actor) = retry.key_actor.as_deref()
+            && outbox::Outbox::key_hold(&s.pool, actor, Need::act(Area::Acquire, only, GRAB))
+                .await?
+                .is_some()
+        {
+            return skipped("The key can no longer send to the original download client");
+        }
+        if !["torrent", "usenet"].iter().any(|protocol| {
+            grabs::client_for(&s.engines, protocol).is_ok_and(|client| client.id() == only)
+        }) {
+            return Ok(FailureSearch::Interrupted(
+                "Original download client unavailable".to_string(),
+            ));
+        }
+        if !s.engines.access.allows(only, GRAB) {
+            return skipped("The original download client does not allow grabs");
+        }
+    }
     if let Some(problem) = sendable(s, caller) {
-        return Ok(FailureSearch::Skipped(
-            problem.detail.unwrap_or(problem.title),
-        ));
+        let why = problem.detail.unwrap_or(problem.title);
+        // An absent client may come back. A denial is final.
+        return Ok(if problem.status == StatusCode::CONFLICT.as_u16() {
+            FailureSearch::Interrupted(why)
+        } else {
+            FailureSearch::Skipped(why)
+        });
     }
     let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
+    if let Some(original) = retry.delayed_client.as_deref() {
+        let unconfirmed = || {
+            Ok(FailureSearch::Interrupted(
+                "Could not confirm the original download still failed".to_string(),
+            ))
+        };
+        let Some(client) = s.engines.download_client(original) else {
+            return unconfirmed();
+        };
+        let Ok(listing) = client.listing().await else {
+            return unconfirmed();
+        };
+        match failed::check_delayed(&s.pool, original, retry.failure, &listing.downloads).await? {
+            RetryCheck::Failed => {}
+            RetryCheck::Stop(why) => return skipped(&why),
+            RetryCheck::Unconfirmed => return unconfirmed(),
+        }
+    }
     // A movie or an episode the library holds is no longer wanted by its failure: a failed
     // upgrade is not tried again.
     let (wanted, title_id) = target(s, kind, tmdb, episode, edition.clone()).await?;
@@ -1382,9 +1427,11 @@ pub(super) async fn for_failure(
         request: retry.request,
         retry: Some(retry),
     };
+    // Worker runs join the queue independently of the per-caller limit on presses.
     let Some(begun) = begin_one(s, caller, &ask, episode, Duration::ZERO, false) else {
         return skipped(SEARCH_BUSY);
     };
+    // Once begun, the run may have sent a grab. Never reschedule it.
     begun.ending.await;
     let ended = begun.run.view();
     if let Some(why) = ended.error {

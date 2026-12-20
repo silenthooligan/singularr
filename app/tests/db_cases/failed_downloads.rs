@@ -210,6 +210,362 @@ async fn fails(fx: &Fx, hash: &str) -> Value {
         .expect("the newest grab's failure")
 }
 
+/// A disabled integration must not spend a search. A later pass can use
+/// the saved delay, even when it starts with a fresh copy of the state.
+#[tokio::test]
+async fn an_interrupted_search_waits_then_runs_once() {
+    check_interrupted("failure_delay", OriginalJob::Failed).await;
+}
+
+#[tokio::test]
+async fn a_resumed_job_before_the_first_download_pass_needs_no_retry() {
+    check_interrupted("failure_resumed_before_pass", OriginalJob::Resumed).await;
+}
+
+#[tokio::test]
+async fn a_delayed_search_needs_the_original_job_in_a_fresh_listing() {
+    check_interrupted("failure_readded", OriginalJob::Readded).await;
+    check_interrupted("failure_missing", OriginalJob::Missing).await;
+    check_interrupted("failure_ambiguous", OriginalJob::Ambiguous).await;
+    check_interrupted("failure_offline", OriginalJob::Offline).await;
+    check_interrupted("failure_new_outage", OriginalJob::Outage).await;
+}
+
+#[derive(Clone, Copy)]
+enum OriginalJob {
+    Failed,
+    Resumed,
+    Readded,
+    Missing,
+    Ambiguous,
+    Offline,
+    Outage,
+}
+
+async fn check_interrupted(name: &str, job: OriginalJob) {
+    use singularr::api::failed_releases::pass;
+    let Some(fx) = setup(name).await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    grabbed(&fx).await;
+    let id = fails(&fx, HASH_1).await["id"].as_i64().unwrap();
+    let off = super::state_with(
+        pool,
+        super::Journal::new(),
+        &[("SINGULARR_SYNC_ENABLED", "false")],
+    );
+    let held = pass(&off).await.unwrap();
+    let row = &failures(&fx, "movie-603").await[0];
+    assert_eq!(row["search"], "due", "{row}");
+    assert!(
+        row["searchReason"]
+            .as_str()
+            .unwrap()
+            .contains("sync is off")
+    );
+    assert_eq!((held.started, held.waiting, held.skipped), (0, 1, 0));
+    assert!(failed::due(pool, 10).await.unwrap().is_empty());
+    assert_eq!(pass(&fx.st).await.unwrap().started, 0);
+    let state = failed::one(pool, id).await.unwrap().unwrap();
+    assert_eq!(
+        failed::searches_today(pool, &state.open_key).await.unwrap(),
+        0
+    );
+    found(
+        &fx,
+        vec![offer(
+            "rel-2",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-ABC",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    eligible_now(pool, id, 1).await;
+    // The failure loop starts before the first scheduled download refresh.
+    match job {
+        OriginalJob::Failed => {}
+        OriginalJob::Resumed => lists(&fx, &[torrent(HASH_1, "downloading")]),
+        OriginalJob::Readded => {
+            let mut replaced = torrent(HASH_1, "error");
+            replaced["added_on"] = json!(1770000000);
+            lists(&fx, &[replaced]);
+        }
+        OriginalJob::Missing => lists(&fx, &[]),
+        OriginalJob::Ambiguous => lists(
+            &fx,
+            &[torrent(HASH_1, "error"), torrent(HASH_1, "downloading")],
+        ),
+        OriginalJob::Outage => {
+            add_other_downloads(pool, state.act_id).await;
+            // This is the first time the second job has an added time.
+            let mut second = torrent(HASH_2, "error");
+            second["added_on"] = json!(1770000000);
+            lists(&fx, &[torrent(HASH_1, "error"), second]);
+        }
+        OriginalJob::Offline => {
+            fx.recorded
+                .fail(Method::Get, "/api/v2/torrents/info", "connection refused")
+        }
+    }
+    if !matches!(job, OriginalJob::Failed) {
+        let before = grabs(pool).await;
+        let result = pass(&fx.st).await.unwrap();
+        assert_eq!(result.started, 0);
+        assert_eq!(grabs(pool).await, before);
+        if matches!(job, OriginalJob::Outage) {
+            let bound: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM native_grabs WHERE download_id=$1 AND download_added_at IS NOT NULL)",
+            )
+            .bind(HASH_2)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert!(!bound, "only the scheduled refresh can bind the timestamp");
+        }
+        assert_eq!(
+            failed::searches_today(pool, &state.open_key).await.unwrap(),
+            0
+        );
+        if matches!(job, OriginalJob::Resumed) {
+            assert_eq!(result.skipped, 1);
+            let skipped = failed::one(pool, id).await.unwrap().unwrap();
+            assert_eq!(skipped.search_reason.as_deref(), Some("Download resumed"));
+        } else {
+            assert_eq!(result.waiting, 1);
+            eligible_now(pool, id, 2).await;
+        }
+        fx.t.drop_db().await;
+        return;
+    }
+    assert_eq!(pass(&fx.st).await.unwrap().started, 1);
+    assert_eq!(pass(&fx.st).await.unwrap().started, 0);
+    assert_eq!(grabs(pool).await.0, 2);
+    let row = &failures(&fx, "movie-603").await[0];
+    assert_eq!(row["search"], "started");
+    assert!(row["searchReason"].is_null());
+    assert_eq!(
+        failed::searches_today(pool, &state.open_key).await.unwrap(),
+        1
+    );
+    fx.t.drop_db().await;
+}
+
+async fn eligible_now(pool: &PgPool, id: i64, attempt: i32) {
+    let seconds = if attempt == 1 { 60 } else { 300 };
+    let due: bool = sqlx::query_scalar(
+        "SELECT interruptions=$2 AND retry_at BETWEEN now()+($3::integer-30)*interval '1 second'
+              AND now()+$3*interval '1 second' FROM failed_releases WHERE id=$1",
+    )
+    .bind(id)
+    .bind(attempt)
+    .bind(seconds)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(due, "delay {attempt}");
+    sqlx::query("UPDATE failed_releases SET retry_at=now() WHERE id=$1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(failed::due(pool, 10).await.unwrap()[0].id, id);
+}
+
+#[tokio::test]
+async fn the_third_interruption_stops_retrying() {
+    let Some(fx) = setup("failure_delay_cap").await else {
+        return;
+    };
+    grabbed(&fx).await;
+    let id = fails(&fx, HASH_1).await["id"].as_i64().unwrap();
+    let off = super::state_with(&fx.t.pool, super::Journal::new(), &[]);
+    for attempt in 1..=2 {
+        assert_eq!(
+            singularr::api::failed_releases::pass(&off)
+                .await
+                .unwrap()
+                .waiting,
+            1
+        );
+        eligible_now(&fx.t.pool, id, attempt).await;
+    }
+    assert_eq!(
+        singularr::api::failed_releases::pass(&off)
+            .await
+            .unwrap()
+            .skipped,
+        1
+    );
+    assert_eq!(
+        singularr::api::failed_releases::pass(&fx.st)
+            .await
+            .unwrap()
+            .started,
+        0
+    );
+    let row = &failures(&fx, "movie-603").await[0];
+    assert_eq!(row["search"], "skipped");
+    assert!(row["searchReason"].as_str().unwrap().contains("3 attempts"));
+    assert!(
+        row["searchReason"]
+            .as_str()
+            .unwrap()
+            .contains("No download client")
+    );
+    assert_eq!(grabs(&fx.t.pool).await.0, 1);
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_deferred_search_can_be_allowed_without_a_later_send() {
+    let Some(fx) = setup("failure_delay_allow").await else {
+        return;
+    };
+    grabbed(&fx).await;
+    let id = fails(&fx, HASH_1).await["id"].as_i64().unwrap();
+    let pool = &fx.t.pool;
+    let stale = failed::due(pool, 10).await.unwrap().remove(0);
+    assert_eq!(stale.id, id);
+    assert_eq!(
+        failed::interrupted(pool, id, "Busy").await.unwrap(),
+        Some(true)
+    );
+    assert_eq!(failed::interrupted(pool, id, "Busy").await.unwrap(), None);
+    assert!(failed::due_now(pool, stale.id).await.unwrap().is_none());
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        !failed::start_retry(&mut tx, stale.id, "qbittorrent")
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    eligible_now(pool, id, 1).await;
+    assert!(failed::due_now(pool, stale.id).await.unwrap().is_some());
+    let path = format!("/api/v1/titles/movie-603/failed-releases/{id}/allow");
+    let (status, _, _) = call(&fx.app, "POST", &path, &OWNER, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(failed::interrupted(pool, id, "Busy").await.unwrap(), None);
+    let state = failed::one(pool, id).await.unwrap().unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        !failed::start_retry(&mut tx, stale.id, "qbittorrent")
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    assert!(state.allowed_at.is_some() && state.search_reason.is_none());
+    assert_eq!(state.search, "skipped");
+    assert_eq!(
+        singularr::api::failed_releases::pass(&fx.st)
+            .await
+            .unwrap()
+            .started,
+        0
+    );
+    assert_eq!(grabs(pool).await.0, 1);
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn rolling_back_the_delay_does_not_start_a_due_search() {
+    check_delay_rollback("failure_delay_down", false).await;
+}
+
+#[tokio::test]
+async fn rolling_back_the_delay_cancels_a_retry_held_for_an_outage() {
+    check_delay_rollback("failure_delay_hold_down", true).await;
+}
+
+async fn check_delay_rollback(name: &str, held: bool) {
+    use super::native_monitoring_down::applied;
+    let Some(fx) = setup(name).await else {
+        return;
+    };
+    grabbed(&fx).await;
+    let id = fails(&fx, HASH_1).await["id"].as_i64().unwrap();
+    let pool = &fx.t.pool;
+    assert_eq!(
+        failed::interrupted(pool, id, "Busy").await.unwrap(),
+        Some(true)
+    );
+    if held {
+        sqlx::query("UPDATE failed_releases SET client_hold=true, search='waiting' WHERE id=$1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::raw_sql(include_str!("../../rollback/0102_retry_search.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(!applied(pool, 102).await);
+    let state = failed::one(pool, id).await.unwrap().unwrap();
+    assert_eq!(state.search, "skipped");
+    super::db::MIGRATOR.run_to(102, pool).await.unwrap();
+    assert!(applied(pool, 102).await);
+    assert!(failed::due(pool, 10).await.unwrap().is_empty());
+    fx.t.drop_db().await;
+}
+
+/// Exercise preflight errors against a disposable database and recorded
+/// provider. Neither can have sent a second grab or used the daily allowance.
+#[tokio::test]
+async fn a_temporary_library_or_provider_error_waits_for_recovery() {
+    use singularr::api::failed_releases::pass;
+    let Some(fx) = setup("failure_delay_inputs").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    grabbed(&fx).await;
+    let id = fails(&fx, HASH_1).await["id"].as_i64().unwrap();
+    sqlx::query("ALTER TABLE defined_libraries RENAME TO offline_libraries")
+        .execute(pool)
+        .await
+        .unwrap();
+    let first = pass(&fx.st).await.unwrap();
+    sqlx::query("ALTER TABLE offline_libraries RENAME TO defined_libraries")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(first.waiting, 1);
+    assert_eq!(
+        failed::one(pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .search_reason
+            .as_deref(),
+        Some("Database unavailable. Retry scheduled after 1 minute.")
+    );
+    eligible_now(pool, id, 1).await;
+    sqlx::query("UPDATE titles SET tmdb_id=709 WHERE tmdb_id=603 AND kind='movie'")
+        .execute(pool)
+        .await
+        .unwrap();
+    fx.recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/movie/603?append_to_response=",
+        503,
+        "{}",
+    );
+    let second = pass(&fx.st).await.unwrap();
+    let row = failed::one(pool, id).await.unwrap().unwrap();
+    assert_eq!(second.waiting, 1, "{row:?}");
+    assert_eq!(
+        row.search_reason.as_deref(),
+        Some("Metadata unavailable. Retry scheduled after 5 minutes.")
+    );
+    assert_eq!(
+        failed::searches_today(pool, &row.open_key).await.unwrap(),
+        0
+    );
+    assert_eq!(grabs(pool).await.0, 1);
+    fx.t.drop_db().await;
+}
+
 /// One previous failure can cover many GUIDs with the same release name.
 /// Keep a lower-scoring alternative even when the feed ignores the limit.
 #[tokio::test]
@@ -599,12 +955,18 @@ async fn key_retries_stay_on_the_original_client() {
     check_key_retry("failed_downloads_key_client", KeyRetry::OtherClient).await;
     check_key_retry("failed_downloads_key_chain", KeyRetry::Replacement).await;
     check_key_retry("failed_downloads_key_revoked", KeyRetry::Revoked).await;
+    check_key_retry(
+        "failure_revoked_before_retry",
+        KeyRetry::RevokedBeforeSearch,
+    )
+    .await;
 }
 
 enum KeyRetry {
     OtherClient,
     Replacement,
     Revoked,
+    RevokedBeforeSearch,
 }
 
 async fn check_key_retry(db: &str, case: KeyRetry) {
@@ -646,7 +1008,60 @@ async fn check_key_retry(db: &str, case: KeyRetry) {
     running.stop().await;
     let act = grabs(pool).await.1.unwrap();
     confirm(&fx, act, HASH_1).await;
-    fails(&fx, HASH_1).await;
+    let failure = fails(&fx, HASH_1).await;
+    if matches!(case, KeyRetry::RevokedBeforeSearch) {
+        sqlx::query("UPDATE api_keys SET revoked_at=now() WHERE id=$1")
+            .bind(key_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+        assert_eq!((passed.started, passed.waiting, passed.skipped), (0, 0, 1));
+        assert_eq!(grabs(pool).await.0, 1);
+        assert!(failed::due(pool, 10).await.unwrap().is_empty());
+        fx.t.drop_db().await;
+        return;
+    }
+    if matches!(case, KeyRetry::Replacement) {
+        // A live Usenet client cannot serve this key's torrent retry.
+        use singularr::core::outbound::Access;
+        let journal = super::Journal::new();
+        let other = super::state_with(
+            pool,
+            journal.clone(),
+            &[
+                ("SABNZBD_URL", "http://192.0.2.66:8080"),
+                ("SABNZBD_API_KEY", "fixture-sab-key"),
+            ],
+        );
+        other
+            .engines
+            .access
+            .set(
+                pool,
+                &journal,
+                "user:owner@example.com",
+                "sabnzbd",
+                Access::Act,
+            )
+            .await
+            .unwrap();
+        assert!(other.engines.access.allows("sabnzbd", "grab"));
+        let passed = singularr::api::failed_releases::pass(&other).await.unwrap();
+        assert_eq!((passed.started, passed.waiting, passed.skipped), (0, 1, 0));
+        let id = failure["id"].as_i64().unwrap();
+        let row = failed::one(pool, id).await.unwrap().unwrap();
+        assert_eq!(
+            row.search_reason.as_deref(),
+            Some("Original download client unavailable. Retry scheduled after 1 minute.")
+        );
+        assert_eq!(
+            failed::searches_today(pool, &row.open_key).await.unwrap(),
+            0
+        );
+        assert_eq!(grabs(pool).await.0, 1);
+        eligible_now(pool, id, 1).await;
+    }
     if replace_once {
         // A different route in the same search does not hide the allowed one.
         found(
@@ -1659,14 +2074,7 @@ async fn client_hold_rollback_keeps_existing_day_limits() {
     t.drop_db().await;
 }
 
-/// The boundary is per distinct job, including on reads with no new failures.
-#[tokio::test]
-async fn half_of_the_clients_grabs_is_not_a_majority() {
-    let Some(fx) = setup("failed_downloads_half").await else {
-        return;
-    };
-    let pool = &fx.t.pool;
-    let first = grabbed(&fx).await;
+async fn add_other_downloads(pool: &PgPool, first: i64) {
     // A second grab naming the same failed download is not a third failed job.
     sqlx::query(
         "WITH more AS (
@@ -1693,6 +2101,17 @@ async fn half_of_the_clients_grabs_is_not_a_majority() {
     .execute(pool)
     .await
     .unwrap();
+}
+
+/// The boundary is per distinct job, including on reads with no new failures.
+#[tokio::test]
+async fn half_of_the_clients_grabs_is_not_a_majority() {
+    let Some(fx) = setup("failed_downloads_half").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let first = grabbed(&fx).await;
+    add_other_downloads(pool, first).await;
     let second = |state: &str| {
         let mut job = torrent(HASH_2, state);
         job["added_on"] = json!(1770000000);
@@ -1785,6 +2204,43 @@ async fn half_of_the_clients_grabs_is_not_a_majority() {
     );
     tx.rollback().await.unwrap();
     assert_eq!(failed::due(pool, 10).await.unwrap().len(), 3);
+    // Recovery must not bring a scheduled retry forward. Allow again
+    // cancels its delay even when the client is still down.
+    let cancel = batch[0].id;
+    let delayed = batch[1].id;
+    for id in [cancel, delayed] {
+        assert_eq!(
+            failed::interrupted(pool, id, "Busy").await.unwrap(),
+            Some(true)
+        );
+    }
+    lists(&fx, &jobs[..2]);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    assert!(failed::due(pool, 10).await.unwrap().is_empty());
+    let allowed = failed::allow(pool, &fx.st.journal, cancel, "user:owner")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(allowed.search, "skipped");
+    assert!(allowed.search_reason.is_none());
+    lists(&fx, &jobs);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    let due = failed::due(pool, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].id, batch[2].id);
+    let waiting = failed::one(pool, delayed).await.unwrap().unwrap();
+    assert_eq!(
+        waiting.search_reason.as_deref(),
+        Some("Client recovered. Waiting for the scheduled retry.")
+    );
+    let cleared: bool = sqlx::query_scalar(
+        "SELECT NOT client_hold AND retry_at IS NULL FROM failed_releases WHERE id=$1",
+    )
+    .bind(cancel)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(cleared);
     // These downloads resumed after leaving the hold but before the next pass.
     lists(
         &fx,

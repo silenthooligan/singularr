@@ -344,7 +344,7 @@
   function failRow(f) {
     const why = monitorTip();
     const scope = failScope(f);
-    const search = f.allowedAt ? '' : f.search === 'waiting' || f.search === 'skipped' ? f.searchReason || '' : '';
+    const search = !f.allowedAt && ['due', 'waiting', 'skipped'].includes(f.search) ? f.searchReason || '' : '';
     const action = f.allowedAt
       ? html`<span data-allowed tabindex="-1">Allowed again <time datetime="${f.allowedAt}" data-tip="${fmt.datetime(f.allowedAt)}">${fmt.rel(f.allowedAt)}</time></span>`
       : html`<button type="button" class="mq-btn mq-btn--sm" data-allow="${f.id}"${raw(why ? ` aria-disabled="true" data-tip="${MQ.esc(why)}"` : '')}>Allow again</button>`;

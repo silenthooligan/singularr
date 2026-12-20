@@ -165,8 +165,9 @@ pub async fn start_retry(
     lock_destination(conn, destination).await?;
     let claimed = sqlx::query(
         "UPDATE failed_releases f
-         SET search = 'started', searched_at = now(), search_reason = NULL
+         SET search = 'started', searched_at = now(), search_reason = NULL, retry_at = NULL
          WHERE f.id = $1 AND f.search = 'due' AND f.allowed_at IS NULL
+           AND (f.retry_at IS NULL OR f.retry_at <= now())
            AND NOT EXISTS (SELECT FROM failed_client_outages WHERE client IN (f.client, $2))
            AND NOT EXISTS (
                SELECT FROM native_imports i
@@ -182,6 +183,99 @@ pub async fn start_retry(
     .execute(conn)
     .await?;
     Ok(claimed.rows_affected() == 1)
+}
+
+/// The leased download pass and a delayed worker use the same definition
+/// of a failed job, including the torrent instance and client outage. Only
+/// the download pass changes holds or records a client's recovery.
+/// Count the first timestamp an unrecorded grab would bind in that pass.
+/// Recorded failures always require their original timestamp.
+const CLIENT_DECISIONS: &str = "WITH listing AS (
+             SELECT * FROM unnest($2::text[], $3::bool[], $7::timestamptz[]) AS d(id, failed, added_at)
+         ), eligible AS (
+             SELECT g.act_id, d.id, d.failed
+             FROM listing d
+             JOIN native_grabs g ON g.client = $1 AND g.download_id = d.id
+               AND (g.protocol = 'usenet' OR g.download_added_at IS NOT DISTINCT FROM d.added_at
+                    OR (g.protocol = 'torrent' AND g.download_added_at IS NULL AND d.added_at IS NOT NULL
+                        AND NOT EXISTS (SELECT FROM failed_releases f WHERE f.act_id = g.act_id)))
+             JOIN acts a ON a.id = g.act_id
+             JOIN defined_libraries l ON l.id = g.library_id
+             WHERE a.state = 'confirmed' AND a.open_key IS NOT NULL
+               AND NOT l.archived AND l.definition #>> '{choices,mode}' = 'native'
+               AND NOT EXISTS (
+                   SELECT FROM native_imports i
+                   WHERE i.grab_act_id = g.act_id
+                     AND (i.state = ANY($4) OR EXISTS (
+                         SELECT FROM native_import_files n
+                         WHERE n.import_id = i.id AND n.state = ANY($5))))
+         ), counts AS (
+             SELECT count(DISTINCT id) AS total,
+                    count(DISTINCT id) FILTER (WHERE failed) AS errors FROM eligible
+         ), status AS (
+             SELECT (errors >= 2 AND errors * 2 > total)
+                    OR (total = errors AND EXISTS (
+                        SELECT FROM failed_client_outages WHERE client = $1
+                    )) AS outage
+             FROM counts
+         ), decisions AS (
+             SELECT f.id, f.download_id,
+                    CASE WHEN f.allowed_at IS NOT NULL THEN 'Allowed again'
+                         WHEN NOT d.failed THEN 'Download resumed'
+                         WHEN d.id IS NOT NULL AND g.act_id IS NULL THEN 'No longer eligible'
+                    END AS stop,
+                    s.outage AS hold
+             FROM failed_releases f CROSS JOIN status s
+             JOIN native_grabs own ON own.act_id = f.act_id
+             LEFT JOIN listing d ON d.id = f.download_id
+               AND (own.protocol = 'usenet' OR own.download_added_at IS NOT DISTINCT FROM d.added_at)
+             LEFT JOIN eligible g ON g.act_id = f.act_id
+             WHERE f.client = $1 AND (f.client_hold OR f.search = 'due')
+               AND (d.id IS NOT NULL OR (s.outage AND f.search = 'due'))
+         )";
+
+pub(crate) enum RetryCheck {
+    Failed,
+    Stop(String),
+    Unconfirmed,
+}
+
+/// A restart can start the failure loop before the next download pass.
+/// Read the original job again without writing an unfenced observation.
+pub(crate) async fn check_delayed(
+    pool: &PgPool,
+    client: &str,
+    id: i64,
+    downloads: &[ClientDownload],
+) -> Result<RetryCheck, sqlx::Error> {
+    let mut ids = Vec::with_capacity(downloads.len());
+    let mut failed = Vec::with_capacity(downloads.len());
+    let mut added = Vec::with_capacity(downloads.len());
+    for d in downloads {
+        ids.push(d.download_id.trim().to_ascii_uppercase());
+        failed.push(d.status == DownloadStatus::Failed);
+        added.push(d.added_at);
+    }
+    // Neither an absent job nor an ambiguous listing proves it still failed.
+    let row: Option<(Option<String>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{CLIENT_DECISIONS}
+         SELECT stop, hold FROM decisions d WHERE d.id = $6
+           AND (SELECT count(*) FROM listing l WHERE l.id = d.download_id) = 1"
+    )))
+    .bind(client)
+    .bind(ids)
+    .bind(failed)
+    .bind(IMPORT_DONE.as_slice())
+    .bind(crate::import::model::KEPT.as_slice())
+    .bind(id)
+    .bind(added)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((Some(reason), _)) => RetryCheck::Stop(reason),
+        Some((None, false)) => RetryCheck::Failed,
+        _ => RetryCheck::Unconfirmed,
+    })
 }
 
 /// Count distinct jobs in this listing, never the client's unrelated downloads.
@@ -208,60 +302,22 @@ async fn client_outage(
         return Ok(false);
     }
     lock_destination(conn, client).await?;
-    let hold = sqlx::query_scalar(
-        "WITH listing AS (
-             SELECT * FROM unnest($2::text[], $3::bool[], $7::timestamptz[]) AS d(id, failed, added_at)
-         ), eligible AS (
-             SELECT g.act_id, d.id, d.failed
-             FROM listing d
-             JOIN native_grabs g ON g.client = $1 AND g.download_id = d.id
-               AND (g.protocol = 'usenet' OR g.download_added_at IS NOT DISTINCT FROM d.added_at)
-             JOIN acts a ON a.id = g.act_id
-             JOIN defined_libraries l ON l.id = g.library_id
-             WHERE a.state = 'confirmed' AND a.open_key IS NOT NULL
-               AND NOT l.archived AND l.definition #>> '{choices,mode}' = 'native'
-               AND NOT EXISTS (
-                   SELECT FROM native_imports i
-                   WHERE i.grab_act_id = g.act_id
-                     AND (i.state = ANY($4) OR EXISTS (
-                         SELECT FROM native_import_files n
-                         WHERE n.import_id = i.id AND n.state = ANY($5))))
-         ), counts AS (
-             SELECT count(DISTINCT id) AS total,
-                    count(DISTINCT id) FILTER (WHERE failed) AS errors FROM eligible
-         ), status AS (
-             SELECT (errors >= 2 AND errors * 2 > total)
-                    OR (total = errors AND EXISTS (
-                        SELECT FROM failed_client_outages WHERE client = $1
-                    )) AS outage
-             FROM counts
-         ), decisions AS (
-             SELECT f.id,
-                    CASE WHEN f.allowed_at IS NOT NULL THEN 'Allowed again'
-                         WHEN NOT d.failed THEN 'Download resumed'
-                         WHEN d.id IS NOT NULL AND g.act_id IS NULL THEN 'No longer eligible'
-                    END AS stop,
-                    s.outage AS hold
-             FROM failed_releases f CROSS JOIN status s
-             JOIN native_grabs own ON own.act_id = f.act_id
-             LEFT JOIN listing d ON d.id = f.download_id
-               AND (own.protocol = 'usenet' OR own.download_added_at IS NOT DISTINCT FROM d.added_at)
-             LEFT JOIN eligible g ON g.act_id = f.act_id
-             WHERE f.client = $1 AND (f.client_hold OR f.search = 'due')
-               AND (d.id IS NOT NULL OR (s.outage AND f.search = 'due'))
-         ), changed AS (
+    let hold = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "{CLIENT_DECISIONS}, changed AS (
              UPDATE failed_releases f
              SET search = CASE WHEN d.stop IS NOT NULL THEN 'skipped'
                                WHEN d.hold THEN 'waiting' ELSE 'due' END,
                  search_reason = CASE WHEN d.stop IS NOT NULL THEN d.stop
-                                      WHEN d.hold THEN $6 END,
+                                      WHEN d.hold THEN $6
+                                      WHEN f.retry_at > now() THEN 'Client recovered. Waiting for the scheduled retry.' END,
+                 retry_at = CASE WHEN d.stop IS NULL THEN f.retry_at END,
                  client_hold = d.stop IS NULL AND d.hold
              FROM decisions d WHERE f.id = d.id
                AND (f.client_hold OR f.search = 'due')
                AND (d.stop IS NOT NULL OR f.client_hold <> d.hold)
          )
-         SELECT outage FROM status",
-    )
+         SELECT outage FROM status"
+    )))
     .bind(client)
     .bind(ids)
     .bind(failed)
@@ -647,7 +703,10 @@ pub async fn allow(
 ) -> Result<Option<Failure>, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
     let allowed: Option<Failure> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "UPDATE failed_releases SET allowed_at = now(), allowed_by = $2
+        "UPDATE failed_releases SET allowed_at = now(), allowed_by = $2,
+             search = CASE WHEN search = 'due' OR client_hold THEN 'skipped' ELSE search END,
+             search_reason = CASE WHEN search = 'due' OR client_hold THEN NULL ELSE search_reason END,
+             client_hold = false, retry_at = NULL
          WHERE id = $1 AND allowed_at IS NULL
          RETURNING {COLUMNS}"
     )))
@@ -685,13 +744,55 @@ pub async fn allow(
     Ok(Some(f))
 }
 
+const DUE: &str =
+    "search = 'due' AND allowed_at IS NULL AND (retry_at IS NULL OR retry_at <= now())";
+
+/// Recheck one member of a batch before any search work. A different
+/// pass may already have postponed this failure.
+pub async fn due_now(pool: &PgPool, id: i64) -> Result<Option<Failure>, sqlx::Error> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {COLUMNS} FROM failed_releases WHERE id = $1 AND {DUE}"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// The failures whose search is due, oldest first.
 pub async fn due(pool: &PgPool, limit: i64) -> Result<Vec<Failure>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLUMNS} FROM failed_releases WHERE search = 'due' ORDER BY id LIMIT $1"
+        "SELECT {COLUMNS} FROM failed_releases WHERE {DUE} ORDER BY id LIMIT $1"
     )))
     .bind(limit)
     .fetch_all(pool)
+    .await
+}
+
+/// The search has not started. Delay twice, then leave a final reason.
+/// Only one pass can advance a due row. A later Allow again takes priority.
+/// Return whether another attempt is due, or None if the row moved on.
+pub async fn interrupted(
+    pool: &PgPool,
+    id: i64,
+    reason: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar(
+        "UPDATE failed_releases
+         SET interruptions = interruptions + 1,
+             retry_at = CASE interruptions WHEN 0 THEN now() + interval '1 minute'
+                                          WHEN 1 THEN now() + interval '5 minutes' END,
+             search = CASE WHEN interruptions = 2 THEN 'skipped' ELSE 'due' END,
+             search_reason = $2 || CASE interruptions
+                 WHEN 0 THEN '. Retry scheduled after 1 minute.'
+                 WHEN 1 THEN '. Retry scheduled after 5 minutes.'
+                 ELSE '. Stopped after 3 attempts.' END
+         WHERE id = $1 AND search = 'due' AND allowed_at IS NULL
+           AND (retry_at IS NULL OR retry_at <= now())
+         RETURNING search = 'due'",
+    )
+    .bind(id)
+    .bind(reason.trim_end_matches('.'))
+    .fetch_optional(pool)
     .await
 }
 
@@ -715,9 +816,10 @@ pub async fn settle_search(
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "UPDATE failed_releases
-         SET search = $2, search_reason = $3,
+         SET search = $2, search_reason = $3, retry_at = NULL,
              searched_at = CASE WHEN $2 = 'started' THEN now() END
-         WHERE id = $1 AND search = 'due'",
+         WHERE id = $1 AND search = 'due' AND allowed_at IS NULL
+           AND (retry_at IS NULL OR retry_at <= now())",
     )
     .bind(id)
     .bind(search)
@@ -734,14 +836,18 @@ pub struct Retry {
     pub failure: i64,
     pub request: Option<i64>,
     pub only_client: Option<String>,
+    /// Even an owner with several routes must recheck the client that failed.
+    pub(crate) delayed_client: Option<String>,
     /// The act, including any later placement check, keeps the original key.
     pub key_actor: Option<String>,
 }
 
 pub async fn retry_of(pool: &PgPool, f: &Failure, worker: &str) -> Result<Retry, sqlx::Error> {
-    let (request, actor, owner_retry): (Option<i64>, String, bool) = sqlx::query_as(
-        "SELECT g.intent_id, a.actor, (a.request->'owner_retry' = 'true'::jsonb) IS TRUE
-         FROM native_grabs g JOIN acts a ON a.id = g.act_id WHERE g.act_id = $1",
+    let (request, actor, owner_retry, delayed): (Option<i64>, String, bool, bool) = sqlx::query_as(
+        "SELECT g.intent_id, a.actor, (a.request->'owner_retry' = 'true'::jsonb) IS TRUE,
+                f.retry_at IS NOT NULL
+         FROM native_grabs g JOIN acts a ON a.id = g.act_id
+         JOIN failed_releases f ON f.act_id = g.act_id WHERE g.act_id = $1",
     )
     .bind(f.act_id)
     .fetch_one(pool)
@@ -756,6 +862,7 @@ pub async fn retry_of(pool: &PgPool, f: &Failure, worker: &str) -> Result<Retry,
         failure: f.id,
         request,
         only_client: (!owner).then(|| f.client.clone()),
+        delayed_client: delayed.then(|| f.client.clone()),
         key_actor: crate::core::auth::key_of_actor(&actor)
             .is_some()
             .then_some(actor),

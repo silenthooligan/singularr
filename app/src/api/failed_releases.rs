@@ -226,6 +226,7 @@ enum Next {
     Queued,
     Started,
     Waiting,
+    Interrupted(String),
     Skipped(String),
 }
 
@@ -260,6 +261,7 @@ async fn next(s: &AppState, f: &Failure) -> AppResult<Next> {
     Ok(match searched {
         FailureSearch::Queued => Next::Queued,
         FailureSearch::Searched => Next::Started,
+        FailureSearch::Interrupted(why) => Next::Interrupted(why),
         FailureSearch::Skipped(why) => Next::Skipped(why),
     })
 }
@@ -272,13 +274,30 @@ pub async fn pass(s: &AppState) -> AppResult<Passed> {
     for f in failed::due(&s.pool, PER_PASS).await? {
         // An earlier search may have taken time. Recheck each candidate
         // here and again in the transaction that queues a replacement.
-        let Some(f) = failed::one(&s.pool, f.id).await? else {
+        let Some(f) = failed::due_now(&s.pool, f.id).await? else {
             continue;
         };
-        if f.search != "due" {
-            continue;
-        }
-        let (search, reason) = match next(s, &f).await {
+        // Errors propagated from next are from preflight. Once a search
+        // begins its outcome is handled by the run, including uncertain sends.
+        let outcome = match next(s, &f).await {
+            Err(AppError::Db(e)) => {
+                tracing::warn!(failure = f.id, error = %e, "failed to prepare a replacement search");
+                Ok(Next::Interrupted("Database unavailable".to_string()))
+            }
+            Err(AppError::Upstream(_)) => Ok(Next::Interrupted("Metadata unavailable".to_string())),
+            other => other,
+        };
+        let (search, reason) = match outcome {
+            Ok(Next::Interrupted(why)) => {
+                if let Some(waiting) = failed::interrupted(&s.pool, f.id, &why).await? {
+                    if waiting {
+                        out.waiting += 1;
+                    } else {
+                        out.skipped += 1;
+                    }
+                }
+                continue;
+            }
             Ok(Next::Queued) => {
                 out.started += 1;
                 continue;
