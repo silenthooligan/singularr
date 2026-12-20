@@ -1,0 +1,19 @@
+@media (min-width: 721px) {
+  .mq-import-preview {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 8px 16px;
+    align-items: baseline;
+    margin: 12px 0;
+    line-height: 1.5;
+    font-size: var(--fs-md);
+  }
+  .mq-import-preview dt { font-weight: 550; color: var(--text-2); }
+  .mq-import-preview dd { margin: 0; overflow-wrap: anywhere; }
+  #more-imports { grid-column: 1 / -1; }
+  #more-imports .mq-panel-head { justify-content: space-between; }
+  #more-imports .mq-panel-body > p { margin: 0 0 12px; }
+  #more-imports article { border-block-start: 1px solid var(--line); padding-block: 12px 4px; }
+  #more-imports h4 { margin: 0 0 4px; font-size: var(--fs-lg); overflow-wrap: anywhere; }
+  #more-imports article small { font-size: var(--fs-sm); color: var(--text-2); }
+}

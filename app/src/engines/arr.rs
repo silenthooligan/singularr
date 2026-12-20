@@ -246,8 +246,7 @@ struct RawMovie {
     #[serde(default, deserialize_with = "null_as_default")]
     monitored: bool,
     quality_profile_id: Option<i64>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    tags: Vec<i64>,
+    tags: Option<Vec<i64>>,
     path: Option<String>,
     added: Option<String>,
     size_on_disk: Option<i64>,

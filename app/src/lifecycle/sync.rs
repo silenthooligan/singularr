@@ -18,7 +18,7 @@ use super::downloads::{DownloadsReport, reconcile_at};
 use super::formats;
 use crate::catalog::ingest::Assess;
 use crate::catalog::store as catalog_store;
-use crate::catalog::sync::{ApplyReport, apply_files, apply_titles, reassess};
+use crate::catalog::sync::{ApplyReport, apply_files, apply_titles_with_rules, reassess};
 use crate::core::checks::{self, Check};
 use crate::core::config::SyncConfig;
 use crate::core::journal::Journal;
@@ -230,12 +230,37 @@ pub async fn titles_pass_with(
     full_files: bool,
     book: &FormatBook,
 ) -> Result<(PassOk, ApplyReport, FormatChanges), String> {
+    titles_pass_since(deps, engine, full_files, book, None).await
+}
+
+/// A manager pass after the last completed inventory, if any. Only then can
+/// a new file count as an import candidate. Manual inventories stay quiet.
+pub async fn titles_pass_since(
+    deps: &SyncDeps,
+    engine: &Arc<dyn LibraryEngine>,
+    full_files: bool,
+    book: &FormatBook,
+    last_inventory: Option<DateTime<Utc>>,
+) -> Result<(PassOk, ApplyReport, FormatChanges), String> {
     let started = Instant::now();
     let me = engine.engine().clone();
     let info = engine.status().await.map_err(|e| e.to_string())?;
     // The status call is small and constant: its round trip is the engine's latency.
     let latency = started.elapsed();
-    let (titles, formats) = engine.titles_with(book).await.map_err(|e| e.to_string())?;
+    let previews = if last_inventory.is_some() && me.kind == crate::catalog::model::TitleKind::Movie
+    {
+        crate::catalog::movie_imports::configured(&deps.settings)
+    } else {
+        None
+    };
+    let mut previews = previews.map(|rules| crate::catalog::movie_imports::Checks {
+        rules,
+        labels: Default::default(),
+    });
+    let (titles, formats) = engine
+        .titles_with_labels(book, previews.as_mut().map(|checks| &mut checks.labels))
+        .await
+        .map_err(|e| e.to_string())?;
     let listed = titles.len();
     let shows = titles.iter().any(|t| t.files.is_none());
     // The configured Plex servers: a title one of them lists stays when the manager drops it.
@@ -246,13 +271,14 @@ pub async fn titles_pass_with(
         .filter(|s| s.kind() == "plex")
         .map(|s| s.id().to_string())
         .collect();
-    let mut total = apply_titles(
+    let mut total = apply_titles_with_rules(
         &deps.pool,
         &deps.journal,
         &me,
         titles,
         deps.assess.clone(),
         &servers,
+        previews,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -721,7 +747,7 @@ impl Handler for TitlesJob {
             .await
             .map_err(|e| Failed::from(format!("the format book could not be read: {e}")))?;
         let (started, at) = (Instant::now(), Utc::now());
-        let (outcome, last) = match titles_pass_with(&deps, &engine, full, &book).await {
+        let (outcome, last) = match titles_pass_since(&deps, &engine, full, &book, full_at).await {
             Ok((ok, _, formats)) => (
                 Ok(ok),
                 Last::Titles {

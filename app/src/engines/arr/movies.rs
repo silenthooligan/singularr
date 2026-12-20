@@ -1,5 +1,43 @@
 //! Radarr as a library engine: movies, their files and their custom formats.
 use super::*;
+use singularr_sdk::kinds::ResolvedLabels;
+use std::collections::{BTreeMap, HashSet};
+
+/// Keep the same names for catalog use. Previews must also know about
+/// missing ids, repeated ids and names that could refer to several ids.
+#[derive(Default)]
+struct Labels {
+    names: HashMap<i64, String>,
+    uncertain: HashSet<i64>,
+}
+
+impl Labels {
+    fn read(rows: impl Iterator<Item = (i64, String)>, check: bool) -> Self {
+        let mut labels = Self::default();
+        let mut ids = HashMap::new();
+        for (id, name) in rows {
+            if check {
+                if id <= 0
+                    || name.is_empty()
+                    || name.trim() != name
+                    || name.chars().any(char::is_control)
+                    || labels.names.contains_key(&id)
+                {
+                    labels.uncertain.insert(id);
+                }
+                if let Some(other) = ids.insert(name.to_ascii_lowercase(), id) {
+                    labels.uncertain.extend([other, id]);
+                }
+            }
+            labels.names.insert(id, name);
+        }
+        labels
+    }
+
+    fn known(&self, id: i64) -> bool {
+        self.names.contains_key(&id) && !self.uncertain.contains(&id)
+    }
+}
 
 pub struct Radarr {
     pub(super) client: ArrClient,
@@ -151,15 +189,40 @@ impl LibraryEngine for Radarr {
         &self,
         book: &FormatBook,
     ) -> Result<(Vec<TitleFacts>, FormatChanges), EngineError> {
-        let tags = self.client.tags().await?;
-        let profiles = self.client.profiles().await?;
+        self.titles_with_labels(book, None).await
+    }
+
+    async fn titles_with_labels(
+        &self,
+        book: &FormatBook,
+        mut labels: Option<&mut BTreeMap<i64, ResolvedLabels>>,
+    ) -> Result<(Vec<TitleFacts>, FormatChanges), EngineError> {
+        let raw: Vec<RawTag> = self.client.get("tags", "/tag").await?;
+        let tags = Labels::read(raw.into_iter().map(|t| (t.id, t.label)), labels.is_some());
+        let raw: Vec<RawProfile> = self
+            .client
+            .get("quality profiles", "/qualityprofile")
+            .await?;
+        let profiles = Labels::read(raw.into_iter().map(|p| (p.id, p.name)), labels.is_some());
         let movies: Vec<RawMovie> = self.client.get("movies", "/movie").await?;
         let mut titles: Vec<TitleFacts> = movies
             .into_iter()
             .map(|m| {
+                if let Some(known) = &mut labels {
+                    known.insert(
+                        m.id,
+                        ResolvedLabels {
+                            profile: m.quality_profile_id.is_some_and(|id| profiles.known(id)),
+                            tags: m
+                                .tags
+                                .as_ref()
+                                .is_some_and(|ids| ids.iter().all(|id| tags.known(*id))),
+                        },
+                    );
+                }
                 let profile = m
                     .quality_profile_id
-                    .and_then(|id| profiles.get(&id).cloned());
+                    .and_then(|id| profiles.names.get(&id).cloned());
                 let files: Vec<FileFacts> = m
                     .movie_file
                     .map(|f| file_facts(f, App::Radarr))
@@ -212,7 +275,7 @@ impl LibraryEngine for Radarr {
                     // catalog fills it in.
                     lane: None,
                     profile,
-                    tags: tag_names(&m.tags, &tags),
+                    tags: tag_names(m.tags.as_deref().unwrap_or_default(), &tags.names),
                     added_at: date(&m.added),
                     file_count: files.len() as i32,
                     size_bytes: m.size_on_disk.unwrap_or(0),

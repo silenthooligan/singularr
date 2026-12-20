@@ -211,7 +211,7 @@ fn folder_path(path: &str) -> Option<&str> {
     Some(path)
 }
 
-fn valid_tag(label: &str) -> bool {
+pub(super) fn valid_tag(label: &str) -> bool {
     label
         .as_bytes()
         .first()
@@ -222,6 +222,14 @@ fn valid_tag(label: &str) -> bool {
 }
 
 impl Rules {
+    pub(super) fn minimum_minutes(&self) -> u16 {
+        self.settings.minimum_minutes
+    }
+
+    pub(super) fn short_percent(&self) -> u8 {
+        self.settings.short_percent
+    }
+
     pub fn new(settings: Settings) -> Result<Self, Invalid> {
         if settings.minimum_minutes == 0 {
             return Err(Invalid {

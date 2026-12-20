@@ -86,6 +86,11 @@
   /* A `rows` field: a header line, one line of inputs per row, and Add. On a phone each row is a card. */
   .st-rowsedit { display: grid; gap: 6px; }
   .st-rowshead, .st-rowsitem { display: grid; grid-template-columns: minmax(72px, 0.5fr) minmax(0, 1.25fr) minmax(0, 1.25fr) 30px; gap: 6px; align-items: center; }
+  @media (min-width: 721px) {
+    [data-group="movieImports"] :is(.st-rowshead, .st-rowsitem) {
+      grid-template-columns: repeat(2, minmax(0, 1fr)) 30px;
+    }
+  }
   .st-rowshead span { color: var(--text-2); font-size: var(--fs-sm); font-weight: 550; }
   .st-cell { display: grid; min-inline-size: 0; }
   .st-cell > span { display: none; color: var(--text-2); font-size: var(--fs-sm); }

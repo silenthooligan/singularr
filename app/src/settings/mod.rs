@@ -5,6 +5,7 @@
 
 pub mod registry;
 
+use crate::catalog::movie_imports as imports;
 use crate::core::config::Config;
 use crate::core::model::{Area, Need};
 use singularr_platform::settings::Described;
@@ -54,6 +55,7 @@ impl Described for Config {
             "general.managementPath" => (value.as_str() == Some("connected")
                 && !self.integrations.iter().any(|i| i.configured_manager()))
             .then(|| "Needs a configured Radarr or Sonarr".to_string()),
+            imports::PROFILES | imports::GROUPS | imports::EDITIONS => imports::refuse(key, value),
             setup::ROOTS => {
                 let own = setup::own_folders(self);
                 let value = value.clone();
@@ -106,6 +108,7 @@ impl Described for Config {
             runs::PAUSED_BATCH,
         ];
         match key {
+            k if imports::FIELDS.contains(&k) => FieldNeed::Owner,
             k if QUEUE.contains(&k) => FieldNeed::Grant(Need::change(Area::Processing, "queue")),
             crate::policy::saved::SOURCE => {
                 FieldNeed::Grant(Need::change(Area::Settings, "profiles"))

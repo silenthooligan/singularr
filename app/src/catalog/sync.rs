@@ -114,6 +114,7 @@ struct Planned {
     change: FileChange,
     /// The incoming file with its hash and assessment, for every change but a removal.
     file: Option<(FileFacts, String, Assessment)>,
+    preview: Option<Value>,
 }
 
 /// One title of one engine, for the file writes and their events.
@@ -163,7 +164,11 @@ fn plan_files(
                 let assessment = assess.assess(&file, title);
                 Some((file, hashes[i].clone(), assessment))
             });
-            Planned { change, file }
+            Planned {
+                change,
+                file,
+                preview: None,
+            }
         })
         .collect()
 }
@@ -246,6 +251,13 @@ async fn write_files(
     let touched = !plan.is_empty();
     for planned in plan {
         let lane = t.lane.as_deref();
+        let subject = |file: &FileFacts| {
+            let mut body = subject_json(engine, t, file.season_number, &file.episode_numbers);
+            if let Some(preview) = planned.preview {
+                body["movieImport"] = preview;
+            }
+            body
+        };
         match (planned.change, planned.file) {
             (FileChange::Remove(id), _) => {
                 let Some(old) = store::copy_in(tx.conn(), id).await? else {
@@ -286,7 +298,7 @@ async fn write_files(
                     id,
                     &actor,
                     merge(
-                        subject_json(engine, t, file.season_number, &file.episode_numbers),
+                        subject(&file),
                         merge(
                             new_copy_json(id, lane, &file, &a, false),
                             json!({ "protections": a.protections }),
@@ -323,7 +335,7 @@ async fn write_files(
                     id,
                     &actor,
                     merge(
-                        subject_json(engine, t, file.season_number, &file.episode_numbers),
+                        subject(&file),
                         json!({
                             "old": before.as_ref().map(old_copy_json),
                             "new": new_copy_json(id, lane, &file, &a, true),
@@ -430,6 +442,18 @@ pub async fn apply_titles(
     assess: Arc<dyn Assess>,
     servers: &[String],
 ) -> Result<ApplyReport, SyncError> {
+    apply_titles_with_rules(pool, journal, engine, titles, assess, servers, None).await
+}
+
+pub(crate) async fn apply_titles_with_rules(
+    pool: &PgPool,
+    journal: &Journal,
+    engine: &EngineRef,
+    titles: Vec<TitleFacts>,
+    assess: Arc<dyn Assess>,
+    servers: &[String],
+    rules: Option<super::movie_imports::Checks>,
+) -> Result<ApplyReport, SyncError> {
     let links = store::engine_links(pool, &engine.id).await?;
     if implausible(links.len(), titles.len()) {
         return Err(SyncError::Implausible {
@@ -461,7 +485,7 @@ pub async fn apply_titles(
             let title_changed = link
                 .as_ref()
                 .is_none_or(|l| l.facts_hash != ingest::title_facts_hash(&facts));
-            let files = match facts.files.take() {
+            let mut files = match facts.files.take() {
                 Some(files) => plan_files(
                     &existing,
                     files,
@@ -475,6 +499,21 @@ pub async fn apply_titles(
                 ),
                 None => Vec::new(),
             };
+            if let Some(rules) = &rules
+                && facts.kind == super::model::TitleKind::Movie
+            {
+                for change in &mut files {
+                    if matches!(
+                        change.change,
+                        FileChange::Add(_) | FileChange::Replace { .. }
+                    ) && let Some((file, _, assessment)) = &change.file
+                    {
+                        change.preview = Some(super::movie_imports::preview(
+                            rules, &facts, file, assessment,
+                        ));
+                    }
+                }
+            }
             if title_changed || !files.is_empty() {
                 plans.push(TitlePlan {
                     facts,
@@ -590,6 +629,7 @@ pub async fn apply_titles(
                 keys.iter()
                     .map(|k| Planned {
                         change: FileChange::Remove(k.id),
+                        preview: None,
                         file: None,
                     })
                     .collect()

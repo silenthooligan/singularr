@@ -360,7 +360,15 @@
         else dropRow.closest('[data-rowitem]').remove();
         $('[data-addrow]', box).hidden = fullRows(f, $$('[data-rowitem]', box).length);
         changed({ target: box });
-        if (addRow) $$('[data-rowitem]', box).pop()?.querySelector('input')?.focus();
+        if (addRow) {
+          const input = $$('[data-rowitem]', box).pop()?.querySelector('input');
+          input?.focus();
+          const bar = box.closest('[data-group="movieImports"]')?.querySelector('.st-bar');
+          if (input && bar && !bar.hidden && matchMedia('(min-width: 721px)').matches
+            && input.getBoundingClientRect().bottom > bar.getBoundingClientRect().top) {
+            input.scrollIntoView({ block: 'center' });
+          }
+        }
         return;
       }
       const chip = t.closest('.st-chips [data-v]');

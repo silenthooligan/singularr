@@ -116,6 +116,9 @@
           $(`[data-panels="${fn.place || 'bottom'}"]`, host).append(slot);
           try { await fn(slot, s); } catch (e) { console.error(e); slot.innerHTML = String(MQ.callout(`Couldn't load ${humanize(p)}`, String(e.message || e), 'bad')); }
         }
+        if (s.id === 'integrations' && MQ.hash.get('panel') === 'movieImports' && matchMedia('(min-width: 721px)').matches) {
+          $('#group-movieImports', host)?.scrollIntoView({ block: 'center' });
+        }
         if (!groups.length && !panels.length) host.append(MQ.el(String(MQ.empty('No settings', '', 'settings'))));
         openFromHash();
       }

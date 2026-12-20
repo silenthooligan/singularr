@@ -930,3 +930,78 @@ fn queue_roots_show_their_columns_and_the_library_document_is_tdarr_s_fields() {
         [("media", "/srv/queue", "/srv/cache")]
     );
 }
+
+#[tokio::test]
+async fn only_the_owner_can_preview_movie_imports_and_a_bad_mapping_names_its_row() {
+    let s = settings(&[]);
+    assert!(imports::configured(&s).is_none());
+    let all = Caller::Key {
+        id: 2,
+        name: "all".into(),
+        grants: vec![Grant::whole(Area::All)],
+    };
+    for key in imports::FIELDS {
+        assert!(Config::need_of(key).allows(&owner()));
+        assert!(!Config::need_of(key).allows(&all));
+        assert_eq!(find(&s.view(&owner()), key).key, key);
+    }
+    let check = |key, raw: Value| validate(registry::field(key).unwrap(), &raw);
+    for (key, bad) in [
+        (imports::MINIMUM, 0),
+        (imports::PERCENT, 100),
+        (imports::PERCENT, 0),
+    ] {
+        assert!(check(key, json!(bad)).is_err());
+    }
+    let bad_path = json!([{"profile":"Standard", "root":"/films/../shows"}]);
+    assert!(
+        check(imports::PROFILES, bad_path)
+            .unwrap_err()
+            .contains("Row 1")
+    );
+    for (key, bad, row) in [
+        (
+            imports::PROFILES,
+            json!([{"profile":"HD", "root":"/hd"},{"profile":"hd","root":"/archive"}]),
+            "Row 2",
+        ),
+        (
+            imports::GROUPS,
+            json!([{"group":"North","tag":"bad tag"}]),
+            "Row 1",
+        ),
+        (
+            imports::EDITIONS,
+            json!([{"edition":"Final","tag":"final"},{"edition":"FINAL","tag":"Final"}]),
+            "Row 2",
+        ),
+    ] {
+        let clean = check(key, bad).unwrap();
+        assert!(s.config().refuse(key, &clean).await.unwrap().contains(row));
+    }
+    for (key, valid, off) in [
+        (
+            imports::PROFILES,
+            json!([{"profile":"Standard", "root":"/movies"}]),
+            json!([]),
+        ),
+        (
+            imports::GROUPS,
+            json!([{"group":"North", "tag":"north"}]),
+            json!([]),
+        ),
+        (
+            imports::EDITIONS,
+            json!([{"edition":"Final", "tag":"final"}]),
+            json!([]),
+        ),
+        (imports::RUNTIME, json!(true), json!(false)),
+    ] {
+        let clean = check(key, valid).unwrap();
+        assert!(s.config().refuse(key, &clean).await.is_none());
+        save(&s, INSTANCE, key, clean);
+        assert!(imports::configured(&s).is_some());
+        save(&s, INSTANCE, key, off);
+        assert!(imports::configured(&s).is_none());
+    }
+}

@@ -109,6 +109,14 @@ pub struct FormatBook {
     pub refreshed_at: Option<DateTime<Utc>>,
 }
 
+/// Which manager labels on a title came from complete, unambiguous records.
+/// A missing entry means the adapter cannot attest to either field.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedLabels {
+    pub profile: bool,
+    pub tags: bool,
+}
+
 /// What one titles read changed in a [`FormatBook`]: the entries it wrote or replaced, the files
 /// whose entries go, the new time of a read that asked about every file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -552,6 +560,15 @@ pub trait LibraryEngine: Send + Sync {
         _book: &FormatBook,
     ) -> Result<(Vec<TitleFacts>, FormatChanges), EngineError> {
         Ok((self.titles().await?, FormatChanges::default()))
+    }
+    /// Read the same titles, optionally keeping which labels were resolved on
+    /// each engine title id. No additional manager reads are required.
+    async fn titles_with_labels(
+        &self,
+        book: &FormatBook,
+        _labels: Option<&mut BTreeMap<i64, ResolvedLabels>>,
+    ) -> Result<(Vec<TitleFacts>, FormatChanges), EngineError> {
+        self.titles_with(book).await
     }
     /// The files of one title. Used for shows.
     async fn files(&self, engine_title_id: i64) -> Result<Vec<FileFacts>, EngineError>;

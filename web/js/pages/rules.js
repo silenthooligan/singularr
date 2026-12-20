@@ -143,6 +143,28 @@
       }
 
       /* ============================================================ More */
+      function importsSection(pane) {
+        if (!MQ.live || !matchMedia('(min-width: 721px)').matches) return;
+        const host = $('#more-imports', pane);
+        if (!host) return;
+        const body = $('.mq-panel-body', host);
+        const read = async () => {
+          body.textContent = 'Reading import previews…';
+          const page = await MQ.api('/journal?limit=100&kind=file.added,file.upgraded,file.replaced').catch(() => null);
+          if (!Array.isArray(page?.events)) {
+            body.innerHTML = String(html`<p class="muted">Could not read Journal</p><button type="button" class="mq-btn" data-retry-previews>Try again</button>`);
+            $('[data-retry-previews]', body).addEventListener('click', read);
+            return;
+          }
+          const recent = page.events.map(e => [e, MQ.moviePreview(e)]).filter(([, preview]) => preview).slice(0, 5);
+          body.innerHTML = String(html`<p class="muted">Up to 5 previews from the latest 100 file additions and replacements across all libraries. No changes sent to Radarr.</p>
+            ${recent.length ? recent.map(([e, preview]) => html`<article>
+              <h4><a href="${MQ.to('journal', null, { ev: e.id })}">${e.body.title || e.subject?.label || 'Movie import'}</a></h4>
+              <small>${MQ.fmt.datetime(e.at)}</small>${preview}
+            </article>`) : html`<p>No previews in these file changes.</p>`}`);
+        };
+        read();
+      }
       async function drawMore() {
         /* This draw's own view: after the reads below, `view` may be another tab's. */
         const pane = view;
@@ -163,9 +185,14 @@
           <section class="mq-panel" id="more-policy"><div class="mq-panel-head"><h3>Compiled policy</h3></div>
             <div class="mq-panel-body">${policy ? html`${MQ.kv([['Name', policy.name], ['Version', policy.version], ['Source', policy.source], ['Hash', html`<code>${String(policy.hash || '').slice(0, 16)}</code>`], ['Traits', fmt.num((policy.policy?.traits || []).length)], ['Quality profiles', fmt.num((policy.policy?.lanes || []).length)]])}
               <details class="rl-text"><summary>Policy file form</summary><pre class="mq-code">${policy.text || ''}</pre></details>` : html`<p class="muted">Not available</p>`}</div></section>
+          ${MQ.live && matchMedia('(min-width: 721px)').matches ? html`<section class="mq-panel" id="more-imports">
+            <div class="mq-panel-head"><h3>Movie import checks</h3><a class="mq-btn mq-btn--sm" href="${MQ.to('settings', null, { tab: 'integrations', panel: 'movieImports' })}">Settings</a></div>
+            <div class="mq-panel-body"></div>
+          </section>` : ''}
         </div>`);
+        importsSection(pane);
         const section = MQ.hash.get('section');
-        const at = { editions: 'more-editions', protections: 'more-protections', requests: 'more-requests', traits: 'more-policy' }[section];
+        const at = { imports: 'more-imports', editions: 'more-editions', protections: 'more-protections', requests: 'more-requests', traits: 'more-policy' }[section];
         if (at) $(`#${at}`, pane)?.scrollIntoView({ block: 'start' });
       }
 

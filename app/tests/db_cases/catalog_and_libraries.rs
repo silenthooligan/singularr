@@ -31,13 +31,33 @@ async fn a_radarr_listing_becomes_titles_copies_and_journal_events() {
     let policy = Arc::new(ActivePolicy::builtin());
     let deps = deps(&t.pool, &journal, engines.clone(), &policy);
 
-    // First pass: everything is new.
-    let (ok, report) = titles_pass(&deps, &engine, true).await.unwrap();
+    // A new library has no inventory to compare against, even with a rule enabled.
+    deps.settings.remember(
+        singularr::settings::INSTANCE,
+        singularr::catalog::movie_imports::RUNTIME,
+        serde_json::json!(true),
+    );
+    let (ok, report, _) = lifecycle_sync::titles_pass_since(
+        &deps,
+        &engine,
+        true,
+        &singularr::engines::FormatBook::default(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(ok.version.as_deref(), Some("5.14.0.9383"));
     assert_eq!((report.titles_added, report.copies_added), (3, 2));
     let first = kinds(&t.pool, 0).await;
     assert_eq!(count(&first, "title_added"), 3);
     assert_eq!(count(&first, "copy_added"), 2);
+    assert!(
+        core_store::events_after(&t.pool, 0, 100)
+            .await
+            .unwrap()
+            .iter()
+            .all(|e| e.body.get("movieImport").is_none())
+    );
     assert_eq!(first.len(), 5);
     // The same events went out live, in id order.
     let mut live_ids = Vec::new();
@@ -1877,5 +1897,285 @@ async fn a_lost_plex_lease_cannot_write_inventory_through_reconnected_workers() 
     drop(next);
     drop(app);
     drop(send);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn movie_previews_only_travel_with_new_and_replaced_files_after_the_first_scan() {
+    use serde_json::json;
+    use singularr::catalog::movie_imports;
+    use singularr::engines::FormatBook;
+    use singularr::settings::INSTANCE;
+    let Some(t) = TestDb::new("import_previews").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let mut movies: serde_json::Value =
+        serde_json::from_str(&fixture("radarr_movie.json")).unwrap();
+    movies[0]["runtime"] = json!(100);
+    movies[0]["movieFile"]["mediaInfo"] = json!({"runTime":"00:40:00"});
+    movies[0]["movieFile"]["releaseGroup"] = json!("North");
+    record_radarr(
+        &recorded,
+        RADARR,
+        &movies.to_string(),
+        &fixture("radarr_moviefile.json"),
+    );
+    let out = outbound(recorded.clone());
+    let engine: Arc<dyn LibraryEngine> = Arc::new(Radarr::new(arr(
+        "radarr",
+        ArrKind::Radarr,
+        "radarr",
+        RADARR,
+        &out,
+    )));
+    let engines = Arc::new(EngineSet::new(
+        vec![engine.clone()],
+        None,
+        slots(&[("radarr", "radarr", Some("radarr"))]),
+    ));
+    let journal = Journal::new();
+    let policy = Arc::new(ActivePolicy::builtin());
+    let deps = deps(&t.pool, &journal, engines, &policy);
+    assert!(movie_imports::configured(&deps.settings).is_none());
+    deps.settings
+        .remember(INSTANCE, movie_imports::RUNTIME, json!(true));
+    deps.settings.remember(
+        INSTANCE,
+        movie_imports::GROUPS,
+        json!([{"group":"North","tag":"north"}]),
+    );
+    let (_, report, _) = lifecycle_sync::titles_pass_since(
+        &deps,
+        &engine,
+        false,
+        &FormatBook::default(),
+        Some(chrono::Utc::now()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.copies_added, 2);
+    let events = core_store::events_after(&t.pool, 0, 100).await.unwrap();
+    let preview = events
+        .iter()
+        .find(|e| e.kind == "copy_added" && e.body["movieImport"]["runtime"]["movieMinutes"] == 100)
+        .unwrap();
+    let body = &preview.body["movieImport"];
+    assert_eq!(body["mode"], "shadow");
+    assert_eq!(body["runtime"]["outcome"], "shortReported");
+    assert_eq!(body["tags"]["add"], json!(["north"]));
+    assert!(body.get("folder").is_none());
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.kind != "copy_added")
+            .all(|e| e.body.get("movieImport").is_none())
+    );
+    let last = core_store::latest_event_id(&t.pool).await.unwrap();
+    let (_, report, _) = lifecycle_sync::titles_pass_since(
+        &deps,
+        &engine,
+        false,
+        &FormatBook::default(),
+        Some(chrono::Utc::now()),
+    )
+    .await
+    .unwrap();
+    assert!(!report.changed());
+    assert_eq!(core_store::latest_event_id(&t.pool).await.unwrap(), last);
+    let upgraded = Recorded::new();
+    record_radarr(
+        &upgraded,
+        RADARR,
+        &fixture("radarr_movie_upgraded.json"),
+        &fixture("radarr_moviefile_upgraded.json"),
+    );
+    let out = outbound(upgraded.clone());
+    let next: Arc<dyn LibraryEngine> = Arc::new(Radarr::new(arr(
+        "radarr",
+        ArrKind::Radarr,
+        "radarr",
+        RADARR,
+        &out,
+    )));
+    let (_, report, _) = lifecycle_sync::titles_pass_since(
+        &deps,
+        &next,
+        false,
+        &FormatBook::default(),
+        Some(chrono::Utc::now()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.copies_replaced, 1);
+    let events = core_store::events_after(&t.pool, last, 100).await.unwrap();
+    let replacement = events.iter().find(|e| e.kind == "copy_replaced").unwrap();
+    assert_eq!(replacement.body["movieImport"]["mode"], "shadow");
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.kind != "copy_replaced")
+            .all(|e| e.body.get("movieImport").is_none())
+    );
+    for calls in [recorded, upgraded] {
+        let methods = calls.methods_seen();
+        assert!(!methods.is_empty());
+        assert!(methods.iter().all(|method| *method == Method::Get));
+    }
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn movie_previews_require_resolved_labels_and_keep_recorded_editions() {
+    use serde_json::json;
+    use singularr::catalog::movie_imports;
+    use singularr::engines::FormatBook;
+    use singularr::settings::INSTANCE;
+    let Some(t) = TestDb::new("preview_labels").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let template: serde_json::Value = serde_json::from_str(&fixture("radarr_movie.json")).unwrap();
+    let cases = [
+        ("Missing", None),
+        ("Null", Some(json!(null))),
+        ("Partial", Some(json!([1, 99]))),
+        ("Conflict", Some(json!([2]))),
+        ("Invalid", Some(json!([3]))),
+        ("Malformed", Some(json!([6]))),
+        ("Ambiguous", Some(json!([4]))),
+        ("Empty", Some(json!([]))),
+        ("Custom", Some(json!([1]))),
+        ("Composite", Some(json!([]))),
+    ];
+    let mut movies = Vec::new();
+    for (i, (name, tags)) in cases.into_iter().enumerate() {
+        let mut m = template[0].clone();
+        m["id"] = json!(i + 1);
+        m["title"] = json!(name);
+        m["tmdbId"] = json!(40000 + i);
+        m["imdbId"] = json!(null);
+        m["path"] = json!(format!("/old/{name}"));
+        m["qualityProfileId"] = json!(if name == "Conflict" { 2 } else { 1 });
+        m["movieFile"]["id"] = json!(i + 1);
+        m["movieFile"]["relativePath"] = json!(format!("{name}.mkv"));
+        m["movieFile"]["releaseGroup"] = json!("North");
+        m["movieFile"]["edition"] = json!(match name {
+            "Custom" => "Eagle Pictures Release",
+            "Composite" => "Unrated Extended",
+            _ => "",
+        });
+        if let Some(tags) = tags {
+            m["tags"] = tags;
+        } else {
+            m.as_object_mut().unwrap().remove("tags");
+        }
+        movies.push(m);
+    }
+    let read = |path: &str, body: &str| {
+        recorded.answer(Method::Get, &format!("{RADARR}/api/v3/{path}"), 200, body)
+    };
+    read("system/status", &fixture("radarr_system_status.json"));
+    read(
+        "tag",
+        &json!([
+            {"id":1,"label":"north"},{"id":2,"label":"first"},{"id":2,"label":"other"},
+            {"id":3,"label":" "},{"id":4,"label":"duplicate"},{"id":5,"label":"Duplicate"},
+            {"id":6,"label":"bad tag"}
+        ])
+        .to_string(),
+    );
+    read(
+        "qualityprofile",
+        &json!([
+            {"id":1,"name":"Standard"},{"id":2,"name":"HD"},{"id":2,"name":"SD"}
+        ])
+        .to_string(),
+    );
+    read("moviefile", "[]");
+    read("movie", &json!(movies).to_string());
+    let out = outbound(recorded.clone());
+    let engine: Arc<dyn LibraryEngine> = Arc::new(Radarr::new(arr(
+        "radarr",
+        ArrKind::Radarr,
+        "radarr",
+        RADARR,
+        &out,
+    )));
+    let engines = Arc::new(EngineSet::new(
+        vec![engine.clone()],
+        None,
+        slots(&[("radarr", "radarr", Some("radarr"))]),
+    ));
+    let journal = Journal::new();
+    let policy = Arc::new(ActivePolicy::builtin());
+    let deps = deps(&t.pool, &journal, engines, &policy);
+    deps.settings.remember(
+        INSTANCE,
+        movie_imports::GROUPS,
+        json!([{"group":"North","tag":"north"}]),
+    );
+    deps.settings.remember(INSTANCE,movie_imports::PROFILES,json!([
+        {"profile":"Standard","root":"/standard"},{"profile":"HD","root":"/hd"},{"profile":"SD","root":"/sd"}
+    ]));
+    deps.settings.remember(
+        INSTANCE,
+        movie_imports::EDITIONS,
+        json!([
+            {"edition":"Eagle Pictures Release","tag":"custom"},
+            {"edition":"Unrated Extended","tag":"composite"},
+            {"edition":"Theatrical","tag":"default"}
+        ]),
+    );
+    lifecycle_sync::titles_pass_since(
+        &deps,
+        &engine,
+        false,
+        &FormatBook::default(),
+        Some(chrono::Utc::now()),
+    )
+    .await
+    .unwrap();
+    let events = core_store::events_after(&t.pool, 0, 100).await.unwrap();
+    let preview = |name: &str| {
+        let e = events
+            .iter()
+            .find(|e| e.kind == "copy_added" && e.body["title"] == name)
+            .unwrap();
+        &e.body["movieImport"]
+    };
+    for name in [
+        "Missing",
+        "Null",
+        "Partial",
+        "Conflict",
+        "Invalid",
+        "Malformed",
+        "Ambiguous",
+    ] {
+        let tags = &preview(name)["tags"];
+        assert_eq!(tags["add"], json!([]), "{name}");
+        assert_eq!(tags["remove"], json!([]), "{name}");
+        assert_eq!(
+            tags["unknown"],
+            json!(["composite", "custom", "default", "north"]),
+            "{name}"
+        );
+    }
+    assert_eq!(preview("Conflict")["folder"]["outcome"], "missingProfile");
+    assert!(preview("Conflict")["folder"]["expectedRoot"].is_null());
+    assert_eq!(preview("Empty")["folder"]["expectedRoot"], "/standard");
+    assert_eq!(preview("Empty")["tags"]["add"], json!(["north"]));
+    assert_eq!(preview("Custom")["tags"]["add"], json!(["custom"]));
+    assert_eq!(
+        preview("Composite")["tags"]["add"],
+        json!(["composite", "north"])
+    );
+    assert!(
+        recorded
+            .methods_seen()
+            .iter()
+            .all(|method| *method == Method::Get)
+    );
     t.drop_db().await;
 }
