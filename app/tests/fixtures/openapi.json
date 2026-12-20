@@ -16565,6 +16565,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Return entries older than this failure id, excluding the id itself.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         ],
         "responses": {
@@ -23986,7 +23996,8 @@
         "description": "A title's failed releases.",
         "required": [
           "title",
-          "failures"
+          "failures",
+          "hasMore"
         ],
         "properties": {
           "failures": {
@@ -23995,6 +24006,10 @@
               "$ref": "#/components/schemas/FailedRelease"
             },
             "description": "Newest first."
+          },
+          "hasMore": {
+            "type": "boolean",
+            "description": "An older entry exists. Pass the last failure's id as before."
           },
           "title": {
             "type": "string",

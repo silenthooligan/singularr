@@ -358,7 +358,9 @@
     const failures = fail.view?.failures || [];
     if (!failures.length) return '';
     return html`<section class="mq-failrel" aria-labelledby="mq-failrel-h"><h3 id="mq-failrel-h" class="mq-failrel-h">Failed releases</h3>
-      <ul class="mq-failrel-list">${failures.map(failRow)}</ul></section>`;
+      <ul class="mq-failrel-list">${failures.map(failRow)}</ul>
+      ${fail.view.hasMore ? html`<button type="button" class="mq-btn mq-btn--sm" data-older-failures>Show older</button>` : ''}
+    </section>`;
   }
   function failPaint() {
     const block = fail.root && $('[data-failed-releases]', fail.root);
@@ -370,6 +372,35 @@
     fail.root = root;
     fail.view = await MQ.maybe(`failed-releases/${id}.json`);
     failPaint();
+  }
+  async function failOlder(button) {
+    if (button.hasAttribute('aria-busy')) return;
+    const view = fail.view;
+    const before = view.failures.at(-1).id;
+    button.setAttribute('aria-busy', 'true');
+    const r = await MQ.send('GET', `/titles/${encodeURIComponent(id)}/failed-releases?before=${before}`);
+    button.removeAttribute('aria-busy');
+    if (!button.isConnected || fail.view !== view) return;
+    const rows = r.data?.failures;
+    if (!r.ok || r.data?.title !== view.title || !Array.isArray(rows) ||
+        !rows.length || rows.some((f, i) => !Number.isSafeInteger(f?.id) || f.id <= 0 ||
+          f.id >= (i ? rows[i - 1].id : before))) {
+      MQ.toast('Couldn’t load older releases', 'bad');
+      return;
+    }
+    const list = button.closest('.mq-failrel').querySelector('.mq-failrel-list');
+    const first = list.children.length;
+    // Scrolling away during the read can leave the button focused.
+    const rect = button.getBoundingClientRect();
+    const offscreen = rect.top >= innerHeight || rect.bottom <= 0;
+    // Keep pending actions and focus on earlier rows intact.
+    list.insertAdjacentHTML('beforeend', String(html`${rows.map(failRow)}`));
+    view.failures.push(...rows);
+    view.hasMore = r.data.hasMore;
+    if (document.activeElement === button) {
+      list.children[first].querySelector('[data-allow], [data-allowed]')?.focus({ preventScroll: offscreen });
+    }
+    if (!view.hasMore) button.remove();
   }
   /** Allow again pressed: the refusal lifted; the row is drawn from the answer. */
   async function failAllow(button) {
@@ -1417,6 +1448,8 @@
         const remove = e.target.closest('[data-mon-remove]');
         if (remove) { monitorRemove(remove, t); return; }
         if (e.target.closest('[data-mon-retry]')) { wireMonitoring(t, root); return; }
+        const older = e.target.closest('[data-older-failures]');
+        if (older) { failOlder(older); return; }
         const allow = e.target.closest('[data-allow]');
         if (allow) { failAllow(allow); return; }
         const rq = e.target.closest('[data-request]');

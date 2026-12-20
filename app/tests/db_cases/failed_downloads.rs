@@ -771,12 +771,19 @@ async fn an_unusual_torrent_job_id_keeps_both_failures_in_a_batch() {
 
 /// A busy scope pushes its original failure off the title history page.
 async fn newer_failures(pool: &PgPool) {
+    add_newer_failures(pool, 1, 200).await;
+    let (rows, more) = failed::of_title(pool, "movie", 603, None).await.unwrap();
+    assert_eq!(rows.len(), 200);
+    assert!(more);
+}
+
+async fn add_newer_failures(pool: &PgPool, start: i32, end: i32) {
     sqlx::query(
         "WITH more AS (
             INSERT INTO acts (integration, action, idempotency_key, request_hash, request,
                               state, actor, kind)
             SELECT 'qbittorrent', 'grab', 'newer-' || n, 'h', '{}', 'confirmed',
-                   'user:owner', 'client' FROM generate_series(1, 200) n RETURNING id
+                   'user:owner', 'client' FROM generate_series($1::integer, $2::integer) n RETURNING id
          )
          INSERT INTO failed_releases (act_id, open_key, library_id, kind, tmdb_id, title,
                    source, indexer_id, indexer, release_key, download_id, release, protocol,
@@ -784,15 +791,41 @@ async fn newer_failures(pool: &PgPool) {
          SELECT m.id, f.open_key, f.library_id, f.kind, f.tmdb_id, f.title,
                 f.source, f.indexer_id, f.indexer, 'other-' || m.id, 'job-' || m.id,
                 'Another.Release.' || m.id, f.protocol, f.client, f.client_name, 'skipped'
-         FROM more m CROSS JOIN failed_releases f",
+         FROM more m CROSS JOIN (SELECT * FROM failed_releases ORDER BY id LIMIT 1) f",
     )
+    .bind(start)
+    .bind(end)
     .execute(pool)
     .await
     .unwrap();
-    assert_eq!(
-        failed::of_title(pool, "movie", 603).await.unwrap().len(),
-        200
-    );
+}
+
+/// Additional failures between reads do not move the older page.
+#[tokio::test]
+async fn an_older_failure_is_reachable_after_another_failure_arrives() {
+    let Some(fx) = setup("failed_downloads_history_page").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    grabbed(&fx).await;
+    let oldest = fails(&fx, HASH_1).await;
+    newer_failures(pool).await;
+    let path = "/api/v1/titles/movie-603/failed-releases";
+    let first = get_ok(&fx.app, path).await;
+    assert_eq!(first["hasMore"], true);
+    let page = first["failures"].as_array().unwrap();
+    assert_eq!(page.len(), 200);
+    let before = page.last().unwrap()["id"].as_i64().unwrap();
+    let exact = get_ok(&fx.app, &format!("{path}?before={}", page[0]["id"])).await;
+    assert_eq!(exact["failures"].as_array().unwrap().len(), 200);
+    assert_eq!(exact["hasMore"], false);
+    add_newer_failures(pool, 201, 201).await;
+    let last = get_ok(&fx.app, &format!("{path}?before={before}")).await;
+    assert_eq!(last["failures"], json!([oldest]));
+    assert_eq!(last["hasMore"], false);
+    let (status, _, _) = call(&fx.app, "GET", &format!("{path}?before=0"), &OWNER, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    fx.t.drop_db().await;
 }
 
 /// The owner kept a search open while the accepted URL torrent failed. A new grab has to

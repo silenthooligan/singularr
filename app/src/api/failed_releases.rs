@@ -14,7 +14,7 @@
 //!   (`acquire::failed::SEARCH_CAPPED`): a press still searches it. They run where the jobs run.
 
 use super::native_auto::{self, FailureSearch};
-use super::routes::ApiPath;
+use super::routes::{ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::acquire::failed::{self, Failure, SEARCH_CAPPED, SEARCHES_PER_DAY};
 use crate::acquire::grabs::GRAB;
@@ -29,11 +29,11 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgListener;
 use std::time::Duration;
 use tokio::task::JoinHandle;
-use utoipa::{OpenApi, ToSchema};
+use utoipa::{IntoParams, OpenApi, ToSchema};
 
 /// Who starts a failure's search: the failed download, as the journal keeps it
 /// (`user:failed-download`).
@@ -110,6 +110,15 @@ pub(super) struct FailedReleases {
     title: String,
     /// Newest first.
     failures: Vec<FailedRelease>,
+    /// An older entry exists. Pass the last failure's id as before.
+    has_more: bool,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in=Query)]
+pub(super) struct HistoryPage {
+    /// Return entries older than this failure id, excluding the id itself.
+    before: Option<i64>,
 }
 
 fn title_of(id: &str) -> AppResult<(TitleKind, i64)> {
@@ -131,22 +140,24 @@ fn title_of(id: &str) -> AppResult<(TitleKind, i64)> {
 /// A title's releases that failed in their download client, newest first: each refused for its
 /// scope until it is allowed again.
 #[utoipa::path(get, path = "/api/v1/titles/{id}/failed-releases", tag = "acquire",
-    params(("id" = String, Path, description = "`movie-603` or `show-1396`")),
+    params(("id" = String, Path, description = "`movie-603` or `show-1396`"), HistoryPage),
     responses((status = 200, body = FailedReleases), (status = 400, body = ProblemDoc),
         (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 async fn failed_releases(
     State(s): State<AppState>,
     ApiPath(id): ApiPath<String>,
+    ApiQuery(page): ApiQuery<HistoryPage>,
 ) -> AppResult<Json<FailedReleases>> {
     let (kind, tmdb) = title_of(&id)?;
-    let failures = failed::of_title(&s.pool, kind.as_str(), tmdb)
-        .await?
-        .into_iter()
-        .map(FailedRelease::of)
-        .collect();
+    if page.before.is_some_and(|id| id <= 0) {
+        return Err(AppError::bad_request("Choose a positive failure ID."));
+    }
+    let (rows, has_more) = failed::of_title(&s.pool, kind.as_str(), tmdb, page.before).await?;
+    let failures = rows.into_iter().map(FailedRelease::of).collect();
     Ok(Json(FailedReleases {
         title: format!("{}-{tmdb}", kind.as_str()),
         failures,
+        has_more,
     }))
 }
 

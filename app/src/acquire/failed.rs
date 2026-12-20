@@ -420,17 +420,29 @@ async fn refusal_page<'e>(
     .await
 }
 
-/// A title's failures in every library, newest first.
-pub async fn of_title(pool: &PgPool, kind: &str, tmdb: i64) -> Result<Vec<Failure>, sqlx::Error> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+/// One title history page across libraries, newest first, plus whether
+/// another entry exists. A later insert cannot change the next boundary.
+pub async fn of_title(
+    pool: &PgPool,
+    kind: &str,
+    tmdb: i64,
+    before: Option<i64>,
+) -> Result<(Vec<Failure>, bool), sqlx::Error> {
+    const PAGE: usize = 200;
+    let mut rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM failed_releases
-         WHERE kind = $1 AND tmdb_id = $2
-         ORDER BY id DESC LIMIT 200"
+         WHERE kind = $1 AND tmdb_id = $2 AND ($3::bigint IS NULL OR id < $3)
+         ORDER BY id DESC LIMIT $4"
     )))
     .bind(kind)
     .bind(tmdb)
+    .bind(before)
+    .bind((PAGE + 1) as i64)
     .fetch_all(pool)
-    .await
+    .await?;
+    let more = rows.len() > PAGE;
+    rows.truncate(PAGE);
+    Ok((rows, more))
 }
 
 /// The failures of these grabs.
