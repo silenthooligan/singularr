@@ -105,6 +105,7 @@ While the workspace is held, a banner sits at the top of every owner page. Its *
 
 - the backup (when it was taken, its digest) and since when the workspace is held;
 - what waits: acts, notifications, queued processing runs and API keys;
+- a reminder to check viewer access. Viewers removed after the backup have access again. Use **Review viewers** to check who can make requests before you resume.
 - every API key with its creation time and last use, and **Revoke** beside each one. A key you revoked after the backup was taken is active again: revoke it here before you resume;
 - a note that the owner password, two-factor authentication and sign-in settings are the backup's.
 

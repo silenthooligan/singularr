@@ -884,10 +884,10 @@ impl Outbox {
         };
         match cx
             .lease
-            .defer(&mut tx, wait, HELD, crate::hold::WAITING)
+            .defer_and_commit(tx, wait, HELD, crate::hold::WAITING)
             .await
         {
-            Ok(()) => tx.commit().await.map_err(db),
+            Ok(()) => Ok(()),
             // The job is not this run's any more: its next run looks again.
             Err(LeaseError::Lost) => Ok(()),
             Err(LeaseError::Db(e)) => Err(db(e)),
