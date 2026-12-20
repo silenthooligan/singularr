@@ -120,8 +120,8 @@ fn held_file(row: store::CopyRow, editions: &EditionList, tags: &[String]) -> He
 }
 
 /// What a Native library holds for what is searched: the files of its media server section for
-/// the movie or the one episode, read with the title's tags; else, when the section holds the
-/// title, a current file that was not read; else nothing.
+/// the movie or the one episode, read with the title's tags. Without a matching file, a held
+/// movie or an incomplete episode inventory leaves the file unknown.
 pub async fn holding(
     pool: &PgPool,
     library: &DefinedLibrary,
@@ -142,19 +142,31 @@ pub async fn holding(
             page: None,
             per_page: None,
         };
-        let (rows, _) =
-            store::title_copies(pool, title_id, &q, Paging::new(Some(1), Some(200))).await?;
-        for row in rows {
-            if episode.is_some_and(|(_, e)| !row.episode_numbers.contains(&e)) {
-                continue;
+        for page in 1.. {
+            let paging = Paging::new(Some(page), Some(200));
+            let (rows, total) = store::title_copies(pool, title_id, &q, paging).await?;
+            let read = i64::from(paging.page) * i64::from(paging.per_page);
+            let last = rows.len() < paging.per_page as usize || read >= total;
+            for row in rows {
+                if episode.is_some_and(|(_, e)| !row.episode_numbers.contains(&e)) {
+                    continue;
+                }
+                files.push(held_file(row, editions, tags));
             }
-            files.push(held_file(row, editions, tags));
+            if last {
+                break;
+            }
         }
     }
     if !files.is_empty() {
         return Ok(Holding::Files(files));
     }
-    Ok(if store::native_holds(pool, &library.id, title_id).await? {
+    let unknown = if episode.is_some() {
+        store::episode_unknown(pool, &library.id, title_id, episode, None).await?
+    } else {
+        store::native_holds(pool, &library.id, title_id).await?
+    };
+    Ok(if unknown {
         Holding::Unread
     } else {
         Holding::Nothing
@@ -162,7 +174,7 @@ pub async fn holding(
 }
 
 /// What a Native library holds of a whole show, read once: each episode's files in its media
-/// server section, and whether the section holds the show.
+/// server section, and whether gaps in the listing are unverified.
 pub struct ShowHolding {
     files: BTreeMap<(i32, i32), Vec<HeldFile>>,
     held: bool,
@@ -222,7 +234,8 @@ pub async fn show_holding(
             }
         }
     }
-    out.held = store::native_holds(pool, &library.id, title_id).await?;
+    let read: Vec<_> = out.files.keys().copied().collect();
+    out.held = store::episode_unknown(pool, &library.id, title_id, None, Some(&read)).await?;
     Ok(out)
 }
 
@@ -333,7 +346,7 @@ pub fn movie_state(
 
 /// An episode's state in a library, as a movie's ([`movie_state`]) with its own words: Not aired
 /// ([`aired`]) without a file, whatever the media server holds of the show; Unverified for an
-/// aired episode of a show the media server holds.
+/// aired episode when the media server's inventory is incomplete.
 pub fn episode_state(
     monitored: bool,
     has_aired: bool,

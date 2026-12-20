@@ -267,7 +267,7 @@ impl Plex {
                 "read-back",
                 &format!("/library/metadata/{show}/allLeaves?includeGuids=1"),
                 "",
-                TYPE_EPISODE,
+                (TYPE_EPISODE, section),
                 MAX_PAGES,
                 |items| rows.extend_from_slice(items),
             )

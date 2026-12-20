@@ -30,6 +30,8 @@ pub struct SectionFiles {
     pub kind: TitleKind,
     /// The Native library's quality profile: the lane its files are assessed in.
     pub lane: Option<String>,
+    /// The positive episode count Plex reported for each show by its rating key.
+    pub episode_counts: Vec<(String, i64)>,
     /// Every file the section's listings named; `None` when they could not be read.
     pub files: Option<Vec<ServerFile>>,
 }
@@ -296,6 +298,23 @@ pub async fn write_server_files(
             if section.kind == TitleKind::Movie {
                 touched.extend(dropped);
             }
+        }
+        // Each refreshed title starts without coverage. Only a nonempty
+        // episode listing from this same pass can supply it. Check the
+        // distinct readable episodes against the count when using it.
+        if !files.is_empty() && !section.episode_counts.is_empty() {
+            let (keys, counts): (Vec<_>, Vec<_>) = section.episode_counts.drain(..).unzip();
+            sqlx::query(
+                "UPDATE title_server t SET listed_episodes = e.episodes
+                 FROM unnest($3::text[], $4::bigint[]) AS e(key, episodes)
+                 WHERE t.server=$1 AND t.library_id=$2 AND t.rating_key=e.key",
+            )
+            .bind(server)
+            .bind(&section.library)
+            .bind(keys)
+            .bind(counts)
+            .execute(&mut *conn)
+            .await?;
         }
         section.files = Some(files);
         read.push((section, titles, HashMap::new()));

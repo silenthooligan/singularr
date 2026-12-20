@@ -25,6 +25,7 @@ use crate::core::outbound::{Calls, OutRequest, Outbound, encode_component, expec
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use singularr_sdk::kinds::EpisodeInventory;
 
 /// The kind of engine the Plex server is, in the engine list.
 pub const KIND: &str = "plex";
@@ -446,11 +447,30 @@ fn episode_row_files(v: &Value) -> Vec<ServerFile> {
     match (
         text(v, "grandparentRatingKey").filter(|k| is_key(k)),
         number("parentIndex"),
-        number("index"),
+        number("index").filter(|n| *n > 0),
     ) {
         (Some(show), Some(season), Some(episode)) => files(v, &show, Some(season), Some(episode)),
         _ => Vec::new(),
     }
+}
+
+/// Inventory pages can omit availability flags. If supplied, a negative
+/// or unreadable flag disqualifies that version as proof of coverage.
+/// A different version with a complete set of parts is sufficient.
+fn readable_episode_version(row: &Value) -> bool {
+    list(row, "Media").iter().any(|media| {
+        let parts = list(media, "Part");
+        !parts.is_empty()
+            && parts.iter().all(|part| {
+                int(part, "id").is_some_and(|id| id > 0)
+                    && part["file"]
+                        .as_str()
+                        .is_some_and(|path| !path.trim().is_empty())
+                    && ["exists", "accessible"].iter().all(|key| {
+                        part.get(*key).is_none() || episode::flag(part, key) == Some(true)
+                    })
+            })
+    })
 }
 
 /// Add the files of a page of episode rows to `out`: a part listed under several episodes (one
@@ -459,12 +479,33 @@ fn add_episode_files(
     rows: &[Value],
     out: &mut Vec<ServerFile>,
     at: &mut std::collections::HashMap<i64, usize>,
+    unread: &mut std::collections::HashSet<String>,
 ) {
     for row in rows {
-        for file in episode_row_files(row) {
+        let parts = episode_row_files(row);
+        if parts.is_empty() || !readable_episode_version(row) {
+            // Do not let a lucky count mask an explicitly unreadable
+            // episode. An unidentifiable row affects the whole section.
+            unread.insert(
+                text(row, "grandparentRatingKey")
+                    .filter(|k| is_key(k))
+                    .unwrap_or_default(),
+            );
+        }
+        for file in parts {
             match at.get(&file.id) {
                 Some(&i) => {
                     let held = &mut out[i];
+                    // A file can carry multiple numbers of a single season.
+                    // Do not invent a number under the first season or show.
+                    if held.item_key != file.item_key
+                        || held.season != file.season
+                        || held.path != file.path
+                    {
+                        unread.insert(held.item_key.clone());
+                        unread.insert(file.item_key);
+                        continue;
+                    }
                     for e in file.episodes {
                         if !held.episodes.contains(&e) {
                             held.episodes.push(e);
@@ -946,7 +987,7 @@ impl Plex {
                 encode_component(section)
             ),
             ratings,
-            kind,
+            (kind, section),
             MAX_PAGES,
             |items| out.extend_from_slice(items),
         )
@@ -962,13 +1003,23 @@ impl Plex {
         what: &'static str,
         query: &str,
         suffix: &str,
-        kind: u32,
+        (kind, section): (u32, &str),
         max_pages: usize,
         mut take: impl FnMut(&[Value]) + Send,
     ) -> Result<(), EngineError> {
         let mut read = 0usize;
         let mut expected = None;
         let mut seen = std::collections::HashSet::new();
+        let expected_type = match kind {
+            TYPE_SHOW => Some("show"),
+            TYPE_EPISODE => Some("episode"),
+            _ => None,
+        };
+        let wrong_section = |v: &Value| {
+            expected_type.is_some()
+                && v.get("librarySectionID").is_some()
+                && text(v, "librarySectionID").as_deref() != Some(section)
+        };
         for _ in 0..max_pages {
             let start = read;
             let answer = self
@@ -993,18 +1044,23 @@ impl Plex {
                 _ => return Err(self.invalid_listing(what)),
             };
             let total = int(container, "totalSize");
-            if ["size", "totalSize", "offset"]
-                .iter()
-                .any(|key| container.get(*key).is_some() && int(container, key).is_none())
+            if wrong_section(container)
+                || ["size", "totalSize", "offset"]
+                    .iter()
+                    .any(|key| container.get(*key).is_some() && int(container, key).is_none())
                 || int(container, "offset").is_some_and(|n| usize::try_from(n) != Ok(start))
                 || int(container, "size").is_some_and(|n| usize::try_from(n) != Ok(items.len()))
                 || expected.zip(total).is_some_and(|(a, b)| a != b)
                 || total.is_some_and(|n| n < 0 || n < (start + items.len()) as i64)
                 || items.iter().any(|row| {
-                    text(row, "ratingKey").is_none_or(|key| {
-                        (matches!(kind, TYPE_MOVIE | TYPE_SHOW | TYPE_EPISODE) && !is_key(&key))
-                            || !seen.insert(key)
-                    })
+                    wrong_section(row)
+                        || expected_type.is_some_and(|t| {
+                            row.get("type").is_some() && text(row, "type").as_deref() != Some(t)
+                        })
+                        || text(row, "ratingKey").is_none_or(|key| {
+                            (matches!(kind, TYPE_MOVIE | TYPE_SHOW | TYPE_EPISODE) && !is_key(&key))
+                                || !seen.insert(key)
+                        })
                 })
             {
                 return Err(self.invalid_listing(what));
@@ -1081,7 +1137,15 @@ impl MediaServer for Plex {
         &self,
         section: &ServerSection,
     ) -> Result<Option<Vec<ServerFile>>, EngineError> {
-        // Mapped page by page: a section of many episodes is never held as listed.
+        Ok(self.episode_inventory(section).await?.map(|i| i.files))
+    }
+
+    async fn episode_inventory(
+        &self,
+        section: &ServerSection,
+    ) -> Result<Option<EpisodeInventory>, EngineError> {
+        // Track incomplete shows across all pages while retaining readable files.
+        let mut unread = std::collections::HashSet::new();
         let mut out = Vec::new();
         let mut at = std::collections::HashMap::new();
         self.pages(
@@ -1091,12 +1155,20 @@ impl MediaServer for Plex {
                 encode_component(&section.key)
             ),
             "",
-            TYPE_EPISODE,
+            (TYPE_EPISODE, &section.key),
             MAX_EPISODE_PAGES,
-            |rows| add_episode_files(rows, &mut out, &mut at),
+            |rows| add_episode_files(rows, &mut out, &mut at, &mut unread),
         )
         .await?;
-        Ok(Some(out))
+        let readable_shows = out
+            .iter()
+            .filter(|f| !unread.contains("") && !unread.contains(&f.item_key))
+            .map(|f| f.item_key.clone())
+            .collect();
+        Ok(Some(EpisodeInventory {
+            files: out,
+            readable_shows,
+        }))
     }
 
     async fn artists(&self, section: &str) -> Result<Vec<ServerArtist>, EngineError> {
@@ -1759,9 +1831,12 @@ mod tests {
             json!({"ratingKey":"13","grandparentRatingKey":"1396","parentIndex":1,"index":1,"Media":part(8)}),
             json!({"ratingKey":"14","grandparentRatingKey":"1396","parentIndex":1,"index":2}),
             json!({"ratingKey":"15","parentIndex":1,"index":3,"Media":part(9)}),
+            json!({"ratingKey":"16","grandparentRatingKey":"1396","parentIndex":0,"index":1,"Media":part(10)}),
         ];
         let (mut out, mut at) = (Vec::new(), std::collections::HashMap::new());
-        add_episode_files(&rows, &mut out, &mut at);
+        let mut unread = std::collections::HashSet::new();
+        add_episode_files(&rows, &mut out, &mut at, &mut unread);
+        assert!(unread.contains("1396") && unread.contains(""));
         let read: Vec<(i64, &str, Option<i32>, Vec<i32>)> = out
             .iter()
             .map(|f| (f.id, f.item_key.as_str(), f.season, f.episodes.clone()))
@@ -1770,7 +1845,8 @@ mod tests {
             read,
             vec![
                 (7, "1396", Some(2), vec![1, 2]),
-                (8, "1396", Some(1), vec![1])
+                (8, "1396", Some(1), vec![1]),
+                (10, "1396", Some(0), vec![1])
             ]
         );
     }

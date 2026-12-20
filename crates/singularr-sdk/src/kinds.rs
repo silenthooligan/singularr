@@ -1150,6 +1150,15 @@ pub struct ServerItem {
     pub files: Option<Vec<ServerFile>>,
 }
 
+/// Readable files and the shows for which every listed episode could be
+/// associated with a part. The catalog still checks the reported episode
+/// count before using this evidence to establish a missing episode.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EpisodeInventory {
+    pub files: Vec<ServerFile>,
+    pub readable_shows: std::collections::HashSet<String>,
+}
+
 /// One file of a movie or of episodes, as a media server's listing names it (Plex's `Part` of a
 /// `Media`): where it is, its size and what the server read of it. A file Plex lists under two
 /// or more episodes is one file holding each of them.
@@ -1458,6 +1467,19 @@ pub trait MediaServer: Send + Sync {
         _section: &ServerSection,
     ) -> Result<Option<Vec<ServerFile>>, EngineError> {
         Ok(None)
+    }
+    /// Adapters without episode coverage evidence still contribute their files.
+    async fn episode_inventory(
+        &self,
+        section: &ServerSection,
+    ) -> Result<Option<EpisodeInventory>, EngineError> {
+        Ok(self
+            .episode_files(section)
+            .await?
+            .map(|files| EpisodeInventory {
+                files,
+                ..EpisodeInventory::default()
+            }))
     }
     async fn artists(&self, section: &str) -> Result<Vec<ServerArtist>, EngineError>;
     async fn albums(&self, section: &str) -> Result<Vec<ServerAlbum>, EngineError>;

@@ -7,7 +7,7 @@
 //! the music of every music section (artists, albums, tracks). On the Native path, the files of
 //! the movies and episodes of each section a Native library stands for (`catalog::server_files`):
 //! a section whose episode listing fails keeps its files, and the pass goes on. Everything is
-//! written in one transaction; a pass that fails writes nothing and the loop goes on.
+//! written in one transaction. A failed read preserves the files and invalidates gap evidence.
 
 use super::sync::SyncDeps;
 use crate::catalog::model::{Library, TitleKind};
@@ -130,6 +130,26 @@ fn implausible_listing(
 
 /// One pass over the server.
 pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<PassOk, String> {
+    let result = inventory(deps, server).await;
+    if result.is_err() && server.kind() == "plex" {
+        // Even a failure before the first section was listed invalidates
+        // the previous proof of absence. Never discard a known copy.
+        let mut tx = deps.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("UPDATE title_server SET listed_episodes=NULL WHERE server=$1 AND listed_episodes IS NOT NULL")
+            .bind(server.id())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        deps.journal
+            .check_fence(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+    }
+    result
+}
+
+async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<PassOk, String> {
     let started = Instant::now();
     let identity = server.identity().await.map_err(|e| e.to_string())?;
     let took = started.elapsed();
@@ -163,12 +183,20 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
                     .iter()
                     .find(|n| n.stands_for(identity.machine_id.as_deref(), &s.key, &lib.kind));
                 let mut files: Option<Vec<_>> = source.map(|_| Vec::new());
+                let mut episode_counts = Vec::new();
                 for item in server.items(s).await.map_err(|e| e.to_string())? {
                     if item.kind != lib.kind {
                         continue;
                     }
                     if let (Some(all), Some(listed)) = (files.as_mut(), item.files) {
                         all.extend(listed);
+                    }
+                    if source.is_some()
+                        && lib.kind == "show"
+                        && item.listed.is_empty()
+                        && let Some(count) = item.episodes.filter(|count| *count > 0)
+                    {
+                        episode_counts.push((item.rating_key.clone(), count));
                     }
                     titles.push(TitleServerWrite {
                         title: item.title,
@@ -195,8 +223,13 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
                 if let Some(source) = source {
                     let kind = if lib.kind == "show" {
                         // A listing of the episodes that fails keeps the section's files.
-                        files = match server.episode_files(s).await {
-                            Ok(listed) => listed,
+                        files = match server.episode_inventory(s).await {
+                            Ok(Some(listed)) => {
+                                episode_counts
+                                    .retain(|(key, _)| listed.readable_shows.contains(key));
+                                Some(listed.files)
+                            }
+                            Ok(None) => None,
                             Err(e) => {
                                 tracing::warn!(server = server.id(), section = %s.key,
                                     error = %e, "the episodes' files could not be read");
@@ -211,6 +244,7 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
                         library: lib.id.clone(),
                         kind,
                         lane: source.profile.clone(),
+                        episode_counts,
                         files,
                     });
                 }

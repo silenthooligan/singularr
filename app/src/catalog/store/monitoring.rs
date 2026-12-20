@@ -346,6 +346,52 @@ pub async fn native_holds(
     .await
 }
 
+/// A linked show alone does not say whether an episode exists. A single
+/// current show listing with a count that all the distinct episode numbers
+/// on its files account for can establish a gap. Count shared parts once
+/// per episode, multiple versions of the same episode just once.
+pub async fn episode_unknown(
+    pool: &PgPool,
+    library: &str,
+    title_id: i64,
+    episode: Option<(i32, i32)>,
+    read: Option<&[(i32, i32)]>,
+) -> Result<bool, sqlx::Error> {
+    // A new inventory can replace one episode with another between pages.
+    // Verify membership as well as the count before treating a gap as real.
+    let (seasons, numbers): (Vec<_>, Vec<_>) = read.unwrap_or_default().iter().copied().unzip();
+    sqlx::query_scalar(
+        "WITH held AS (
+             SELECT d.source, d.library, t.listed_episodes
+             FROM defined_plex_sections d JOIN title_server t
+               ON t.server=d.source AND t.library_id=d.library
+             WHERE d.id=$1 AND d.kind='show' AND t.title_id=$2
+         ), listed AS (
+             SELECT DISTINCT c.season_number AS season, e.number AS episode
+             FROM held h JOIN copies c ON c.engine=h.source AND c.library_id=h.library
+             CROSS JOIN LATERAL unnest(c.episode_numbers) AS e(number)
+             WHERE c.title_id=$2 AND c.season_number>=0 AND e.number>0
+         )
+         SELECT EXISTS(SELECT FROM held) AND (
+             (SELECT count(*) FROM held) <> 1
+             OR (SELECT min(listed_episodes) FROM held) IS DISTINCT FROM (SELECT count(*) FROM listed)
+             OR EXISTS(SELECT FROM listed WHERE season=$3 AND episode=$4)
+             OR ($5 AND (
+                 cardinality($6::integer[]) <> (SELECT count(*) FROM listed)
+                 OR EXISTS (SELECT season, episode FROM listed
+                            EXCEPT SELECT * FROM unnest($6::integer[], $7::integer[])))))",
+    )
+    .bind(library)
+    .bind(title_id)
+    .bind(episode.map(|p| p.0))
+    .bind(episode.map(|p| p.1))
+    .bind(read.is_some())
+    .bind(seasons)
+    .bind(numbers)
+    .fetch_one(pool)
+    .await
+}
+
 /// A title's choice as the title page reads it: monitored when any active Native library of its
 /// kind monitors any of it, unmonitored when none does, and `None` without an active Native
 /// library of its kind.
