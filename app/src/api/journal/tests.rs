@@ -373,6 +373,83 @@ fn every_kind() -> Vec<Event> {
             json!({"version": 2, "previous": 1, "action": "list_saved", "subject": "list:tier-1", "hash": "abc", "profiles": 4, "lists": 1, "rules": 0}),
         ),
         ev(
+            "owner_setup_code_made",
+            "owner_account",
+            "1",
+            "console",
+            json!({}),
+        ),
+        ev(
+            "owner_reset_code_made",
+            "owner_account",
+            "1",
+            "console",
+            json!({}),
+        ),
+        ev(
+            "owner_account_created",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({}),
+        ),
+        ev(
+            "owner_signed_in",
+            "owner_session",
+            "1",
+            "user:owner@example.org",
+            json!({"how":"password"}),
+        ),
+        ev(
+            "owner_signed_out",
+            "owner_session",
+            "1",
+            "user:owner@example.org",
+            json!({}),
+        ),
+        ev(
+            "owner_session_ended",
+            "owner_session",
+            "1",
+            "user:owner@example.org",
+            json!({}),
+        ),
+        ev(
+            "owner_password_reset",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({"sessions_ended":2,"second_factor_removed":true}),
+        ),
+        ev(
+            "owner_password_changed",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({"sessions_ended":1}),
+        ),
+        ev(
+            "owner_second_factor_on",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({"recovery_codes":8}),
+        ),
+        ev(
+            "owner_second_factor_off",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({}),
+        ),
+        ev(
+            "owner_recovery_codes_made",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({"recovery_codes":8}),
+        ),
+        ev(
             "key_created",
             "key",
             "5",
@@ -1425,5 +1502,96 @@ fn queue_root_changes_name_the_folder_and_the_cache() {
     assert_eq!(
         change(json!([root("tv")]), json!([]), true),
         "Reset to default: none"
+    );
+}
+
+#[test]
+fn every_owner_event_written_by_sign_in_is_in_the_journal_table() {
+    let source = include_str!("../../../../crates/singularr-platform/src/signin/mod.rs");
+    let mut emitted = BTreeSet::new();
+    // The two console commands share one event writer. Follow its callers
+    // as well as the literal event names, and flag a new shape for review.
+    for call in source.split("journal::event(").skip(1) {
+        let arg = call.trim_start();
+        if arg.starts_with(r#"&format!("owner_{kind}_code_made")"#) {
+            let mut found = false;
+            for site in source.split(".new_code(").skip(1) {
+                let kind = site.split(',').nth(1).unwrap().trim().trim_matches('"');
+                emitted.insert(format!("owner_{kind}_code_made"));
+                found = true;
+            }
+            assert!(found);
+        } else {
+            assert!(
+                arg.starts_with("\"owner_"),
+                "check the new sign-in event writer"
+            );
+            emitted.insert(arg.split('"').nth(1).unwrap().to_string());
+        }
+    }
+    let mapped: BTreeSet<String> = KINDS
+        .iter()
+        .filter(|(_, word)| word.starts_with("signin."))
+        .map(|(stored, _)| stored.to_string())
+        .collect();
+    assert!(!emitted.is_empty());
+    assert_eq!(emitted, mapped);
+    for event in every_kind().iter().filter(|e| emitted.contains(&e.kind)) {
+        assert!(
+            singularr_platform::store::OWNER_ONLY_SUBJECTS.contains(&event.subject_type.as_str())
+        );
+        let rendered = journal_event(event, &names());
+        assert!(rendered.kind.starts_with("signin."));
+        assert_eq!(rendered.subject.kind, "signin");
+    }
+}
+
+#[test]
+fn sign_in_history_names_the_effect_and_withholds_unexpected_fields() {
+    let owner = |kind: &str, body| {
+        journal_event(&ev(kind, "owner_account", "1", "console", body), &names())
+    };
+    let reset = owner(
+        "owner_password_reset",
+        json!({
+            "sessions_ended": 2, "second_factor_removed": true, "password": "withhold-this"
+        }),
+    );
+    assert!(reset.summary.contains("2 sessions"));
+    assert!(reset.summary.contains("two-factor authentication"));
+    assert!(
+        !serde_json::to_string(&reset)
+            .unwrap()
+            .contains("withhold-this")
+    );
+    let signed = owner(
+        "owner_signed_in",
+        json!({"how":"withhold-this","token":"withhold-this"}),
+    );
+    assert!(
+        !serde_json::to_string(&signed)
+            .unwrap()
+            .contains("withhold-this")
+    );
+    let codes = owner(
+        "owner_recovery_codes_made",
+        json!({"recovery_codes":["withhold-this"]}),
+    );
+    assert!(
+        !serde_json::to_string(&codes)
+            .unwrap()
+            .contains("withhold-this")
+    );
+    assert_eq!(
+        owner("owner_password_changed", json!({"sessions_ended":1})).summary,
+        "Changed the owner password and ended 1 session"
+    );
+    assert_eq!(
+        owner("owner_password_changed", json!({})).summary,
+        "Changed the owner password"
+    );
+    assert_eq!(
+        owner("owner_signed_in", json!({"how":"setup"})).summary,
+        "Signed in after setup"
     );
 }

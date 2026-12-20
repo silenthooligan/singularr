@@ -1906,6 +1906,44 @@ async fn a_key_reads_none_of_the_sign_in_events() {
     for kind in sign_in_kinds {
         assert!(seen.iter().any(|k| k == kind), "{kind}: {seen:?}");
     }
+
+    let filter = "/api/v1/journal?kind=signin.started,signin.ended,signin.reset-code";
+    let hidden = as_key.send(&app, "GET", filter, None, false).await;
+    assert_eq!(hidden.status, StatusCode::OK);
+    assert!(journaled(&hidden.body).is_empty());
+    assert!(hidden.body["next"].is_null());
+    let shown = owner.call(&app, "GET", filter, None).await;
+    assert_eq!(shown.status, StatusCode::OK);
+    let seen = journaled(&shown.body);
+    assert!(seen.iter().any(|k| k == "owner_signed_in"));
+    assert!(seen.iter().any(|k| k == "owner_signed_out"));
+    assert!(seen.iter().any(|k| k == "owner_reset_code_made"));
+    assert!(shown.body["events"].as_array().unwrap().iter().all(|e| {
+        e["kind"].as_str().unwrap().starts_with("signin.")
+            && e["subject"]["type"] == "signin"
+            && e["body"].get("code").is_none()
+    }));
+
+    // A filtered cursor continues with the next older match. It changes no permissions.
+    let first = owner
+        .call(&app, "GET", &format!("{filter}&limit=1"), None)
+        .await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.body["events"].as_array().unwrap().len(), 1);
+    let cursor = first.body["next"].as_str().unwrap();
+    assert_eq!(cursor, shown.body["events"][0]["id"].as_str().unwrap());
+    let older = format!("{filter}&before={cursor}");
+    let rest = owner.call(&app, "GET", &older, None).await;
+    assert_eq!(rest.status, StatusCode::OK);
+    assert_eq!(
+        rest.body["events"].as_array().unwrap()[..],
+        shown.body["events"].as_array().unwrap()[1..]
+    );
+    assert!(rest.body["next"].is_null());
+    let hidden = as_key.send(&app, "GET", &older, None, false).await;
+    assert_eq!(hidden.status, StatusCode::OK);
+    assert!(journaled(&hidden.body).is_empty());
+    assert!(hidden.body["next"].is_null());
     t.drop_db().await;
 }
 

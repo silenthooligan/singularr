@@ -161,8 +161,8 @@ async fn whoami(caller: Caller) -> Json<Whoami> {
     Json(caller.whoami())
 }
 
-/// The journal: every change, newest first, filterable. A key reads every event but the keys'
-/// own.
+/// The journal: every change, newest first, filterable. Only the owner can read API key
+/// and owner sign-in events.
 #[utoipa::path(get, path = "/api/v1/events", tag = "journal", params(EventQuery),
     responses((status = 200, body = Page<Event>), (status = 401, body = ProblemDoc)))]
 async fn events(
@@ -215,8 +215,8 @@ fn frame(e: &Event) -> SseEvent {
 
 /// The journal as it happens (Server-Sent Events). Each event carries its journal id as
 /// the SSE id, its kind as the SSE event name and the journal entry as JSON data. A client
-/// that reconnects with `Last-Event-ID` gets everything it missed first. A key reads every
-/// event but the keys' own.
+/// that reconnects with `Last-Event-ID` gets everything it missed first. Only the owner can
+/// read API key and owner sign-in events.
 #[utoipa::path(get, path = "/api/v1/events/stream", tag = "journal", params(StreamQuery,
         ("Last-Event-ID" = Option<i64>, Header, description = "The id of the last event the client saw")),
     responses((status = 200, description = "An event stream", content_type = "text/event-stream", body = String), (status = 401, body = ProblemDoc)))]

@@ -1942,7 +1942,7 @@
         "tags": [
           "journal"
         ],
-        "summary": "The journal: every change, newest first, filterable. A key reads every event but the keys'\nown.",
+        "summary": "The journal: every change, newest first, filterable. Only the owner can read API key\nand owner sign-in events.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "events",
         "parameters": [
@@ -2075,7 +2075,7 @@
         "tags": [
           "journal"
         ],
-        "summary": "The journal as it happens (Server-Sent Events). Each event carries its journal id as\nthe SSE id, its kind as the SSE event name and the journal entry as JSON data. A client\nthat reconnects with `Last-Event-ID` gets everything it missed first. A key reads every\nevent but the keys' own.",
+        "summary": "The journal as it happens (Server-Sent Events). Each event carries its journal id as\nthe SSE id, its kind as the SSE event name and the journal entry as JSON data. A client\nthat reconnects with `Last-Event-ID` gets everything it missed first. Only the owner can\nread API key and owner sign-in events.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "events_stream",
         "parameters": [
@@ -4544,7 +4544,7 @@
         "tags": [
           "journal"
         ],
-        "summary": "The journal, newest first, as the Journal page draws it: each event with its actor, its\nsubject and a line in plain words. Paged with `before` (the answer's `next`); filtered by\n`kind`, `actor` and words (`q`). A key reads every event but the keys' own.",
+        "summary": "The journal, newest first, as the Journal page draws it: each event with its actor, its\nsubject and a line in plain words. Paged with `before` (the answer's `next`); filtered by\n`kind`, `actor` and words (`q`). Only the owner can read API key and owner sign-in events.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "journal",
         "parameters": [

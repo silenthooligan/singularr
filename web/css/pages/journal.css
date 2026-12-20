@@ -21,6 +21,9 @@
   .jr-summary { display: inline-block; max-inline-size: min(460px, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; color: var(--text); }
   .jr-chain { display: inline-flex; vertical-align: -2px; margin-inline-start: 8px; color: var(--text-3); }
   .jr-phone { display: none; }
+  @media (min-width: 721px) {
+    .jr-summary.jr-signin { white-space: normal; overflow-wrap: anywhere; }
+  }
 
 
   .jr-roots { display: grid; grid-template-columns: minmax(6rem, 1fr) minmax(0, 3fr); gap: 0; margin: 0; overflow-wrap: anywhere; }
