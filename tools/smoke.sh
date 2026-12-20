@@ -803,4 +803,5 @@ echo "smoke: every check passed"
 
 if [ -n "${SMOKE_IMAGE:-}" ]; then
   bash "$ROOT/tools/smoke-placement.sh"
+  bash "$ROOT/tools/smoke-requests.sh"
 fi

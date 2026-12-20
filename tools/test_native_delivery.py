@@ -1,0 +1,347 @@
+"""Run one isolated Native delivery check on a packaged Singularr image."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+from urllib.request import urlopen
+
+from native_delivery_services import ADDS, LIBRARY, NEIGHBOR, NEXT, RELEASES, ROOT, STATE
+from test_episode_delivery import certificates, file_hash, owner, page
+from test_plex_runtime import PYTHON, eventually
+
+TITLES = {"movie": 603, "show": 42}
+SERVICE = "/test_native_delivery.py"
+SOCKET = "/run/singularr-placement"
+
+
+def ready(host):
+    with urlopen(f"http://{host}:3000/readyz", timeout=4) as response:
+        return response.status == 200
+
+
+def both(kind, identity, state):
+    """Read the same intent on the owner side and the single request for its title on the portal."""
+    item, = [row for row in owner("/requests/intents?per_page=100")["items"] if row["id"] == identity]
+    link = f'href="/{kind}/{TITLES[kind]}"'
+    row, = [li for li in page("/requests")[1].split("<li>")[1:] if link in li.split("</li>")[0]]
+    row = row.split("</li>")[0]
+    if state != "available":
+        assert item["nativeState"] != "available" and 'data-status="available"' not in row, "Premature Available"
+    return item["nativeState"] == state and f'data-status="{state}">{state.title()}</span>' in row
+
+
+def collect(kind, retry):
+    # The request worker only considers collected releases. Prime its inbox
+    # through the owner API and check the exact winner before every attempt.
+    library = "films" if kind == "movie" else "series"
+    path = f"/titles/{kind}-{TITLES[kind]}/native-releases?library={library}&revision=1"
+    if kind == "show":
+        path += "&season=1&episode=1"
+    key = "3" if kind == "show" else ("2" if retry else "1")
+    expected = RELEASES[key][0]
+    direct = owner(path + "&source=direct")
+    assert any(o["name"] == expected for o in direct["results"]["offers"]), f"No direct offer for {kind}"
+    collected = owner(path + "&source=collected")
+    decision = collected["decision"]
+    assert decision["action"] == "take", f"Collected {kind} decision did not take a release"
+    assert collected["results"]["offers"][decision["offer"]]["name"] == expected, "Wrong collected winner"
+
+
+def exercise(action, kind=None, identity=None, state=None):
+    if action == "configure":
+        eventually("workspace readiness", lambda: ready("workspace"))
+        for target, name in (("qbittorrent", "grab"), ("placement", "place")):
+            owner(f"/integrations/{target}", "PATCH", {"actions": {name: "act"}})
+        answer = owner("/requests/viewers/55001", "PUT", {"allowed": True, "displayName": "Fixture viewer"})
+        assert answer["allowed"] and answer["plexAccountId"] == "55001"
+    elif action == "submit":
+        eventually("portal readiness", lambda: ready("portal"))
+        body = {} if kind == "movie" else {"seasons": 1, "episode": 1, "episode_id": 81}
+        location, _ = page(f"/{kind}/{TITLES[kind]}/request", form=body)
+        assert location.startswith("/requests?asked"), f"{kind} intake did not return a receipt"
+    elif action == "read":
+        eventually(f"both faces to show {kind} {state}", lambda: both(kind, int(identity), state), seconds=120)
+    elif action in ("approve", "search"):
+        if action == "search":
+            assert kind == "movie" and ADDS.read_text().splitlines() == ["1"]
+            NEXT.touch()
+        collect(kind, action == "search")
+        owner(f"/requests/intents/{int(identity)}/{action}", "POST")
+    elif action == "list":
+        (STATE / f"list-{kind}").touch()
+    else:
+        raise ValueError("Unknown delivery check")
+
+
+def seed(token):
+    from native_delivery_services import metadata
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    statements = [f"""BEGIN;
+        INSERT INTO request_sessions(token_sha256,plex_account_id,expires_at)
+            VALUES ('{digest}',55001,now()+interval '1 day');
+        INSERT INTO titles(ext_key,kind,tmdb_id,tvdb_id,title,sort_title,year) VALUES
+            ('movie:tmdb:603','movie',603,NULL,'Fixture Film','fixture film',1999),
+            ('show:tvdb:702','show',42,702,'Fixture series','fixture series',2021)
+            ON CONFLICT(ext_key) DO NOTHING;
+        INSERT INTO native_indexers(name,protocol,endpoint)
+            VALUES ('Fixture torrents','torznab','http://feed:9696/torrent/api');"""]
+    for path in ("/movie/603", "/tv/42", "/tv/42/season/1"):
+        doc = json.dumps(metadata("/3" + path))
+        statements.append(f"""INSERT INTO metadata_cache(key,fetched_at,body)
+            VALUES ('{path}',now(),$fixture${doc}$fixture$) ON CONFLICT(key) DO NOTHING;""")
+    for kind, name, category, profile, section in (
+        ("movie", "Films", "movies", "movies-hd", "1"), ("show", "Series", "tv", "shows-hd", "2")
+    ):
+        root = str(LIBRARY / (kind + "s"))
+        definition = {"kind": kind, "downloadCategory": category,
+                      "choices": {"displayName": name, "mode": "native", "manager": None,
+                                  "profile": profile, "visible": True},
+                      "destinations": [{"root": root, "relative": name, "plexFolder": root + "/" + name}],
+                      "plexSource": {"source": "plex", "machine": "delivery-fixture", "section": section, "kind": kind}}
+        statements.append(f"""INSERT INTO defined_libraries(id,creation_key,definition)
+            VALUES ('{name.lower()}','{name.lower()}',$fixture${json.dumps(definition)}$fixture$);""")
+    return "\n".join(statements + ["COMMIT;"])
+
+
+def identity_check(sql, kind, identity):
+    # A failed add still owns a grab. Check every row, including those which
+    # could have lost their request id.
+    count = 2 if kind == "movie" else 1
+    tmdb = TITLES[kind]
+    result = sql(f"""SELECT
+      (SELECT count(*)={count} AND count(*) FILTER (WHERE intent_id={identity})={count}
+       FROM native_grabs WHERE tmdb_id={tmdb})
+      AND (SELECT count(*)={count} AND count(DISTINCT g.act_id)={count}
+           AND count(*) FILTER (WHERE e.body->>'request'='{identity}')={count}
+           FROM events e JOIN native_grabs g ON g.act_id::text=e.body->>'act'
+           WHERE e.kind='search_decided' AND g.tmdb_id={tmdb})
+      AND (SELECT count(*)=1 AND bool_and(i.intent_id IS NOT DISTINCT FROM {identity} AND i.state='imported')
+           FROM native_imports i JOIN native_grabs g ON g.act_id=i.grab_act_id WHERE g.tmdb_id={tmdb})
+      AND (SELECT count(*)=1 FROM events WHERE kind='request_status_changed'
+           AND body->>'intent_id'='{identity}' AND body->>'to'='available');""")
+    assert result == "t", f"Lost {kind} request identity or duplicate transition"
+
+
+def run(image, folder):
+    # The job cleanup can still identify our resources if cancellation skips finally.
+    label = "singularr-delivery-" + os.environ.get("SINGULARR_CHECK_PREFIX", "") + secrets.token_hex(7)
+    pg, app, portal, services, worker = (label + s for s in ("-db", "-app", "-portal", "-services", "-worker"))
+    storage, ipc, config, data, staging, setup = (label + s for s in (
+        "-storage", "-ipc", "-config", "-data", "-staging", "-setup"))
+    credentials = {k: secrets.token_hex(32) for k in (
+        "DATABASE", "PORTAL", "VIEWER", "OWNER_EDGE", "SESSION", "PLEX_FIXTURE", "TMDB_FIXTURE")}
+
+    def docker(*args, check=True, source=None):
+        result = subprocess.run(["docker", *map(str, args)], input=source, capture_output=True, text=True)
+        if check and result.returncode:
+            detail = result.stdout + result.stderr
+            for value in credentials.values():
+                detail = detail.replace(value, "[redacted]")
+            raise RuntimeError(f"Docker {args[0]} failed: {detail[-1400:].strip()}")
+        return result.stdout.strip()
+
+    def env(mapping):
+        return [a for key, value in mapping.items() for a in ("-e", f"{key}={value}")]
+
+    def sql(query):
+        return docker("exec", "-i", pg, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", "singularr", source=query)
+
+    def phase(*args):
+        docker("exec", services, "python", SERVICE, "--exercise", *args)
+
+    def receipt(kind, identity, status):
+        phase("read", kind, identity, status)
+        print(f"Owner and viewer both read {kind} {identity} as {status}", flush=True)
+
+    ca, leaf, key = certificates(folder)
+    # Finish each Matroska file on seekable storage so the importer sees
+    # its duration. Distinct inputs detect swapped or overwritten files.
+    clips = [folder / (name + ".mkv") for name in ("neighbor", "movie", "show")]
+    for seconds, clip in enumerate(clips, 1):
+        with clip.open("wb") as output:
+            subprocess.run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh", image, "-ec",
+                            'ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i testsrc2=size=192x108:rate=24 '
+                            '-t "$1" -c:v mpeg4 /tmp/test.mkv; '
+                            'duration=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 /tmp/test.mkv); '
+                            'case "$duration" in [1-9]*) cat /tmp/test.mkv ;; *) exit 1 ;; esac', "sh", str(seconds)],
+                           check=True, stdout=output)
+        assert clip.stat().st_size
+    digests = [file_hash(clip) for clip in clips]
+    assert len(set(digests)) == 3
+    docker("network", "create", "--internal", label)
+    try:
+        for v in (storage, ipc, config, data, staging):
+            docker("volume", "create", v)
+        docker("run", "-d", "--network", label, "--network-alias", "db", "--name", pg,
+               "--tmpfs", "/var/lib/postgresql", "-e", "POSTGRES_USER=singularr", "-e", "POSTGRES_DB=singularr",
+               "-e", "POSTGRES_PASSWORD=" + credentials["DATABASE"],
+               os.environ.get("SINGULARR_TEST_PG_IMAGE", "postgres:18-alpine"))
+        docker("create", "--network", label, "--network-alias", "plex", "--network-alias", "feed",
+               "--network-alias", "downloads", "--network-alias", "api.themoviedb.org", "--name", services,
+               "-v", storage + ":/library:ro", "-v", staging + f":{ROOT}:ro",
+               *env({k: credentials[k] for k in ("VIEWER", "OWNER_EDGE", "PLEX_FIXTURE", "TMDB_FIXTURE")}),
+               PYTHON, "python", "/native_delivery_services.py")
+        for script in ("native_delivery_services.py", "test_native_delivery.py", "test_episode_delivery.py", "test_plex_runtime.py"):
+            docker("cp", Path(__file__).with_name(script), services + ":/" + script)
+        for file, name in ((leaf, "service.crt"), (key, "service.key")):
+            docker("cp", file, services + ":/tmp/" + name)
+        docker("start", services)
+        peer = docker("inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", services)
+
+        # Set up the two media mounts without giving the running fixture,
+        # the owner process or the portal write access to either one.
+        prepare = """
+from pathlib import Path
+import os, shutil, json, sys
+neighbor, first, second = map(Path,sys.argv[1:])
+Path("/library/movies/Films").mkdir(parents=True)
+neighbor.parent.mkdir(parents=True)
+for name, dest in zip(("neighbor", "movie", "show"), (neighbor, first, second)):
+    shutil.copyfile(f"/tmp/{name}.mkv", dest)
+for entry in Path("/library").rglob("*"):
+    if entry.is_dir():
+        os.chown(entry, 12001, 12001)
+Path("/config/roots.json").write_text(json.dumps(
+    {"libraries":["/library/movies","/library/shows"],"staging":["/downloads/complete"]}))
+shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
+"""
+        docker("create", "--network", "none", "--name", setup, "-v", storage + ":/library",
+               "-v", staging + f":{ROOT}", "-v", config + ":/config", PYTHON, "python", "-c", prepare,
+               NEIGHBOR, *(ROOT / (RELEASES[k][0] + ".mkv") for k in ("2", "3")))
+        for clip in clips:
+            docker("cp", clip, setup + ":/tmp/" + clip.name)
+        docker("cp", ca, setup + ":/tmp/ca.crt")
+        docker("start", "-a", setup)
+        assert docker("wait", setup) == "0"
+        docker("run", "-d", "--name", worker, "--network", "none", "--cap-drop", "ALL", "--read-only",
+               "--security-opt", "no-new-privileges", "--user", "12001:12001", "--group-add", "10001",
+               "-v", ipc + ":" + SOCKET, "-v", storage + ":/library", "-v", staging + f":{ROOT}:ro",
+               "-v", config + ":/config:ro", "-e", "SINGULARR_PLACEMENT_CONFIG=/config/roots.json",
+               "-e", "SINGULARR_PLACEMENT_SOCKET=" + SOCKET + "/worker.sock", image, "/app/singularrd", "placement-worker")
+        eventually("database", lambda: "accepting connections" in docker(
+            "exec", pg, "pg_isready", "-h", "127.0.0.1", "-U", "singularr", check=False))
+        shared = {"SINGULARR_TMDB_TOKEN": credentials["TMDB_FIXTURE"], "SSL_CERT_FILE": "/config/ca.crt"}
+        docker("run", "-d", "--network", label, "--network-alias", "workspace", "--name", app, "--read-only",
+               "--tmpfs", "/tmp", "--group-add", "12001", "-v", data + ":/data", "-v", config + ":/config:ro",
+               "-v", ipc + ":" + SOCKET, "-v", storage + ":/library:ro", "-v", staging + f":{ROOT}:ro",
+               *env({**shared, "DATABASE_URL": f"postgres://singularr:{credentials['DATABASE']}@db/singularr",
+                     "SINGULARR_REQUESTS_DB_PASSWORD": credentials["PORTAL"], "SINGULARR_TRUSTED_PROXY_IPS": peer,
+                     "SINGULARR_EDGE_TOKEN": credentials["OWNER_EDGE"], "SINGULARR_OWNER_EMAILS": "owner@example.com",
+                     "SINGULARR_SYNC_ENABLED": "true", "SINGULARR_SYNC_JITTER_SECS": "0", "SINGULARR_SYNC_DOWNLOADS_SECS": "10",
+                     "SINGULARR_GEOIP_DOWNLOAD": "off", "SINGULARR_GUIDES_DOWNLOAD": "off",
+                     "PLEX_URL": "http://plex:32400", "PLEX_TOKEN": credentials["PLEX_FIXTURE"],
+                     "QBIT_URL": "http://downloads:8080", "SINGULARR_NATIVE_MOVIE_ROOT": "/library/movies",
+                     "SINGULARR_NATIVE_SHOW_ROOT": "/library/shows", "SINGULARR_NATIVE_DOWNLOAD_ROOT": str(ROOT),
+                     "SINGULARR_PLACEMENT_SOCKET": SOCKET + "/worker.sock"}), image)
+        phase("configure")
+        sql(seed(credentials["VIEWER"]))
+        # Let the server pass start with a linked section. A show that was
+        # never indexed would turn a partial season into an empty library.
+        docker("restart", "--time", "20", app)
+        def partial():
+            return sql("""SELECT count(*)=1 AND bool_and(c.season_number=1 AND c.episode_numbers='{2}'
+                    AND s.listed_episodes IS NOT DISTINCT FROM 1)
+                FROM copies c JOIN defined_plex_sections d ON d.library=c.library_id AND d.source=c.engine
+                JOIN titles t ON t.id=c.title_id
+                JOIN title_server s ON s.title_id=t.id AND s.server=d.source AND s.library_id=d.library
+                WHERE d.id='series' AND t.kind='show' AND t.tmdb_id=42""") == "t"
+        eventually("Verified Plex inventory of only episode 2 before viewer intake", partial)
+        # Both owner choices were made before restart. Do not repeat the
+        # writes here: startup must retain them for the scheduled import.
+        assert sql("""SELECT count(*) FROM integration_access WHERE access='act'
+                      AND (integration,action) IN (('placement','place'),('qbittorrent','grab'))""") == "2", (
+            "The configured worker or download client lost its owner permission on restart")
+        docker("run", "-d", "--network", label, "--network-alias", "portal", "--name", portal,
+               "-v", config + ":/config:ro", *env({**shared, "SINGULARR_FACE": "requests",
+                  "SINGULARR_REQUESTS_DATABASE_URL": f"postgres://singularr_requests:{credentials['PORTAL']}@db/singularr",
+                  "SINGULARR_REQUESTS_SESSION_SECRET": credentials["SESSION"],
+                  "SINGULARR_REQUESTS_PUBLIC_URL": "https://requests.example.org"}), image)
+
+        assert docker("network", "inspect", "-f", "{{.Internal}}", label) == "true"
+        assert docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", worker) == "none"
+        assert sql("SELECT has_table_privilege('singularr_requests','request_viewer_grants','UPDATE')") == "f"
+        seen = {}
+        for kind, tmdb in TITLES.items():
+            phase("submit", kind)
+            identity = eventually(f"one {kind} receipt", lambda: sql(
+                f"SELECT id FROM request_intents WHERE plex_account_id=55001 AND kind='{kind}' AND tmdb_id={tmdb}"))
+            assert identity.isdigit(), "Expected one request"
+            seen[kind] = identity
+            receipt(kind, identity, "requested")
+            phase("approve", kind, identity)
+            if kind == "movie":
+                receipt(kind, identity, "failed")
+                # Use the owner's Search again action on the failed receipt.
+                phase("search", kind, identity)
+            # Require an actual file and a negative Plex read before making
+            # a listing available. Waiting only for Importing can pass early.
+            previous = None
+
+            def placed():
+                nonlocal previous
+                # Log only transitions, counts and state codes. No client
+                # responses, credentials, file names or request contents.
+                progress = sql(f"""SELECT
+                    (SELECT state FROM native_requests WHERE intent_id={identity}),
+                    (SELECT string_agg(a.state, ',' ORDER BY a.id)
+                       FROM native_grabs g JOIN acts a ON a.id=g.act_id WHERE g.intent_id={identity}),
+                    (SELECT count(*) FILTER (WHERE d.progress>=1) FROM native_grabs g JOIN downloads d
+                       ON d.client=g.client AND d.hash=g.download_id WHERE g.intent_id={identity}),
+                    (SELECT i.state FROM native_imports i WHERE i.intent_id={identity}),
+                    (SELECT i.wait_class FROM native_imports i WHERE i.intent_id={identity}),
+                    (SELECT string_agg(concat_ws('/',f.kind,f.state,f.decision->>'outcome'), ',' ORDER BY f.ordinal)
+                       FROM native_import_files f
+                       JOIN native_imports i ON i.id=f.import_id WHERE i.intent_id={identity})""")
+                request, grabs, complete, state, wait, files = progress.split("|")
+                if progress != previous:
+                    print(f"Delivery {kind} request={request} grabs={grabs} complete={complete} "
+                          f"import={state} wait={wait} files={files}",
+                          flush=True)
+                    previous = progress
+                if state in ("imported", "in_server", "failed", "cancelled", "refused", "not_needed"):
+                    raise AssertionError(f"Unexpected {kind} import before Plex listing: {state}")
+                return state == "placed" and docker(
+                    "exec", services, "sh", "-c", f"test -f /tmp/absent-{kind} && echo yes", check=False) == "yes"
+            eventually(f"placed {kind} awaiting its Plex listing", placed, seconds=180)
+            receipt(kind, identity, "importing")
+            assert sql(f"""SELECT count(*) FROM events WHERE kind='request_status_changed'
+                           AND body->>'intent_id'='{identity}' AND body->>'to'='available'""") == "0"
+            phase("list", kind)
+            receipt(kind, identity, "available")
+            identity_check(sql, kind, identity)
+        assert sql("SELECT count(*) FROM request_intents") == "2"
+        assert sql("SELECT count(*) FROM native_grabs") == "3"
+        assert sql("SELECT count(*) FROM native_imports") == "2"
+        assert sql("SELECT count(*) FROM events WHERE kind='search_decided'") == "3"
+        assert sql("SELECT season,episode,monitored FROM native_monitoring WHERE tmdb_id=42") == "1|1|t"
+        assert sql("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename='singularr_requests')") == "t"
+        for kind, identity in seen.items():
+            identity_check(sql, kind, identity)
+        assert docker("exec", services, "cat", ADDS).splitlines() == ["1", "2", "3"]
+        docker("exec", services, "python", "-c", """
+from test_native_delivery import NEIGHBOR, LIBRARY, file_hash
+import sys
+files = list(LIBRARY.rglob('*.mkv'))
+assert NEIGHBOR in files and len(files) == 3
+assert file_hash(NEIGHBOR) == sys.argv[1]
+for name, expected in zip(("movies", "shows"), sys.argv[2:]):
+    placed, = [p for p in files if name in p.parts and p != NEIGHBOR]
+    assert file_hash(placed) == expected
+""", *digests)
+        print("Native delivery passed movie retry, episode isolation, placement, both receipts and Plex availability.")
+    finally:
+        docker("rm", "-fv", portal, app, worker, services, setup, pg, check=False)
+        docker("volume", "rm", storage, ipc, config, data, staging, check=False)
+        docker("network", "rm", label, check=False)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--exercise":
+        exercise(*sys.argv[2:])
+    else:
+        with tempfile.TemporaryDirectory() as work:
+            run(sys.argv[1], Path(work))
