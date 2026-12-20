@@ -844,9 +844,33 @@ pub fn same_play(stored: &PlayRecord, record: &PlayRecord) -> bool {
     same_play_apart(stored, record).is_some()
 }
 
-/// How far apart, in seconds, a stored play and a record lie where the play is the one the record
-/// tells of ([`same_play`]), else none: the nearest of several such plays is the record's.
+/// A server marks an episode played near its end. With two viewings in
+/// a row the next start can be closer to that mark than the correct start.
+/// Compare the stop of a play reported by Tautulli alone with that mark.
+pub(super) fn tautulli_apart(stored: &PlayRecord, record: &PlayRecord) -> Option<i64> {
+    apart(
+        stored,
+        record,
+        stored.stopped_at.unwrap_or(stored.started_at),
+        record.viewed_at.unwrap_or(record.started_at),
+    )
+}
+
+/// Time apart in seconds for two readings with the same source id.
 pub fn same_play_apart(stored: &PlayRecord, record: &PlayRecord) -> Option<i64> {
+    let (a, b) = match (stored.viewed_at, record.viewed_at) {
+        (Some(a), Some(b)) => (a, b),
+        _ => (stored.started_at, record.started_at),
+    };
+    apart(stored, record, a, b)
+}
+
+fn apart(
+    stored: &PlayRecord,
+    record: &PlayRecord,
+    a: DateTime<Utc>,
+    b: DateTime<Utc>,
+) -> Option<i64> {
     if differ(&stored.rating_key, &record.rating_key) {
         return None;
     }
@@ -857,11 +881,6 @@ pub fn same_play_apart(stored: &PlayRecord, record: &PlayRecord) -> Option<i64> 
     if !people {
         return None;
     }
-    // An entry of the server's history is a moment: the one it was marked played.
-    let (a, b) = match (stored.viewed_at, record.viewed_at) {
-        (Some(a), Some(b)) => (a, b),
-        _ => (stored.started_at, record.started_at),
-    };
     let apart = (a - b).num_seconds().abs();
     (apart <= SAME_PLAY).then_some(apart)
 }

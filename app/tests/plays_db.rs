@@ -5589,6 +5589,95 @@ async fn the_saved_copies_of_0071_follow_the_address_and_retention_settings() {
     t.drop_db().await;
 }
 
+/// A history entry is dated near the end of a viewing. In the first
+/// order the second start is closer than the first start to the first entry.
+#[tokio::test]
+async fn consecutive_viewings_of_an_episode_keep_their_own_history_entries() {
+    let Some(t) = TestDb::new("plays_consecutive").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let deps = make_deps(&t.pool, &recorded);
+    let day = Utc::now() - chrono::Duration::days(1);
+    let at = |minutes: i64| day + chrono::Duration::minutes(minutes);
+    for (key, offset, order) in [("41", 0, [0, 1]), ("42", 2, [1, 0])] {
+        let told = |n| {
+            let mut r = sitting(
+                7601 + offset + n,
+                OWNER_IN_TAUTULLI,
+                "owner",
+                ("episode", key, "Episode"),
+                Some(("Series", "11", 1, 2)),
+                at(n * 21),
+                20,
+                ("direct play", "lan", "Desktop", "TV"),
+            );
+            r.server = "tautulli".to_string();
+            r.account_id = Some(1);
+            r
+        };
+        let alone = plays::absorb_all(&deps, vec![told(0), told(1)])
+            .await
+            .unwrap();
+        assert_eq!(alone.new, 2);
+        for n in order {
+            let mut entry = plex_entry(9100 + offset + n, key, "Episode", at(n * 21 + 19));
+            entry.kind = "episode".to_string();
+            let batch = plays::absorb_all(&deps, vec![entry]).await.unwrap();
+            assert_eq!((batch.new, batch.changed), (0, 1));
+        }
+        let links: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT history_id, tautulli_id FROM plays WHERE rating_key = $1 ORDER BY history_id",
+        )
+        .bind(key)
+        .fetch_all(&t.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            links,
+            vec![
+                (9100 + offset, 7601 + offset),
+                (9101 + offset, 7602 + offset)
+            ]
+        );
+    }
+    t.drop_db().await;
+}
+
+/// The twelve-hour limit is measured from the same time as the
+/// ordering. Without a stop, the start is still the available time.
+#[tokio::test]
+async fn the_history_uses_the_stop_window_and_keeps_a_play_without_a_stop() {
+    let Some(t) = TestDb::new("plays_stop_window").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let deps = make_deps(&t.pool, &recorded);
+    let day = Utc::now() - chrono::Duration::days(1);
+    for (key, n, minutes) in [("41", 0, 800), ("42", 1, 0)] {
+        let mut r = sitting(
+            7601 + n,
+            OWNER_IN_TAUTULLI,
+            "owner",
+            ("movie", key, "Movie"),
+            None,
+            day,
+            20,
+            ("direct play", "lan", "Desktop", "TV"),
+        );
+        r.server = "tautulli".to_string();
+        r.account_id = Some(1);
+        let mark = day + chrono::Duration::minutes(minutes);
+        r.stopped_at = (minutes != 0).then_some(mark);
+        let alone = plays::absorb_all(&deps, vec![r]).await.unwrap();
+        assert_eq!(alone.new, 1);
+        let entry = plex_entry(9100 + n, key, "Movie", mark);
+        let batch = plays::absorb_all(&deps, vec![entry]).await.unwrap();
+        assert_eq!((batch.new, batch.changed), (0, 1));
+    }
+    t.drop_db().await;
+}
+
 /// N2 of the re-review of #187: an entry of the history joins the play Tautulli alone told of
 /// that is nearest in time. The owner watched one movie twice in a day, ten hours apart, while no
 /// Plex server was configured; the entry of the second viewing joins the second play.

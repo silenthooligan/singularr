@@ -128,8 +128,8 @@ pub async fn candidates(conn: &mut PgConnection, r: &PlayRecord) -> Result<Vec<P
 
 /// The plays Tautulli alone told of (no entry of a server's history, no session names them)
 /// under the id of the Tautulli integration (`tautulli`: no Plex server was configured then) that
-/// an entry of the Plex server's history may be: the record's item, started within twelve hours
-/// of the moment the entry was marked played (as `model::same_play` reads them), not before
+/// an entry of the Plex server's history may be: the record's item, stopped within twelve hours
+/// of its mark (use the start if the stop is unknown), started no earlier than
 /// `since` (before then the server's id stood for another server, whose keys name other items).
 /// Oldest first: the caller takes the nearest in time.
 pub async fn tautulli_alone(
@@ -145,14 +145,14 @@ pub async fn tautulli_alone(
         "SELECT {COLUMNS} FROM plays p
          WHERE p.server = $1 AND p.rating_key = $2
            AND p.history_id IS NULL AND p.session_id IS NULL
-           AND p.started_at >= $3 - interval '12 hours'
-           AND p.started_at <= $3 + interval '12 hours'
+           AND coalesce(p.stopped_at, p.started_at) >= $3 - interval '12 hours'
+           AND coalesce(p.stopped_at, p.started_at) <= $3 + interval '12 hours'
            AND ($4::timestamptz IS NULL OR p.started_at >= $4)
          ORDER BY p.id"
     )))
     .bind(tautulli)
     .bind(item)
-    .bind(r.started_at)
+    .bind(r.viewed_at.unwrap_or(r.started_at))
     .bind(since)
     .fetch_all(&mut *conn)
     .await
