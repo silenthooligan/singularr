@@ -973,7 +973,7 @@ pub async fn claim_run(
     .await
 }
 
-/// A rule's claim of a run that was not stored (the source changed, another run holds it):
+/// A rule's claim when another run holds the file or the check-only graph changed:
 /// dropped, so the entry the caller writes says why.
 pub async fn release_run_claim(conn: &mut PgConnection, claim: i64) -> Result<(), sqlx::Error> {
     sqlx::query(

@@ -450,6 +450,13 @@ impl Transport for FakeTdarr {
             .push((path.clone(), body.clone()));
         let data = &body["data"];
         match path.as_str() {
+            "/api/v2/search-flow-plugins" => {
+                let plugins: Value =
+                    serde_json::from_str(include_str!("fixtures/stock_tdarr_plugins.json"))
+                        .unwrap();
+                let name = data["string"].as_str().unwrap_or_default();
+                ok(plugins[name].to_string())
+            }
             "/api/v2/cruddb" => {
                 let collection = data["collection"].as_str().unwrap_or_default().to_string();
                 let id = data["docID"].as_str().unwrap_or_default().to_string();
@@ -2638,6 +2645,151 @@ impl singularr::processing::triggers::Starter for Counting {
             .push((file.path.clone().unwrap_or_default(), flows.len()));
         singularr::processing::triggers::Starter::prepare(&self.inner, file, flows).await
     }
+}
+
+/// A health check and a conversion on the same import share a read. Neither
+/// can claim an unsampled file or outlive the saver's permission to start runs.
+#[tokio::test]
+async fn a_key_s_import_rechecks_runs_and_samples_the_file_once_for_two_flows() {
+    use singularr::core::model::{Area, Grant, SINGULARR};
+    use singularr::processing::rules;
+    let Some(r) = ruled("key_import").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    std::fs::write(
+        r.place.at("flows/check-health.toml"),
+        r#"
+[flow]
+key = "check-health"
+name = "Check health"
+
+[[step]]
+kind = "verify"
+health = "quick"
+
+[output]
+to = "check_only"
+"#,
+    )
+    .unwrap();
+    flows::record_pinned(
+        pool,
+        &r.st.journal,
+        &flows::read_folder(&r.place.at("flows")),
+    )
+    .await
+    .unwrap();
+    let (status, applied) = call(
+        &r.app,
+        "POST",
+        "/api/v1/processing/flows/check-health/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["state"], "available", "{applied}");
+    let counting = Counting {
+        inner: singularr::api::processing_runs::RuleStarter(r.st.clone()),
+        reads: Mutex::new(Vec::new()),
+    };
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = r.st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&counting),
+        )
+    };
+    pass().await.unwrap();
+    let grants = |own: &[&str]| {
+        vec![Grant::only(
+            Area::Processing,
+            &[
+                (SINGULARR, own),
+                ("tdarr", &["enqueue"]),
+                ("radarr", &["import-file"]),
+            ],
+        )]
+    };
+    let all = grants(&["rules", "runs"]);
+    let key = key_with(&r.st, "Import checks", all.clone()).await;
+    let who = ("authorization", key.as_str());
+    let mut body = rule_body("Check H.264", true, rules::ON_IMPORT, &[]);
+    body["flow"] = json!("check-health");
+    let (status, created) =
+        call_as(&r.app, who, "POST", "/api/v1/processing/rules", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let health = created["id"].as_i64().unwrap();
+    let convert = r.rule(who, "Convert H.264", rules::ON_IMPORT, &[]).await;
+    let saver = store::rule(pool, health).await.unwrap().unwrap().updated_by;
+    let (Some(key_id), _) = singularr::core::auth::key_of_actor(&saver).unwrap() else {
+        panic!("rule has no key id")
+    };
+    let source = r.place.source();
+    let copy = r.copy_at(&source).await;
+    let size = std::fs::metadata(&source).unwrap().len() as i64;
+    for (bytes, permissions, reason) in [
+        (size + 1, all.clone(), Some(rules::SOURCE_CHANGED)),
+        (
+            size,
+            grants(&["rules"]),
+            Some("Not in the key's grants (singularr: runs)"),
+        ),
+        (size, all, None),
+    ] {
+        sqlx::query("UPDATE copies SET size_bytes=$1 WHERE id=$2")
+            .bind(bytes)
+            .bind(copy)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE api_keys SET grants=$1 WHERE id=$2")
+            .bind(json!(permissions))
+            .bind(key_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        counting.reads.lock().unwrap().clear();
+        r.import(copy).await;
+        let result = pass().await.unwrap();
+        let outcomes = [r.newest(health).await, r.newest(convert).await];
+        assert_eq!(
+            *counting.reads.lock().unwrap(),
+            vec![(source.clone(), 2)],
+            "{outcomes:?}"
+        );
+        if let Some(why) = reason {
+            for (_, outcome, detail, run) in outcomes {
+                assert_eq!(
+                    (outcome.as_str(), detail.as_deref(), run),
+                    ("held", Some(why), None)
+                );
+            }
+            assert_eq!(result.sent, 0);
+            assert!(r.claims().await.is_empty());
+            assert_eq!(r.rule_runs().await, 0);
+        } else {
+            assert_eq!(result.sent, 1, "{outcomes:?}");
+            assert_eq!(r.claims().await, vec![source.clone()]);
+            assert_eq!(r.rule_runs().await, 1);
+            // The earlier check-only rule recovers. The conversion sees its claim.
+            assert_eq!(outcomes[0].1, "queued");
+            assert_eq!(outcomes[1].1, "skipped");
+            assert_eq!(outcomes[1].2.as_deref(), Some("Queued before"));
+            assert!(outcomes[1].3.is_none());
+            let id = outcomes[0].3.as_deref().unwrap();
+            let run = store::one(pool, id).await.unwrap().unwrap();
+            assert_eq!(run.flow_key.as_deref(), Some("check-health"));
+            assert_eq!(run.requested_by.as_deref(), Some(saver.as_str()));
+        }
+    }
+    r.done().await;
 }
 
 /// An import pass reads a file once however many on rules match it, and never reads a file

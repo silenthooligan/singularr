@@ -120,9 +120,9 @@ pub struct Prepared {
 
 impl Prepared {
     /// Whether the source's sampled print could not be taken when the file was read: its size is
-    /// not the catalog's, or it changed under the read. Only a flow that checks runs without one.
+    /// not the catalog's, or it changed under the read. Even check-only runs stage the file.
     pub fn unsampled(&self) -> bool {
-        self.planned_print.is_none() && self.plan.output.to != singularr_core::flow::To::CheckOnly
+        self.planned_print.is_none()
     }
 
     /// The run's start, in the class `rule`, in the name of `actor`.
@@ -165,7 +165,7 @@ pub fn acting(rule: &RuleRow, asked: Option<&str>) -> String {
 }
 
 /// Why a run in a key's name may not be queued: the key is gone or revoked, or its grants leave
-/// out an act the run makes, as Process asks them of its caller (the worker's `enqueue`, then the
+/// out Runs or an act the run makes (the worker's `enqueue`, then the
 /// hand-back's acts, [`runs::handback_acts`]). `None` for the owner and a rule, whose acts no
 /// grant holds.
 pub async fn key_held(
@@ -180,13 +180,21 @@ pub async fn key_held(
         Ok(acts) => acts,
         Err(why) => return Ok(Some(why.to_string())),
     };
-    for (integration, action) in std::iter::once((p.worker.as_str(), ENQUEUE)).chain(handback) {
-        let need = Need::act(Area::Processing, integration, action);
-        if let Some(held) = Outbox::key_hold(pool, actor, need).await? {
-            return Ok(Some(format!("{} ({integration}: {action})", held.error)));
-        }
-    }
-    Ok(None)
+    let mut needs = vec![
+        Need::change(Area::Processing, "runs"),
+        Need::act(Area::Processing, &p.worker, ENQUEUE),
+    ];
+    needs.extend(
+        handback
+            .into_iter()
+            .map(|(integration, action)| Need::act(Area::Processing, integration, action)),
+    );
+    Ok(Outbox::first_key_hold(pool, actor, &needs)
+        .await?
+        .map(|(need, held)| match need.does {
+            Some((integration, action)) => format!("{} ({integration}: {action})", held.error),
+            None => held.error.to_string(),
+        }))
 }
 
 /// What makes the runs of a rule that names one of Singularr's flows: the API's, which plans a
