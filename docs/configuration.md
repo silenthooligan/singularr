@@ -48,6 +48,8 @@ If the stored path is the Connected stack and no Radarr or Sonarr is configured,
 | Singularr Native | Connect Plex, a download client and at least one indexer, direct or through Prowlarr. Add TMDB for discovery and a Tdarr worker when needed. Seerr can add the requests made there and publisher ratings. Leave the Radarr and Sonarr connection settings empty. Lidarr, Bazarr, Cleanuparr and Maintainerr are unnecessary. |
 | Connected stack | Set the address and credentials for each supported service you use. For example, set `RADARR_URL` and `RADARR_API_KEY` for movies, or `SONARR_URL` and `SONARR_API_KEY` for shows. Open Settings → Integrations to check the connection and choose which actions to allow. |
 
+Both paths let you browse music from Plex. Use separate tools for album downloads, subtitle searches, library retention rules and automatic download cleanup. Setup offers no connectors for Lidarr, Bazarr, Maintainerr or Cleanuparr. In **Settings → Integrations**, check which actions each service allows before you use it.
+
 Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. Both paths can read which indexers support movies and episodes, their Prowlarr sync profiles and any temporary outage. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
 
 ### Check storage before an import

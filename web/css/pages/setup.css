@@ -29,6 +29,8 @@
   .su-note { display: flex; align-items: flex-start; gap: 10px; color: var(--text-2); font-size: var(--fs-md); }
   .su-note .mq-icon { color: var(--text-3); flex: none; margin-block-start: 2px; }
 
+  .su-body > .su-helpers { margin-block-start: 0; font-size: var(--fs-md); }
+  .su-body > .su-helpers p { margin-block-start: 8px; text-wrap: pretty; }
   .su-paths-choice { border: 0; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 12px; }
   .su-path-card { display: flex; align-items: flex-start; gap: 12px; border: 1px solid var(--line); border-radius: var(--r-lg); padding: 16px; cursor: pointer; }
   .su-path-card:has(:checked) { border-color: var(--accent); background: var(--sunk); }

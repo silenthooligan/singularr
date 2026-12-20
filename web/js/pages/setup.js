@@ -130,6 +130,11 @@
           <div class="su-path-details" aria-live="polite"></div>
           ${locked ? html`<p class="su-note">Current path · ${pathNames[active]}<span>${guidance}</span></p>` : ''}
           ${!locked && !installedManagers().length ? html`<p class="su-need" data-path-need hidden><span>${MQ.stack.NEEDS_MANAGER}</span><span class="su-need-links">${[...types.values()].filter(t => t.selectsConnected).map(service)}</span></p>` : ''}
+          <details class="su-helpers">
+            <summary>Music, subtitles, retention and cleanup</summary>
+            <p>On either path, you can browse the music in Plex. Use separate tools to download new albums, find subtitles, apply retention rules or clean up downloads automatically.</p>
+            <p>Choosing a path leaves write access unchanged. Check each service in Settings → Integrations.</p>
+          </details>
           <div role="alert" data-path-error></div>`);
         /* The stack of the path picked: what each role needs on it, in the words Settings uses. Import is built in
            only where the server imports; until then it is Off on Native, as in Settings, since only a manager would

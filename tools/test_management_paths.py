@@ -78,6 +78,36 @@ def check(browser, base, width, locked):
     native = page.get_by_role("radio", name="Singularr Native", exact=False)
     connected = page.get_by_role("radio", name="Connected stack", exact=False)
     go = page.get_by_role("button", name="Continue")
+
+    def check_scope():
+        writes_seen = []
+
+        def record(request):
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                writes_seen.append(request.method)
+
+        page.on("request", record)
+        summary = page.get_by_text("Music, subtitles, retention and cleanup", exact=True)
+        expect(summary).to_be_visible()
+        summary.press("Enter")
+        details = page.locator("details").filter(has=summary)
+        expect(details.locator("p").first).to_be_visible()
+        expect(details).to_contain_text("browse the music in Plex")
+        expect(details).to_contain_text("download new albums")
+        expect(details).to_contain_text("find subtitles")
+        expect(details).to_contain_text("retention rules")
+        expect(details).to_contain_text("clean up downloads")
+        expect(details).to_contain_text("write access unchanged")
+        expect(details).to_contain_text("Settings")
+        expect(details).to_contain_text("Integrations")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        summary.press("Space")
+        expect(summary).to_be_focused()
+        expect(details.locator("p").first).to_be_hidden()
+        page.remove_listener("request", record)
+        assert not writes_seen, writes_seen
+
+    check_scope()
     if locked:
         expect(connected).to_be_checked()
         native.check()
@@ -93,6 +123,8 @@ def check(browser, base, width, locked):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         connected.focus()
         page.keyboard.press("ArrowLeft")
+        expect(native).to_be_checked()
+        check_scope()
         expect(native).to_be_checked()
         go.press("Enter")
         page.get_by_role("dialog", name="Switch to Singularr Native?").get_by_role("button", name="Cancel").click()
