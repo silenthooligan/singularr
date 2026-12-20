@@ -106,6 +106,8 @@ pub struct Run {
     /// A run of the processing controller's own (`super::runs`). The fields below are its alone.
     #[sqlx(default)]
     pub controller: bool,
+    /// A manual native conversion whose output must remain in its run folder.
+    pub trial: bool,
     /// The flow and the version it runs with, and its queue class (`hand`, `rule`, `batch`).
     #[sqlx(default)]
     pub flow_key: Option<String>,
@@ -180,6 +182,7 @@ impl Run {
             first_seen_at: seen,
             last_seen_at: seen,
             controller: false,
+            trial: false,
             flow_key: None,
             flow_name: None,
             flow_version: None,

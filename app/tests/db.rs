@@ -162,6 +162,8 @@ mod processing_rules;
 mod processing_runs;
 #[path = "db_cases/processing_sends.rs"]
 mod processing_sends;
+#[path = "db_cases/processing_trials_down.rs"]
+mod processing_trials_down;
 #[path = "db_cases/processing_triggers_down.rs"]
 mod processing_triggers_down;
 #[path = "db_cases/processing_worker.rs"]

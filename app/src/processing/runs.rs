@@ -359,6 +359,8 @@ pub struct Ask<'a> {
     pub flow_version: i32,
     pub steps_hash: &'a str,
     pub class: &'a str,
+    /// Keep a manual native conversion in its own folder after verification.
+    pub trial: bool,
     pub plan: &'a Plan,
     /// The settings the person chose, as asked.
     pub chosen: &'a Value,
@@ -466,7 +468,7 @@ fn clear_native_attempt(folder: &Path, input: &Path, container: &str) -> std::io
 
 /// Resolve the run against the configured root. Work only through the pinned directory
 /// handle, even if a directory gets replaced while the worker is finishing.
-async fn native_job<T: Send + 'static>(
+pub(super) async fn native_job<T: Send + 'static>(
     roots: &[Root],
     run: &Run,
     work: impl FnOnce(&Path, &Path) -> std::io::Result<T> + Send + 'static,
@@ -660,6 +662,16 @@ pub async fn queue_in(
     a: &Ask<'_>,
     content: Option<singularr_platform::placement::Content>,
 ) -> Result<Started, sqlx::Error> {
+    if a.trial
+        && (a.class != HAND
+            || !a.plan.native
+            || a.plan.output.to == singularr_core::flow::To::CheckOnly
+            || placement_plan_issue(a.plan).is_some())
+    {
+        return Err(sqlx::Error::Protocol(
+            "A trial needs a manual native conversion with verification.".into(),
+        ));
+    }
     let run = new_run_id(Utc::now());
     let id = super::model::run_id(a.service, &run);
     let folder = run_folder(a.root, a.flow_key, &run);
@@ -696,6 +708,7 @@ pub async fn queue_in(
             flow_name: a.flow_name,
             flow_version: a.flow_version,
             class: a.class,
+            trial: a.trial,
             plan: &plan,
             chosen: a.chosen,
             source_path: a.source_path,
@@ -779,6 +792,9 @@ pub fn run_event(kind: &str, run: &Run, actor: &str, extra: Value) -> NewEvent {
         for (k, v) in more {
             map.insert(k.clone(), v.clone());
         }
+    }
+    if run.trial {
+        body["trial"] = json!(true);
     }
     match run.title_id {
         Some(id) => event(kind, "title", id, actor, body),
@@ -943,7 +959,9 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
             r.integration == processor.id()
                 && (r.state == WAITING
                     || r.state == WORKING
-                    || (r.cancel_asked_at.is_some() && r.act_id.is_none()))
+                    || (r.cancel_asked_at.is_some()
+                        && r.act_id.is_none()
+                        && !(r.trial && r.state == super::model::VERIFYING)))
         })
         .collect();
     // Tdarr's worker list unread leaves the runs in Tdarr as they are until the next pass. The
@@ -1091,7 +1109,8 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         .await?;
         return Ok(false);
     }
-    if plan.output.to != singularr_core::flow::To::CheckOnly
+    if !run.trial
+        && plan.output.to != singularr_core::flow::To::CheckOnly
         && let Some(manager) = frame["manager"]["integration"].as_str()
     {
         let Some(engine) = deps.engines.arr(manager) else {
@@ -1173,6 +1192,11 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
                 output.remove(key);
             }
         }
+    }
+    if run.trial {
+        written["trial"] = json!(true);
+        written["manager"] = Value::Null;
+        written["output"] = json!({"to": "trial"});
     }
     let (top, dir, link, src, doc) = (
         PathBuf::from(&root.path),
@@ -1873,6 +1897,34 @@ pub async fn retry(
     if run.state != FAILED {
         return Err(Refused::NotNow("Only a failed run can be retried".to_string()).into());
     }
+    if run.trial {
+        let source = run.source_path.as_deref().unwrap_or_default();
+        if !store::open_of_any_source(&deps.pool, source)
+            .await?
+            .is_empty()
+        {
+            return Err(Refused::NotNow("The file has an open run".into()).into());
+        }
+        // Never send a retained output through the native retry that clears the folder.
+        let mut tx = deps.journal.begin(&deps.pool).await?;
+        let again = match store::retry_trial(tx.conn(), id, actor).await {
+            Ok(Some(again)) => again,
+            Ok(None) => {
+                return Err(Refused::NotNow(
+                    "Only a failed trial verification can be retried.".into(),
+                )
+                .into());
+            }
+            Err(e) if held_by_another(&e) => {
+                return Err(Refused::NotNow("The file has an open run".into()).into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        tx.append_one(run_event(CHANGED, &again, actor, json!({"retry": true})))
+            .await?;
+        tx.commit().await?;
+        return Ok(again);
+    }
     // A hand-back that failed is handed back again: no new encode.
     if run
         .failure
@@ -2010,8 +2062,20 @@ pub async fn cancel(
     } else {
         (Vec::new(), None)
     };
-    let on = worker_on(&workers, &path, footprint.as_deref()).cloned();
+    let mut on = worker_on(&workers, &path, footprint.as_deref()).cloned();
     let mut tx = deps.journal.begin(&deps.pool).await?;
+    if run.trial {
+        // A trial may already have left the worker by the time the status read returns.
+        let current = store::run_for_update(tx.conn(), id)
+            .await?
+            .filter(|r| r.trial && r.is_open())
+            .ok_or_else(|| Refused::NotNow("The trial has already closed".into()))?;
+        if current.state == super::model::VERIFYING {
+            on = None;
+        } else if current.state != run.state || current.act_id != run.act_id {
+            return Err(Refused::NotNow("The run moved on".into()).into());
+        }
+    }
     store::cancel_asked(tx.conn(), id).await?;
     if let Some(w) = on {
         if !deps
@@ -2052,7 +2116,14 @@ pub async fn cancel(
     let Some(closed) = store::move_run(
         tx.conn(),
         id,
-        &[QUEUED, STAGED, WAITING, WORKING, HANDING_BACK],
+        &[
+            QUEUED,
+            STAGED,
+            WAITING,
+            WORKING,
+            HANDING_BACK,
+            super::model::VERIFYING,
+        ],
         CANCELLED,
         None,
     )
@@ -2092,16 +2163,16 @@ fn read_json(path: &Path) -> Option<Value> {
 /// The result of a native run, written to its folder's result.json: the output is the file the
 /// graph moves beside the queue file, its stem with the plan's container ([`native_output`]),
 /// above zero bytes. Only the expected output of this attempt can establish success.
-fn native_result(folder: &Path, input: &Path, container: &str, named: &Path) -> Value {
+fn native_result(folder: &Path, input: &Path, container: &str, named: &Path, trial: bool) -> Value {
     use std::io::Write;
     let at = folder.join("result.json");
     let output = native_output(input, container);
-    let size = output
+    let metadata = output
         .as_ref()
         .and_then(|p| std::fs::symlink_metadata(p).ok())
-        .filter(std::fs::Metadata::is_file)
-        .map(|m| m.len());
-    let result = if !input.is_file() {
+        .filter(std::fs::Metadata::is_file);
+    let size = metadata.as_ref().map(std::fs::Metadata::len);
+    let mut result = if !input.is_file() {
         json!({"ok": false, "reason": "The queue file is gone from the run folder"})
     } else {
         match (output, size) {
@@ -2115,6 +2186,15 @@ fn native_result(folder: &Path, input: &Path, container: &str, named: &Path) -> 
             }
         }
     };
+    if trial && result["ok"] == true {
+        let Some(version) = metadata
+            .as_ref()
+            .and_then(|m| super::handback::trial_version(m).ok())
+        else {
+            return json!({"ok":false, "reason":"Cannot identify the native trial output"});
+        };
+        result["output"]["version"] = version;
+    }
     let part = folder.join(format!(".result.{}.tmp", uuid::Uuid::new_v4().simple()));
     let written = (|| -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
@@ -2245,6 +2325,10 @@ pub async fn follow(
         && stored
             .as_ref()
             .is_some_and(|p| p["output"]["to"] == "check_only");
+    let belongs = |f: &crate::engines::WorkerFile| {
+        run.library.as_deref().is_some_and(|id| !id.is_empty()) && f.library == run.library
+    };
+    let record = record.filter(|f| !run.trial || belongs(f));
     let native_run = stored.as_ref().is_some_and(native_plan);
     let container = stored.as_ref().map(native_container).unwrap_or_default();
     // A native run's output beside the queue file: Tdarr's record of it decides while the queue
@@ -2260,7 +2344,7 @@ pub async fn follow(
     };
     let record = match output {
         Some(output) => match processor.file(&output).await {
-            Ok(FileAnswer::Known(f)) => Some(f),
+            Ok(FileAnswer::Known(f)) if !run.trial || belongs(&f) => Some(f),
             Ok(_) => record,
             Err(e) => return Err(e.to_string()),
         },
@@ -2288,8 +2372,9 @@ pub async fn follow(
         None if native_run && finished && worker.is_none() && run.cancel_asked_at.is_none() => {
             let dir = PathBuf::from(folder);
             let container = container.clone();
+            let trial = run.trial;
             let written = native_job(&deps.roots().await, run, move |pinned, input| {
-                Ok(native_result(pinned, input, &container, &dir))
+                Ok(native_result(pinned, input, &container, &dir, trial))
             })
             .await?;
             if written["ok"] == true {
@@ -2340,6 +2425,16 @@ pub async fn follow(
     }
 
     let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    if run.trial {
+        let current = store::run_for_update(tx.conn(), &run.id)
+            .await
+            .map_err(db)?;
+        if !current.is_some_and(|r| {
+            r.trial && r.state == run.state && r.cancel_asked_at == run.cancel_asked_at
+        }) {
+            return Ok(Moved::No);
+        }
+    }
     for s in &now {
         store::set_step(tx.conn(), s).await.map_err(db)?;
     }
@@ -2377,7 +2472,7 @@ pub async fn follow(
                 .await
                 .map_err(db)?
             {
-                if state == HANDING_BACK {
+                if state == HANDING_BACK || state == super::model::VERIFYING {
                     tx.append_one(run_event(CHANGED, &m, "sync", json!({"result": result})))
                         .await
                         .map_err(db)?;
@@ -2500,6 +2595,9 @@ pub fn decide(
                 if r["ok"].as_bool() == Some(true) && r["not_needed"].as_bool() == Some(true) =>
             {
                 Next::Close(NOT_NEEDED, r["reason"].as_str().map(str::to_string))
+            }
+            Some(r) if r["ok"].as_bool() == Some(true) && run.trial => {
+                Next::To(super::model::VERIFYING)
             }
             Some(r) if r["ok"].as_bool() == Some(true) => Next::To(HANDING_BACK),
             Some(r) => Next::Fail(
@@ -2662,7 +2760,7 @@ mod tests {
         let input = dir.join("Movie.2001.source");
         std::fs::write(&input, b"in").unwrap();
         std::fs::write(dir.join("run.json"), b"{}").unwrap();
-        let none = native_result(&dir, &input, "mkv", &dir);
+        let none = native_result(&dir, &input, "mkv", &dir, false);
         assert_eq!(none["ok"], false);
         assert_eq!(
             none["reason"],
@@ -2670,20 +2768,20 @@ mod tests {
         );
         // A stale success cannot substitute for the output.
         std::fs::write(dir.join("result.json"), r#"{"ok":true}"#).unwrap();
-        assert_eq!(native_result(&dir, &input, "mkv", &dir), none);
+        assert_eq!(native_result(&dir, &input, "mkv", &dir, false), none);
         std::fs::remove_file(dir.join("result.json")).unwrap();
         // Only `<stem>.<container>` above zero bytes is the output: any other file is not.
         std::fs::write(dir.join("Other.mkv"), b"output").unwrap();
-        assert_eq!(native_result(&dir, &input, "mkv", &dir)["ok"], false);
+        assert_eq!(native_result(&dir, &input, "mkv", &dir, false)["ok"], false);
         std::fs::remove_file(dir.join("result.json")).unwrap();
         std::fs::write(dir.join("Movie.2001.mkv"), b"").unwrap();
         assert_eq!(
-            native_result(&dir, &input, "mkv", &dir)["reason"],
+            native_result(&dir, &input, "mkv", &dir, false)["reason"],
             "Tdarr's output .mkv in the run folder is empty"
         );
         std::fs::remove_file(dir.join("result.json")).unwrap();
         std::fs::write(dir.join("Movie.2001.mkv"), b"output").unwrap();
-        let one = native_result(&dir, &input, "mkv", &dir);
+        let one = native_result(&dir, &input, "mkv", &dir, false);
         assert_eq!(one["ok"], true);
         assert_eq!(one["output"]["size"], 6);
         assert!(
@@ -2695,11 +2793,11 @@ mod tests {
         assert_eq!(read_json(&dir.join("result.json")), Some(one));
         std::fs::remove_file(dir.join("result.json")).unwrap();
         std::fs::write(dir.join("Movie.2001.mp4"), b"x").unwrap();
-        assert_eq!(native_result(&dir, &input, "mp4", &dir)["ok"], true);
+        assert_eq!(native_result(&dir, &input, "mp4", &dir, false)["ok"], true);
         std::fs::remove_file(dir.join("result.json")).unwrap();
         std::fs::remove_file(&input).unwrap();
         assert_eq!(
-            native_result(&dir, &input, "mkv", &dir)["reason"],
+            native_result(&dir, &input, "mkv", &dir, false)["reason"],
             "The queue file is gone from the run folder"
         );
         // A native run goes to its variant's flow and library; any other to the flow's own.
@@ -2761,11 +2859,11 @@ mod tests {
         assert!(clear_native_attempt(&dir, &input, "../other").is_err());
         assert!(clear_native_attempt(&dir, &dir.join("nested/Film.source"), "mkv").is_err());
         // The first attempt made nothing: not ok.
-        assert_eq!(native_result(&dir, &input, "mkv", &dir)["ok"], false);
+        assert_eq!(native_result(&dir, &input, "mkv", &dir, false)["ok"], false);
         // The retry: the attempt is cleared, Tdarr makes the output, and that is what is read.
         clear_native_attempt(&dir, &input, "mkv").unwrap();
         std::fs::write(dir.join("Film.mkv"), b"new encode").unwrap();
-        let again = native_result(&dir, &input, "mkv", &dir);
+        let again = native_result(&dir, &input, "mkv", &dir, false);
         assert_eq!(again["ok"], true, "{again}");
         assert_eq!(again["output"]["size"], 10);
         // A second retry: the old output goes too, so the size read is the new encode's.
@@ -2774,7 +2872,7 @@ mod tests {
         assert!(input.is_file() && dir.join("run.json").is_file());
         std::fs::write(dir.join("Film.mkv"), b"x").unwrap();
         assert_eq!(
-            native_result(&dir, &input, "mkv", &dir)["output"]["size"],
+            native_result(&dir, &input, "mkv", &dir, false)["output"]["size"],
             1
         );
         std::fs::remove_dir_all(&dir).unwrap();

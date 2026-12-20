@@ -359,6 +359,11 @@ pub(super) async fn applied_graph(pool: &PgPool, run: &Run) -> Result<Option<Val
         return Ok(None);
     };
     let docs = Documents::of_apply(&applied);
+    // Reapplying the flow between planning and delivery must never turn a native
+    // trial into an invocation of a toolkit launcher.
+    if run.trial && (!docs.native() || !docs.launcher_matches(None)) {
+        return Ok(None);
+    }
     let Some(version) = run.flow_version else {
         return Ok(None);
     };

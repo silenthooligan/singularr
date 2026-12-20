@@ -17,7 +17,7 @@ const SELECT: &str = "SELECT r.id, r.integration, r.job_id, r.flow, r.trigger_te
         r.created_at, r.updated_at, r.finished_at, r.queue_path, r.source_path, r.source_size,
         r.output_path, r.output_size, r.result_path, r.result_size, r.manager_file_id,
         r.replaced, r.detail, r.events, r.title_id, r.season_number, r.episode_number,
-        r.first_seen_at, r.last_seen_at, r.controller, r.flow_key, r.flow_name, r.flow_version, r.class,
+        r.first_seen_at, r.last_seen_at, r.controller, r.trial, r.flow_key, r.flow_name, r.flow_version, r.class,
         r.run_folder, r.root, r.library, r.requested_by, r.handed_at, r.seen_in_tdarr_at,
         r.failed_step, r.failure, r.act_id, r.cancel_asked_at, r.folder_removed_at,
         r.record_removed_at, r.record_first
@@ -1633,6 +1633,7 @@ pub struct NewControllerRun<'a> {
     pub flow_name: &'a str,
     pub flow_version: i32,
     pub class: &'a str,
+    pub trial: bool,
     pub plan: &'a serde_json::Value,
     pub chosen: &'a serde_json::Value,
     pub source_path: &'a str,
@@ -1661,9 +1662,9 @@ pub async fn insert_controller_run(
                                       source_size, raw, title_id, season_number,
                                       episode_number, controller, flow_key, flow_version,
                                       class, plan, chosen, run_folder, root, library,
-                                      requested_by, flow_name, variant)
+                                      requested_by, flow_name, variant, trial)
          VALUES ($1, $2, $3, $4, $6, 'queued', now(), now(), $5, $7, $8, '{}', $9, $10, $11,
-                 true, $12, $13, $6, $14, $15, $16, $17, $18, $19, $20, $21)
+                 true, $12, $13, $6, $14, $15, $16, $17, $18, $19, $20, $21, $22)
          ON CONFLICT DO NOTHING
          RETURNING id",
     )
@@ -1688,6 +1689,7 @@ pub async fn insert_controller_run(
     .bind(r.requested_by)
     .bind(r.flow_name)
     .bind(r.variant)
+    .bind(r.trial)
     .fetch_optional(conn)
     .await?;
     Ok(stored.is_some())
@@ -1720,7 +1722,7 @@ pub async fn controller_open(pool: &PgPool) -> Result<Vec<Run>, sqlx::Error> {
 
 // Cleanup and its scheduler share this predicate. Older runs may record the recovery
 // output only in a JSON document. Retention expiry never releases that output.
-const CLEANABLE: &str = "r.controller AND NOT (r.state = ANY($1))
+const CLEANABLE: &str = "r.controller AND NOT r.trial AND NOT (r.state = ANY($1))
     AND r.failure IS DISTINCT FROM 'place'
     AND NOT (r.state = 'imported' AND COALESCE(r.plan #>> '{output,to}', 'manager') = 'manager'
              AND jsonb_typeof(r.handback #> '{import,file}') IS DISTINCT FROM 'object'
@@ -1841,7 +1843,8 @@ pub async fn kept_outputs(pool: &PgPool) -> Result<(i64, i64), sqlx::Error> {
         "SELECT count(*), COALESCE(sum(COALESCE(r.output_size,
                     (r.result #>> '{output,size}')::bigint, 0)), 0)::bigint
            FROM processing_runs r
-          WHERE r.controller AND r.state IN ('failed', 'refused', 'cancelled')
+          WHERE r.controller AND (r.state IN ('failed', 'refused', 'cancelled')
+                                 OR (r.trial AND r.state = 'checked'))
             AND r.folder_removed_at IS NULL
             AND (r.output_path IS NOT NULL OR r.result #>> '{output,path}' IS NOT NULL
                  OR r.handback #>> '{output,path}' IS NOT NULL)",
@@ -2001,6 +2004,29 @@ pub async fn refuse_run(
     }))
 }
 
+/// Reopen just the verification of a retained output. Keep the evidence and worker record.
+pub async fn retry_trial(
+    conn: &mut PgConnection,
+    id: &str,
+    actor: &str,
+) -> Result<Option<Run>, sqlx::Error> {
+    sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
+        "WITH moved AS (
+             UPDATE processing_runs
+             SET state = 'verifying', updated_at = now(), finished_at = NULL, requested_by = $2,
+                 failed_step = NULL, failure = NULL, detail = NULL
+             WHERE id = $1 AND trial AND state = 'failed' AND failure = 'verify'
+               AND cancel_asked_at IS NULL AND act_id IS NULL
+             RETURNING *
+         ) {}",
+        SELECT.replace("FROM processing_runs r", "FROM moved r")
+    )))
+    .bind(id)
+    .bind(actor)
+    .fetch_optional(conn)
+    .await
+}
+
 /// A run whose hand-back failed, handing back again for a retry: open once more, its failure
 /// cleared; its folder, its steps and Tdarr's record kept, no new encode. A unique violation is
 /// another open run of its file, started since.
@@ -2151,8 +2177,8 @@ pub async fn set_source_tracks(
 /// node's own record, if any. The step fails when one of them failed, and is done once they pass:
 /// again after a retry of the hand-back, and also when the node was given nothing of the step and
 /// left it waiting or skipped. A step its node failed stays failed.
-pub async fn set_step_handback(
-    pool: &PgPool,
+pub async fn set_step_handback<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     run: &str,
     index: i32,
     failed: bool,

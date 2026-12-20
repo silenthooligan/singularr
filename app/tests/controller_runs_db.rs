@@ -3235,6 +3235,7 @@ async fn inserted_run(
                 flow_name: &flow.name,
                 flow_version: 1,
                 class: "hand",
+                trial: false,
                 plan: &plan_value,
                 chosen: &json!({}),
                 source_path: &source,
@@ -5391,6 +5392,261 @@ async fn applied(
     acts.stop().await;
     let deps = deps_of(&st, place);
     (fake, st, app, deps)
+}
+
+/// Queue and stage real synthetic media. Only the native worker's completion is simulated.
+#[tokio::test]
+async fn native_trials_keep_their_files_across_verification_retry_restart_and_cleanup() {
+    use singularr::processing::handback;
+    use singularr_core::flow::run::{hold_native, plan};
+
+    let Some(t) = TestDb::new("native_trial").await else {
+        return;
+    };
+    let place = Place::new("native-trial");
+    let source = place.source();
+    if !make_movie(&source) {
+        t.drop_db().await;
+        return;
+    }
+    let original = std::fs::read(&source).unwrap();
+    let size = original.len() as u64;
+    let fp = runs::fingerprint(Path::new(&source), size).unwrap();
+    write_flows(&place);
+    let file = place.top.join("flows/_controller.toml");
+    let config = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, config.replace("launcher = \"/toolkit/run\"", "")).unwrap();
+    let text = FLOW.replace("codec = \"opus\"", "codec = \"copy\"");
+    std::fs::write(place.top.join("flows/convert-hevc.toml"), text).unwrap();
+    let fake = Arc::new(FakeTdarr::default());
+    fake.worker(None);
+    let st = state(&t.pool, Journal::new(), &fake, &place.at("flows"));
+    let tdarr = st.engines.processor("tdarr").unwrap();
+    let deps = deps_of(&st, &place);
+    let folder = flows::read_folder(&place.at("flows"));
+    let flow = &folder.flows[0].1;
+    assert!(flow.native());
+    let roots = &folder.controller.as_ref().unwrap().roots;
+    let mut prepared = plan(flow, &movie_facts(), &Default::default()).unwrap();
+    hold_native(&mut prepared, &movie_facts());
+    let ask = runs::Ask {
+        service: "tdarr",
+        flow_key: &flow.key,
+        flow_name: &flow.name,
+        flow_version: 1,
+        steps_hash: &flow.steps_hash(),
+        class: runs::HAND,
+        trial: true,
+        plan: &prepared,
+        chosen: &json!({}),
+        source_path: &source,
+        source_size: size as i64,
+        planned_print: Some(&fp),
+        root: &roots[0],
+        title_id: None,
+        season: None,
+        episode: None,
+        manager: None,
+        original_language: None,
+        actor: ACTOR,
+    };
+    let mut kept = Vec::new();
+    for case in [
+        "ok", "missing", "bad", "swapped", "alias", "size", "cancel", "pending", "stale", "normal",
+    ] {
+        let mut request = ask.clone();
+        request.trial = case != "normal";
+        let runs::Started::Queued(queued) =
+            runs::start(&t.pool, &st.journal, &request).await.unwrap()
+        else {
+            panic!("trial did not queue");
+        };
+        let id = &queued.id;
+        assert_eq!(queued.trial, request.trial);
+        assert!(runs::stage(&deps, &queued, roots).await.unwrap());
+        let input = queued.queue_path.as_deref().unwrap();
+        let output = runs::native_output(Path::new(input), "mkv").unwrap();
+        let bytes = if case == "bad" {
+            b"incomplete encode".to_vec()
+        } else {
+            original.clone()
+        };
+        std::fs::write(&output, &bytes).unwrap();
+        fake.record(
+            input,
+            queued.library.as_deref().unwrap(),
+            "Not required",
+            None,
+        );
+        let waiting = store::move_run(
+            &mut t.pool.acquire().await.unwrap(),
+            id,
+            &["staged"],
+            "waiting",
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if case == "ok" {
+            // Neither the queue record nor the native output fallback can speak for another library.
+            fake.record(input, "other", "Not required", None);
+            fake.record(output.to_str().unwrap(), "", "Not required", None);
+            runs::follow(&deps, tdarr, &waiting, &[]).await.unwrap();
+            assert_eq!(
+                store::one(&t.pool, id).await.unwrap().unwrap().state,
+                "waiting"
+            );
+            assert!(
+                store::papers(&t.pool, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .result
+                    .is_none()
+            );
+            fake.record(
+                output.to_str().unwrap(),
+                queued.library.as_deref().unwrap(),
+                "Not required",
+                None,
+            );
+        }
+        if case == "stale" {
+            store::cancel_asked(&mut t.pool.acquire().await.unwrap(), id)
+                .await
+                .unwrap();
+        }
+        runs::follow(&deps, tdarr, &waiting, &[]).await.unwrap();
+        let run = store::one(&t.pool, id).await.unwrap().unwrap();
+        if case == "stale" {
+            assert_eq!(run.state, "waiting");
+            runs::pass(&deps_of(&st, &place), tdarr).await.unwrap();
+            assert_eq!(
+                store::one(&t.pool, id).await.unwrap().unwrap().state,
+                "cancelled"
+            );
+            kept.push((output, bytes));
+            continue;
+        }
+        if case == "normal" {
+            assert!(!run.trial);
+            assert_eq!(run.state, "handing_back");
+            break;
+        }
+        assert_eq!(run.state, "verifying", "{:?}", run.detail);
+        assert!(matches!(
+            runs::start(&t.pool, &st.journal, &request).await.unwrap(),
+            runs::Started::Held { .. }
+        ));
+        if case == "missing" {
+            sqlx::query("UPDATE processing_run_steps SET evidence = NULL WHERE run = $1 AND kind = 'verify'")
+                .bind(id).execute(&t.pool).await.unwrap();
+        }
+        if case == "cancel" {
+            runs::cancel(&deps, tdarr, id, ACTOR).await.unwrap();
+        }
+        if case == "pending" {
+            store::cancel_asked(&mut t.pool.acquire().await.unwrap(), id)
+                .await
+                .unwrap();
+            runs::pass(&deps_of(&st, &place), tdarr).await.unwrap();
+        }
+        if case == "swapped" {
+            let replacement = output.with_extension("other");
+            std::fs::write(&replacement, &original).unwrap();
+            std::fs::rename(&replacement, &output).unwrap();
+        }
+        if case == "alias" {
+            std::fs::hard_link(&output, output.with_extension("alias")).unwrap();
+        }
+        if case == "size" {
+            sqlx::query("UPDATE processing_runs SET output_size = output_size + 1 WHERE id = $1")
+                .bind(id)
+                .execute(&t.pool)
+                .await
+                .unwrap();
+        }
+        // A fresh scheduler only has the persisted trial flag and result.
+        let restarted = deps_of(&st, &place);
+        handback::pass(&restarted, "tdarr").await.unwrap();
+        let mut after = store::one(&t.pool, id).await.unwrap().unwrap();
+        assert!(after.trial);
+        if matches!(case, "missing" | "bad" | "swapped" | "alias" | "size") {
+            assert_eq!(after.state, "failed", "{:?}", after.detail);
+            assert_eq!(after.failure.as_deref(), Some("verify"));
+            assert!(after.detail.is_some());
+            if case == "missing" {
+                sqlx::query("UPDATE processing_run_steps SET evidence = '{\"ok\":true}' WHERE run = $1 AND kind = 'verify'")
+                    .bind(id).execute(&t.pool).await.unwrap();
+            }
+            if case == "swapped" {
+                assert!(
+                    after
+                        .detail
+                        .as_deref()
+                        .unwrap()
+                        .contains("changed after encoding")
+                );
+            }
+            if case == "missing" {
+                sqlx::query("INSERT INTO processing_runs (id, integration, job_id, flow, state, created_at, raw, source_path)
+                             VALUES ('other:job', 'other', 'job', 'flow', 'working', now(), '{}', $1)")
+                    .bind(&source).execute(&t.pool).await.unwrap();
+                assert!(runs::retry(&restarted, None, id, ACTOR).await.is_err());
+                sqlx::query("UPDATE processing_runs SET state = 'failed' WHERE id = 'other:job'")
+                    .execute(&t.pool)
+                    .await
+                    .unwrap();
+            }
+            let again = runs::retry(&restarted, None, id, ACTOR).await.unwrap();
+            assert_eq!(again.state, "verifying");
+            assert!(again.trial && !again.record_first);
+            handback::pass(&deps_of(&st, &place), "tdarr")
+                .await
+                .unwrap();
+            after = store::one(&t.pool, id).await.unwrap().unwrap();
+        }
+        let expected = match case {
+            "cancel" | "pending" => "cancelled",
+            "bad" | "swapped" | "alias" | "size" => "failed",
+            _ => "checked",
+        };
+        assert_eq!(after.state, expected, "{:?}", after.detail);
+        let papers = store::papers(&t.pool, id).await.unwrap().unwrap();
+        let hb = papers.handback.unwrap_or_default();
+        assert_eq!(hb["verified"]["content"].is_object(), expected == "checked");
+        if expected == "checked" {
+            assert_eq!(hb["verified"]["bytes"], bytes.len());
+            assert!(hb["verified"]["video_seconds"].as_f64().unwrap() > 0.0);
+            assert_eq!(hb["verified"]["tracks"].as_array().unwrap().len(), 2);
+        }
+        assert!(hb["import"].is_null());
+        runs::close(&restarted, &after).await.unwrap();
+        sqlx::query("UPDATE processing_runs SET updated_at = now() - interval '15 years', finished_at = now() - interval '15 years' WHERE id = $1")
+            .bind(id).execute(&t.pool).await.unwrap();
+        let swept = runs::pass(&restarted, tdarr).await.unwrap();
+        assert_eq!(swept.cleared, 0);
+        assert!(
+            store::one(&t.pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .folder_removed_at
+                .is_none()
+        );
+        kept.push((output, bytes));
+    }
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    for (output, bytes) in kept {
+        assert_eq!(std::fs::read(output).unwrap(), bytes);
+    }
+    let acts: i64 = sqlx::query_scalar("SELECT count(*) FROM acts")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(acts, 0);
+    t.drop_db().await;
 }
 
 #[tokio::test]

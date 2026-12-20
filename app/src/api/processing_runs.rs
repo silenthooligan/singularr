@@ -1439,6 +1439,7 @@ pub(super) async fn start(
             flow_version: version,
             steps_hash: &flow.steps_hash(),
             class: runs::HAND,
+            trial: false,
             plan,
             chosen: &chosen_value,
             source_path: &p.source_path,
