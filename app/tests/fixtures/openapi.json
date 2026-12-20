@@ -11821,7 +11821,7 @@
         },
         "responses": {
           "200": {
-            "description": "`{profile, compiled, ranking: [{name, from, file, size, quality, score, rank, accepted, why, reasons}]}`",
+            "description": "`{profile, summary, compiled, sample, ranking: [{name, from, input, current, file, size, quality, score, rank, accepted, why, reasons}]}`. Input numbers start at one. With a selected title, current gives the first two pasted releases a file decision (upgrade, keep or unknown) and a reason.",
             "content": {
               "application/json": {
                 "schema": {
@@ -11840,6 +11840,26 @@
             }
           },
           "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Title not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Multiple matching titles",
             "content": {
               "application/json": {
                 "schema": {

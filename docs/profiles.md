@@ -63,7 +63,8 @@ A **naming convention** has a template for each named thing: movie folder, movie
 
 ## Explanations
 
-- **Live ranking.** A sample of releases sits beside the editor: the candidates the manager last saw for a chosen title, or the files in the library. The profile ranks the sample while it is edited. Each release shows its reasons in words. Moving a list or changing a stance reorders the sample at once.
+- **Live ranking.** Paste one release name per line in Ranking. Compare the first two side by side. A quality step takes priority over points. On the same step, the higher score wins. Equal scores on the same step give a tie. Expand Score and reasons for the points behind each result.
+- **Current file.** Enter a title such as `movie-603` to check the first two releases against its files. If two titles share a provider ID, enter the local title number. Include the release year and, for a show, one season and episode. A cutoff or protection can keep the current file even when a release ranks first. The preview checks up to 12 files in the editor. A missing match, multiple matching files or a shared episode file leaves the upgrade uncertain. With both fields empty, Ranking shows sample files. A preview never saves a draft or asks a manager to change a file.
 - **Verdict traces.** A verdict names the answer that earned or cost a release its place ("Release groups: Remux, tier 1", "Picture: Dolby Vision preferred"). Trait ids and numbers appear on request.
 - **Advanced rules.** A condition outside the five questions (the engine's full condition language) can be written as a rule with a stance under More. On import, the unusual traits of an existing policy become advanced rules. Most profiles have none.
 

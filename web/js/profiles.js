@@ -67,6 +67,80 @@
   }
 
   /* ============================================================ the editor */
+  /* This is the order returned by the draft ranking. Only the server can say
+     whether the release would replace the matching file. */
+  function orderOf(a, b) {
+    if (!b) return [a.accepted ? 'Release accepted' : 'Release excluded', a.why || ''];
+    if (!a.accepted && !b.accepted) return ['Both releases excluded', ''];
+    const winner = n => `Release ${n} ranks first`;
+    if (a.accepted !== b.accepted) {
+      const excluded = a.accepted ? b : a;
+      return [winner(a.accepted ? 1 : 2), `Release ${excluded.input} excluded. ${excluded.why}`];
+    }
+    if (a.rank !== b.rank) {
+      const [first, second] = a.rank < b.rank ? [a, b] : [b, a];
+      return [winner(first.input), `Quality step ${first.rank + 1} outranks step ${second.rank + 1}. Scores break ties.`];
+    }
+    if (a.score !== b.score) {
+      const gap = Math.abs(a.score - b.score);
+      const best = a.score > b.score ? a : b;
+      const other = best === a ? b : a;
+      const delta = new Map();
+      for (const row of [best, other]) {
+        for (const rule of row.reasons || []) {
+          const sign = row === best ? 1 : -1;
+          delta.set(rule.text, (delta.get(rule.text) || 0) + sign * rule.points);
+        }
+      }
+      const lead = [...delta].filter(([, points]) => points > 0).sort((x, y) => y[1] - x[1])[0];
+      const why = lead ? ` Biggest difference from ${lead[0]} (+${fmt.num(lead[1])}).` : '';
+      return [winner(best.input), `Same quality step. ${MQ.plural(gap, 'point')} ahead.${why}`];
+    }
+    return ['Releases tied', 'Same quality step and score'];
+  }
+
+  function comparison(data) {
+    const pair = data.ranking.filter(x => x.input === 1 || x.input === 2).sort((a, b) => a.input - b.input);
+    const c = data.compiled;
+    if (!c) return '';
+    const steps = c.ladder || [];
+    const limits = [c.cutoffQuality, c.cutoff != null ? MQ.plural(c.cutoff, 'point') : null].filter(Boolean);
+    const preferences = (c.points || []).filter(x => x.points > 0).slice(0, 3);
+    const criteria = html`<details class="rl-criteria"${raw(pair.length ? '' : ' open')}>
+      <summary>Quality and upgrade rules</summary>
+      <div class="rl-criteria-body">
+        <div><b>Accepted qualities</b><ol>${steps.map(step => html`<li>${step.join(' / ')}</li>`)}</ol></div>
+        <div>${preferences.length ? html`<b>Top preferences</b><span>${preferences.map(x => x.label).join(', ')}</span>` : ''}
+          <b>Minimum score</b><span>${fmt.num(c.minScore)}</span>
+          <b>Upgrade step</b><span>${MQ.plural(c.upgradeStep, 'point')}</span>
+          <b>Upgrade until</b><span>${limits.join(' and ') || 'No cutoff'}</span></div>
+      </div></details>`;
+    if (!pair.length) return criteria;
+    const [headline, difference] = orderOf(...pair);
+    const decision = { upgrade: 'Would upgrade', keep: 'Keep current file', unknown: 'Upgrade uncertain' };
+    const candidate = x => {
+      const current = x.current;
+      return html`<div class="rl-contender" data-input="${x.input}">
+        <div class="rl-pair-label"><b>Pasted release ${x.input}</b><span class="num">${MQ.plural(x.score, 'point')}</span></div>
+        <span class="mono rl-pair-name">${x.name}</span>
+        ${x.accepted ? html`<span>${x.quality} · Step ${x.rank + 1}</span>` : html`<span class="rl-why">${x.why}</span>`}
+        ${current ? html`<div class="rl-current">
+          <b>${decision[current.decision]}</b><span>${current.reason}</span>
+          ${current.file ? html`<span class="muted">Current file</span><span class="mono rl-pair-name">${current.file}</span>` : ''}
+        </div>` : ''}
+        ${x.reasons?.length || current?.detail ? html`<details class="rl-breakdown">
+          <summary>Score and reasons</summary>
+          ${current?.detail ? html`<p>${current.detail}</p>` : ''}
+          ${(x.reasons || []).map(y => html`<div><span>${y.text}</span><b class="num" data-stance="${y.stance}">${y.points > 0 ? '+' : ''}${fmt.num(y.points)}</b></div>`)}
+        </details>` : ''}
+      </div>`;
+    };
+    return html`<div class="rl-result"><h3>${headline}</h3>${difference ? html`<p>${difference}</p>` : ''}</div>
+      <div class="rl-pair">${pair.map(candidate)}</div>
+      ${!pair[0].current ? html`<p class="rl-current-hint">Choose a title to check the current file.</p>` : ''}
+      ${criteria}`;
+  }
+
   function editor(view, ctx, saved) {
     const opts = ctx.profiles.options || {};
     const groupOf = id => (opts.groups || []).find(g => g.id === id) || { id, label: id, choices: [] };
@@ -93,6 +167,7 @@
       <p class="rl-summary rl-edit-summary"></p>
       <div class="rl-edit-grid">
         <div class="rl-answers">
+          <section class="mq-panel rl-compare" aria-label="Release comparison" aria-live="polite"></section>
           <section class="mq-panel rl-q" data-q="target"></section>
           <section class="mq-panel rl-q" data-q="picture"></section>
           <section class="mq-panel rl-q" data-q="sound"></section>
@@ -105,7 +180,7 @@
           <div class="mq-panel-head"><h3>Ranking</h3><span class="rl-live-state muted"></span></div>
           <div class="mq-panel-body rl-live-inputs">
             <div class="mq-field"><label for="pv-title">Title</label><input class="mq-input" id="pv-title" placeholder="movie-603" spellcheck="false"></div>
-            <div class="mq-field"><label for="pv-names">Release names</label><textarea class="mq-textarea mono" id="pv-names" rows="3" spellcheck="false"></textarea></div>
+            <div class="mq-field"><label for="pv-names">Release names</label><textarea class="mq-textarea mono" id="pv-names" placeholder="One per line. Compare the first two." rows="3" spellcheck="false"></textarea></div>
           </div>
           <ol class="rl-ranking"></ol>
         </aside>
@@ -118,6 +193,8 @@
       dirty = true;
       $('.rl-dirty', root).hidden = false;
       $('.rl-edit-summary', root).textContent = '';
+      lastCompiled = null;
+      paintNumbers(null);
       schedule();
     };
 
@@ -289,29 +366,52 @@
     const paintAll = () => { Object.values(PAINT).forEach(f => f()); paintNumbers(lastCompiled); $('.rl-edit-summary', root).textContent = saved.summary || ''; };
 
     /* ---------------------------------------------------------- the live ranking */
+    const pair = $('.rl-compare', root);
+    const list = $('.rl-ranking', root);
+    const state = $('.rl-live-state', root);
     let lastCompiled = saved.compiled || null;
-    let timer = null; let asked = 0;
-    const schedule = () => { clearTimeout(timer); timer = setTimeout(preview, 350); };
+    let timer = null; let asked = 0; let pending;
+    const schedule = () => {
+      // The old answer is stale on input, even during the debounce interval.
+      ++asked;
+      pending?.abort();
+      clearTimeout(timer);
+      pair.replaceChildren();
+      list.replaceChildren();
+      state.textContent = 'Ranking';
+      timer = setTimeout(preview, 350);
+    };
     async function preview() {
-      const list = $('.rl-ranking', root); const state = $('.rl-live-state', root);
       if (!MQ.live) { list.innerHTML = String(MQ.empty('Not available', '', 'wand')); return; }
       const n = ++asked;
+      pending = new AbortController();
       state.textContent = 'Ranking';
       const names = $('#pv-names', root).value.split('\n').map(s => s.trim()).filter(Boolean);
       const title = $('#pv-title', root).value.trim();
-      const r = await MQ.send('POST', '/profiles/preview', { profile: draft, releases: names, title: title || null, limit: 12 });
-      if (n !== asked) return;
+      const r = await MQ.send('POST', '/profiles/preview', { profile: draft, releases: names, title: title || null, limit: 12 }, pending.signal);
+      if (n !== asked || !root.isConnected) return;
+      pending = null;
       if (!r.ok) {
         state.textContent = '';
-        list.innerHTML = String(MQ.callout("Couldn't rank", r.data?.detail || '', 'bad'));
+        const missing = title && (r.status === 404 || r.status === 409);
+        const heading = r.status === 409 ? 'Multiple matching titles' : 'Title not found';
+        const action = missing && names.length ? 'Compare without title' : 'Retry';
+        list.innerHTML = String(html`<li>${MQ.callout(missing ? heading : "Couldn't rank releases", r.data?.detail || '', 'bad')}
+          <button type="button" class="mq-btn mq-btn--sm" data-retry-preview>${action}</button></li>`);
+        $('[data-retry-preview]', list).onclick = () => {
+          if (missing && names.length) $('#pv-title', root).value = '';
+          schedule();
+        };
         return;
       }
       lastCompiled = r.data.compiled; paintNumbers(lastCompiled);
       $('.rl-edit-summary', root).textContent = r.data.summary || '';
       state.textContent = MQ.plural((r.data.ranking || []).length, 'release');
+      pair.innerHTML = String(comparison(r.data));
       list.innerHTML = String(html`${(r.data.ranking || []).map((x, i) => html`<li class="rl-ranked" data-ok="${x.accepted ? 1 : 0}">
         <span class="rl-ranked-n num">${x.accepted ? i + 1 : ''}</span>
-        <div class="rl-ranked-main"><span class="rl-ranked-name mono">${x.name}</span>
+        <div class="rl-ranked-main"><span class="muted">${x.from === 'given' ? `Pasted release ${x.input}` : r.data.sample ? 'Sample file' : 'Current file'}</span>
+          <span class="rl-ranked-name mono">${x.file || x.name}</span>
           <div class="rl-reasons">${(x.reasons || []).map(y => html`<span class="rl-reason" data-stance="${y.stance}" data-tip="${y.points > 0 ? '+' : ''}${y.points}">${y.text}</span>`)}</div></div>
         <span class="rl-ranked-score num">${x.accepted ? fmt.num(x.score) : html`<span class="rl-why">${x.why || ''}</span>`}</span></li>`)}`);
       if (!(r.data.ranking || []).length) list.innerHTML = String(MQ.empty('No releases', '', 'wand'));
@@ -358,7 +458,7 @@
         paintAll(); touch(); return;
       }
       if (t.closest('[data-save]')) { save(); return; }
-      if (t.closest('[data-discard]')) { draft = clone(saved); dirty = false; $('.rl-dirty', root).hidden = true; $('.rl-name', root).value = draft.name; paintAll(); schedule(); return; }
+      if (t.closest('[data-discard]')) { draft = clone(saved); lastCompiled = saved.compiled || null; dirty = false; $('.rl-dirty', root).hidden = true; $('.rl-name', root).value = draft.name; paintAll(); schedule(); return; }
       const m = t.closest('[data-menu]');
       if (m) {
         MQ.menu(m, [
@@ -432,7 +532,7 @@
       const r = await MQ.send('PUT', `/profiles/${encodeURIComponent(saved.id)}`, draft);
       if (!r.ok) { problem.innerHTML = String(MQ.callout("Couldn't save", r.data?.detail || '', 'bad')); return; }
       dirty = false; $('.rl-dirty', root).hidden = true;
-      saved = r.data; draft = clone(saved);
+      saved = r.data; draft = clone(saved); lastCompiled = saved.compiled || null;
       await ctx.reload();
       MQ.toast('Saved', 'ok');
       paintAll(); schedule();

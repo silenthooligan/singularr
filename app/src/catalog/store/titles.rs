@@ -425,6 +425,23 @@ pub async fn namesake_years(
         .bind(kind).bind(tmdb).bind(name).fetch_all(pool).await
 }
 
+/// Other catalog titles with the same name, including those without provider IDs.
+pub async fn other_title_years(
+    pool: &PgPool,
+    id: i64,
+    kind: &str,
+    name: &str,
+) -> Result<Vec<Option<i32>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT year FROM titles WHERE id <> $1 AND kind = $2 AND lower(title) = lower($3)",
+    )
+    .bind(id)
+    .bind(kind)
+    .bind(name)
+    .fetch_all(pool)
+    .await
+}
+
 /// The titles with these catalog ids. The Journal names its subjects through this.
 pub async fn title_refs(pool: &PgPool, ids: &[i64]) -> Result<Vec<TitleRef>, sqlx::Error> {
     if ids.is_empty() {

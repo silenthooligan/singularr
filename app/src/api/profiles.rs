@@ -7,6 +7,7 @@
 //! (`policy::saved`), put in force at once, and the library's files are assessed again.
 //! `POST /api/v1/profiles/preview` ranks releases under a draft profile without saving it.
 
+mod comparison;
 mod guide_import;
 
 use super::routes::{ApiJson, ApiPath, ApiQuery};
@@ -590,6 +591,8 @@ pub struct PreviewRequest {
 
 /// One ranked release.
 struct Ranked {
+    input: Option<usize>,
+    current: Option<Value>,
     from: &'static str,
     file: Option<String>,
     size: Option<i64>,
@@ -611,7 +614,17 @@ async fn title_number(state: &AppState, title: &str) -> Result<Option<i64>, Refu
     let found = catalog_store::titles_with_ids(&state.pool, &[tmdb], &[], &[])
         .await
         .map_err(fail)?;
-    Ok(found.into_iter().find(|t| t.kind == kind).map(|t| t.id))
+    let mut matches = found.into_iter().filter(|t| t.kind == kind);
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Multiple matching titles",
+            "Enter the local title number to choose one.",
+        ));
+    }
+    Ok(first.map(|t| t.id))
 }
 
 fn held_release(f: &HeldFile) -> (ParsedRelease, EvalContext) {
@@ -635,8 +648,10 @@ fn file_name(path: &str) -> String {
 /// saved. The releases are the names given, the files of a title, or else a sample of the
 /// library's files of the profile's kind.
 #[utoipa::path(post, path = "/api/v1/profiles/preview", tag = "policy", request_body = PreviewRequest,
-    responses((status = 200, description = "`{profile, compiled, ranking: [{name, from, file, size, quality, score, rank, accepted, why, reasons}]}`", body = Object),
-        (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, description = "`{profile, summary, compiled, sample, ranking: [{name, from, input, current, file, size, quality, score, rank, accepted, why, reasons}]}`. Input numbers start at one. With a selected title, current gives the first two pasted releases a file decision (upgrade, keep or unknown) and a reason.", body = Object),
+        (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc),
+        (status = 404, description = "Title not found", body = ProblemDoc),
+        (status = 409, description = "Multiple matching titles", body = ProblemDoc)))]
 async fn profiles_preview(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<PreviewRequest>,
@@ -666,20 +681,59 @@ async fn profiles_preview(
         .lane(&p.id)
         .ok_or_else(|| fail(AppError::Internal("the draft has no lane".to_string())))?;
 
+    let limit = req.limit.unwrap_or(12).clamp(1, 50);
+    let sample = req.title.is_none() && req.releases.iter().all(|name| name.trim().is_empty());
+    let mut context = EvalContext::default();
+    let files = if let Some(title) = req.title.as_deref() {
+        let missing = || fail(AppError::not_found("Title not found in the library."));
+        let id = title_number(&state, title).await?.ok_or_else(missing)?;
+        let row = catalog_store::title(&state.pool, id)
+            .await
+            .map_err(fail)?
+            .ok_or_else(missing)?;
+        // Use the same title facts in both sides of the comparison. A protection
+        // may come from another manager, including one without a file of its own.
+        context.original_language = row.original_language;
+        context.title_tags = super::native_search::title_tags(&state.pool, id)
+            .await
+            .map_err(fail)?;
+        let mut files = catalog_store::held_files_of_title(&state.pool, id, limit)
+            .await
+            .map_err(fail)?;
+        for file in &mut files {
+            file.tags.clone_from(&context.title_tags);
+            file.original_language
+                .clone_from(&context.original_language);
+        }
+        files
+    } else if sample {
+        let kind = match p.target.kind {
+            profile::TitleKind::Movie => "movie",
+            profile::TitleKind::Show => "show",
+        };
+        catalog_store::held_files_sample(&state.pool, kind, &p.id, limit)
+            .await
+            .map_err(fail)?
+    } else {
+        Vec::new()
+    };
     let mut items: Vec<Ranked> = Vec::new();
     let score = |release: ParsedRelease, ctx: &EvalContext| {
         let verdict = evaluate(&policy, lane, &release, ctx);
         (release, verdict)
     };
-    for name in req
+    for (index, name) in req
         .releases
         .iter()
         .map(|n| n.trim())
         .filter(|n| !n.is_empty())
         .take(200)
+        .enumerate()
     {
-        let (release, verdict) = score(release::parse(name), &EvalContext::default());
+        let (release, verdict) = score(release::parse(name), &context);
         items.push(Ranked {
+            input: Some(index + 1),
+            current: None,
             from: "given",
             file: None,
             size: None,
@@ -687,33 +741,37 @@ async fn profiles_preview(
             verdict,
         });
     }
-    let limit = req.limit.unwrap_or(12).clamp(1, 50);
-    let files = match req.title.as_deref() {
-        Some(title) => match title_number(&state, title).await? {
-            Some(id) => catalog_store::held_files_of_title(&state.pool, id, limit)
+    // Compare only the first two pasted releases, before sorting. Never use the sample
+    // files as the current file of a title the owner did not select.
+    if req.title.is_some() && !items.is_empty() {
+        let namesakes = match files.first() {
+            Some(f) => catalog_store::other_title_years(&state.pool, f.title_id, &f.kind, &f.title)
                 .await
                 .map_err(fail)?,
-            None => {
-                return Err(fail(AppError::not_found(format!(
-                    "There is no title `{title}` in the library."
-                ))));
-            }
-        },
-        None if items.is_empty() => {
-            let kind = match p.target.kind {
-                profile::TitleKind::Movie => "movie",
-                profile::TitleKind::Show => "show",
-            };
-            catalog_store::held_files_sample(&state.pool, kind, &p.id, limit)
-                .await
-                .map_err(fail)?
+            None => Vec::new(),
+        };
+        let editions = crate::policy::load_editions(&state.config.editions_path);
+        for item in items.iter_mut().take(2) {
+            item.current = Some(match &editions {
+                Ok((editions, _)) => comparison::Preview {
+                    policy: &policy,
+                    lane,
+                    editions: &editions.list,
+                    files: &files,
+                    namesakes: namesakes.clone(),
+                    show: p.target.kind == profile::TitleKind::Show,
+                }
+                .current(&item.release),
+                Err(_) => json!({"decision": "unknown", "reason": "Edition list unavailable"}),
+            });
         }
-        None => Vec::new(),
-    };
+    }
     for f in &files {
         let (release, ctx) = held_release(f);
         let (release, verdict) = score(release, &ctx);
         items.push(Ranked {
+            input: None,
+            current: None,
             from: "library",
             file: Some(file_name(&f.relative_path)),
             size: Some(f.size_bytes),
@@ -742,11 +800,13 @@ async fn profiles_preview(
             } else if r.verdict.rank.is_none() {
                 Some("Not on the source strip")
             } else {
-                Some("Blocked")
+                Some("Below minimum score")
             };
             json!({
                 "name": r.release.raw,
                 "from": r.from,
+                "input": r.input,
+                "current": r.current,
                 "file": r.file,
                 "size": r.size,
                 "quality": r.verdict.quality,
@@ -763,6 +823,7 @@ async fn profiles_preview(
         "summary": p.summary(&model),
         "compiled": lane_json(&policy, lane),
         "ranking": ranking,
+        "sample": sample,
     }))
     .into_response())
 }

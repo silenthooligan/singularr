@@ -1003,6 +1003,239 @@ async fn seed_library(pool: &PgPool, movies: i64, shows: i64, per_season: i64, o
 }
 
 /// A line the gate's summary keeps, as `requests-speed` writes its own.
+async fn compare_profile(
+    app: &axum::Router,
+    profile: &Value,
+    title: Option<&str>,
+    releases: &[&str],
+) -> Value {
+    let (status, result, _) = call(
+        app,
+        "POST",
+        "/api/v1/profiles/preview",
+        &[OWNER_HEADER],
+        Some(json!({"profile": profile, "title": title, "releases": releases})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    result
+}
+
+fn input(preview: &Value, number: i64) -> &Value {
+    preview["ranking"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["input"] == number)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn profile_comparison_keeps_ranking_separate_from_replacement() {
+    let Some(t) = TestDb::new("profiles_compare").await else {
+        return;
+    };
+    let app = routes::router(app_state(
+        &t.pool,
+        Journal::new(),
+        &[("SINGULARR_POLICY", product_policy())],
+    ));
+    seed_library(&t.pool, 1, 1, 2, 0).await;
+    let (_, saved, _) = call(&app, "GET", "/api/v1/profiles", &[OWNER_HEADER], None).await;
+    let profiles = saved["profiles"].as_array().unwrap();
+    let profile = |id: &str| profiles.iter().find(|p| p["id"] == id).unwrap();
+    let movie = profile("movies-hd");
+    let title = Some("movie-1");
+    let names = [
+        "Movie.1.1951.1080p.WEB-DL.x264-GRP",
+        "Movie.1.1951.1080p.BluRay.REMUX.x265-GRP",
+    ];
+    let sample = compare_profile(&app, movie, None, &[]).await;
+    assert_eq!(sample["sample"], true);
+    assert!(sample["ranking"][0]["current"].is_null());
+    let plain = compare_profile(&app, movie, None, &names).await;
+    assert_eq!(plain["sample"], false);
+    assert!(input(&plain, 1)["current"].is_null());
+    let ranked = compare_profile(&app, movie, title, &names).await;
+    assert_eq!(ranked["ranking"][0]["input"], 2, "{ranked}");
+    let first = &input(&ranked, 1)["current"];
+    assert_eq!(first["decision"], "keep", "{first}");
+    assert_eq!(first["reason"], "Lower quality", "{first}");
+    let second = &input(&ranked, 2)["current"];
+    assert_eq!(second["decision"], "upgrade", "{second}");
+    assert!(second["file"].as_str().unwrap().ends_with(".mkv"));
+
+    // A better source still ranks first when the held file has reached both cutoffs.
+    let mut draft = movie.clone();
+    draft["scores"]["cutoff"] = json!(0);
+    draft["scores"]["cutoffQuality"] = json!("Bluray-1080p");
+    let ranked = compare_profile(&app, &draft, title, &names).await;
+    assert_eq!(ranked["ranking"][0]["input"], 2);
+    assert_eq!(input(&ranked, 2)["current"]["decision"], "keep", "{ranked}");
+    assert_eq!(input(&ranked, 2)["current"]["reason"], "Cutoff met");
+
+    let wrong = compare_profile(
+        &app,
+        movie,
+        title,
+        &[
+            "Other.1951.1080p.BluRay.REMUX.x265-GRP",
+            "Movie.1.1951.Directors.Cut.1080p.BluRay.REMUX.x265-GRP",
+        ],
+    )
+    .await;
+    for i in [1, 2] {
+        assert_eq!(
+            input(&wrong, i)["current"]["decision"],
+            "unknown",
+            "{wrong}"
+        );
+    }
+
+    sqlx::query("UPDATE copies SET edition_label = 'Unrated Extended' WHERE engine = 'radarr'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let combined = compare_profile(
+        &app,
+        movie,
+        title,
+        &["Movie.1.1951.Unrated.Extended.1080p.BluRay.REMUX.x265-GRP"],
+    )
+    .await;
+    assert_eq!(
+        input(&combined, 1)["current"]["decision"],
+        "upgrade",
+        "{combined}"
+    );
+
+    let show = profile("shows-hd");
+    let episodes = [
+        "Show.1.1991.S01E02.1080p.BluRay.x265-GRP",
+        "Show.1.1991.S01E08.1080p.BluRay.x265-GRP",
+    ];
+    let ranked = compare_profile(&app, show, Some("show-500001"), &episodes).await;
+    let current = &input(&ranked, 1)["current"];
+    assert_eq!(current["decision"], "upgrade", "{current}");
+    let name = current["file"].as_str().unwrap();
+    assert!(name.contains("S01E02") && !name.contains('/'), "{name}");
+    assert_eq!(input(&ranked, 2)["current"]["decision"], "unknown");
+    sqlx::query(
+        "UPDATE copies SET episode_numbers = ARRAY[2,3]
+         WHERE engine = 'sonarr' AND season_number = 1 AND episode_numbers = ARRAY[2]",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let shared = compare_profile(&app, show, Some("show-500001"), &episodes).await;
+    assert_eq!(
+        input(&shared, 1)["current"]["reason"],
+        "Shared episode file"
+    );
+    let (_, after, _) = call(&app, "GET", "/api/v1/profiles", &[OWNER_HEADER], None).await;
+    assert_eq!(after["profiles"], saved["profiles"]);
+    assert_eq!(after["version"], saved["version"]);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn profile_comparison_uses_tags_from_every_manager_and_refuses_conflicting_ids() {
+    let Some(t) = TestDb::new("profiles_context").await else {
+        return;
+    };
+    let policy = singularr_core::policy::Policy::from_toml(
+        r#"
+name = "Preview"
+version = "1"
+[[traits]]
+id = "tag.favorite"
+label = "Favorite titles"
+category = "custom"
+why = "The title carries the favorite tag."
+when = { title_tag = ["favorite"] }
+
+[[lanes]]
+id = "movies-hd"
+label = "Movies"
+ladder = [["Remux-1080p"], ["Bluray-1080p"]]
+min_score = 50
+upgrade_step = 1
+points = { "tag.favorite" = 100 }
+
+[[protections]]
+id = "keep"
+label = "Protected title"
+why = "Keep the current file."
+tags = ["keep"]
+"#,
+    )
+    .unwrap();
+    let journal = Journal::new();
+    let config = Config::from(&env(&[])).unwrap();
+    let seed = saved::imported(&policy, &config, None);
+    saved::change(
+        &t.pool,
+        &journal,
+        what("seeded", "policy"),
+        || seed,
+        |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    let app = routes::router(app_state(&t.pool, journal, &[]));
+    seed_library(&t.pool, 1, 0, 0, 0).await;
+    let (_, view, _) = call(&app, "GET", "/api/v1/profiles", &[OWNER_HEADER], None).await;
+    let profile = &view["profiles"][0];
+    let names = ["Movie.1.1951.1080p.BluRay.REMUX.x265-GRP"];
+    let local: i64 = sqlx::query_scalar("SELECT id FROM titles WHERE tmdb_id = 1")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO title_engines (engine, engine_title_id, title_id, library_id, tags)
+         VALUES ('second', 99, $1, 'seed-movies', ARRAY['favorite','keep'])",
+    )
+    .bind(local)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let plain = compare_profile(&app, profile, None, &names).await;
+    assert_eq!(input(&plain, 1)["score"], 0);
+    let result = compare_profile(&app, profile, Some("movie-1"), &names).await;
+    let given = input(&result, 1);
+    assert_eq!(given["score"], 100, "{given}");
+    assert_eq!(given["accepted"], true);
+    assert_eq!(given["current"]["reason"], "Protected", "{given}");
+    assert_eq!(given["current"]["decision"], "keep");
+    assert!(
+        result["ranking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["score"] == 100)
+    );
+
+    sqlx::query(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, year)
+         VALUES ('duplicate:1', 'movie', 1, 'Other', 'other', 2020)",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/profiles/preview",
+        &[OWNER_HEADER],
+        Some(json!({"profile": profile, "title": "movie-1", "releases": names})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let exact = compare_profile(&app, profile, Some(&local.to_string()), &names).await;
+    assert_eq!(input(&exact, 1)["current"]["reason"], "Protected");
+    t.drop_db().await;
+}
+
 fn report(line: &str) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();

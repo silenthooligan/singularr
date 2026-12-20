@@ -236,7 +236,7 @@ pub fn title_words(s: &str) -> String {
 
 /// The cuts a name names: its edition and every other cut it also names, leaving out the parts
 /// of a combined one (`Unrated Extended`) and presentations (IMAX, Open Matte, Remastered).
-fn cuts_named(editions: &EditionList, read: &EditionRead) -> Vec<String> {
+pub fn cuts_named(editions: &EditionList, read: &EditionRead) -> Vec<String> {
     if !read.marked {
         return Vec::new();
     }
