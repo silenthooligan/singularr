@@ -239,7 +239,7 @@ pub struct PlayServer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceView {
-    /// `Local network`, `Paris, ÃŽle-de-France, France`. Null when the database does not know
+    /// `Local network`, `Paris, Île-de-France, France`. Null when the database does not know
     /// the address, or there is no database.
     pub label: Option<String>,
     /// On a private, loopback or link-local network: no lookup is made.

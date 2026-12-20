@@ -34648,7 +34648,7 @@
               "string",
               "null"
             ],
-            "description": "`Local network`, `Paris, ÃŽle-de-France, France`. Null when the database does not know\nthe address, or there is no database."
+            "description": "`Local network`, `Paris, Île-de-France, France`. Null when the database does not know\nthe address, or there is no database."
           },
           "local": {
             "type": "boolean",

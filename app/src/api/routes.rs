@@ -973,9 +973,10 @@ mod tests {
     /// The OpenAPI document as `/api/v1/openapi.json` serves it, pretty-printed (one member or
     /// item per line, maps in the serializer's sorted order) with a final newline, is
     /// `tests/fixtures/openapi.json` byte for byte. A route added changes the file at its path
-    /// and its schemas, so two branches that change different routes merge. A move of types
-    /// between crates leaves it as it was. The failure names each path and component that
-    /// differs and how to write the new file; with SINGULARR_OPENAPI_OUT set to a file (a
+    /// and its schemas. Edits to different routes can still conflict when their additions
+    /// sort next to each other. Resolve the code first, then regenerate the document.
+    /// Moving types between crates leaves it unchanged. The failure names the differences.
+    /// With SINGULARR_OPENAPI_OUT set to a file (a
     /// relative name from the workspace's root), the test writes the new document there.
     #[test]
     fn the_openapi_document_is_the_pinned_one() {
@@ -1011,9 +1012,8 @@ mod tests {
         };
         panic!(
             "the OpenAPI document is not the committed one ({OPENAPI_FILE}): {changes}\n\
-             If the change is meant, write the new document from the clone's root and commit \
-             it: `bash tools/warm.sh pin` on the warm workspace writes it into the working copy; \
-             with cargo, `{OPENAPI_WRITE}`.{written}"
+             To accept this change, run `{OPENAPI_WRITE}` from the workspace root and commit \
+             the new document. In the private workspace you can also run `bash tools/warm.sh pin`.{written}"
         );
     }
 
