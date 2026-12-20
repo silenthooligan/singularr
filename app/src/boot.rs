@@ -312,8 +312,10 @@ async fn serve_owner() -> Result<(), String> {
         // HTTP handlers before replacing the read model or acknowledging the new revision.
         current.write().await.replacing = true;
         updates.applied.send_replace(-1);
-        if let Some(old) = installed.take() {
-            old.stop().await;
+        if let Some(old) = installed.take()
+            && !old.drain(&mut shutdown).await
+        {
+            break;
         }
         let result = async {
             let (next, config, trusted) = effective_connection(&pool, &updates.bootstrap).await?;
@@ -409,8 +411,8 @@ struct Generation {
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
     fenced: Option<sqlx::PgPool>,
     /// The Plex calls' permits (`plex_runtime::permits`). The old router keeps a handle until
-    /// the next generation is in place: `stop` closes it, so a connection change never holds
-    /// the old pool beside the new one (#250).
+    /// the next generation is in place. After `stop` only calls already holding
+    /// a permit can still use the old pool (#250, #270).
     permits: Option<sqlx::PgPool>,
     plex_id: Option<String>,
 }
@@ -425,6 +427,12 @@ impl Generation {
     }
 
     async fn stop(self) {
+        self.drain(std::future::ready(())).await;
+    }
+
+    /// Retire this generation. Only a process exit can leave a permit
+    /// outstanding. Return true when a replacement may start.
+    async fn drain(self, shutdown: impl std::future::Future<Output = ()>) -> bool {
         self.browse.abort();
         let _ = self.browse.await;
         if let Some(fulfillment) = self.fulfillment {
@@ -444,16 +452,34 @@ impl Generation {
         if let Some(pool) = self.fenced {
             pool.close().await;
         }
+        // Closing stops new borrowers immediately. An outstanding call can
+        // keep its permit longer than the shutdown grace. Its connection
+        // closes on return even if this generation has stopped waiting.
+        let mut drained = true;
         if let Some(pool) = self.permits {
-            pool.close().await;
+            let mut close = std::pin::pin!(pool.close());
+            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut close)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Plex permits are still in use after three seconds");
+                // A replacement would open a second pool and exceed the
+                // connection ceiling. Keep draining unless the process exits.
+                tokio::select! {
+                    biased;
+                    _ = shutdown => drained = false,
+                    _ = close => {}
+                }
+            }
         }
-        // The authority's session ends with its lease. The generation's pools are gone: their
-        // gauges read 0 until the next start reports what it opened.
+        // The authority's session ends with its lease. No further calls can
+        // borrow from these pools. Clear their gauges until the next start.
         drop(self.lease);
         singularr::lifecycle::pools::stopped();
         if let Some(id) = self.plex_id {
             singularr::core::checks::recent().forget(&id);
         }
+        drained
     }
 }
 
@@ -1004,9 +1030,98 @@ async fn owner_generation(
 mod tests {
     use super::*;
 
+    fn generation_with_pools(fenced: sqlx::PgPool, permits: sqlx::PgPool) -> Generation {
+        Generation {
+            router: Router::new(),
+            browse: tokio::spawn(async {}),
+            jobs: None,
+            fulfillment: None,
+            failed_searches: None,
+            sync: None,
+            lease: None,
+            fenced: Some(fenced),
+            permits: Some(permits),
+            plex_id: None,
+        }
+    }
+
+    async fn test_permits() -> Option<sqlx::PgPool> {
+        use sqlx::postgres::PgPoolOptions;
+
+        let Ok(url) = std::env::var("SINGULARR_TEST_DATABASE_URL") else {
+            assert!(std::env::var("SINGULARR_TEST_DATABASE").as_deref() != Ok("required"));
+            return None;
+        };
+        Some(
+            PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_plex_permit_cannot_keep_a_generation_alive() {
+        use sqlx::postgres::PgPoolOptions;
+        use std::time::Duration;
+
+        let Some(permits) = test_permits().await else {
+            return;
+        };
+        let held = permits.acquire().await.unwrap();
+        let fenced =
+            PgPoolOptions::new().connect_lazy_with(permits.connect_options().as_ref().clone());
+        let generation = generation_with_pools(fenced.clone(), permits.clone());
+        tokio::time::timeout(Duration::from_secs(6), generation.stop())
+            .await
+            .expect("a borrowed Plex permit held up shutdown");
+        assert!(fenced.is_closed());
+        assert!(permits.is_closed());
+        assert!(matches!(
+            permits.acquire().await,
+            Err(sqlx::Error::PoolClosed)
+        ));
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), permits.close())
+            .await
+            .expect("returned permit did not finish closing");
+    }
+
+    #[tokio::test]
+    async fn replacement_waits_for_the_last_permit_unless_the_process_stops() {
+        use sqlx::postgres::PgPoolOptions;
+        use tokio::time::{Duration, timeout};
+
+        for exit in [false, true] {
+            let Some(permits) = test_permits().await else {
+                return;
+            };
+            let held = permits.acquire().await.unwrap();
+            let fenced =
+                PgPoolOptions::new().connect_lazy_with(permits.connect_options().as_ref().clone());
+            let generation = generation_with_pools(fenced, permits.clone());
+            let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+            let mut drain = std::pin::pin!(generation.drain(async { stopping.await.unwrap() }));
+            assert!(
+                timeout(Duration::from_secs(4), &mut drain).await.is_err(),
+                "replacement was allowed while a permit was still borrowed"
+            );
+            assert!(permits.is_closed());
+            if exit {
+                stop.send(()).unwrap();
+                assert!(!timeout(Duration::from_secs(3), &mut drain).await.unwrap());
+                drop(held);
+            } else {
+                drop(held);
+                assert!(timeout(Duration::from_secs(3), &mut drain).await.unwrap());
+            }
+        }
+    }
+
     /// A stopped generation closes the Plex permits' pool beside its fenced pool (#250): the old
-    /// router keeps a handle to it until the next generation is in place, and a closed pool holds
-    /// no connection there.
+    /// router keeps a handle until the next generation is in place. It cannot borrow from
+    /// the closed pool.
     #[tokio::test]
     async fn a_stopped_generation_closes_its_permits_pool() {
         let lazy = || {
@@ -1016,18 +1131,7 @@ mod tests {
                 .unwrap()
         };
         let (fenced, permits) = (lazy(), lazy());
-        let generation = Generation {
-            router: Router::new(),
-            browse: tokio::spawn(async {}),
-            jobs: None,
-            fulfillment: None,
-            failed_searches: None,
-            sync: None,
-            lease: None,
-            fenced: Some(fenced.clone()),
-            permits: Some(permits.clone()),
-            plex_id: None,
-        };
+        let generation = generation_with_pools(fenced.clone(), permits.clone());
         generation.stop().await;
         assert!(
             fenced.is_closed(),

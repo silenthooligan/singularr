@@ -355,7 +355,23 @@ async fn the_served_router_counts_unknown_addresses_once_and_guards_its_scrape()
     // The most connections of each database pool, as a start reports them (#250).
     singularr::lifecycle::pools::Ceiling::default()
         .with("main", 10)
+        .with("runtime", 16)
         .report();
+    let (status, _, running) = served(&app, "GET", "/metrics", stranger, &scrape).await;
+    assert_eq!(status, StatusCode::OK);
+    let check_pools = |metrics: &str, runtime: u32| {
+        for (pool, ceiling) in [("main", 10), ("runtime", runtime)] {
+            let prefix = format!(r#"singularr_db_pool_max_connections{{pool="{pool}"}} "#);
+            let value = metrics.lines().find_map(|line| line.strip_prefix(&prefix));
+            assert_eq!(
+                value.and_then(|v| v.parse::<f64>().ok()),
+                Some(f64::from(ceiling)),
+                "{pool}"
+            );
+        }
+    };
+    check_pools(&running, 16);
+    singularr::lifecycle::pools::stopped();
     let (status, _, first) = served(&app, "GET", "/metrics", stranger, &scrape).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
@@ -365,14 +381,7 @@ async fn the_served_router_counts_unknown_addresses_once_and_guards_its_scrape()
         "the platform's gauge is not in the scrape:
 {first}"
     );
-    for pool in [r#"pool="main"} 10"#, r#"pool="runtime"} 0"#] {
-        let gauge = format!("singularr_db_pool_max_connections{{{pool}");
-        assert!(
-            first.lines().any(|l| l.starts_with(&gauge)),
-            "{gauge} is not in the scrape:
-{first}"
-        );
-    }
+    check_pools(&first, 0);
     let before = request_series(&first);
     assert!(
         before.iter().any(|s| s.contains(r#"endpoint="unmatched""#)),
