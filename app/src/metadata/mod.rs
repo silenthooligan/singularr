@@ -6,6 +6,8 @@ pub mod model;
 pub mod record;
 
 #[cfg(feature = "ssr")]
+pub mod artwork;
+#[cfg(feature = "ssr")]
 pub mod records;
 #[cfg(feature = "ssr")]
 pub mod service;
