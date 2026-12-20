@@ -18,6 +18,7 @@ for volume in "${volumes[@]}"; do docker volume create "$id-$volume" >/dev/null;
 docker run --rm -i --network none --user 0:0 --entrypoint sh \
   -v "$id-library:/library" -v "$id-staging:/staging" -v "$id-config:/config" \
   "$SMOKE_IMAGE" -ec '
+    mkdir /library/Mounted
     printf original >/library/Film.mkv
     printf verified >/staging/output.mkv
     printf unrated >/staging/unrated.mkv
@@ -57,6 +58,7 @@ docker exec "$id-reader" test -e /limited/reader-ready
 docker run -d --name "$id" --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --user 12001:12001 --group-add 10001 \
   -v "$id-limited:/limited" \
+  -v "$id-limited:/library/Mounted:ro" \
   -e SINGULARR_PLACEMENT_CONFIG=/config/roots.json -e SINGULARR_PLACEMENT_SOCKET=/run/singularr-placement/worker.sock \
   -v "$id-ipc:/run/singularr-placement" -v "$id-library:/library" \
   -v "$id-staging:/staging:ro" -v "$id-config:/config:ro" \
@@ -101,14 +103,28 @@ intent = {
     "destination": str(path), "staged": "/staging/output.mkv",
     "expected": digest(b"original"), "output": digest(b"verified"),
 }
-def call(operation, placement=intent, status="placed"):
+def request(payload, status):
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(10)
         s.connect("/ipc/worker.sock")
-        s.sendall(json.dumps({"operation": operation, "placement": placement}).encode() + bytes([10]))
+        s.sendall(json.dumps(payload).encode() + bytes([10]))
         reply = json.loads(s.makefile("rb").readline())
         assert reply["status"] == status, reply
-        return reply.get("receipt")
+        return reply
+
+def call(operation, placement=intent, status="placed"):
+    return request({"operation": operation, "placement": placement}, status).get("receipt")
+
+if phase == "initial":
+    # Exercise preflight and the independent check on dispatch. An earlier
+    # preflight cannot guarantee which mount the worker will open later.
+    slot = "/library/Mounted/Nested.mkv"
+    reason = "Library folder is on another mount. Add that mount as a separate library root."
+    check = dict(operation="checkImport", source=intent["staged"], destination=slot, bytes=8)
+    assert request(check, "review")["message"] == reason
+    nested = dict(intent, id="bc5d2127-30f0-4af9-b094-0aec61703994", original=slot,
+                  destination=slot, expected=None)
+    assert request(dict(operation="place", placement=nested), "review")["message"] == reason
 
 receipt = call("place" if phase == "initial" else "status")
 assert call("place") == call("status") == receipt
@@ -149,7 +165,14 @@ print(json.dumps([receipt, stat.st_dev, stat.st_ino, stat.st_mtime_ns], sort_key
 PY
 }
 first=$(check_placement initial)
+docker logs "$id" 2>&1 | grep -F 'The import folder is on a different mount' \
+  | grep -F '"/library"' | grep -F '"/library/Mounted"' >/dev/null || {
+    echo 'placement warning missing the nested folder or its library' >&2
+    exit 1
+  }
 docker exec "$id" sh -ec '
+  test ! -e /library/.singularr-recovery/bc5d2127-30f0-4af9-b094-0aec61703994
+  test ! -e /library/Mounted/Nested.mkv
   journal=/limited/.singularr-recovery/49e19769-94d8-425b-8293-4294ad800e91
   test -f "$journal/intent.json"
   test ! -e "$journal/output.tmp"

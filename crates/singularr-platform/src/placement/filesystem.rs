@@ -88,14 +88,19 @@ struct Location<'a> {
     name: &'a OsStr,
 }
 
-/// The root a path lies under, the longest of them, and the path's folders below it: plain names
-/// only, the journal's name never among them.
-fn chosen<'a>(roots: &[std::path::PathBuf], path: &'a Path) -> io::Result<(File, Vec<&'a OsStr>)> {
-    let root = roots
+fn configured_root<'a>(roots: &'a [std::path::PathBuf], path: &Path) -> io::Result<&'a Path> {
+    roots
         .iter()
         .filter(|root| root.is_absolute() && path.starts_with(root))
         .max_by_key(|root| root.components().count())
-        .ok_or_else(|| Error::other("directory is outside the configured roots"))?;
+        .map(|root| root.as_path())
+        .ok_or_else(|| Error::other("directory is outside the configured roots"))
+}
+
+/// The root a path lies under, the longest of them, and the path's folders below it: plain names
+/// only, the journal's name never among them.
+fn chosen<'a>(roots: &[std::path::PathBuf], path: &'a Path) -> io::Result<(File, Vec<&'a OsStr>)> {
+    let root = configured_root(roots, path)?;
     let mut names = Vec::new();
     for component in path.strip_prefix(root).map_err(Error::other)?.components() {
         let Component::Normal(name) = component else {
@@ -232,6 +237,7 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
     if missing.is_empty() {
         return Ok(None);
     }
+    check_mount(roots, folder, &root, &dir)?;
     if missing.len() > usize::from(request.folders) {
         return Err(Error::new(
             io::ErrorKind::NotFound,
@@ -254,6 +260,7 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
             Err(e) => return Err(e.into()),
         };
         let next = child(&dir, name)?;
+        check_mount(roots, folder, &root, &next)?;
         if made {
             // A parent kept with setgid passes the bit on, as a folder made by hand keeps it.
             let inherited = next.metadata()?.mode() & 0o2000;
@@ -305,14 +312,6 @@ pub(super) fn locks_taken() -> usize {
 thread_local! {
     static BEFORE_LINK: std::cell::RefCell<Option<Look>> = const { std::cell::RefCell::new(None) };
     static FAIL_DROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static OTHER_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The next import check on this thread reads its slot's nearest folder as on another device than
-/// its library root, once: a mount below the root, which no test can make.
-#[cfg(test)]
-pub(super) fn other_device_next() {
-    OTHER_DEVICE.with(|other| other.set(true));
 }
 
 /// Run `look` once, on this thread, where the next placement has checked its slot and links its
@@ -339,8 +338,53 @@ pub(super) fn fail_next_drop() {
 #[cfg(test)]
 pub(super) static UNREADABLE: std::sync::Mutex<Vec<uuid::Uuid>> = std::sync::Mutex::new(Vec::new());
 
+/// Compare open folders. A bind mount can have its parent's device number
+/// but the journal's copy cannot be linked across the mount boundary.
+fn mount_id(dir: &File) -> Option<u64> {
+    use rustix::fs::{StatxFlags, statx};
+    let id = StatxFlags::MNT_ID;
+    let info = statx(dir, "", AtFlags::EMPTY_PATH, id).ok()?;
+    (info.stx_mask & id.bits() != 0).then_some(info.stx_mnt_id)
+}
+
+fn different_mount(root: (u64, Option<u64>), folder: (u64, Option<u64>)) -> bool {
+    root.0 != folder.0 || matches!((root.1, folder.1), (Some(a), Some(b)) if a != b)
+}
+
+#[test]
+fn a_bind_mount_can_share_its_library_device() {
+    assert!(different_mount((4, Some(1)), (4, Some(2))));
+    assert!(!different_mount((4, Some(1)), (4, Some(1))));
+    assert!(!different_mount((4, None), (4, Some(1))));
+    assert!(!different_mount((4, Some(1)), (4, None)));
+    assert!(different_mount((4, None), (5, None)));
+}
+
+/// Check the handles in use now, even if a previous import check passed.
+fn check_mount(roots: &WriterRoots, folder: &Path, root: &File, dir: &File) -> io::Result<()> {
+    let unavailable = || Error::new(io::ErrorKind::InvalidInput, "Library folder unavailable");
+    let mount = |file: &File| {
+        file.metadata()
+            .map(|m| (m.dev(), mount_id(file)))
+            .map_err(|_| unavailable())
+    };
+    if different_mount(mount(root)?, mount(dir)?) {
+        let library = configured_root(&roots.libraries, folder).map_err(|_| unavailable())?;
+        tracing::warn!(
+            ?library,
+            ?folder,
+            "The import folder is on a different mount than its library"
+        );
+        return Err(Error::new(
+            io::ErrorKind::InvalidInput,
+            super::MOUNT_MISMATCH,
+        ));
+    }
+    Ok(())
+}
+
 /// The import check, before an import's act: the source a regular file under a staging root,
-/// the destination's nearest folder under a library root, on the root's own device, with no more
+/// the destination's nearest folder under a library root, on the root's mount, with no more
 /// missing folders than the placement may make, its slot empty, the worker able to write there,
 /// and room for `bytes`.
 /// Each refusal in the words the import shows. It opens, reads and writes nothing else.
@@ -370,15 +414,7 @@ pub(super) fn check_import(
     if missing.len() > usize::from(folders.min(super::FOLDERS)) {
         return Err(unavailable());
     }
-    // A folder on another device than its root (a mount below it): the copy in the root's journal
-    // could not be linked there.
-    let device = |dir: &File| dir.metadata().map(|m| m.dev()).map_err(|_| unavailable());
-    let apart = device(&root)? != device(&nearest)?;
-    #[cfg(test)]
-    let apart = apart || OTHER_DEVICE.with(|other| other.replace(false));
-    if apart {
-        return Err(unavailable());
-    }
+    check_mount(roots, folder, &root, &nearest)?;
     if missing.is_empty() {
         match rustix::fs::statat(&nearest, name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(Errno::NOENT) => {}
@@ -1143,6 +1179,13 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
     after_folders(roots, request);
     let original = locate(&roots.libraries, &request.original)?;
     let dest = locate(&roots.libraries, &request.destination)?;
+    if request.expected.is_none() {
+        let folder = request
+            .destination
+            .parent()
+            .ok_or_else(|| Error::other("a parent directory is required"))?;
+        check_mount(roots, folder, &dest.root, &dest.parent)?;
+    }
     let same_dir = same_file(&original.parent, &dest.parent)?;
     let same_name = same_dir && original.name == dest.name;
     if (request.mode == Destination::Replace && !same_dir)

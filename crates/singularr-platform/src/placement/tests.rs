@@ -1215,21 +1215,37 @@ fn a_slot_filled_between_its_check_and_the_link_is_never_replaced() {
 }
 
 #[test]
-fn an_import_check_refuses_a_folder_on_another_device_than_its_library() {
+fn a_failed_link_keeps_a_copy_that_already_has_another_name() {
+    use std::os::unix::fs::MetadataExt;
     let (_area, roots, _) = fixture();
-    let staged = roots.staging[0].join("processed.mkv");
-    fs::create_dir(roots.libraries[0].join("Mounted (2002)")).unwrap();
-    let slot = roots.libraries[0].join("Mounted (2002)/Mounted (2002).mkv");
-    // The title's folder a mount of its own: the journal's copy on the root could not be linked
-    // there.
-    super::filesystem::other_device_next();
-    let refused = super::filesystem::check_import(&roots, &staged, &slot, 24, 0).unwrap_err();
-    assert_eq!(
-        (refused.kind(), refused.to_string().as_str()),
-        (io::ErrorKind::InvalidInput, "Library folder unavailable")
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    super::filesystem::look_before_link(Box::new(|roots, request| {
+        fs::hard_link(job_dir(roots, request).join("ready"), &request.destination).unwrap();
+    }));
+    let refused = place(&roots, &job).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists, "{refused}");
+    let ready = job_dir(&roots, &job).join("ready");
+    assert!(ready.exists(), "a second name must keep the journal copy");
+    assert_eq!(fs::metadata(&ready).unwrap().nlink(), 2);
+    assert_eq!(digest(&ready), job.output);
+}
+
+#[test]
+fn an_import_check_refuses_a_real_mount_inside_the_library() {
+    use std::os::unix::fs::MetadataExt;
+    let (_area, mut roots, job) = fixture();
+    assert_ne!(
+        fs::metadata("/").unwrap().dev(),
+        fs::metadata("/proc").unwrap().dev()
     );
-    // On the root's own device, the same slot passes.
-    super::filesystem::check_import(&roots, &staged, &slot, 24, 0).unwrap();
+    roots.libraries = vec![PathBuf::from("/")];
+    let slot = Path::new("/proc/Film.mkv");
+    let refused = super::filesystem::check_import(&roots, &job.staged, slot, 24, 0).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        refused.to_string(),
+        "Library folder is on another mount. Add that mount as a separate library root."
+    );
 }
 
 #[test]

@@ -52,6 +52,7 @@ async fn main() -> std::process::ExitCode {
             let result = if command.as_deref() == Some("placement-health") {
                 socket::ping(&path)
             } else {
+                boot::init_logging();
                 let config = std::env::var_os("SINGULARR_PLACEMENT_CONFIG")
                     .unwrap_or_else(|| "/etc/singularr-placement/roots.json".into());
                 std::fs::read(config)
