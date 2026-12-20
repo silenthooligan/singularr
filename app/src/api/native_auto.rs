@@ -1299,6 +1299,8 @@ pub(super) async fn for_request(
 
 /// What the search again of a failed download's scope came to (`acquire::failed`).
 pub(super) enum FailureSearch {
+    /// The search was recorded in the same transaction as the grab.
+    Queued,
     /// The scope was searched and decided: the search's result says what it took.
     Searched,
     /// Nothing was searched, with why: the scope is no longer wanted or cannot be searched now.
@@ -1396,6 +1398,9 @@ pub(super) async fn for_failure(
     }
     if let Some(held) = search.held {
         return Ok(FailureSearch::Skipped(held.reason));
+    }
+    if search.grab.is_some() {
+        return Ok(FailureSearch::Queued);
     }
     Ok(FailureSearch::Searched)
 }

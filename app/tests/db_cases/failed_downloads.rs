@@ -308,6 +308,39 @@ async fn a_recorded_failure_does_not_need_the_journal_again() {
     fx.t.drop_db().await;
 }
 
+/// A late timestamp must not transfer an old error to a newly identified job.
+#[tokio::test]
+async fn a_late_torrent_timestamp_restarts_the_unconfirmed_failure_clock() {
+    let Some(fx) = setup("failed_downloads_late_timestamp").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    grabbed(&fx).await;
+    let client = fx.st.engines.download_client("qbittorrent").unwrap();
+    for (state, added, expected) in [
+        ("error", None, 0),
+        ("downloading", Some(1770000000), 0),
+        ("error", Some(1770000000), 0),
+        ("error", Some(1770000000), 1),
+    ] {
+        let mut job = torrent(HASH_1, state);
+        job["added_on"] = json!(added);
+        lists(&fx, &[job]);
+        let downloads = client.listing().await.unwrap().downloads;
+        assert_eq!(
+            failed::observe(pool, &fx.st.journal, "qbittorrent", &downloads)
+                .await
+                .unwrap(),
+            expected,
+            "failure clock for {state} with added time {added:?}"
+        );
+        store(&fx, "qbittorrent", downloads).await;
+        later(pool).await;
+    }
+    assert_eq!(failed::due(pool, 10).await.unwrap().len(), 1);
+    fx.t.drop_db().await;
+}
+
 /// Two reads five minutes apart that list the torrent as Failed record it once, with the grab's
 /// release, the client and its word, journaled once by the client's read; a third read records
 /// nothing more. A read between them that lists it downloading starts the five minutes again.
@@ -766,6 +799,136 @@ async fn an_unusual_torrent_job_id_keeps_both_failures_in_a_batch() {
     let other = recorded.iter().find(|f| f.act_id == unusual).unwrap();
     assert_eq!(other.download_id, "JOB-1");
     assert_eq!(other.info_hash, None);
+
+    // Two failures on the same client stay visible without starting two more grabs.
+    for f in &recorded {
+        assert_eq!(f.search, "waiting");
+        assert_eq!(
+            f.search_reason.as_deref(),
+            Some("Search paused after several downloads failed in this client")
+        );
+        assert_eq!(failed::searches_today(pool, &f.open_key).await.unwrap(), 0);
+    }
+    let before = adds(&fx);
+    let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+    assert_eq!((passed.started, passed.waiting, passed.skipped), (0, 0, 0));
+    assert_eq!(adds(&fx), before);
+    // Missing jobs, unrelated healthy downloads and the same failing listing do
+    // not establish recovery.
+    failed::observe(pool, &fx.st.journal, "qbittorrent", &[])
+        .await
+        .unwrap();
+    lists(
+        &fx,
+        &[torrent(HASH_1, "error"), torrent(HASH_2, "downloading")],
+    );
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    assert!(failed::due(pool, 10).await.unwrap().is_empty());
+    lists(
+        &fx,
+        &[
+            torrent(HASH_1, "error"),
+            torrent("JOB-1", "error"),
+            torrent(HASH_2, "downloading"),
+            torrent(HASH_3, "downloading"),
+        ],
+    );
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    assert!(failed::due(pool, 10).await.unwrap().is_empty());
+
+    // Another client's due job can still start a search.
+    let usenet = sab_grabbed(&fx, "Fixture.Film.1999.1080p.WEB-DL.x265-NZB").await;
+    assert_eq!(read(&fx, "sabnzbd").await, 0);
+    later(pool).await;
+    assert_eq!(read(&fx, "sabnzbd").await, 1);
+    let due = failed::due(pool, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].act_id, usenet);
+    // The winning alternative is a torrent. Its target is still failing,
+    // even though this search belongs to the other client.
+    found(
+        &fx,
+        vec![offer(
+            "rel-2",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-ABC",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    let original_grabs = grabs(pool).await;
+    let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+    assert_eq!((passed.started, passed.waiting, passed.skipped), (1, 0, 0));
+    assert_eq!(
+        failed::one(pool, due[0].id).await.unwrap().unwrap().search,
+        "started"
+    );
+    assert_eq!(adds(&fx), before);
+    assert_eq!(grabs(pool).await, original_grabs);
+
+    // The same hash added again is a different job. It cannot establish recovery.
+    lists(
+        &fx,
+        &[torrent(HASH_1, "error"), torrent("JOB-1", "downloading")],
+    );
+    let client = fx.st.engines.download_client("qbittorrent").unwrap();
+    let mut listing = client.listing().await.unwrap();
+    let other_job = listing
+        .downloads
+        .iter_mut()
+        .find(|d| d.download_id.eq_ignore_ascii_case("JOB-1"))
+        .unwrap();
+    other_job.added_at = Some(chrono::Utc::now());
+    assert_eq!(
+        failed::observe(pool, &fx.st.journal, "qbittorrent", &listing.downloads)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        failed::due(pool, 10).await.unwrap().is_empty(),
+        "a replaced job freed a held download"
+    );
+    assert_eq!(
+        failed::one(pool, other.id).await.unwrap().unwrap().search,
+        "waiting"
+    );
+
+    // The downloads pass stores each listing after observation. Storing the new
+    // job cannot make it eligible to release the original hold on the next read.
+    store(&fx, "qbittorrent", listing.downloads.clone()).await;
+    assert_eq!(
+        failed::observe(pool, &fx.st.journal, "qbittorrent", &listing.downloads)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        failed::due(pool, 10).await.unwrap().is_empty(),
+        "a stored replacement freed a held download on the next pass"
+    );
+
+    // Once the episode resumes, only the still-failed movie can be reconsidered.
+    lists(
+        &fx,
+        &[torrent(HASH_1, "error"), torrent("JOB-1", "downloading")],
+    );
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    let due = failed::due(pool, 10).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].act_id, valid);
+    assert!(due[0].search_reason.is_none());
+    assert_eq!(
+        failed::one(pool, other.id).await.unwrap().unwrap().search,
+        "skipped"
+    );
+    assert!(
+        failed::settle_search(pool, due[0].id, "waiting", Some(CAPPED))
+            .await
+            .unwrap()
+    );
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    assert!(failed::due(pool, 10).await.unwrap().is_empty());
     fx.t.drop_db().await;
 }
 
@@ -1436,5 +1599,198 @@ async fn a_failed_grab_of_an_episode_the_library_holds_starts_no_search() {
             .iter()
             .all(|(_, body)| !body["failure"].is_i64())
     );
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn client_hold_rollback_keeps_existing_day_limits() {
+    use super::native_monitoring_down::{applied, schema};
+    let Some(t) = super::TestDb::bare("client_hold_down").await else {
+        return;
+    };
+    let p = &t.pool;
+    super::db::MIGRATOR.run_to(98, p).await.unwrap();
+    let before = schema(p).await;
+    super::db::MIGRATOR.run_to(99, p).await.unwrap();
+    sqlx::query(
+        "WITH jobs AS (
+             INSERT INTO acts (integration, action, idempotency_key, request_hash, request, state, actor, kind)
+             SELECT 'qbittorrent', 'grab', 'test-' || n, 'h', '{}', 'confirmed', 'user:owner', 'client'
+             FROM generate_series(1, 2) n RETURNING id, idempotency_key
+         )
+         INSERT INTO failed_releases (act_id, open_key, library_id, kind, tmdb_id, title,
+             source, indexer_id, indexer, release_key, download_id, release, protocol,
+             client, client_name, search, search_reason, client_hold)
+         SELECT id, 'test', 'films', 'movie', 603, 'Fixture', 'direct', 1, 'Index', 'release',
+             idempotency_key, 'Release', 'torrent', 'qbittorrent', 'Client', 'waiting',
+             CASE WHEN idempotency_key = 'test-1' THEN 'Client outage' ELSE $1 END,
+             idempotency_key = 'test-1' FROM jobs",
+    )
+    .bind(CAPPED)
+    .execute(p)
+    .await
+    .unwrap();
+    let before_destinations = schema(p).await;
+    super::db::MIGRATOR.run_to(100, p).await.unwrap();
+    let held: Vec<String> = sqlx::query_scalar("SELECT client FROM failed_client_outages")
+        .fetch_all(p)
+        .await
+        .unwrap();
+    assert_eq!(held, ["qbittorrent"]);
+    sqlx::raw_sql(include_str!("../../rollback/0100_retry_destinations.sql"))
+        .execute(p)
+        .await
+        .unwrap();
+    assert!(!applied(p, 100).await);
+    assert_eq!(schema(p).await, before_destinations);
+    let script = include_str!("../../rollback/0099_failed_client_hold.sql");
+    sqlx::raw_sql(script).execute(p).await.unwrap();
+    assert!(!applied(p, 99).await);
+    assert_eq!(schema(p).await, before);
+    super::db::MIGRATOR.run_to(99, p).await.unwrap();
+    assert!(applied(p, 99).await);
+    let reasons: Vec<String> = sqlx::query_scalar(
+        "SELECT search_reason FROM failed_releases WHERE search = 'waiting' AND NOT client_hold ORDER BY download_id",
+    )
+    .fetch_all(p)
+    .await
+    .unwrap();
+    assert_eq!(reasons, ["Client errors. Search again by hand", CAPPED]);
+    t.drop_db().await;
+}
+
+/// The boundary is per distinct job, including on reads with no new failures.
+#[tokio::test]
+async fn half_of_the_clients_grabs_is_not_a_majority() {
+    let Some(fx) = setup("failed_downloads_half").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let first = grabbed(&fx).await;
+    // A second grab naming the same failed download is not a third failed job.
+    sqlx::query(
+        "WITH more AS (
+            INSERT INTO acts (integration, action, idempotency_key, request_hash, request,
+                              state, actor, kind, open_key)
+            SELECT 'qbittorrent', 'grab', 'volume-' || n, 'h', '{}', 'confirmed',
+                   'user:owner', 'client', 'scope-' || n FROM generate_series(2, 5) n
+            RETURNING id, idempotency_key
+         )
+         INSERT INTO native_grabs (act_id, library_id, library_revision, library_name, kind,
+             tmdb_id, title, profile, source, indexer_id, indexer, release_key, release,
+             protocol, client, mark, download_id, searched_at, verdict)
+         SELECT m.id, g.library_id, g.library_revision, g.library_name, g.kind,
+             g.tmdb_id + m.id, g.title, g.profile, g.source, g.indexer_id, g.indexer,
+             m.idempotency_key, g.release, g.protocol, g.client, g.mark,
+             CASE m.idempotency_key WHEN 'volume-2' THEN $2 WHEN 'volume-3' THEN $3
+                  WHEN 'volume-4' THEN $4 ELSE $2 END, now(), 'accepted'
+         FROM more m CROSS JOIN native_grabs g WHERE g.act_id = $1",
+    )
+    .bind(first)
+    .bind(HASH_2)
+    .bind(HASH_3)
+    .bind(HASH_4)
+    .execute(pool)
+    .await
+    .unwrap();
+    let second = |state: &str| {
+        let mut job = torrent(HASH_2, state);
+        job["added_on"] = json!(1770000000);
+        job
+    };
+    let jobs = [
+        torrent(HASH_1, "error"),
+        second("error"),
+        torrent(HASH_3, "downloading"),
+        torrent(HASH_4, "downloading"),
+    ];
+    // The second job is on its first listing as the first becomes due.
+    // Both failures count even before the listing is saved.
+    lists(&fx, &jobs[..1]);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    later(pool).await;
+    lists(&fx, &jobs[..2]);
+    assert_eq!(read(&fx, "qbittorrent").await, 1);
+    assert!(
+        failed::due(pool, 10).await.unwrap().is_empty(),
+        "the first listing did not count toward the outage"
+    );
+    lists(&fx, &jobs);
+    later(pool).await;
+    assert_eq!(read(&fx, "qbittorrent").await, 2);
+    assert_eq!(failed::due(pool, 10).await.unwrap().len(), 3);
+    let batch = failed::due(pool, 10).await.unwrap();
+    // A previously due job can be absent when the outage begins.
+    lists(&fx, &[second("error"), torrent(HASH_3, "error")]);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    assert!(failed::due(pool, 10).await.unwrap().is_empty());
+    // A pass already holding this batch must fail the last check even
+    // when its chosen destination is another client.
+    let mut tx = pool.begin().await.unwrap();
+    for old in &batch {
+        assert!(
+            !failed::start_retry(&mut tx, old.id, "sabnzbd")
+                .await
+                .unwrap()
+        );
+    }
+    tx.rollback().await.unwrap();
+    // The worker that read the recovery has since lost its lease.
+    struct Lost;
+    #[async_trait::async_trait]
+    impl singularr::core::journal::Fence for Lost {
+        async fn check(&self, _: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+            Err(sqlx::Error::Protocol("lease lost".into()))
+        }
+    }
+    lists(&fx, &jobs);
+    let listing = fx
+        .st
+        .engines
+        .download_client("qbittorrent")
+        .unwrap()
+        .listing()
+        .await
+        .unwrap();
+    let stale = fx.st.journal.fenced(std::sync::Arc::new(Lost));
+    assert!(
+        matches!(failed::observe(pool,&stale,"qbittorrent",&listing.downloads).await,
+        Err(sqlx::Error::Protocol(why)) if why=="lease lost"),
+        "a stale worker saved a recovery"
+    );
+    assert!(failed::due(pool, 10).await.unwrap().is_empty());
+    let outage: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM failed_client_outages WHERE client='qbittorrent')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(outage);
+    lists(&fx, &jobs[..3]);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    assert!(failed::due(pool, 10).await.unwrap().is_empty());
+    lists(&fx, &jobs);
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    assert_eq!(failed::due(pool, 10).await.unwrap().len(), 3);
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        failed::start_retry(&mut tx, batch[0].id, "qbittorrent")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !failed::start_retry(&mut tx, batch[0].id, "qbittorrent")
+            .await
+            .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(failed::due(pool, 10).await.unwrap().len(), 3);
+    // These downloads resumed after leaving the hold but before the next pass.
+    lists(
+        &fx,
+        &[torrent(HASH_1, "downloading"), second("downloading")],
+    );
+    assert_eq!(read(&fx, "qbittorrent").await, 0);
+    assert!(failed::due(pool, 10).await.unwrap().is_empty());
     fx.t.drop_db().await;
 }

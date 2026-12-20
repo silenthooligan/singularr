@@ -223,6 +223,7 @@ fn searcher() -> Caller {
 /// What came of one due failure: its search started, waiting on the day's searches, or skipped
 /// with why.
 enum Next {
+    Queued,
     Started,
     Waiting,
     Skipped(String),
@@ -257,6 +258,7 @@ async fn next(s: &AppState, f: &Failure) -> AppResult<Next> {
     )
     .await?;
     Ok(match searched {
+        FailureSearch::Queued => Next::Queued,
         FailureSearch::Searched => Next::Started,
         FailureSearch::Skipped(why) => Next::Skipped(why),
     })
@@ -268,7 +270,19 @@ async fn next(s: &AppState, f: &Failure) -> AppResult<Next> {
 pub async fn pass(s: &AppState) -> AppResult<Passed> {
     let mut out = Passed::default();
     for f in failed::due(&s.pool, PER_PASS).await? {
+        // An earlier search may have taken time. Recheck each candidate
+        // here and again in the transaction that queues a replacement.
+        let Some(f) = failed::one(&s.pool, f.id).await? else {
+            continue;
+        };
+        if f.search != "due" {
+            continue;
+        }
         let (search, reason) = match next(s, &f).await {
+            Ok(Next::Queued) => {
+                out.started += 1;
+                continue;
+            }
             Ok(Next::Started) => ("started", None),
             Ok(Next::Waiting) => ("waiting", Some(SEARCH_CAPPED.to_string())),
             Ok(Next::Skipped(why)) => ("skipped", Some(why)),

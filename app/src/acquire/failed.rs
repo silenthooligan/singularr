@@ -21,7 +21,9 @@
 //!   Activity shows the failure until a later import of that grab takes over the row.
 //! - **The search again** (`api::failed_releases`): one automatic search of the scope a failure,
 //!   while the scope is wanted; [`SEARCHES_PER_DAY`] a scope in a day at most, then the failure
-//!   waits ([`SEARCH_CAPPED`]) and a press still searches.
+//!   waits ([`SEARCH_CAPPED`]) and a press still searches. When a majority of a client's
+//!   listed Native downloads fail together, hold their searches until a fresh read shows
+//!   progress. A resumed job no longer needs its replacement.
 //! - **Allow again** ([`allow`]) lifts the refusal, journaled. The record stays: no later read
 //!   records the same grab again.
 //! - Connected libraries are their managers': nothing here reads a grab of a library that is not
@@ -140,6 +142,151 @@ impl Failure {
     }
 }
 
+const CLIENT_TROUBLE: &str = "Search paused after several downloads failed in this client";
+
+// Serialize a destination's outage changes with its automatic enqueue.
+// Do not hold this lock over a search, journal acquisition or a client call.
+async fn lock_destination(conn: &mut sqlx::PgConnection, client: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,43))")
+        .bind(client)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Record one automatic search atomically with its replacement grab. A
+/// previously read batch cannot authorize a job now on hold. The chosen
+/// protocol may route to another client, whose own status matters too.
+pub async fn start_retry(
+    conn: &mut sqlx::PgConnection,
+    id: i64,
+    destination: &str,
+) -> Result<bool, sqlx::Error> {
+    lock_destination(conn, destination).await?;
+    let claimed = sqlx::query(
+        "UPDATE failed_releases f
+         SET search = 'started', searched_at = now(), search_reason = NULL
+         WHERE f.id = $1 AND f.search = 'due' AND f.allowed_at IS NULL
+           AND NOT EXISTS (SELECT FROM failed_client_outages WHERE client IN (f.client, $2))
+           AND NOT EXISTS (
+               SELECT FROM native_imports i
+               WHERE i.grab_act_id = f.act_id
+                 AND (i.state = ANY($3) OR EXISTS (
+                     SELECT FROM native_import_files n
+                     WHERE n.import_id = i.id AND n.state = ANY($4))))",
+    )
+    .bind(id)
+    .bind(destination)
+    .bind(IMPORT_DONE.as_slice())
+    .bind(crate::import::model::KEPT.as_slice())
+    .execute(conn)
+    .await?;
+    Ok(claimed.rows_affected() == 1)
+}
+
+/// Count distinct jobs in this listing, never the client's unrelated downloads.
+/// A held row needs a later read of its own job. A missing job or a read
+/// containing only errors gives no evidence that the client recovered.
+async fn client_outage(
+    conn: &mut sqlx::PgConnection,
+    client: &str,
+    ids: &[String],
+    failed: &[bool],
+    added: &[Option<DateTime<Utc>>],
+) -> Result<bool, sqlx::Error> {
+    // Most reads have neither a cluster of failures nor a hold to reconsider.
+    if failed.iter().filter(|&&v| v).nth(1).is_none()
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM failed_releases
+                            WHERE client = $1 AND (client_hold OR search = 'due'))
+                 OR EXISTS (SELECT FROM failed_client_outages WHERE client = $1)",
+        )
+        .bind(client)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        return Ok(false);
+    }
+    lock_destination(conn, client).await?;
+    let hold = sqlx::query_scalar(
+        "WITH listing AS (
+             SELECT * FROM unnest($2::text[], $3::bool[], $7::timestamptz[]) AS d(id, failed, added_at)
+         ), eligible AS (
+             SELECT g.act_id, d.id, d.failed
+             FROM listing d
+             JOIN native_grabs g ON g.client = $1 AND g.download_id = d.id
+               AND (g.protocol = 'usenet' OR g.download_added_at IS NOT DISTINCT FROM d.added_at)
+             JOIN acts a ON a.id = g.act_id
+             JOIN defined_libraries l ON l.id = g.library_id
+             WHERE a.state = 'confirmed' AND a.open_key IS NOT NULL
+               AND NOT l.archived AND l.definition #>> '{choices,mode}' = 'native'
+               AND NOT EXISTS (
+                   SELECT FROM native_imports i
+                   WHERE i.grab_act_id = g.act_id
+                     AND (i.state = ANY($4) OR EXISTS (
+                         SELECT FROM native_import_files n
+                         WHERE n.import_id = i.id AND n.state = ANY($5))))
+         ), counts AS (
+             SELECT count(DISTINCT id) AS total,
+                    count(DISTINCT id) FILTER (WHERE failed) AS errors FROM eligible
+         ), status AS (
+             SELECT (errors >= 2 AND errors * 2 > total)
+                    OR (total = errors AND EXISTS (
+                        SELECT FROM failed_client_outages WHERE client = $1
+                    )) AS outage
+             FROM counts
+         ), decisions AS (
+             SELECT f.id,
+                    CASE WHEN f.allowed_at IS NOT NULL THEN 'Allowed again'
+                         WHEN NOT d.failed THEN 'Download resumed'
+                         WHEN d.id IS NOT NULL AND g.act_id IS NULL THEN 'No longer eligible'
+                    END AS stop,
+                    s.outage AS hold
+             FROM failed_releases f CROSS JOIN status s
+             JOIN native_grabs own ON own.act_id = f.act_id
+             LEFT JOIN listing d ON d.id = f.download_id
+               AND (own.protocol = 'usenet' OR own.download_added_at IS NOT DISTINCT FROM d.added_at)
+             LEFT JOIN eligible g ON g.act_id = f.act_id
+             WHERE f.client = $1 AND (f.client_hold OR f.search = 'due')
+               AND (d.id IS NOT NULL OR (s.outage AND f.search = 'due'))
+         ), changed AS (
+             UPDATE failed_releases f
+             SET search = CASE WHEN d.stop IS NOT NULL THEN 'skipped'
+                               WHEN d.hold THEN 'waiting' ELSE 'due' END,
+                 search_reason = CASE WHEN d.stop IS NOT NULL THEN d.stop
+                                      WHEN d.hold THEN $6 END,
+                 client_hold = d.stop IS NULL AND d.hold
+             FROM decisions d WHERE f.id = d.id
+               AND (f.client_hold OR f.search = 'due')
+               AND (d.stop IS NOT NULL OR f.client_hold <> d.hold)
+         )
+         SELECT outage FROM status",
+    )
+    .bind(client)
+    .bind(ids)
+    .bind(failed)
+    .bind(IMPORT_DONE.as_slice())
+    .bind(crate::import::model::KEPT.as_slice())
+    .bind(CLIENT_TROUBLE)
+    .bind(added)
+    .fetch_one(&mut *conn)
+    .await?;
+    if hold {
+        sqlx::query(
+            "INSERT INTO failed_client_outages (client) VALUES ($1) ON CONFLICT DO NOTHING",
+        )
+        .bind(client)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        sqlx::query("DELETE FROM failed_client_outages WHERE client = $1")
+            .bind(client)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(hold)
+}
+
 /// One read of a download client by the downloads pass, its listing in hand: the failures it
 /// recorded. A grab's download listed as Failed is noted on its first such read and recorded by a
 /// read [`CONFIRM_MINUTES`] after it; one listed in another status is no longer noted.
@@ -154,6 +301,7 @@ pub async fn observe(
     }
     let mut seen = HashSet::new();
     let (mut ids, mut failed, mut states) = (Vec::new(), Vec::new(), Vec::new());
+    let mut added = Vec::new();
     for d in downloads {
         let id = d.download_id.trim().to_ascii_uppercase();
         if id.is_empty() || !seen.insert(id.clone()) {
@@ -162,22 +310,37 @@ pub async fn observe(
         ids.push(id);
         failed.push(d.status == DownloadStatus::Failed);
         states.push(d.state.trim().to_string());
+        added.push(d.added_at);
     }
-    // The first read that lists a download as Failed; a read in another status takes it off.
+    // The listing is still in hand. The stored downloads are from the previous pass.
+    // Commit the observations and any outage change together under the job lease.
+    let mut tx = pool.begin().await?;
+    // Bind the first timestamp before counting this listing, even if it arrived
+    // late. Start the clock from this observation in that case. A recorded
+    // failure keeps its original identity, including an unknown timestamp.
     sqlx::query(
-        "UPDATE native_grabs g SET failed_seen_at = CASE WHEN d.failed THEN now() END
-         FROM acts a, defined_libraries l, unnest($2::text[], $3::bool[]) AS d(id, failed)
+        "UPDATE native_grabs g
+         SET failed_seen_at = CASE WHEN d.failed THEN now() END,
+             download_added_at = CASE WHEN g.protocol = 'torrent' THEN d.added_at
+                                      ELSE g.download_added_at END
+         FROM acts a, defined_libraries l, unnest($2::text[], $3::bool[], $4::timestamptz[]) AS d(id, failed, added_at)
          WHERE g.client = $1 AND g.download_id = d.id AND a.id = g.act_id AND l.id = g.library_id
            AND a.state = 'confirmed' AND NOT l.archived
            AND l.definition #>> '{choices,mode}' = 'native'
-           AND (g.failed_seen_at IS NULL) = d.failed
+           AND (((g.protocol = 'usenet' OR g.download_added_at IS NOT DISTINCT FROM d.added_at)
+                 AND (g.failed_seen_at IS NULL) = d.failed)
+                OR (g.protocol = 'torrent' AND g.download_added_at IS NULL AND d.added_at IS NOT NULL))
            AND NOT EXISTS (SELECT 1 FROM failed_releases f WHERE f.act_id = g.act_id)",
     )
     .bind(client)
     .bind(&ids)
     .bind(&failed)
-    .execute(pool)
+    .bind(&added)
+    .execute(&mut *tx)
     .await?;
+    let hold = client_outage(&mut tx, client, &ids, &failed, &added).await?;
+    journal.check_fence(&mut tx).await?;
+    tx.commit().await?;
     // Nothing listed as Failed: nothing to record, and the journal is not taken.
     if !failed.contains(&true) {
         return Ok(0);
@@ -190,8 +353,9 @@ pub async fn observe(
          FROM native_grabs g
          JOIN acts a ON a.id = g.act_id
          JOIN defined_libraries l ON l.id = g.library_id
-         JOIN unnest($2::text[], $3::bool[], $4::text[]) AS d(id, failed, state)
+         JOIN unnest($2::text[], $3::bool[], $4::text[], $8::timestamptz[]) AS d(id, failed, state, added_at)
            ON d.id = g.download_id
+          AND (g.protocol = 'usenet' OR g.download_added_at IS NOT DISTINCT FROM d.added_at)
          WHERE g.client = $1 AND d.failed AND a.state = 'confirmed' AND a.open_key IS NOT NULL
            AND NOT l.archived AND l.definition #>> '{choices,mode}' = 'native'
            AND g.failed_seen_at <= now() - make_interval(mins => $5)
@@ -215,6 +379,7 @@ pub async fn observe(
     .bind(CONFIRM_MINUTES)
     .bind(IMPORT_DONE.as_slice())
     .bind(crate::import::model::KEPT.as_slice())
+    .bind(&added)
     .fetch_one(pool)
     .await?;
     if !pending {
@@ -224,13 +389,16 @@ pub async fn observe(
     let recorded: Vec<Failure> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO failed_releases (act_id, open_key, library_id, kind, tmdb_id, title_id, title,
              season, episodes, edition, source, indexer_id, indexer, release_key, info_hash,
-             download_id, release, protocol, client, client_name, message)
+             download_id, release, protocol, client, client_name, message,
+             search, search_reason, client_hold)
          SELECT g.act_id, a.open_key, g.library_id, g.kind, g.tmdb_id, g.title_id, g.title,
              g.season, g.episodes, g.edition, g.source, g.indexer_id, g.indexer, g.release_key,
              coalesce(g.info_hash, CASE WHEN g.protocol = 'torrent'
                  AND g.download_id ~ '^[0-9A-F]{{40}}$' THEN g.download_id END),
              g.download_id, g.release, g.protocol, g.client,
-             coalesce(nullif(a.request->>'client_name', ''), g.client), nullif(d.state, '')
+             coalesce(nullif(a.request->>'client_name', ''), g.client), nullif(d.state, ''),
+             CASE WHEN $9 THEN 'waiting' ELSE 'due' END,
+             CASE WHEN $9 THEN $10 END, $9
          {ELIGIBLE}
          ON CONFLICT (act_id) DO NOTHING
          RETURNING {COLUMNS}"
@@ -242,6 +410,9 @@ pub async fn observe(
     .bind(CONFIRM_MINUTES)
     .bind(IMPORT_DONE.as_slice())
     .bind(crate::import::model::KEPT.as_slice())
+    .bind(&added)
+    .bind(hold)
+    .bind(CLIENT_TROUBLE)
     .fetch_all(tx.conn())
     .await?;
     for f in &recorded {

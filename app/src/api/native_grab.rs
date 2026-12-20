@@ -551,6 +551,16 @@ pub(super) async fn take(
         }
         Err(EnqueueError::Db(e)) => return Err(e.into()),
     };
+    // The act and send job are still private to this transaction. A changed
+    // source or destination must roll back both, including request linkage.
+    if let Some(retry) = retry
+        && !failed::start_retry(tx.conn(), retry.failure, &g.client).await?
+    {
+        return Ok(Taken::Refused(conflict(
+            "Search paused",
+            "The download or its client changed during the search.",
+        )));
+    }
     tx.commit().await?;
     let rested = outbox::rested(&s.pool, act.id, Duration::ZERO, wait)
         .await?

@@ -718,7 +718,7 @@ async fn downloads_job_and_retry_loop_preserve_the_request() {
         "/api/v2/torrents/info",
         200,
         &json!([{"hash": HASH_1.to_lowercase(), "state": "error", "name": "Fixture.Film",
-            "tags": "singularr", "progress": 0.25}])
+            "added_on": 1770000000, "tags": "singularr", "progress": 0.25}])
         .to_string(),
     );
     let (jobs, sync) = super::start_sync_jobs(&fx.st).await;
@@ -762,7 +762,8 @@ async fn downloads_job_and_retry_loop_preserve_the_request() {
                     .fetch_one(pool)
                     .await
                     .unwrap();
-            if state != "due" {
+            // The grab commits before its search decision is journaled.
+            if state != "due" && (state != "started" || decided_for(pool, id).await.len() >= 2) {
                 break state;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;

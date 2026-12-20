@@ -556,7 +556,8 @@ pub async fn unmarked(pool: &PgPool, act: i64) -> Result<(), sqlx::Error> {
 /// The downloads of a client the pass lists: their grabs are listed from now on, each with when
 /// the client added its download, which ties the grab to this instance of it. A grab without
 /// that time (listed before it was kept, or when it read as none) gets it from the next listing
-/// that reads one.
+/// that reads one. A recorded torrent failure keeps its original identity even
+/// if the timestamp was unknown. A later job can reuse the same hash.
 pub async fn listed(
     conn: &mut PgConnection,
     client: &str,
@@ -569,7 +570,9 @@ pub async fn listed(
         "UPDATE native_grabs g SET listed_at = coalesce(g.listed_at, now()),
              download_added_at = coalesce(g.download_added_at,
                  (SELECT d.added_at FROM downloads d
-                  WHERE d.client = g.client AND d.hash = g.download_id))
+                  WHERE d.client = g.client AND d.hash = g.download_id
+                    AND (g.protocol = 'usenet' OR NOT EXISTS (
+                        SELECT FROM failed_releases f WHERE f.act_id = g.act_id))))
          WHERE g.client = $1 AND g.download_id = ANY($2)
            AND (g.listed_at IS NULL
                 OR (g.download_added_at IS NULL
