@@ -350,18 +350,18 @@ impl Probe {
     }
 }
 
-/// Coalesce picture intervals in presentation order even when B-frames arrive out of order.
+/// Coalesce packet intervals in presentation order even when B-frames arrive out of order.
 /// Matroska commonly rounds timestamps to milliseconds. Bridge only that rounding error.
 #[derive(Default)]
-struct VideoCoverage {
+struct PacketCoverage {
     ranges: BTreeMap<i64, i64>,
     packets: usize,
 }
 
-impl VideoCoverage {
+impl PacketCoverage {
     fn record(&mut self, pts: f64, duration: f64) -> std::io::Result<()> {
-        if !duration.is_finite() || duration <= 0.0 {
-            return Err(std::io::Error::other("no video packet duration"));
+        if !pts.is_finite() || !duration.is_finite() || duration <= 0.0 {
+            return Err(std::io::Error::other("invalid packet timing"));
         }
         let mut start = (pts * 1e6).round() as i64;
         let mut end = ((pts + duration) * 1e6).round() as i64;
@@ -382,7 +382,7 @@ impl VideoCoverage {
         self.ranges.insert(start, end);
         if self.ranges.len() > 4096 {
             return Err(std::io::Error::other(
-                "video timing is too fragmented to verify",
+                "packet timing is too fragmented to verify",
             ));
         }
         self.packets += 1;
@@ -399,6 +399,69 @@ impl VideoCoverage {
     }
 }
 
+/// The main picture and the time covered by packets on each audio stream. Missing audio
+/// entries have no reliable packet timing, even if the container declares a duration.
+pub struct MeasuredTracks {
+    pub probe: Probe,
+    pub video_seconds: f64,
+    pub audio_seconds: BTreeMap<u32, f64>,
+}
+
+/// Accumulate each stream separately. Never use a video frame rate to fill an audio gap.
+/// One untimed audio packet invalidates its stream without losing the picture measurement.
+struct Timelines {
+    video: u32,
+    nominal_seconds: Option<f64>,
+    picture: PacketCoverage,
+    audio: BTreeMap<u32, Option<PacketCoverage>>,
+}
+
+impl Timelines {
+    fn record(&mut self, line: &str) -> std::io::Result<()> {
+        if line.trim_matches('|').trim().is_empty() {
+            return Ok(());
+        }
+        let mut stream = None;
+        let mut pts = None;
+        let mut duration = None;
+        for field in line.split('|') {
+            if let Some(index) = field.strip_prefix("stream_index=") {
+                stream = index.parse::<u32>().ok();
+            } else if let Some(time) = field.strip_prefix("pts_time=") {
+                pts = time.parse::<f64>().ok().filter(|n| n.is_finite());
+            } else if let Some(time) = field.strip_prefix("duration_time=") {
+                duration = time
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && *n > 0.0);
+            }
+        }
+        let index = stream.ok_or_else(|| std::io::Error::other("missing packet stream"))?;
+        if index == self.video {
+            let pts = pts.ok_or_else(|| std::io::Error::other("missing video packet timestamp"))?;
+            self.picture
+                .record(pts, duration.or(self.nominal_seconds).unwrap_or(0.0))?;
+        } else if let Some(slot) = self.audio.get_mut(&index)
+            && let Some(coverage) = slot
+            && pts
+                .zip(duration)
+                .is_none_or(|(p, d)| coverage.record(p, d).is_err())
+        {
+            *slot = None;
+        }
+        Ok(())
+    }
+
+    fn audio_seconds(&self) -> BTreeMap<u32, f64> {
+        self.audio
+            .iter()
+            .filter_map(|(&index, timeline)| {
+                timeline.as_ref()?.seconds().map(|seconds| (index, seconds))
+            })
+            .collect()
+    }
+}
+
 /// Measure the packet timeline of the chosen video track without decoding or retaining packets.
 /// ffprobe reads the already opened inode on Linux. Audio, attachments and copied duration tags
 /// cannot extend the measured picture. Overlapping presentation intervals count once.
@@ -409,6 +472,23 @@ pub async fn primary_video_seconds(file: &std::fs::File, path: &Path) -> Result<
 /// [`primary_video_seconds`] with the probe it read the file's streams from: the tracks the
 /// hand-back's checks compare come from the same read of the same file.
 pub async fn measure_video(file: &std::fs::File, path: &Path) -> Result<(Probe, f64), MediaError> {
+    let measured = measure_streams(file, path, false).await?;
+    Ok((measured.probe, measured.video_seconds))
+}
+
+/// Measure audio alongside the main picture in a single packet scan of the opened file.
+pub async fn measure_tracks(
+    file: &std::fs::File,
+    path: &Path,
+) -> Result<MeasuredTracks, MediaError> {
+    measure_streams(file, path, true).await
+}
+
+async fn measure_streams(
+    file: &std::fs::File,
+    path: &Path,
+    include_audio: bool,
+) -> Result<MeasuredTracks, MediaError> {
     let before = file
         .metadata()
         .map_err(|e| MediaError::Unreadable(e.to_string()))?;
@@ -445,17 +525,34 @@ pub async fn measure_video(file: &std::fs::File, path: &Path) -> Result<(Probe, 
         let _ = file;
         (path, Stdio::null())
     };
-    let mut args = words(&[
-        "-v",
-        "error",
-        "-select_streams",
-        &index.to_string(),
+    let mut timelines = Timelines {
+        video: index,
+        nominal_seconds,
+        picture: PacketCoverage::default(),
+        audio: BTreeMap::new(),
+    };
+    if include_audio {
+        for audio in probed
+            .streams
+            .iter()
+            .filter(|s| s.codec_type.as_deref() == Some("audio"))
+        {
+            timelines
+                .audio
+                .insert(audio.index, Some(PacketCoverage::default()));
+        }
+    }
+    let mut args = words(&["-v", "error"]);
+    if timelines.audio.is_empty() {
+        args.extend(words(&["-select_streams", &index.to_string()]));
+    }
+    args.extend(words(&[
         "-show_packets",
         "-show_entries",
-        "packet=pts_time,duration_time:packet_side_data=",
+        "packet=stream_index,pts_time,duration_time:packet_side_data=",
         "-of",
         "compact=p=0:nk=0",
-    ]);
+    ]));
     args.extend(input_args(input)?);
     let limits = Limits {
         time: Duration::from_secs(3600),
@@ -469,28 +566,10 @@ pub async fn measure_video(file: &std::fs::File, path: &Path) -> Result<(Probe, 
         stdin,
         |out| async move {
             let mut lines = BufReader::new(out).lines();
-            let mut coverage = VideoCoverage::default();
             while let Some(line) = lines.next_line().await? {
-                if line.trim_matches('|').trim().is_empty() {
-                    continue;
-                }
-                let mut pts = None;
-                let mut duration = None;
-                for field in line.split('|') {
-                    if let Some(time) = field.strip_prefix("pts_time=") {
-                        pts = time.parse::<f64>().ok().filter(|n| n.is_finite());
-                    } else if let Some(time) = field.strip_prefix("duration_time=") {
-                        duration = time
-                            .parse::<f64>()
-                            .ok()
-                            .filter(|n| n.is_finite() && *n > 0.0);
-                    }
-                }
-                let pts =
-                    pts.ok_or_else(|| std::io::Error::other("missing video packet timestamp"))?;
-                coverage.record(pts, duration.or(nominal_seconds).unwrap_or(0.0))?;
+                timelines.record(&line)?;
             }
-            Ok::<_, std::io::Error>(coverage.seconds())
+            Ok::<_, std::io::Error>(timelines)
         },
     )
     .await?;
@@ -508,10 +587,16 @@ pub async fn measure_video(file: &std::fs::File, path: &Path) -> Result<(Probe, 
             "file changed during video measurement".into(),
         ));
     }
-    let seconds = span
-        .map_err(|e| MediaError::Unreadable(e.to_string()))?
+    let timelines = span.map_err(|e| MediaError::Unreadable(e.to_string()))?;
+    let video_seconds = timelines
+        .picture
+        .seconds()
         .ok_or_else(|| MediaError::Unreadable("no timed video sequence".into()))?;
-    Ok((probed, seconds))
+    Ok(MeasuredTracks {
+        probe: probed,
+        video_seconds,
+        audio_seconds: timelines.audio_seconds(),
+    })
 }
 
 /// Probes a file with ffprobe at [`FFPROBE`].
@@ -730,12 +815,49 @@ mod tests {
 
     #[test]
     fn video_coverage_counts_gaps_duplicates_and_reordered_frames_once() {
-        let mut coverage = VideoCoverage::default();
+        let mut coverage = PacketCoverage::default();
         for pts in [0.08, 0.0, 0.04, 0.08, 0.96, 0.92] {
             coverage.record(pts, 0.04).unwrap();
         }
         assert_eq!(coverage.seconds(), Some(0.2));
         assert!(coverage.record(1.0, 0.0).is_err());
+    }
+
+    #[test]
+    fn packet_timing_is_separate_per_stream_and_requires_audio_timestamps_and_durations() {
+        let mut t = Timelines {
+            video: 1,
+            nominal_seconds: Some(0.5),
+            picture: PacketCoverage::default(),
+            audio: (2..=6)
+                .map(|i| (i, Some(PacketCoverage::default())))
+                .collect(),
+        };
+        for pts in ["0.5", "0.0"] {
+            t.record(&format!("stream_index=1|pts_time={pts}|duration_time=N/A"))
+                .unwrap();
+            // The first sound track covers the full picture, the next has a gap.
+            for (index, duration) in [(2, 0.5), (3, 0.25), (4, 0.5), (5, 0.5)] {
+                let row = format!("stream_index={index}|pts_time={pts}|duration_time={duration}|");
+                t.record(&row).unwrap();
+                t.record(&row).unwrap();
+            }
+            t.record("stream_index=0|pts_time=N/A|duration_time=N/A")
+                .unwrap();
+        }
+        t.record("stream_index=4|pts_time=N/A|duration_time=0.5")
+            .unwrap();
+        t.record("stream_index=5|pts_time=1.0|duration_time=N/A")
+            .unwrap();
+        t.record("stream_index=5|pts_time=1.5|duration_time=0.5")
+            .unwrap();
+        assert_eq!(t.picture.seconds(), Some(1.0));
+        assert_eq!(t.audio_seconds(), BTreeMap::from([(2, 1.0), (3, 0.5)]));
+        assert!(
+            t.record("stream_index=1|pts_time=N/A|duration_time=0.5")
+                .is_err()
+        );
+        assert!(t.record("pts_time=0.5|duration_time=0.5").is_err());
     }
 
     #[test]

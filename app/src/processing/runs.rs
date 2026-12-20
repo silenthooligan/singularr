@@ -1246,8 +1246,7 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
     let runtime = if plan.output.to == singularr_core::flow::To::CheckOnly {
         None
     } else {
-        let Ok((probe, seconds)) =
-            crate::core::media::measure_video(&file, Path::new(&queue_path)).await
+        let Ok(measured) = crate::core::media::measure_tracks(&file, Path::new(&queue_path)).await
         else {
             fail_stage(
                 deps,
@@ -1257,7 +1256,10 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
             .await?;
             return Ok(false);
         };
-        Some((seconds, super::handback::tracks_of(&probe)))
+        Some((
+            measured.video_seconds,
+            super::handback::measured_tracks(&measured),
+        ))
     };
     let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
     if let Some((seconds, tracks)) = runtime {
@@ -2270,7 +2272,14 @@ pub fn steps_now(steps: &[StepRow], evidence: &[Option<Value>], worked_on: bool)
                     .to_string();
                     s.started = at(&e["started"]);
                     s.ended = at(&e["ended"]);
-                    s.evidence = Some(e.clone());
+                    // Only the controller may record the outcome of its own checks.
+                    let mut evidence = e.clone();
+                    if let Some(fields) = evidence.as_object_mut() {
+                        fields.remove("handback");
+                    } else {
+                        evidence = json!({"ok": false, "reason": "Invalid worker step record"});
+                    }
+                    s.evidence = Some(evidence);
                 }
                 None if worked_on && i == next => {
                     s.state = WORKING.to_string();
@@ -2751,6 +2760,35 @@ impl Handler for RunsJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_step_cannot_supply_controller_verification() {
+        let step = StepRow {
+            run: "trial".into(),
+            index: 0,
+            kind: "verify".into(),
+            state: "waiting".into(),
+            started: None,
+            ended: None,
+            evidence: None,
+            tdarr_job: None,
+        };
+        for malformed in [json!(true), json!([]), Value::Null, json!("not a step")] {
+            let steps = steps_now(std::slice::from_ref(&step), &[Some(malformed)], false);
+            assert_eq!(steps[0].state, "failed");
+            assert_eq!(steps[0].evidence.as_ref().unwrap()["ok"], false);
+        }
+        for ok in [true, false] {
+            let incoming = json!({"ok":ok, "reason":"worker note",
+                "handback":{"ok":true,"checks":[{"check":"size","ok":true}]}});
+            let steps = steps_now(std::slice::from_ref(&step), &[Some(incoming)], false);
+            assert_eq!(steps[0].state, if ok { "done" } else { "failed" });
+            assert_eq!(
+                steps[0].evidence,
+                Some(json!({"ok":ok, "reason":"worker note"}))
+            );
+        }
+    }
 
     /// A native run's queue file never shares a name with what the graph moves beside it, and
     /// its result.json names the one output, or says why not.

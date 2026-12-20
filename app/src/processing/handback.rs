@@ -1575,10 +1575,22 @@ impl From<&str> for Unverified {
     }
 }
 
-/// The video and audio tracks of a probe, as the hand-back's checks compare them: each with its
-/// language and its length (the container's `DURATION` tag, else the stream's own duration). A
-/// cover picture is no track.
+/// Read only declared lengths from a probe when comparing its tags with packet timing.
 pub fn tracks_of(probe: &crate::core::media::Probe) -> Vec<verify::Track> {
+    read_tracks(probe, None)
+}
+
+/// Use the packet measurement of the primary video and every audio track. A missing
+/// audio measurement must remain unknown even when its duration tag looks complete.
+pub(super) fn measured_tracks(m: &crate::core::media::MeasuredTracks) -> Vec<verify::Track> {
+    read_tracks(&m.probe, Some(m))
+}
+
+fn read_tracks(
+    probe: &crate::core::media::Probe,
+    measured: Option<&crate::core::media::MeasuredTracks>,
+) -> Vec<verify::Track> {
+    let primary = probe.primary_video().map(|s| s.index);
     probe
         .streams
         .iter()
@@ -1605,6 +1617,13 @@ pub fn tracks_of(probe: &crate::core::media::Probe) -> Vec<verify::Track> {
             let seconds = tagged
                 .or_else(|| s.duration.as_deref().and_then(|d| d.trim().parse().ok()))
                 .filter(|n: &f64| n.is_finite() && *n > 0.0);
+            let seconds = match measured {
+                Some(m) if kind == verify::TrackKind::Audio => {
+                    m.audio_seconds.get(&s.index).copied()
+                }
+                Some(m) if Some(s.index) == primary => Some(m.video_seconds),
+                _ => seconds,
+            };
             let language = s
                 .tags
                 .iter()
@@ -1643,14 +1662,25 @@ fn node_passed(e: &store::StepRow, given_nothing: bool) -> bool {
     if e.kind != "verify" {
         return false;
     }
-    if given_nothing {
-        return record
-            .and_then(|r| r.get("ok"))
-            .is_none_or(|ok| ok.as_bool() == Some(true));
-    }
-    record.and_then(|r| r["ok"].as_bool()) == Some(true)
+    let Some(record) = record else {
+        return given_nothing && e.state != "failed";
+    };
+    let Some(fields) = record.as_object() else {
+        return false;
+    };
+    // A controller-only step has no worker verdict even after a retry. Only the
+    // controller's own complete evidence can stand alone in place of an absent record.
+    let checked = fields
+        .get("handback")
+        .is_some_and(|h| h["ok"].is_boolean() && h["checks"].is_array() && h["at"].is_string());
+    let passed = match fields.get("ok") {
+        Some(ok) => ok.as_bool() == Some(true),
+        None => given_nothing && checked && fields.len() == 1,
+    };
+    passed
         && (e.state == "done"
-            || (e.state == "failed" && record.is_some_and(|r| r.get("handback").is_some())))
+            || (given_nothing && e.state == "skipped")
+            || (e.state == "failed" && checked && record["handback"]["ok"] == false))
 }
 
 /// Keep the evidence of the same opened file that passed verification.
@@ -1774,16 +1804,16 @@ async fn verify_media(
     {
         return Err("Trial output changed after encoding".into());
     }
-    let measured = crate::core::media::measure_video(&file, path).await.ok();
+    let measured = crate::core::media::measure_tracks(&file, path).await.ok();
     // The flow's own checks first, each into its step's evidence: an output that cannot be
     // measured fails them with nothing measured.
     let output = verify::Probed {
-        tracks: measured.as_ref().map(|(probe, _)| tracks_of(probe)),
-        video_seconds: measured.as_ref().map(|(_, seconds)| *seconds),
+        tracks: measured.as_ref().map(measured_tracks),
+        video_seconds: measured.as_ref().map(|m| m.video_seconds),
         bytes: Some(before.len()),
     };
     let failed = flow_checks(run, p, &verifications, src, &output, checks);
-    let Some((_, seconds)) = measured else {
+    let Some(seconds) = output.video_seconds else {
         return Err(Unverified {
             step: failed.and_then(|f| f.step),
             why: "Output video could not be measured".into(),
@@ -1849,7 +1879,7 @@ fn flow_checks(
         video_seconds: Some(source_seconds),
         bytes: run.source_size.and_then(|b| u64::try_from(b).ok()),
     };
-    let makes = verify::Makes::of(p.plan.steps.iter().map(|s| s.kind));
+    let original = p.frame["original_language"].as_str();
     let mut first = None;
     for v in verifications {
         if flow_run::node_checked(&p.run_json, v.index) {
@@ -1858,7 +1888,9 @@ fn flow_checks(
         let step = v.index as i32;
         let measures =
             match serde_json::from_value::<singularr_core::flow::Verify>(v.settings.clone()) {
-                Ok(settings) => verify::checks(&settings, &source, output, makes),
+                Ok(settings) => {
+                    verify::checks_for_plan(&settings, &source, output, &p.plan.steps, original)
+                }
                 // A stored step that does not read fails rather than passes.
                 Err(_) => {
                     let record = json!({"ok": false, "at": Utc::now(), "checks": [],

@@ -7449,6 +7449,160 @@ fn check_of<'a>(checks: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {id} in {checks}"))
 }
 
+/// A copied duration tag must not hide an audio track that stops halfway through the video.
+#[tokio::test]
+async fn a_full_duration_tag_cannot_hide_short_audio_packets() {
+    let Some(t) = TestDb::new("verify_tagged_audio").await else {
+        return;
+    };
+    let place = Place::new("verify-tagged-audio");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f70d", EVERY_CHECK).await;
+    assert!(make_av(&output, 1.0, 0.5));
+    let mut bytes = std::fs::read(&output).unwrap();
+    let short = b"00:00:00.500000000";
+    let start = bytes
+        .windows(short.len())
+        .position(|s| s == short)
+        .expect("Matroska audio duration");
+    bytes[start..start + short.len()].copy_from_slice(b"00:00:01.000000000");
+    std::fs::write(&output, bytes).unwrap();
+    output_replaced(&st, &id, &output).await;
+    let probe = singularr::core::media::probe(Path::new(&output))
+        .await
+        .unwrap();
+    let tags = singularr::processing::handback::tracks_of(&probe);
+    assert_eq!(tags.len(), 2);
+    assert!(tags.iter().all(|t| t.seconds == Some(1.0)), "{tags:?}");
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let checks = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output tracks differ from the plan",
+    )
+    .await;
+    let tracks = check_of(&checks, "tracks_agree");
+    assert_eq!(tracks["ok"], false);
+    assert!(
+        (tracks["value"].as_f64().unwrap() - 0.5).abs() < 0.02,
+        "{tracks}"
+    );
+    assert_eq!(check_of(&checks, "video_coverage")["ok"], true);
+    t.drop_db().await;
+}
+
+/// The source has two audio tracks. The output keeps only English. Check the original
+/// and a separately requested language, both using the saved plan and the source tags.
+#[tokio::test]
+async fn a_missing_selected_language_keeps_the_output_for_review() {
+    for (hex, original, choice) in [
+        ("0000f70e", "fre", r#""original""#),
+        ("0000f70f", "eng", r#"{ original_and = ["fre"] }"#),
+    ] {
+        let Some(t) = TestDb::new(&format!("verify_lang_{hex}")).await else {
+            return;
+        };
+        let place = Place::new(&format!("verify-lang-{hex}"));
+        let src = place.source();
+        assert!(
+            std::process::Command::new(FFMPEG)
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x240:rate=25:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1000:sample_rate=48000:duration=1",
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-map",
+                    "1:a",
+                    "-c:v",
+                    "ffv1",
+                    "-c:a",
+                    "flac",
+                    "-metadata:s:a:0",
+                    "language=eng",
+                    "-metadata:s:a:1",
+                    "language=fra",
+                    &src
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let flow = verified_flow(EVERY_CHECK).replace(
+            "kind = \"audio\"",
+            &format!("kind = \"audio\"\nlanguages = {choice}"),
+        );
+        let (fake, st, deps, id, _, output) = movie_hand_back_with(
+            &t,
+            &place,
+            hex,
+            Some("Film (2001) [Bluray-1080p]-[SHH]"),
+            true,
+            &flow,
+        )
+        .await;
+        let measured = singularr::core::media::measure_tracks(
+            &std::fs::File::open(&src).unwrap(),
+            Path::new(&src),
+        )
+        .await
+        .unwrap();
+        assert_eq!(measured.audio_seconds.len(), 2);
+        assert!(
+            measured
+                .audio_seconds
+                .values()
+                .all(|s| (*s - 1.0).abs() < 0.01)
+        );
+        let tracks = singularr::processing::handback::tracks_of(&measured.probe);
+        assert_eq!(tracks.len(), 3);
+        sqlx::query(
+            "UPDATE processing_runs SET plan = jsonb_set(jsonb_set(plan, '{frame,source_tracks}', $2),
+                '{frame,original_language}', to_jsonb($3::text)) WHERE id = $1",
+        ).bind(&id).bind(json!(tracks)).bind(original).execute(&st.pool).await.unwrap();
+        let was = before(&place, &output);
+        singularr::processing::handback::pass(&deps, "tdarr")
+            .await
+            .unwrap();
+        let checks = failed_at_verify(
+            &st,
+            &fake,
+            &id,
+            &place,
+            &output,
+            &was,
+            "Output tracks differ from the plan",
+        )
+        .await;
+        let tracks = check_of(&checks, "tracks_agree");
+        assert_eq!(tracks["ok"], false);
+        assert!(
+            tracks["detail"].as_str().unwrap().contains("selected"),
+            "{tracks}"
+        );
+        t.drop_db().await;
+    }
+}
+
 /// An output whose sound ends half a second before its picture, past the flow's 0.1 s, places
 /// nothing: the run fails at Verify with the value and the bound.
 #[tokio::test]
@@ -7605,6 +7759,139 @@ async fn an_output_within_every_bound_places_with_its_checks_in_the_evidence() {
             - 1.0)
             .abs()
             < 0.05
+    );
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_empty_output_fails_before_verification() {
+    let Some(t) = TestDb::new("empty_before_verify").await else {
+        return;
+    };
+    let place = Place::new("empty-before-verify");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f70c", EVERY_CHECK).await;
+    std::fs::write(&output, []).unwrap();
+    let original = std::fs::read(place.source()).unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(run.state, "failed");
+    assert_eq!(run.failure.as_deref(), Some("import"));
+    assert_eq!(run.detail.as_deref(), Some("No output in the run folder"));
+    assert!(run.act_id.is_none());
+    assert!(fake.arr.posts.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(place.source()).unwrap(), original);
+    t.drop_db().await;
+}
+
+/// Verification is a local retry. A corrected output must pass every check before placement.
+#[tokio::test]
+async fn a_retry_verifies_the_corrected_output_before_placement() {
+    let Some(t) = TestDb::new("retry_verified_output").await else {
+        return;
+    };
+    let place = Place::new("retry-verified-output");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f70a", EVERY_CHECK).await;
+    let good = std::fs::read(&output).unwrap();
+    // Damage the file in place. Its recorded size and the worker result stay unchanged.
+    std::fs::write(&output, vec![0; good.len()]).unwrap();
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let first = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output video could not be measured",
+    )
+    .await;
+    assert_eq!(check_of(&first, "tracks_agree")["ok"], false);
+
+    runs::retry(&deps, None, &id, ACTOR).await.unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output video could not be measured",
+    )
+    .await;
+
+    std::fs::write(&output, &good).unwrap();
+    let again = runs::retry(&deps, None, &id, ACTOR).await.unwrap();
+    assert_eq!(again.state, "handing_back");
+    assert!(again.act_id.is_none());
+    assert!(fake.arr.posts.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(place.source()).unwrap(), was.source);
+    let (_, scan) = placed(&st, &deps, &fake, &id).await;
+    st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+    wait_for(&st.pool, &id, "imported").await;
+    let step = store::steps_of(&st.pool, &id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.index == VERIFY_STEP)
+        .unwrap();
+    assert_eq!(step.state, "done");
+    let evidence = step.evidence.unwrap();
+    assert_eq!(evidence["ok"], true);
+    assert_eq!(evidence["handback"]["ok"], true);
+    for check in ["tracks_agree", "video_coverage", "size"] {
+        assert_eq!(check_of(&evidence["handback"]["checks"], check)["ok"], true);
+    }
+    assert_eq!(store::kept_outputs(&st.pool).await.unwrap().0, 0);
+    t.drop_db().await;
+}
+
+/// The class alone protects the directory if older run records lost their output paths.
+#[tokio::test]
+async fn a_verification_failure_with_missing_paths_is_never_swept() {
+    let Some(t) = TestDb::new("verify_missing_paths").await else {
+        return;
+    };
+    let place = Place::new("verify-missing-paths");
+    assert!(make_movie(&place.source()));
+    let (_, st, deps, id, _, output) = movie_hand_back(&t, &place, "0000f70b", None).await;
+    let kept = std::fs::read(&output).unwrap();
+    sqlx::query(
+        "UPDATE processing_runs SET state = 'failed', failure = 'verify', handback = NULL,
+            result = NULL, output_path = NULL, result_path = NULL,
+            finished_at = now() - interval '30 days', updated_at = now() - interval '30 days'
+          WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    let now = chrono::Utc::now();
+    let leftovers = store::controller_leftovers(&st.pool, now, now, 10)
+        .await
+        .unwrap();
+    assert!(leftovers.iter().all(|r| r.id != id));
+    runs::close(&deps, &run).await.unwrap();
+    assert_eq!(std::fs::read(output).unwrap(), kept);
+    assert!(
+        store::one(&st.pool, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .folder_removed_at
+            .is_none()
     );
     t.drop_db().await;
 }
@@ -7809,6 +8096,21 @@ async fn a_verify_step_the_node_was_given_nothing_of_is_verified_by_singularr_an
             Some(json!({"ok": true, "skipped": true})),
         ),
         ("0000f70b", "failed", "failed", Some(json!({"ok": false}))),
+        ("0000f711", "array", "failed", Some(json!([true]))),
+        ("0000f712", "scalar", "failed", Some(json!(true))),
+        (
+            "0000f713",
+            "missing",
+            "failed",
+            Some(json!({"reason":"no verdict"})),
+        ),
+        ("0000f714", "empty", "failed", Some(json!({}))),
+        (
+            "0000f715",
+            "prior",
+            "failed",
+            Some(json!({"handback":{"ok":false,"at":"2026-12-18T12:00:00Z","checks":[]}})),
+        ),
     ] {
         let Some(t) = TestDb::new(&format!("verify_bare_{label}")).await else {
             return;
@@ -7837,7 +8139,8 @@ async fn a_verify_step_the_node_was_given_nothing_of_is_verified_by_singularr_an
             .await
             .unwrap();
         let run = store::one(&st.pool, &id).await.unwrap().unwrap();
-        if label == "failed" {
+        if state == "failed" && label != "prior" {
+            assert!(run.act_id.is_none());
             assert_eq!(
                 (run.state.as_str(), run.detail.as_deref()),
                 ("failed", Some("Output verification did not finish"))

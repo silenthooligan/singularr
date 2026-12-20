@@ -241,7 +241,11 @@
   /* A step's state in the status words: a skipped step is Completed, with the note that says why. */
   const STEP_WORDS = { done: ['Completed', 'ok'], skipped: ['Completed', 'mute'], working: ['Working', 'proc'], waiting: ['Waiting', 'mute'], failed: ['Failed', 'bad'] };
   const stepWord = s => (STEP_WORDS[s.state] || [fmt.cap(s.state), 'mute']);
-  const stepNote = s => (s.state === 'skipped' ? (s.evidence?.notes || [])[0] || 'Skipped' : s.evidence?.reason || '');
+  const stepNote = s => {
+    const { notes, reason } = s.evidence || {};
+    if (s.state === 'skipped') return Array.isArray(notes) && typeof notes[0] === 'string' && notes[0] ? notes[0] : 'Skipped';
+    return typeof reason === 'string' ? reason : '';
+  };
   const code = v => html`<pre class="mq-code">${JSON.stringify(v, null, 2)}</pre>`;
   /* The checks the hand-back made of a verify step's output (tracks agree, video coverage, size share), each with
      its verdict, its value and its bound, and why one failed. A share is written as a percentage, a tolerance in
@@ -250,10 +254,22 @@
   const measure = (n, unit) => (n == null ? '' : unit === 'share' ? `${+(n * 100).toFixed(1)}%` : `${+Number(n).toFixed(2)} s`);
   const bound = (b, unit) => (b?.at_least != null && b?.at_most != null ? `${measure(b.at_least, unit)} to ${measure(b.at_most, unit)}`
     : b?.at_least != null ? `At least ${measure(b.at_least, unit)}` : b?.at_most != null ? `At most ${measure(b.at_most, unit)}` : '');
-  const checksBlock = h => (!h?.checks?.length ? '' : html`<div class="mq-proc-checks">${MQ.kv(h.checks.map(c => [
-    CHECK_WORDS[c.check] || fmt.cap(String(c.check).replace(/_/g, ' ')),
-    html`${c.ok ? stateMark('Passed', 'ok') : stateMark('Failed', 'bad')} ${c.value == null ? html`<span class="faint">Not measured</span>` : html`<span class="num">${measure(c.value, c.unit)}</span>`} <span class="muted">${MQ.join([bound(c.bound, c.unit), c.ok ? '' : c.detail], ' · ')}</span>`,
-  ]))}</div>`);
+  const checksBlock = h => {
+    if (!Array.isArray(h?.checks)) return '';
+    const rows = h.checks.filter(c => c && typeof c.check === 'string' && Object.hasOwn(CHECK_WORDS, c.check)
+      && typeof c.ok === 'boolean'
+      && (c.unit === 'seconds' || c.unit === 'share')
+      && (Number.isFinite(c.value) || (c.value === null && !c.ok))
+      && typeof c.detail === 'string'
+      && c.bound && typeof c.bound === 'object' && !Array.isArray(c.bound)
+      && (c.bound?.at_least == null || Number.isFinite(c.bound.at_least))
+      && (c.bound?.at_most == null || Number.isFinite(c.bound.at_most)));
+    if (!rows.length) return '';
+    return html`<div class="mq-proc-checks">${MQ.kv(rows.map(c => [
+      CHECK_WORDS[c.check],
+      html`${c.ok ? stateMark('Passed', 'ok') : stateMark('Failed', 'bad')} ${c.value == null ? html`<span class="faint">Not measured</span>` : html`<span class="num">${measure(c.value, c.unit)}</span>`} <span class="muted">${MQ.join([bound(c.bound, c.unit), c.ok ? '' : c.detail], ' · ')}</span>`,
+    ]))}</div>`;
+  };
   /* The name and release group, with the scores the manager gave each name tried: the hand-back's when the
      output's streams changed the planned name, else the plan's. */
   const TRIED = { chosen: 'Chosen', below: 'Lower score', not_scored: 'Not scored', last_resort: 'Last resort', only: 'Only release group' };
@@ -295,7 +311,7 @@
     return html`
       ${checks.length ? html`<h4>Plan</h4>${MQ.kv(checks.map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : /by_condition$/.test(k.what) ? 'Settings by condition' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]))}` : ''}
       ${c.run?.trial ? '' : outputBlock(c.plan?.output, c.handback?.naming)}
-      ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${checksBlock(s.evidence?.handback)}${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
+      ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${s.kind === 'verify' ? checksBlock(s.evidence?.handback) : ''}${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
       ${c.result ? html`<details class="mq-proc-steps"><summary>Result</summary>${code(c.result)}</details>` : ''}
       ${c.run?.trial ? '' : handbackBlock(c.handback)}
       ${c.canRetry || c.canCancel ? html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>${c.run?.trial ? 'Retry verification' : 'Retry'}</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;

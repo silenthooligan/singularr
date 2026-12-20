@@ -1733,7 +1733,7 @@ const CLEANABLE: &str = "r.controller AND NOT r.trial AND NOT (r.state = ANY($1)
          OR r.result #>> '{output,path}' IS NOT NULL
          OR r.handback #>> '{output,path}' IS NOT NULL
          OR r.handback #>> '{import,act}' IS NOT NULL
-         OR COALESCE(r.failure IN ('identity', 'import', 'confirm', 'after'), false)))";
+         OR COALESCE(r.failure IN ('identity', 'import', 'verify', 'confirm', 'after'), false)))";
 
 /// Re-read eligibility under a lock held until removal and its journal update finish.
 pub async fn lock_cleanup(conn: &mut PgConnection, id: &str) -> Result<Option<Run>, sqlx::Error> {
