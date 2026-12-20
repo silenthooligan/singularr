@@ -393,16 +393,15 @@ async fn a_library_edited_while_the_search_runs_is_not_decided_on() {
 const PROWLARR: &str = "http://192.0.2.63:9696";
 
 /// The answers of a Prowlarr with one movie indexer, which offers one release of the title.
-fn prowlarr_answers(release: &str) -> Arc<Recorded> {
+fn prowlarr_answers(release: &str, automatic: bool) -> Arc<Recorded> {
     let answers = Recorded::new();
     let at = |path: &str| format!("{PROWLARR}{path}");
     let indexers = json!([{"id": 1, "name": "Fixture", "enable": true, "appProfileId": 7,
         "protocol": "torrent", "supportsSearch": true,
         "capabilities": {"movieSearchParams": ["q"], "tvSearchParams": []}}]);
-    // Set for both searches: the list's automatic choice takes only an offer of an indexer set for
-    // automatic search.
+    // Every search can see the offer, but only an automatic source can be chosen.
     let profiles =
-        json!([{"id": 7, "enableInteractiveSearch": true, "enableAutomaticSearch": true}]);
+        json!([{"id": 7, "enableInteractiveSearch": true, "enableAutomaticSearch": automatic}]);
     let offers = json!([{"indexerId": 1, "guid": "fixture-1", "title": release, "size": 10 * GB, "tmdbId": 4242}]);
     answers.answer(
         Method::Get,
@@ -423,7 +422,16 @@ fn prowlarr_answers(release: &str) -> Arc<Recorded> {
 
 #[tokio::test]
 async fn a_file_imported_while_the_search_runs_holds_the_choice() {
-    let Some(db) = TestDb::new("native_held_now").await else {
+    changed_holding("native_held_now", true).await;
+}
+
+#[tokio::test]
+async fn interactive_only_offers_also_notice_a_file_imported_during_search() {
+    changed_holding("native_manual_held_now", false).await;
+}
+
+async fn changed_holding(name: &str, automatic: bool) {
+    let Some(db) = TestDb::new(name).await else {
         return;
     };
     let pool = &db.pool;
@@ -436,7 +444,7 @@ async fn a_file_imported_while_the_search_runs_holds_the_choice() {
     let out = Outbound::with_transport(
         allow,
         Arc::new(Meddling {
-            answers: prowlarr_answers(BETTER),
+            answers: prowlarr_answers(BETTER, automatic),
             pool: pool.clone(),
             part: "/api/v1/search",
             statement: "INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,
@@ -473,7 +481,12 @@ async fn a_file_imported_while_the_search_runs_holds_the_choice() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["current"]["files"].as_array().unwrap().len(), 2);
     assert_eq!(
-        answer["decision"]["reason"]["code"], "none_accepted",
+        answer["decision"]["reason"]["code"],
+        if automatic {
+            "none_accepted"
+        } else {
+            "not_automatic"
+        },
         "{answer}"
     );
     db.drop_db().await;

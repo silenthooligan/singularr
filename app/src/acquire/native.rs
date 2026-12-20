@@ -359,12 +359,25 @@ pub fn decide(
         Choice::Hold { reason, .. }
             if reason.code == "no_releases" && !results.offers.is_empty() =>
         {
+            // With only interactive offers, choose saw no candidates to
+            // compare against the new reading. Their individual verdicts
+            // are still shown, so flag a stale comparison here too.
+            let held = holding.fingerprint();
+            let (kind, code, label) = if results
+                .offers
+                .iter()
+                .any(|f| f.candidate.basis.held != held)
+            {
+                ("current", "current_changed", "Current file changed")
+            } else {
+                ("source", "not_automatic", NOT_AUTOMATIC)
+            };
             DecisionView {
                 action: "hold".into(),
                 reason: ReasonView {
-                    kind: "source".into(),
-                    code: "not_automatic".into(),
-                    label: NOT_AUTOMATIC.into(),
+                    kind: kind.into(),
+                    code: code.into(),
+                    label: label.into(),
                     detail: None,
                 },
                 offer: None,

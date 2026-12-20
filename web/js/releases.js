@@ -279,13 +279,33 @@
   const currentText = c => !c || c.state === 'none' ? 'None' : c.state === 'unread' ? 'Not read'
     : html`${c.files.map(f => html`<span class="mq-native-current"><code>${f.name}</code><small>${[fmt.quality(f.quality), f.edition, `Score ${fmt.num(f.score)}`].filter(Boolean).join(' · ')}</small></span>`)}`;
 
-  function nativeDetails(r, data) {
+  // The server compared this exact release with the files in the selected
+  // library. A filename or a score on its own cannot establish a new cut.
+  function movieChange(r, data) {
+    if (data.episode != null || data.season != null || !r?.accepted || r.reasons?.length
+        || data.current?.state !== 'files' || !data.current.files?.length) return '';
+    // An interactive source can offer an accepted release even when the
+    // automatic choice holds. Discard comparisons the server found stale.
+    const reason = data.decision?.reason?.code;
+    if (!reason || ['profile_changed', 'profile_unavailable', 'library_changed', 'current_changed', 'current_unknown'].includes(reason)) return '';
+    switch (r.outcome?.code) {
+      case 'edition_not_held': return 'Add another edition';
+      case 'better_quality': case 'better_score': case 'held_outside': return 'Upgrade this edition';
+      default: return '';
+    }
+  }
+
+  function nativeDetails(r, data, library) {
+    const movie = library.kind === 'movie';
+    const selection = movie && Number.isSafeInteger(data.revision) ? library.name + ' · Revision ' + data.revision : '';
     const d = MQ.dialog({
       title: 'Release details', wide: true,
       body: html`<div class="mq-release-name"><code>${r.name}</code>${copy(r)}</div>
         ${MQ.kv([['Source', r.source], ['Size', r.size == null ? 'Unknown' : fmt.size(r.size)], ['Seeders', r.seeders == null ? '' : fmt.num(r.seeders)],
           ['Quality', r.quality ? fmt.quality(r.quality) : 'Unknown'], ['Match', r.identity], ['Episodes', episodes(r)],
-          ['Edition', data.episode == null ? (r.edition || 'None named') : ''], ['Edition evidence', r.editionEvidence], ['Current file', currentText(data.current)]])}
+          ['Edition', data.episode == null ? (r.edition || 'None named') : ''], ['Edition evidence', r.editionEvidence],
+          ['Library change', movieChange(r, data)], ['Current file', currentText(data.current)],
+          ['Library', selection], ['Library folders', movie ? nativeFolders(data) : '']])}
         <h4>Verdict</h4><div class="mq-release-chips">${verdictMark(r)}</div>
         ${r.reasons?.length ? html`<ul class="mq-native-reasons">${r.reasons.map(x => html`<li>${reasonText(x)}</li>`)}</ul>` : r.outcome ? html`<p>${reasonText(r.outcome)}</p>` : ''}
         <h4>Score</h4>${r.score == null ? html`<p class="muted">Not scored</p>` : MQ.trace(parts(r), r.score) || html`<p class="muted">No rule matched</p>`}`,
@@ -311,6 +331,7 @@
       ['Automatic choice', take ? html`<code>${named.name}</code>` : 'None'],
       ['Reason', choice.reason.detail && !take ? reasonText(choice.reason) : choice.reason.label],
       ['Release', !take && named ? html`<code>${named.name}</code>` : ''],
+      ['Library change', take ? movieChange(named, data) : ''],
       ['Current file', currentText(data.current)],
       ['Library folders', nativeFolders(data)]])}</div>`;
   }
@@ -400,7 +421,7 @@
         const ask = { library: lib.id, revision: lib.nativeSearchRevision, season: show ? Number(form.elements.season.value) : null, episode: show ? Number(form.elements.episode.value) : null, edition: show ? null : form.elements.edition.value.trim() || null };
         const openElsewhere = grab?.open && !offers.some(o => sameOffer(grab.open, o)) ? grab.open : null;
         const chosen = data.decision?.action === 'take' ? data.decision.offer : null;
-        shown = { data, offers };
+        shown = { data, offers, library: lib };
         const answered = sources.filter(s => s.status === 'Answered');
         const omitted = sources.reduce((n, s) => n + s.omitted, 0);
         out.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(offers.length, 'release')}</h3><span>${lib.name} · ${data.profile}${Number.isSafeInteger(data.revision) ? ` · Revision ${data.revision}` : ''}</span></div>
@@ -418,7 +439,7 @@
           views:[{ id:'all', label:'All' }, { id:'accepted', label:'Accepted', filter:r => r.accepted }],
           facets:[{ key:'source', label:'Source', value:r => r.source }],
           rowAttrs:r => r.id === chosen ? ' data-choice="take"' : '',
-          onRow:r => nativeDetails(r, data),
+          onRow:r => nativeDetails(r, data, lib),
           columns:[
             {key:'name',label:'Release',always:true,td:'c-wrap',m:'main',render:r=>html`<div class="mq-release-name"><span>${r.id === chosen ? html`<strong class="mq-release-current">Automatic choice</strong>` : ''}<button type="button" class="mq-release-detail" data-native-detail="${r.id}"><code>${r.name}</code></button><small>${[fmt.quality(r.quality),r.edition,episodeWords(r),r.size && fmt.size(r.size)].filter(Boolean).join(' · ')}</small></span></div>`},
             {key:'source',label:'Source',m:'sub'},
@@ -451,7 +472,7 @@
     out.addEventListener('click', e => {
       const detail = e.target.closest('[data-native-detail]');
       const row = detail && shown?.offers[Number(detail.dataset.nativeDetail)];
-      if (row) nativeDetails(row, shown.data);
+      if (row) nativeDetails(row, shown.data, shown.library);
     });
     readCollected();
   }

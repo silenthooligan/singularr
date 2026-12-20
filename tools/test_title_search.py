@@ -362,6 +362,128 @@ def check_native_search(page):
     page.keyboard.press("Escape")
 
 
+def check_movie_edition_preview(page):
+    from urllib.parse import parse_qs
+
+    libraries = [
+        {"id": "films", "name": "Home movies", "kind": "movie", "ownerDefined": True, "nativeSearchRevision": 12},
+        {"id": "second", "name": "Archive", "kind": "movie", "ownerDefined": True, "nativeSearchRevision": 23},
+        {"id": "unread", "name": "Unverified", "kind": "movie", "ownerDefined": True, "nativeSearchRevision": 45},
+    ]
+    page.route("**/api/v1/workspace", lambda r: r.fulfill(json={"name": "Native", "server": {},
+               "user": {"name": "Tester", "role": "owner"}, "libraries": libraries, "integrations": []}))
+    page.route("**/api/v1/metadata/titles/movie/10", lambda r: r.fulfill(json={**MOVIE, "library": None}))
+    writes = []
+    page.on("request", lambda req: writes.append(req.method) if req.method not in ("GET", "HEAD") else None)
+
+    pending = []
+
+    def movies(route):
+        query = parse_qs(urlparse(route.request.url).query)
+        key = query["library"][0]
+        target = next(lib for lib in libraries if lib["id"] == key)
+        assert query["revision"] == [str(target["nativeSearchRevision"])]
+        new_cut = {"kind": "current", "code": "edition_not_held", "label": "Edition not held"}
+        upgrade = {"kind": "current", "code": "better_score", "label": "Better score"}
+        ambiguous = {"kind": "identity", "code": "edition_ambiguous", "label": "Edition ambiguous"}
+        fields = {"season": None, "episodes": [], "accepted": True}
+        extended = query.get("edition") == ["Extended"]
+        choice = new_cut if extended else upgrade
+        offers = [
+            native_offer("Film.Extended.1080p", **fields, edition="Extended", editionEvidence="Extended",
+                         outcome=new_cut) if extended else
+            native_offer("Film.Theatrical.1080p", **fields, edition="Theatrical", outcome=upgrade),
+            native_offer("Film.Conflicting.Editions", season=None, episodes=[], reasons=[ambiguous], outcome=upgrade),
+        ]
+        files = [{"name": "Film.mkv", "edition": "Theatrical", "quality": "WEBDL-1080p", "score": 56}]
+        body = {"profile": "Movies", "revision": target["nativeSearchRevision"], "library": key,
+                "episode": None, "season": None, "current": {"state": "files", "files": files},
+                "decision": {"action": "take", "offer": 0, "reason": choice},
+                "results": {"sources": [{"name": "Fixture", "status": "Answered", "returned": len(offers), "omitted": 0}],
+                            "offers": offers}}
+        if key == "films":
+            body["destinations"] = ["/media/Films & More", "/media/Archive"]
+            if query.get("edition") == ["Theatrical"]:
+                pending.append((route, body))
+                return
+            if query.get("edition") == ["Theatrical Cut"]:
+                body["decision"] = {"action": "hold", "reason": {"code": "not_automatic", "label": "Interactive only"}}
+            if query.get("edition") == ["Theatrical Edition"]:
+                body["decision"] = {"action": "hold", "offer": 1, "reason": ambiguous}
+        elif key == "unread":
+            body["current"] = {"state": "unread", "files": []}
+            body["decision"] = {"action": "hold", "reason": {"code": "current_unknown", "label": "Current file unknown"}}
+        else:
+            body["decision"] = {"action": "hold", "reason": {"code": "current_changed", "label": "Current file changed"}}
+        route.fulfill(json=body)
+
+    page.route("**/api/v1/titles/movie-10/native-releases?*", movies)
+    page.goto("http://singularr.test/title.html?id=movie-10")
+    page.get_by_role("button", name="Native interactive search", exact=True).press("Enter")
+    drawer = page.get_by_role("dialog", name="Native interactive search")
+    drawer.get_by_label("Library", exact=True).select_option("films")
+    summary = drawer.locator(".mq-native-decision")
+    expect(summary).to_contain_text("Upgrade this edition")
+    detail = page.get_by_role("dialog", name="Release details")
+    drawer.locator("[data-native-detail='0']").press("Enter")
+    expect(detail).to_contain_text("Upgrade this edition")
+    page.keyboard.press("Escape")
+    edition = drawer.get_by_label("Edition (optional)")
+    edition.fill("Extended")
+    expect(summary).to_contain_text("Add another edition")
+    for index, words in enumerate(["Add another edition", "Edition ambiguous"]):
+        drawer.locator(f"[data-native-detail='{index}']").press("Enter")
+        expect(detail).to_contain_text(words)
+        expect(detail).to_contain_text("Home movies")
+        expect(detail).to_contain_text("Revision 12")
+        expect(detail).to_contain_text("Film.mkv")
+        expect(detail.locator("[data-native-folders] code")).to_have_text(["/media/Films & More", "/media/Archive"])
+        if index == 0:
+            expect(detail).to_contain_text("Edition evidence")
+        if index == 1:
+            expect(detail).not_to_contain_text("Upgrade this edition")
+        assert detail.evaluate("el => el.scrollWidth <= el.clientWidth")
+        page.keyboard.press("Escape")
+        expect(detail).to_have_count(0)
+    # A click outside the name button takes the table's row handler.
+    drawer.locator('tr[data-choice="take"] .mq-native-verdict').click()
+    expect(detail).to_contain_text("Add another edition")
+    expect(detail).to_contain_text("Home movies")
+    page.keyboard.press("Escape")
+    expect(detail).to_have_count(0)
+    for label, why in [("Theatrical Cut", "Interactive only"), ("Theatrical Edition", "Edition ambiguous")]:
+        edition.fill(label)
+        expect(summary).to_contain_text(why)
+        expect(summary).not_to_contain_text("Upgrade this edition")
+        drawer.locator("[data-native-detail='0']").press("Enter")
+        expect(detail).to_contain_text("Upgrade this edition", timeout=1800)
+        page.keyboard.press("Escape")
+    with page.expect_request("**/native-releases?*edition=Theatrical"):
+        edition.fill("Theatrical")
+    drawer.get_by_label("Library", exact=True).select_option("second")
+    expect(drawer).to_contain_text("Current file changed")
+    # A late reply for the old library cannot repopulate its paths.
+    assert len(pending) == 1
+    old, body = pending.pop()
+    with page.expect_response("**/native-releases?*library=films*"):
+        old.fulfill(json=body)
+    expect(drawer.locator(".mq-release-head")).to_contain_text("Revision 23")
+    drawer.locator("[data-native-detail='0']").press("Enter")
+    expect(detail).to_contain_text("Revision 23")
+    expect(detail).not_to_contain_text("Upgrade this edition")
+    expect(detail.locator("[data-native-folders]")).to_have_count(0)
+    expect(detail).not_to_contain_text("/media/")
+    page.keyboard.press("Escape")
+    drawer.get_by_label("Library", exact=True).select_option("unread")
+    expect(drawer).to_contain_text("Current file unknown")
+    drawer.locator("[data-native-detail='0']").press("Enter")
+    expect(detail).to_contain_text("Not read")
+    expect(detail).not_to_contain_text("Upgrade this edition")
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
+    assert not writes, writes
+
+
 if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
@@ -372,6 +494,8 @@ if __name__ == "__main__":
                 run(page)
                 check_episode_release_decisions(page)
                 check_native_search(page)
+                if width >= 1280:
+                    check_movie_edition_preview(page)
                 print(f"{width}px: named search actions, keyboard, manager access and bulk limits passed", flush=True)
             finally:
                 page.close()
