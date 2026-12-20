@@ -690,6 +690,144 @@ async fn a_declined_request_s_reason_reaches_both_sides() {
     portal.close(fx.t).await;
 }
 
+/// The download job observes the failure and the running retry loop keeps
+/// the request on the replacement. Neither pass is invoked directly.
+#[tokio::test]
+async fn downloads_job_and_retry_loop_preserve_the_request() {
+    let Some(fx) = auto::setup("native_request_job_retry").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    auto::found(&fx, vec![auto::offer("rel-1", WEB_DL, Some(603), None)]).await;
+    let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+    approve(&fx.app, id).await;
+    let running = acts_runtime(&fx.st);
+    pass(&fx.st).await;
+    super::acts_rest(pool).await;
+    running.stop().await;
+    let first = bodies(pool, "search_decided").await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["request"], id);
+    let grab = first[0]["act"].as_i64().unwrap();
+    auto::confirm(&fx, grab, HASH_1).await;
+    fx.recorded.answer(
+        Method::Get,
+        "/api/v2/torrents/info",
+        200,
+        &json!([{"hash": HASH_1.to_lowercase(), "state": "error", "name": "Fixture.Film",
+            "tags": "singularr", "progress": 0.25}])
+        .to_string(),
+    );
+    let (jobs, sync) = super::start_sync_jobs(&fx.st).await;
+    let observe = || async {
+        let end = tokio::time::timeout(
+            Duration::from_secs(20),
+            super::runtime::run_and_wait(pool, "qbittorrent:downloads", json!({})),
+        )
+        .await
+        .expect("the scheduled download job did not settle")
+        .unwrap()
+        .unwrap();
+        assert!(end.ok(), "{end:?}");
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM failed_releases WHERE act_id=$1")
+            .bind(grab)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(observe().await, 0);
+    let seen = sqlx::query("UPDATE native_grabs SET failed_seen_at=failed_seen_at - interval '6 minutes' WHERE act_id=$1 AND failed_seen_at IS NOT NULL")
+        .bind(grab).execute(pool).await.unwrap().rows_affected();
+    assert_eq!(seen, 1);
+    assert_eq!(observe().await, 1);
+    assert_eq!(observe().await, 1);
+    jobs.stop().await;
+    sync.stop();
+    let replacement = "Fixture.Film.1999.1080p.WEB-DL.x265-NEW";
+    auto::found(
+        &fx,
+        vec![auto::offer("rel-2", replacement, Some(603), None)],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    let worker = singularr::api::failed_releases::spawn(fx.st.clone());
+    let finished = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let state: String =
+                sqlx::query_scalar("SELECT search FROM failed_releases WHERE act_id=$1")
+                    .bind(grab)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            if state != "due" {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    worker.abort();
+    let _ = worker.await;
+    // A failure search returns once the act is queued. Let the runtime send it.
+    super::acts_rest(pool).await;
+    running.stop().await;
+    assert_eq!(finished.unwrap(), "started");
+    let decisions = bodies(pool, "search_decided").await;
+    assert_eq!(decisions.len(), 2, "{decisions:?}");
+    assert!(decisions.iter().all(|b| b["request"] == id));
+    let failure: i64 = sqlx::query_scalar("SELECT id FROM failed_releases WHERE act_id=$1")
+        .bind(grab)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(decisions[1]["failure"], failure);
+    let verdict: String = sqlx::query_scalar(
+        "SELECT verdict FROM native_search_offers WHERE tmdb_id=603 AND item_key='rel-1'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(verdict, "refused");
+    let grabs: Vec<(i64, String, Option<i64>)> =
+        sqlx::query_as("SELECT act_id, release_key, intent_id FROM native_grabs ORDER BY act_id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let replacement_act = decisions[1]["act"].as_i64().unwrap();
+    assert_eq!(
+        grabs,
+        [
+            (grab, "rel-1".into(), Some(id)),
+            (replacement_act, "rel-2".into(), Some(id))
+        ]
+    );
+    let sent = fx.recorded.calls_sent();
+    let links: Vec<_> = sent
+        .iter()
+        .filter(|c| c.method == Method::Post && c.url.ends_with("/api/v2/torrents/add"))
+        .map(|c| {
+            let singularr::core::outbound::Body::Multipart(parts) = &c.body else {
+                panic!("expected a multipart add");
+            };
+            let mut urls = parts.iter().filter(|part| part.name == "urls");
+            let link = urls.next().expect("missing release link");
+            assert!(urls.next().is_none(), "multiple release links");
+            std::str::from_utf8(&link.bytes).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        links,
+        [
+            "https://tracker.example/dl/rel-1",
+            "https://tracker.example/dl/rel-2"
+        ]
+    );
+    portal.close(fx.t).await;
+}
+
 /// The request keeps one id through its search, its grab, its import and the owner's Retry: the
 /// search's journal entry, the grab's record and the import's record name it, and a failed
 /// import retried is the same import of the same request.
