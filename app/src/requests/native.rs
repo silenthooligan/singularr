@@ -800,6 +800,27 @@ type PartRow = (
     Option<i64>,
 );
 
+/// A new search follows the same movie grab as [`part`]. Read the latest row even
+/// when its edition is empty, so an older cut never narrows an ordinary request.
+pub async fn movie_edition(
+    pool: &PgPool,
+    intent: i64,
+    library: &str,
+    tmdb: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT nullif(btrim(edition), '') FROM native_grabs
+         WHERE intent_id = $1 AND library_id = $2 AND kind = 'movie' AND tmdb_id = $3
+         ORDER BY act_id DESC LIMIT 1",
+    )
+    .bind(intent)
+    .bind(library)
+    .bind(tmdb)
+    .fetch_optional(pool)
+    .await
+    .map(Option::flatten)
+}
+
 /// One part of a request as it stands: listed by the media server; else what the newest grab of
 /// it and that grab's import say. A grab or an import that failed before `since` (the request's
 /// last search taken) is the past: the part waits for what that search does.

@@ -16,7 +16,7 @@ use singularr::api::native_requests;
 use singularr::face::session::{new_token, token_sha256};
 use singularr::requests::model::FaceMyRequest;
 use singularr::requests::rules::Rules;
-use singularr::requests::{intents, store as rs};
+use singularr::requests::{intents, native, store as rs};
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 use std::time::{Duration, Instant};
@@ -1136,7 +1136,180 @@ async fn search_again_on_a_failed_request_waits_for_its_own_search() {
     pass(&fx.st).await;
     assert_eq!(portal.both(&fx.app, &token, id).await, "approved");
     assert_eq!(failures(pool, id).await, 1);
-    assert_eq!(decided_for(pool, id).await.len(), 2);
+    let decisions = decided_for(pool, id).await;
+    assert_eq!(decisions.len(), 2);
+    assert_eq!(decisions[1]["edition"], Value::Null);
+    portal.close(fx.t).await;
+}
+
+/// A later grab of the same movie for another viewer cannot change the cut on Search again.
+#[tokio::test]
+async fn search_again_keeps_the_failed_requests_own_movie_edition() {
+    let Some(fx) = auto::setup("native_requests_again_cut").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 605, "Third Film");
+    let first = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let second = portal.viewer(pool, 5002, "Second Viewer", false).await;
+    let id = portal.ask(&fx.st, &first, "movie", 605, &[], None).await;
+    let other = portal.ask(&fx.st, &second, "movie", 605, &[], None).await;
+    // Two unrestricted searches can share one decision under either
+    // viewer. Establish the first viewer's own search before the second.
+    approve(&fx.app, id).await;
+    pass(&fx.st).await;
+    let first_search = decided_for(pool, id).await;
+    assert_eq!(first_search.len(), 1);
+    assert_eq!(first_search[0]["edition"], Value::Null);
+    approve(&fx.app, other).await;
+    pass(&fx.st).await;
+    let grab = grabbed_and_imported(pool, 605, id, "found").await;
+    let later = movie_import(
+        pool,
+        605,
+        other,
+        "found",
+        "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+    )
+    .await;
+    for (act_id, label) in [(grab, "Extended"), (later, "Theatrical")] {
+        sqlx::query("UPDATE native_grabs SET edition = $2 WHERE act_id = $1")
+            .bind(act_id)
+            .bind(label)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE native_imports SET state = 'failed', closed_at = now(), edition = $2,
+                     closed_why = 'The file could not be read' WHERE grab_act_id = $1",
+        )
+        .bind(act_id)
+        .bind(label)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &first, id).await, "failed");
+    // The only collected release is a different cut. It must not be sent.
+    auto::found(
+        &fx,
+        vec![auto::offer(
+            "another-cut",
+            "Third.Film.1999.Directors.Cut.1080p.WEB-DL.x265-GRP",
+            Some(605),
+            None,
+        )],
+    )
+    .await;
+    let (status, answer) = act(&fx.app, id, "search", None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    pass(&fx.st).await;
+    let decisions = decided_for(pool, id).await;
+    assert_eq!(decisions.len(), 2, "{decisions:?}");
+    assert_eq!(decisions[0]["edition"], Value::Null);
+    assert_eq!(decisions[1]["edition"], "Extended");
+    assert_eq!(decisions[1]["library"], "films");
+    assert_eq!(decisions[1]["candidates"], 0, "{decisions:?}");
+    assert!(decisions[1]["act"].is_null());
+    assert_eq!(
+        native::movie_edition(pool, other, "films", 605)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("Theatrical")
+    );
+    assert_eq!(
+        native::movie_edition(pool, id, "other", 605).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        native::movie_edition(pool, id, "films", 604).await.unwrap(),
+        None
+    );
+    // A newer unrestricted grab of this request supersedes the old edition.
+    movie_import(
+        pool,
+        605,
+        id,
+        "found",
+        "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+    )
+    .await;
+    assert_eq!(
+        native::movie_edition(pool, id, "films", 605).await.unwrap(),
+        None
+    );
+    portal.close(fx.t).await;
+}
+
+/// A replacement of the same edition carries the original request through the grab.
+#[tokio::test]
+async fn search_again_sends_only_the_matching_cut_for_the_same_request() {
+    let Some(fx) = auto::setup("native_requests_again_match").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+    approve(&fx.app, id).await;
+    pass(&fx.st).await;
+    let original = movie_import(
+        pool,
+        603,
+        id,
+        "found",
+        "E34FE1C06BBA254A9DC9F519B335AA7C1367A88C",
+    )
+    .await;
+    sqlx::query("UPDATE native_grabs SET edition = 'Extended' WHERE act_id = $1")
+        .bind(original)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE native_imports SET state = 'failed', closed_at = now(), edition = 'Extended',
+         closed_why = 'The file could not be read' WHERE grab_act_id = $1",
+    )
+    .bind(original)
+    .execute(pool)
+    .await
+    .unwrap();
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &token, id).await, "failed");
+    let matching = "Fixture.Film.1999.Extended.1080p.WEB-DL.x265-GRP";
+    auto::found(
+        &fx,
+        vec![
+            auto::offer("rel-2", WEB_DL, Some(603), None),
+            auto::offer("rel-1", matching, Some(603), None),
+        ],
+    )
+    .await;
+    let (status, answer) = act(&fx.app, id, "search", None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let running = acts_runtime(&fx.st);
+    pass(&fx.st).await;
+    super::acts_rest(pool).await;
+    running.stop().await;
+    let decisions = decided_for(pool, id).await;
+    assert_eq!(decisions.len(), 2, "{decisions:?}");
+    let retry = &decisions[1];
+    assert_eq!(retry["edition"], "Extended");
+    assert_eq!(retry["candidates"], 1, "{retry}");
+    assert_eq!(retry["release"], matching, "{retry}");
+    let grab = retry["act"].as_i64().unwrap();
+    assert_ne!(grab, original);
+    let record: (i64, String, String) =
+        sqlx::query_as("SELECT intent_id, edition, release FROM native_grabs WHERE act_id = $1")
+            .bind(grab)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(record, (id, "Extended".into(), matching.into()));
     portal.close(fx.t).await;
 }
 

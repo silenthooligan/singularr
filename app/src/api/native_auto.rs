@@ -1238,8 +1238,8 @@ pub(super) enum RequestSearch {
 /// wanted episodes of each of its seasons, in the request's library, from the collected releases,
 /// as `caller`, through the same decision, checks and grab as a press; every search and grab
 /// carries the request. One run for the whole request ([`begin_request`]), its parts one after
-/// another; waits for it to end. `None`: the caller has [`PER_CALLER`] runs going on, and the
-/// request asks again later.
+/// another and waits for it to end. On `None` the request asks again later because the
+/// caller is at [`PER_CALLER`] or the previous movie edition could not be read.
 pub(super) async fn for_request(
     s: &AppState,
     caller: &Caller,
@@ -1276,11 +1276,30 @@ pub(super) async fn for_request(
             problem.detail.unwrap_or(problem.title),
         ));
     }
+    let edition = if kind == TitleKind::Movie {
+        // Retry a failed read later. Never broaden it to a search for any edition.
+        crate::requests::native::movie_edition(&s.pool, request, &library.id, tmdb)
+            .await
+            .ok()?
+    } else {
+        None
+    };
+    let cut = if let Some(label) = edition.as_deref() {
+        let Ok((editions, _)) = crate::policy::load_editions(&s.config.editions_path) else {
+            return failed("The edition list could not be read");
+        };
+        let Some(key) = grabs::cut_of(&editions.list, Some(label)) else {
+            return failed("The requested movie edition could not be identified");
+        };
+        Some(key)
+    } else {
+        None
+    };
     let ask = Ask {
         kind,
         tmdb,
-        edition: None,
-        cut: None,
+        edition,
+        cut,
         source: "collected".to_string(),
         profile: lane.label.clone(),
         library,
