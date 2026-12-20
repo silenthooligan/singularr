@@ -78,25 +78,36 @@ fn state_badge(state: Option<&str>) -> String {
     }
 }
 
-fn document(title: &str, nav: &str, main: &str) -> String {
+fn document(title: &str, nav: &str, main: &str, signin: bool) -> String {
+    let (class, theme, picture, end_picture) = if signin {
+        (
+            r#" class="rq-signin""#,
+            r##"<meta name="theme-color" media="(min-width: 1024px) and (prefers-color-scheme: light)" content="#f3eee7">
+<meta name="theme-color" media="(min-width: 1024px)" content="#161311">"##,
+            r#"<picture><source media="(min-width: 1024px) and (prefers-color-scheme: light)" srcset="/brand/requests-light.svg">"#,
+            "</picture>",
+        )
+    } else {
+        ("", "", "", "")
+    };
     format!(
         r##"<!doctype html>
-<html lang="en">
+<html lang="en"{class}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
 <title>{} · Singularr Requests</title>
-<meta name="theme-color" content="#0e0d15">
+{theme}<meta name="theme-color" content="#0e0d15">
 <link rel="icon" href="/brand/favicon.ico" sizes="48x48">
 <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="stylesheet" href="/assets/requests.css?v=seerr-18a90b4">
+<link rel="stylesheet" href="/assets/requests.css?v=signin-280">
 </head>
 <body>
-<header class="rq-top"><a class="rq-brand" href="/"><img src="/brand/requests-dark.svg" alt="Singularr Requests" width="1232" height="178"></a>{nav}</header>
+<header class="rq-top"><a class="rq-brand" href="/">{picture}<img src="/brand/requests-dark.svg" alt="Singularr Requests" width="1232" height="178">{end_picture}</a>{nav}</header>
 <main class="rq-main" id="main">
 {main}
 </main>
@@ -127,12 +138,16 @@ pub fn page(shell: &Shell<'_>, title: &str, main: &str) -> String {
         link(Here::Search, "/search", "Search"),
         link(Here::MyRequests, "/requests", "My requests"),
     );
-    document(title, &nav, main)
+    document(title, &nav, main, false)
 }
 
 /// A page for a person who is not signed in.
 pub fn public_page(title: &str, main: &str) -> String {
-    document(title, "", main)
+    document(title, "", main, false)
+}
+
+fn signin_page(title: &str, main: &str) -> String {
+    document(title, "", main, true)
 }
 
 /// The sign-in page.
@@ -140,7 +155,7 @@ pub fn signin(message: Option<&str>) -> String {
     let note = message
         .map(|m| format!(r#"<p class="rq-error" role="alert">{}</p>"#, esc(m)))
         .unwrap_or_default();
-    public_page(
+    signin_page(
         "Sign in",
         &format!(
             r#"<h1>Sign in</h1>
@@ -154,7 +169,7 @@ pub fn signin(message: Option<&str>) -> String {
 
 /// Plex has verified this person. The owner can use their numeric account ID to admit them.
 pub fn admission_required(plex_account_id: i64) -> String {
-    public_page(
+    signin_page(
         "Viewer access needed",
         &format!(
             r#"<h1>Viewer access needed</h1>
@@ -209,7 +224,7 @@ pub fn requested(items: &[FaceMyRequest]) -> Option<String> {
 
 /// While Plex has not confirmed the sign-in yet: the page asks again by itself.
 pub fn waiting() -> String {
-    public_page(
+    signin_page(
         "Waiting for Plex",
         r#"<h1>Waiting for Plex</h1>
 <p>Confirm the sign-in in the Plex window. This page checks again every few seconds.</p>
@@ -1143,6 +1158,37 @@ mod tests {
         assert!(STYLESHEET.contains("--mq-accent: #bba4fd"));
         assert!(STYLESHEET.contains(".rq-grid"));
         assert!(waiting().contains(r#"http-equiv="refresh""#));
+    }
+
+    #[test]
+    fn desktop_signin_theme_is_scoped_to_plex_entry_pages() {
+        for page in [
+            signin(None),
+            signin(Some("Something <unexpected>")),
+            signin_shared("https://example.org"),
+            waiting(),
+            admission_required(101),
+        ] {
+            assert!(page.contains(r#"<html lang="en" class="rq-signin">"#));
+            assert!(page.contains("/brand/requests-light.svg"));
+            assert!(!page.contains("<unexpected>"));
+        }
+        assert!(!public_page("Notice", "Message").contains("rq-signin"));
+    }
+
+    /// Render public fixture pages for tools/test_requests_signin.py.
+    #[test]
+    #[ignore = "desktop browser fixtures"]
+    fn desktop_signin_examples() {
+        let pages = [
+            signin(None),
+            signin(Some("Plex unavailable. Try again in a moment.")),
+            waiting(),
+            admission_required(123456789),
+        ];
+        for page in pages {
+            println!("DESKTOP_SIGNIN {}", serde_json::to_string(&page).unwrap());
+        }
     }
 
     fn a_title(kind: crate::catalog::model::TitleKind) -> TmdbTitle {

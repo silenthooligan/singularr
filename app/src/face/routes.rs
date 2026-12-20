@@ -1125,6 +1125,10 @@ pub fn brand_file(name: &str) -> Option<(&'static [u8], &'static str)> {
             include_bytes!("../../../web/brand/publisher-marks.svg").as_slice(),
             "image/svg+xml",
         ),
+        "requests-light.svg" => (
+            include_bytes!("../../../web/brand/requests-light.svg").as_slice(),
+            "image/svg+xml",
+        ),
         "requests-dark.svg" => (
             include_bytes!("../../../web/brand/requests-dark.svg").as_slice(),
             "image/svg+xml",
@@ -2384,6 +2388,7 @@ connection: close
         let app = app();
         for (path, kind) in [
             ("/brand/requests-dark.svg", "image/svg+xml"),
+            ("/brand/requests-light.svg", "image/svg+xml"),
             ("/brand/publisher-marks.svg", "image/svg+xml"),
             ("/brand/favicon.ico", "image/x-icon"),
             ("/brand/favicon.svg", "image/svg+xml"),
