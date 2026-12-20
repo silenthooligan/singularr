@@ -70,10 +70,13 @@
       <summary>Processing preview <span class="muted">${MQ.plural(flows.length, 'flow')}</span></summary>
       <div class="mq-panel">
         ${flows.map(flow => html`<div class="mq-list-row">
-          <div><b>${flow.name}</b><small>${output(flow)}</small></div>
+          <div><b>${flow.name}</b><small>${output(flow)}</small>
+            ${flow.outcome === 'match' && ['folder', 'in_place'].includes(flow.output) && flow.key ? html`
+              <div class="lv-destination"><button type="button" class="mq-btn mq-btn--sm" data-placement="${flow.key}" data-output="${flow.output}" data-version="${flow.version ?? ''}" data-recycles="${!!flow.recycles}">Check destination</button><small role="status"></small></div>` : ''}
+          </div>
           <span class="muted">${verdict(flow)}</span>
         </div>`)}
-        <p class="mq-panel-foot">Default settings. Worker and destination unchecked.</p>
+        <p class="mq-panel-foot">Default settings. A destination check starts no job.</p>
       </div>
     </details>`;
   }
@@ -113,6 +116,55 @@
       onClose: () => { controller.abort(); if (MQ.hash.get('rec') === r.id) MQ.hash.set({ rec: null }); MQ.table.unmark(); },
     });
     const read = $('[data-read-details]', d.el);
+    const clearDetails = code => {
+      $('[data-recording-flows]', d.el).replaceChildren();
+      $('[data-recording-details]', d.el).innerHTML = String(details(r));
+      $('[data-read-status]', d.el).textContent = code === 404 ? 'Recording changed or unavailable. Scan the library again.'
+        : code === 400 ? 'No readable video track was found.' : 'Could not read media details. Try again.';
+    };
+    $('[data-recording-flows]', d.el)?.addEventListener('click', async event => {
+      const button = event.target.closest('[data-placement]');
+      if (!button || button.hasAttribute('aria-disabled')) return;
+      button.setAttribute('aria-disabled', 'true');
+      const key = button.dataset.placement;
+      const status = button.nextElementSibling;
+      status.textContent = 'Checking destination…';
+      const url = '/home-movies/' + encodeURIComponent(r.tape) + '/facts?checkFlow=' + encodeURIComponent(key);
+      const result = await MQ.send('GET', url, undefined, controller.signal, { cache: 'no-store' });
+      if (controller.signal.aborted || !button.isConnected || MQ.hash.get('rec') !== r.id) return;
+      button.removeAttribute('aria-disabled');
+      if (!result.ok) {
+        if (result.status === 404 || result.status === 400) {
+          const restore = $('[data-recording-flows]', d.el).contains(document.activeElement);
+          clearDetails(result.status);
+          if (restore) read?.focus();
+        } else {
+          status.textContent = 'Could not check the destination. Try again.';
+        }
+        return;
+      }
+      const flows = result.data?.flows;
+      const match = Array.isArray(flows) && flows.find(flow => flow.key === key && flow.outcome === 'match'
+        && String(flow.version ?? '') === button.dataset.version && flow.output === button.dataset.output && String(!!flow.recycles) === button.dataset.recycles);
+      if (!match?.placement) {
+        status.textContent = 'Read media details again to refresh the preview.';
+        return;
+      }
+      status.textContent = ({
+        paths_checked: 'The placement worker can reach the source, queue and destination.',
+        already_staged: 'A run already holds this file.',
+        no_worker: 'The processing worker is no longer configured.',
+        placement_worker: 'Connect the placement worker and try again.',
+        no_root: 'No applied queue on this storage.',
+        flow_needs_update: 'Check the Verify step and reapply this flow.',
+        not_applied: 'Apply the flow with the current queue and cache.',
+        not_recorded: 'Save the flow first.',
+        flow_changed: 'The flow changed. Read media details again.',
+        flow_refused: 'The worker cannot use this flow.',
+        destination_conflict: 'Choose a separate output folder.',
+        paths_unavailable: 'Check the library mounts, queue and destination folder.',
+      })[match.placement] || 'Could not check this flow. Try again.';
+    });
     read?.addEventListener('click', async () => {
       if (read.hasAttribute('aria-disabled')) return;
       read.setAttribute('aria-disabled', 'true');
@@ -128,9 +180,7 @@
         preview.innerHTML = String(flowPreview(result.data.flows));
         status.textContent = 'Media details updated.';
       } else {
-        $('[data-recording-details]', d.el).innerHTML = String(details(r));
-        status.textContent = result.status === 404 ? 'Recording changed or unavailable. Scan the library again.'
-          : result.status === 400 ? 'No readable video track was found.' : 'Could not read media details. Try again.';
+        clearDetails(result.status);
       }
     });
     const form = $('#lv-form', d.el);

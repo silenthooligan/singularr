@@ -779,6 +779,12 @@ fn state_for_sources(
         config.arrs.push(arr);
     }
     config.movie_folders.roots.extend(movies);
+    config.videos.root = Path::new(flows)
+        .parent()
+        .unwrap()
+        .join("other")
+        .to_string_lossy()
+        .into_owned();
     config.placement_socket = worker.then(|| {
         Path::new(flows)
             .parent()
@@ -2463,6 +2469,182 @@ impl Ruled {
         self.acts.stop().await;
         self.t.drop_db().await;
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_recording_checks_only_the_chosen_output_on_the_placement_worker() {
+    use chrono::{DateTime, SubsecRound, Utc};
+    let Some(t) = TestDb::new("recording_placement").await else {
+        return;
+    };
+    let place = Place::with_storage("recording_placement", true);
+    let library = place.at("other/movies");
+    let source = place.at("other/movies/Visit.mkv");
+    if !make_movie(&source) {
+        t.drop_db().await;
+        return;
+    }
+    let original = std::fs::read(&source).unwrap();
+    write_flows(&place);
+    let other_queue = place.at("other/queue");
+    let cache = place.at("other/cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let controller = place.at("flows/_controller.toml");
+    let base = std::fs::read_to_string(&controller).unwrap();
+    std::fs::write(
+        &controller,
+        format!(
+            r#"{base}
+[[root]]
+id = "second"
+path = "{other_queue}"
+cache = "{cache}"
+"#
+        ),
+    )
+    .unwrap();
+    let export = place.at("other/movies/export");
+    std::fs::create_dir_all(&export).unwrap();
+    let flows = place.at("flows");
+    let library_id: String = sqlx::query_scalar(
+        "INSERT INTO defined_libraries (creation_key,definition) VALUES ('test:video:trip',$1) RETURNING id")
+        .bind(json!({"kind":"video","choices":{"displayName":"Trips","mode":"catalog","manager":null,"profile":null,"visible":true},
+             "destinations":[{"root":library,"relative":""}]}))
+        .fetch_one(&t.pool).await.unwrap();
+    let meta = std::fs::metadata(&source).unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO home_movies (library_id,root,path,size_bytes,modified_at,read_title)
+        VALUES ($1,$2,'Visit.mkv',$3,$4,'Visit') RETURNING id",
+    )
+    .bind(&library_id)
+    .bind(&library)
+    .bind(meta.len() as i64)
+    .bind(DateTime::<Utc>::from(meta.modified().unwrap()).trunc_subsecs(6))
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let fake = Arc::new(FakeTdarr::default());
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &flows);
+    let app = routes::router(st.clone());
+    st.engines
+        .access
+        .set(&st.pool, &journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let acts = acts_runtime(&st);
+    for (key, dest, expected) in [
+        (
+            "convert-hevc",
+            "to = \"in_place\"".to_owned(),
+            "paths_checked",
+        ),
+        (
+            "copy-visit",
+            format!(
+                r#"to = "folder"
+folder = "{export}""#
+            ),
+            "paths_checked",
+        ),
+        (
+            "move-visit",
+            format!(
+                r#"to = "folder"
+folder = "{export}"
+remove_source = true"#
+            ),
+            "paths_checked",
+        ),
+        (
+            "same-folder",
+            format!(
+                r#"to = "folder"
+folder = "{library}""#
+            ),
+            "destination_conflict",
+        ),
+        (
+            "no-export",
+            format!(
+                r#"to = "folder"
+folder = "{export}/missing""#
+            ),
+            "paths_unavailable",
+        ),
+    ] {
+        let (before, _) = FLOW.split_once("[output]").unwrap();
+        let text = format!("{before}[output]\n{dest}\n").replace("convert-hevc", key);
+        std::fs::write(place.at(&format!("flows/{key}.toml")), text).unwrap();
+        flows::record_pinned(&t.pool, &journal, &flows::read_folder(&flows))
+            .await
+            .unwrap();
+        let apply = format!("/api/v1/processing/flows/{key}/apply");
+        let (status, res) = call(&app, "POST", &apply, Some(json!({}))).await;
+        assert!(status.is_success(), "{res}");
+        let url = format!("/api/v1/home-movies/{id}/facts?checkFlow={key}");
+        let (status, view) = call(&app, "GET", &url, None).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        let rows = view["flows"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["key"] == key).unwrap();
+        assert_eq!(row["placement"], expected, "{view}");
+        assert!(!view.to_string().contains(&library));
+        assert!(
+            rows.iter()
+                .filter(|r| r["key"] != key)
+                .all(|r| r.get("placement").is_none())
+        );
+    }
+    // Move a reachable root, then only its cache. Its id, the chosen
+    // recording and the saved flow version stay the same in both cases.
+    let key = "copy-visit";
+    let url = format!("/api/v1/home-movies/{id}/facts?checkFlow={key}");
+    let moved = place.at("other/queue/new");
+    let scratch = place.at("other/cache/new");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    for (from, to) in [(&other_queue, &moved), (&cache, &scratch)] {
+        let prior = std::fs::read_to_string(&controller).unwrap();
+        assert!(prior.contains(from));
+        std::fs::write(&controller, prior.replace(from, to)).unwrap();
+        for reapplied in [false, true] {
+            if reapplied {
+                let apply = format!("/api/v1/processing/flows/{key}/apply");
+                let (status, result) = call(&app, "POST", &apply, Some(json!({}))).await;
+                assert!(status.is_success(), "{result}");
+            }
+            let (status, view) = call(&app, "GET", &url, None).await;
+            assert_eq!(status, StatusCode::OK, "{view}");
+            let row = view["flows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["key"] == key)
+                .unwrap();
+            assert_eq!(
+                row["placement"],
+                if reapplied {
+                    "paths_checked"
+                } else {
+                    "not_applied"
+                },
+                "{row}"
+            );
+        }
+    }
+    assert!(std::fs::read_dir(&export).unwrap().next().is_none());
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM processing_runs")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    acts.stop().await;
+    t.drop_db().await;
 }
 
 fn rule_body(name: &str, enabled: bool, when: &str, libraries: &[&str]) -> Value {

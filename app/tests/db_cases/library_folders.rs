@@ -956,6 +956,12 @@ async fn an_edit_of_a_folder_library_is_checked_and_keeps_its_albums() {
     assert_eq!(status, StatusCode::CREATED, "{concerts}");
     let concerts = concerts["id"].as_str().unwrap().to_string();
     let jobs = start_jobs(&st).await;
+    // Finish indexing the three recordings before marking the journal
+    // for the library edit and album removals. A queued video scan can
+    // otherwise add its first tape events between either mark and read.
+    let (status, report) = post(&app, "/api/v1/home-movies/scan").await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(ids(&t.pool, "SELECT id FROM home_movies").await.len(), 3);
     let (status, report) = post(&app, "/api/v1/music/scan").await;
     assert_eq!(status, StatusCode::OK, "{report}");
     let albums = ids(&t.pool, "SELECT id FROM music_albums ORDER BY id").await;
@@ -2111,6 +2117,38 @@ to = "check_only"
         assert_eq!(plan["recycles"], recycles);
     }
     assert!(!result.to_string().contains("/media/export"));
+    assert!(plans.iter().all(|row| row.get("placement").is_none()));
+    let check = format!("{uri}?checkFlow=deliver");
+    let (status, _, checked) = call(&app, "GET", &check, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert!(!checked.to_string().contains("/media/export"));
+    assert!(!checked.to_string().contains(&root.root()));
+    for row in checked["flows"].as_array().unwrap() {
+        if row["key"] == "deliver" {
+            assert_eq!(row["placement"], "flow_needs_update", "{row}");
+        } else {
+            assert!(row.get("placement").is_none(), "{row}");
+        }
+    }
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &check,
+            &[("authorization", key.as_str())],
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM processing_runs")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap(),
+        0
+    );
     for name in ["Check matching", "Check folder"] {
         let plan = plans.iter().find(|p| p["name"] == name).unwrap();
         assert_eq!(plan["output"], "check_only");

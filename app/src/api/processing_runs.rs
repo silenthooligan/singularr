@@ -365,19 +365,116 @@ async fn installed(state: &AppState) -> AppResult<Installed> {
     })
 }
 
-/// Preview only the file conditions and default choices. Do not read from
-/// managers or workers, stage a run or expose queue and destination paths.
+/// Test a current recording against the selected applied worker without
+/// creating a run. Return only a public reason, never a mount or worker path.
+async fn recording_placement(
+    state: &AppState,
+    current: &Installed,
+    saved: &flows::InForce,
+    facts: &Facts,
+    path: &str,
+) -> AppResult<&'static str> {
+    let flow = &saved.flow;
+    let Ok(mut plan) = flow_run::plan(flow, facts, &Chosen::default()) else {
+        return Ok("flow_refused");
+    };
+    if runs::placement_plan_issue(&plan).is_some() {
+        return Ok("flow_needs_update");
+    }
+    if saved.version.is_none() {
+        return Ok("not_recorded");
+    }
+    let Some(applied) = store::last_apply(&state.pool, &flow.key).await? else {
+        return Ok("not_applied");
+    };
+    let service = &applied.integration;
+    if state.engines.processor(service).is_none() {
+        return Ok("no_worker");
+    }
+    let at = standing(state, service, flow, path, current).await?;
+    if at
+        .apply
+        .as_ref()
+        .is_some_and(|a| Documents::of_apply(a).native())
+    {
+        flow_run::hold_native(&mut plan, facts);
+    }
+    if plan.outcome != flow_run::RUN {
+        return Ok("flow_refused");
+    }
+    if let Some((code, _)) = unready(&plan, saved.version, &at, true) {
+        return Ok(code);
+    }
+    let Some(root) = at.root else {
+        return Ok("no_root");
+    };
+    // A destination preview must not ask unrelated bridges about a recording.
+    if !store::open_of_any_source(&state.pool, path)
+        .await?
+        .is_empty()
+    {
+        return Ok("already_staged");
+    }
+    if state.engines.placement_socket.is_none() {
+        return Ok("placement_worker");
+    }
+    let folder = plan.output.folder.as_deref();
+    if let Some(folder) = folder
+        && (Path::new(path).parent() == Some(Path::new(folder))
+            || folder.split('/').any(|part| matches!(part, "." | "..")))
+    {
+        return Ok("destination_conflict");
+    }
+    #[cfg(target_os = "linux")]
+    match check_placement_paths(state, path, &root, folder).await {
+        Ok(()) => {
+            // The flow, worker or queue may have changed during the path check.
+            let latest = installed(state).await?;
+            let Some(now) = latest.flows.iter().find(|entry| entry.flow.key == flow.key) else {
+                return Ok("flow_changed");
+            };
+            if latest.source_unread || now.version != saved.version {
+                return Ok("flow_changed");
+            }
+            let after = standing(state, service, &now.flow, path, &latest).await?;
+            if after.apply.as_ref().map(|a| a.id) != Some(applied.id)
+                || after.root.as_ref() != Some(&root)
+                || unready(&plan, now.version, &after, true).is_some()
+            {
+                return Ok("flow_changed");
+            }
+            if !store::open_of_any_source(&state.pool, path)
+                .await?
+                .is_empty()
+            {
+                return Ok("already_staged");
+            }
+            Ok("paths_checked")
+        }
+        Err((_, StatusCode::SERVICE_UNAVAILABLE, _)) => Ok("placement_worker"),
+        Err(_) => Ok("paths_unavailable"),
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        Ok("placement_worker")
+    }
+}
+
+/// Preview default choices. Check paths only on explicit owner request.
+/// Never stage a run or expose queue and destination paths.
 pub(super) async fn recording_flows(
     state: &AppState,
     facts: &Facts,
+    check: Option<(&str, &str)>,
 ) -> Option<Vec<crate::homemovies::facts::RecordingFlow>> {
     let current = installed(state).await.ok()?;
     if current.source_unread {
         return None;
     }
     let mut previews = Vec::new();
-    for saved in current.flows {
-        let flow = saved.flow;
+    for saved in &current.flows {
+        let flow = &saved.flow;
         if flow.managers.as_ref().is_some_and(|ids| !ids.is_empty())
             || (!flow.applies.is_empty() && flow.applies.matches(&facts.file_facts()).is_none())
         {
@@ -390,16 +487,35 @@ pub(super) async fn recording_flows(
         let outcome = if output == singularr_core::flow::To::Manager {
             "manager_required"
         } else {
-            match flow_run::plan(&flow, facts, &Chosen::default()) {
+            match flow_run::plan(flow, facts, &Chosen::default()) {
                 Ok(plan) if plan.outcome == flow_run::RUN => "match",
                 Ok(plan) if plan.outcome == flow_run::SKIP => "skip",
                 Ok(_) => "stop",
                 Err(_) => "invalid",
             }
         };
+        let placement = match check {
+            Some((key, path))
+                if key == flow.key
+                    && outcome == "match"
+                    && matches!(
+                        output,
+                        singularr_core::flow::To::InPlace | singularr_core::flow::To::Folder
+                    ) =>
+            {
+                Some(
+                    recording_placement(state, &current, saved, facts, path)
+                        .await
+                        .unwrap_or("unavailable"),
+                )
+            }
+            _ => None,
+        };
         previews.push(crate::homemovies::facts::RecordingFlow {
-            key: flow.key,
-            name: flow.name,
+            key: flow.key.clone(),
+            name: flow.name.clone(),
+            version: saved.version,
+            placement,
             output: output.id(),
             recycles,
             outcome,
@@ -460,11 +576,20 @@ async fn standing(
         runs::same_dataset(Path::new(path), Path::new(&r.path))
     })
     .cloned();
-    let applied_roots = apply
-        .as_ref()
-        .map(|a| Documents::of_apply(a).roots())
-        .unwrap_or_default();
-    let root_applied = matches!(&root, Some(r) if applied_roots.contains(&r.id));
+    // A root keeps its id when its queue or cache moves. Every variant
+    // at that root must still name the paths written by the compiler.
+    let mut root_applied = false;
+    let mut paths_match = true;
+    if let (Some(root), Some(saved)) = (&root, &apply) {
+        let folder = format!("{}/{}", root.path.trim_end_matches('/'), flow.key);
+        for (id, document) in Documents::of_apply(saved).libraries {
+            if id == root.id {
+                root_applied = true;
+                paths_match &= document["folder"] == folder && document["cache"] == root.cache;
+            }
+        }
+    }
+    let applied = applied && paths_match;
     Ok(Standing {
         toolkit: at.toolkit,
         runner: at.runner,

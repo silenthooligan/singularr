@@ -197,15 +197,33 @@ async fn home_movie(State(state): State<AppState>, ApiPath(id): ApiPath<i64>) ->
     Ok(Json(homemovies::get(&state.pool, id).await?))
 }
 
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct RecordingQuery {
+    /// Check the placement paths of this matching flow using default options.
+    #[serde(rename = "checkFlow")]
+    check_flow: Option<String>,
+}
+
 /// Read the current file's media tracks for the owner, without changing the recording.
-#[utoipa::path(get, path = "/api/v1/home-movies/{id}/facts", tag = "home_movies", params(("id" = i64, Path, description = "Recording id")),
+#[utoipa::path(get, path = "/api/v1/home-movies/{id}/facts", tag = "home_movies", params(("id" = i64, Path, description = "Recording id"), RecordingQuery),
     responses((status = 200, body = VideoFacts), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc)))]
 async fn video_facts(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<i64>,
+    ApiQuery(q): ApiQuery<RecordingQuery>,
 ) -> ApiResult<VideoFacts> {
-    let (mut details, input) = facts::facts(&state.pool, &state.config, id).await?;
-    details.flows = super::processing_runs::recording_flows(&state, &input).await;
+    let (mut details, input, source) = facts::facts(&state.pool, &state.config, id).await?;
+    let path = source.path();
+    details.flows = super::processing_runs::recording_flows(
+        &state,
+        &input,
+        q.check_flow.as_deref().zip(path.to_str()),
+    )
+    .await;
+    if q.check_flow.is_some() {
+        source.recheck(&state.pool, &state.config, id).await?;
+    }
     Ok(Json(details))
 }
 

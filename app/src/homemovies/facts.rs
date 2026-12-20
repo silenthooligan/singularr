@@ -31,6 +31,12 @@ pub struct RecordingFlow {
     pub output: &'static str,
     pub recycles: bool,
     pub outcome: &'static str,
+    /// Version of the flow evaluated for this preview.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<i32>,
+    /// Only for an explicitly selected matching flow. No run is started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<&'static str>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -77,6 +83,40 @@ async fn source(pool: &PgPool, config: &Config, id: i64) -> AppResult<Source> {
     })
 }
 
+pub(crate) struct CheckedSource {
+    indexed: Source,
+    file: File,
+}
+
+impl CheckedSource {
+    pub(crate) fn path(&self) -> PathBuf {
+        self.indexed.mount.join(&self.indexed.relative)
+    }
+
+    pub(crate) async fn recheck(&self, pool: &PgPool, config: &Config, id: i64) -> AppResult<()> {
+        if self.indexed != source(pool, config, id).await? {
+            return Err(unavailable());
+        }
+        let current = self.indexed.open().await?;
+        #[cfg(not(unix))]
+        let _ = &self.file;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |f: &File| {
+                f.metadata()
+                    .map(|m| (m.dev(), m.ino()))
+                    .map_err(|_| unavailable())
+            };
+            if identity(&self.file)? != identity(&current)? {
+                return Err(unavailable());
+            }
+        }
+        drop(current);
+        Ok(())
+    }
+}
+
 impl Source {
     async fn open(&self) -> AppResult<File> {
         let source = self.clone();
@@ -101,29 +141,15 @@ pub(crate) async fn facts(
     pool: &PgPool,
     config: &Config,
     id: i64,
-) -> AppResult<(VideoFacts, singularr_core::flow::run::Facts)> {
+) -> AppResult<(VideoFacts, singularr_core::flow::run::Facts, CheckedSource)> {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let _slot = SLOTS.acquire().await.map_err(|_| unavailable())?;
     let indexed = source(pool, config, id).await?;
     let file = indexed.open().await?;
     let probe = crate::import::examine::probe(&file, &indexed.mount.join(&indexed.relative)).await;
-    if indexed != source(pool, config, id).await? {
-        return Err(unavailable());
-    }
-    let current = indexed.open().await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let identity = |f: &File| {
-            f.metadata()
-                .map(|m| (m.dev(), m.ino()))
-                .map_err(|_| unavailable())
-        };
-        if identity(&file)? != identity(&current)? {
-            return Err(unavailable());
-        }
-    }
-    drop(current);
+    let checked = CheckedSource { indexed, file };
+    checked.recheck(pool, config, id).await?;
+    let indexed = &checked.indexed;
     let unreadable = || AppError::bad_request("No readable video track was found.");
     let probe = probe.map_err(|_| unreadable())?;
     let video = probe.primary_video().ok_or_else(unreadable)?;
@@ -144,7 +170,7 @@ pub(crate) async fn facts(
     let mut input = singularr_core::flow::run::Facts {
         name: name.to_owned(),
         release: singularr_core::release::parse(name),
-        library: Some(indexed.library),
+        library: Some(indexed.library.clone()),
         container: path
             .extension()
             .and_then(|s| s.to_str())
@@ -169,5 +195,5 @@ pub(crate) async fn facts(
         subtitle_tracks: tracks("subtitle"),
         flows: None,
     };
-    Ok((details, input))
+    Ok((details, input, checked))
 }

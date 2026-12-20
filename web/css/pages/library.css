@@ -22,6 +22,14 @@
   .lv-cell { display: flex; align-items: center; gap: 12px; min-inline-size: 0; }
   .lv-cell img, .lv-cell .mq-noart { inline-size: 64px; aspect-ratio: 16 / 9; block-size: auto; border-radius: 3px; object-fit: cover; flex: none; background: var(--raised); }
   .lv-cell > span { display: grid; min-inline-size: 0; }
+  .lv-flows .lv-destination {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    margin-block-start: 6px;
+  }
+  .lv-flows .lv-destination small:empty { display: none; }
   .lv-flows > summary { cursor: pointer; inline-size: fit-content; font-weight: 550; padding-block: 5px; }
   .lv-flows > summary span { margin-inline-start: 6px; font-size: var(--fs-sm); font-weight: 400; }
   .lv-flows > .mq-panel { margin-block-start: 6px; }

@@ -2998,6 +2998,15 @@
               "type": "integer",
               "format": "int64"
             }
+          },
+          {
+            "name": "checkFlow",
+            "in": "query",
+            "description": "Check the placement paths of this matching flow using default options.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -37640,8 +37649,23 @@
           "output": {
             "type": "string"
           },
+          "placement": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only for an explicitly selected matching flow. No run is started."
+          },
           "recycles": {
             "type": "boolean"
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Version of the flow evaluated for this preview."
           }
         }
       },
