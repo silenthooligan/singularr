@@ -204,7 +204,9 @@ async fn video_facts(
     State(state): State<AppState>,
     ApiPath(id): ApiPath<i64>,
 ) -> ApiResult<VideoFacts> {
-    Ok(Json(facts::facts(&state.pool, &state.config, id).await?))
+    let (mut details, input) = facts::facts(&state.pool, &state.config, id).await?;
+    details.flows = super::processing_runs::recording_flows(&state, &input).await;
+    Ok(Json(details))
 }
 
 /// Annotate a tape: title, years, uncertain, chapters, people, places, private, notes. A

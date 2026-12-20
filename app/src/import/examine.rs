@@ -518,12 +518,18 @@ fn language(tag: &str) -> Option<String> {
 
 /// What a probe says of a video: none without a video stream or a running time.
 pub fn summarize(p: &Probe) -> Option<Probed> {
+    stream_facts(p).filter(|summary| summary.seconds.is_some())
+}
+
+/// A recording can supply stream conditions even when its running time
+/// is missing. Import decisions still require a duration through summarize.
+pub(crate) fn stream_facts(p: &Probe) -> Option<Probed> {
     let video = p.primary_video()?;
     let seconds = p
         .format
         .seconds()
         .or_else(|| video.duration.as_deref().and_then(|d| d.parse().ok()))
-        .filter(|s: &f64| s.is_finite() && *s > 0.0)?;
+        .filter(|s: &f64| s.is_finite() && *s > 0.0);
     let mut range: Vec<&str> = Vec::new();
     if video
         .side_data_list
@@ -558,7 +564,7 @@ pub fn summarize(p: &Probe) -> Option<Probed> {
     }
     let codec = video.codec_name.as_deref().map(codec_word);
     Some(Probed {
-        seconds: Some(seconds),
+        seconds,
         width: video.width,
         height: video.height,
         dynamic_range: codec.as_ref().map(|_| range.join(" ")),
@@ -604,6 +610,26 @@ impl Probed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_without_duration_has_stream_facts_but_cannot_pass_import() {
+        use singularr_core::release::{AudioCodec, HdrFormat, Resolution};
+        let probe: Probe = serde_json::from_value(serde_json::json!({
+            "format": {"format_name":"matroska"},
+            "streams": [
+                {"index":0,"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
+                 "color_transfer":"smpte2084"},
+                {"index":1,"codec_type":"audio","codec_name":"aac","channels":6}
+            ]
+        }))
+        .unwrap();
+        assert!(summarize(&probe).is_none());
+        let info = stream_facts(&probe).unwrap().media();
+        assert_eq!(info.resolution, Some(Resolution::R1080));
+        assert_eq!(info.hdr, Some(vec![HdrFormat::Hdr10]));
+        assert_eq!(info.audio_codec, Some(AudioCodec::Aac));
+        assert_eq!(info.audio_channels.as_deref(), Some("5.1"));
+    }
 
     #[test]
     fn each_file_of_a_download_has_its_kind() {

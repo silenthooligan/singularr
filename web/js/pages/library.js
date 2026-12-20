@@ -49,6 +49,35 @@
     ]);
   }
 
+  function flowPreview(flows) {
+    if (flows === undefined) return '';
+    if (!Array.isArray(flows)) return html`<p class="muted mt-3">Couldn't load flows. Read media details again.</p>`;
+    if (!flows.length) return html`<p class="muted mt-3">No matching flows</p>`;
+    const output = flow => {
+      if (flow.output === 'manager') return 'No manager for this recording';
+      if (flow.output === 'in_place') return 'Replace in place and recycle original';
+      if (flow.output === 'folder') return flow.recycles ? 'Move to folder and recycle original' : 'Copy to folder';
+      return flow.output === 'check_only' ? 'Check only' : 'Unknown destination';
+    };
+    const verdict = flow => {
+      if (flow.outcome === 'match') return 'Matches';
+      if (flow.outcome === 'skip') return 'Would skip';
+      if (flow.outcome === 'stop') return 'Would stop';
+      if (flow.outcome === 'manager_required') return 'Refused';
+      return 'Review flow';
+    };
+    return html`<details class="lv-flows mt-3">
+      <summary>Processing preview <span class="muted">${MQ.plural(flows.length, 'flow')}</span></summary>
+      <div class="mq-panel">
+        ${flows.map(flow => html`<div class="mq-list-row">
+          <div><b>${flow.name}</b><small>${output(flow)}</small></div>
+          <span class="muted">${verdict(flow)}</span>
+        </div>`)}
+        <p class="mq-panel-foot">Default settings. Worker and destination unchecked.</p>
+      </div>
+    </details>`;
+  }
+
   async function open(r) {
     await withNotes(r);
     const canRead = MQ.live && MQ.caller?.kind === 'owner' && Number.isSafeInteger(r.tape) && r.tape > 0 && r.id === 'tape-' + r.tape;
@@ -70,7 +99,7 @@
         ${canRead ? html`<div class="mq-row mt-3">
           <button type="button" class="mq-btn mq-btn--sm" data-read-details>Read media details</button>
           <span class="muted" role="status" data-read-status></span>
-        </div>` : ''}
+        </div><div data-recording-flows></div>` : ''}
         <h4>Edit</h4>
         <form class="lv-form" id="lv-form" autocomplete="off">
           <div class="mq-field lv-wide"><label for="lv-title">Title</label><input class="mq-input" id="lv-title" value="${r.title}"></div>
@@ -88,12 +117,15 @@
       if (read.hasAttribute('aria-disabled')) return;
       read.setAttribute('aria-disabled', 'true');
       const status = $('[data-read-status]', d.el);
+      const preview = $('[data-recording-flows]', d.el);
+      preview.replaceChildren();
       status.textContent = 'Reading media details…';
       const result = await MQ.send('GET', '/home-movies/' + encodeURIComponent(r.tape) + '/facts', undefined, controller.signal, { cache: 'no-store' });
       if (controller.signal.aborted || !read.isConnected || MQ.hash.get('rec') !== r.id) return;
       read.removeAttribute('aria-disabled');
       if (result.ok && result.data) {
         $('[data-recording-details]', d.el).innerHTML = String(details(r, result.data));
+        preview.innerHTML = String(flowPreview(result.data.flows));
         status.textContent = 'Media details updated.';
       } else {
         $('[data-recording-details]', d.el).innerHTML = String(details(r));

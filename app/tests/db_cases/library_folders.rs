@@ -1961,7 +1961,8 @@ async fn indexed_video_details_require_the_current_file_and_library() {
         return;
     };
     let root = Folder::new("read-video");
-    let path = root.0.join("Family/1986 - Holiday.mkv");
+    let path = root.0.join("Family/Holiday (1986).mkv");
+    video(&root.0.join("Family/Holiday.S01E01.mkv"));
     video(&path);
     root.file("Family/Broken.mkv", 16);
     let family = folder_library(
@@ -1987,7 +1988,7 @@ async fn indexed_video_details_require_the_current_file_and_library() {
             .bind(name)
             .fetch_one(&t.pool)
     };
-    let tape = id("1986 - Holiday.mkv").await.unwrap();
+    let tape = id("Holiday (1986).mkv").await.unwrap();
     let uri = format!("/api/v1/home-movies/{tape}/facts");
     let (status, _, facts) = call(&app, "GET", &uri, OWNER, None).await;
     assert_eq!(status, StatusCode::OK, "{facts}");
@@ -1998,6 +1999,124 @@ async fn indexed_video_details_require_the_current_file_and_library() {
     assert_eq!(facts["subtitleTracks"], 0);
     assert_eq!(facts["durationSeconds"], 1.0);
     assert!(!facts.to_string().contains(&root.root()));
+    assert_eq!(facts["flows"], json!([]));
+    let absent = root.0.join("absent-flows");
+    let unreadable = routes::router(state_with(
+        &t.pool,
+        Journal::new(),
+        &[
+            ("SINGULARR_HOME_MOVIES_ROOT", &root.root()),
+            ("SINGULARR_FLOWS", absent.to_str().unwrap()),
+        ],
+    ));
+    let (status, _, no_flows) = call(&unreadable, "GET", &uri, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{no_flows}");
+    assert_eq!(no_flows["audioTracks"], 1);
+    assert_eq!(no_flows.get("flows"), Some(&serde_json::Value::Null));
+    for (key, selector) in [
+        (
+            "matching",
+            format!(
+                "applies = {{ libraries = [\"{family}\"], height = {{ max = 240 }}, container = [\"mkv\"] }}"
+            ),
+        ),
+        (
+            "different",
+            "applies = { libraries = [\"another\"] }".into(),
+        ),
+        ("manager", "managers = [\"movies\"]".into()),
+        ("folder", "managers = []".into()),
+        (
+            "cinema",
+            r#"applies = { file = { kind = ["Movie", "Episode"] } }"#.into(),
+        ),
+        (
+            "measured",
+            r#"applies = { file = { resolution = ["480p"], audio_codec = ["Flac"] } }"#.into(),
+        ),
+        ("large", "applies = { height = { min = 720 } }".into()),
+    ] {
+        let text = format!(
+            r#"
+[flow]
+key = "{key}"
+name = "Check {key}"
+{selector}
+
+[[step]]
+kind = "verify"
+health = "quick"
+
+[output]
+to = "check_only"
+"#
+        );
+        let flow = singularr_core::flow::Flow::from_toml(&text).unwrap();
+        singularr::processing::flows::save(&t.pool, &Journal::new(), &flow, "saved", "owner")
+            .await
+            .unwrap();
+    }
+    for (key, output) in [
+        ("shrink", json!({"to":"in_place"})),
+        (
+            "deliver",
+            json!({"to":"folder","folder":"/media/export","remove_source":true}),
+        ),
+        ("handoff", json!({"to":"manager"})),
+    ] {
+        let mut steps = vec![json!({"kind":"video","codec":"hevc","quality":{"cq":23}})];
+        if key == "shrink" {
+            steps.insert(
+                0,
+                json!({"kind":"check","when":{"file":{"max_size_gb":1.0}},
+                "then":"skip","reason":"At most 1 GiB"}),
+            );
+        }
+        let flow = singularr_core::flow::Flow::from_json(json!({
+            "key":key, "name":key, "steps":steps, "output":output
+        }))
+        .unwrap();
+        singularr::processing::flows::save(&t.pool, &Journal::new(), &flow, "saved", "owner")
+            .await
+            .unwrap();
+    }
+    let (status, _, result) = call(&app, "GET", &uri, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let plans = result["flows"].as_array().unwrap();
+    let episode_uri = format!(
+        "/api/v1/home-movies/{}/facts",
+        id("Holiday.S01E01.mkv").await.unwrap()
+    );
+    let (status, _, other) = call(&app, "GET", &episode_uri, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    for recording in [&result, &other] {
+        let matched = recording["flows"].as_array().unwrap();
+        assert!(
+            matched
+                .iter()
+                .any(|p| p["key"] == "measured" && p["outcome"] == "match")
+                && !matched.iter().any(|p| p["key"] == "cinema"),
+            "{recording}"
+        );
+    }
+    assert_eq!(plans.len(), 6, "{result}");
+    for (key, outcome, target, recycles) in [
+        ("shrink", "skip", "in_place", true),
+        ("deliver", "match", "folder", true),
+        ("handoff", "manager_required", "manager", false),
+    ] {
+        let plan = plans.iter().find(|p| p["key"] == key).unwrap();
+        assert_eq!(plan["outcome"], outcome, "{plan}");
+        assert_eq!(plan["output"], target);
+        assert_eq!(plan["recycles"], recycles);
+    }
+    assert!(!result.to_string().contains("/media/export"));
+    for name in ["Check matching", "Check folder"] {
+        let plan = plans.iter().find(|p| p["name"] == name).unwrap();
+        assert_eq!(plan["output"], "check_only");
+        assert_eq!(plan["outcome"], "match");
+    }
+    assert!(!result.to_string().contains(&root.root()));
     assert_eq!(
         std::fs::read(&path).unwrap(),
         std::fs::read(template().unwrap()).unwrap()

@@ -20,6 +20,17 @@ pub struct VideoFacts {
     pub duration_seconds: Option<f64>,
     pub audio_tracks: usize,
     pub subtitle_tracks: usize,
+    /// Matching file conditions, before worker and destination checks.
+    pub flows: Option<Vec<RecordingFlow>>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct RecordingFlow {
+    pub key: String,
+    pub name: String,
+    pub output: &'static str,
+    pub recycles: bool,
+    pub outcome: &'static str,
 }
 
 #[derive(Clone, PartialEq)]
@@ -86,7 +97,11 @@ impl Source {
     }
 }
 
-pub async fn facts(pool: &PgPool, config: &Config, id: i64) -> AppResult<VideoFacts> {
+pub(crate) async fn facts(
+    pool: &PgPool,
+    config: &Config,
+    id: i64,
+) -> AppResult<(VideoFacts, singularr_core::flow::run::Facts)> {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let _slot = SLOTS.acquire().await.map_err(|_| unavailable())?;
     let indexed = source(pool, config, id).await?;
@@ -119,12 +134,40 @@ pub async fn facts(pool: &PgPool, config: &Config, id: i64) -> AppResult<VideoFa
             .filter(|s| s.codec_type.as_deref() == Some(kind))
             .count()
     };
-    Ok(VideoFacts {
+    // Use the same checked file and bounded probe for the desktop and flow
+    // conditions. A plain recording has no manager, movie or episode kind.
+    let path = Path::new(&indexed.relative);
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(unavailable)?;
+    let mut input = singularr_core::flow::run::Facts {
+        name: name.to_owned(),
+        release: singularr_core::release::parse(name),
+        library: Some(indexed.library),
+        container: path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase),
+        ..Default::default()
+    };
+    // File predicates use the release kind separately from the step kind.
+    // Years and episode markers are common in personal recording names.
+    input.release.kind = singularr_core::release::MediaKind::Unknown;
+    input.ctx.size_bytes = Some(indexed.size);
+    if let Some(streams) = crate::import::examine::stream_facts(&probe) {
+        input.ctx.media = Some(streams.media());
+        input.ctx.languages = streams.languages;
+    }
+    crate::processing::runs::probe_facts(&probe, &mut input);
+    let details = VideoFacts {
         codec: video.codec_name.clone(),
         width: video.width,
         height: video.height,
         duration_seconds: probe.format.seconds().filter(|s| s.is_finite() && *s > 0.0),
         audio_tracks: tracks("audio"),
         subtitle_tracks: tracks("subtitle"),
-    })
+        flows: None,
+    };
+    Ok((details, input))
 }

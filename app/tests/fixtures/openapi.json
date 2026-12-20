@@ -37536,6 +37536,33 @@
           }
         }
       },
+      "RecordingFlow": {
+        "type": "object",
+        "required": [
+          "key",
+          "name",
+          "output",
+          "recycles",
+          "outcome"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "output": {
+            "type": "string"
+          },
+          "recycles": {
+            "type": "boolean"
+          }
+        }
+      },
       "RecoveryCodes": {
         "type": "object",
         "description": "New recovery codes, shown once.",
@@ -45171,6 +45198,16 @@
               "null"
             ],
             "format": "double"
+          },
+          "flows": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/RecordingFlow"
+            },
+            "description": "Matching file conditions, before worker and destination checks."
           },
           "height": {
             "type": [

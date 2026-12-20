@@ -334,6 +334,7 @@ async fn read_copy(
 
 /// The flows in force and the installation's queue roots, read once for the plans of a file.
 struct Installed {
+    source_unread: bool,
     controller: Option<Controller>,
     flows: Vec<flows::InForce>,
     /// The groups the flows write: a source of one of them has no group of its own to keep.
@@ -344,12 +345,10 @@ struct Installed {
 async fn installed(state: &AppState) -> AppResult<Installed> {
     let folder =
         Some(flows::setup(state.config.flows_path.as_deref(), &state.settings, false).await);
-    let all = flows::in_force(
-        &state.pool,
-        flows::origin(&state.settings),
-        folder.as_deref(),
-    )
-    .await?;
+    let origin = flows::origin(&state.settings);
+    let source_unread =
+        origin == flows::Origin::File && folder.as_ref().is_some_and(|f| f.pins.unread.is_some());
+    let all = flows::in_force(&state.pool, origin, folder.as_deref()).await?;
     let own = crate::processing::handback::own_groups(all.iter().map(|f| &f.flow));
     let controller = folder.as_ref().and_then(|f| f.controller.clone());
     let root_ids = flows::installation(controller.as_ref())
@@ -358,11 +357,55 @@ async fn installed(state: &AppState) -> AppResult<Installed> {
         .map(|r| r.id.clone())
         .collect();
     Ok(Installed {
+        source_unread,
         controller,
         flows: all,
         own,
         root_ids,
     })
+}
+
+/// Preview only the file conditions and default choices. Do not read from
+/// managers or workers, stage a run or expose queue and destination paths.
+pub(super) async fn recording_flows(
+    state: &AppState,
+    facts: &Facts,
+) -> Option<Vec<crate::homemovies::facts::RecordingFlow>> {
+    let current = installed(state).await.ok()?;
+    if current.source_unread {
+        return None;
+    }
+    let mut previews = Vec::new();
+    for saved in current.flows {
+        let flow = saved.flow;
+        if flow.managers.as_ref().is_some_and(|ids| !ids.is_empty())
+            || (!flow.applies.is_empty() && flow.applies.matches(&facts.file_facts()).is_none())
+        {
+            continue;
+        }
+        let output = flow.output.to;
+        let recycles = output == singularr_core::flow::To::InPlace
+            || (output == singularr_core::flow::To::Folder
+                && flow.output.remove_source == Some(true));
+        let outcome = if output == singularr_core::flow::To::Manager {
+            "manager_required"
+        } else {
+            match flow_run::plan(&flow, facts, &Chosen::default()) {
+                Ok(plan) if plan.outcome == flow_run::RUN => "match",
+                Ok(plan) if plan.outcome == flow_run::SKIP => "skip",
+                Ok(_) => "stop",
+                Err(_) => "invalid",
+            }
+        };
+        previews.push(crate::homemovies::facts::RecordingFlow {
+            key: flow.key,
+            name: flow.name,
+            output: output.id(),
+            recycles,
+            outcome,
+        });
+    }
+    Some(previews)
 }
 
 /// A flow's standing on a worker for one file: its last apply there, whether that apply holds the
