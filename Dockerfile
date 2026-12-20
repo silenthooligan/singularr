@@ -4,6 +4,7 @@
 #
 # Stages:
 #   builder   the release build, then the tests in the release profile
+#   site      the browser files and their manifest, within the size budget
 #   check     the gate (tools/gate.sh): fmt, clippy and every test, the database-backed ones against
 #             a throwaway PostgreSQL 18. Nothing depends on it, so a build without --target skips it:
 #               docker buildx build --target check --output type=cacheonly .
@@ -97,6 +98,23 @@ ENV SINGULARR_TEST_MEDIA=required
 RUN --mount=type=cache,id=singularr-release-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=singularr-release-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     cargo test --release --locked --workspace --no-default-features --features ssr
+
+# Keep the frontend tools out of the server, check and runtime stages.
+# Match the workspace metadata and singularr-ui's wasm-bindgen dependency.
+FROM toolchain AS site
+RUN rustup target add wasm32-unknown-unknown \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends binaryen \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,id=singularr-site-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    cargo install --locked --version 0.3.11 cargo-leptos \
+    && cargo install --locked --version 0.2.130 wasm-bindgen-cli
+COPY . .
+RUN --mount=type=cache,id=singularr-site-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=singularr-site-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    mkdir -p target/release \
+    && cargo leptos build --release --frontend-only --cargo-locked \
+    && bash tools/leptos_budget.sh target/site/pkg target/release/hash.txt
 
 FROM toolchain AS check
 RUN rustup component add --toolchain "${RUSTUP_TOOLCHAIN}" rustfmt clippy
@@ -220,6 +238,8 @@ COPY --from=builder --chown=10001:10001 /build/out/singularrd /app/singularrd
 COPY --from=builder --chown=10001:10001 /build/rules /app/rules
 # The web client: static files that read /api/v1.
 COPY --from=builder --chown=10001:10001 /build/web /app/web
+COPY --from=site --chown=10001:10001 /build/target/release/hash.txt /app/hash.txt
+COPY --from=site --chown=10001:10001 /build/target/site /app/site
 
 # glibc gives each busy thread a malloc arena of up to 64 MiB and keeps what an arena once held;
 # two arenas keep a long-running process from growing one arena at a time.
@@ -231,5 +251,13 @@ ENV SINGULARR_LISTEN="0.0.0.0:3000" \
 EXPOSE 3000
 RUN mkdir -p /run/singularr-placement && chown 10001:10001 /run/singularr-placement && chmod 2770 /run/singularr-placement
 USER 10001:10001
+# The development trial also checks the packaged files as the runtime user.
+RUN --network=none set -eu; \
+    test -s /app/hash.txt; \
+    for kind in js wasm css; do \
+        hash="$(sed -n "s/^$kind: *//p" /app/hash.txt)"; \
+        test -n "$hash"; \
+        test -s "/app/site/pkg/singularr.$hash.$kind"; \
+    done
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["/app/singularrd", "health"]
 CMD ["/app/singularrd"]

@@ -46,6 +46,15 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build the runtime image
         run: docker buildx build --target runtime --progress=plain --load -t "$IMAGE" .
+      - name: Verify the packaged desktop site
+        run: |
+          docker run --rm --network none --entrypoint /bin/sh "$IMAGE" -ec '
+            test -s /app/hash.txt
+            for kind in js wasm css; do
+              hash="$(sed -n "s/^$kind: *//p" /app/hash.txt)"
+              test -n "$hash"
+              test -s "/app/site/pkg/singularr.$hash.$kind"
+            done'
       - name: Start against a closed database port
         run: |
           # A database that cannot be reached must stop the start with status 1 and a sentence,
