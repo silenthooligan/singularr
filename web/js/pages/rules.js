@@ -147,7 +147,7 @@
         if (!MQ.live || !matchMedia('(min-width: 721px)').matches) return;
         const host = $('#more-imports', pane);
         if (!host) return;
-        const body = $('.mq-panel-body', host);
+        const body = $('[data-import-previews]', host);
         const read = async () => {
           body.textContent = 'Reading import previews…';
           const page = await MQ.api('/journal?limit=100&kind=file.added,file.upgraded,file.replaced').catch(() => null);
@@ -187,7 +187,13 @@
               <details class="rl-text"><summary>Policy file form</summary><pre class="mq-code">${policy.text || ''}</pre></details>` : html`<p class="muted">Not available</p>`}</div></section>
           ${MQ.live && matchMedia('(min-width: 721px)').matches ? html`<section class="mq-panel" id="more-imports">
             <div class="mq-panel-head"><h3>Movie import checks</h3><a class="mq-btn mq-btn--sm" href="${MQ.to('settings', null, { tab: 'integrations', panel: 'movieImports' })}">Settings</a></div>
-            <div class="mq-panel-body"></div>
+            <div class="mq-panel-body">
+              <details>
+                <summary>What can these checks change?</summary>
+                <p>These checks only record previews in Journal. Even with Radarr write access, files, folders and tags stay unchanged. A short runtime cannot mark a download as failed or start a search.</p>
+              </details>
+              <div class="mt-3" data-import-previews></div>
+            </div>
           </section>` : ''}
         </div>`);
         importsSection(pane);

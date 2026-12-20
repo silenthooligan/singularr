@@ -12,7 +12,7 @@
   .mq-import-preview dd { margin: 0; overflow-wrap: anywhere; }
   #more-imports { grid-column: 1 / -1; }
   #more-imports .mq-panel-head { justify-content: space-between; }
-  #more-imports .mq-panel-body > p { margin: 0 0 12px; }
+  #more-imports [data-import-previews] > p { margin: 0 0 12px; }
   #more-imports article { border-block-start: 1px solid var(--line); padding-block: 12px 4px; }
   #more-imports h4 { margin: 0 0 4px; font-size: var(--fs-lg); overflow-wrap: anywhere; }
   #more-imports article small { font-size: var(--fs-sm); color: var(--text-2); }

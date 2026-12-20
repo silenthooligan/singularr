@@ -2025,6 +2025,102 @@ async fn movie_previews_only_travel_with_new_and_replaced_files_after_the_first_
     t.drop_db().await;
 }
 
+/// Permission to act on the owner's other requests must never arm an import preview.
+#[tokio::test]
+async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {
+    use serde_json::json;
+    use singularr::catalog::movie_imports;
+    use singularr::core::outbound::Access;
+    use singularr::engines::FormatBook;
+    use singularr::settings::INSTANCE;
+
+    for (label, may_act) in [("import_read", false), ("import_act", true)] {
+        let Some(t) = TestDb::new(label).await else {
+            return;
+        };
+        let recorded = Recorded::new();
+        let mut movies: serde_json::Value =
+            serde_json::from_str(&fixture("radarr_movie.json")).unwrap();
+        movies[0]["runtime"] = json!(100);
+        movies[0]["movieFile"]["mediaInfo"] = json!({"runTime":"00:40:00"});
+        movies[0]["movieFile"]["releaseGroup"] = json!("North");
+        record_radarr(
+            &recorded,
+            RADARR,
+            &movies.to_string(),
+            &fixture("radarr_moviefile.json"),
+        );
+        let out = acting_outbound(recorded.clone());
+        let journal = Journal::new();
+        let st = state_over(&t.pool, journal.clone(), &[("RADARR_API_KEY", "k")], &out);
+        if may_act {
+            st.engines
+                .access
+                .set(
+                    &t.pool,
+                    &journal,
+                    "user:owner@example.com",
+                    "radarr",
+                    Access::Act,
+                )
+                .await
+                .unwrap();
+        }
+        for action in ["edit", "remove", "import", "search"] {
+            assert_eq!(
+                st.engines.access.allows("radarr", action),
+                may_act,
+                "{action}"
+            );
+        }
+        let engine = &st.engines.arrs[0];
+        let policy = Arc::new(ActivePolicy::builtin());
+        let deps = deps(&t.pool, &journal, st.engines.clone(), &policy);
+        deps.settings
+            .remember(INSTANCE, movie_imports::RUNTIME, json!(true));
+        deps.settings.remember(
+            INSTANCE,
+            movie_imports::GROUPS,
+            json!([{"group":"North","tag":"north"}]),
+        );
+        deps.settings.remember(
+            INSTANCE,
+            movie_imports::PROFILES,
+            json!([{"profile":"HD-1080p","root":"/other"}]),
+        );
+        let last = core_store::latest_event_id(&t.pool).await.unwrap();
+        lifecycle_sync::titles_pass_since(
+            &deps,
+            engine,
+            false,
+            &FormatBook::default(),
+            Some(chrono::Utc::now()),
+        )
+        .await
+        .unwrap();
+        let events = core_store::events_after(&t.pool, last, 100).await.unwrap();
+        let event = events
+            .iter()
+            .find(|e| {
+                e.kind == "copy_added" && e.body["movieImport"]["runtime"]["movieMinutes"] == 100
+            })
+            .unwrap();
+        let preview = &event.body["movieImport"];
+        assert_eq!(preview["mode"], "shadow");
+        assert_eq!(preview["runtime"]["outcome"], "shortReported");
+        assert_eq!(preview["folder"]["outcome"], "outside");
+        assert_eq!(preview["tags"]["add"], json!(["north"]));
+        let calls = recorded.methods_seen();
+        assert!(!calls.is_empty() && calls.iter().all(|m| *m == Method::Get));
+        let actions: i64 = sqlx::query_scalar("SELECT count(*) FROM acts")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+        assert_eq!(actions, 0, "{label}");
+        t.drop_db().await;
+    }
+}
+
 #[tokio::test]
 async fn movie_previews_require_resolved_labels_and_keep_recorded_editions() {
     use serde_json::json;
