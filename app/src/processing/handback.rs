@@ -3402,10 +3402,13 @@ impl HandbackActs {
                     json!({"file":{"path":receipt.path,"size":receipt.output.bytes},"by":"placement-worker"}),
                 ));
             }
+            // A completed rescan can still report the previous file at the
+            // same path. Wait for its size as well before checking the bytes.
             if records.is_empty()
-                || records
-                    .iter()
-                    .any(|r| r["path"].as_str().map(Path::new) != Some(receipt.path.as_path()))
+                || records.iter().any(|r| {
+                    r["path"].as_str().map(Path::new) != Some(receipt.path.as_path())
+                        || r["size"].as_i64() != Some(print.size)
+                })
             {
                 return Ok(Confirmation::NotYet);
             }

@@ -112,6 +112,7 @@ const FFMPEG: &str = "/usr/local/bin/ffmpeg";
 const FFPROBE: &str = "/usr/local/bin/ffprobe";
 const NAME: &str = "Film (2001) [Bluray-1080p][DTS 5.1][x264]-GRP.mkv";
 
+const SECOND_MOVIES: &str = "http://192.0.2.75:7878";
 const RADARR: &str = "http://10.0.0.61:7878";
 const SONARR: &str = "http://10.0.0.61:8989";
 /// The movie and the series as the fake managers number them.
@@ -132,6 +133,7 @@ struct FakeTdarr {
     /// Tdarr answers a scan request but writes the file's record later, as the test says.
     late: Mutex<bool>,
     arr: FakeArr,
+    other_arr: FakeArr,
 }
 
 /// A Radarr (port 7878) and a Sonarr (port 8989): the file records of a title (none set: the
@@ -299,7 +301,12 @@ impl FakeArr {
                     answer["series"] = json!({"id": SERIES});
                     answer["parsedEpisodeInfo"] = json!({"quality": quality});
                 } else {
-                    answer["movie"] = json!({"id": MOVIE});
+                    let movie = if url.origin().ascii_serialization() == SECOND_MOVIES {
+                        124
+                    } else {
+                        MOVIE
+                    };
+                    answer["movie"] = json!({"id": movie});
                     answer["parsedMovieInfo"] = json!({"quality": quality});
                 }
                 ok(answer.to_string())
@@ -426,6 +433,9 @@ impl FakeTdarr {
 #[async_trait::async_trait]
 impl Transport for FakeTdarr {
     async fn send(&self, url: reqwest::Url, req: &OutRequest) -> Result<OutResponse, String> {
+        if url.origin().ascii_serialization() == SECOND_MOVIES {
+            return self.other_arr.send(&url, req);
+        }
         if matches!(url.port(), Some(7878 | 8989)) {
             return self.arr.send(&url, req);
         }
@@ -523,18 +533,34 @@ impl Transport for FakeTdarr {
     }
 }
 
-/// The test's own folders: the library with the movie's folder, the queue root, the flows folder.
+/// Drop the second storage tree even if worker startup fails.
+struct SecondaryStorage(PathBuf);
+
+impl Drop for SecondaryStorage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+enum Storage {
+    Primary,
+    RecordingFolder,
+    SecondManager,
+}
+
+/// A primary movie library, queue and flows, with optional secondary storage.
 struct Place {
     top: PathBuf,
+    second: Option<SecondaryStorage>,
     worker: std::process::Child,
 }
 
 impl Place {
     fn new(test: &str) -> Place {
-        Self::with_storage(test, false)
+        Self::with_storage(test, Storage::Primary)
     }
 
-    fn with_storage(test: &str, second: bool) -> Place {
+    fn with_storage(test: &str, storage: Storage) -> Place {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -553,13 +579,29 @@ impl Place {
         let roots = top.join("roots.json");
         let mut libraries = vec![top.join("media/movies"), top.join("media/shows")];
         let mut staging = vec![top.join("media/hush/queue")];
-        if second {
-            for dir in ["other/movies", "other/queue"] {
-                std::fs::create_dir_all(top.join(dir)).unwrap();
+        // The recording mount is beside the flows folder. The second
+        // manager's movie and its queue get a distinct filesystem on Linux.
+        let second = (!matches!(storage, Storage::Primary)).then(|| {
+            let dir = if cfg!(target_os = "linux") && matches!(storage, Storage::SecondManager) {
+                Path::new("/dev/shm").join(top.file_name().unwrap())
+            } else {
+                top.join("other")
+            };
+            let mut create = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                create.mode(0o700);
             }
-            libraries.push(top.join("other/movies"));
-            staging.push(top.join("other/queue"));
-        }
+            create.create(&dir).unwrap();
+            let root = SecondaryStorage(dir);
+            for child in ["movies", "queue"] {
+                std::fs::create_dir(root.0.join(child)).unwrap();
+            }
+            libraries.push(root.0.join("movies"));
+            staging.push(root.0.join("queue"));
+            root
+        });
         let selected = json!({"libraries":libraries,"staging":staging});
         std::fs::write(&roots, selected.to_string()).unwrap();
         let socket = ipc.join("writer.sock");
@@ -582,11 +624,19 @@ impl Place {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(socket.exists(), "placement worker socket");
-        Place { top, worker }
+        Place {
+            top,
+            second,
+            worker,
+        }
     }
 
     fn at(&self, rel: &str) -> String {
-        self.top.join(rel).to_string_lossy().into_owned()
+        let path = match (&self.second, Path::new(rel).strip_prefix("other")) {
+            (Some(root), Ok(item)) => root.0.join(item),
+            _ => self.top.join(rel),
+        };
+        path.to_string_lossy().into_owned()
     }
 
     fn movie_folder(&self) -> String {
@@ -760,7 +810,7 @@ fn state_for_sources(
         env.insert("TDARR_URL", TDARR);
     }
     let mut config = Config::from(&env).unwrap();
-    let other = "http://192.0.2.75:7878";
+    let other = SECOND_MOVIES;
     if second {
         let mut manager = config.integration("radarr").unwrap().clone();
         manager.id = "radarr-other".into();
@@ -2267,7 +2317,14 @@ async fn ruled(name: &str) -> Option<Ruled> {
 
 async fn ruled_sources(name: &str, second: bool) -> Option<Ruled> {
     let t = TestDb::new(name).await?;
-    let place = Place::with_storage(name, second);
+    let place = Place::with_storage(
+        name,
+        if second {
+            Storage::SecondManager
+        } else {
+            Storage::Primary
+        },
+    );
     if !make_movie(&place.source()) {
         t.drop_db().await;
         return None;
@@ -2388,12 +2445,12 @@ impl Ruled {
         .unwrap();
         let mut record = source_record(&path, size);
         record["id"] = json!(457);
-        self.fake
-            .arr
-            .files
-            .lock()
-            .unwrap()
-            .insert(124, vec![record]);
+        let manager = if second {
+            &self.fake.other_arr
+        } else {
+            &self.fake.arr
+        };
+        manager.files.lock().unwrap().insert(124, vec![record]);
         path
     }
 
@@ -2478,7 +2535,7 @@ async fn a_recording_checks_only_the_chosen_output_on_the_placement_worker() {
     let Some(t) = TestDb::new("recording_placement").await else {
         return;
     };
-    let place = Place::with_storage("recording_placement", true);
+    let place = Place::with_storage("recording_placement", Storage::RecordingFolder);
     let library = place.at("other/movies");
     let source = place.at("other/movies/Visit.mkv");
     if !make_movie(&source) {
@@ -2671,6 +2728,241 @@ async fn key_with(st: &AppState, name: &str, grants: Vec<singularr::core::model:
     .await
     .unwrap();
     format!("Bearer {}", made.secret)
+}
+
+/// Process the actual second copy in a temporary directory. The processor is
+/// recorded but the codecs, output, placement worker and database are real.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_second_manager_reads_back_the_processed_movie() {
+    let Some(r) = ruled_sources("second_readback", true).await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    let first = std::fs::read(r.place.source()).unwrap();
+    let other = r.second_copy().await;
+    let copy = r.copy_at(&other).await;
+    sqlx::raw_sql(
+        "UPDATE title_engines SET engine='radarr-other' WHERE engine_title_id=124;
+         UPDATE copies SET engine='radarr-other' WHERE engine_file_id=457;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let dir = r.place.at("flows");
+    let flow = FLOW
+        .replace("convert-hevc", "convert-av1")
+        .replace("HEVC", "AV1")
+        .replace("H265", "Av1")
+        .replace("hevc", "av1");
+    std::fs::write(r.place.at("flows/convert-av1.toml"), flow).unwrap();
+    flows::record_pinned(pool, &r.st.journal, &flows::read_folder(&dir))
+        .await
+        .unwrap();
+    let (status, applied) = call(
+        &r.app,
+        "POST",
+        "/api/v1/processing/flows/convert-av1/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{applied}");
+    let ask = json!({"title":"movie-603","file":NAME,"copyId":copy,"flow":"convert-av1","service":"tdarr"});
+    let (status, started) = call(&r.app, "POST", "/api/v1/processing/runs", Some(ask)).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["run"]["id"].as_str().unwrap();
+    let deps = deps_of(&r.st, &r.place);
+    let tdarr = r.st.engines.processor("tdarr").unwrap().clone();
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let staged = wait_for(pool, id, "waiting").await;
+    let folder = staged.run_folder.unwrap();
+    let path = staged.queue_path.unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        std::fs::read(&other).unwrap()
+    );
+    assert!(Path::new(&path).starts_with(r.place.at("other/queue")));
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &str| std::fs::metadata(p).unwrap().dev();
+    let selected = device(&other);
+    assert_ne!(device(&r.place.source()), selected);
+    assert_eq!(device(&r.place.queue()), device(&r.place.source()));
+    assert_eq!(device(&r.place.at("other/queue")), selected);
+    assert_eq!(device(&r.place.at("other/cache")), selected);
+    assert_eq!(device(&folder), selected);
+    assert_eq!(device(&path), selected);
+    assert!(r.fake.arr.posts.lock().unwrap().is_empty());
+    assert!(r.fake.other_arr.posts.lock().unwrap().is_empty());
+    let work = Path::new(&folder).join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let output = work.join("Film (2001).mkv");
+    let encoded = std::process::Command::new(FFMPEG)
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-i",
+            &path,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-c:v",
+            "libaom-av1",
+            "-crf",
+            "23",
+            "-b:v",
+            "0",
+            "-cpu-used",
+            "8",
+            "-threads",
+            "2",
+            "-c:a",
+            "libopus",
+        ])
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(encoded.success());
+    let check = std::process::Command::new(FFPROBE)
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(check.status.success());
+    let probe: Value = serde_json::from_slice(&check.stdout).unwrap();
+    let tracks = &probe["streams"];
+    assert_eq!(tracks[0]["codec_name"], "av1");
+    assert_eq!(tracks[0]["width"], 384);
+    assert_eq!(tracks[1]["codec_name"], "opus");
+    let bytes = std::fs::read(&output).unwrap();
+    assert_ne!(bytes, std::fs::read(&other).unwrap());
+    for step in store::steps_of(pool, id).await.unwrap() {
+        evidence(&folder, step.index as usize, &step.kind, true);
+    }
+    let streams:Vec<Value> = tracks.as_array().unwrap().iter().map(|s|json!({
+        "index":s["index"],"type":s["codec_type"],"codec":s["codec_name"],"width":s["width"],
+        "height":s["height"],"pix_fmt":s["pix_fmt"],"channels":s["channels"],"language":s["tags"]["language"]
+    })).collect();
+    std::fs::write(
+        Path::new(&folder).join("result.json"),
+        json!({"ok":true,"not_needed":false,"reason":null,
+        "output":{"path":output,"size":bytes.len(),"streams":streams},
+        "toolkit":"test","node":"Test node","ended":chrono::Utc::now()})
+        .to_string(),
+    )
+    .unwrap();
+    r.fake.record(
+        &path,
+        "singularr-convert-av1-second",
+        "Not required",
+        Some("second-file"),
+    );
+    r.fake.worker(None);
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let held = store::one(pool, id).await.unwrap().unwrap();
+    assert_eq!(held.state, "handing_back", "{:?}", held.detail);
+    assert!(held.act_id.is_none(), "{:?}", held.detail);
+    assert!(
+        held.detail
+            .as_deref()
+            .is_some_and(|s| s.contains("Needs write access")),
+        "{:?}",
+        held.detail
+    );
+    assert!(r.fake.other_arr.posts.lock().unwrap().is_empty());
+    r.st.engines
+        .access
+        .set_actions(
+            pool,
+            &r.st.journal,
+            ACTOR,
+            "radarr-other",
+            &[("import-file".to_string(), Access::Act)],
+        )
+        .await
+        .unwrap();
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let placing = store::one(pool, id).await.unwrap().unwrap();
+    let act = placing
+        .act_id
+        .unwrap_or_else(|| panic!("{} {:?}", placing.state, placing.detail));
+    let scan = rescan_for(&r.st, &deps, act, false).await;
+    assert_eq!(scan.integration, "radarr-other");
+    assert_eq!(scan.request["title"], 124);
+    let destination = Path::new(scan.request["writer"]["destination"].as_str().unwrap());
+    assert_eq!(destination.parent(), Path::new(&other).parent());
+    assert_eq!(std::fs::metadata(destination).unwrap().dev(), selected);
+    assert_eq!(std::fs::read(destination).unwrap(), bytes);
+    assert_eq!(
+        r.fake.other_arr.posts.lock().unwrap().as_slice(),
+        &[json!({"name":"RescanMovie","movieId":124})]
+    );
+    r.st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+    assert_eq!(
+        outbox::act(pool, scan.id).await.unwrap().unwrap().state,
+        "sent"
+    );
+    // A completed command is not read-back. The manager can still
+    // describe the old movie file before its library view catches up.
+    let command = scan.result.as_ref().unwrap()["command"].as_i64().unwrap();
+    r.fake
+        .other_arr
+        .commands
+        .lock()
+        .unwrap()
+        .get_mut(&command)
+        .unwrap()["status"] = json!("completed");
+    let old = r.fake.other_arr.files.lock().unwrap()[&124][0].clone();
+    assert_eq!(old["id"], 457);
+    assert_eq!(old["path"], destination.to_str().unwrap());
+    assert_ne!(old["size"], bytes.len() as u64);
+    r.st.outbox().confirm(scan.id, 1, 2).await.unwrap();
+    assert_eq!(
+        outbox::act(pool, scan.id).await.unwrap().unwrap().state,
+        "sent"
+    );
+    assert!(
+        store::one(pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .finished_at
+            .is_none()
+    );
+    r.fake.other_arr.finish_scan(&scan);
+    r.st.outbox().confirm(scan.id, 1, 3).await.unwrap();
+    wait_act(pool, scan.id, "confirmed").await;
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let closed = wait_for(pool, id, "imported").await;
+    assert!(closed.finished_at.is_some());
+    // A second queued act may not have reached the fake yet. Check the
+    // durable outbox as well as what the two managers received.
+    let actions = || async {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM acts WHERE request->>'run'=$1 ORDER BY id")
+            .bind(id)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    };
+    let before = actions().await;
+    assert!(before.contains(&act) && before.contains(&scan.id));
+    runs::pass(&deps, &tdarr).await.unwrap();
+    assert_eq!(actions().await, before);
+    let again = store::one(pool, id).await.unwrap().unwrap();
+    assert_eq!(again.state, "imported");
+    assert_eq!(again.finished_at, closed.finished_at);
+    assert_eq!(r.fake.other_arr.posts.lock().unwrap().len(), 1);
+    assert!(!r.fake.other_arr.parses.lock().unwrap().is_empty());
+    assert!(r.fake.arr.parses.lock().unwrap().is_empty());
+    assert!(r.fake.arr.posts.lock().unwrap().is_empty());
+    assert!(r.fake.arr.puts.lock().unwrap().is_empty());
+    assert!(r.fake.other_arr.puts.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(r.place.source()).unwrap(), first);
+    assert_eq!(std::fs::read(destination).unwrap(), bytes);
+    assert!(std::fs::read_dir(r.place.queue()).unwrap().next().is_none());
+    r.done().await;
 }
 
 /// The title drawer can distinguish the same filename on two Radarr
