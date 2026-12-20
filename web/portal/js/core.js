@@ -255,11 +255,14 @@
   const api = (MQ.api = path => (MQ.live ? getJson('/api/v1' + path).catch(() => null) : Promise.resolve(null)));
   /** A fresh key for one call: an act asked for twice under one key is sent once. */
   const freshKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
-  /** POST, PUT, PATCH or DELETE under /api/v1, each call with a fresh Idempotency-Key. Resolves to {ok, status, data}; never rejects. */
+  /** The CSRF token the server set for this browser (the cookie the page can read). Every write sends it back. */
+  const csrfToken = (MQ.csrf = () => (doc.cookie.match(/(?:^|;\s*)singularr_csrf=([^;]+)/) || [])[1] || '');
+  /** POST, PUT, PATCH or DELETE under /api/v1, each call with a fresh Idempotency-Key and the CSRF token. Resolves to {ok, status, data}; never rejects. */
   MQ.newRequestKey = freshKey;
   MQ.send = async (method, path, body, signal, transport = {}) => {
     try {
-      const r = await fetch('/api/v1' + path, { ...transport, method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': transport.headers?.['Idempotency-Key'] || freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+      const csrf = csrfToken();
+      const r = await fetch('/api/v1' + path, { ...transport, method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': transport.headers?.['Idempotency-Key'] || freshKey(), ...(csrf ? { 'X-CSRF-Token': csrf } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
       let data = null; try { data = await r.json(); } catch { /* no body */ }
       return { ok: r.ok, status: r.status, data };
     } catch (e) { return { ok: false, status: 0, data: { detail: String(e.message || e) } }; }
@@ -298,6 +301,7 @@
     [/^notifications\.json$/, '/notifications', j => Array.isArray(j.channels)],
     [/^collections\.json$/, '/collections', j => !!j && !Array.isArray(j) && !j.items],
     [/^monitoring\/((?:movie|show)-\d+)\.json$/, m => '/titles/' + m[1] + '/monitoring', j => Array.isArray(j.libraries)],
+    [/^failed-releases\/((?:movie|show)-\d+)\.json$/, m => '/titles/' + m[1] + '/failed-releases', j => Array.isArray(j.failures)],
   ];
   /* A cover inside the client is {local: path}. The server may send {live: url} or a plain path: both are read into that. */
   const fixCovers = j => {
@@ -842,7 +846,18 @@
       if ((restore || hadFocus) && anchor.isConnected && !anchor.closest('[inert]')) anchor.focus({ preventScroll: true });
     };
     const away = e => { if (!inMenuTree(el, e.target) && !anchor.contains(e.target)) close(); };
-    const scrolled = e => { if (!inMenuTree(el, e.target)) close(); };
+    // Focusing an offscreen button scrolls it before we measure it. Its scroll event can
+    // arrive after activation, while the menu is still at the correct position.
+    let opening = true;
+    requestAnimationFrame(() => { opening = false; });
+    const scrolled = e => {
+      if (inMenuTree(el, e.target)) return;
+      if (opening && anchor.isConnected) {
+        const now = anchor.getBoundingClientRect();
+        if (now.top === r.top && now.left === r.left) return;
+      }
+      close();
+    };
     doc.addEventListener('pointerdown', away, true);
     addEventListener('scroll', scrolled, true);
     el.addEventListener('click', e => {
@@ -1033,7 +1048,7 @@
   MQ.mediaServer = list => (list || []).find(i => i && MEDIA_SERVERS.includes(i.type));
   /* What a control needs before it can act: the integration of a group, found by the type of its record (or by its
      group, where the record carries one). The order is the one a name is taken in. */
-  const NEED = { manager: ['radarr', 'sonarr'], requests: ['seerr'], downloads: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'], server: MEDIA_SERVERS, processing: ['hush', 'tdarr'] };
+  const NEED = { manager: ['radarr', 'sonarr'], requests: ['seerr'], downloads: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'], server: MEDIA_SERVERS, processing: ['hush', 'tdarr'], plex: ['plex'] };
   /** The tooltip of a control that cannot act. needs: 'manager' (kind 'movie' or 'show' picks the manager of that kind;
       without a kind every manager is named), 'requests', 'downloads', 'server' or 'processing'. action: the id of the
       act the control sends (grab, search, import, remove). It reads "Needs write access to Radarr" when an integration
@@ -1127,7 +1142,7 @@
       ...((ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',
         children: [sub('Runs'), sub('Flows', { tab: 'flows' }), sub('Worker', { tab: 'worker' }), sub('Libraries', { tab: 'libraries' }), sub('Rules', { tab: 'rules' })] }] : []),
       { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
-      { id: 'stats', label: 'Statistics', icon: 'play', page: 'stats', children: [sub('Overview'), sub('History', { tab: 'history' }), sub('Users', { tab: 'users' }), sub('Libraries', { tab: 'libraries' }), sub('Players', { tab: 'players' }), sub('Graphs', { tab: 'graphs' })] },
+      { id: 'stats', label: 'Statistics', icon: 'play', page: 'stats', children: [...(MQ.live ? [sub('Now playing'), sub('Overview', { tab: 'overview' })] : [sub('Overview')]), sub('History', { tab: 'history' }), sub('Users', { tab: 'users' }), sub('Libraries', { tab: 'libraries' }), sub('Players', { tab: 'players' }), sub('Graphs', { tab: 'graphs' })] },
       { group: 'Automate' },
       { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('Guides', { tab: 'guides' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
       { group: 'System' },
@@ -1223,9 +1238,11 @@
     /* The color scheme, kept in this browser and applied at once (MQ.setScheme): Dark, Light, or System. */
     $('#mq-me')?.addEventListener('click', e => {
       const now = MQ.scheme();
-      MQ.menu(e.currentTarget, [{ heading: ws.user?.name || 'Owner' }, { label: 'People and access', icon: 'users', href: MQ.to('settings', null, { tab: 'people' }) }, { label: 'API and webhooks', icon: 'api', href: MQ.to('settings', null, { tab: 'api' }) }, '-',
+      /* Signed in with a password here: the account page, and sign-out that ends the session on the server. */
+      const own = MQ.passwordSession;
+      MQ.menu(e.currentTarget, [{ heading: ws.user?.name || MQ.caller?.name || 'Owner' }, ...(own ? [{ label: 'Account', icon: 'lock', href: MQ.to('account') }] : []), { label: 'People and access', icon: 'users', href: MQ.to('settings', null, { tab: 'people' }) }, { label: 'API and webhooks', icon: 'api', href: MQ.to('settings', null, { tab: 'api' }) }, '-',
         { heading: 'Color scheme' }, ...MQ.SCHEMES.map(([v, label]) => ({ label, checked: now === v, onClick: () => MQ.setScheme(v) })),
-        ...(ws.signOut ? ['-', { label: 'Sign out', icon: 'lock', href: ws.signOut }] : [])], { align: 'end' });
+        ...(own ? ['-', { label: 'Sign out', icon: 'lock', onClick: MQ.signOut }] : ws.signOut ? ['-', { label: 'Sign out', icon: 'lock', href: ws.signOut }] : [])], { align: 'end' });
     });
     $('#mq-bell')?.addEventListener('click', async e => {
       const a = e.currentTarget; const list = ws.attention || (MQ.live ? [] : (await MQ.maybe('home.json'))?.attention || []);
@@ -1631,6 +1648,22 @@
     }
     return 'down';
   }
+  /* How the owner signs in here: {password, proxy, account, setup}, or null without a server. */
+  const signInWay = () => fetch('/api/v1/signin', { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  /** The sign-in page, coming back to this page after. */
+  const signInAddress = () => {
+    const here = location.pathname + location.search + location.hash;
+    return here === '/' ? '/signin' : `/signin?next=${encodeURIComponent(here)}`;
+  };
+  /** True once the page knows the owner signed in here with a password (no proxy). */
+  MQ.passwordSession = false;
+  /** End this session on the server, then go to the sign-in page. */
+  MQ.signOut = async () => {
+    const r = await MQ.send('POST', '/signout');
+    if (!r.ok && r.status !== 401) { MQ.toast(r.data?.detail || "Couldn't sign out", 'bad'); return; }
+    try { localStorage.removeItem('mq:ws'); } catch { /* private mode */ }
+    location.replace('/signin');
+  };
   /* Every step the server keeps: Native walks downloads and indexers, Connected walks integrations. */
   MQ.setupSteps = ['path', 'server', 'downloads', 'indexers', 'integrations', 'libraries', 'people', 'review'];
   MQ.setupProgress = async () => {
@@ -1648,7 +1681,17 @@
      a page shows, because the frame is drawn again from the server's answer before the page is. */
   const keptWorkspace = () => { try { const w = JSON.parse(stored('mq:ws') || 'null'); return w && Array.isArray(w.libraries) ? w : null; } catch { return null; } };
   const forgetWorkspace = () => { try { localStorage.removeItem('mq:ws'); } catch { /* private mode */ } };
-  /** Starts a page. opts: id (the sidebar item), title, flush (no page padding), render(root, workspace). */
+  /* Held after a restore: a banner above each owner page, leading to the Resume page. Nothing is sent and every API
+     key is refused until the owner resumes there. The page draws without waiting for it. */
+  const holdBanner = page => {
+    MQ.api('/hold').then(h => {
+      if (!h?.held || !page.isConnected || $('.mq-hold')) return;
+      const banner = MQ.el(html`<div class="mq-hold" role="status">${MQ.callout('Held after a restore', `Backup of ${fmt.datetime(h.backupTakenAt)}. Nothing is sent and API keys are refused.`, 'warn', html`<a class="mq-btn mq-btn--sm" href="${MQ.to('resume')}">Review and resume</a>`)}</div>`);
+      page.before(banner);
+    });
+  };
+  /** Starts a page. opts: id (the sidebar item), title, flush (no page padding), render(root, workspace), holdBanner
+      (false: no banner while held, for the Resume page itself). */
   MQ.page = async opts => {
     /* A page used to stay blank for two round trips: who is signed in, then the workspace. With a kept workspace the
        frame stands at once and both questions go out together. */
@@ -1683,6 +1726,9 @@
     }
     if (kept && source !== 'live') { MQ.live = false; cache.delete('workspace.json'); forgetWorkspace(); delete doc.body.dataset.busy; }
     if (source === 'closed') {
+      /* Where the owner signs in with a password, the sign-in page asks and comes back here. */
+      const way = await signInWay();
+      if (way?.password && !way.proxy) { location.replace(signInAddress()); return; }
       doc.title = 'Sign in · Singularr';
       doc.body.innerHTML = String(html`<main class="mq-page" style="display:grid;place-items:center;min-block-size:100dvh">${MQ.empty('Not signed in', '', 'lock')}</main>`);
       doc.body.dataset.ready = '1';
@@ -1690,6 +1736,7 @@
     }
     MQ.live = source === 'live';
     doc.body.dataset.source = MQ.live ? 'live' : 'sample';
+    if (MQ.live && MQ.caller?.kind === 'owner') signInWay().then(way => { MQ.passwordSession = !!(way?.password && !way.proxy && way.account); });
     if (MQ.live && MQ.face === 'workspace' && opts.id === 'home' && !location.hash && !location.search && MQ.caller?.kind === 'owner') {
       try {
         const step = await MQ.setupProgress();
@@ -1719,6 +1766,7 @@
       doc.body.innerHTML = String(html`<div class="mq-app">${sidebar(ws, opts.id)}<div class="mq-main">${topbar(ws)}</div></div>${tabbar(opts.id)}`);
       $('.mq-main').append(page);
       wireShell(ws);
+      if (MQ.live && MQ.caller?.kind === 'owner' && opts.holdBanner !== false) holdBanner(page);
     } else {
       doc.body.append(page);
     }
