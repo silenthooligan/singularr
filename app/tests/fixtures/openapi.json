@@ -28349,6 +28349,23 @@
           }
         }
       },
+      "JobDeadline": {
+        "type": "object",
+        "required": [
+          "label",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "label": {
+            "type": "string",
+            "description": "The report up to the time the wait ends."
+          }
+        }
+      },
       "JobView": {
         "type": "object",
         "required": [
@@ -28386,6 +28403,17 @@
           },
           "label": {
             "type": "string"
+          },
+          "lastDeadline": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JobDeadline",
+                "description": "A dated pause from the last run. Older clock-only reports keep their UTC text."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "lastDetail": {
             "type": [

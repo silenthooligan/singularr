@@ -695,3 +695,69 @@ fn a_schedule_reads_as_its_loop_did() {
         ("radarr:queue", "Radarr download queue", Some("radarr"))
     );
 }
+
+#[test]
+fn jobs_only_expose_dated_deadlines_from_known_reports() {
+    let view = |pass: &str, detail: &str, failed: bool| {
+        let s = ScheduleState {
+            key: format!("site:{pass}"),
+            kind: String::new(),
+            integration: None,
+            every: Duration::from_secs(600),
+            next_run_at: Utc::now(),
+            last_run_at: Some(Utc::now()),
+            last_error: failed.then(|| detail.to_string()),
+            last_detail: (!failed).then(|| detail.to_string()),
+            last_took_ms: Some(1),
+            open: None,
+            runs: 1,
+        };
+        serde_json::to_value(schedule_view(&s, pass, "")).unwrap()
+    };
+    let report = "2 with scores · 0 without scores · 1 waiting for the next read · Ratings reads paused until 2026-12-20 00:05 UTC";
+    let rating = view("ratings", report, false);
+    assert_eq!(rating["lastDetail"], report);
+    assert_eq!(rating["lastDeadline"]["at"], "2026-12-20T00:05:00Z");
+    assert_eq!(
+        rating["lastDeadline"]["label"],
+        report.split(" 2026-").next().unwrap()
+    );
+    let failure = "Publisher ratings not read: No connection · Ratings reads paused until 2026-03-08 07:00 UTC";
+    assert_eq!(
+        view("ratings", failure, true)["lastDeadline"]["at"],
+        "2026-03-08T07:00:00Z"
+    );
+    let limit =
+        "GitHub's limit of calls from this address is used up until 2026-03-08 06:59:35 UTC";
+    let guide = view("guides", limit, true);
+    assert_eq!(guide["lastDeadline"]["at"], "2026-03-08T06:59:35Z");
+    assert_eq!(guide["lastDetail"], limit);
+    for (pass, text, failed) in [
+        ("titles", report, false),
+        (
+            "ratings",
+            "Publisher ratings not read: No connection · Ratings reads paused until 08:00 UTC",
+            true,
+        ),
+        (
+            "ratings",
+            "remote error · Ratings reads paused until 2026-03-08 07:00 UTC",
+            true,
+        ),
+        (
+            "guides",
+            "GitHub's limit of calls from this address is used up until 11:25 UTC",
+            true,
+        ),
+        (
+            "guides",
+            "GitHub's limit of calls from this address is used up until 2026-02-30 06:01:00 UTC",
+            true,
+        ),
+        ("guides", limit, false),
+    ] {
+        let job = view(pass, text, failed);
+        assert_eq!(job["lastDetail"], text);
+        assert!(job["lastDeadline"].is_null(), "{job}");
+    }
+}

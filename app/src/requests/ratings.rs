@@ -51,18 +51,16 @@ fn ends(seconds: u64) -> DateTime<Utc> {
         .unwrap_or(now)
 }
 
-/// The words of a pause of the ratings reads: `Ratings reads paused until 14:20 UTC`, the minute
-/// it is over by, with the date when that is another day than `now`'s.
-fn paused_until(until: DateTime<Utc>, now: DateTime<Utc>) -> String {
+/// The first whole minute by which the pause is over. Keep the date even
+/// for a pause ending today. Jobs can be read in any workspace time zone.
+fn paused_until(until: DateTime<Utc>) -> String {
     let secs = until.timestamp() + i64::from(until.timestamp_subsec_nanos() > 0);
     let minute = (secs + 59) / 60 * 60;
     let over = DateTime::from_timestamp(minute, 0).unwrap_or(until);
-    let at = if over.date_naive() == now.date_naive() {
-        over.format("%H:%M")
-    } else {
+    format!(
+        "Ratings reads paused until {} UTC",
         over.format("%Y-%m-%d %H:%M")
-    };
-    format!("Ratings reads paused until {at} UTC")
+    )
 }
 
 /// A failed read in short (`docs/copy.md`, rule 5), and whether the site answered it. No answer:
@@ -241,7 +239,7 @@ pub async fn warm(pool: &PgPool, site: &dyn RequestSite) -> AppResult<String> {
         format!("{scored} with scores · {empty} without scores · {waits}")
     };
     if let Some(until) = paused {
-        line.push_str(&format!(" · {}", paused_until(until, Utc::now())));
+        line.push_str(&format!(" · {}", paused_until(until)));
     }
     if outage {
         Err(AppError::Upstream(line))
@@ -294,22 +292,20 @@ mod tests {
         );
     }
 
-    /// A pause of the ratings reads names the minute it is over by, and its date when that is
-    /// another day.
+    /// A pause always names its UTC day and rounds up to the next whole minute.
     #[test]
     fn a_pause_of_the_ratings_reads_says_when_it_is_over() {
         let at = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().to_utc();
-        let now = at("2026-12-15T14:10:00Z");
         assert_eq!(
-            paused_until(at("2026-12-15T14:20:00Z"), now),
-            "Ratings reads paused until 14:20 UTC"
+            paused_until(at("2026-12-15T14:20:00Z")),
+            "Ratings reads paused until 2026-12-15 14:20 UTC"
         );
         assert_eq!(
-            paused_until(at("2026-12-15T14:19:01Z"), now),
-            "Ratings reads paused until 14:20 UTC"
+            paused_until(at("2026-12-15T14:19:01Z")),
+            "Ratings reads paused until 2026-12-15 14:20 UTC"
         );
         assert_eq!(
-            paused_until(at("2026-12-16T09:00:30Z"), now),
+            paused_until(at("2026-12-16T09:00:30Z")),
             "Ratings reads paused until 2026-12-16 09:01 UTC"
         );
         let soon = ends(60) - Utc::now();

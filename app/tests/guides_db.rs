@@ -2155,7 +2155,7 @@ async fn a_limit_of_calls_at_the_listing_or_at_a_file_names_the_next_run() {
     let limit: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
     let said = format!(
         "GitHub's limit of calls from this address is used up until {} UTC",
-        reset.format("%H:%M")
+        reset.format("%Y-%m-%d %H:%M:%S")
     );
     let two_hours = |wait: Option<Duration>| {
         wait.is_some_and(|wait| {

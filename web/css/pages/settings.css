@@ -112,6 +112,10 @@
   .st-jobres { display: inline-grid; justify-items: start; }
   .st-jobres small { color: var(--text-3); font-size: var(--fs-xs); padding-inline-start: 15px; }
   .mq-table td.st-jobdetail { max-inline-size: 280px; }
+  @media (min-width: 1101px) {
+    .mq-table td.st-jobdetail { white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }
+    .mq-table td.st-jobdetail time { white-space: nowrap; }
+  }
   .st-total { font-size: var(--fs-md); }
 
   /* events by channel */

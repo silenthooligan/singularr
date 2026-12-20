@@ -1109,6 +1109,18 @@
       /* -------------------------------------------------------------- jobs */
       PANELS.jobs = async slot => {
         const d = (await get('jobs.json')) || { jobs: [] };
+        // Use the same workspace deadline for the result, tooltip and filter.
+        // Older reports can have just a UTC clock, with no day to convert.
+        for (const job of d.jobs) {
+          const deadline = job.lastDeadline;
+          if (!deadline?.label || !deadline.at) continue;
+          const day = fmt.date(deadline.at);
+          const time = fmt.time(deadline.at);
+          if (day && time) {
+            job.deadlineText = `${day}, ${time}`;
+            job.lastDetail = `${deadline.label} ${job.deadlineText}`;
+          }
+        }
         slot.innerHTML = String(html`<div data-jobs></div>`);
         const table = MQ.table($('[data-jobs]', slot), {
           id: 'jobs', rows: d.jobs, pageSize: 0, sticky: false, api: 'GET /api/v1/jobs', sort: { key: 'nextRun', dir: 'asc' }, noun: 'job', searchPlaceholder: 'Filter jobs',
@@ -1119,7 +1131,8 @@
             { key: 'label', label: 'Job', always: true, m: 'main', width: '26%', render: j => html`<span class="mq-cell-two"><b>${j.label}</b><small>${j.description || ''}</small></span>` },
             { key: 'every', label: 'Interval', m: 'hide', type: 'num', render: j => dur(j.every) },
             { key: 'lastResult', label: 'Last run', m: 'side', value: j => j.lastRun, stateValue: j => j.running ? 'running' : j.lastResult, render: j => html`<span class="st-jobres" data-tip="${j.lastDetail || ''}">${j.running ? MQ.stateDot('searching', 'Running') : j.lastResult === 'failed' ? MQ.stateDot('failed', 'Failed') : j.lastResult === 'ok' ? MQ.stateDot('ok', 'Succeeded') : html`<span class="faint">Never</span>`}<small>${j.lastRun ? fmt.rel(j.lastRun) : ''}</small></span>`, live: true },
-            { key: 'lastDetail', label: 'Result', m: 'sub', cls: 'c-dim', td: 'st-jobdetail' },
+            { key: 'lastDetail', label: 'Result', m: 'sub', cls: 'c-dim', td: 'st-jobdetail',
+              render: j => j.deadlineText ? html`${j.lastDeadline.label} <time datetime="${j.lastDeadline.at}">${j.deadlineText}</time>` : (j.lastDetail ?? '') },
             { key: 'took', label: 'Duration', align: 'end', m: 'hide', cls: 'hide-lg', render: j => took(j.took) },
             { key: 'nextRun', label: 'Next run', m: 'hide', type: 'rel', cls: 'c-dim' },
             { key: 'act', label: '', sort: false, always: true, td: 'c-actions', m: 'hide', render: j => html`<button type="button" class="mq-btn mq-btn--sm" data-run="${j.id}"${raw(j.canRun === false || j.running ? ' disabled' : '')}${MQ.live ? '' : MQ.off()}>${icon('play', 'mq-icon--sm')}Run now</button>`, live: true },

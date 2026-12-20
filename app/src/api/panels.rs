@@ -932,6 +932,14 @@ pub fn roles() -> Vec<RoleView> {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct JobDeadline {
+    /// The report up to the time the wait ends.
+    pub label: String,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct JobView {
     /// `radarr:titles`, `folder:music`.
     pub id: String,
@@ -945,6 +953,9 @@ pub struct JobView {
     /// `ok` or `failed`; absent before its first run.
     pub last_result: Option<String>,
     pub last_detail: Option<String>,
+    /// A dated pause from the last run. Older clock-only reports keep their UTC text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_deadline: Option<JobDeadline>,
     /// How long the last run took, in milliseconds.
     pub took: Option<i64>,
     pub next_run: Option<DateTime<Utc>>,
@@ -1052,11 +1063,52 @@ pub fn integration_name(config: &Config, id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
+/// Schedules persist text. Only the two reports written here by Singularr
+/// give their final UTC date a meaning. Never infer a day from the run time.
+fn job_deadline(pass: &str, failed: bool, text: &str) -> Option<JobDeadline> {
+    let line = text.strip_suffix(" UTC")?;
+    let (stamp, format) = match pass {
+        "guides" if failed => (
+            line.strip_prefix("GitHub's limit of calls from this address is used up until ")?,
+            "%Y-%m-%d %H:%M:%S",
+        ),
+        "ratings" => {
+            let (summary, stamp) = line.rsplit_once(" · Ratings reads paused until ")?;
+            if failed {
+                summary.strip_prefix("Publisher ratings not read: ")?;
+            } else {
+                let (count, _) = summary.split_once(" with scores · ")?;
+                count.parse::<u64>().ok()?;
+            }
+            (stamp, "%Y-%m-%d %H:%M")
+        }
+        _ => return None,
+    };
+    let at = chrono::NaiveDateTime::parse_from_str(stamp, format)
+        .ok()?
+        .and_utc();
+    if at.format(format).to_string() != stamp {
+        return None;
+    }
+    Some(JobDeadline {
+        label: line.strip_suffix(stamp)?.trim_end().to_string(),
+        at,
+    })
+}
+
 /// One schedule of the job runtime as the Jobs page shows it, named by the pass its loop had and
 /// the name of the integration it reads (`of`, empty for a job of no integration). Pure.
 pub fn schedule_view(s: &ScheduleState, pass: &str, of: &str) -> JobView {
     let (label, description) = job_words(pass, of);
     let failed = s.last_error.is_some();
+    // Keep the short failure description for both the text and the dated view.
+    let last_detail = if failed {
+        s.last_error
+            .as_deref()
+            .map(|e| short_reason(e).unwrap_or(e).to_string())
+    } else {
+        s.last_detail.clone()
+    };
     JobView {
         id: s.key.clone(),
         label,
@@ -1067,15 +1119,10 @@ pub fn schedule_view(s: &ScheduleState, pass: &str, of: &str) -> JobView {
         last_result: s
             .last_run_at
             .map(|_| if failed { "failed" } else { "ok" }.to_string()),
-        // A failed call in short: the way-out error names a host, a status or a path.
-        last_detail: if failed {
-            s.last_error.as_deref().map(|e| match short_reason(e) {
-                Some(why) => why.to_string(),
-                None => e.to_string(),
-            })
-        } else {
-            s.last_detail.clone()
-        },
+        last_deadline: last_detail
+            .as_deref()
+            .and_then(|text| job_deadline(pass, failed, text)),
+        last_detail,
         took: s.last_took_ms.map(i64::from),
         next_run: s.open.is_none().then_some(s.next_run_at),
         running: s.open.as_deref() == Some("running"),
