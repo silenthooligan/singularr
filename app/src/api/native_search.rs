@@ -196,6 +196,9 @@ pub(super) async fn discover(
         cut.as_deref(),
     );
     crate::acquire::failed::refuse(&s.pool, &mut results, &open_key).await?;
+    if source != "collected" {
+        native::limit_live(&mut results);
+    }
     Ok(Found {
         wanted,
         title_id,

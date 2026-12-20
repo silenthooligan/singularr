@@ -450,14 +450,18 @@ pub async fn lookup(
                 indexer.movies
             };
             let automatic = !prowlarr || indexer.automatic == Some(true);
-            let skip = if capable != Some(true) {
-                Some("Unsupported")
-            } else if prowlarr && asked == Asked::Automatic {
-                (!automatic).then_some(NOT_AUTOMATIC)
-            } else if indexer.interactive != Some(true) {
-                Some("Unavailable")
+            let auto_search = prowlarr && asked == Asked::Automatic;
+            let eligible = if auto_search {
+                indexer.automatic
             } else {
-                None
+                indexer.interactive
+            };
+            let skip = match (capable, eligible) {
+                (Some(false), _) => Some("Unsupported"),
+                (None, _) | (_, None) => Some("Unverified"),
+                (_, Some(false)) if auto_search => Some(NOT_AUTOMATIC),
+                (_, Some(false)) => Some("Unavailable"),
+                (Some(true), Some(true)) => None,
             };
             let skip = skip.or((jobs.len() >= SOURCE_LIMIT).then_some("Source limit reached"));
             if let Some(status) = skip {
@@ -546,7 +550,8 @@ pub async fn lookup(
             result.offers.push(found);
         }
     }
-    rank(&mut result, OVERALL);
+    // Keep alternatives until prior client failures have been applied.
+    order(&mut result);
     result
 }
 
@@ -554,19 +559,48 @@ pub async fn lookup(
 /// left out counts as omitted on its source. The title of a release name is settled first across
 /// the sources that offer it (`singularr_core::decision::settle`).
 pub(super) fn rank(result: &mut Results, limit: usize) {
+    order(result);
+    trim(result, limit, false);
+}
+
+fn order(result: &mut Results) {
     decision::settle(result.offers.iter_mut().map(|f| &mut f.candidate));
     result
         .offers
         .sort_by(|a, b| decision::prefer(&a.candidate, &b.candidate));
-    for omitted in result.offers.drain(limit.min(result.offers.len())..) {
+}
+
+/// A direct source may ignore the requested page size. Apply both live
+/// budgets only after the final refusal ordering. Collected releases have
+/// their own budget and do not go through this step.
+pub(crate) fn limit_live(result: &mut Results) {
+    trim(result, OVERALL, true);
+}
+
+fn trim(result: &mut Results, limit: usize, live: bool) {
+    let mut kept = 0;
+    let mut direct = std::collections::HashMap::new();
+    result.offers.retain(|offer| {
+        let mut within_source = || {
+            let count = direct
+                .entry((offer.connector.clone(), offer.indexer))
+                .or_insert(0);
+            *count += 1;
+            *count <= PER_SOURCE
+        };
+        if kept < limit && (!live || offer.connector == PROWLARR || within_source()) {
+            kept += 1;
+            return true;
+        }
         if let Some(s) = result
             .sources
             .iter_mut()
-            .find(|s| s.connector == omitted.connector && s.indexer == Some(omitted.indexer))
+            .find(|s| s.connector == offer.connector && s.indexer == Some(offer.indexer))
         {
             s.omitted += 1;
         }
-    }
+        false
+    });
 }
 
 /// One offer as a candidate: the same for a live source and for the collected releases.
@@ -632,6 +666,129 @@ mod tests {
             year: Some(2020),
             tmdb: Some(10),
             ..Wanted::default()
+        }
+    }
+
+    struct Feed(&'static str, usize);
+
+    #[singularr_sdk::async_trait]
+    impl IndexerSource for Feed {
+        fn id(&self) -> &str {
+            self.0
+        }
+
+        async fn inventory(
+            &self,
+        ) -> Result<singularr_sdk::indexers::IndexerInventory, EngineError> {
+            use singularr_sdk::indexers::{Indexer, IndexerInventory};
+            let yes = Some(true);
+            let no = Some(false);
+            let indexer = |id, movies, interactive, automatic| Indexer {
+                id,
+                name: format!("{}-{id}", self.0),
+                protocol: None,
+                enabled: true,
+                profile_known: true,
+                movies,
+                shows: None,
+                episodes: None,
+                unavailable_until: None,
+                interactive,
+                automatic,
+            };
+            let indexers = if self.0 == PROWLARR {
+                vec![
+                    indexer(1, None, yes, yes),
+                    indexer(2, no, yes, yes),
+                    indexer(3, yes, None, None),
+                    indexer(4, yes, no, no),
+                ]
+            } else {
+                vec![indexer(1, yes, yes, None)]
+            };
+            Ok(IndexerInventory {
+                connector_id: self.0.into(),
+                profiles_available: true,
+                status_available: true,
+                indexers,
+            })
+        }
+
+        async fn search(
+            &self,
+            q: &IndexerQuery,
+        ) -> Result<singularr_sdk::indexers::IndexerPage, EngineError> {
+            assert_ne!(self.0, PROWLARR, "ineligible indexer was queried");
+            assert_eq!(q.limit, PER_SOURCE);
+            let offers = (0..self.1)
+                .map(|i| {
+                    if i == 89 {
+                        offer("North.Road.2020.1080p.BluRay.x265-GRP")
+                    } else {
+                        offer(&format!(
+                            "North.Road.2020.480p.DVDRip.x264-{}G{i:02}",
+                            self.0
+                        ))
+                    }
+                })
+                .collect();
+            Ok(singularr_sdk::indexers::IndexerPage {
+                offers,
+                omitted: 2,
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_limits_follow_scoring_and_keep_unknown_eligibility_separate() {
+        let active = ActivePolicy::builtin();
+        let judge = Judge {
+            wanted: &wanted(),
+            policy: &active.policy,
+            policy_hash: &active.hash,
+            lane: active.policy.lane("movies-hd").unwrap(),
+            editions: EditionList::shipped(),
+            holding: &Holding::Nothing,
+        };
+        let feed: Arc<dyn IndexerSource> = Arc::new(Feed("feed-a", 90));
+        let mut one = lookup(std::slice::from_ref(&feed), &judge, Asked::Interactive).await;
+        limit_live(&mut one);
+        assert_eq!(one.offers.len(), 50);
+        assert_eq!(one.sources[0].returned, 92);
+        assert_eq!(one.sources[0].omitted, 42);
+        assert!(one.offers[0].candidate.accepted);
+        let sources: Vec<Arc<dyn IndexerSource>> = vec![
+            Arc::new(Feed(PROWLARR, 0)),
+            feed,
+            Arc::new(Feed("feed-b", 43)),
+        ];
+        for asked in [Asked::Interactive, Asked::Automatic] {
+            let mut both = lookup(&sources, &judge, asked).await;
+            limit_live(&mut both);
+            assert_eq!(both.sources[0].status, "Unverified");
+            assert_eq!(both.sources[1].status, "Unsupported");
+            assert_eq!(both.sources[2].status, "Unverified");
+            assert_eq!(
+                both.sources[3].status,
+                if asked == Asked::Interactive {
+                    "Unavailable"
+                } else {
+                    NOT_AUTOMATIC
+                }
+            );
+            assert_eq!(both.offers.len(), 60);
+            assert!(both.offers[0].candidate.accepted);
+            assert_eq!(both.sources.iter().map(|s| s.omitted).sum::<usize>(), 77);
+            for source in &both.sources[4..] {
+                let count = both
+                    .offers
+                    .iter()
+                    .filter(|o| o.connector == source.connector)
+                    .count();
+                assert!(count <= PER_SOURCE);
+                assert_eq!(source.returned, count + source.omitted);
+            }
         }
     }
 

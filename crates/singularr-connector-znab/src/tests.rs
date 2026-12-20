@@ -123,3 +123,21 @@ fn an_offer_keeps_its_link_out_of_its_evidence() {
     );
     assert!(nzb.url.starts_with("https://"));
 }
+
+#[test]
+fn a_missing_scope_is_distinct_from_an_explicit_refusal() {
+    let caps =
+        capabilities(br#"<caps><searching><movie-search available="no"/></searching></caps>"#)
+            .unwrap();
+    assert_eq!(caps.supports(true), Some(false));
+    assert_eq!(caps.supports(false), None);
+    let caps = capabilities(br#"<caps><searching><movie-search/><tv-search available="yes" supportedParams="q"/></searching></caps>"#).unwrap();
+    assert_eq!(caps.supports(true), None);
+    assert_eq!(caps.supports(false), Some(false));
+    let caps = capabilities(
+        br#"<caps><searching><search available="yes" supportedParams="q"/></searching></caps>"#,
+    )
+    .unwrap();
+    assert_eq!(caps.supports(true), Some(true));
+    assert_eq!(caps.supports(false), Some(true));
+}

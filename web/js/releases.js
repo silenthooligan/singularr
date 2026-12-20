@@ -395,7 +395,7 @@
         const answered = sources.filter(s => s.status === 'Answered');
         const omitted = sources.reduce((n, s) => n + s.omitted, 0);
         out.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(offers.length, 'release')}</h3><span>${lib.name} · ${data.profile}</span></div>
-          ${local ? html`<p>Stored releases scored with this library’s current profile. ${offers.length?'':'Choose a live source to check upstream.'}</p>` : sources.length ? html`<details class="mq-native-sources"><summary>${answered.length} of ${sources.length} sources answered${omitted ? ' · ' + MQ.plural(omitted, 'offer') + ' omitted' : ''}</summary>
+          ${local ? html`<p>Stored releases scored with this library’s current profile. ${omitted ? MQ.plural(omitted, 'offer') + ' omitted. ' : ''}${offers.length?'':'Choose a live source to check upstream.'}</p>` : sources.length ? html`<details class="mq-native-sources"><summary>${answered.length} of ${sources.length} sources answered${omitted ? ' · ' + MQ.plural(omitted, 'offer') + ' omitted' : ''}</summary>
           <ul>${sources.map(s => html`<li><b>${s.name}</b> · ${s.status}${s.status === 'Answered' ? ' · ' + MQ.plural(s.returned, 'offer') : ''}${s.omitted ? ' · ' + s.omitted + ' omitted' : ''}</li>`)}</ul></details>`
           : html`<p>No enabled indexers answered for this source. <a class="mq-link" href="${MQ.to('settings')}#tab=indexers">Manage indexers</a></p>`}
           ${sources.length || offers.length ? nativeDecision(data, offers) : ''}

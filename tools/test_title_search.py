@@ -205,7 +205,7 @@ NATIVE_TAKE = {
     "current": {"state": "none", "files": []},
     "decision": {"action": "take", "offer": 0,
                  "reason": {"kind": "current", "code": "no_file", "label": "No file held"}},
-    "results": {"sources": [{"name": "Fixture", "status": "Answered", "returned": 3, "omitted": 0}], "offers": [
+    "results": {"sources": [{"name": "Fixture", "status": "Answered", "returned": 6, "omitted": 3}], "offers": [
         native_offer("Test.Show.S02E02.1080p.WEB-DL.x265-GRP", accepted=True,
                      parts=[PART_WEB, {"label": "HEVC", "points": 30, "why": "Codec", "evidence": "H265",
                                        "counted": True, "unknown": []}],
@@ -279,6 +279,7 @@ def check_native_search(page):
     drawer.get_by_label("Season", exact=True).select_option("2")
     drawer.get_by_label("Episode", exact=True).select_option("2")
     expect(drawer.get_by_label("Search with")).to_have_value("collected")
+    expect(drawer).to_contain_text("3 offers omitted")
     # The collected releases: the automatic choice is named and its row marked, each row has its verdict.
     decision = drawer.locator(".mq-native-decision")
     expect(decision).to_have_attribute("data-action", "take")

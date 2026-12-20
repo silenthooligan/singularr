@@ -210,6 +210,59 @@ async fn fails(fx: &Fx, hash: &str) -> Value {
         .expect("the newest grab's failure")
 }
 
+/// One previous failure can cover many GUIDs with the same release name.
+/// Keep a lower-scoring alternative even when the feed ignores the limit.
+#[tokio::test]
+async fn direct_limit_follows_prior_download_refusals() {
+    let Some(fx) = setup("failed_direct_cut").await else {
+        return;
+    };
+    grabbed(&fx).await;
+    fails(&fx, HASH_1).await;
+    let mut offers: Vec<_> = (0..50)
+        .map(|n| offer(&format!("variant-{n}"), WEB_DL, Some(603), None))
+        .collect();
+    offers.push(offer(
+        "alt",
+        "Fixture.Film.1999.1080p.WEB-DL.x264-ALT",
+        Some(603),
+        None,
+    ));
+    super::native_auto_search::direct_offers(&fx, offers);
+    let list = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1&source=direct",
+    )
+    .await;
+    let results = &list["results"];
+    assert_eq!(results["sources"][0]["returned"], 51);
+    assert_eq!(results["sources"][0]["omitted"], 1);
+    let rows = results["offers"].as_array().unwrap();
+    assert_eq!(rows.len(), 50);
+    assert_eq!(rows[0]["release"], "alt");
+    assert_eq!(rows[0]["accepted"], true);
+    assert!(
+        rows[1..]
+            .iter()
+            .all(|o| o["reasons"][0]["code"] == "failed_download")
+    );
+    assert_eq!(list["decision"]["action"], "take");
+    let running = acts_runtime(&fx.st);
+    let mut ask = films();
+    ask["source"] = json!("direct");
+    let (status, answer) = press(&fx, "movie-603", ask).await;
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let act = only(&answer)["grab"]["act"]
+        .as_i64()
+        .expect("alternative grab");
+    assert_eq!(
+        release_of(&fx.t.pool, act).await,
+        "Fixture.Film.1999.1080p.WEB-DL.x264-ALT"
+    );
+    fx.t.drop_db().await;
+}
+
 /// qBittorrent lists a grab's torrent as Failed on one read, and again on a read within five
 /// minutes: nothing is recorded, and the download still holds the movie.
 #[tokio::test]

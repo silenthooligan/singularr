@@ -87,20 +87,32 @@ impl Transport for Hooked {
 }
 
 /// An indexer that answers every search with its offers.
-struct Offers(Vec<IndexerOffer>);
+struct Offers(Vec<IndexerOffer>, String);
 
 #[singularr_sdk::async_trait]
 impl IndexerSource for Offers {
     fn id(&self) -> &str {
-        "fixture-feed"
+        &self.1
     }
 
     async fn inventory(&self) -> Result<IndexerInventory, EngineError> {
         Ok(IndexerInventory {
-            connector_id: "fixture-feed".into(),
-            profiles_available: false,
-            status_available: false,
-            indexers: Vec::new(),
+            connector_id: self.id().into(),
+            profiles_available: true,
+            status_available: true,
+            indexers: vec![singularr_sdk::indexers::Indexer {
+                id: 1,
+                name: "Fixture torrents".into(),
+                protocol: Some("torrent".into()),
+                enabled: true,
+                profile_known: true,
+                movies: Some(true),
+                shows: None,
+                episodes: None,
+                unavailable_until: None,
+                interactive: Some(true),
+                automatic: None,
+            }],
         })
     }
 
@@ -351,6 +363,19 @@ pub(super) fn offer(item: &str, name: &str, tmdb: Option<i64>, tvdb: Option<i64>
     offer
 }
 
+/// Keep the whole answer for a direct search through the saved fixture feed.
+pub(super) fn direct_offers(fx: &Fx, offers: Vec<IndexerOffer>) {
+    let source = inbox::Remember {
+        pool: fx.t.pool.clone(),
+        id: fx.feed.clone(),
+        revision: 1,
+        name: "Fixture feed".into(),
+        sealer: Sealer::of(&fx.st.config),
+        inner: Arc::new(Offers(offers, format!("feed-{}", fx.feed))),
+    };
+    fx.st.engines.feeds.hold(&fx.feed, 1, Arc::new(source));
+}
+
 /// Offers a direct search of the fixture's feed found: their observations and their links kept
 /// as such a search keeps them, so the collected releases of a title hold them.
 pub(super) async fn found(fx: &Fx, offers: Vec<IndexerOffer>) {
@@ -360,7 +385,7 @@ pub(super) async fn found(fx: &Fx, offers: Vec<IndexerOffer>) {
         revision: 1,
         name: "Fixture feed".into(),
         sealer: Sealer::of(&fx.st.config),
-        inner: Arc::new(Offers(offers)),
+        inner: Arc::new(Offers(offers, "fixture-feed".into())),
     };
     let query = IndexerQuery {
         indexer: 1,
