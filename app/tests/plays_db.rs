@@ -4836,17 +4836,27 @@ async fn the_down_script_of_0071_refuses_what_the_version_before_cannot_hold() {
         (72, "a later version"),
         (below, "another branch's, after 71"),
     ] {
+        // Separate the two reasons. The higher number predates 71, and the
+        // lower number can only be detected by when it was installed.
         sqlx::query(
             "INSERT INTO _sqlx_migrations (version, description, success, checksum,
-                                           execution_time)
-             VALUES ($1, 'another branch', true, '\\x00'::bytea, 0)",
+                                           execution_time, installed_on)
+             SELECT $1, 'another branch', true, '\\x00'::bytea, 0,
+                    installed_on + CASE WHEN $1 > 71 THEN interval '-1 minute'
+                                        ELSE interval '1 minute' END
+             FROM _sqlx_migrations WHERE version = 71",
         )
         .bind(version)
         .execute(p)
         .await
         .unwrap();
         let refused = roll_back_0071(p).await.expect_err(why);
-        assert!(refused.to_string().contains("0071"), "{why}: {refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains("a migration was applied after 71"),
+            "{why}: {refused}"
+        );
         sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
             .bind(version)
             .execute(p)
@@ -4891,7 +4901,12 @@ async fn the_down_script_of_0071_refuses_what_the_version_before_cannot_hold() {
     let refused = roll_back_0071(p)
         .await
         .expect_err("two plays of one server share a Tautulli row");
-    assert!(refused.to_string().contains("0071"), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("two plays of one server share an entry of its history or a Tautulli row"),
+        "{refused}"
+    );
     assert_eq!(plays_state(p).await, shared);
     t.drop_db().await;
 }
@@ -5504,6 +5519,18 @@ async fn the_saved_copies_of_0071_follow_the_address_and_retention_settings() {
     .execute(&t.pool)
     .await
     .unwrap();
+    // One session address per repair copy. No top-level or Tautulli address
+    // can make these rows match if the query misses one of the three paths.
+    sqlx::query(
+        r#"UPDATE plays SET raw = raw || CASE id
+             WHEN 3 THEN '{"live": {"Player": {"address": "192.0.2.3"}}}'::jsonb
+             WHEN 4 THEN '{"live": {"Player": {"remotePublicAddress": "192.0.2.4"}}}'::jsonb
+             WHEN 5 THEN '{"live": {"RemoteEndPoint": "192.0.2.5"}}'::jsonb
+           END WHERE id IN (3, 4, 5)"#,
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
     db::migrate(&t.pool).await.expect("the migrations apply");
     // Each copy that holds an address, with the places it holds one in.
     let addressed = || async {
@@ -5536,8 +5563,13 @@ async fn the_saved_copies_of_0071_follow_the_address_and_retention_settings() {
     ];
     assert_eq!(
         addressed().await,
-        vec![(2, all.map(String::from).to_vec())],
-        "the copy of play 2 holds its addresses"
+        vec![
+            (2, all.map(String::from).to_vec()),
+            (3, vec!["live.Player.address".to_string()]),
+            (4, vec!["live.Player.remotePublicAddress".to_string()]),
+            (5, vec!["live.RemoteEndPoint".to_string()]),
+        ],
+        "each session address is also the only address in a separate copy"
     );
 
     singularr::plays::store::forget_addresses(&t.pool)
@@ -5545,7 +5577,8 @@ async fn the_saved_copies_of_0071_follow_the_address_and_retention_settings() {
         .unwrap();
     assert_eq!(addressed().await, Vec::<(i64, Vec<String>)>::new());
 
-    singularr::plays::store::forget_before(&t.pool, at_hour(1))
+    // Copies 3 and 4 started at the cutoff. Only earlier copies may go.
+    singularr::plays::store::forget_before(&t.pool, at_hour(2))
         .await
         .unwrap();
     let copies: Vec<i64> = sqlx::query_scalar("SELECT id FROM plays_repair_0071 ORDER BY id")
