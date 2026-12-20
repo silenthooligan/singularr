@@ -61,8 +61,12 @@ pub trait Described: Clone + Send + Sync + 'static {
     /// Why the installed services refuse a value a caller may otherwise save, in a few words:
     /// a value they cannot serve. `None` lets it be saved. The value in force is never refused:
     /// sending it again changes nothing.
-    fn refuse(&self, _key: &str, _value: &Value) -> Option<String> {
-        None
+    fn refuse(
+        &self,
+        _key: &str,
+        _value: &Value,
+    ) -> impl std::future::Future<Output = Option<String>> + Send {
+        std::future::ready(None)
     }
 
     /// What saving a field's installation value needs: Singularr's `settings`, unless the
@@ -755,19 +759,15 @@ impl<C: Described> Settings<C> {
         }
         // An installation value the installed services cannot serve, a value taken away by
         // its default. The value in force again is no change.
-        let refused: BTreeMap<String, String> = planned
-            .iter()
-            .filter(|(_, own, _)| !own)
-            .filter_map(|(f, _, new)| {
-                let value = new.clone().unwrap_or_else(|| self.fallback(f.default));
-                if value == self.instance(f).value {
-                    return None;
-                }
-                self.config
-                    .refuse(f.key, &value)
-                    .map(|why| (f.key.to_string(), why))
-            })
-            .collect();
+        let mut refused = BTreeMap::new();
+        for (f, _, new) in planned.iter().filter(|(_, own, _)| !own) {
+            let value = new.clone().unwrap_or_else(|| self.fallback(f.default));
+            if value != self.instance(f).value
+                && let Some(why) = self.config.refuse(f.key, &value).await
+            {
+                refused.insert(f.key.to_string(), why);
+            }
+        }
         if !refused.is_empty() {
             return Err(PatchError::Refused(refused));
         }

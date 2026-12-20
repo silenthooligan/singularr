@@ -266,6 +266,7 @@
   }
 
   /* -------------------------------------------------------------- a group */
+  const barNote = opts => opts.note ?? (MQ.live ? '' : 'Saved in this browser');
   /** A group of fields as a panel with its Save and Discard bar. opts: locked (every field read-only), note (markup in the bar), flush. */
   function group(g, opts = {}) {
     const fields = g.fields || [];
@@ -274,7 +275,7 @@
     return html`<section class="mq-panel st-group${opts.flush ? ' st-group--flush' : ''}" data-group="${g.id}" id="group-${g.id}">
       ${g.label ? html`<header class="st-ghead"><div><h3>${g.label}</h3>${g.help ? html`<p>${g.help}</p>` : ''}</div>${opts.tools || ''}${allOff && fields.length ? html`<span class="st-ghead-lock" data-tip="Set outside the interface">${icon('lock', 'mq-icon--sm')}Read-only</span>` : ''}</header>` : ''}
       <div class="st-rows">${fields.length ? fields.map(f => row(f, { ...opts, values, solo: fields.length === 1 && f.label === g.label })) : html`<p class="st-none">No settings</p>`}</div>
-      ${opts.bar === false ? '' : html`<footer class="st-bar" hidden><span class="st-bar-count"></span><span class="st-bar-note">${opts.note ?? (MQ.live ? '' : 'Saved in this browser')}</span><span class="mq-spacer"></span>
+      ${opts.bar === false ? '' : html`<footer class="st-bar" hidden><span class="st-bar-count"></span><span class="st-bar-note">${barNote(opts)}</span><span class="mq-spacer"></span>
         <button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-discard>Discard</button><button type="button" class="mq-btn mq-btn--primary mq-btn--sm" data-save>${icon('check', 'mq-icon--sm')}Save</button></footer>`}</section>`;
   }
 
@@ -305,10 +306,24 @@
       }
       return dirty;
     };
+    function invalidCount(el) {
+      const count = $$('.st-row[data-invalid]', el).length;
+      const note = $('.st-bar-note', el);
+      if (!note) return;
+      if (count) {
+        note.dataset.localErrors = '1';
+        note.textContent = MQ.plural(count, 'invalid value');
+      } else {
+        note.innerHTML = String(html`${barNote(opts)}`);
+        delete note.dataset.localErrors;
+        delete note.dataset.tone;
+      }
+    }
     const changed = e => {
       const r = e.target.closest('.st-row'); const el = e.target.closest('.st-group');
       if (!r || !el || !r._f || !byId.has(el.dataset.group)) return;
       $('.st-err', r).textContent = ''; r.removeAttribute('data-invalid');
+      if ($('.st-bar-note[data-local-errors]', el)) invalidCount(el);
       if (r._f.type === 'color') { const [pick, text] = $$('input', r); if (e.target === pick) text.value = pick.value; else if (/^#[0-9a-f]{6}$/i.test(text.value)) pick.value = text.value; }
       opts.onChange?.(r._f, valueOf(r), r);
       for (const dep of $$('.st-row', el).filter(x => x._f?.when)) {
@@ -371,17 +386,18 @@
     /* A save that did not happen: each field's reason under it, the message in the bar. */
     function refused(el, res) {
       for (const [k, why] of Object.entries(res.errors || {})) { const r = $$('.st-row', el).find(x => x.dataset.key === k); if (r) { $('.st-err', r).textContent = why; r.dataset.invalid = '1'; } }
-      const note = $('.st-bar-note', el); note.textContent = res.message || ''; note.dataset.tone = 'bad';
+      const note = $('.st-bar-note', el); delete note.dataset.localErrors;
+      note.textContent = res.message || ''; note.dataset.tone = 'bad';
     }
     async function commit(el, g, btn) {
       const dirty = refresh(el);
-      const values = {}; let bad = 0;
+      const values = {}; let bad = false;
       for (const r of dirty) {
         const v = valueOf(r); const why = check(r._f, v);
-        if (why) { $('.st-err', r).textContent = why; r.dataset.invalid = '1'; bad++; continue; }
+        if (why) { $('.st-err', r).textContent = why; r.dataset.invalid = '1'; bad = true; continue; }
         values[r._f.key] = v;
       }
-      if (bad) { $('.st-bar-note', el).textContent = MQ.plural(bad, 'invalid value'); return; }
+      if (bad) { invalidCount(el); return; }
       const asked = opts.confirm ? await opts.confirm(values, g) : true;
       if (asked !== true) { if (asked) refused(el, asked); return; }
       btn.disabled = true; btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Saving`);

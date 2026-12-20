@@ -774,22 +774,24 @@ fn queue_roots_are_rows_checked_at_their_field() {
     assert_eq!(check(json!(many)), Err("At most 16 rows".to_string()));
 }
 
-#[test]
-fn queue_roots_off_the_mounts_and_no_containers_are_refused() {
+#[tokio::test]
+async fn queue_roots_off_the_mounts_and_no_containers_are_refused() {
     let one = |path: &str| json!([{"id": "media", "path": path, "cache": "/srv/cache"}]);
     // The mounts: a root outside every mounted volume is refused, one on a writable mount saved.
     let config = Config::from(&vars(&[])).unwrap();
     assert_eq!(
-        config.refuse(setup::ROOTS, &one("/singularr-nowhere/queue")),
+        config
+            .refuse(setup::ROOTS, &one("/singularr-nowhere/queue"))
+            .await,
         Some("Row 1, Path: outside the mounted volumes".to_string())
     );
     let mount = writable_mount();
     let fine = json!([{"id": "media", "path": format!("{mount}/singularr-queue"),
                        "cache": format!("{mount}/singularr-cache")}]);
-    assert_eq!(config.refuse(setup::ROOTS, &fine), None);
+    assert_eq!(config.refuse(setup::ROOTS, &fine).await, None);
     // A library scans at least one container, each a short extension.
     assert_eq!(
-        config.refuse(setup::CONTAINERS, &json!([])),
+        config.refuse(setup::CONTAINERS, &json!([])).await,
         Some("At least one container".to_string())
     );
     let containers = registry::field(setup::CONTAINERS).unwrap();
@@ -803,8 +805,8 @@ fn queue_roots_off_the_mounts_and_no_containers_are_refused() {
 /// The app's own folders come from the configuration: the data folder, the backups folder as
 /// `singularrd backup` reads it, and the flows folder. A save of a queue root or a cache in or
 /// above one of them is refused at the field, on a writable mount all the same.
-#[test]
-fn queue_roots_in_or_above_the_configured_own_folders_are_refused() {
+#[tokio::test]
+async fn queue_roots_in_or_above_the_configured_own_folders_are_refused() {
     let mount = writable_mount();
     let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
     let data = leak(format!("{mount}/singularr-own-data"));
@@ -846,16 +848,18 @@ fn queue_roots_in_or_above_the_configured_own_folders_are_refused() {
         ),
     ] {
         assert_eq!(
-            config.refuse(setup::ROOTS, &value).as_deref(),
+            config.refuse(setup::ROOTS, &value).await.as_deref(),
             Some(why),
             "{value}"
         );
     }
     assert_eq!(
-        config.refuse(
-            setup::ROOTS,
-            &one(format!("{mount}/singularr-own-queue"), cache)
-        ),
+        config
+            .refuse(
+                setup::ROOTS,
+                &one(format!("{mount}/singularr-own-queue"), cache)
+            )
+            .await,
         None
     );
 }

@@ -181,20 +181,25 @@ fn read_file(dir: &Path, name: &str) -> Result<String, FolderProblem> {
 /// the folder, never a reason to read none of it. It reads files; call it off the async threads
 /// ([`folder`] does).
 pub fn read_folder(path: &str) -> Folder {
-    read_folder_in(path, None)
+    Arc::unwrap_or_clone(read_folder_in(path, None, listing(path), None))
 }
 
 /// [`read_folder`], with what the settings give merged into what the controller file leaves out
 /// before the flows are held to it: the queue roots when it names none, the library template
 /// when it names none. Without a controller file the settings give both. A folder or a
 /// controller file that does not read gives neither: no queue root is in force.
-fn read_folder_in(path: &str, saved: Option<&Saved>) -> Folder {
+fn read_folder_in(
+    path: &str,
+    saved: Option<&Saved>,
+    listed: std::io::Result<Listing>,
+    reuse: Option<&Fingerprint>,
+) -> Arc<Folder> {
     let mut out = Folder {
         path: path.to_string(),
         ..Folder::default()
     };
-    let dir = match std::fs::canonicalize(path) {
-        Ok(dir) => dir,
+    let (dir, entries) = match listed {
+        Ok(found) => found,
         Err(e) => {
             out.problems.push(FolderProblem::new(
                 ".",
@@ -202,24 +207,12 @@ fn read_folder_in(path: &str, saved: Option<&Saved>) -> Folder {
                 Some(e.kind().to_string()),
             ));
             out.controller = merge(&mut out, ControllerRead::Unread("."), saved);
-            return out;
-        }
-    };
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) => {
-            out.problems.push(FolderProblem::new(
-                ".",
-                "Couldn't read",
-                Some(e.kind().to_string()),
-            ));
-            out.controller = merge(&mut out, ControllerRead::Unread("."), saved);
-            return out;
+            return Arc::new(out);
         }
     };
     let mut names: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        match entry.file_name().into_string() {
+    for name in entries {
+        match name.into_string() {
             Ok(name) => names.push(name),
             Err(raw) => out.problems.push(FolderProblem::new(
                 &raw.to_string_lossy(),
@@ -261,8 +254,24 @@ fn read_folder_in(path: &str, saved: Option<&Saved>) -> Folder {
             }
         }
     }
-    let controller = merge(&mut out, controller, saved);
-    let at = installation(controller.as_ref());
+    out.controller = merge(&mut out, controller, saved);
+    // A permission or link change need not change size or modification time.
+    // Always read both pins before reusing the parsed flows. Compare the setup
+    // in force, including any values taken from settings. No I/O under the lock.
+    if let Some(print) = reuse
+        && out.problems.is_empty()
+    {
+        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = cache.get(path)
+            && c.fingerprint == *print
+            && c.folder.pins == out.pins
+            && c.folder.controller == out.controller
+            && c.folder.template == out.template
+        {
+            return c.folder.clone();
+        }
+    }
+    let at = installation(out.controller.as_ref());
     for name in names {
         if name.starts_with('_') || !name.ends_with(".toml") {
             continue;
@@ -311,8 +320,7 @@ fn read_folder_in(path: &str, saved: Option<&Saved>) -> Folder {
         }
         out.flows.push((name, flow));
     }
-    out.controller = controller;
-    out
+    Arc::new(out)
 }
 
 /// What the controller file pins, and with the settings `saved` the controller in force: the
@@ -356,30 +364,12 @@ fn merge(
 }
 
 /// What a read of the flows folder saw of its files: each one's name, size and time of change.
-type Fingerprint = Vec<(String, u64, Option<SystemTime>)>;
+type Listing = (std::path::PathBuf, Vec<std::ffi::OsString>);
+type Fingerprint = Vec<(std::ffi::OsString, u64, Option<SystemTime>)>;
 
 struct Cached {
     fingerprint: Fingerprint,
-    /// What the settings gave the read; `None` for a read of the folder alone.
-    saved: Option<Saved>,
     folder: Arc<Folder>,
-}
-
-impl Cached {
-    /// The read serves these settings: the same as it had, or nothing it took from them changed
-    /// (a read that took nothing of them, its folder or controller file unread, serves any).
-    fn serves(&self, saved: Option<&Saved>) -> bool {
-        let pins = &self.folder.pins;
-        match (self.saved.as_ref(), saved) {
-            (None, None) => true,
-            (Some(had), Some(now)) => {
-                pins.unread.is_some()
-                    || ((pins.roots || had.roots == now.roots)
-                        && (pins.template.is_some() || had.template == now.template))
-            }
-            _ => false,
-        }
-    }
 }
 
 /// Each flows folder as it was last read, by its path, with what its files were then. A process
@@ -388,16 +378,27 @@ static CACHE: Mutex<BTreeMap<String, Cached>> = Mutex::new(BTreeMap::new());
 /// The most folders the cache keeps.
 const MOST_CACHED: usize = 64;
 
-fn fingerprint(path: &str) -> Fingerprint {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return Vec::new();
-    };
+// The cache and the controller must use the same complete directory listing.
+// Even one missing entry could be the controller that pins the queue roots.
+fn listed_names(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> std::io::Result<Vec<std::ffi::OsString>> {
+    entries.map(|entry| entry.map(|e| e.file_name())).collect()
+}
+
+fn listing(path: &str) -> std::io::Result<Listing> {
+    let dir = std::fs::canonicalize(path)?;
+    let entries = listed_names(std::fs::read_dir(&dir)?)?;
+    Ok((dir, entries))
+}
+
+fn fingerprint((dir, entries): &Listing) -> Fingerprint {
     let mut out: Fingerprint = entries
-        .flatten()
-        .map(|e| {
-            let meta = std::fs::metadata(e.path()).ok();
+        .iter()
+        .map(|name| {
+            let meta = std::fs::metadata(dir.join(name)).ok();
             (
-                e.file_name().to_string_lossy().into_owned(),
+                name.clone(),
                 meta.as_ref().map_or(0, std::fs::Metadata::len),
                 meta.and_then(|m| m.modified().ok()),
             )
@@ -411,17 +412,9 @@ fn fingerprint(path: &str) -> Fingerprint {
 /// again. The cache is not held while the files are read: the settings read what it pins
 /// ([`cached`]) on the async threads.
 fn folder_now(path: &str, fresh: bool, saved: Option<&Saved>) -> Arc<Folder> {
-    let print = fingerprint(path);
-    if !fresh {
-        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(c) = cache.get(path)
-            && c.fingerprint == print
-            && c.serves(saved)
-        {
-            return c.folder.clone();
-        }
-    }
-    let folder = Arc::new(read_folder_in(path, saved));
+    let listed = listing(path);
+    let print = listed.as_ref().map(fingerprint).unwrap_or_default();
+    let folder = read_folder_in(path, saved, listed, (!fresh).then_some(&print));
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if cache.len() >= MOST_CACHED && !cache.contains_key(path) {
         cache.clear();
@@ -430,7 +423,6 @@ fn folder_now(path: &str, fresh: bool, saved: Option<&Saved>) -> Arc<Folder> {
         path.to_string(),
         Cached {
             fingerprint: print,
-            saved: saved.cloned(),
             folder: folder.clone(),
         },
     );
@@ -453,8 +445,9 @@ async fn read_off_thread(path: &str, fresh: bool, saved: Option<Saved>) -> Arc<F
     }
 }
 
-/// The flows folder, read again only when one of its files changed since the last read, or
-/// when `fresh` asks (Import). The files are read on a blocking thread.
+/// Read the controller and its template on every pass. Reuse parsed flows until
+/// the listing or effective setup changes, or until Import asks for a fresh read.
+/// The files are read on a blocking thread.
 pub async fn folder(path: &str, fresh: bool) -> Arc<Folder> {
     read_off_thread(path, fresh, None).await
 }
@@ -911,5 +904,117 @@ fn compare(
             .filter(|c| !c.same && c.why.is_none())
             .count(),
         settings,
+    }
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_pins_need_a_readable_source_even_when_size_and_mtime_match() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let parent = std::env::temp_dir().join(format!(
+            "flow-access-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = parent.join("flows");
+        let inputs = dir.join("inputs");
+        fs::create_dir_all(&inputs).unwrap();
+        let path = dir.to_str().unwrap();
+        let template = "_library.json";
+        // The same file through two paths. Only the inside path can be read.
+        // This also works when the test runs as root and chmod cannot deny access.
+        for (name, body) in [
+            (
+                CONTROLLER_FILE,
+                "library_template = \"_library.json\"\n[[root]]\nid = \"media\"\npath = \"/media/queue\"\ncache = \"/media/cache\"\n",
+            ),
+            (template, r#"{"containerFilter":"mkv"}"#),
+        ] {
+            fs::write(inputs.join(name), body).unwrap();
+            fs::hard_link(inputs.join(name), parent.join(name)).unwrap();
+            symlink(inputs.join(name), dir.join(name)).unwrap();
+        }
+        let print = fingerprint(&listing(path).unwrap());
+        let point = |name: &str, at: &Path| {
+            fs::remove_file(dir.join(name)).unwrap();
+            symlink(at.join(name), dir.join(name)).unwrap();
+            assert_eq!(fingerprint(&listing(path).unwrap()), print);
+        };
+        let read = || folder_now(path, false, None);
+        let first = read();
+        assert_eq!(first.controller.as_ref().unwrap().roots[0].id, "media");
+        assert!(Arc::ptr_eq(&first, &read()));
+        point(CONTROLLER_FILE, &parent);
+        let blocked = read();
+        assert_eq!(blocked.pins.unread.as_deref(), Some(CONTROLLER_FILE));
+        assert!(blocked.controller.is_none() && blocked.template.is_none());
+        point(CONTROLLER_FILE, &inputs);
+        assert_eq!(read().controller.as_ref().unwrap().roots[0].id, "media");
+        point(template, &parent);
+        let missing = read();
+        assert!(missing.template.is_none());
+        assert!(missing.problems.iter().any(|p| p.file == template));
+        point(template, &inputs);
+        let recovered = read();
+        assert!(recovered.problems.is_empty());
+        assert_eq!(
+            recovered.template.as_ref().unwrap()["containerFilter"],
+            "mkv"
+        );
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn an_incomplete_listing_never_enables_saved_roots_and_an_empty_folder_recovers() {
+        let dir = std::env::temp_dir().join(format!(
+            "flow-listing-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.to_str().unwrap();
+        let saved = Saved {
+            roots: vec![Root {
+                id: "media".into(),
+                path: "/queue".into(),
+                cache: "/cache".into(),
+                reserved: Vec::new(),
+            }],
+            template: json!({}),
+        };
+        let unread = folder_now(path, false, Some(&saved));
+        assert_eq!(unread.pins.unread.as_deref(), Some("."));
+        assert!(unread.controller.is_none());
+        std::fs::create_dir(&dir).unwrap();
+        let empty = folder_now(path, false, Some(&saved));
+        assert!(empty.pins.unread.is_none());
+        assert_eq!(empty.controller.as_ref().unwrap().roots[0].id, "media");
+        assert!(Arc::ptr_eq(&empty, &folder_now(path, false, Some(&saved))));
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "notes").unwrap();
+        let partial = listed_names(std::fs::read_dir(&dir).unwrap().chain(std::iter::once(Err(
+            std::io::ErrorKind::PermissionDenied.into(),
+        ))));
+        let failed = read_folder_in(
+            path,
+            Some(&saved),
+            partial.map(|names| (dir.clone(), names)),
+            None,
+        );
+        assert_eq!(failed.pins.unread.as_deref(), Some("."));
+        assert!(failed.controller.is_none() && failed.template.is_none());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(folder_now(path, false, Some(&saved)).controller.is_none());
     }
 }

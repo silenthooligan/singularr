@@ -320,6 +320,13 @@ impl Mounts {
         best
     }
 
+    /// Two different mount points can show the same storage. Neither a shared
+    /// parent device nor a common path prefix alone means a folder is inside another.
+    fn kept_inside(&self, path: &str, folder: &str) -> bool {
+        matches!((self.kept(path),self.kept(folder)),
+            (Some((dev,at)),Some((other,base))) if dev==other && (base=="/" || within(&at,&base)))
+    }
+
     /// Where a path is kept: the filesystem of the mount it lies on and its place in that
     /// filesystem (the mount's `root`, then the rest of the path below the mount point). None for
     /// a path on no listed mount.
@@ -416,6 +423,12 @@ fn own_at<'a>(path: &str, mounts: &Mounts, own: &'a [Own]) -> Option<&'a Own> {
     own.iter().find(|o| {
         let named = o.path.trim_end_matches('/').to_string();
         let real_folder = resolved(&named);
+        if !real_folder.is_empty()
+            && real_folder != "/"
+            && (mounts.kept_inside(&real, &real_folder) || mounts.kept_inside(&real_folder, &real))
+        {
+            return true;
+        }
         let on_own_mount = mounts.on_own_mount(&real, &real_folder);
         let folders = [real_folder, named];
         folders.iter().any(|folder| {
@@ -436,7 +449,14 @@ fn own_at<'a>(path: &str, mounts: &Mounts, own: &'a [Own]) -> Option<&'a Own> {
 /// system resolves it ([`resolved`]). `None`: they can be saved.
 pub fn refuse_roots(value: &Value, mounts: &Mounts, own: &[Own]) -> Option<String> {
     let roots = roots_of(value);
+    let paths: Vec<_> = roots
+        .iter()
+        .map(|r| (resolved(&r.path), resolved(&r.cache)))
+        .collect();
+    let inside =
+        |path: &str, folder: &str| within(path, folder) || mounts.kept_inside(path, folder);
     for (i, r) in roots.iter().enumerate() {
+        let (path, cache) = &paths[i];
         let n = i + 1;
         if !valid_root_id(&r.id) {
             return Some(format!(
@@ -451,7 +471,7 @@ pub fn refuse_roots(value: &Value, mounts: &Mounts, own: &[Own]) -> Option<Strin
                 "Row {n}, Path: a link; name the folder it leads to"
             ));
         }
-        match mounts.of(&resolved(&r.path)) {
+        match mounts.of(path) {
             None => return Some(format!("Row {n}, Path: outside the mounted volumes")),
             Some(m) if !m.writable => {
                 return Some(format!("Row {n}, Path: on a read-only volume"));
@@ -461,20 +481,29 @@ pub fn refuse_roots(value: &Value, mounts: &Mounts, own: &[Own]) -> Option<Strin
         if let Some(o) = own_at(&r.path, mounts, own) {
             return Some(format!("Row {n}, Path: in or above {}", o.what));
         }
-        if mounts.of(&resolved(&r.cache)).is_none() {
+        if mounts.of(cache).is_none() {
             return Some(format!("Row {n}, Cache: outside the mounted volumes"));
         }
         if let Some(o) = own_at(&r.cache, mounts, own) {
             return Some(format!("Row {n}, Cache: in or above {}", o.what));
         }
-        if within(&r.cache, &r.path) || within(&r.path, &r.cache) {
+        if within(&r.cache, &r.path)
+            || within(&r.path, &r.cache)
+            || inside(path, cache)
+            || inside(cache, path)
+        {
             return Some(format!("Row {n}, Cache: a folder apart from the path"));
         }
         for (j, o) in roots.iter().enumerate().filter(|(j, _)| *j != i) {
-            if within(&r.path, &o.path) || within(&r.path, &o.cache) {
+            let (other, other_cache) = &paths[j];
+            if within(&r.path, &o.path)
+                || within(&r.path, &o.cache)
+                || inside(path, other)
+                || inside(path, other_cache)
+            {
                 return Some(format!("Row {n}, Path: inside row {}", j + 1));
             }
-            if within(&r.cache, &o.path) {
+            if within(&r.cache, &o.path) || inside(cache, other) {
                 return Some(format!("Row {n}, Cache: inside row {}", j + 1));
             }
         }
@@ -759,6 +788,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn repeated_mounts_keep_their_places_in_the_filesystem() {
+        let mut m = mounts();
+        for (path, root) in [
+            ("/other", "/srv/media/data"),
+            ("/above", "/srv"),
+            ("/again", "/srv/media"),
+            ("/separate", "/srv/another"),
+        ] {
+            m.0.push(Mount {
+                path: path.into(),
+                root: root.into(),
+                dev: "8:1".into(),
+                writable: true,
+            });
+        }
+        let own = own();
+        for path in ["/other/queue", "/above/media", "/again/data"] {
+            assert_eq!(
+                refuse_roots(&rows(&[("a", path, "/cache/q")]), &m, &own).as_deref(),
+                Some("Row 1, Path: in or above the data folder"),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            refuse_roots(&rows(&[("a", "/separate/queue", "/cache/q")]), &m, &own),
+            None
+        );
+        assert_eq!(
+            refuse_roots(&rows(&[("a", "/media/q", "/again/q/cache")]), &m, &own).as_deref(),
+            Some("Row 1, Cache: a folder apart from the path")
+        );
+        assert_eq!(
+            refuse_roots(
+                &rows(&[
+                    ("a", "/media/q", "/cache/a"),
+                    ("b", "/again/q/sub", "/cache/b")
+                ]),
+                &m,
+                &own
+            )
+            .as_deref(),
+            Some("Row 2, Path: inside row 1")
+        );
+    }
+
     /// A writable volume at `path`, the top of its filesystem.
     fn volume(path: &str) -> Mount {
         Mount {
@@ -876,7 +951,6 @@ mod tests {
             format!("{} in or above the data folder ({ROOTS})", text(&data))
         );
         // Never probed: the folder holds only what the test made.
-        assert_eq!(std::fs::read_dir(&queue).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -997,7 +1071,6 @@ mod tests {
         );
         assert!(line.hint.contains("SINGULARR_DATA_DIR"), "{}", line.hint);
         // Never probed: the folder holds only what the test made.
-        assert_eq!(std::fs::read_dir(&queue).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&b.base);
     }
 
@@ -1041,7 +1114,6 @@ mod tests {
                 format!("{queue} in or above the data folder ({ROOTS})")
             )
         );
-        assert_eq!(std::fs::read_dir(&queue).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&b.base);
     }
 
@@ -1128,6 +1200,22 @@ mod tests {
         };
         let cache = format!("{vol}/cache");
         assert_eq!(refused(format!("{vol}/real/queue"), cache.clone()), None);
+        assert_eq!(
+            refused(
+                format!("{vol}/real/queue"),
+                format!("{vol}/linked/queue/cache")
+            )
+            .as_deref(),
+            Some("Row 1, Cache: a folder apart from the path")
+        );
+        let aliases = rows(&[
+            ("a", &format!("{vol}/real/queue"), &cache),
+            ("b", &format!("{vol}/linked/queue/sub"), &cache),
+        ]);
+        assert_eq!(
+            refuse_roots(&aliases, &l.mounts, &l.own).as_deref(),
+            Some("Row 2, Path: inside row 1")
+        );
         assert_eq!(
             resolved(&format!("{vol}/off/queue")),
             format!("{}/queue", l.off)

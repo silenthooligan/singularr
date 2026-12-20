@@ -40,6 +40,9 @@
   .st-src .mq-icon { color: var(--text-3); inline-size: 13px; block-size: 13px; }
   .st-src code { padding: 0 5px; border-radius: 3px; background: var(--raised); color: var(--text); font-size: var(--fs-xs); line-height: 18px; }
   .st-src[data-src="saved"] .mq-icon { color: var(--ok); }
+  @media (min-width: 721px) {
+    .st-row[data-dirty] .st-src[data-src="saved"] { display: none; }
+  }
   .st-src[data-src="environment"] .mq-icon, .st-src[data-src="file"] .mq-icon { color: var(--info); }
   .st-why { display: inline-flex; align-items: flex-start; gap: 6px; color: var(--text-2); font-size: var(--fs-sm); }
   .st-why .mq-icon { inline-size: 13px; block-size: 13px; margin-block-start: 2px; flex: none; color: var(--info); }

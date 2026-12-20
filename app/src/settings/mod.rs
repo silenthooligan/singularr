@@ -48,14 +48,20 @@ impl Described for Config {
     /// The Connected stack needs a configured Radarr or Sonarr to keep the catalog. Queue roots
     /// lie on the process's writable mounts, apart from each other and from the app's own
     /// folders, and a library scans at least one container.
-    fn refuse(&self, key: &str, value: &serde_json::Value) -> Option<String> {
+    async fn refuse(&self, key: &str, value: &serde_json::Value) -> Option<String> {
         use crate::processing::setup;
         match key {
             "general.managementPath" => (value.as_str() == Some("connected")
                 && !self.integrations.iter().any(|i| i.configured_manager()))
             .then(|| "Needs a configured Radarr or Sonarr".to_string()),
             setup::ROOTS => {
-                setup::refuse_roots(value, &setup::Mounts::read(), &setup::own_folders(self))
+                let own = setup::own_folders(self);
+                let value = value.clone();
+                tokio::task::spawn_blocking(move || {
+                    setup::refuse_roots(&value, &setup::Mounts::read(), &own)
+                })
+                .await
+                .unwrap_or_else(|_| Some("Could not check the queue folders".to_string()))
             }
             setup::CONTAINERS => value
                 .as_array()
