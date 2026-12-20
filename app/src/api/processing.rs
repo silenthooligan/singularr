@@ -1334,20 +1334,29 @@ pub(super) async fn title_file(
     file: &str,
 ) -> AppResult<(TitleRef, TitleFile, String)> {
     let unknown = || AppError::not_found(format!("There is no title `{title}` in the library."));
-    let id = title_ids(state, title)
-        .await?
-        .first()
-        .copied()
-        .ok_or_else(unknown)?;
+    let ids = title_ids(state, title).await?;
+    let ambiguous = || {
+        AppError::bad_request(
+            "More than one library entry matches this title and file. Review the copies before processing.",
+        )
+    };
+    let id = match ids.as_slice() {
+        [] => return Err(unknown()),
+        [id] => *id,
+        _ => return Err(ambiguous()),
+    };
     let title_ref = catalog_store::title_refs(&state.pool, &[id])
         .await?
         .into_iter()
         .next()
         .ok_or_else(unknown)?;
-    let found = catalog_store::title_files_named(&state.pool, id, file)
-        .await?
-        .into_iter()
-        .find_map(|f| f.full_path().map(|path| (f, path)));
+    let mut files = catalog_store::title_files_named(&state.pool, id, file).await?;
+    if files.len() > 1 {
+        return Err(ambiguous());
+    }
+    let found = files
+        .pop()
+        .and_then(|f| f.full_path().map(|path| (f, path)));
     let Some((held, path)) = found else {
         return Err(AppError::not_found(format!(
             "`{file}` is not a file of {}.",
@@ -1424,9 +1433,13 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
     let title = word(&q.title).ok_or_else(|| {
         AppError::bad_request("`title` is missing: a title id such as movie-603 or show-1396.")
     })?;
-    let file = word(&q.file).ok_or_else(|| {
-        AppError::bad_request("`file` is missing: the name of one of the title's files.")
-    })?;
+    let file = q
+        .file
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| {
+            AppError::bad_request("`file` is missing: the name of one of the title's files.")
+        })?;
     // The worker the processing controller writes to: the controller's flows in force.
     if let Some(worker) = word(&q.service)
         .and_then(|id| state.engines.processor(&id).cloned())
@@ -1726,7 +1739,7 @@ async fn send(
     // A key that names a send already is that send as it stands, however the files moved on.
     let actor = caller.actor();
     let identity = serde_json::json!({
-        "title": body.title.trim(), "file": body.file.trim(), "flow": body.flow.trim()
+        "title": body.title.trim(), "file": body.file, "flow": body.flow.trim()
     });
     match super::acts::named_by_key(state, headers, &actor, None).await {
         Err(r) => return Ok(*r),
@@ -1743,7 +1756,7 @@ async fn send(
         }
         Ok(None) => {}
     }
-    let (title_ref, held, path) = title_file(state, body.title.trim(), body.file.trim()).await?;
+    let (title_ref, held, path) = title_file(state, body.title.trim(), &body.file).await?;
     let wanted = body.flow.trim();
     let offered = processor.flows();
     let Some(flow) = offered.iter().find(|f| f.id == wanted) else {
@@ -2134,6 +2147,7 @@ async fn processing_report(
 /// and the flow's runs so far. `canSend` and `why` say whether Singularr would send at all.
 /// With the controller's worker as `service`: every flow in force with the plan's verdict for
 /// the file (one probe, no manager asked) and whether a run of it would start now.
+/// An ambiguous title or file name returns 400 before the service is asked.
 #[utoipa::path(get, path = "/api/v1/processing/options", tag = "processing", params(OptionsQuery),
     responses((status = 200, body = SendOptions), (status = 400, body = ProblemDoc), (status = 404, description = "No such title, no such file of it, or no service that takes a file", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn processing_options(
@@ -2143,7 +2157,8 @@ async fn processing_options(
     Ok(Json(options(&state, &q).await?))
 }
 
-/// Send one file of a title to a flow.
+/// Send one file of a title to a flow. The title and file name must identify a single
+/// library file. Ambiguous matches return 400.
 ///
 /// A bridge with write access sends an outbox act once per Idempotency-Key or request hash
 /// in a five minute window. A controller start checks for an open run on the source and
@@ -2155,7 +2170,7 @@ async fn processing_options(
     responses((status = 201, body = StartAnswer),
         (status = 202, description = "The service has not answered within 30 s: the act goes on (`GET /api/v1/acts/{id}`)", body = super::acts::ActView),
         (status = 400, body = ProblemDoc),
-        (status = 403, description = "`singularr.forbidden`: a key whose grants leave the service's `send` (a run of the processing controller: `runs`) out; `singularr.not_allowed`: Singularr may only read the service, or the title is protected in its manager", body = ProblemDoc),
+        (status = 403, description = "The key lacks a required grant, the service is read-only, the title is protected in Singularr or its manager, or a non-owner requested a trial", body = ProblemDoc),
         (status = 404, description = "No such title or file", body = ProblemDoc),
         (status = 409, description = "`singularr.already_staged`: the service has the file already; `singularr.not_offered`: it takes no file on demand", body = ProblemDoc),
         (status = 422, description = "`singularr.refused`: the service refused, in its own words; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc),

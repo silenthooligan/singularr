@@ -9217,7 +9217,7 @@
         "tags": [
           "processing"
         ],
-        "summary": "What handing one file of a title to a service would do, flow by flow, before anything is\nsent: whether each flow fits the file, what the service says it would do with it (asked\nnow, with a GET that changes nothing), the worker library and flow the file would go to,\nand the flow's runs so far. `canSend` and `why` say whether Singularr would send at all.\nWith the controller's worker as `service`: every flow in force with the plan's verdict for\nthe file (one probe, no manager asked) and whether a run of it would start now.",
+        "summary": "What handing one file of a title to a service would do, flow by flow, before anything is\nsent: whether each flow fits the file, what the service says it would do with it (asked\nnow, with a GET that changes nothing), the worker library and flow the file would go to,\nand the flow's runs so far. `canSend` and `why` say whether Singularr would send at all.\nWith the controller's worker as `service`: every flow in force with the plan's verdict for\nthe file (one probe, no manager asked) and whether a run of it would start now.\nAn ambiguous title or file name returns 400 before the service is asked.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "processing_options",
         "parameters": [
@@ -9295,7 +9295,7 @@
         "tags": [
           "processing"
         ],
-        "summary": "What a plan is asked with.",
+        "summary": "Plan a manual run. The title and file name must identify a single library file.\nIf several files match or the file changes during planning, review the copies and try again.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "processing_plan",
         "requestBody": {
@@ -9988,7 +9988,7 @@
           "processing"
         ],
         "summary": "Run a rule now for the files it matches: the ones not sent before, at most fifty, each\ndecided and logged like an import. For a rule that is on, while Singularr may act on its\nservice, and for a key whose `processing` grant covers the service's `send`; for a rule on one\nof Singularr's flows, its `runs` and the worker's `enqueue`.",
-        "description": "**Grant:** `processing`, or `processing` narrowed to the integration's `send`.",
+        "description": "**Grant:** `processing`, or `processing` narrowed to the integration's `send`. The `send` action is for a bridge. For a controller flow, a narrowed grant must include `singularr: runs` and the worker's `enqueue`. A file can also require manager actions for hand-back.",
         "operationId": "rules_run",
         "parameters": [
           {
@@ -10162,7 +10162,7 @@
         "tags": [
           "processing"
         ],
-        "summary": "Send one file of a title to a flow.",
+        "summary": "Send one file of a title to a flow. The title and file name must identify a single\nlibrary file. Ambiguous matches return 400.",
         "description": "A bridge with write access sends an outbox act once per Idempotency-Key or request hash\nin a five minute window. A controller start checks for an open run on the source and\nreturns the queued run and plan. It does not use the bridge idempotency key.\nAn owner can request a trial with an explicit worker and `\"trial\": true`. An eligible\nnative conversion keeps the trial output in the run folder. The library stays unchanged.\n\n**Grant:** `processing`, or `processing` narrowed to the integration's `send`. A run of the processing controller's worker: `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may start a trial.",
         "operationId": "processing_send",
         "parameters": [
@@ -10228,7 +10228,7 @@
             }
           },
           "403": {
-            "description": "`singularr.forbidden`: a key whose grants leave the service's `send` (a run of the processing controller: `runs`) out; `singularr.not_allowed`: Singularr may only read the service, or the title is protected in its manager",
+            "description": "The key lacks a required grant, the service is read-only, the title is protected in Singularr or its manager, or a non-owner requested a trial",
             "content": {
               "application/json": {
                 "schema": {
@@ -10504,7 +10504,7 @@
         "tags": [
           "processing"
         ],
-        "summary": "A trial can only retry a failed verification, using the retained output.\nFor a normal worker failure the run is queued again in its class, and once the queue admits it Tdarr's\nrecord of its file is removed and the run handed over again (the toolkit skips the steps done).",
+        "summary": "A retry checks the title's current protection even when the earlier run predates it.\nA trial can only retry a failed verification, using the retained output.\nFor a normal worker failure the run is queued again in its class, and once the queue admits it Tdarr's\nrecord of its file is removed and the run handed over again (the toolkit skips the steps done).",
         "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial.",
         "operationId": "processing_retry",
         "parameters": [
@@ -10538,7 +10538,7 @@
             }
           },
           "403": {
-            "description": "A key without the grant, or `singularr.not_allowed`: Tdarr's record removal is read-only",
+            "description": "The title is protected, the key lacks a required grant or record removal is read-only",
             "content": {
               "application/json": {
                 "schema": {
@@ -21134,6 +21134,13 @@
               "object",
               "null"
             ]
+          },
+          "retryBlocked": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a retry is unavailable after a protection change."
           },
           "run": {
             "$ref": "#/components/schemas/ControllerRunView"

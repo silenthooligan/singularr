@@ -56,6 +56,26 @@ async fn the_tag_read_protects_the_tagged_titles_once_and_keeps_a_persons_clear(
             "title {title}"
         );
     }
+    // The worker is absent. A retry must honor an unread manager tag before
+    // consulting the worker, even for a failed run that predates the saved title key.
+    sqlx::query(
+        "INSERT INTO processing_runs (id,integration,job_id,flow,trigger_text,state,created_at,raw,
+            requested_by,controller,flow_key,flow_version,class,title_id)
+         VALUES ('worker:tagged','worker','tagged','flow','manual','failed',now(),'{}',
+            'user:original',true,'flow',1,'hand',$1)",
+    )
+    .bind(damsel)
+    .execute(pool)
+    .await
+    .unwrap();
+    let retry = "/api/v1/processing/runs/worker:tagged/retry";
+    let (status, _, denied) = call(&app, "POST", retry, &OWNER, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["detail"], protections::PROTECTED);
+    assert_eq!(
+        protections::unread(pool, &st.engines).await.unwrap(),
+        unread
+    );
     // A person clears one before any read: the clear holds against the read to come.
     let path = format!("/api/v1/processing/protections/movie-{DAMSEL}");
     let (status, _, body) = call(&app, "DELETE", &path, &OWNER, None).await;
@@ -67,6 +87,16 @@ async fn the_tag_read_protects_the_tagged_titles_once_and_keeps_a_persons_clear(
     assert!(!cleared.holds());
     assert_eq!(cleared.set_by, "tag:hush-keep");
     assert!(!protections::protected(pool, damsel, &unread).await.unwrap());
+
+    let row = singularr::processing::store::one(pool, "worker:tagged")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !protections::retry_protected(&mut pool.acquire().await.unwrap(), &st.engines, &row)
+            .await
+            .unwrap()
+    );
 
     // The read protects the tagged title that has no row, and only it.
     assert_eq!(protections::read_tags(pool, &unread).await.unwrap(), 1);

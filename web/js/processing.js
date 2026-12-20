@@ -314,6 +314,7 @@
       ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${s.kind === 'verify' ? checksBlock(s.evidence?.handback) : ''}${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
       ${c.result ? html`<details class="mq-proc-steps"><summary>Result</summary>${code(c.result)}</details>` : ''}
       ${c.run?.trial ? '' : handbackBlock(c.handback)}
+      ${c.retryBlocked ? html`<p class="muted">${c.retryBlocked}. Retry is unavailable.</p>` : ''}
       ${c.canRetry || c.canCancel ? html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>${c.run?.trial ? 'Retry verification' : 'Retry'}</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
   }
   function controllerActions(el, run, d, opts, refreshTrial) {
@@ -410,9 +411,24 @@
     const q = asks ? `/processing/options?title=${encodeURIComponent(title.id)}&file=${encodeURIComponent(file.fileName)}` : '';
     const workers = (s.services || []).filter(x => x.role === 'worker');
     const sample = MQ.live ? null : await sampleOf(title, file);
+    /* A missing route on an older server can fall back to its flows. A refused
+       library selection cannot. A bridge can still handle a file with no manager. */
+    let refused = false;
+    const readOptions = path => MQ.fetchJson(path).catch(error => {
+      if (error?.status === 400) refused = true;
+      return null;
+    });
     const [opt, ...theirs] = asks
-      ? await Promise.all([MQ.api(q), ...workers.map(w => MQ.api(`${q}&service=${encodeURIComponent(w.id)}`))])
+      ? await Promise.all([readOptions(q), ...workers.map(w => readOptions(`${q}&service=${encodeURIComponent(w.id)}`))])
       : [null, sample?.options || null];
+    if (refused && !opt && !theirs.some(Boolean)) {
+      MQ.dialog({
+        title: 'Send to processing',
+        body: html`<p role="alert">Could not select one library file. Review the copies of this title and make sure the file name is unique.</p>`,
+        foot: html`<button type="button" class="mq-btn" data-close>Close</button>`,
+      });
+      return;
+    }
     const options = Array.isArray(opt?.options) ? opt.options : null;
     const mine = (title?.processing?.runs || []).filter(r => r.source?.file === file?.fileName || r.result?.file === file?.fileName);
     /* What the file is, in the names of every table (`media`); an answer without them gives its words. */

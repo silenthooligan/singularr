@@ -2053,6 +2053,22 @@ async fn a_rule_on_a_singularr_flow_shadows_then_queues_one_run_of_its_class() {
         (ACTOR, Some("Keep the remux"))
     );
 
+    // The protection does not cancel a queued rule run. If it later fails,
+    // it cannot be reopened while the same protection holds.
+    let queued = store::one(&t.pool, &run.id).await.unwrap().unwrap();
+    assert_eq!(queued.state, "queued");
+    sqlx::query("UPDATE processing_runs SET state='failed', failure='enqueue', finished_at=now() WHERE id=$1")
+        .bind(&run.id).execute(&t.pool).await.unwrap();
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/processing/runs/{}/retry", run.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["detail"], protections::PROTECTED);
+
     // Cleared, and the flow a draft (the controller without its launcher): the rules hold, with
     // the draft's words.
     let (status, _) = call(
@@ -5460,6 +5476,12 @@ async fn desktop_trial_is_explicit_owner_only_and_compares_the_matching_current_
         .await
         .unwrap();
     assert_eq!(count, 0);
+    for (url, body) in [(plans, &ask), (starts, &ask), (starts, &trial)] {
+        let mut spaced = body.clone();
+        spaced["file"] = json!(format!(" {NAME}"));
+        let (status, error) = call(&app, "POST", url, Some(spaced)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    }
     // A basename is insufficient when several files of the same title share it.
     sqlx::query(
         "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
@@ -5469,10 +5491,22 @@ async fn desktop_trial_is_explicit_owner_only_and_compares_the_matching_current_
          FROM copies WHERE engine_file_id = 456",
     )
     .execute(&t.pool).await.unwrap();
-    let (_, duplicate) = call(&app, "POST", plans, Some(ask.clone())).await;
-    assert_eq!(duplicate["canTrial"], false);
-    let (status, _) = call(&app, "POST", starts, Some(trial.clone())).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (url, body) in [(plans, &ask), (starts, &ask), (starts, &trial)] {
+        let (status, duplicate) = call(&app, "POST", url, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{duplicate}");
+        assert!(
+            duplicate["detail"]
+                .as_str()
+                .unwrap()
+                .contains("More than one"),
+            "{duplicate}"
+        );
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_runs")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
     sqlx::query("DELETE FROM copies WHERE engine_file_id = 999")
         .execute(&t.pool)
         .await
@@ -5617,6 +5651,31 @@ async fn desktop_trial_is_explicit_owner_only_and_compares_the_matching_current_
     );
     assert_eq!(std::fs::read(place.source()).unwrap(), original);
     assert_eq!(std::fs::read(output).unwrap(), original);
+    // A failed retained trial obeys the same protection as a conversion.
+    sqlx::query("UPDATE processing_runs SET state='failed', failure='verify' WHERE id=$1")
+        .bind(id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let mark = "/api/v1/processing/protections/movie-603";
+    assert_eq!(
+        call(&app, "PUT", mark, Some(json!({}))).await.0,
+        StatusCode::OK
+    );
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    assert_eq!(detail["controller"]["canRetry"], false);
+    assert_eq!(
+        detail["controller"]["retryBlocked"],
+        "Protected from processing"
+    );
+    let (status, reply) = call(&app, "POST", &format!("{url}/retry"), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["detail"], "Protected from processing");
+    assert_eq!(
+        call(&app, "DELETE", mark, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+
     // Sonarr mapped both episodes to a file whose name lists only the first.
     let shows = place.at("media/shows/Show (2020)");
     std::fs::create_dir_all(&shows).unwrap();
@@ -6192,6 +6251,112 @@ async fn a_hand_waits_for_the_enqueue_s_reads() {
         "the delivery holds it, whatever the caller"
     );
     marked_not_sent(&st, &app, &id, enqueue).await;
+    t.drop_db().await;
+}
+
+/// A title can be protected between failure and Retry. A cached offer of Retry
+/// gives neither the owner nor a key a way to override today's protection.
+#[tokio::test]
+async fn a_protected_title_cannot_be_retried_until_cleared() {
+    use singularr::core::model::{Area, Grant, SINGULARR};
+    use singularr::processing::protections;
+    let Some(t) = TestDb::new("retry_protected").await else {
+        return;
+    };
+    let place = Place::new("retry-protected");
+    let (fake, st, app, deps) = applied(&t, &place, None, "convert-hevc", true).await;
+    let (id, _, enqueue) = late_enqueue(&fake, &st, &app, &deps).await;
+    marked_not_sent(&st, &app, &id, enqueue).await;
+    let path = format!("/api/v1/processing/runs/{id}");
+    let retry = format!("{path}/retry");
+    let key = key_with(
+        &st,
+        "Retry",
+        vec![Grant::only(
+            Area::Processing,
+            &[
+                (SINGULARR, &["runs"]),
+                ("tdarr", &["enqueue", "record-remove"]),
+                ("radarr", &["import-file", "edit"]),
+            ],
+        )],
+    )
+    .await;
+    let who = ("authorization", key.as_str());
+    let (_, detail) = call(&app, "GET", &path, None).await;
+    assert_eq!(detail["controller"]["canRetry"], true, "{detail}");
+    assert!(detail["controller"].get("retryBlocked").is_none());
+    let mark = "/api/v1/processing/protections/movie-603";
+    let (status, _) = call(&app, "PUT", mark, Some(json!({"reason":"Hold this title"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, detail) = call(&app, "GET", &path, None).await;
+    assert_eq!(detail["controller"]["canRetry"], false);
+    assert_eq!(detail["controller"]["retryBlocked"], protections::PROTECTED);
+    let saved = store::one(&t.pool, &id).await.unwrap().unwrap();
+    for (status, reply) in [
+        call(&app, "POST", &retry, None).await,
+        call_as(&app, who, "POST", &retry, None).await,
+    ] {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+        assert_eq!(reply["detail"], protections::PROTECTED, "{reply}");
+    }
+    assert_eq!(store::one(&t.pool, &id).await.unwrap().unwrap(), saved);
+    assert!(fake.paths("removeOne").is_empty());
+    assert_eq!(fake.paths("scan").len(), 1);
+
+    // An older plan with no saved key and no direct catalog link still names
+    // the manager record. Check both the desktop offer and a direct retry.
+    sqlx::query("UPDATE processing_runs SET title_id=NULL,plan=plan #- '{frame,protection_title}' WHERE id=$1")
+        .bind(&id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (status, reply) = call(&app, "POST", &retry, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    let (_, detail) = call(&app, "GET", &path, None).await;
+    assert_eq!(detail["controller"]["retryBlocked"], protections::PROTECTED);
+    let (status, _) = call(&app, "DELETE", mark, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, reply) = call_as(&app, who, "POST", &retry, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["state"], "queued");
+    t.drop_db().await;
+}
+
+/// Another writer cannot insert the first protection after the last check
+/// but before the run commits. Try a real insert from a second connection at
+/// the journal fence, with no timing assumption about the two transactions.
+#[tokio::test]
+async fn a_retry_serializes_the_first_protection_through_commit() {
+    struct AtCommit(PgPool);
+    #[async_trait::async_trait]
+    impl singularr::core::journal::Fence for AtCommit {
+        async fn check(&self, _: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+            let mut other = self.0.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout = '100ms'")
+                .execute(&mut *other)
+                .await?;
+            let error = sqlx::query("INSERT INTO processing_protections (kind, tmdb_id, set_by) VALUES ('movie',603,'owner')")
+                .execute(&mut *other).await.expect_err("a protection cannot overtake the retry");
+            assert_eq!(
+                error.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("55P03")
+            );
+            other.rollback().await
+        }
+    }
+    let Some(t) = TestDb::new("retry_protection_locked").await else {
+        return;
+    };
+    let place = Place::new("retry-protection-locked");
+    let (fake, st, app, mut deps) = applied(&t, &place, None, "convert-hevc", true).await;
+    let (id, _, enqueue) = late_enqueue(&fake, &st, &app, &deps).await;
+    marked_not_sent(&st, &app, &id, enqueue).await;
+    deps.journal = deps.journal.fenced(Arc::new(AtCommit(t.pool.clone())));
+    let run = runs::retry(&deps, st.engines.processor("tdarr"), &id, ACTOR)
+        .await
+        .unwrap();
+    assert_eq!(run.state, "queued");
     t.drop_db().await;
 }
 
@@ -7145,7 +7310,8 @@ async fn a_hand_back_retry_needs_no_worker() {
     let frame = json!({"integration": "radarr", "type": "radarr", "movie": MOVIE, "file": 456});
     let (id, _, _) = inserted_run(&st, &place, "0000f500", NAMED, frame, None, None, None).await;
     sqlx::query(
-        "UPDATE processing_runs SET state = 'failed', failure = 'import', finished_at = now()
+        "UPDATE processing_runs SET state = 'failed', failure = 'import', finished_at = now(),
+            plan=jsonb_set(plan, '{frame,protection_title}', to_jsonb('movie-603'::text))
           WHERE id = $1",
     )
     .bind(&id)
@@ -7153,6 +7319,24 @@ async fn a_hand_back_retry_needs_no_worker() {
     .await
     .unwrap();
     let app = routes::router(st.clone());
+    use singularr::processing::protections;
+    protections::set(&t.pool, "movie", 603, None, ACTOR)
+        .await
+        .unwrap();
+    let (status, reply) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/processing/runs/{id}/retry"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["detail"], protections::PROTECTED);
+    assert!(
+        protections::clear(&t.pool, "movie", 603, &[], ACTOR)
+            .await
+            .unwrap()
+    );
     let (status, retried) = call(
         &app,
         "POST",

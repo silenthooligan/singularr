@@ -3075,6 +3075,7 @@ pub async fn retry(deps: &RunsDeps, run: &Run, actor: &str) -> Result<Run, runs:
         }
         Err(e) => return Err(e.into()),
     };
+    runs::finish_retry(&mut tx, deps, &again).await?;
     store::set_handback(tx.conn(), &run.id, &hb.value()).await?;
     tx.append_one(run_event(CHANGED, &again, actor, json!({"retry": true})))
         .await?;

@@ -691,6 +691,16 @@ pub async fn queue_in(
     plan[FRAME] = json!({"manager": a.manager, "original_language": a.original_language,
                          "source_fingerprint": a.planned_print, "source_content": content, "steps_hash": a.steps_hash,
                          "native": a.plan.native});
+    if let Some(id) = a.title_id
+        && let Some(title) = sqlx::query_scalar::<_, String>(
+            "SELECT kind || '-' || tmdb_id::text FROM titles WHERE id = $1 AND tmdb_id > 0",
+        )
+        .bind(id)
+        .fetch_optional(tx.conn())
+        .await?
+    {
+        plan[FRAME]["protection_title"] = json!(title);
+    }
     if let Some(source) = a.trial {
         plan[FRAME]["trial_source"] = json!(source);
     }
@@ -1886,6 +1896,33 @@ fn held_by_another(e: &sqlx::Error) -> bool {
         .is_some_and(|c| c == "23505")
 }
 
+/// Check before reading a worker and again inside the transaction that reopens
+/// the run. A protection set during a slow worker read must stop the retry too.
+async fn check_retry(
+    conn: &mut sqlx::PgConnection,
+    deps: &RunsDeps,
+    run: &Run,
+) -> Result<(), RetryError> {
+    if super::protections::retry_protected(conn, &deps.engines, run).await? {
+        return Err(Refused::ReadOnly(super::protections::PROTECTED.to_string()).into());
+    }
+    Ok(())
+}
+
+/// Protect the last read through commit, including a concurrent first INSERT
+/// with no row to lock. This short shared lock allows other readers and retries.
+/// Take it only after all worker reads and the conditional run update.
+pub(super) async fn finish_retry(
+    tx: &mut JournalTx,
+    deps: &RunsDeps,
+    run: &Run,
+) -> Result<(), RetryError> {
+    sqlx::query("LOCK TABLE processing_protections IN SHARE MODE")
+        .execute(tx.conn())
+        .await?;
+    check_retry(tx.conn(), deps, run).await
+}
+
 /// Retry a run that failed: queued again in its class, marked so that once it is admitted Tdarr's
 /// record of its file is removed first (a no-op when Tdarr holds none) and then it is handed over;
 /// the toolkit skips the steps done. Refused while a Tdarr worker is on the file: an enqueue Tdarr
@@ -1905,6 +1942,7 @@ pub async fn retry(
     if run.state != FAILED {
         return Err(Refused::NotNow("Only a failed run can be retried".to_string()).into());
     }
+    check_retry(&mut *deps.pool.acquire().await?, deps, &run).await?;
     if run.trial {
         let source = run.source_path.as_deref().unwrap_or_default();
         if !store::open_of_any_source(&deps.pool, source)
@@ -1928,6 +1966,7 @@ pub async fn retry(
             }
             Err(e) => return Err(e.into()),
         };
+        finish_retry(&mut tx, deps, &again).await?;
         tx.append_one(run_event(CHANGED, &again, actor, json!({"retry": true})))
             .await?;
         tx.commit().await?;
@@ -1989,6 +2028,7 @@ pub async fn retry(
         }
         Err(e) => return Err(e.into()),
     };
+    finish_retry(&mut tx, deps, &again).await?;
     tx.append_one(run_event(CHANGED, &again, actor, json!({"retry": true})))
         .await?;
     tx.commit().await?;

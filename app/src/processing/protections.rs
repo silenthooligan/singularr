@@ -280,6 +280,76 @@ pub async fn protected_titles(
     .collect())
 }
 
+/// A retry must honor both the current catalog link and the protection of the title
+/// originally queued. The latter can survive a catalog rebuild or a removed title.
+pub async fn retry_protected(
+    conn: &mut PgConnection,
+    engines: &EngineSet,
+    run: &super::model::Run,
+) -> Result<bool, sqlx::Error> {
+    let mut unread = tags(engines);
+    if !unread.is_empty() {
+        let read = tags_read(conn).await?;
+        unread.retain(|tag| !read.contains(tag));
+    }
+    let mut titles: Vec<i64> = run.title_id.into_iter().collect();
+    let frame: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT plan -> 'frame' FROM processing_runs WHERE id = $1")
+            .bind(&run.id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+    let frame = frame.unwrap_or_default();
+    // A catalog rebuild can detach a failed run or change its manager's title
+    // link. Older plans still carry the manager's integration and record id.
+    let manager = &frame["manager"];
+    let record = match manager["type"].as_str() {
+        Some("radarr") => manager["movie"].as_i64(),
+        Some("sonarr") => manager["series"].as_i64(),
+        _ => None,
+    };
+    if let (Some(engine), Some(record)) = (manager["integration"].as_str(), record) {
+        titles.extend(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT title_id FROM title_engines WHERE engine = $1 AND engine_title_id = $2",
+            )
+            .bind(engine)
+            .bind(record)
+            .fetch_optional(&mut *conn)
+            .await?,
+        );
+    }
+    if let Some((kind, tmdb)) = frame["protection_title"]
+        .as_str()
+        .and_then(|s| s.split_once('-'))
+        && let Ok(tmdb) = tmdb.parse::<i64>()
+    {
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM processing_protections
+                           WHERE kind = $1 AND tmdb_id = $2 AND cleared_at IS NULL)",
+        )
+        .bind(kind)
+        .bind(tmdb)
+        .fetch_one(&mut *conn)
+        .await?
+        {
+            return Ok(true);
+        }
+        if !unread.is_empty() {
+            titles.extend(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT id FROM titles WHERE kind = $1 AND tmdb_id = $2",
+                )
+                .bind(kind)
+                .bind(tmdb)
+                .fetch_all(&mut *conn)
+                .await?,
+            );
+        }
+    }
+    Ok(!protected_titles(conn, &titles, &unread).await?.is_empty())
+}
+
 /// Whether one catalog title is protected now ([`protected_titles`]).
 pub async fn protected(pool: &PgPool, title: i64, tags: &[String]) -> Result<bool, sqlx::Error> {
     let mut conn = pool.acquire().await?;

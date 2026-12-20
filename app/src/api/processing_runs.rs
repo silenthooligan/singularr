@@ -223,7 +223,7 @@ async fn read_file(
     file: &str,
     capture: bool,
 ) -> AppResult<FileRead> {
-    let (title_ref, held, path) = title_file(state, title.trim(), file.trim()).await?;
+    let (title_ref, held, path) = title_file(state, title.trim(), file).await?;
     let copy_id = held.copy_id.ok_or_else(|| {
         AppError::bad_request("The file is no manager's: folder libraries come later.")
     })?;
@@ -656,18 +656,18 @@ async fn planned(
     chosen: &Chosen,
 ) -> AppResult<Planned> {
     let read = read_file(state, title, file, true).await?;
-    let mut p = plan_read(state, service, title, &read, key, chosen).await?;
-    // The desktop sends a basename. Confirm that it identifies exactly the planned
-    // library copy before offering a trial and again when a start is submitted.
-    if trial_for(&p).is_some() {
-        let ids = super::processing::title_ids(state, title.trim()).await?;
-        let files = catalog_store::title_files_named(&state.pool, p.title_id, file.trim()).await?;
-        if ids.as_slice() != [p.title_id]
-            || !matches!(files.as_slice(), [f] if f.copy_id == Some(read.copy.id)
-                && f.full_path().as_deref() == Some(read.path.as_str()))
-        {
-            p.trial_source = None;
-        }
+    let p = plan_read(state, service, title, &read, key, chosen).await?;
+    // The catalog can change while the manager and the media probe are being read.
+    // Repeat the same unique lookup for every manual run, including trials.
+    let (current, held, path) = title_file(state, title.trim(), file).await?;
+    if current.id != read.title_ref.id
+        || current.id != p.title_id
+        || held.copy_id != Some(read.copy.id)
+        || path != read.path
+    {
+        return Err(AppError::bad_request(
+            "The library file changed. Review a new plan.",
+        ));
     }
     Ok(p)
 }
@@ -1323,6 +1323,9 @@ pub struct ControllerDetail {
     pub handback: Option<Value>,
     /// What the run can be asked now.
     pub can_retry: bool,
+    /// Why a retry is unavailable after a protection change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_blocked: Option<String>,
     pub can_cancel: bool,
 }
 
@@ -1342,6 +1345,14 @@ pub(super) async fn detail(state: &AppState, run: &Run) -> AppResult<Option<Cont
     } else {
         None
     };
+    let eligible = run.state == crate::processing::model::FAILED
+        && (!run.trial
+            || (run.failure.as_deref() == Some(crate::processing::handback::VERIFY)
+                && run.cancel_asked_at.is_none()
+                && run.act_id.is_none()));
+    let blocked = eligible
+        && protections::retry_protected(&mut *state.pool.acquire().await?, &state.engines, run)
+            .await?;
     Ok(Some(ControllerDetail {
         comparison,
         run: ControllerRunView::of(run),
@@ -1364,11 +1375,8 @@ pub(super) async fn detail(state: &AppState, run: &Run) -> AppResult<Option<Cont
             .and_then(|p| p.run_json.clone())
             .filter(|j| j.get("schema").is_some()),
         handback: papers.as_ref().and_then(|p| p.handback.clone()),
-        can_retry: run.state == crate::processing::model::FAILED
-            && (!run.trial
-                || (run.failure.as_deref() == Some(crate::processing::handback::VERIFY)
-                    && run.cancel_asked_at.is_none()
-                    && run.act_id.is_none())),
+        can_retry: eligible && !blocked,
+        retry_blocked: blocked.then(|| protections::PROTECTED.to_string()),
         // A run handing back can be canceled too: a hand-back that cannot go on.
         can_cancel: run.is_open() && (!run.trial || run.cancel_asked_at.is_none()),
     }))
@@ -1643,7 +1651,8 @@ impl Starter for RuleStarter {
     }
 }
 
-/// What a plan is asked with.
+/// Plan a manual run. The title and file name must identify a single library file.
+/// If several files match or the file changes during planning, review the copies and try again.
 #[utoipa::path(post, path = "/api/v1/processing/plans", tag = "processing", request_body = PlanRequest,
     responses((status = 200, body = PlanView), (status = 400, body = ProblemDoc),
         (status = 404, description = "No such title, file, flow or worker", body = ProblemDoc),
@@ -1923,13 +1932,14 @@ fn refused(e: RetryError) -> Result<Response, AppError> {
     }
 }
 
+/// A retry checks the title's current protection even when the earlier run predates it.
 /// A trial can only retry a failed verification, using the retained output.
 /// For a normal worker failure the run is queued again in its class, and once the queue admits it Tdarr's
 /// record of its file is removed and the run handed over again (the toolkit skips the steps done).
 #[utoipa::path(post, path = "/api/v1/processing/runs/{id}/retry", tag = "processing",
     params(("id" = String, Path, description = "The run's id")),
     responses((status = 200, body = ControllerRunView),
-        (status = 403, description = "A key without the grant, or `singularr.not_allowed`: Tdarr's record removal is read-only", body = ProblemDoc),
+        (status = 403, description = "The title is protected, the key lacks a required grant or record removal is read-only", body = ProblemDoc),
         (status = 404, body = ProblemDoc), (status = 409, description = "The run did not fail, or its file has an open run", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
 async fn processing_retry(

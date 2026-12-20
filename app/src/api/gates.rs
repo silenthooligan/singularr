@@ -896,6 +896,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
                     " A run of the processing controller's worker: `{area}`, or `{area}` \
                      narrowed to `{SINGULARR}: runs`. Only the owner may start a trial."
                 ));
+            } else if path == "/processing/rules/{id}/run" {
+                line.push_str(&format!(
+                    " The `send` action is for a bridge. For a controller flow, a narrowed grant must include `{SINGULARR}: runs` and the worker's `enqueue`. A file can also require manager actions for hand-back."
+                ));
             }
             line
         }
@@ -1097,5 +1101,10 @@ mod tests {
         );
         assert!(grant_line("post", "/api/v1/acts/{id}/cancel").contains("act's own"));
         assert!(grant_line("post", "/api/v1/processing/runs").contains("`singularr: runs`"));
+        let rule = grant_line("post", "/api/v1/processing/rules/{id}/run");
+        for grant in ["`send`", "`singularr: runs`", "`enqueue`"] {
+            assert!(rule.contains(grant), "{rule}");
+        }
+        assert!(!rule.contains("trial"));
     }
 }
