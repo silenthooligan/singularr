@@ -233,16 +233,16 @@ async fn next(s: &AppState, f: &Failure) -> AppResult<Next> {
         ("show", Some(season), [number]) => Some((season, *number)),
         _ => return Ok(Next::Skipped("Not a movie or one episode".to_string())),
     };
-    let request = failed::intent_of(&s.pool, f.act_id).await?;
+    let caller = searcher();
+    let retry = failed::retry_of(&s.pool, f, &caller.actor()).await?;
     let searched = native_auto::for_failure(
         s,
-        &searcher(),
+        &caller,
         library,
         f.tmdb_id,
         f.edition.clone(),
         episode,
-        request,
-        f.id,
+        retry,
     )
     .await?;
     Ok(match searched {

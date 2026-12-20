@@ -265,6 +265,7 @@ pub(super) struct Offered<'a> {
     pub confirmed: bool,
     /// The Native request the grab serves (its portal intent), when a request's search took it.
     pub intent: Option<i64>,
+    pub retry: Option<&'a failed::Retry>,
 }
 
 /// What a grab came to.
@@ -303,6 +304,7 @@ pub(super) async fn take(
         again,
         confirmed,
         intent,
+        retry,
     } = o;
     let choices = &library.definition.choices;
     let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
@@ -388,6 +390,15 @@ pub(super) async fn take(
         }
     };
     let client_id = client.id().to_string();
+    // The saved link may have changed since the search resolved its protocol.
+    if let Some(only) = retry.and_then(|retry| retry.only_client.as_deref())
+        && only != client_id
+    {
+        return Ok(Taken::Refused(conflict(
+            "Download client changed",
+            "This retry can only use the original download client.",
+        )));
+    }
     let name = client_name(s, &client_id);
     if let Err(e) = caller.may(Need::act(Area::Acquire, &client_id, GRAB)) {
         return Ok(Taken::Refused(e.problem()));
@@ -453,8 +464,17 @@ pub(super) async fn take(
         category,
         again,
     };
-    let actor = caller.actor();
+    // The worker owns the search event. A replacement on behalf of a key
+    // still needs that key's current grants at delivery and placement.
+    let actor = retry
+        .and_then(|retry| retry.key_actor.clone())
+        .unwrap_or_else(|| caller.actor());
     let mut new = g.act(&actor);
+    // Only the worker sets this field. On a later failure, distinguish
+    // owner retries from those that must stay on one client.
+    if retry.is_some_and(|retry| retry.only_client.is_none()) {
+        new.request["owner_retry"] = serde_json::Value::Bool(true);
+    }
     let hash = outbox::request_hash(
         &new.integration,
         &new.action,
@@ -649,6 +669,7 @@ pub(super) async fn native_grab(
         again: body.again,
         confirmed: body.confirmed,
         intent: None,
+        retry: None,
     };
     Ok(
         match take(&s, &caller, &headers, offered, SEND_WAIT).await? {

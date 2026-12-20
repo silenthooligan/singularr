@@ -544,13 +544,39 @@ pub async fn settle_search(
     Ok(done.rows_affected() == 1)
 }
 
-/// The request a failed grab served (its portal intent): the search again serves it too.
-pub async fn intent_of(pool: &PgPool, act: i64) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar("SELECT intent_id FROM native_grabs WHERE act_id = $1")
-        .bind(act)
-        .fetch_optional(pool)
-        .await
-        .map(Option::flatten)
+/// The scope carried forward by a failed grab. A key's grant to one client
+/// must not acquire the worker's reach, even on a later replacement.
+#[derive(Clone)]
+pub struct Retry {
+    pub failure: i64,
+    pub request: Option<i64>,
+    pub only_client: Option<String>,
+    /// The act, including any later placement check, keeps the original key.
+    pub key_actor: Option<String>,
+}
+
+pub async fn retry_of(pool: &PgPool, f: &Failure, worker: &str) -> Result<Retry, sqlx::Error> {
+    let (request, actor, owner_retry): (Option<i64>, String, bool) = sqlx::query_as(
+        "SELECT g.intent_id, a.actor, (a.request->'owner_retry' = 'true'::jsonb) IS TRUE
+         FROM native_grabs g JOIN acts a ON a.id = g.act_id WHERE g.act_id = $1",
+    )
+    .bind(f.act_id)
+    .fetch_one(pool)
+    .await?;
+    // A worker act predating this marker cannot prove its owner's reach.
+    let owner = if actor == worker {
+        owner_retry
+    } else {
+        actor.starts_with("user:")
+    };
+    Ok(Retry {
+        failure: f.id,
+        request,
+        only_client: (!owner).then(|| f.client.clone()),
+        key_actor: crate::core::auth::key_of_actor(&actor)
+            .is_some()
+            .then_some(actor),
+    })
 }
 
 #[cfg(test)]

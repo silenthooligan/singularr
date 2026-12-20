@@ -46,6 +46,7 @@ use super::native_search::{Found, discover, target};
 use super::processing::{SEND_WAIT, titled};
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
+use crate::acquire::failed::Retry;
 use crate::acquire::grabs::{self, GRAB, scope_of};
 use crate::acquire::native::{self, Asked, DecisionView, Results};
 use crate::acquire::wanted::{aired, holding};
@@ -579,7 +580,7 @@ struct Ask {
     /// The Native request the search serves (its portal intent): its grabs carry it.
     request: Option<i64>,
     /// The failed download whose failure started the search (`acquire::failed`).
-    failure: Option<i64>,
+    retry: Option<Retry>,
 }
 
 impl Ask {
@@ -665,7 +666,11 @@ fn begin_one(
     wait: Duration,
     pressed: bool,
 ) -> Option<Begun> {
-    let key = ask.key(&ask.scope(episode));
+    let mut key = ask.key(&ask.scope(episode));
+    // Only another run of this failure can share its route and intent.
+    if let Some(retry) = &ask.retry {
+        key.push_str(&format!("|failure-{}", retry.failure));
+    }
     let view = ask.view(episode.map(|(season, _)| season));
     let starter = ask.starter.clone();
     let (st, caller, ask, at) = (s.clone(), caller.clone(), ask.clone(), key.clone());
@@ -952,16 +957,6 @@ async fn one(
     // A library that is gone has no revision: -1, never one a search was made under.
     let revision_now = now.as_ref().map_or(-1, |l| l.revision);
     let held_now = holding(&s.pool, library, title_id, episode, &editions, &wanted.tags).await?;
-    let decision = native::decide(
-        &results,
-        lane_now.map(|lane| Profile {
-            lane,
-            policy: &policy_now.hash,
-        }),
-        &held_now,
-        searched,
-        revision_now,
-    );
     // The search remembered, as the interactive list remembers it, and where each protocol goes.
     let options = native_grab::options(
         s,
@@ -978,6 +973,32 @@ async fn one(
         &mut results,
     )
     .await?;
+    if let Some(only) = ask
+        .retry
+        .as_ref()
+        .and_then(|retry| retry.only_client.as_deref())
+    {
+        // The saved links above establish each protocol. Rank only offers
+        // routed to this client, without changing the interactive verdict.
+        results.offers.retain(|offer| {
+            offer
+                .protocol
+                .as_deref()
+                .and_then(|protocol| options.of(protocol))
+                .and_then(|route| route.client.as_deref())
+                == Some(only)
+        });
+    }
+    let decision = native::decide(
+        &results,
+        lane_now.map(|lane| Profile {
+            lane,
+            policy: &policy_now.hash,
+        }),
+        &held_now,
+        searched,
+        revision_now,
+    );
     drop(permit);
     let named = decision.offer.and_then(|i| results.offers.get(i));
     // The offers for it: one of another title, episode or cut has no score.
@@ -1076,6 +1097,7 @@ async fn send(
         again: false,
         confirmed: false,
         intent: ask.request,
+        retry: ask.retry.as_ref(),
     };
     let client = route.and_then(|r| r.client_name.as_deref());
     let (reason, act) = match native_grab::take(s, caller, &HeaderMap::new(), offered, wait).await?
@@ -1122,7 +1144,7 @@ async fn record(
         "client": out.grab.as_ref().map(|g| &g.client),
         "not_sent": out.not_sent.as_ref().map(|n| &n.reason),
         "request": ask.request,
-        "failure": ask.failure,
+        "failure": ask.retry.as_ref().map(|retry| retry.failure),
     });
     let actor = caller.actor();
     let e = match title_id {
@@ -1264,7 +1286,7 @@ pub(super) async fn for_request(
         library,
         starter: starter(caller),
         request: Some(request),
-        failure: None,
+        retry: None,
     };
     let begun = begin_request(s, caller, &ask, request, seasons, episode)?;
     begun.ending.await;
@@ -1297,8 +1319,7 @@ pub(super) async fn for_failure(
     tmdb: i64,
     edition: Option<String>,
     episode: Option<(i32, i32)>,
-    request: Option<i64>,
-    failure: i64,
+    retry: Retry,
 ) -> AppResult<FailureSearch> {
     let skipped = |why: &str| Ok(FailureSearch::Skipped(why.to_string()));
     if !s.config.sync.enabled {
@@ -1356,8 +1377,8 @@ pub(super) async fn for_failure(
         profile: lane.label.clone(),
         library,
         starter: starter(caller),
-        request,
-        failure: Some(failure),
+        request: retry.request,
+        retry: Some(retry),
     };
     let Some(begun) = begin_one(s, caller, &ask, episode, Duration::ZERO, false) else {
         return skipped(SEARCH_BUSY);
@@ -1601,7 +1622,7 @@ pub(super) async fn native_search(
         library,
         starter: starter(&caller),
         request: None,
-        failure: None,
+        retry: None,
     };
     let begun = match season {
         Some(season) => begin_season(&s, &caller, &ask, season, true),

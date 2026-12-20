@@ -528,6 +528,176 @@ async fn a_failed_usenet_job_leaves_a_torrent_of_the_same_name_free() {
             .await
             .unwrap();
     assert_eq!(taken, ("rel-t".to_string(), "torrent".to_string()));
+
+    // The worker should preserve the owner's fallback on the next retry.
+    let running = acts_runtime(&fx.st);
+    super::acts_rest(pool).await;
+    // Confirmation drains the queue itself. Keep only one reader active.
+    running.stop().await;
+    confirm(&fx, act, HASH_1).await;
+    fails(&fx, HASH_1).await;
+    found(
+        &fx,
+        vec![usenet(
+            "nzb-2",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-NEW",
+            603,
+        )],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+    assert_eq!(passed.started, 1);
+    super::acts_rest(pool).await;
+    running.stop().await;
+    let (count, latest) = grabs(pool).await;
+    assert_eq!(count, 3);
+    assert_eq!(
+        release_of(pool, latest.unwrap()).await,
+        "Fixture.Film.1999.1080p.WEB-DL.x265-NEW"
+    );
+    fx.t.drop_db().await;
+}
+
+/// The key can send only to qBittorrent. A retry cannot add a job to
+/// SABnzbd, even after the replacement fails as well.
+#[tokio::test]
+async fn key_retries_stay_on_the_original_client() {
+    check_key_retry("failed_downloads_key_client", KeyRetry::OtherClient).await;
+    check_key_retry("failed_downloads_key_chain", KeyRetry::Replacement).await;
+    check_key_retry("failed_downloads_key_revoked", KeyRetry::Revoked).await;
+}
+
+enum KeyRetry {
+    OtherClient,
+    Replacement,
+    Revoked,
+}
+
+async fn check_key_retry(db: &str, case: KeyRetry) {
+    use singularr::core::model::Need;
+    use singularr::core::outbox::{self, Outbox};
+    use singularr::engines::access::{PLACE, PLACEMENT};
+    let replace_once = !matches!(case, KeyRetry::OtherClient);
+    let Some(fx) = setup(db).await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    let list = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1",
+    )
+    .await;
+    let first = &list["results"]["offers"][0];
+    let (key, key_id) = granted(
+        &fx.st,
+        "Torrents",
+        vec![Grant::only(Area::Acquire, &[("qbittorrent", &["grab"])])],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    let grab = json!({"library":"films", "revision":1, "source":first["connector"],
+        "indexer":first["indexer"], "release":first["release"]})
+    .to_string();
+    let (status, _, answer) = call(
+        &fx.app,
+        "POST",
+        "/api/v1/titles/movie-603/native-grab",
+        &[("authorization", key.as_str())],
+        Some(&grab),
+    )
+    .await;
+    assert!(status.is_success(), "{status}: {answer}");
+    super::acts_rest(pool).await;
+    running.stop().await;
+    let act = grabs(pool).await.1.unwrap();
+    confirm(&fx, act, HASH_1).await;
+    fails(&fx, HASH_1).await;
+    if replace_once {
+        // A different route in the same search does not hide the allowed one.
+        found(
+            &fx,
+            vec![
+                usenet("nzb-1", "Fixture.Film.1999.1080p.WEB-DL.x265-NZB", 603),
+                offer(
+                    "rel-2",
+                    "Fixture.Film.1999.1080p.WEB-DL.x265-NEW",
+                    Some(603),
+                    None,
+                ),
+            ],
+        )
+        .await;
+        let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+        assert_eq!(passed.started, 1);
+        let (count, latest) = grabs(pool).await;
+        assert_eq!(count, 2);
+        let replacement = latest.unwrap();
+        let actor: String = sqlx::query_scalar("SELECT actor FROM acts WHERE id=$1")
+            .bind(replacement)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(actor, format!("key:{key_id}:Torrents"));
+        // Placement checks this same actor. The key only has grab.
+        assert!(
+            Outbox::key_hold(pool, &actor, Need::act(Area::Acquire, PLACEMENT, PLACE))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        if matches!(case, KeyRetry::Revoked) {
+            sqlx::query("UPDATE api_keys SET revoked_at=now() WHERE id=$1")
+                .bind(key_id)
+                .execute(pool)
+                .await
+                .unwrap();
+            deliver_acts(&fx.st).await;
+            let result: (String, Option<String>) =
+                sqlx::query_as("SELECT state, error_class FROM acts WHERE id=$1")
+                    .bind(replacement)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(result, ("failed".into(), Some(outbox::GRANT.into())));
+            assert_eq!(adds(&fx), 1);
+            fx.t.drop_db().await;
+            return;
+        }
+        // Install the replacement listing before draining its send and reads.
+        confirm(&fx, replacement, HASH_2).await;
+        fails(&fx, HASH_2).await;
+    }
+    found(
+        &fx,
+        vec![usenet(
+            "nzb-1",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-NZB",
+            603,
+        )],
+    )
+    .await;
+    let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+    assert_eq!(passed.started, 1);
+    deliver_acts(&fx.st).await;
+    let expected = if replace_once { 2 } else { 1 };
+    assert_eq!(
+        grabs(pool).await.0,
+        expected,
+        "retry left the authorized client"
+    );
+    assert_eq!(adds(&fx), expected as usize);
+    assert_eq!(
+        events(pool, "search_decided").await.len(),
+        expected as usize
+    );
+    assert!(
+        !fx.recorded
+            .calls_sent()
+            .iter()
+            .any(|c| c.url.contains("mode=addurl"))
+    );
     fx.t.drop_db().await;
 }
 
