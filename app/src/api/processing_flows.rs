@@ -356,8 +356,7 @@ pub struct RootView {
 pub struct ControllerView {
     /// The toolkit's launcher on the node. `None`: no node runs the toolkit.
     pub launcher: Option<String>,
-    /// A node runs the step runner, which a step that `runs` there needs: the toolkit, through
-    /// its launcher.
+    /// A node can run steps that require the step runner. Speech support is separate.
     pub runner: bool,
     pub roots: Vec<RootView>,
     /// The library template the compiler starts from is read.
@@ -677,7 +676,7 @@ fn controller_view(folder: Option<&Folder>) -> ControllerView {
     let c = folder.and_then(|f| f.controller.as_ref());
     ControllerView {
         launcher: c.and_then(|c| c.launcher.clone()),
-        runner: flows::installation(c).toolkit,
+        runner: flows::installation(c).runner.available(),
         roots: c
             .map(|c| {
                 c.roots
@@ -2169,6 +2168,32 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_legacy_toolkit_keeps_speech_and_losing_it_blocks_apply() {
+        use singularr_core::flow::compile::Controller;
+        let old = Controller {
+            launcher: Some("/toolkit/run".into()),
+            ..Controller::default()
+        };
+        let mut folder = Folder {
+            controller: Some(old),
+            ..Folder::default()
+        };
+        let flow = Flow::from_json(json!({"key":"spoken", "name":"Spoken",
+            "steps":[{"kind":"audio", "codec":"opus", "asr":true}],
+            "output":{"to":"manager"}}))
+        .unwrap();
+        assert!(controller_view(Some(&folder)).runner);
+        let at = flows::installation(folder.controller.as_ref());
+        assert!(at.runner.speech());
+        assert!(flow.check_save(&at).is_ok());
+        assert_eq!(flow.draft(&at), None);
+        folder.controller = Some(Controller::default());
+        assert!(!controller_view(Some(&folder)).runner);
+        let problem = flows::written(&flow, Some(&folder), None).unwrap_err();
+        assert!(problem.contains("speech recognition"), "{problem}");
+    }
 
     /// Finding 11 of review 1: an apply's read-back holds the documents it wrote; a flow it no
     /// longer writes, whose removal goes after the read, is listed apart.

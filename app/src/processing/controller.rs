@@ -149,6 +149,22 @@ impl Documents {
         })
     }
 
+    /// A toolkit Apply keeps its launcher path even when the same steps could run
+    /// natively. Every such node must still have its original launcher. Native and
+    /// stock graphs have no toolkit nodes.
+    pub fn launcher_matches(&self, launcher: Option<&str>) -> bool {
+        self.flows().all(|flow| {
+            flow["flowPlugins"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|node| node["pluginName"] == "runCli")
+                .all(|node| {
+                    launcher.is_some() && node["inputsDB"]["customCliPath"].as_str() == launcher
+                })
+        })
+    }
+
     /// Its flows: the first variant's, then the others'.
     pub fn flows(&self) -> impl Iterator<Item = &Value> {
         std::iter::once(&self.flow).chain(self.more.iter())
@@ -1288,6 +1304,23 @@ mod tests {
                 json!({"_id": "singularr-a-plex", "folder": "/q/a", "flowId": "singularr-a"}),
             )],
         }
+    }
+
+    #[test]
+    fn an_applied_toolkit_graph_still_needs_the_launcher_it_names() {
+        let mut docs = written();
+        docs.flow["flowPlugins"] = json!([
+            {"pluginName":"inputFile"},
+            {"pluginName":"runCli","inputsDB":{"customCliPath":"/tools/run"}}
+        ]);
+        assert!(docs.launcher_matches(Some("/tools/run")));
+        assert!(!docs.launcher_matches(None));
+        assert!(!docs.launcher_matches(Some("/tools/other")));
+        docs.flow["flowPlugins"] = json!([{"pluginName":"runHealthCheck"}]);
+        assert!(docs.launcher_matches(None));
+        docs.flow["flowPlugins"] = json!([{"pluginName":singularr_core::flow::native::MOVE}]);
+        assert!(docs.native());
+        assert!(docs.launcher_matches(None));
     }
 
     #[test]

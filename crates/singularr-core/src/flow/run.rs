@@ -251,6 +251,7 @@ pub enum PlanError {
 pub fn check_stored(flow: &Flow) -> Result<(), PlanError> {
     let at = Installation {
         toolkit: true,
+        runner: super::StepRunner::WithSpeech,
         roots: &[],
         folder_libraries: &[],
     };

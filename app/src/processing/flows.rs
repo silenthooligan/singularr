@@ -36,7 +36,7 @@ use singularr_core::flow::compile::{self, Compiled, Controller, Form, Root, Targ
 use singularr_core::flow::native::Catalog;
 use singularr_core::flow::run::check_stored;
 use singularr_core::flow::words::{self, Setting};
-use singularr_core::flow::{Flow, Height, Installation, Replaced};
+use singularr_core::flow::{Flow, Height, Installation, Replaced, StepRunner};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -640,8 +640,17 @@ pub fn installation(controller: Option<&Controller>) -> Installation<'_> {
         Some(c) => &c.roots,
         None => &[],
     };
+    let toolkit = controller.is_some_and(|c| c.launcher.is_some());
+    // The existing toolkit contract includes its own speech recognition. Keep that
+    // compatibility decision here. A separate step runner must report its own capabilities.
+    let runner = if toolkit {
+        StepRunner::WithSpeech
+    } else {
+        StepRunner::Unavailable
+    };
     Installation {
-        toolkit: controller.is_some_and(|c| c.launcher.is_some()),
+        toolkit,
+        runner,
         roots,
         folder_libraries: &[],
     }

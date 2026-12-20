@@ -180,6 +180,7 @@ fn roots() -> Vec<Root> {
 fn with_toolkit(roots: &[Root]) -> Installation<'_> {
     Installation {
         toolkit: true,
+        runner: StepRunner::WithSpeech,
         roots,
         folder_libraries: &[],
     }
@@ -311,6 +312,7 @@ fn a_smart_step_is_refused_where_no_node_runs_the_toolkit() {
     let r = roots();
     let stock = Installation {
         toolkit: false,
+        runner: StepRunner::Unavailable,
         roots: &r,
         folder_libraries: &[],
     };
@@ -483,6 +485,7 @@ fn a_verify_step_s_checks_need_no_toolkit() {
     let r = roots();
     let stock = Installation {
         toolkit: false,
+        runner: StepRunner::Unavailable,
         roots: &r,
         folder_libraries: &[],
     };
@@ -589,6 +592,7 @@ fn a_flow_that_serves_a_folder_library_cannot_import_through_a_manager() {
     let folders = vec!["misc".to_string()];
     let at = Installation {
         toolkit: true,
+        runner: StepRunner::WithSpeech,
         roots: &r,
         folder_libraries: &folders,
     };
@@ -1277,6 +1281,7 @@ fn stock_health_checks_compile_only_the_verified_native_graph() {
         let flow = make(mode);
         flow.check(&Installation {
             toolkit: false,
+            runner: StepRunner::Unavailable,
             roots: &roots,
             folder_libraries: &[],
         })
@@ -1964,6 +1969,7 @@ fn a_setting_in_a_column_of_the_form_reaches_the_files_of_that_column() {
 fn without_runner(roots: &[Root]) -> Installation<'_> {
     Installation {
         toolkit: false,
+        runner: StepRunner::Unavailable,
         roots,
         folder_libraries: &[],
     }
@@ -2489,6 +2495,48 @@ fn asr_is_refused_at_save_where_no_integration_offers_speech_recognition() {
 }
 
 #[test]
+fn a_toolkit_flag_does_not_grant_execution_or_speech() {
+    let toolkit_only = Installation {
+        toolkit: true,
+        ..Installation::default()
+    };
+    let worker = Installation {
+        runner: StepRunner::Steps,
+        ..Installation::default()
+    };
+    let speech = Installation {
+        runner: StepRunner::WithSpeech,
+        ..Installation::default()
+    };
+    let flow = example();
+    assert_eq!(flow.check_save(&toolkit_only), Ok(()));
+    assert!(matches!(
+        flow.draft(&toolkit_only),
+        Some(Refusal::NeedsRunner { .. })
+    ));
+    assert_eq!(refused(&flow, &toolkit_only), flow.draft(&toolkit_only));
+    assert_eq!(flow.draft(&worker), None);
+    assert_eq!(flow.check(&worker), Ok(()));
+    let mut spoken = flow.clone();
+    let Step::Audio(audio) = &mut spoken.steps[1] else {
+        panic!("expected audio");
+    };
+    audio.asr = Some(true);
+    assert_eq!(spoken.check_save(&speech), Ok(()));
+    assert_eq!(spoken.draft(&speech), None);
+    // Stored values must still be readable when the worker changes.
+    assert!(run::check_stored(&spoken).is_ok());
+    for at in [&toolkit_only, &worker] {
+        let error = spoken.check_save(at).unwrap_err();
+        assert_eq!(error.spot(), Some(spot(Some(2), None, None, Some("asr"))));
+        assert_eq!(spoken.draft(at), Some(Refusal::NeedsSpeech { step: 2 }));
+    }
+    let native = one_step(json!({"kind": "audio", "codec": "copy"}));
+    assert_eq!(native.draft(&Installation::default()), None);
+    assert_eq!(native.draft(&worker), None);
+}
+
+#[test]
 fn a_flow_with_a_runner_step_saves_as_a_draft_that_apply_refuses() {
     let r = roots();
     let none = without_runner(&r);
@@ -2549,6 +2597,11 @@ fn a_flow_whose_parts_tdarr_makes_needs_no_join_and_is_no_draft_without_a_launch
         step: None,
         kind: StepKind::Join,
     };
+    let toolkit_only = Installation {
+        toolkit: true,
+        ..none
+    };
+    assert_eq!(flow.draft(&toolkit_only), Some(draft.clone()));
     assert_eq!(draft.to_string(), "Needs the step runner");
     assert_eq!(draft.spot(), spot(None, None, None, Some("steps")));
     // Without the audio step nothing is joined.

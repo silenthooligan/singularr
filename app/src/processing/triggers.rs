@@ -14,6 +14,7 @@
 //! ([`key_held`]). A title Protected from processing is skipped, on or in shadow
 //! (`super::protections`).
 
+use super::controller::Documents;
 use super::controller_acts::ENQUEUE;
 use super::flows::{self, Folder, Origin};
 use super::rules::{RuleFile, RuleRow};
@@ -79,15 +80,21 @@ pub async fn ready(
         return Ok(Err(NOT_RECORDED.to_string()));
     };
     let expected = description(key, &found.flow.steps_hash());
-    Ok(match store::last_apply(pool, key).await? {
-        Some(apply) if apply.flow["description"].as_str() == Some(expected.as_str()) => Ok(Ready {
-            key: key.to_string(),
-            name: found.flow.name.clone(),
-            version,
-            worker: apply.integration,
-        }),
-        _ => Err(NEEDS_APPLY.to_string()),
-    })
+    let Some(apply) = store::last_apply(pool, key).await? else {
+        return Ok(Err(NEEDS_APPLY.to_string()));
+    };
+    let launcher = controller.and_then(|c| c.launcher.as_deref());
+    if apply.flow["description"].as_str() != Some(expected.as_str())
+        || !Documents::of_apply(&apply).launcher_matches(launcher)
+    {
+        return Ok(Err(NEEDS_APPLY.to_string()));
+    }
+    Ok(Ok(Ready {
+        key: key.to_string(),
+        name: found.flow.name.clone(),
+        version,
+        worker: apply.integration,
+    }))
 }
 
 /// A rule's run of one file, made before the pass's transaction: the plan as Process makes it.

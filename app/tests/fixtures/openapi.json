@@ -21284,7 +21284,7 @@
           },
           "runner": {
             "type": "boolean",
-            "description": "A node runs the step runner, which a step that `runs` there needs: the toolkit, through\nits launcher."
+            "description": "A node can run steps that require the step runner. Speech support is separate."
           },
           "template": {
             "type": "boolean",

@@ -48,9 +48,9 @@ use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use singularr_core::flow::compile::Root;
+use singularr_core::flow::compile::{Controller, Root};
 use singularr_core::flow::run::{self as flow_run, Chosen, Facts, Plan};
-use singularr_core::flow::{Flow, Kind};
+use singularr_core::flow::{Flow, Kind, Refusal, StepKind, StepRunner};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -327,10 +327,10 @@ async fn read_copy(
 
 /// The flows in force and the installation's queue roots, read once for the plans of a file.
 struct Installed {
+    controller: Option<Controller>,
     flows: Vec<flows::InForce>,
     /// The groups the flows write: a source of one of them has no group of its own to keep.
     own: Vec<String>,
-    roots: Vec<Root>,
     root_ids: Vec<String>,
 }
 
@@ -344,16 +344,16 @@ async fn installed(state: &AppState) -> AppResult<Installed> {
     )
     .await?;
     let own = crate::processing::handback::own_groups(all.iter().map(|f| &f.flow));
-    let roots = folder
-        .as_ref()
-        .and_then(|f| f.controller.as_ref())
-        .map(|c| c.roots.clone())
-        .unwrap_or_default();
-    let root_ids = roots.iter().map(|r| r.id.clone()).collect();
+    let controller = folder.as_ref().and_then(|f| f.controller.clone());
+    let root_ids = flows::installation(controller.as_ref())
+        .roots
+        .iter()
+        .map(|r| r.id.clone())
+        .collect();
     Ok(Installed {
+        controller,
         flows: all,
         own,
-        roots,
         root_ids,
     })
 }
@@ -361,6 +361,8 @@ async fn installed(state: &AppState) -> AppResult<Installed> {
 /// A flow's standing on a worker for one file: its last apply there, whether that apply holds the
 /// flow's steps, and the queue root the file would be staged under.
 struct Standing {
+    runner: StepRunner,
+    draft: Option<Refusal>,
     apply: Option<store::FlowApply>,
     /// The last apply wrote the flow's steps as they are.
     applied: bool,
@@ -384,9 +386,13 @@ async fn standing(
     // A flow applied in the native form holds its settings as plugin inputs: it is applied while
     // every variant it makes now is written with the same plugins and inputs (S3 of #254). The
     // description holds only the steps' kinds, so a quality saved since reads the same there.
+    let controller = installed.controller.as_ref();
+    let at = flows::installation(controller);
+    let launcher = controller.and_then(|c| c.launcher.as_deref());
     let applied = apply.as_ref().is_some_and(|a| {
         let documents = Documents::of_apply(a);
         a.flow["description"].as_str() == Some(expected.as_str())
+            && documents.launcher_matches(launcher)
             && (flow.output.to == singularr_core::flow::To::CheckOnly
                 || !documents.native()
                 || singularr_core::flow::compile::native_written_now(
@@ -399,7 +405,7 @@ async fn standing(
         .into_iter()
         .cloned()
         .collect();
-    let root = runs::root_for(path, &installed.roots, &served, |r| {
+    let root = runs::root_for(path, at.roots, &served, |r| {
         runs::same_dataset(Path::new(path), Path::new(&r.path))
     })
     .cloned();
@@ -409,6 +415,8 @@ async fn standing(
         .unwrap_or_default();
     let root_applied = matches!(&root, Some(r) if applied_roots.contains(&r.id));
     Ok(Standing {
+        runner: at.runner,
+        draft: flow.draft(&at),
         apply,
         applied,
         root,
@@ -552,6 +560,28 @@ fn misfit(plan: &Plan, manager: Option<&str>) -> Option<Misfit> {
     }
 }
 
+/// A previous Apply can outlive its worker. Check the resolved settings as well as the
+/// stored steps so choosing audio settings for one run cannot add unsupported speech.
+fn worker_refusal(
+    plan: &Plan,
+    runner: StepRunner,
+    draft: Option<&Refusal>,
+) -> Option<(&'static str, &'static str)> {
+    if matches!(draft, Some(Refusal::NeedsSpeech { .. }))
+        || !runner.speech()
+            && plan
+                .steps
+                .iter()
+                .any(|s| s.kind == StepKind::Audio && s.settings["asr"] == true)
+    {
+        return Some(("flow_refused", "Audio needs speech recognition."));
+    }
+    if draft.is_some() {
+        return Some(("flow_refused", singularr_core::flow::NEEDS_RUNNER));
+    }
+    None
+}
+
 /// What keeps a flow that takes a file from running it now, by its code in the options and its
 /// words: its version not recorded, the worker not holding its steps, no queue root for the file
 /// that the worker holds, the file not readable here.
@@ -567,6 +597,8 @@ fn unready(
         Some(("not_recorded", NOT_RECORDED))
     } else if !standing.applied {
         Some(("not_applied", NEEDS_APPLY))
+    } else if let Some(reason) = worker_refusal(plan, standing.runner, standing.draft.as_ref()) {
+        Some(reason)
     } else if !standing.root_applied {
         Some(("no_root", NO_ROOT))
     } else if !probed {
@@ -2018,6 +2050,33 @@ mod native_tests {
             "steps": [{"kind": "video", "codec": "hevc", "quality": {"cq": 22}}]}),
         );
         assert!(planned_or_refused(&fine, &Facts::default()).is_ok());
+    }
+
+    #[test]
+    fn a_previous_apply_does_not_cover_lost_or_newly_chosen_capabilities() {
+        let flow = in_force(
+            json!({"key": "audio", "name": "Audio", "output": {"to":"manager"},
+            "steps": [{"kind":"audio", "codec":"opus"}]}),
+        )
+        .flow;
+        let at = singularr_core::flow::Installation {
+            runner: StepRunner::Steps,
+            ..Default::default()
+        };
+        let worker = at.runner;
+        let absent = singularr_core::flow::Installation::default();
+        let plan = flow_run::plan(&flow, &Facts::default(), &Chosen::new()).unwrap();
+        assert!(worker_refusal(&plan, worker, flow.draft(&at).as_ref()).is_none());
+        let lost = worker_refusal(&plan, absent.runner, flow.draft(&absent).as_ref()).unwrap();
+        assert_eq!(lost.1, singularr_core::flow::NEEDS_RUNNER);
+        let chosen = Chosen::from([(
+            "audio".to_string(),
+            json!({"asr":true}).as_object().unwrap().clone(),
+        )]);
+        let spoken = flow_run::plan(&flow, &Facts::default(), &chosen).unwrap();
+        let problem = worker_refusal(&spoken, worker, None).unwrap();
+        assert!(problem.1.contains("speech recognition"));
+        assert!(worker_refusal(&spoken, StepRunner::WithSpeech, None).is_none());
     }
 
     /// Finding 6 of review 1: a run of a flow applied in the native form takes no chosen

@@ -5394,6 +5394,57 @@ async fn applied(
 }
 
 #[tokio::test]
+async fn removing_the_launcher_holds_a_toolkit_apply_even_if_the_flow_can_run_natively() {
+    use singularr::processing::triggers;
+
+    let Some(t) = TestDb::new("removed_launcher").await else {
+        return;
+    };
+    let place = Place::new("removed-launcher");
+    let key = "convert-hevc";
+    let text = FLOW.replace("codec = \"opus\"", "codec = \"copy\"");
+    let extra = ("convert-hevc.toml", text.as_str());
+    let (_, st, app, _) = applied(&t, &place, Some(extra), key, true).await;
+    let dir = place.at("flows");
+    let folder = flows::setup(Some(&dir), &st.settings, true).await;
+    assert!(folder.flows[0].1.native());
+    assert!(
+        triggers::ready(&t.pool, flows::Origin::File, Some(&folder), key)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let path = place.top.join("flows/_controller.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("launcher = \"/toolkit/run\"", "")).unwrap();
+    let folder = flows::setup(Some(&dir), &st.settings, true).await;
+    assert_eq!(
+        triggers::ready(&t.pool, flows::Origin::File, Some(&folder), key)
+            .await
+            .unwrap()
+            .unwrap_err(),
+        triggers::NEEDS_APPLY
+    );
+    let mut ask = json!({"title":"movie-603","file":NAME,"flow":key,"service":"tdarr"});
+    for settings in [json!({}), json!({"audio":{"codec":"opus"}})] {
+        ask["settings"] = settings;
+        let (status, plan) =
+            call(&app, "POST", "/api/v1/processing/plans", Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(plan["canRun"], false, "{plan}");
+        assert_eq!(plan["why"], triggers::NEEDS_APPLY);
+        let (status, _) = call(&app, "POST", "/api/v1/processing/runs", Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_runs WHERE controller")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn a_changed_flow_holds_the_staged_run_until_the_same_graph_is_back() {
     let Some(t) = TestDb::new("changed_flow").await else {
         return;

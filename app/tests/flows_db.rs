@@ -341,6 +341,7 @@ async fn pinned_flows_are_recorded_read_only_and_imported_to_edit() {
         "{problem}"
     );
     assert_eq!(list["controller"]["launcher"], "/toolkit/run");
+    assert_eq!(list["controller"]["runner"], true);
     assert_eq!(list["controller"]["roots"].as_array().unwrap().len(), 2);
     let all = list["flows"].as_array().unwrap();
     assert_eq!(all.len(), 2);
