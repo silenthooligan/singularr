@@ -486,6 +486,7 @@ mod tests {
             native_state: None,
             native_reason: None,
             native_seasons: None,
+            native_edition: None,
             site: "plex".to_string(),
             requested_by: "Friend".to_string(),
             seerr_user_id: Some(user),

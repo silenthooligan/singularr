@@ -135,7 +135,8 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
         // Even a failure before the first section was listed invalidates
         // the previous proof of absence. Never discard a known copy.
         let mut tx = deps.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE title_server SET listed_episodes=NULL WHERE server=$1 AND listed_episodes IS NOT NULL")
+        sqlx::query("UPDATE title_server SET listed_episodes=NULL, readable_movie_parts=NULL
+                     WHERE server=$1 AND (listed_episodes IS NOT NULL OR readable_movie_parts IS NOT NULL)")
             .bind(server.id())
             .execute(&mut *tx)
             .await
@@ -170,6 +171,18 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
             .map_err(|e| e.to_string())?
     } else {
         Vec::new()
+    };
+    // Compare approvals with the database clock before requesting any
+    // listings. Another section can hold up the write after a movie was read.
+    let observed = if native {
+        Some(
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&deps.pool)
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
     };
     let mut held: Vec<SectionFiles> = Vec::new();
     let mut titles: Vec<TitleServerWrite> = Vec::new();
@@ -280,7 +293,8 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
         catalog_store::write_server_machine(tx.conn(), server.id(), identity.machine_id.as_deref())
             .await?;
         let inventory =
-            catalog_store::write_title_server(tx.conn(), server.id(), &titles, native).await?;
+            catalog_store::write_title_server_at(tx.conn(), server.id(), &titles, native, observed)
+                .await?;
         let files =
             server_files::write_server_files(tx.conn(), server.id(), held, &deps.assess).await?;
         music_store::replace_server_music(tx.conn(), server.id(), &artists, &albums, &tracks)

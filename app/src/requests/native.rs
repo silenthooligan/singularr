@@ -147,6 +147,7 @@ pub struct NativeRow {
     pub episode: Option<i32>,
     pub state: String,
     pub reason: Option<String>,
+    pub approved_edition: Option<String>,
     pub decided_by: String,
     pub decided_at: DateTime<Utc>,
     pub searched_at: Option<DateTime<Utc>>,
@@ -159,7 +160,7 @@ pub struct NativeRow {
 }
 
 const ROW: &str = "SELECT n.intent_id, n.library_id, n.seasons, n.episode, n.state, n.reason,
-        n.decided_by, n.decided_at, n.searched_at, n.search_asked_at, i.kind, i.tmdb_id,
+        n.approved_edition, n.decided_by, n.decided_at, n.searched_at, n.search_asked_at, i.kind, i.tmdb_id,
         i.title, i.year, i.display_name AS requested_by
     FROM native_requests n JOIN request_intents i ON i.id = n.intent_id";
 
@@ -493,10 +494,25 @@ pub async fn approve_in(
     actor: &str,
     record: &Record,
 ) -> Result<Decision, sqlx::Error> {
+    approve_edition_in(tx, id, actor, record, None).await
+}
+
+/// Store the validated owner choice in the same transaction as monitoring
+/// and approval. Automatic approvals never select a cut.
+pub(crate) async fn approve_edition_in(
+    tx: &mut JournalTx,
+    id: i64,
+    actor: &str,
+    record: &Record,
+    edition: Option<&str>,
+) -> Result<Decision, sqlx::Error> {
     let intent = match decidable(tx, id).await? {
         Ok(intent) => intent,
         Err(refusal) => return Ok(Decision::Refused(refusal)),
     };
+    if edition.is_some() && intent.kind != "movie" {
+        return Ok(Decision::Refused(Refusal::NotNative));
+    }
     // A record with no name was not read: nothing is approved on it.
     if record.title.is_empty() {
         return Ok(Decision::Refused(Refusal::Failed));
@@ -617,14 +633,15 @@ pub async fn approve_in(
     }
     sqlx::query(
         "INSERT INTO native_requests (intent_id, library_id, seasons, episode, state, decided_by,
-                                      search_asked_at)
-         VALUES ($1, $2, $3, $4, 'approved', $5, now())",
+                                      search_asked_at, approved_edition)
+         VALUES ($1, $2, $3, $4, 'approved', $5, now(), $6)",
     )
     .bind(intent.id)
     .bind(&library)
     .bind(&seasons)
     .bind(episode)
     .bind(actor)
+    .bind(edition)
     .execute(tx.conn())
     .await?;
     events.push(event(
@@ -800,8 +817,8 @@ type PartRow = (
     Option<i64>,
 );
 
-/// A new search follows the same movie grab as [`part`]. Read the latest row even
-/// when its edition is empty, so an older cut never narrows an ordinary request.
+/// The approval governs the first search and later retries. Older requests
+/// without that choice can still carry an edition on the latest movie grab.
 pub async fn movie_edition(
     pool: &PgPool,
     intent: i64,
@@ -809,16 +826,18 @@ pub async fn movie_edition(
     tmdb: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT nullif(btrim(edition), '') FROM native_grabs
-         WHERE intent_id = $1 AND library_id = $2 AND kind = 'movie' AND tmdb_id = $3
-         ORDER BY act_id DESC LIMIT 1",
+        "SELECT coalesce(
+           (SELECT n.approved_edition FROM native_requests n JOIN request_intents i ON i.id = n.intent_id
+            WHERE n.intent_id = $1 AND n.library_id = $2 AND i.kind = 'movie' AND i.tmdb_id = $3),
+           (SELECT nullif(btrim(edition), '') FROM native_grabs
+            WHERE intent_id = $1 AND library_id = $2 AND kind = 'movie' AND tmdb_id = $3
+            ORDER BY act_id DESC LIMIT 1))",
     )
     .bind(intent)
     .bind(library)
     .bind(tmdb)
-    .fetch_optional(pool)
+    .fetch_one(pool)
     .await
-    .map(Option::flatten)
 }
 
 /// One part of a request as it stands: listed by the media server; else what the newest grab of
@@ -835,6 +854,10 @@ pub async fn movie_edition(
 /// Use that same grab for progress and Retry. The fulfillment row is the
 /// first for the movie, so it can point to an older cut. Check the current
 /// cut's own import reached imported, even when the first row was kept.
+/// For a choice made before a grab, a second viewer may share the first
+/// viewer's search. Accept a fresh Plex edition on a readable part, or
+/// a matching import Plex confirmed in this library since approval. Neither
+/// path shares another viewer's download progress, failure or Retry.
 pub async fn part<'e>(
     pool: impl sqlx::PgExecutor<'e>,
     library: &str,
@@ -850,9 +873,23 @@ pub async fn part<'e>(
                         JOIN defined_plex_sections p ON p.library = c.library_id AND p.source = c.engine
                         JOIN titles t ON t.id = c.title_id
                         WHERE p.id = $1 AND t.kind = $2 AND t.tmdb_id = $3
-                          AND own.cut IS NULL
+                          AND (own.cut IS NULL OR
+                               (own.approved IS NOT NULL AND own.act_id IS NULL
+                                AND lower(btrim(c.arr_edition)) = lower(own.cut)
+                                AND EXISTS (SELECT 1 FROM title_server ts
+                                            WHERE ts.server = c.engine AND ts.library_id = c.library_id
+                                              AND ts.title_id = c.title_id AND ts.seen_at >= own.approved
+                                              AND ts.rating_key = c.engine_title_id::text
+                                              AND lower(btrim(ts.edition)) = lower(own.cut)
+                                              AND c.engine_file_id = ANY(ts.readable_movie_parts))))
                           AND ($4::integer IS NULL
                                OR (c.season_number = $4 AND $5::integer = ANY (c.episode_numbers))))
+                OR (own.approved IS NOT NULL AND EXISTS (
+                      SELECT 1 FROM native_imports other JOIN defined_libraries d
+                        ON d.id = other.library_id AND d.revision = other.library_revision
+                      WHERE other.library_id = $1 AND other.kind = 'movie' AND other.tmdb_id = $3
+                        AND other.intent_id <> $7 AND other.state = 'imported'
+                        AND btrim(other.edition) = own.cut AND other.closed_at >= own.approved))
                 OR EXISTS (SELECT 1 FROM native_fulfillments f
                            WHERE f.reference = 'intent:' || $7::bigint
                              AND (own.cut IS NULL OR (n.state = 'imported' AND btrim(n.edition) = own.cut))
@@ -867,10 +904,17 @@ pub async fn part<'e>(
          LEFT JOIN (SELECT act_id, nullif(btrim(edition), '') AS cut FROM native_grabs
                     WHERE $2 = 'movie' AND intent_id = $7 AND library_id = $1
                       AND kind = $2 AND tmdb_id = $3
-                    ORDER BY act_id DESC LIMIT 1) own ON true
+                    ORDER BY act_id DESC LIMIT 1) latest ON true
+         LEFT JOIN (SELECT r.decided_at AS approved, r.approved_edition AS cut
+                    FROM native_requests r JOIN request_intents i ON i.id = r.intent_id
+                    WHERE r.intent_id = $7 AND r.library_id = $1 AND $2 = 'movie'
+                      AND i.kind = $2 AND i.tmdb_id = $3 AND r.approved_edition IS NOT NULL) choice ON true
+         CROSS JOIN LATERAL (SELECT latest.act_id, coalesce(choice.cut, latest.cut) AS cut,
+                                    choice.approved) own
          LEFT JOIN LATERAL (SELECT g.act_id, g.intent_id FROM native_grabs g
                             WHERE g.library_id = $1 AND g.kind = $2 AND g.tmdb_id = $3
-                              AND (own.cut IS NULL OR g.act_id = own.act_id)
+                              AND ($2 <> 'movie' OR g.act_id = own.act_id OR
+                                   (own.cut IS NULL AND own.act_id IS NULL AND g.intent_id IS NULL))
                               AND ($4::integer IS NULL
                                    OR (g.season = $4 AND $5::integer = ANY (g.episodes)))
                             ORDER BY g.act_id DESC LIMIT 1) g ON true
@@ -1197,6 +1241,7 @@ mod tests {
             native_state: Some("requested".to_string()),
             native_reason: None,
             native_seasons: None,
+            native_edition: None,
         }
     }
 

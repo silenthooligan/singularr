@@ -1166,6 +1166,8 @@ pub struct EpisodeInventory {
 pub struct ServerFile {
     /// The server's id of the file: Plex's part id.
     pub id: i64,
+    /// This part belongs to an identified version the server can open in full.
+    pub readable: bool,
     /// The movie or the show the file belongs to, by the server's key.
     pub item_key: String,
     /// The season and the episodes an episode's file holds; none for a movie.

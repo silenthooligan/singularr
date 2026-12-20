@@ -23,7 +23,7 @@
 
 use super::config::conflict_of;
 use super::native_auto::{self, RequestSearch};
-use super::routes::{ApiJson, ApiPath};
+use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::acquire::wanted::aired;
 use crate::catalog::defined;
@@ -425,6 +425,9 @@ pub(super) struct NativeRequestView {
     reason: Option<String>,
     /// The Native library its scope is monitored in.
     library: Option<String>,
+    /// The movie edition the owner chose at approval, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edition: Option<String>,
     actions: NativeActions,
 }
 
@@ -433,7 +436,10 @@ async fn view(s: &AppState, id: i64) -> AppResult<Response> {
     let (state, reason) = native::state_of(&mut conn, id)
         .await?
         .ok_or_else(|| AppError::not_found("This request was not found."))?;
-    let library = native::row(&mut conn, id).await?.and_then(|r| r.library_id);
+    let (library, edition) = native::row(&mut conn, id)
+        .await?
+        .map(|r| (r.library_id, r.approved_edition))
+        .unwrap_or_default();
     let actions = NativeActions {
         approve: state == "requested",
         decline: state == "requested",
@@ -445,6 +451,7 @@ async fn view(s: &AppState, id: i64) -> AppResult<Response> {
         state,
         reason,
         library,
+        edition,
         actions,
     };
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
@@ -474,13 +481,24 @@ async fn decided(s: &AppState, id: i64, d: Decision) -> AppResult<Response> {
     }
 }
 
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query, rename_all = "camelCase")]
+struct ApprovalQuery {
+    /// A configured edition key for a movie. Omit for any edition.
+    edition: Option<String>,
+    /// The label shown to the owner. A changed label requires a new choice.
+    #[serde(rename = "editionLabel")]
+    edition_label: Option<String>,
+}
+
 /// Approve a Native request: its scope monitored in the Native library of its kind, the title
 /// brought into the catalog with its metadata record's name, year and ids, and its search started
 /// at once. A request the request rules have not read yet is read first. A season or an episode
 /// the title's record does not list is refused, as is a request naming more than 100 seasons.
 #[utoipa::path(post, path = "/api/v1/requests/intents/{id}/approve", tag = "requests",
-    params(("id" = i64, Path, description = "The request: its portal intent")),
-    responses((status = 200, body = NativeRequestView), (status = 401, body = ProblemDoc),
+    params(("id" = i64, Path, description = "The request: its portal intent"), ApprovalQuery),
+    responses((status = 200, body = NativeRequestView), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 409, description = "Declined, decided already, not Native, or no Native library of its kind", body = ProblemDoc),
         (status = 422, description = "A season or an episode the title's record does not list, or more than 100 seasons", body = ProblemDoc),
@@ -489,9 +507,32 @@ async fn approve(
     State(s): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
+    ApiQuery(query): ApiQuery<ApprovalQuery>,
 ) -> AppResult<Response> {
     let Some(mut intent) = native::intent(&s.pool, id).await? else {
         return Ok(refused(&Refusal::NotFound));
+    };
+    let edition = if let Some(key) = query.edition {
+        if intent.kind != "movie" {
+            return Err(AppError::bad_request("Only a movie can have an edition."));
+        }
+        let (editions, _) = crate::policy::load_editions(&s.config.editions_path)
+            .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
+        let choice = editions.list.get(&key).ok_or_else(|| {
+            AppError::bad_request("Choose an edition from the current movie edition list.")
+        })?;
+        if query.edition_label.as_deref() != Some(choice.label.as_str()) {
+            return Err(AppError::bad_request(
+                "The movie edition changed. Reopen the request and choose an edition again.",
+            ));
+        }
+        Some(choice.label.clone())
+    } else if query.edition_label.is_some() {
+        return Err(AppError::bad_request(
+            "Choose an edition from the current list.",
+        ));
+    } else {
+        None
     };
     if intent.state == "new" {
         crate::requests::intents::process_one(&s.pool, &s.journal, &s.requests.rules, &intent)
@@ -513,7 +554,8 @@ async fn approve(
         native::Record::default()
     };
     let mut tx = s.journal.begin(&s.pool).await?;
-    let d = native::approve_in(&mut tx, id, &caller.actor(), &record).await?;
+    let d = native::approve_edition_in(&mut tx, id, &caller.actor(), &record, edition.as_deref())
+        .await?;
     tx.commit().await?;
     decided(&s, id, d).await
 }

@@ -221,6 +221,17 @@ pub async fn write_title_server(
     rows: &[TitleServerWrite],
     native: bool,
 ) -> Result<ServerInventory, sqlx::Error> {
+    write_title_server_at(conn, server, rows, native, None).await
+}
+
+/// A collected Native listing is only as fresh as the start of its read.
+pub(crate) async fn write_title_server_at(
+    conn: &mut PgConnection,
+    server: &str,
+    rows: &[TitleServerWrite],
+    native: bool,
+    observed_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<ServerInventory, sqlx::Error> {
     // Include replaced rating keys as well as removed items.
     let previous: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT title_id FROM title_server WHERE server = $1 AND native_holding",
@@ -282,6 +293,7 @@ pub async fn write_title_server(
                 .bind(&r.listed.tmdb)
                 .bind(&r.listed.tvdb)
                 .bind(&listed_imdb)
+                .bind(observed_at)
                 .fetch_optional(&mut *conn)
                 .await?;
         if let Some((id, added, updated)) = record {

@@ -321,6 +321,14 @@ pub struct RequestIntent {
     )]
     #[cfg_attr(feature = "ssr", sqlx(default))]
     pub native_seasons: Option<Vec<i32>>,
+    /// The movie edition chosen at approval. Only on the owner's workspace list.
+    #[serde(
+        default,
+        rename = "nativeEdition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "ssr", sqlx(skip))]
+    pub native_edition: Option<String>,
 }
 
 /// Filters of `GET /api/v1/requests/intents`.

@@ -350,7 +350,17 @@ pub fn item(v: &Value) -> Option<ServerItem> {
     let kind = text(v, "type").unwrap_or_default();
     Some(ServerItem {
         rating_sources: ratings(v, imdb.as_deref(), tmdb),
-        files: (kind == "movie").then(|| files(v, &rating_key, None, None)),
+        files: (kind == "movie").then(|| {
+            let mut parts = files(v, &rating_key, None, None);
+            // An ambiguous item can link an existing catalog title. It
+            // cannot establish the exact movie for a request.
+            if tmdb.is_none() || !listed.is_empty() {
+                for part in &mut parts {
+                    part.readable = false;
+                }
+            }
+            parts
+        }),
         rating_key,
         kind,
         title: text(v, "title")?,
@@ -402,13 +412,26 @@ pub fn files(
 ) -> Vec<ServerFile> {
     let mut out = Vec::new();
     for media in list(v, "Media") {
-        for part in list(media, "Part") {
+        let parts = list(media, "Part");
+        // All parts of one version must be playable. A different
+        // complete version of the same edition can still qualify.
+        let readable = !parts.is_empty()
+            && parts.iter().all(|p| {
+                int(p, "id").is_some_and(|id| id > 0)
+                    && p.get("file")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                    && episode::flag(p, "exists") == Some(true)
+                    && episode::flag(p, "accessible") == Some(true)
+            });
+        for part in parts {
             let (Some(id), Some(path)) = (int(part, "id").filter(|n| *n > 0), text(part, "file"))
             else {
                 continue;
             };
             out.push(ServerFile {
                 id,
+                readable,
                 item_key: item_key.to_string(),
                 season,
                 episodes: episode.into_iter().collect(),

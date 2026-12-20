@@ -55,6 +55,19 @@ struct Hooked {
     hook: Mutex<Option<(String, Hook)>>,
 }
 
+pub(super) fn with_hook(
+    recorded: Arc<Recorded>,
+    part: &str,
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Outbound {
+    let transport = Arc::new(Hooked {
+        recorded,
+        hook: Mutex::new(None),
+    });
+    transport.on(part, hook(work));
+    super::outbound_through(transport)
+}
+
 impl Hooked {
     fn on(&self, part: &str, hook: Hook) {
         *self.hook.lock().unwrap() = Some((part.to_string(), hook));

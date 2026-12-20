@@ -12924,6 +12924,24 @@
               "type": "integer",
               "format": "int64"
             }
+          },
+          {
+            "name": "edition",
+            "in": "query",
+            "description": "A configured edition key for a movie. Omit for any edition.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "editionLabel",
+            "in": "query",
+            "description": "The label shown to the owner. A changed label requires a new choice.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -12932,6 +12950,15 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NativeRequestView"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -31523,6 +31550,13 @@
           "actions": {
             "$ref": "#/components/schemas/NativeActions"
           },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The movie edition the owner chose at approval, if any."
+          },
           "intentId": {
             "type": "integer",
             "format": "int64"
@@ -33212,6 +33246,13 @@
                 "kind": {
                   "type": "string",
                   "description": "`movie` or `show`."
+                },
+                "nativeEdition": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The movie edition chosen at approval. Only on the owner's workspace list."
                 },
                 "nativeReason": {
                   "type": [
@@ -38277,6 +38318,13 @@
           "kind": {
             "type": "string",
             "description": "`movie` or `show`."
+          },
+          "nativeEdition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The movie edition chosen at approval. Only on the owner's workspace list."
           },
           "nativeReason": {
             "type": [

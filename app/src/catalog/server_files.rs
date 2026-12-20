@@ -152,7 +152,7 @@ pub fn media_info(f: &ServerFile) -> Option<Value> {
 type Titles = HashMap<String, (i64, Option<String>)>;
 
 /// The files a section holds, by the server's part id: the title and the facts' hash.
-type Held = HashMap<i64, (i64, String)>;
+type Held = HashMap<i64, (i64, i64, String)>;
 
 /// A file a Native import placed and Plex lists: the import's release and the file's path in
 /// the download.
@@ -299,6 +299,28 @@ pub async fn write_server_files(
                 touched.extend(dropped);
             }
         }
+        // A listed part may be offline. Keep the readable ids from this
+        // pass separate from the copies retained for catalog comparisons.
+        if section.kind == TitleKind::Movie && !files.is_empty() {
+            let (keys, parts): (Vec<_>, Vec<_>) = files
+                .iter()
+                .filter(|f| f.readable)
+                .map(|f| (f.item_key.clone(), f.id))
+                .unzip();
+            sqlx::query(
+                "UPDATE title_server t SET readable_movie_parts = f.parts
+                 FROM (SELECT key, array_agg(part) AS parts
+                       FROM unnest($3::text[], $4::bigint[]) AS listed(key, part)
+                       GROUP BY key) f
+                 WHERE t.server=$1 AND t.library_id=$2 AND t.rating_key=f.key",
+            )
+            .bind(server)
+            .bind(&section.library)
+            .bind(keys)
+            .bind(parts)
+            .execute(&mut *conn)
+            .await?;
+        }
         // Each refreshed title starts without coverage. Only a nonempty
         // episode listing from this same pass can supply it. Check the
         // distinct readable episodes against the count when using it.
@@ -320,8 +342,8 @@ pub async fn write_server_files(
         read.push((section, titles, HashMap::new()));
     }
     for (section, _, held) in &mut read {
-        *held = sqlx::query_as::<_, (i64, i64, String)>(
-            "SELECT engine_file_id, title_id, facts_hash FROM copies
+        *held = sqlx::query_as::<_, (i64, i64, i64, String)>(
+            "SELECT engine_file_id, title_id, engine_title_id, facts_hash FROM copies
              WHERE engine = $1 AND library_id = $2",
         )
         .bind(server)
@@ -329,7 +351,7 @@ pub async fn write_server_files(
         .fetch_all(&mut *conn)
         .await?
         .into_iter()
-        .map(|(file, title, hash)| (file, (title, hash)))
+        .map(|(file, title, item, hash)| (file, (title, item, hash)))
         .collect();
     }
     let stamp = assess.stamp();
@@ -360,7 +382,8 @@ pub async fn write_server_files(
             };
             let hash = ingest::file_facts_hash(&facts, &ctx);
             let before = held.get(&f.id);
-            if before.is_some_and(|(t, h)| *t == title_id && *h == hash) {
+            let item = f.item_key.parse().unwrap_or(0);
+            if before.is_some_and(|(t, key, h)| *t == title_id && *key == item && *h == hash) {
                 continue;
             }
             let assessment = assess.assess(&facts, &ctx);
@@ -373,7 +396,7 @@ pub async fn write_server_files(
                 &CopyWrite {
                     engine: &engine,
                     title_id,
-                    engine_title_id: f.item_key.parse().unwrap_or(0),
+                    engine_title_id: item,
                     lane: section.lane.as_deref(),
                     file: &facts,
                     assessment: &assessment,
@@ -389,7 +412,7 @@ pub async fn write_server_files(
             }
             if section.kind == TitleKind::Movie {
                 touched.insert(title_id);
-                if let Some((old, _)) = before {
+                if let Some((old, _, _)) = before {
                     touched.insert(*old);
                 }
             }

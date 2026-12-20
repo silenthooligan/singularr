@@ -22,6 +22,10 @@ const EPISODES: &str = "/library/sections/2/all?type=4";
 
 /// The Plex server `plex` of the tests, read through its adapter from `recorded`.
 pub(super) fn plex_server(recorded: &Arc<Recorded>) -> Arc<dyn MediaServer> {
+    plex_through(super::outbound(recorded.clone()))
+}
+
+pub(super) fn plex_through(outbound: super::Outbound) -> Arc<dyn MediaServer> {
     Arc::new(
         Plex::new(
             &MediaServerConfig {
@@ -31,7 +35,7 @@ pub(super) fn plex_server(recorded: &Arc<Recorded>) -> Arc<dyn MediaServer> {
                 secret: Some("plex-token".to_string()),
                 web_url: None,
             },
-            super::outbound(recorded.clone()),
+            outbound,
         )
         .unwrap(),
     )
@@ -168,6 +172,42 @@ fn episode_states(v: &Value, number: i64) -> Vec<(i64, Option<String>, Option<St
 
 fn monitor() -> Value {
     json!({"library": "films", "changes": [{"monitored": true}]})
+}
+
+#[tokio::test]
+async fn only_the_current_accessible_plex_movie_parts_prove_an_edition() {
+    let Some((fx, server)) = plex_setup("plex_movie_availability").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    for (exists, accessible, readable) in [
+        (true, Some(true), true),
+        (true, Some(false), false),
+        (false, Some(true), false),
+        (true, None, false),
+    ] {
+        let mut listing: Value = serde_json::from_str(&fixture("plex_native_movies.json")).unwrap();
+        let part = &mut listing["MediaContainer"]["Metadata"][0]["Media"][0]["Part"][0];
+        part["exists"] = json!(exists);
+        if let Some(flag) = accessible {
+            part["accessible"] = json!(flag);
+        }
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}{MOVIES}"),
+            200,
+            &listing.to_string(),
+        );
+        plex_pass(pool, &server, true).await.unwrap();
+        let parts: Option<Vec<i64>> = sqlx::query_scalar(
+            "SELECT readable_movie_parts FROM title_server WHERE server='plex' AND rating_key='1603'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(parts, readable.then_some(vec![26031]));
+    }
+    fx.t.drop_db().await;
 }
 
 /// A movie Plex holds that Singularr never imported reads Available or Can be upgraded by the file

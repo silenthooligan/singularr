@@ -694,16 +694,67 @@ async fn a_declined_request_s_reason_reaches_both_sides() {
 /// the request on the replacement. Neither pass is invoked directly.
 #[tokio::test]
 async fn downloads_job_and_retry_loop_preserve_the_request() {
-    let Some(fx) = auto::setup("native_request_job_retry").await else {
+    check_replacement("native_request_job_retry", RetryCut::Any).await;
+}
+
+#[tokio::test]
+async fn approval_replaces_a_failed_cut_when_only_another_cut_is_held() {
+    check_replacement("native_approval_job_retry", RetryCut::Other).await;
+}
+
+#[tokio::test]
+async fn approval_requires_unambiguous_other_editions_for_a_replacement() {
+    check_replacement("native_retry_same", RetryCut::Same).await;
+    check_replacement("native_retry_conflict", RetryCut::Conflict).await;
+    check_replacement("native_retry_unmarked", RetryCut::Unmarked).await;
+}
+
+#[derive(Clone, Copy)]
+enum RetryCut {
+    Any,
+    Other,
+    Same,
+    Conflict,
+    Unmarked,
+}
+
+async fn check_replacement(name: &str, held: RetryCut) {
+    let extended = !matches!(held, RetryCut::Any);
+    let Some(fx) = auto::setup(name).await else {
         return;
     };
     let portal = Portal::open(&fx.t).await;
     let pool = &fx.t.pool;
     movie_record(&fx.recorded, 603, "Fixture Film");
-    auto::found(&fx, vec![auto::offer("rel-1", WEB_DL, Some(603), None)]).await;
+    let release = if extended {
+        sqlx::raw_sql(
+            "INSERT INTO engine_state (engine, kind) VALUES ('plex-a', 'plex');
+             INSERT INTO libraries (id, name, kind, integration, section_key, machine_id)
+               VALUES ('s1', 'Cinema', 'movie', 'plex-a', '1', 'm1');",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let source = json!({"source":"plex-a","machine":"m1","section":"1","kind":"movie"});
+        sqlx::query("UPDATE defined_libraries SET revision = revision + 1, definition=jsonb_set(definition, '{plexSource}', $1) WHERE id='films'")
+            .bind(source)
+            .execute(pool)
+            .await
+            .unwrap();
+        "Fixture.Film.1999.Extended.1080p.WEB-DL.x265-GRP"
+    } else {
+        WEB_DL
+    };
+    auto::found(&fx, vec![auto::offer("rel-1", release, Some(603), None)]).await;
     let token = portal.viewer(pool, 5001, "First Viewer", false).await;
     let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
-    approve(&fx.app, id).await;
+    if extended {
+        let path = "approve?edition=extended&editionLabel=Extended";
+        let (status, answer) = act(&fx.app, id, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    } else {
+        approve(&fx.app, id).await;
+    }
     let running = acts_runtime(&fx.st);
     pass(&fx.st).await;
     super::acts_rest(pool).await;
@@ -746,7 +797,32 @@ async fn downloads_job_and_retry_loop_preserve_the_request() {
     assert_eq!(observe().await, 1);
     jobs.stop().await;
     sync.stop();
-    let replacement = "Fixture.Film.1999.1080p.WEB-DL.x265-NEW";
+    let replacement = if extended {
+        let (release, plex, key, label) = match held {
+            RetryCut::Other => (WEB_DL, Some("Theatrical"), "theatrical", "Theatrical"),
+            RetryCut::Same => (WEB_DL, Some("Extended"), "extended", "Extended"),
+            RetryCut::Conflict => (
+                "Fixture.Film.1999.Directors.Cut.1080p.WEB-DL.x265-GRP",
+                Some("Extended"),
+                "directors-cut",
+                "Director's Cut",
+            ),
+            RetryCut::Unmarked => (WEB_DL, None, "theatrical", "Theatrical"),
+            RetryCut::Any => unreachable!(),
+        };
+        file(pool, 603, "s1", 9603, None, release).await;
+        sqlx::query("UPDATE copies SET arr_edition=$1, edition_marked=$2, edition_key=$3, edition_label=$4 WHERE engine_file_id=9603")
+            .bind(plex)
+            .bind(plex.is_some())
+            .bind(key)
+            .bind(label)
+            .execute(pool)
+            .await
+            .unwrap();
+        "Fixture.Film.1999.Extended.1080p.WEB-DL.x265-NEW"
+    } else {
+        "Fixture.Film.1999.1080p.WEB-DL.x265-NEW"
+    };
     auto::found(
         &fx,
         vec![auto::offer("rel-2", replacement, Some(603), None)],
@@ -775,6 +851,27 @@ async fn downloads_job_and_retry_loop_preserve_the_request() {
     // A failure search returns once the act is queued. Let the runtime send it.
     super::acts_rest(pool).await;
     running.stop().await;
+    if !matches!(held, RetryCut::Any | RetryCut::Other) {
+        assert_eq!(finished.unwrap(), "skipped");
+        let reason: String =
+            sqlx::query_scalar("SELECT search_reason FROM failed_releases WHERE act_id=$1")
+                .bind(grab)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(reason, "In the library");
+        assert_eq!(decided_for(pool, id).await.len(), 1);
+        assert_eq!(
+            fx.recorded
+                .calls_sent()
+                .iter()
+                .filter(|c| c.url.ends_with("/api/v2/torrents/add"))
+                .count(),
+            1
+        );
+        portal.close(fx.t).await;
+        return;
+    }
     assert_eq!(finished.unwrap(), "started");
     let decisions = bodies(pool, "search_decided").await;
     assert_eq!(decisions.len(), 2, "{decisions:?}");
@@ -785,6 +882,10 @@ async fn downloads_job_and_retry_loop_preserve_the_request() {
         .await
         .unwrap();
     assert_eq!(decisions[1]["failure"], failure);
+    if extended {
+        assert!(decisions.iter().all(|d| d["edition"] == "Extended"));
+        assert_eq!(decisions[1]["release"], replacement);
+    }
     let verdict: String = sqlx::query_scalar(
         "SELECT verdict FROM native_search_offers WHERE tmdb_id=603 AND item_key='rel-1'",
     )
@@ -944,6 +1045,450 @@ async fn decided_for(pool: &PgPool, id: i64) -> Vec<Value> {
         .into_iter()
         .filter(|b| b["request"] == json!(id))
         .collect()
+}
+
+/// A saved choice must govern the first search, even if the worker has
+/// not run yet and there is no grab from which to recover an edition.
+#[tokio::test]
+async fn approval_selects_the_first_release_for_this_viewers_movie() {
+    let Some(fx) = auto::setup("native_approval_edition").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    let token = portal.viewer(pool, 5101, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+    let (reader, _) = super::granted(&fx.st, "Request reader", Vec::new()).await;
+    let path =
+        format!("/api/v1/requests/intents/{id}/approve?edition=extended&editionLabel=Extended");
+    let (status, _, _) = call(&fx.app, "POST", &path, &[("authorization", &reader)], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, answer) = act(
+        &fx.app,
+        id,
+        "approve?edition=extended&editionLabel=Extended",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["edition"], "Extended", "{answer}");
+    reader_sees_status(&fx.app, &reader, id, "approved", "Extended").await;
+    let before = get_ok(&fx.app, "/api/v1/requests/intents?scope=native").await;
+    assert_eq!(before["items"][0]["nativeEdition"], "Extended");
+    assert!(decided_for(pool, id).await.is_empty());
+
+    // Simulate stopping after the worker claimed the request, before
+    // a grab exists. A new worker reads the choice from the database.
+    let taken = singularr::requests::native::take_due(pool, 1, native_requests::SEARCH_STALE)
+        .await
+        .unwrap();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].approved_edition.as_deref(), Some("Extended"));
+    sqlx::query(
+        "UPDATE native_requests SET search_asked_at = now() - interval '3 hours',
+                                    searched_at = now() - interval '2 hours'
+         WHERE intent_id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let matching = "Fixture.Film.1999.Extended.1080p.WEB-DL.x265-GRP";
+    auto::found(
+        &fx,
+        vec![
+            auto::offer("rel-2", WEB_DL, Some(603), None),
+            auto::offer("rel-1", matching, Some(603), None),
+        ],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    pass(&fx.st).await;
+    super::acts_rest(pool).await;
+    running.stop().await;
+    let searches = decided_for(pool, id).await;
+    assert_eq!(searches.len(), 1, "{searches:?}");
+    let search = &searches[0];
+    assert_eq!(search["edition"], "Extended");
+    assert_eq!(search["candidates"], 1, "{search}");
+    assert_eq!(search["release"], matching, "{search}");
+    let grab: (i64, String, String, String) = sqlx::query_as(
+        "SELECT intent_id, library_id, edition, release FROM native_grabs WHERE act_id = $1",
+    )
+    .bind(search["act"].as_i64().unwrap())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        grab,
+        (id, "films".into(), "Extended".into(), matching.into())
+    );
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn approval_keeps_two_viewers_distinct_before_the_first_grab() {
+    let Some(fx) = monitoring::setup("native_approval_held").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let first = portal.viewer(pool, 5101, "First Viewer", false).await;
+    let other = portal.viewer(pool, 5102, "Second Viewer", false).await;
+    let cut = portal.ask(&fx.st, &first, "movie", 603, &[], None).await;
+    let any = portal.ask(&fx.st, &other, "movie", 603, &[], None).await;
+    let (status, answer) = act(
+        &fx.app,
+        cut,
+        "approve?edition=extended&editionLabel=Extended",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    approve(&fx.app, any).await;
+    file(pool, 603, "s1", 9603, None, WEB_DL).await;
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &other, any).await, "available");
+    assert!(decided_for(pool, any).await.is_empty());
+    assert_ne!(portal.both(&fx.app, &first, cut).await, "available");
+    // A filename alone does not prove what Plex lists as the cut.
+    sqlx::query("UPDATE copies SET arr_edition = 'Extended' WHERE engine_file_id = 9603")
+        .execute(pool)
+        .await
+        .unwrap();
+    // Neither a stale observation nor a different or unreadable
+    // part can turn the owner's choice into an available receipt.
+    sqlx::query(
+        "INSERT INTO title_server (server, rating_key, title_id, library_id, edition, seen_at, readable_movie_parts)
+         SELECT 'plex-a', id::text, id, 's1', 'Extended', now() - interval '1 day', ARRAY[9603]::bigint[]
+         FROM titles WHERE tmdb_id=603",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for parts in [None, Some(vec![9999_i64]), Some(vec![9603])] {
+        pass(&fx.st).await;
+        assert_ne!(portal.both(&fx.app, &first, cut).await, "available");
+        sqlx::query(
+            "UPDATE title_server SET seen_at=now(), readable_movie_parts=$1 WHERE server='plex-a'",
+        )
+        .bind(parts)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &first, cut).await, "available");
+    portal.close(fx.t).await;
+}
+
+/// A pass that already read the movie pauses on the next section while
+/// the owner chooses Extended. It must not prove this new approval.
+#[tokio::test]
+async fn approval_waits_for_a_new_complete_listing_even_after_a_plex_rematch() {
+    use super::native_plex_files::{over_plex, plex_pass, plex_through, record_plex};
+    let Some(fx) = monitoring::setup("native_approval_rematch").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    over_plex(pool, "films", "1", "movie").await;
+    record_plex(&fx.recorded);
+    let portal = Portal::open(&fx.t).await;
+    let viewer = portal.viewer(pool, 5101, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &viewer, "movie", 603, &[], None).await;
+    let app = fx.app.clone();
+    let server = plex_through(auto::with_hook(
+        fx.recorded.clone(),
+        "/library/sections/2/all",
+        async move {
+            let (status, answer) = act(
+                &app,
+                id,
+                "approve?edition=extended&editionLabel=Extended",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        },
+    ));
+    let mut listing: Value = serde_json::from_str(&fixture("plex_native_movies.json")).unwrap();
+    let movie = &mut listing["MediaContainer"]["Metadata"][0];
+    movie["editionTitle"] = json!("Extended");
+    let part = &mut movie["Media"][0]["Part"][0];
+    part["exists"] = json!(true);
+    part["accessible"] = json!(true);
+    let read = |listing: &Value| {
+        fx.recorded.answer(
+            Method::Get,
+            &format!(
+                "{}/library/sections/1/all?includeGuids=1&type=1",
+                super::PLEX
+            ),
+            200,
+            &listing.to_string(),
+        );
+    };
+    read(&listing);
+    plex_pass(pool, &server, true).await.unwrap();
+    pass(&fx.st).await;
+    assert_ne!(portal.both(&fx.app, &viewer, id).await, "available");
+
+    // A second TMDB id must withhold proof even when only one of the
+    // possible matches exists in the local catalog.
+    let mut ambiguous = listing.clone();
+    ambiguous["MediaContainer"]["Metadata"][0]["Guid"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"tmdb://999999"}));
+    read(&ambiguous);
+    plex_pass(pool, &server, true).await.unwrap();
+    pass(&fx.st).await;
+    assert_ne!(portal.both(&fx.app, &viewer, id).await, "available");
+
+    // One inaccessible part holds a multipart version. An alternate
+    // complete version is eligible independently.
+    let mut partial = listing.clone();
+    let movie = &mut partial["MediaContainer"]["Metadata"][0];
+    let mut parts = movie["Media"][0]["Part"].as_array().unwrap().clone();
+    parts.push(json!({"id": 29000, "file":"/m/Disc2.mkv","exists":true,"accessible":false}));
+    movie["Media"][0]["Part"] = json!(parts);
+    read(&partial);
+    plex_pass(pool, &server, true).await.unwrap();
+    pass(&fx.st).await;
+    assert_ne!(portal.both(&fx.app, &viewer, id).await, "available");
+
+    // Plex assigned the unchanged first part to a different rating key.
+    // Keep a separate incomplete version in this same listing.
+    let movie = &mut listing["MediaContainer"]["Metadata"][0];
+    movie["ratingKey"] = json!("9003");
+    movie["Media"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"Part":[parts[1].clone()]}));
+    read(&listing);
+    plex_pass(pool, &server, true).await.unwrap();
+    let key: i64 = sqlx::query_scalar(
+        "SELECT engine_title_id FROM copies WHERE engine='plex' AND engine_file_id=26031",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(key, 9003);
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &viewer, id).await, "available");
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn approval_shares_only_a_plex_confirmed_matching_edition() {
+    let Some(fx) = auto::setup("native_approval_shared").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    let matching = "Fixture.Film.1999.Extended.1080p.WEB-DL.x265-GRP";
+    auto::found(&fx, vec![auto::offer("rel-1", matching, Some(603), None)]).await;
+    let first = portal.viewer(pool, 5101, "First Viewer", false).await;
+    let second = portal.viewer(pool, 5102, "Second Viewer", false).await;
+    let other = portal.viewer(pool, 5103, "Third Viewer", false).await;
+    let one = portal.ask(&fx.st, &first, "movie", 603, &[], None).await;
+    let two = portal.ask(&fx.st, &second, "movie", 603, &[], None).await;
+    let three = portal.ask(&fx.st, &other, "movie", 603, &[], None).await;
+    for id in [one, two, three] {
+        let path = if id == three {
+            "approve?edition=unrated&editionLabel=Unrated"
+        } else {
+            "approve?edition=extended&editionLabel=Extended"
+        };
+        let (status, answer) = act(&fx.app, id, path, None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    // The shared search produces a single grab. No other viewer may
+    // borrow that grab's intermediate status or retry its import.
+    let running = acts_runtime(&fx.st);
+    pass(&fx.st).await;
+    super::acts_rest(pool).await;
+    running.stop().await;
+    let grabs: Vec<(i64, i64, String)> =
+        sqlx::query_as("SELECT act_id, intent_id, edition FROM native_grabs")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(grabs.len(), 1, "{grabs:?}");
+    let (grab, owner, cut) = grabs.into_iter().next().unwrap();
+    assert!([one, two].contains(&owner));
+    assert_eq!(cut, "Extended");
+    auto::confirm(&fx, grab, HASH_1).await;
+    let sends = fx
+        .recorded
+        .calls_sent()
+        .into_iter()
+        .filter(|c| c.method == Method::Post && c.url.ends_with("/api/v2/torrents/add"))
+        .count();
+    assert_eq!(sends, 1);
+    sqlx::query(
+        "INSERT INTO downloads (client, hash, name, state, status, progress, size_bytes, protocol,
+                                content_path, category)
+         SELECT client, download_id, 'Release', 'uploading', 'seeding', 1, 1, 'torrent',
+                '/downloads/Fixture.Film', 'movies' FROM native_grabs WHERE act_id=$1",
+    )
+    .bind(grab)
+    .execute(pool)
+    .await
+    .unwrap();
+    let started = {
+        let mut conn = pool.acquire().await.unwrap();
+        singularr::import::store::start(&mut conn).await.unwrap()
+    };
+    assert_eq!(started.len(), 1);
+    pass(&fx.st).await;
+    for (token, id) in [(&first, one), (&second, two)] {
+        let status = portal.both(&fx.app, token, id).await;
+        assert_eq!(status == "importing", id == owner, "{status}");
+        assert_ne!(status, "available");
+    }
+    assert_ne!(portal.both(&fx.app, &other, three).await, "importing");
+    sqlx::query(
+        "WITH confirmed AS (
+           UPDATE native_imports SET state = 'imported', closed_at = now()
+            WHERE grab_act_id = $1 RETURNING id, intent_id)
+         INSERT INTO native_fulfillments (reference, scope, import_id, ordinal)
+          SELECT 'intent:' || intent_id, 'movie', id, 1 FROM confirmed",
+    )
+    .bind(grab)
+    .execute(pool)
+    .await
+    .unwrap();
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &first, one).await, "available");
+    assert_eq!(portal.both(&fx.app, &second, two).await, "available");
+    assert_ne!(portal.both(&fx.app, &other, three).await, "available");
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn approval_keeps_the_unrestricted_viewers_own_import_progress() {
+    let Some(fx) = monitoring::setup("native_approval_own_progress").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let first = portal.viewer(pool, 5101, "First Viewer", false).await;
+    let second = portal.viewer(pool, 5102, "Second Viewer", false).await;
+    let any = portal.ask(&fx.st, &first, "movie", 605, &[], None).await;
+    let cut = portal.ask(&fx.st, &second, "movie", 605, &[], None).await;
+    approve(&fx.app, any).await;
+    let path = "approve?edition=extended&editionLabel=Extended";
+    let (status, answer) = act(&fx.app, cut, path, None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    grabbed_and_imported(pool, 605, any, "placed").await;
+    let newer = movie_import(
+        pool,
+        605,
+        cut,
+        "placed",
+        "E34FE1C06BBA254A9DC9F519B335AA7C1367A88C",
+    )
+    .await;
+    sqlx::query("UPDATE native_grabs SET edition='Extended' WHERE act_id=$1")
+        .bind(newer)
+        .execute(pool)
+        .await
+        .unwrap();
+    pass(&fx.st).await;
+    sqlx::query(
+        "UPDATE native_imports SET state='failed', closed_at=now(), edition='Extended',
+                 closed_why='Other viewer' WHERE grab_act_id=$1",
+    )
+    .bind(newer)
+    .execute(pool)
+    .await
+    .unwrap();
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &first, any).await, "importing");
+    assert_eq!(portal.both(&fx.app, &second, cut).await, "failed");
+    let (status, _) = act(&fx.app, any, "retry", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn approval_rollback_never_discards_a_chosen_cut() {
+    use super::native_monitoring_down::applied;
+    const DOWN: &str = include_str!("../../rollback/0103_approval_edition.sql");
+    let Some(fx) = monitoring::setup("native_approval_down").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    const PARTS: &str = include_str!("../../rollback/0104_readable_movie_parts.sql");
+    sqlx::raw_sql(PARTS).execute(pool).await.unwrap();
+    assert!(!applied(pool, 104).await);
+    sqlx::raw_sql(DOWN).execute(pool).await.unwrap();
+    assert!(!applied(pool, 103).await);
+    super::db::MIGRATOR.run_to(104, pool).await.unwrap();
+    let portal = Portal::open(&fx.t).await;
+    let token = portal.viewer(pool, 5101, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+    let path = "approve?edition=extended&editionLabel=Extended";
+    let (status, answer) = act(&fx.app, id, path, None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(PARTS).execute(&mut *conn).await.unwrap();
+    let refused = sqlx::raw_sql(DOWN).execute(&mut *conn).await.unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    assert!(
+        refused
+            .to_string()
+            .contains("Cannot discard a movie edition")
+    );
+    assert!(applied(pool, 103).await);
+    super::db::MIGRATOR.run_to(104, pool).await.unwrap();
+    let before = get_ok(&fx.app, "/api/v1/requests/intents?scope=native").await;
+    assert_eq!(before["items"][0]["nativeEdition"], "Extended");
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn approval_rejects_an_unknown_cut_without_deciding_the_request() {
+    let Some(fx) = monitoring::setup("native_approval_unknown").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let token = portal.viewer(pool, 5101, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "movie", 605, &[], None).await;
+    for path in [
+        "approve?edition=removed-cut&editionLabel=Extended",
+        "approve?edition=extended&editionLabel=Unrated",
+        "approve?editionLabel=Extended",
+        "approve?edition=extended",
+        "approve?edition=",
+        "approve?edition=extended&edition=unrated",
+    ] {
+        let (status, answer) = act(&fx.app, id, path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        assert_eq!(portal.both(&fx.app, &token, id).await, "requested");
+        assert!(decided_for(pool, id).await.is_empty());
+    }
+    assert!(approve(&fx.app, id).await.get("edition").is_none());
+    let episode = portal
+        .ask(&fx.st, &token, "show", 1396, &[2], Some(1))
+        .await;
+    let (status, answer) = act(
+        &fx.app,
+        episode,
+        "approve?edition=extended&editionLabel=Extended",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(portal.both(&fx.app, &token, episode).await, "requested");
+    assert!(approve(&fx.app, episode).await.get("edition").is_none());
+    portal.close(fx.t).await;
 }
 
 /// The request's moves to Failed.

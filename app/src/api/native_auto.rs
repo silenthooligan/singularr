@@ -49,7 +49,7 @@ use super::state::AppState;
 use crate::acquire::failed::{self, Retry, RetryCheck};
 use crate::acquire::grabs::{self, GRAB, scope_of};
 use crate::acquire::native::{self, Asked, DecisionView, Results};
-use crate::acquire::wanted::{aired, holding};
+use crate::acquire::wanted::{aired, holding, search_holding};
 use crate::catalog::{
     configuration::Mode,
     defined::{self, DefinedLibrary},
@@ -956,7 +956,20 @@ async fn one(
         .and_then(|id| policy_now.policy.lane(id));
     // A library that is gone has no revision: -1, never one a search was made under.
     let revision_now = now.as_ref().map_or(-1, |l| l.revision);
-    let held_now = holding(&s.pool, library, title_id, episode, &editions, &wanted.tags).await?;
+    let replacement = ask
+        .cut
+        .as_deref()
+        .filter(|_| ask.retry.is_some() && ask.request.is_some() && ask.kind == TitleKind::Movie);
+    let held_now = search_holding(
+        &s.pool,
+        library,
+        title_id,
+        episode,
+        &editions,
+        &wanted.tags,
+        replacement,
+    )
+    .await?;
     // The search remembered, as the interactive list remembers it, and where each protocol goes.
     let options = native_grab::options(
         s,
@@ -1419,25 +1432,33 @@ pub(super) async fn for_failure(
             RetryCheck::Unconfirmed => return unconfirmed(),
         }
     }
-    // A movie or an episode the library holds is no longer wanted by its failure: a failed
-    // upgrade is not tried again.
+    // A failed upgrade is not tried again. A different movie cut cannot
+    // satisfy a request for a specific edition. Only a clear reading of
+    // every held cut allows that replacement to proceed.
     let (wanted, title_id) = target(s, kind, tmdb, episode, edition.clone()).await?;
-    let holds = holding(
+    let cut = grabs::cut_of(&editions.list, edition.as_deref());
+    let replacement = cut
+        .as_deref()
+        .filter(|_| retry.request.is_some() && kind == TitleKind::Movie);
+    let holds = search_holding(
         &s.pool,
         &library,
         title_id,
         episode,
         &editions.list,
         &wanted.tags,
+        replacement,
     )
     .await?;
-    if !matches!(holds, Holding::Nothing) {
-        return skipped("In the library");
+    match holds {
+        Holding::Nothing => {}
+        Holding::Files(_) if replacement.is_some() => {}
+        _ => return skipped("In the library"),
     }
     let ask = Ask {
         kind,
         tmdb,
-        cut: grabs::cut_of(&editions.list, edition.as_deref()),
+        cut,
         edition,
         source: "collected".to_string(),
         profile: lane.label.clone(),

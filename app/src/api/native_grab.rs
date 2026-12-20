@@ -334,13 +334,17 @@ pub(super) async fn take(
     // The search's verdict holds while the search does: within its minutes, judged by the
     // policy in force now, against the files the library holds now.
     let (wanted, title_id) = target(s, kind, tmdb, episode, edition.clone()).await?;
-    let held = crate::acquire::wanted::holding(
+    let replacement = cut
+        .as_deref()
+        .filter(|_| retry.is_some() && intent.is_some() && kind == TitleKind::Movie);
+    let held = crate::acquire::wanted::search_holding(
         &s.pool,
         library,
         title_id,
         episode,
         &editions.list,
         &wanted.tags,
+        replacement,
     )
     .await?;
     let since = chrono::Utc::now() - chrono::Duration::minutes(VERDICT_MINUTES);

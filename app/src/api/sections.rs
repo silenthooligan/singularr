@@ -78,6 +78,22 @@ async fn request_intents(
                 }
             }
         }
+    } else if !page.items.is_empty() {
+        // Read owner choices in one batch without expanding the portal view.
+        let ids: Vec<i64> = page.items.iter().map(|item| item.id).collect();
+        let mut choices: std::collections::HashMap<i64, String> =
+            sqlx::query_as::<_, (i64, String)>(
+                "SELECT intent_id, approved_edition FROM native_requests
+             WHERE intent_id = ANY($1) AND approved_edition IS NOT NULL",
+            )
+            .bind(ids)
+            .fetch_all(&state.pool)
+            .await?
+            .into_iter()
+            .collect();
+        for item in &mut page.items {
+            item.native_edition = choices.remove(&item.id);
+        }
     }
     Ok(Json(page))
 }

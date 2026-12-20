@@ -130,6 +130,72 @@ pub async fn holding(
     editions: &EditionList,
     tags: &[String],
 ) -> AppResult<Holding> {
+    search_holding(pool, library, title_id, episode, editions, tags, None).await
+}
+
+/// A failed request may still need another edition. Require agreement
+/// between the catalog, Plex, explicit tags and every named cut. The
+/// winning display label alone hides secondary and conflicting names.
+fn clearly_different(row: &store::CopyRow, editions: &EditionList, wanted: &str) -> bool {
+    let key = &row.edition_key;
+    if !row.edition_marked
+        || key == wanted
+        || editions.get(wanted).is_none()
+        || editions.get(key).is_none()
+    {
+        return false;
+    }
+    let agrees = |read: &singularr_core::edition::EditionRead| {
+        let cuts = singularr_core::decision::cuts_named(editions, read);
+        cuts.len() == 1 && cuts[0] == *key
+    };
+    if !editions
+        .read_text(&row.edition_label)
+        .as_ref()
+        .is_some_and(agrees)
+    {
+        return false;
+    }
+    let name = row
+        .relative_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let mut evidence = false;
+    for read in [
+        row.arr_edition
+            .as_deref()
+            .and_then(|t| editions.read_text(t)),
+        row.edition_tag
+            .as_deref()
+            .and_then(|t| editions.read_text(t)),
+        Some(editions.read_release(&row.parsed())),
+        Some(editions.read_release(&row.held())),
+        Some(editions.read_file(name)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|r| r.marked)
+    {
+        if !agrees(&read) {
+            return false;
+        }
+        evidence = true;
+    }
+    evidence
+}
+
+/// For a requested movie replacement the same check runs before
+/// searching, when making the decision and before queuing the grab.
+pub(crate) async fn search_holding(
+    pool: &PgPool,
+    library: &DefinedLibrary,
+    title_id: Option<i64>,
+    episode: Option<(i32, i32)>,
+    editions: &EditionList,
+    tags: &[String],
+    replacement: Option<&str>,
+) -> AppResult<Holding> {
     let Some(title_id) = title_id else {
         return Ok(Holding::Nothing);
     };
@@ -150,6 +216,9 @@ pub async fn holding(
             for row in rows {
                 if episode.is_some_and(|(_, e)| !row.episode_numbers.contains(&e)) {
                     continue;
+                }
+                if replacement.is_some_and(|key| !clearly_different(&row, editions, key)) {
+                    return Ok(Holding::Unread);
                 }
                 files.push(held_file(row, editions, tags));
             }
