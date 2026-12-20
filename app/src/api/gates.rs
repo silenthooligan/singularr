@@ -860,21 +860,30 @@ pub fn grant_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner's alone. A key never makes, widens or revokes a key."
             .to_string();
     }
+    if method == "get" && path == "/processing/runs/{id}" {
+        return "**Grant:** only the owner may read trial details. Every key may read other runs."
+            .into();
+    }
     let Some(g) = gate_for(method, path) else {
         return "**Grant:** none. The owner and every key may call it.".to_string();
     };
     let area = g.areas[0].as_str();
     match g.does {
         Does::Read if g.areas == ACTS => "**Grant:** the act's area: `acquire` for a manager's \
-            search, grab, import or removal, else `processing`; whole or narrowed."
+            search, grab, import or removal, else `processing`; whole or narrowed. Only the owner may read a trial act."
             .to_string(),
         Does::Read => format!("**Grant:** `{area}`, whole or narrowed."),
+        Does::Change("runs") if path.starts_with("/processing/runs/{id}/") => {
+            format!(
+                "**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: runs`. Only the owner may change a trial."
+            )
+        }
         Does::Change(change) => {
             format!("**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: {change}`.")
         }
         Does::Act([]) => "**Grant:** the act's area (`acquire` for a manager's search, grab, \
             import or removal, else `processing`), or that area narrowed to the act's own \
-            integration and action."
+            integration and action. Only the owner may settle a trial act."
             .to_string(),
         Does::Act(actions) => {
             let listed: Vec<String> = actions.iter().map(|a| format!("`{a}`")).collect();
@@ -885,7 +894,7 @@ pub fn grant_line(method: &str, path: &str) -> String {
             if path == "/processing/runs" {
                 line.push_str(&format!(
                     " A run of the processing controller's worker: `{area}`, or `{area}` \
-                     narrowed to `{SINGULARR}: runs`."
+                     narrowed to `{SINGULARR}: runs`. Only the owner may start a trial."
                 ));
             }
             line

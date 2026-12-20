@@ -24,7 +24,7 @@
   const OPEN = ['staged', 'working', 'verifying', 'queued', 'waiting', 'handing_back'];
   const isOpen = r => OPEN.includes(r.state);
   const flowHold = r => r?.state === 'staged' && (r.detail === 'Changed in Tdarr' || r.detail === 'Could not check the flow in Tdarr');
-  const word = r => flowHold(r) ? (r.detail === 'Changed in Tdarr' ? r.detail : 'Check pending') : (STATES[r.state] || [fmt.cap(r.state), 'mute'])[0];
+  const word = r => r.trial && r.state === 'checked' ? 'Completed' : flowHold(r) ? (r.detail === 'Changed in Tdarr' ? r.detail : 'Check pending') : (STATES[r.state] || [fmt.cap(r.state), 'mute'])[0];
   const tone = r => (flowHold(r) || r.stuck ? 'warn' : (STATES[r.state] || ['', 'mute'])[1]);
 
   /** Seconds in words: 45 s, 11 min, 1 h 5 min, 8 d. */
@@ -46,7 +46,7 @@
   };
   /** The state of a run as a mark: its dot and word, how far a worker is, and whether it is stuck. */
   const mark = r => html`<span class="mq-proc-mark"><span class="mq-state" data-tone="${tone(r)}"><span class="mq-dot"></span>${word(r)}${r.worker?.percent != null ? html` <span class="num">${Math.round(r.worker.percent)}%</span>` : ''}</span>${r.stuck ? html`<span class="mq-badge" data-tone="warn" data-tip="Open ${span((MQ.now - new Date(r.at)) / 1000)}, no worker">Stuck</span>` : ''}</span>`;
-  const flowOf = r => r.flowLabel || r.flow || 'Processing';
+  const flowOf = r => `${r.trial ? 'Trial · ' : ''}${r.flowLabel || r.flow || 'Processing'}`;
 
   /** One line about a run, for the line under a file. */
   function sentence(r) {
@@ -120,7 +120,59 @@
     const title = r.state === 'refused' ? 'Refused' : r.state === 'failed' ? 'Failed' : 'Note';
     return MQ.callout(title, r.detail, isOpen(r) || tone(r) === 'ok' ? 'info' : 'bad');
   }
+  function trialComparison(c) {
+    const data = c?.comparison;
+    if (!data) return MQ.callout('Trial', 'Comparison unavailable. Reopen the run to check again.', 'warn');
+    const files = [data.source, data.current, data.output];
+    const clock = seconds => {
+      if (!(seconds > 0)) return 'Unknown';
+      const n = Math.round(seconds);
+      const two = v => String(v).padStart(2, '0');
+      return `${Math.floor(n / 3600)}:${two(Math.floor(n / 60) % 60)}:${two(n % 60)}`;
+    };
+    const row = (label, value) => html`<tr><th scope="row">${label}</th>${files.map(f => html`<td>${value(f || {})}</td>`)}</tr>`;
+    const passed = data.verified === true && c.run?.state === 'checked';
+    const waiting = c?.run && isOpen(c.run);
+    return html`<h4>Trial comparison</h4>
+      <div class="mq-trial">
+        <table aria-label="Trial comparison">
+          <thead><tr><th scope="col">File</th><th scope="col">Source</th><th scope="col">Current file</th><th scope="col">Trial output</th></tr></thead>
+          <tbody>
+            ${row('Name', f => f.name || 'Unavailable')}
+            ${row('Size', f => f.bytes != null ? html`<span class="num" data-tip="${f.bytes.toLocaleString()} bytes">${fmt.size(f.bytes)}</span>` : 'Unknown')}
+            ${row('Duration', f => html`<span class="num">${clock(f.seconds)}</span>`)}
+            ${row('Streams', f => f.streams?.length ? f.streams.map(s => html`<span>${s}</span>`) : 'Unknown')}
+            ${row('Evidence', f => f.note || (f === data.source ? 'At staging' : 'At verification'))}
+          </tbody>
+        </table>
+        <div class="mq-trial-status">
+          <strong class="mq-state" data-tone="${passed ? 'ok' : waiting ? 'info' : 'warn'}"><span class="mq-dot"></span>${passed ? 'Verified' : waiting ? 'Pending' : 'Unverified'}</strong>
+          <span>${data.reason || 'Verification evidence unavailable.'}</span>
+        </div>
+      </div>`;
+  }
+
   function drawer(r, opts = {}) {
+    // A list row may predate a retry or a completed verification. Render the whole
+    // trial from one detail read, including its heading and available actions.
+    if (r.trial && MQ.live && !r.controller) {
+      let replaced = false;
+      const pending = MQ.drawer({
+        title: 'Trial', body: 'Loading trial comparison', wide: true,
+        onClose: () => { if (!replaced) opts.onClose?.(); },
+      });
+      MQ.api('/processing/runs/' + encodeURIComponent(r.id)).then(full => {
+        if (!pending.el.isConnected) return;
+        if (full?.trial && full.controller) {
+          replaced = true;
+          drawer(full, opts);
+        } else {
+          $('.mq-drawer-body', pending.el).textContent = 'Trial details unavailable. Reopen the run to check again.';
+        }
+      });
+      return pending;
+    }
+    let replacing = false;
     const svc = opts.service || known.services?.find(x => x.id === r.service);
     const before = r.source?.size; const after = sizeAfter(r);
     const p = percent(r);
@@ -130,8 +182,9 @@
       sub: MQ.join([r.title && !r.title.unlinked ? r.title.title : '', r.episode ? fmt.ep(r.episode.season, r.episode.number) : '', fmt.datetime(r.at)], raw(' · ')),
       head: html`<div class="mq-row" style="margin-top:6px">${mark(r)}${r.title?.id ? html`<a class="mq-link" style="font-size:13px" href="${MQ.link(r.title.id)}">Open title</a>` : ''}</div>`,
       body: html`
+        ${r.trial ? html`<div id="proc-trial">${r.controller ? trialComparison(r.controller) : 'Loading trial comparison'}</div>` : ''}
         <div id="proc-stuck">${stuckNote(r)}</div>
-        ${r.detail ? html`<div style="margin-top:14px">${runNote(r)}</div>` : ''}
+        ${r.detail && !(r.trial && r.state === 'checked') ? html`<div style="margin-top:14px">${runNote(r)}</div>` : ''}
         ${r.worker ? html`<h4>Progress</h4><div class="mq-stack">${raw(String(MQ.progress(r.worker.percent || 0, 'proc')).replace('mq-progress"', 'mq-progress mq-progress--lg"'))}${MQ.kv([['Worker', MQ.join([r.worker.node, r.worker.kind], ' · ')], ['Speed', r.worker.fps ? `${Math.round(r.worker.fps)} fps` : ''], ['Time left', r.worker.eta], ['Status', r.worker.status]])}</div>` : ''}
         <h4>Run</h4>
         ${MQ.kv([
@@ -154,8 +207,17 @@
         <h4>Record</h4>
         <p class="mq-proc-src">${MQ.join([svc?.name || fmt.cap(r.service || ''), html`<code class="mq-proc-id">${String(r.id).split(':').slice(1).join(':') || r.id}</code>`], ' · ')}</p>`,
       foot: html`${MQ.live ? html`<a class="mq-btn" href="/api/v1/processing/runs/${encodeURIComponent(r.id)}" target="_blank" rel="noopener">${icon('api', 'mq-icon--sm')}Open API record</a>` : ''}<span class="mq-spacer"></span><a class="mq-btn mq-btn--ghost" href="${MQ.to('activity', null, { tab: 'processing' })}">All runs${icon('right', 'mq-icon--sm')}</a>`,
-      onClose: opts.onClose,
+      onClose: () => { if (!replacing) opts.onClose?.(); },
     });
+    if (r.trial && r.controller) {
+      const ctl = $('#proc-controller', d.el);
+      ctl.innerHTML = String(controllerBlock(r.controller));
+      controllerActions(ctl, r, d, opts, () => {
+        replacing = true;
+        drawer({ trial: true, id: r.id }, opts);
+      });
+      return d;
+    }
     /* A run from a list carries the worker's library and flow by name; the run's own record adds the flow's
        description and steps. */
     if (MQ.live && r.id) MQ.api('/processing/runs/' + encodeURIComponent(r.id)).then(full => {
@@ -232,20 +294,24 @@
     const steps = c.steps || [];
     return html`
       ${checks.length ? html`<h4>Plan</h4>${MQ.kv(checks.map(k => [k.reason || (k.what === 'grainy_when' ? 'Grain' : /by_condition$/.test(k.what) ? 'Settings by condition' : 'Check'), html`${fmt.cap(k.outcome)} <span class="muted">${k.value || ''}</span>`]))}` : ''}
-      ${outputBlock(c.plan?.output, c.handback?.naming)}
+      ${c.run?.trial ? '' : outputBlock(c.plan?.output, c.handback?.naming)}
       ${steps.length ? html`<h4>Steps <span class="mq-count">${steps.length}</span></h4><ol class="mq-timeline">${steps.map(s => html`<li><time>${s.ended ? fmt.datetime(s.ended) : s.started ? fmt.datetime(s.started) : ''}</time><div data-tone="${stepWord(s)[1]}"><b>${fmt.cap(String(s.kind).replace(/_/g, ' '))}</b><p>${MQ.join([stepWord(s)[0], s.started && s.ended ? span((new Date(s.ended) - new Date(s.started)) / 1000) : '', s.tdarrJob ? `Job ${s.tdarrJob}` : '', stepNote(s)], ' · ')}</p>${checksBlock(s.evidence?.handback)}${s.evidence ? html`<details class="mq-proc-steps"><summary>Evidence</summary>${code(s.evidence)}</details>` : ''}</div></li>`)}</ol>` : ''}
       ${c.result ? html`<details class="mq-proc-steps"><summary>Result</summary>${code(c.result)}</details>` : ''}
-      ${handbackBlock(c.handback)}
-      ${c.canRetry || c.canCancel ? html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>Retry</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
+      ${c.run?.trial ? '' : handbackBlock(c.handback)}
+      ${c.canRetry || c.canCancel ? html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>${c.run?.trial ? 'Retry verification' : 'Retry'}</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
   }
-  function controllerActions(el, run, d, opts) {
+  function controllerActions(el, run, d, opts, refreshTrial) {
     /* word: the toast's, or a function of the run as the answer gives it. */
     const again = async (path, word) => {
       const r = await MQ.send('POST', `/processing/runs/${encodeURIComponent(run.id)}/${path}`);
+      if (refreshTrial && r.ok) {
+        if (d.el.isConnected) refreshTrial();
+        return;
+      }
       if (r.ok) { MQ.toast(typeof word === 'function' ? word(r.data || {}) : word, 'ok'); d.close?.(); drawer(r.data && r.data.id ? { ...run, state: r.data.state, detail: r.data.detail } : run, opts); }
       else MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">Couldn't ${path} run</span>` : `Couldn't ${path} run`, 'bad');
     };
-    const retry = $('[data-retry]', el); if (retry) retry.addEventListener('click', () => again('retry', ['import', 'after', 'confirm', 'verify'].includes(run.controller?.run?.failure) ? 'Importing' : 'Queued'));
+    const retry = $('[data-retry]', el); if (retry) retry.addEventListener('click', () => again('retry', run.controller?.run?.trial ? 'Verifying trial' : ['import', 'after', 'confirm', 'verify'].includes(run.controller?.run?.failure) ? 'Importing' : 'Queued'));
     const cancel = $('[data-cancel]', el);
     /* A run that closes at once is Canceled; one whose act settles first, or whose import went through, goes on. */
     if (cancel) cancel.addEventListener('click', () => MQ.ask('Cancel this run?', '', 'Cancel run', { danger: true }).then(yes => { if (yes) again('cancel', a => (a.state === 'cancelled' ? 'Canceled' : 'Cancel asked')); }));
@@ -439,6 +505,13 @@
     const mayGo = f => MQ.live && !!f?.answer?.canSend;
     const footNote = f => {
       const a = f?.answer;
+      if (mayGo(f) && f.ctl) {
+        const output = planned?.plan?.output;
+        const destination = output?.to === 'check_only' ? 'Send checks the file without replacing it'
+          : output?.to === 'folder' ? (output.remove_source ? 'Send places the output in a folder and removes the source' : 'Send places the output in a folder and keeps the source')
+          : output?.to ? 'Send replaces the library file when processing completes' : 'Review the output before sending';
+        return html`${icon('bolt', 'mq-icon--sm')}<span>${destination}</span>`;
+      }
       if (mayGo(f)) return html`${icon('bolt', 'mq-icon--sm')}<span>${f.ctl && planned?.plan?.output?.to === 'folder' ? 'Places the output in a folder' : 'Replaces the file when processing completes'}</span>`;
       if (a && (MQ.live || a.why)) return html`${icon('lock', 'mq-icon--sm')}<span>${a.why || 'Read-only'}${a.service?.id && a.service.access !== 'act' ? html` <a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations', open: a.service.id })}">Integration settings</a>` : ''}</span>`;
       return html`${icon('eye', 'mq-icon--sm')}<span>Read-only</span>`;
@@ -472,13 +545,25 @@
         <div class="mq-proc-this"><span>File</span><div><code>${file?.fileName || title?.title || ''}</code><small>${MQ.join([MQ.quality(file), MQ.media.video(media), MQ.media.audio(media), fmt.size(file?.size)], ' · ')}</small></div></div>
         ${mine.length ? html`<div class="mq-proc-prior">${icon('clock', 'mq-icon--sm')}<span>${sentence(mine[0])}</span></div>` : ''}
         ${entries.length ? html`<div class="mq-proc-groups" role="radiogroup" aria-label="Flow">${groups.map(group)}</div>` : html`<h4>Flow</h4>${MQ.empty('No flows', '', 'refresh')}`}
-        <p class="mq-proc-how" id="proc-how">${how(pick())}</p>`,
+        <p class="mq-proc-how" id="proc-how">${how(pick())}</p>
+        <div class="mq-trial-action" hidden>
+          <div><b>Keep a trial copy</b><p id="proc-trial-help">Encode and verify a separate copy in the run folder. The library stays unchanged. Trial files are kept indefinitely.</p></div>
+          <button type="button" class="mq-btn" data-trial aria-describedby="proc-trial-help">Start trial</button>
+        </div>`,
       foot: html`<span class="mq-proc-foot">${footNote(pick())}</span><span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Close</button><button type="button" class="mq-btn mq-btn--primary" data-send>${icon('refresh', 'mq-icon--sm')}Send</button>`,
     });
     /* The foot and Send follow the flow picked and its plan. */
+    let starting = false;
+    const sending = on => {
+      starting = on;
+      $('[data-trial]', dlg.el).disabled = on;
+      $('[data-send]', dlg.el).disabled = on;
+    };
+    const canTrial = f => f?.ctl && planned?.canTrial === true && !offTip(f);
     const foot = () => {
       const f = pick();
       $('.mq-proc-foot', dlg.el).innerHTML = String(footNote(f));
+      $('.mq-trial-action', dlg.el).hidden = !canTrial(f);
       const b = $('[data-send]', dlg.el); const tip = offTip(f);
       if (tip) { b.setAttribute('aria-disabled', 'true'); b.dataset.tip = tip; } else { b.removeAttribute('aria-disabled'); delete b.dataset.tip; }
     };
@@ -510,7 +595,7 @@
     dlg.el.addEventListener('change', e => {
       if (e.target.name === 'proc-flow') {
         picked = e.target.value;
-        say('');
+        if (!starting) say('');
         $('#proc-how', dlg.el).innerHTML = String(how(pick()));
         paintPlan();
         return;
@@ -530,30 +615,38 @@
     });
     /* A run of Singularr's own: the controller's start route plans again and queues the run, or says why not. The
        toast and the run's drawer name the run once it is queued. */
-    async function start(f, btn) {
+    $('[data-trial]', dlg.el).addEventListener('click', e => {
+      const f = pick();
+      if (canTrial(f)) start(f, e.currentTarget, true);
+    });
+    async function start(f, btn, trial = false) {
+      if (starting) return;
+      sending(true);
       const label = btn.innerHTML;
       btn.disabled = true; btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Sending`);
       const settings = settingsOf(f);
-      const r = await MQ.send('POST', '/processing/runs', { title: title.id, file: file.fileName, flow: f.flow, service: f.service, ...(settings ? { settings } : {}) });
+      const r = await MQ.send('POST', '/processing/runs', { title: title.id, file: file.fileName, flow: f.flow, service: f.service, ...(settings ? { settings } : {}), ...(trial ? { trial: true } : {}) });
       if (r.ok) {
         cached = null;
         dlg.close();
-        MQ.toast(`Queued for ${f.label || f.flow}`, 'ok');
+        MQ.toast(trial ? 'Trial queued' : `Queued for ${f.label || f.flow}`, 'ok');
         const id = r.data?.run?.id;
         const run = id ? await MQ.api('/processing/runs/' + encodeURIComponent(id)) : null;
         /* The page shows the file's new state when it is read again: after the run's drawer, or at once. */
         if (run) drawer(run, { onClose: () => location.reload() }); else setTimeout(() => location.reload(), 1200);
         return;
       }
-      btn.innerHTML = label; btn.disabled = false;
+      sending(false);
+      btn.innerHTML = label;
       const run = typeof r.data?.run === 'string' ? r.data.run : null;
       say(MQ.callout(r.data?.title || "Couldn't send", r.data?.detail || '', 'bad', run ? html`<button type="button" class="mq-btn mq-btn--sm" data-openrun="${run}">View run</button>` : ''));
     }
     $('[data-send]', dlg.el).addEventListener('click', async e => {
       const f = pick();
-      if (!f || offTip(f)) return;
+      if (starting || !f || offTip(f)) return;
       if (f.ctl) { start(f, e.currentTarget); return; }
       const btn = e.currentTarget; const label = btn.innerHTML;
+      sending(true);
       btn.disabled = true; btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Sending`);
       let r = await MQ.send('POST', '/processing/runs', { title: title.id, file: file.fileName, flow: f.id, service: opt.service?.id });
       /* The service did not answer within the wait: the dialog follows the act until it rests, then shows what the
@@ -582,10 +675,10 @@
       if (code === 'singularr.unconfirmed') {
         const act = r.data?.act;
         say(html`${MQ.callout('Unconfirmed', r.data?.detail || '', 'warn')}${act ? html`<button type="button" class="mq-btn mq-btn--sm" data-notsent="${act}">Mark not sent</button>` : ''}`);
-        $('[data-notsent]', dlg.el)?.addEventListener('click', () => MQ.notSent(act, () => { say(''); btn.disabled = false; }, 'Rules can send this file again.'));
+        $('[data-notsent]', dlg.el)?.addEventListener('click', () => MQ.notSent(act, () => { say(''); sending(false); }, 'Rules can send this file again.'));
         return;
       }
-      btn.disabled = false;
+      sending(false);
       const what = r.status === 403 ? 'Needs write access' : code === 'singularr.already_staged' ? 'Already queued' : r.status === 422 ? `${svcName} refused the file` : "Couldn't send";
       say(MQ.callout(what, r.data?.detail || '', 'bad'));
     });

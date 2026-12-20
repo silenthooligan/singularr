@@ -136,6 +136,8 @@ pub struct PlanTitle {
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanView {
+    /// This caller can choose a retained native trial for this plan.
+    pub can_trial: bool,
     pub service: String,
     pub file: PlanFile,
     pub flow: PlanFlow,
@@ -161,6 +163,7 @@ pub struct PlanView {
 
 /// What a start needs beside the view.
 struct Planned {
+    trial_source: Option<catalog_store::TrialSource>,
     view: PlanView,
     plan: Option<Plan>,
     flow: Option<Flow>,
@@ -653,7 +656,20 @@ async fn planned(
     chosen: &Chosen,
 ) -> AppResult<Planned> {
     let read = read_file(state, title, file, true).await?;
-    plan_read(state, service, title, &read, key, chosen).await
+    let mut p = plan_read(state, service, title, &read, key, chosen).await?;
+    // The desktop sends a basename. Confirm that it identifies exactly the planned
+    // library copy before offering a trial and again when a start is submitted.
+    if trial_for(&p).is_some() {
+        let ids = super::processing::title_ids(state, title.trim()).await?;
+        let files = catalog_store::title_files_named(&state.pool, p.title_id, file.trim()).await?;
+        if ids.as_slice() != [p.title_id]
+            || !matches!(files.as_slice(), [f] if f.copy_id == Some(read.copy.id)
+                && f.full_path().as_deref() == Some(read.path.as_str()))
+        {
+            p.trial_source = None;
+        }
+    }
+    Ok(p)
 }
 
 /// The plan of a file read once ([`read_file`], [`read_copy`]) through one flow.
@@ -923,6 +939,7 @@ async fn plan_read(
         (why, refusal)
     };
     let view = PlanView {
+        can_trial: false,
         service: service.to_string(),
         file: PlanFile {
             name: read.name.clone(),
@@ -974,6 +991,13 @@ async fn plan_read(
             .allows(service, crate::processing::controller_acts::ENQUEUE),
     };
     Ok(Planned {
+        trial_source: if read.kind == Kind::Episode
+            && (mapped.is_empty() || mapped.iter().any(|e| Some(e.season) != season))
+        {
+            None
+        } else {
+            catalog_store::TrialSource::of(copy, season, &episode_numbers)
+        },
         view,
         plan: Some(plan),
         flow: Some(flow),
@@ -1202,6 +1226,8 @@ fn chosen_of(settings: &Option<BTreeMap<String, Map<String, Value>>>) -> Chosen 
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ControllerRunView {
+    /// The output is retained in the run folder and never handed back.
+    pub trial: bool,
     pub id: String,
     pub service: String,
     pub flow: Option<String>,
@@ -1234,6 +1260,7 @@ pub struct ControllerRunView {
 impl ControllerRunView {
     pub fn of(r: &Run) -> ControllerRunView {
         ControllerRunView {
+            trial: r.trial,
             id: r.id.clone(),
             service: r.integration.clone(),
             flow: r.flow_key.clone(),
@@ -1280,6 +1307,7 @@ pub struct RunStepView {
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ControllerDetail {
+    pub comparison: Option<trials::TrialComparison>,
     pub run: ControllerRunView,
     #[schema(value_type = Option<Object>)]
     pub plan: Option<Value>,
@@ -1309,7 +1337,13 @@ pub(super) async fn detail(state: &AppState, run: &Run) -> AppResult<Option<Cont
     if let Some(Value::Object(map)) = plan.as_mut() {
         map.remove(runs::FRAME);
     }
+    let comparison = if run.trial {
+        Some(trials::compare(&state.pool, run, papers.as_ref()).await?)
+    } else {
+        None
+    };
     Ok(Some(ControllerDetail {
+        comparison,
         run: ControllerRunView::of(run),
         plan,
         steps: steps
@@ -1330,10 +1364,33 @@ pub(super) async fn detail(state: &AppState, run: &Run) -> AppResult<Option<Cont
             .and_then(|p| p.run_json.clone())
             .filter(|j| j.get("schema").is_some()),
         handback: papers.as_ref().and_then(|p| p.handback.clone()),
-        can_retry: run.state == crate::processing::model::FAILED,
+        can_retry: run.state == crate::processing::model::FAILED
+            && (!run.trial
+                || (run.failure.as_deref() == Some(crate::processing::handback::VERIFY)
+                    && run.cancel_asked_at.is_none()
+                    && run.act_id.is_none())),
         // A run handing back can be canceled too: a hand-back that cannot go on.
-        can_cancel: run.is_open(),
+        can_cancel: run.is_open() && (!run.trial || run.cancel_asked_at.is_none()),
     }))
+}
+
+mod trials;
+
+pub(super) fn trial_access(caller: &Caller) -> AppResult<()> {
+    caller.owner_only("Processing trials").map_err(|_| {
+        AppError::Forbidden("Only an owner can start or review a processing trial.".into())
+    })
+}
+
+fn trial_for(p: &Planned) -> Option<&catalog_store::TrialSource> {
+    let plan = p.plan.as_ref()?;
+    p.trial_source.as_ref().filter(|_| {
+        p.view.can_run
+            && p.view.enqueue
+            && plan.native
+            && plan.output.to != singularr_core::flow::To::CheckOnly
+            && runs::placement_plan_issue(plan).is_none()
+    })
 }
 
 /// A problem document with members of its own beside the usual ones.
@@ -1426,7 +1483,14 @@ pub(super) async fn start(
         processor.id(),
         crate::processing::controller_acts::ENQUEUE,
     ))?;
-    handback_grants(caller, plan, p.manager.as_ref())?;
+    let trial = if body.trial {
+        Some(trial_for(&p).ok_or_else(|| AppError::bad_request(
+            "Choose one unambiguous file and an applied native conversion with verification and permission to enqueue.",
+        ))?)
+    } else {
+        handback_grants(caller, plan, p.manager.as_ref())?;
+        None
+    };
     let actor = caller.actor();
     let chosen_value = serde_json::to_value(&chosen).unwrap_or(Value::Null);
     let started = runs::start(
@@ -1439,7 +1503,7 @@ pub(super) async fn start(
             flow_version: version,
             steps_hash: &flow.steps_hash(),
             class: runs::HAND,
-            trial: false,
+            trial,
             plan,
             chosen: &chosen_value,
             source_path: &p.source_path,
@@ -1470,7 +1534,12 @@ pub(super) async fn start(
         )),
         Started::Queued(run) => Ok((
             StatusCode::CREATED,
-            Json(json!({"run": ControllerRunView::of(&run), "plan": p.view})),
+            Json(super::processing::StartAnswer::Controller(Box::new(
+                super::processing::ControllerStart {
+                    run: ControllerRunView::of(&run),
+                    plan: p.view,
+                },
+            ))),
         )
             .into_response()),
         Started::Held { run, by } => Ok(problem_with(
@@ -1581,10 +1650,11 @@ impl Starter for RuleStarter {
         (status = 401, body = ProblemDoc)))]
 async fn processing_plan(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiJson(body): ApiJson<PlanRequest>,
 ) -> ApiResult<PlanView> {
     let processor = controller_worker(&state, body.service.as_deref())?;
-    let p = planned(
+    let mut p = planned(
         &state,
         processor.id(),
         &body.title,
@@ -1593,6 +1663,8 @@ async fn processing_plan(
         &chosen_of(&body.settings),
     )
     .await?;
+    p.view.can_trial =
+        state.config.sync.enabled && trial_access(&caller).is_ok() && trial_for(&p).is_some();
     Ok(Json(p.view))
 }
 
@@ -1851,7 +1923,8 @@ fn refused(e: RetryError) -> Result<Response, AppError> {
     }
 }
 
-/// Retry a run that failed: it is queued again in its class, and once the queue admits it Tdarr's
+/// A trial can only retry a failed verification, using the retained output.
+/// For a normal worker failure the run is queued again in its class, and once the queue admits it Tdarr's
 /// record of its file is removed and the run handed over again (the toolkit skips the steps done).
 #[utoipa::path(post, path = "/api/v1/processing/runs/{id}/retry", tag = "processing",
     params(("id" = String, Path, description = "The run's id")),
@@ -1868,6 +1941,9 @@ async fn processing_retry(
         .await?
         .filter(|run| run.controller)
         .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
+    if run.trial {
+        trial_access(&caller)?;
+    }
     if matches!(&caller, Caller::Key { .. }) {
         if !run
             .failure
@@ -1916,6 +1992,9 @@ async fn processing_cancel(
     let run = store::one(&state.pool, &id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
+    if run.trial {
+        trial_access(&caller)?;
+    }
     caller.may(Need::act(
         Area::Processing,
         &run.integration,

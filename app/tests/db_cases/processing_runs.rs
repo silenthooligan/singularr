@@ -835,7 +835,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(
         recent[0],
         json!({
-            "id": "hush:20261123T145500Z-57ec91da", "service": "hush",
+            "id": "hush:20261123T145500Z-57ec91da", "service": "hush", "trial": false,
             "flow": "hevc", "flowLabel": "Convert to HEVC",
             "trigger": {"kind": "rule", "label": "Import rule", "raw": "hush_rules"},
             "state": "imported",

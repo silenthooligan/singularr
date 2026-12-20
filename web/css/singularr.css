@@ -1439,6 +1439,19 @@
   .mq-proc-plan .mq-kv { font-size: var(--fs-sm); gap: 5px 16px; }
   .mq-proc-plan .mq-kv code { font-size: var(--fs-xs); }
   .mq-proc-planwhy { margin-block-start: 10px; }
+  .mq-trial-action:not([hidden]), .mq-trial-status { display: flex; gap: 14px; align-items: center; padding: 12px 14px; background: var(--head); font-size: var(--fs-sm); }
+  .mq-trial-action:not([hidden]), .mq-trial { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .mq-trial-action:not([hidden]) { margin-block-start: 14px; justify-content: space-between; }
+  .mq-trial-action p { margin: 4px 0 0; line-height: 1.45; color: var(--text-2); }
+  .mq-trial-action .mq-btn, .mq-trial-status strong { flex: none; }
+  .mq-trial table { table-layout: fixed; inline-size: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
+  .mq-trial th, .mq-trial td { text-align: start; vertical-align: top; padding: 10px; overflow-wrap: anywhere; line-height: 1.45; border-block-end: 1px solid var(--line); }
+  .mq-trial th:first-child { inline-size: 17%; color: var(--text-2); }
+  .mq-trial th { font-weight: 600; }
+  .mq-trial thead { background: var(--head); }
+  .mq-trial thead th:last-child { color: var(--accent-2); }
+  .mq-trial td span { display: block; }
+  .mq-trial tbody tr:last-child td, .mq-trial-status { color: var(--text-2); font-size: var(--fs-xs); }
   .mq-proc-error:not(:empty) { margin-block-end: 12px; }
   /* The flows of a group that cannot be picked, folded under one line at its end. */
   .mq-proc-more > summary { padding: 11px 14px; border-block-start: 1px solid var(--line); color: var(--text-2); font-size: var(--fs-sm); cursor: pointer; list-style-position: inside; }

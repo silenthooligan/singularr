@@ -1,6 +1,62 @@
 //! Reads for the API: copies, the differences with the managers, counts and rule files.
 use super::*;
 
+/// The catalog identity to look up again after a trial. A replacement has a new
+/// file id, but still belongs to this title, edition and set of episodes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TrialSource {
+    pub library: String,
+    pub engine: String,
+    pub engine_title: i64,
+    pub edition: String,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+}
+
+impl TrialSource {
+    pub fn of(copy: &CopyRow, season: Option<i32>, episodes: &[i32]) -> Option<Self> {
+        if copy.kind != "movie" && (season.is_none() || episodes.is_empty()) {
+            return None;
+        }
+        Some(Self {
+            library: copy.library_id.clone(),
+            engine: copy.engine.clone(),
+            engine_title: copy.engine_title_id,
+            edition: copy.edition_key.clone(),
+            season,
+            episodes: episodes.to_vec(),
+        })
+    }
+
+    /// Two matches are enough to know that a single comparison would be ambiguous.
+    pub async fn current(&self, pool: &PgPool, title: i64) -> Result<Vec<CopyRow>, sqlx::Error> {
+        let mut qb = QueryBuilder::<Postgres>::new(COPY_SELECT);
+        // A missing season or episode list may never select an unknown episode file.
+        let kind = match (self.season, self.episodes.is_empty()) {
+            (None, true) => "movie",
+            (Some(_), false) => "show",
+            _ => return Ok(Vec::new()),
+        };
+        qb.push(" WHERE t.kind = ").push_bind(kind);
+        qb.push(" AND c.title_id = ")
+            .push_bind(title)
+            .push(" AND c.library_id = ")
+            .push_bind(&self.library)
+            .push(" AND c.engine = ")
+            .push_bind(&self.engine)
+            .push(" AND c.engine_title_id = ")
+            .push_bind(self.engine_title)
+            .push(" AND c.edition_key = ")
+            .push_bind(&self.edition)
+            .push(" AND c.season_number IS NOT DISTINCT FROM ")
+            .push_bind(self.season)
+            .push(" AND c.episode_numbers = ")
+            .push_bind(&self.episodes)
+            .push(" LIMIT 2");
+        qb.build_query_as::<CopyRow>().fetch_all(pool).await
+    }
+}
+
 /// A stored copy with its title, as the database holds it.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct CopyRow {

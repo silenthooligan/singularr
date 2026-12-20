@@ -922,7 +922,7 @@
           "acts"
         ],
         "summary": "One act as it stands: what was asked, of which integration, its state, what the service\nanswered and what a read found.",
-        "description": "**Grant:** the act's area: `acquire` for a manager's search, grab, import or removal, else `processing`; whole or narrowed.",
+        "description": "**Grant:** the act's area: `acquire` for a manager's search, grab, import or removal, else `processing`; whole or narrowed. Only the owner may read a trial act.",
         "operationId": "acts_one",
         "parameters": [
           {
@@ -982,7 +982,7 @@
           "acts"
         ],
         "summary": "Cancel a pending act before a worker takes it. Nothing is sent.",
-        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action.",
+        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial act.",
         "operationId": "acts_cancel",
         "parameters": [
           {
@@ -1052,7 +1052,7 @@
           "acts"
         ],
         "summary": "Settle an unknown act as done: the owner's word that the service took it. It is confirmed by\nhand (class `done_by_hand`) and its key is free. What a confirmation records is recorded: a\nrule's claim is sent, a grab is journaled.",
-        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action.",
+        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial act.",
         "operationId": "acts_done",
         "parameters": [
           {
@@ -1122,7 +1122,7 @@
           "acts"
         ],
         "summary": "Settle an unknown act as not sent: the owner's word that the service did not take it. It\nfails. Its file is free for the rules and for a new send.",
-        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action.",
+        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial act.",
         "operationId": "acts_not_sent",
         "parameters": [
           {
@@ -10162,14 +10162,14 @@
         "tags": [
           "processing"
         ],
-        "summary": "Send one file of a title to a flow: `{\"title\": \"movie-603\", \"file\": \"<its name>\", \"flow\":\n\"hevc\"}`. While the service's `send` has write access. The send is an act\nof the outbox, sent once, its key the caller's `Idempotency-Key` header (else the request's\nhash and its 5 min bucket). The run is stored before the answer when the service names its\njob. Each confirmed send is a `processing_sent` event. Every answer names its act.",
-        "description": "**Grant:** `processing`, or `processing` narrowed to the integration's `send`. A run of the processing controller's worker: `processing`, or `processing` narrowed to `singularr: runs`.",
+        "summary": "Send one file of a title to a flow.",
+        "description": "A bridge with write access sends an outbox act once per Idempotency-Key or request hash\nin a five minute window. A controller start checks for an open run on the source and\nreturns the queued run and plan. It does not use the bridge idempotency key.\nAn owner can request a trial with an explicit worker and `\"trial\": true`. An eligible\nnative conversion keeps the trial output in the run folder. The library stays unchanged.\n\n**Grant:** `processing`, or `processing` narrowed to the integration's `send`. A run of the processing controller's worker: `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may start a trial.",
         "operationId": "processing_send",
         "parameters": [
           {
             "name": "Idempotency-Key",
             "in": "header",
-            "description": "The act's key: the same key is the same send. 1 to 255 visible ASCII characters",
+            "description": "Bridge sends only. The same key is the same send. 1 to 255 visible ASCII characters",
             "required": false,
             "schema": {
               "type": [
@@ -10194,7 +10194,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SendAnswer"
+                  "$ref": "#/components/schemas/StartAnswer"
                 }
               }
             }
@@ -10296,7 +10296,7 @@
           "processing"
         ],
         "summary": "One run, with the job exactly as its service gave it (`raw`).",
-        "description": "**Grant:** none. The owner and every key may call it.",
+        "description": "**Grant:** only the owner may read trial details. Every key may read other runs.",
         "operationId": "processing_run",
         "parameters": [
           {
@@ -10328,6 +10328,16 @@
               }
             }
           },
+          "403": {
+            "description": "Only the owner can review a trial",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
             "content": {
               "application/json": {
@@ -10346,7 +10356,7 @@
           "processing"
         ],
         "summary": "Cancel an open run, a run handing back included. An act of the run on its way settles first,\nand the run closes canceled then. A worker on it: Tdarr's `cancel` act, and the run closes\ncanceled once the worker left it. Else canceled and closed now.",
-        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`.",
+        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial.",
         "operationId": "processing_cancel",
         "parameters": [
           {
@@ -10494,8 +10504,8 @@
         "tags": [
           "processing"
         ],
-        "summary": "Retry a run that failed: it is queued again in its class, and once the queue admits it Tdarr's\nrecord of its file is removed and the run handed over again (the toolkit skips the steps done).",
-        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`.",
+        "summary": "A trial can only retry a failed verification, using the retained output.\nFor a normal worker failure the run is queued again in its class, and once the queue admits it Tdarr's\nrecord of its file is removed and the run handed over again (the toolkit skips the steps done).",
+        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial.",
         "operationId": "processing_retry",
         "parameters": [
           {
@@ -21096,6 +21106,16 @@
             "type": "boolean",
             "description": "What the run can be asked now."
           },
+          "comparison": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TrialComparison"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "handback": {
             "type": [
               "object",
@@ -21136,6 +21156,7 @@
         "type": "object",
         "description": "What a run looks like in these routes' answers.",
         "required": [
+          "trial",
           "id",
           "service",
           "state",
@@ -21251,12 +21272,32 @@
             "type": "string",
             "description": "`queued`, `staged`, `waiting`, `working`, `handing_back`; closed `imported`, `placed`,\n`not_needed`, `refused`, `failed`, `cancelled`."
           },
+          "trial": {
+            "type": "boolean",
+            "description": "The output is retained in the run folder and never handed back."
+          },
           "version": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "ControllerStart": {
+        "type": "object",
+        "description": "A manual controller start, including a retained trial.",
+        "required": [
+          "run",
+          "plan"
+        ],
+        "properties": {
+          "plan": {
+            "$ref": "#/components/schemas/PlanView"
+          },
+          "run": {
+            "$ref": "#/components/schemas/ControllerRunView"
           }
         }
       },
@@ -34722,6 +34763,7 @@
         "type": "object",
         "description": "`POST /api/v1/processing/plans`: what a run would do. Nothing is written.",
         "required": [
+          "canTrial",
           "service",
           "file",
           "flow",
@@ -34736,6 +34778,10 @@
           "canRun": {
             "type": "boolean",
             "description": "A run would start: the flow is applied and applies to the file, no check skips or stops\nit, the file is readable."
+          },
+          "canTrial": {
+            "type": "boolean",
+            "description": "This caller can choose a retained native trial for this plan."
           },
           "enqueue": {
             "type": "boolean",
@@ -35606,6 +35652,7 @@
         "type": "object",
         "description": "One run of a processing service on one file: a job that rewrites the file after its import\n(a conversion, a re-encode, an audio rebuild) and has the result imported in its place.",
         "required": [
+          "trial",
           "id",
           "service",
           "flow",
@@ -35750,6 +35797,10 @@
             ],
             "format": "int64",
             "description": "Seconds from `at` to `finished`."
+          },
+          "trial": {
+            "type": "boolean",
+            "description": "A retained trial cannot replace a library file."
           },
           "trigger": {
             "$ref": "#/components/schemas/RunTrigger"
@@ -40409,6 +40460,10 @@
           "title": {
             "type": "string",
             "description": "The title's id: `movie-603`."
+          },
+          "trial": {
+            "type": "boolean",
+            "description": "Owner action. Retain a manual native conversion without handing it back."
           }
         },
         "additionalProperties": false
@@ -41566,6 +41621,17 @@
             "format": "int32"
           }
         }
+      },
+      "StartAnswer": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ControllerStart"
+          },
+          {
+            "$ref": "#/components/schemas/SendAnswer"
+          }
+        ],
+        "description": "The controller queues a run. A bridge confirms a send."
       },
       "Started": {
         "type": "object",
@@ -44355,6 +44421,74 @@
           "when": {
             "type": "object",
             "description": "The condition, as the policy writes it."
+          }
+        }
+      },
+      "TrialComparison": {
+        "type": "object",
+        "required": [
+          "source",
+          "current",
+          "output",
+          "verified",
+          "reason"
+        ],
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/TrialFile"
+          },
+          "output": {
+            "$ref": "#/components/schemas/TrialFile"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/TrialFile"
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "Recorded at verification time. The retained file is never opened from this route."
+          }
+        }
+      },
+      "TrialFile": {
+        "type": "object",
+        "required": [
+          "streams"
+        ],
+        "properties": {
+          "bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "streams": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

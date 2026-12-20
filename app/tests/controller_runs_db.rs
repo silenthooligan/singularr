@@ -5394,6 +5394,270 @@ async fn applied(
     (fake, st, app, deps)
 }
 
+/// A synthetic native Apply and owner action. No service is asked to process the file.
+#[tokio::test]
+async fn desktop_trial_is_explicit_owner_only_and_compares_the_matching_current_copy() {
+    use singularr::core::model::{Area, Grant, SINGULARR};
+    use singularr::processing::handback;
+    use singularr_core::flow::native;
+
+    let Some(t) = TestDb::new("desktop_trial").await else {
+        return;
+    };
+    let place = Place::new("desktop-trial");
+    let flow_key = "convert-hevc";
+    let text = FLOW.replace("codec = \"opus\"", "codec = \"copy\"");
+    let extra = ("convert-hevc.toml", text.as_str());
+    let (fake, st, app, deps) = applied(&t, &place, Some(extra), flow_key, true).await;
+    let ask = json!({"title":"movie-603","file":NAME,"flow":flow_key,"service":"tdarr"});
+    let plans = "/api/v1/processing/plans";
+    let starts = "/api/v1/processing/runs";
+    let mut trial = ask.clone();
+    trial["trial"] = json!(true);
+
+    // Even a compatible flow cannot run a trial on a toolkit Apply or fall through to a bridge.
+    let (_, view) = call(&app, "POST", plans, Some(ask.clone())).await;
+    assert_eq!(view["canTrial"], false, "{view}");
+    for service in [json!("tdarr"), Value::Null, json!("other")] {
+        let mut body = trial.clone();
+        body["service"] = service;
+        let (status, reply) = call(&app, "POST", starts, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    }
+
+    // Replace the fixture's single toolkit graph with the native plugins for the same steps.
+    let config = place.top.join("flows/_controller.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("launcher = \"/toolkit/run\"", "")).unwrap();
+    let folder = flows::read_folder(&place.at("flows"));
+    let flow = &folder.flows[0].1;
+    let variants = native::variants(flow);
+    assert_eq!(variants.len(), 1);
+    let nodes = native::graph(flow, variants[0].as_ref()).unwrap();
+    let plugins: Vec<_> = native::graph_nodes(&nodes)
+        .into_iter()
+        .map(|(name, inputs)| json!({"pluginName":name,"inputsDB":inputs}))
+        .collect();
+    sqlx::query("UPDATE processing_flow_applies SET flow = jsonb_set(flow, '{flowPlugins}', $1) WHERE key = $2 AND state = 'applied'")
+        .bind(json!(plugins)).bind(flow_key).execute(&t.pool).await.unwrap();
+    let key = key_with(
+        &st,
+        "Runs",
+        vec![Grant::only(
+            Area::Processing,
+            &[(SINGULARR, &["runs"]), ("tdarr", &["enqueue"])],
+        )],
+    )
+    .await;
+    let who = ("authorization", key.as_str());
+    let (status, view) = call_as(&app, who, "POST", plans, Some(ask.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["canTrial"], false);
+    let (status, _) = call_as(&app, who, "POST", starts, Some(trial.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_runs")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    // A basename is insufficient when several files of the same title share it.
+    sqlx::query(
+        "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             relative_path, release_name, name_source, parsed, held, size_bytes, edition_key)
+         SELECT title_id, library_id, engine, engine_title_id, 999,
+                'Other/' || relative_path, release_name, name_source, parsed, held, size_bytes, 'other'
+         FROM copies WHERE engine_file_id = 456",
+    )
+    .execute(&t.pool).await.unwrap();
+    let (_, duplicate) = call(&app, "POST", plans, Some(ask.clone())).await;
+    assert_eq!(duplicate["canTrial"], false);
+    let (status, _) = call(&app, "POST", starts, Some(trial.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    sqlx::query("DELETE FROM copies WHERE engine_file_id = 999")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, view) = call(&app, "POST", plans, Some(ask)).await;
+    assert_eq!(view["canTrial"], true, "{view}");
+    let (status, started) = call(&app, "POST", starts, Some(trial)).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    assert_eq!(started["run"]["trial"], true);
+    let id = started["run"]["id"].as_str().unwrap();
+    let url = format!("{starts}/{id}");
+    for (method, path) in [
+        ("GET", url.clone()),
+        ("POST", format!("{url}/cancel")),
+        ("POST", format!("{url}/retry")),
+    ] {
+        let (status, reply) = call_as(&app, who, method, &path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    }
+    let (_, queued) = call(&app, "GET", &url, None).await;
+    assert_eq!(queued["trial"], true, "{queued}");
+    assert_eq!(queued["controller"]["comparison"]["verified"], false);
+
+    let original = std::fs::read(place.source()).unwrap();
+    let run = store::one(&t.pool, id).await.unwrap().unwrap();
+    assert!(
+        runs::stage(&deps, &run, &folder.controller.unwrap().roots)
+            .await
+            .unwrap()
+    );
+    // The same narrowed grant cannot read or settle the worker act to bypass the trial check.
+    let action: i64 = sqlx::query_scalar(
+        "INSERT INTO acts(integration, kind, action, idempotency_key, request_hash, request, state, actor)
+         VALUES ('tdarr', 'worker', 'enqueue', $1, 'fixture', $2, 'unknown', 'fixture') RETURNING id",
+    )
+    .bind(id)
+    .bind(json!({"run":id, "trial":true}))
+    .fetch_one(&t.pool).await.unwrap();
+    store::set_run_act(&mut t.pool.acquire().await.unwrap(), id, Some(action))
+        .await
+        .unwrap();
+    let act = format!("/api/v1/acts/{action}");
+    for (method, suffix) in [
+        ("GET", ""),
+        ("POST", "/not-sent"),
+        ("POST", "/done"),
+        ("POST", "/cancel"),
+    ] {
+        let (status, reply) = call_as(&app, who, method, &format!("{act}{suffix}"), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    }
+    let (status, reply) = call(&app, "GET", &act, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["state"], "unknown");
+    let held = store::one(&t.pool, id).await.unwrap().unwrap();
+    assert_eq!(held.state, "staged");
+    assert_eq!(held.act_id, Some(action));
+    store::set_run_act(&mut t.pool.acquire().await.unwrap(), id, None)
+        .await
+        .unwrap();
+    let input = run.queue_path.as_deref().unwrap();
+    let output = runs::native_output(Path::new(input), "mkv").unwrap();
+    std::fs::write(&output, &original).unwrap();
+    fake.record(input, run.library.as_deref().unwrap(), "Not required", None);
+    let waiting = store::move_run(
+        &mut t.pool.acquire().await.unwrap(),
+        id,
+        &["staged"],
+        "waiting",
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    runs::follow(&deps, st.engines.processor("tdarr").unwrap(), &waiting, &[])
+        .await
+        .unwrap();
+    handback::pass(&deps_of(&st, &place), "tdarr")
+        .await
+        .unwrap();
+
+    // A later library scan saw a different file of the same edition.
+    sqlx::query("UPDATE copies SET engine_file_id = 789, relative_path = 'Current.mkv', size_bytes = 123456, media_info = $1")
+        .bind(json!({"runTime":"01:02:03","videoCodec":"AV1","audioCodec":"Opus"}))
+        .execute(&t.pool).await.unwrap();
+    let app = routes::router(st.clone());
+    let (status, detail) = call(&app, "GET", &url, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let c = &detail["controller"];
+    assert_eq!(c["run"]["trial"], true);
+    assert_eq!(c["canRetry"], false);
+    let comparison = &c["comparison"];
+    assert_eq!(comparison["verified"], true, "{detail}");
+    for file in ["source", "output"] {
+        assert_eq!(comparison[file]["bytes"], original.len());
+        assert_eq!(comparison[file]["streams"].as_array().unwrap().len(), 2);
+        assert!(comparison[file]["seconds"].as_f64().unwrap() > 0.0);
+    }
+    assert_eq!(comparison["current"]["name"], "Current.mkv");
+    assert_eq!(comparison["current"]["seconds"], 3723.0);
+    assert_eq!(comparison["current"]["bytes"], 123456);
+    assert_eq!(
+        comparison["current"]["streams"],
+        json!(["Video AV1", "Audio Opus"])
+    );
+    sqlx::query(
+        "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             relative_path, release_name, name_source, parsed, held, size_bytes, edition_key)
+         SELECT title_id, library_id, engine, engine_title_id, 790,
+                'Another.mkv', release_name, name_source, parsed, held, size_bytes, edition_key
+         FROM copies WHERE engine_file_id = 789",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    let current = &detail["controller"]["comparison"]["current"];
+    assert!(current["name"].is_null());
+    assert!(current["note"].as_str().unwrap().contains("Several"));
+    sqlx::query("UPDATE processing_runs SET handback = handback #- '{verified,content,sha256}' WHERE id = $1")
+        .bind(id).execute(&t.pool).await.unwrap();
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    assert_eq!(detail["controller"]["comparison"]["verified"], false);
+    sqlx::query("UPDATE copies SET edition_key = 'other'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE processing_runs SET handback = '{}' WHERE id = $1")
+        .bind(id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    let comparison = &detail["controller"]["comparison"];
+    assert_eq!(comparison["verified"], false);
+    assert!(comparison["current"]["name"].is_null());
+    assert!(
+        comparison["current"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("No matching")
+    );
+    assert_eq!(std::fs::read(place.source()).unwrap(), original);
+    assert_eq!(std::fs::read(output).unwrap(), original);
+    // Sonarr mapped both episodes to a file whose name lists only the first.
+    let shows = place.at("media/shows/Show (2020)");
+    std::fs::create_dir_all(&shows).unwrap();
+    let file = format!("{shows}/{SHOW}");
+    assert!(make_movie(&file));
+    show_catalog(&t.pool, &shows).await;
+    *fake.arr.episodes.lock().unwrap() = vec![
+        json!({"id":1797,"seriesId":SERIES,"seasonNumber":2,"episodeNumber":1,"episodeFileId":501}),
+        json!({"id":1798,"seriesId":SERIES,"seasonNumber":2,"episodeNumber":2,"episodeFileId":501}),
+    ];
+    let ask = json!({"title":"show-1396","file":SHOW,"flow":flow_key,"service":"tdarr"});
+    let mut trial = ask.clone();
+    trial["trial"] = json!(true);
+    let (status, shared) = call(&app, "POST", starts, Some(trial)).await;
+    assert_eq!(status, StatusCode::CREATED, "{shared}");
+    let shared_id = shared["run"]["id"].as_str().unwrap();
+    let frame = store::papers(&t.pool, shared_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap();
+    assert_eq!(frame["frame"]["trial_source"]["episodes"], json!([1, 2]));
+    let url = format!("{starts}/{shared_id}");
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    assert!(detail["controller"]["comparison"]["current"]["name"].is_null());
+    sqlx::query("UPDATE copies SET episode_numbers = '{1,2}' WHERE engine = 'sonarr'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    assert_eq!(detail["controller"]["comparison"]["current"]["name"], SHOW);
+    sqlx::query("UPDATE copies SET episode_numbers = '{}' WHERE engine = 'sonarr'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    assert!(detail["controller"]["comparison"]["current"]["name"].is_null());
+    t.drop_db().await;
+}
+
 /// Queue and stage real synthetic media. Only the native worker's completion is simulated.
 #[tokio::test]
 async fn native_trials_keep_their_files_across_verification_retry_restart_and_cleanup() {
@@ -5436,7 +5700,14 @@ async fn native_trials_keep_their_files_across_verification_retry_restart_and_cl
         flow_version: 1,
         steps_hash: &flow.steps_hash(),
         class: runs::HAND,
-        trial: true,
+        trial: Some(&singularr::catalog::store::TrialSource {
+            library: "movies".into(),
+            engine: "radarr".into(),
+            engine_title: 123,
+            edition: String::new(),
+            season: None,
+            episodes: vec![],
+        }),
         plan: &prepared,
         chosen: &json!({}),
         source_path: &source,
@@ -5455,14 +5726,16 @@ async fn native_trials_keep_their_files_across_verification_retry_restart_and_cl
         "ok", "missing", "bad", "swapped", "alias", "size", "cancel", "pending", "stale", "normal",
     ] {
         let mut request = ask.clone();
-        request.trial = case != "normal";
+        if case == "normal" {
+            request.trial = None;
+        }
         let runs::Started::Queued(queued) =
             runs::start(&t.pool, &st.journal, &request).await.unwrap()
         else {
             panic!("trial did not queue");
         };
         let id = &queued.id;
-        assert_eq!(queued.trial, request.trial);
+        assert_eq!(queued.trial, request.trial.is_some());
         assert!(runs::stage(&deps, &queued, roots).await.unwrap());
         let input = queued.queue_path.as_deref().unwrap();
         let output = runs::native_output(Path::new(input), "mkv").unwrap();

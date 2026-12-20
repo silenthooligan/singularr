@@ -878,7 +878,7 @@ fn number(v: &Option<String>, name: &str, default: i64) -> AppResult<i64> {
 }
 
 /// The catalog titles a title id names: `movie-603`, `show-1396`.
-async fn title_ids(state: &AppState, id: &str) -> AppResult<Vec<i64>> {
+pub(super) async fn title_ids(state: &AppState, id: &str) -> AppResult<Vec<i64>> {
     let named = id.split_once('-').and_then(|(kind, tmdb)| {
         let tmdb = tmdb.parse::<i64>().ok().filter(|n| *n > 0)?;
         matches!(kind, "movie" | "show").then_some((kind, tmdb))
@@ -954,18 +954,25 @@ async fn list(state: &AppState, q: &RunsQuery) -> AppResult<RunList> {
     })
 }
 
-async fn one(state: &AppState, id: &str) -> AppResult<RunDetail> {
+async fn one(state: &AppState, caller: &Caller, id: &str) -> AppResult<RunDetail> {
     let missing = || AppError::not_found(format!("There is no run `{id}`."));
     let run = store::one(&state.pool, id).await?.ok_or_else(missing)?;
+    if run.trial {
+        super::processing_runs::trial_access(caller)?;
+    }
     let raw = store::raw(&state.pool, id).await?.ok_or_else(missing)?;
-    let live = live_for(state, std::slice::from_ref(&run)).await;
+    let live = if run.trial {
+        Arc::new(Live::default())
+    } else {
+        live_for(state, std::slice::from_ref(&run)).await
+    };
     let reading = reading(state, &live);
     let mut view = Titles::of(state, &[&run]).await?.view(&reading, &run);
     // The one place a run is read by its id: what its flow is for, and its steps, and the
     // reports the worker keeps of its file. A worker that does not say costs the answer its
     // reports, not the answer.
     view.run.in_worker = reading.in_worker(&run, true);
-    let reports = if state.config.sync.enabled {
+    let reports = if !run.trial && state.config.sync.enabled {
         match processing::run_reports(&reading, &run).await {
             Ok(found) => found.as_ref().map(reports_view),
             Err(e) => {
@@ -992,6 +999,11 @@ async fn report_text(state: &AppState, id: &str, report: &str) -> AppResult<Repo
     let run = store::one(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
+    if run.trial {
+        return Err(AppError::not_found(
+            "A trial uses its saved verification evidence.",
+        ));
+    }
     let missing = || AppError::not_found(format!("There is no report `{report}` of this run."));
     if !state.config.sync.enabled {
         return Err(missing());
@@ -1174,6 +1186,9 @@ pub struct SendOptions {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendRequest {
+    /// Owner action. Retain a manual native conversion without handing it back.
+    #[serde(default)]
+    pub trial: bool,
     /// The title's id: `movie-603`.
     pub title: String,
     /// The name of one of the title's files. Never a path.
@@ -1206,6 +1221,21 @@ pub struct SendAnswer {
     pub run: Option<RunView>,
     /// The act that sent it (`GET /api/v1/acts/{id}`).
     pub act: i64,
+}
+
+/// A manual controller start, including a retained trial.
+#[derive(Serialize, ToSchema)]
+pub struct ControllerStart {
+    pub run: super::processing_runs::ControllerRunView,
+    pub plan: super::processing_runs::PlanView,
+}
+
+/// The controller queues a run. A bridge confirms a send.
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum StartAnswer {
+    Controller(Box<ControllerStart>),
+    Bridge(Box<SendAnswer>),
 }
 
 /// How long a send waits for its act to rest before it answers `202 Accepted`.
@@ -1647,14 +1677,14 @@ async fn taken(state: &AppState, act: &Act) -> AppResult<Response> {
     };
     Ok((
         StatusCode::CREATED,
-        Json(SendAnswer {
+        Json(StartAnswer::Bridge(Box::new(SendAnswer {
             sent: true,
             service: act.integration.clone(),
             flow: act.asked("flow").unwrap_or_default().to_string(),
             mode: act.answered("mode").map(str::to_string),
             run,
             act: act.id,
-        }),
+        }))),
     )
         .into_response())
 }
@@ -1670,12 +1700,20 @@ async fn send(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if body.trial {
+        super::processing_runs::trial_access(caller)?;
+    }
     // The worker the processing controller writes to: a run of the controller's.
     if let Some(worker) = asked
         .and_then(|id| state.engines.processor(id))
         .filter(|p| p.kind() == crate::processing::controller::WORKER)
     {
         return super::processing_runs::start(state, caller, body, worker.clone()).await;
+    }
+    if body.trial {
+        return Err(AppError::bad_request(
+            "Select a controller worker for a trial.",
+        ));
     }
     if body.settings.is_some() {
         return Err(AppError::bad_request(
@@ -2065,12 +2103,13 @@ async fn processing_runs(
 /// One run, with the job exactly as its service gave it (`raw`).
 #[utoipa::path(get, path = "/api/v1/processing/runs/{id}", tag = "processing",
     params(("id" = String, Path, description = "The run's id: the integration id, a colon, and the service's id of the job")),
-    responses((status = 200, body = RunDetail), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, body = RunDetail), (status = 403, description = "Only the owner can review a trial", body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn processing_run(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<RunDetail> {
-    Ok(Json(one(&state, &id).await?))
+    Ok(Json(one(&state, &caller, &id).await?))
 }
 
 /// One report the worker keeps of a job it ran on a run's file, with its text, as the run's
@@ -2104,14 +2143,16 @@ async fn processing_options(
     Ok(Json(options(&state, &q).await?))
 }
 
-/// Send one file of a title to a flow: `{"title": "movie-603", "file": "<its name>", "flow":
-/// "hevc"}`. While the service's `send` has write access. The send is an act
-/// of the outbox, sent once, its key the caller's `Idempotency-Key` header (else the request's
-/// hash and its 5 min bucket). The run is stored before the answer when the service names its
-/// job. Each confirmed send is a `processing_sent` event. Every answer names its act.
+/// Send one file of a title to a flow.
+///
+/// A bridge with write access sends an outbox act once per Idempotency-Key or request hash
+/// in a five minute window. A controller start checks for an open run on the source and
+/// returns the queued run and plan. It does not use the bridge idempotency key.
+/// An owner can request a trial with an explicit worker and `"trial": true`. An eligible
+/// native conversion keeps the trial output in the run folder. The library stays unchanged.
 #[utoipa::path(post, path = "/api/v1/processing/runs", tag = "processing", request_body = SendRequest,
-    params(("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same send. 1 to 255 visible ASCII characters")),
-    responses((status = 201, body = SendAnswer),
+    params(("Idempotency-Key" = Option<String>, Header, description = "Bridge sends only. The same key is the same send. 1 to 255 visible ASCII characters")),
+    responses((status = 201, body = StartAnswer),
         (status = 202, description = "The service has not answered within 30 s: the act goes on (`GET /api/v1/acts/{id}`)", body = super::acts::ActView),
         (status = 400, body = ProblemDoc),
         (status = 403, description = "`singularr.forbidden`: a key whose grants leave the service's `send` (a run of the processing controller: `runs`) out; `singularr.not_allowed`: Singularr may only read the service, or the title is protected in its manager", body = ProblemDoc),

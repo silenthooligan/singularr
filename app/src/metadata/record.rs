@@ -1122,6 +1122,8 @@ pub struct RunInWorker {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessingRun {
+    /// A retained trial cannot replace a library file.
+    pub trial: bool,
     /// `<integration id>:<the service's id of the job>`.
     pub id: String,
     /// The integration id of the service whose job it is.

@@ -157,6 +157,7 @@ impl Reading<'_> {
             },
         };
         ProcessingRun {
+            trial: run.trial,
             id: run.id.clone(),
             service: run.integration.clone(),
             flow: run.flow.clone(),

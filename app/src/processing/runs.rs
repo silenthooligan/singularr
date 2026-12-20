@@ -360,7 +360,7 @@ pub struct Ask<'a> {
     pub steps_hash: &'a str,
     pub class: &'a str,
     /// Keep a manual native conversion in its own folder after verification.
-    pub trial: bool,
+    pub trial: Option<&'a crate::catalog::store::TrialSource>,
     pub plan: &'a Plan,
     /// The settings the person chose, as asked.
     pub chosen: &'a Value,
@@ -662,7 +662,7 @@ pub async fn queue_in(
     a: &Ask<'_>,
     content: Option<singularr_platform::placement::Content>,
 ) -> Result<Started, sqlx::Error> {
-    if a.trial
+    if a.trial.is_some()
         && (a.class != HAND
             || !a.plan.native
             || a.plan.output.to == singularr_core::flow::To::CheckOnly
@@ -691,6 +691,9 @@ pub async fn queue_in(
     plan[FRAME] = json!({"manager": a.manager, "original_language": a.original_language,
                          "source_fingerprint": a.planned_print, "source_content": content, "steps_hash": a.steps_hash,
                          "native": a.plan.native});
+    if let Some(source) = a.trial {
+        plan[FRAME]["trial_source"] = json!(source);
+    }
     if a.plan.output.to == singularr_core::flow::To::CheckOnly {
         store::lock_flow(tx.conn(), a.flow_key).await?;
         if !store::stock_graph_current(tx.conn(), a.flow_key, a.service, a.steps_hash).await? {
@@ -708,7 +711,7 @@ pub async fn queue_in(
             flow_name: a.flow_name,
             flow_version: a.flow_version,
             class: a.class,
-            trial: a.trial,
+            trial: a.trial.is_some(),
             plan: &plan,
             chosen: a.chosen,
             source_path: a.source_path,
@@ -1516,7 +1519,7 @@ async fn enqueue_in(
         return Ok(false);
     }
     let actor = run.requested_by.as_deref().unwrap_or("sync");
-    let act = if run.record_first {
+    let mut act = if run.record_first {
         let mut act = controller_acts::new::record_remove(
             &run.integration,
             library,
@@ -1529,6 +1532,9 @@ async fn enqueue_in(
     } else {
         controller_acts::new::enqueue(&run.integration, library, path, Some(&run.id), actor)
     };
+    if run.trial {
+        act.request["trial"] = json!(true);
+    }
     match sender.enqueue(tx, act).await {
         Ok(Enqueued::New(a) | Enqueued::Same(a)) => {
             store::set_run_act(tx.conn(), &run.id, Some(a.id)).await?;
@@ -2098,6 +2104,10 @@ pub async fn cancel(
         )
         .act(&run.integration, &run.integration, actor);
         act.key = format!("cancel:{id}:{}", uuid::Uuid::new_v4());
+        if run.trial {
+            act.request["run"] = json!(id);
+            act.request["trial"] = json!(true);
+        }
         match deps.outbox().enqueue(&mut tx, act).await {
             Ok(_) | Err(EnqueueError::Mismatch(_)) => {}
             Err(EnqueueError::Db(e)) => return Err(e.into()),

@@ -302,10 +302,25 @@ async fn found(state: &AppState, id: i64) -> AppResult<Act> {
         .ok_or_else(|| AppError::not_found(format!("There is no act {id}.")))
 }
 
+/// The owner restriction follows a trial through the worker's outbox too.
+async fn trial_access(state: &AppState, caller: &Caller, act: &Act) -> AppResult<()> {
+    if act.kind == crate::processing::controller_acts::KIND
+        && let Some(id) = act.request["run"].as_str()
+        && (act.request["trial"] == true
+            || crate::processing::store::one(&state.pool, id)
+                .await?
+                .is_some_and(|run| run.trial))
+    {
+        super::processing_runs::trial_access(caller)?;
+    }
+    Ok(())
+}
+
 /// An act a caller may settle: the owner's, or a key's whose grants cover its area, integration
 /// and action.
 async fn settled_by(state: &AppState, caller: &Caller, id: i64) -> AppResult<Act> {
     let act = found(state, id).await?;
+    trial_access(state, caller, &act).await?;
     if crate::acquire::acts::is_episode_import(&act) {
         caller.owner_only("Managing an episode request's import")?;
     }
@@ -352,6 +367,7 @@ async fn acts_one(
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Json<ActView>> {
     let act = found(&state, id).await?;
+    trial_access(&state, &caller, &act).await?;
     if crate::acquire::acts::is_episode_import(&act) {
         caller.owner_only("Reading an episode request's import")?;
     }

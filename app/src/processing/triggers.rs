@@ -134,7 +134,7 @@ impl Prepared {
             flow_version: self.flow_version,
             steps_hash: &self.steps_hash,
             class: RULE,
-            trial: false,
+            trial: None,
             plan: &self.plan,
             chosen,
             source_path: &self.source_path,
