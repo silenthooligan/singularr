@@ -400,6 +400,15 @@ async fn a_placed_movie_read_back_from_plex_closes_imported_and_fulfills_its_req
     fx.db.drop_db().await;
 }
 
+#[test]
+fn area_of_act_keeps_placement_with_acquire() {
+    use singularr::acquire::acts::area_of_act;
+
+    assert_eq!(area_of_act("placement", "place"), Area::Acquire);
+    assert_eq!(area_of_act("worker", "place"), Area::Processing);
+    assert_eq!(area_of_act("placement", "send"), Area::Processing);
+}
+
 /// A placed episode read back: the episode of the show with the TMDB guid lists the file.
 #[tokio::test]
 async fn a_placed_episode_read_back_from_plex_closes_imported_and_fulfills_its_episode_once() {
@@ -407,6 +416,16 @@ async fn a_placed_episode_read_back_from_plex_closes_imported_and_fulfills_its_e
         return;
     };
     placed_episode(&fx, "SRVE1").await;
+    let app = routes::router(fx.st.clone());
+    let (status, _, page) = call(&app, "GET", "/api/v1/libraries", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let native = page["libraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["ownerDefined"] == true)
+        .unwrap();
+    assert!(native.get("wholeSectionScan").is_none());
     let (_, path, bytes) = placed_file(&fx).await;
     sections(&fx);
     let episode = json!({"ratingKey": "702", "type": "episode", "grandparentRatingKey": "700",
@@ -424,7 +443,7 @@ async fn a_placed_episode_read_back_from_plex_closes_imported_and_fulfills_its_e
     );
     fx.recorded.answer(
         Method::Get,
-        &format!("{PLEX}/library/sections/2/all?includeGuids=1&type=4"),
+        &format!("{PLEX}/library/metadata/700/allLeaves?includeGuids=1"),
         200,
         &container(vec![episode.clone()]),
     );
@@ -1140,7 +1159,7 @@ fn series(fx: &Fx, episodes: &[Value]) {
     );
     fx.recorded.answer(
         Method::Get,
-        &format!("{PLEX}/library/sections/2/all?includeGuids=1&type=4"),
+        &format!("{PLEX}/library/metadata/700/allLeaves?includeGuids=1"),
         200,
         &container(episodes.to_vec()),
     );
@@ -1186,13 +1205,173 @@ async fn a_season_pack_reads_each_listing_once_per_read_back() {
         ["imported:in_server,in_server,in_server"]
     );
     let sent = sent_to_plex(&fx);
-    for listing in ["type=2", "type=4"] {
+    assert!(!sent.iter().any(|c| c.contains("type=4")), "{sent:?}");
+    for listing in ["type=2", "/metadata/700/allLeaves"] {
         assert_eq!(
             sent.iter().filter(|c| c.contains(listing)).count(),
             1,
             "{listing}: {sent:?}"
         );
     }
+    fx.db.drop_db().await;
+}
+
+/// The section can change between listing the episodes and opening one.
+#[tokio::test]
+async fn a_moved_episode_waits_for_consistent_plex_records() {
+    let Some((fx, _top, _worker, deps)) = with_plex("server_moved_episode").await else {
+        return;
+    };
+    placed_pack(&fx, "SRVX8", &[1, 2, 3]).await;
+    sections(&fx);
+    let mut listed: Vec<Value> = placed_files(&fx)
+        .await
+        .iter()
+        .map(|(n, _, path, bytes)| episode(&format!("70{n}"), *n, path, *bytes))
+        .collect();
+    series(&fx, &listed);
+    for item in &mut listed {
+        item["grandparentRatingKey"] = json!("880");
+        let key = item["ratingKey"].as_str().unwrap();
+        fx.recorded.answer_once(
+            Method::Get,
+            &format!("{PLEX}/library/metadata/{key}?"),
+            200,
+            &container(vec![item.clone()]),
+            &[],
+        );
+    }
+    started_ago(&fx, 20).await;
+    import::pass(&deps).await.unwrap();
+    assert_eq!(states(&fx).await, ["placed:placed,placed,placed"]);
+    assert_eq!(
+        count(&fx, "SELECT count(*) FROM native_imports WHERE state = 'placed' AND wait_class = 'plex_unavailable'").await,
+        1
+    );
+    fx.db.drop_db().await;
+}
+
+/// Whichever file is missing from the show, the section must replace the
+/// listing for the entire pack before any episode is confirmed.
+#[tokio::test]
+async fn mixed_pack_uses_one_listing_in_both_file_orders() {
+    for (name, moved, missing) in [("pack_late", 0, 1), ("pack_early", 1, 0)] {
+        let Some((fx, _top, _worker, deps)) = with_plex(name).await else {
+            return;
+        };
+        placed_pack(&fx, "SRVX7", &[1, 2, 3]).await;
+        sections(&fx);
+        let mut section: Vec<_> = placed_files(&fx)
+            .await
+            .iter()
+            .map(|(n, _, path, bytes)| episode(&format!("70{n}"), *n, path, *bytes))
+            .collect();
+        let mut show = section.clone();
+        let absent = show.remove(missing);
+        series(&fx, &show);
+        let key = absent["ratingKey"].as_str().unwrap();
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}/library/metadata/{key}?"),
+            200,
+            &container(vec![absent.clone()]),
+        );
+        let old_key = section[moved]["ratingKey"].as_str().unwrap().to_string();
+        section[moved]["grandparentRatingKey"] = json!("880");
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}/library/sections/2/all?includeGuids=1&type=4"),
+            200,
+            &container(section),
+        );
+        started_ago(&fx, 20).await;
+        import::pass(&deps).await.unwrap();
+        assert_eq!(
+            count(&fx, "SELECT count(*) FROM native_imports WHERE state = 'placed' AND wait_class = 'plex_other_title'").await,
+            1, "{name}"
+        );
+        assert_eq!(
+            count(
+                &fx,
+                "SELECT count(*) FROM native_import_files WHERE state = 'in_server'"
+            )
+            .await,
+            2
+        );
+        let sent = sent_to_plex(&fx);
+        assert!(
+            !sent
+                .iter()
+                .any(|c| c.contains(&format!("/metadata/{old_key}?"))),
+            "{sent:?}"
+        );
+        for listing in ["/metadata/700/allLeaves", "type=4"] {
+            assert_eq!(
+                sent.iter().filter(|c| c.contains(listing)).count(),
+                1,
+                "{sent:?}"
+            );
+        }
+        fx.db.drop_db().await;
+    }
+}
+
+/// A show listing alone cannot distinguish a missing file from a file
+/// indexed under a different title. Look outside the show only once.
+#[tokio::test]
+async fn a_missing_part_still_finds_a_file_under_another_show() {
+    let Some((fx, _top, _worker, deps)) = with_plex("server_other_show").await else {
+        return;
+    };
+    placed_pack(&fx, "SRVX9", &[1, 2, 3]).await;
+    sections(&fx);
+    series(&fx, &[]);
+    let files = placed_files(&fx).await;
+    let (n, _, path, bytes) = &files[0];
+    let mut other = episode("890", *n, path, *bytes);
+    other["grandparentRatingKey"] = json!("880");
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/library/sections/2/all?includeGuids=1&type=4"),
+        200,
+        &container(vec![other]),
+    );
+    started_ago(&fx, 20).await;
+    import::pass(&deps).await.unwrap();
+    let sent = sent_to_plex(&fx);
+    for listing in ["/metadata/700/allLeaves", "type=4"] {
+        assert_eq!(
+            sent.iter().filter(|c| c.contains(listing)).count(),
+            1,
+            "{sent:?}"
+        );
+    }
+    assert_eq!(
+        count(&fx, "SELECT count(*) FROM native_imports WHERE state = 'placed' AND wait_class = 'plex_other_title'").await,
+        1
+    );
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn the_placement_grant_agrees_with_its_act() {
+    let Some((fx, _top, _worker, _deps)) = with_plex("server_grant").await else {
+        return;
+    };
+    let grantable = singularr::api::gates::grantable(&fx.st);
+    let areas: Vec<_> = grantable
+        .iter()
+        .filter(|a| {
+            a.integrations
+                .iter()
+                .any(|i| i.id == "placement" && i.actions.iter().any(|act| act.id == "place"))
+        })
+        .map(|a| a.area)
+        .collect();
+    assert_eq!(
+        areas,
+        vec![singularr::acquire::acts::area_of_act("placement", "place")]
+    );
     fx.db.drop_db().await;
 }
 
@@ -1276,6 +1455,13 @@ async fn scans_of_the_series(fx: &Fx) {
         "",
     );
     series(fx, &[]);
+    // Plex has not filed these parts under another title either.
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/library/sections/2/all?includeGuids=1&type=4"),
+        200,
+        &container(Vec::new()),
+    );
 }
 
 /// Each scan still pending sent, as the outbox's job would; the acts after.
@@ -1522,6 +1708,16 @@ async fn a_destination_without_a_plex_folder_has_the_whole_section_scanned() {
         return;
     };
     placed_movie_at(&fx, "SRVW1", PlexFolder::Unnamed).await;
+    let app = routes::router(fx.st.clone());
+    let (status, _, page) = call(&app, "GET", "/api/v1/libraries", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page["libraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| { l["ownerDefined"] == true && l["wholeSectionScan"] == true })
+    );
     scan_on(&fx).await;
     sections(&fx);
     films(&fx, Vec::new());

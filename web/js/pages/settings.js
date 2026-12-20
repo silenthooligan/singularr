@@ -1024,7 +1024,8 @@
             title: l.name, sub: `${KIND[l.kind] || humanize(l.kind)}${l.plexKey ? ` · Section ${l.plexKey}` : ''}`, wide: true, cls: 'st-drawer',
             art: html`<span class="st-mono st-mono--lg">${icon(l.kind)}</span>`,
             body: html`<h4>${!l.ownerDefined ? 'Plex folders' : reads ? 'Folders' : 'Destination folders'}</h4>
-              ${l.ownerDefined && !reads && !l.plexKey ? html`<p class="st-fine">This library has no linked catalog source. For titles already in Plex, open the discovered Plex section.</p>` : ''}
+              ${l.wholeSectionScan && l.canConfigure ? html`<p class="st-fine" data-whole-section>At least one destination has no Plex folder. Imports there ask Plex to scan the whole section. Choose Edit configuration to set its Plex folder.</p>` : ''}
+              ${l.ownerDefined && !reads && !l.plexKey && !l.wholeSectionScan ? html`<p class="st-fine">This library has no linked catalog source. For titles already in Plex, open the discovered Plex section.</p>` : ''}
               ${l.ownerDefined ? (roots.length ? paths(roots) : html`<div class="st-paths">${reads ? 'No folder' : 'No destination assigned'}</div>`) : (l.locations || []).length ? paths(l.locations) : html`<div class="st-paths">No folders reported</div>`}
               ${mount?.paths?.length ? html`<p class="st-fine">Mount <code>${mount.paths[0]}</code> ${sourceOf(mount)}</p>` : ''}
               ${reads && l.scanRefused ? refusedScan() : reads && l.scanError ? html`<div class="st-scan">${MQ.callout('Scan failed', '', 'warn')}<details class="mq-why"><summary>Details</summary><code>${l.scanError}</code></details></div>` : ''}

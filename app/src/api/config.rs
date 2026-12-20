@@ -1047,6 +1047,11 @@ async fn libraries(
             _ => (record.titles, None, None, None),
         };
         libraries.push(super::panels::LibraryPanel {
+            whole_section_scan: can_create
+                && c.mode == crate::catalog::configuration::Mode::Native
+                && matches!(d.kind.as_str(), "movie" | "show")
+                && d.plex_source.is_some()
+                && d.destinations.iter().any(|dest| dest.plex_folder.is_none()),
             owner_defined: true,
             can_configure: can_create,
             configured: true,

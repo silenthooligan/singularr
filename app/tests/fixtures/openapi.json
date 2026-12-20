@@ -29647,6 +29647,10 @@
               "null"
             ],
             "format": "int64"
+          },
+          "wholeSectionScan": {
+            "type": "boolean",
+            "description": "An editable Native library has a destination without a Plex scan folder."
           }
         }
       },

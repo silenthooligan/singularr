@@ -185,8 +185,8 @@ fn shown_in(key: String, item: &Value, file: PlacedFile<'_>, movie: bool) -> Opt
     })
 }
 
-/// A section's shows with the title's TMDB guid and the section's episodes, read once for all
-/// the placed files of a step.
+/// The episodes of the matched show, or of the section when several shows
+/// match or one file might have been placed under a different show.
 #[derive(Debug, Clone)]
 pub struct Episodes {
     shows: HashSet<String>,
@@ -243,7 +243,12 @@ impl Plex {
 
     /// The section's shows with the TMDB guid and its episodes, for [`Plex::episode_shown`]:
     /// read once for the placed files of a step.
-    pub async fn episodes(&self, section: &str, tmdb: i64) -> Result<Episodes, EngineError> {
+    pub async fn episodes(
+        &self,
+        section: &str,
+        tmdb: i64,
+        files: &[PlacedFile<'_>],
+    ) -> Result<Episodes, EngineError> {
         if !is_key(section) {
             return Err(self.unreadable());
         }
@@ -254,7 +259,29 @@ impl Plex {
             .filter(|row| guids(row).1 == Some(tmdb))
             .filter_map(|row| text(row, "ratingKey"))
             .collect();
-        let rows = self.all("read-back", section, TYPE_EPISODE).await?;
+        let mut rows = Vec::new();
+        if shows.len() == 1
+            && let Some(show) = shows.iter().next().filter(|key| is_key(key))
+        {
+            self.pages(
+                "read-back",
+                &format!("/library/metadata/{show}/allLeaves?includeGuids=1"),
+                "",
+                TYPE_EPISODE,
+                MAX_PAGES,
+                |items| rows.extend_from_slice(items),
+            )
+            .await?;
+            // Select one listing before confirming any part of the pack.
+            // A missing file may be under another title in the section.
+            if files
+                .iter()
+                .all(|file| rows.iter().any(|row| !parts_of(row, *file).is_empty()))
+            {
+                return Ok(Episodes { shows, rows });
+            }
+        }
+        rows = self.all("read-back", section, TYPE_EPISODE).await?;
         Ok(Episodes { shows, rows })
     }
 
@@ -282,7 +309,13 @@ impl Plex {
             }
             let key = text(row, "ratingKey").ok_or_else(|| self.unreadable())?;
             let item = self.record(&key).await?;
-            if item["type"] != "episode" || episode::native_order(&item) != order {
+            // Some servers omit the show key on detail. A contradictory
+            // key means the listing changed while we were reading it.
+            if item["type"] != "episode"
+                || episode::native_order(&item) != order
+                || (item.get("grandparentRatingKey").is_some()
+                    && text(&item, "grandparentRatingKey") != text(row, "grandparentRatingKey"))
+            {
                 return Err(self.unreadable());
             }
             if opened(&item, file).is_some() {
