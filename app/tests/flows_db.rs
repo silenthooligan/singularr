@@ -833,6 +833,91 @@ to = "in_place"
     t.drop_db().await;
 }
 
+/// A folder can be registered after a flow was written. Use its current
+/// kind for the worker preview, a whole folder import and edits to a saved flow.
+#[tokio::test]
+async fn folder_libraries_cannot_hand_outputs_to_a_manager() {
+    let Some(t) = TestDb::new("flow_folder_output").await else {
+        return;
+    };
+    let dir = flows_folder("folder-output");
+    let path: &'static str = Box::leak(dir.to_string_lossy().into_owned().into_boxed_str());
+    let state = state(&t.pool, Journal::new(), &[("SINGULARR_FLOWS", path)]);
+    let app = routes::router(state.clone());
+    let targeted = CONVERT.replace(
+        "applies = { file",
+        "applies = { libraries = [\"recordings\"], file",
+    );
+    std::fs::write(dir.join("convert-hevc.toml"), &targeted).unwrap();
+    let folder = flows::read_folder(path);
+    assert_eq!(folder.flows.len(), 2);
+    flows::record_pinned(&t.pool, &state.journal, &folder)
+        .await
+        .unwrap();
+    let flow_url = "/api/v1/processing/flows/convert-hevc";
+    let preview = format!("{flow_url}/tdarr");
+    let import = "/api/v1/processing/flows/import";
+    let (status, _, before) = call(&app, "GET", &preview, &[OWNER], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!before["written"].is_null(), "{before}");
+    let definition = json!({
+        "kind":"video","choices":{"displayName":"Recordings","mode":"catalog","visible":true},
+        "destinations":[{"root":"/media/videos","relative":"Recordings"}]
+    });
+    sqlx::query("INSERT INTO defined_libraries(id,creation_key,definition) VALUES ('recordings','recordings',$1)")
+        .bind(&definition).execute(&t.pool).await.unwrap();
+    let (status, _, after) = call(&app, "GET", &preview, &[OWNER], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        after["written"].is_null(),
+        "A folder still has a manager handoff"
+    );
+    assert!(
+        after["writtenError"]
+            .as_str()
+            .unwrap()
+            .contains("folder library")
+    );
+    let refused = |status, problem: &Value| {
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert_eq!(problem["code"], "singularr.flow_refused");
+        assert_eq!(problem["spot"], json!({"field":"output.to"}));
+    };
+    let (status, _, problem) = call(&app, "POST", import, &[OWNER], Some(json!({}))).await;
+    refused(status, &problem);
+    assert_eq!(flows::origin(&state.settings), flows::Origin::File);
+    assert_eq!(saved_events(&t.pool).await.len(), 2);
+    std::fs::write(dir.join("convert-hevc.toml"), CONVERT).unwrap();
+    let (status, _, ok) = call(&app, "POST", import, &[OWNER], Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{ok}");
+    let (status, _, problem) = call(
+        &app,
+        "POST",
+        import,
+        &[OWNER],
+        Some(json!({"file":targeted})),
+    )
+    .await;
+    refused(status, &problem);
+    let mut body =
+        serde_json::to_value(singularr_core::flow::Flow::from_toml(&targeted).unwrap()).unwrap();
+    let (status, _, problem) = call(&app, "PUT", flow_url, &[OWNER], Some(body.clone())).await;
+    refused(status, &problem);
+    assert_eq!(saved_events(&t.pool).await.len(), 4);
+    // Runtime selection ignores ASCII case. A different spelling cannot
+    // turn a plain folder into a managed destination.
+    body["applies"]["libraries"] = json!(["RECORDINGS"]);
+    let (status, _, problem) = call(&app, "PUT", flow_url, &[OWNER], Some(body.clone())).await;
+    refused(status, &problem);
+    assert_eq!(saved_events(&t.pool).await.len(), 4);
+    body["output"]["to"] = json!("in_place");
+    let (status, _, saved) = call(&app, "PUT", flow_url, &[OWNER], Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["version"], 3);
+    std::fs::remove_dir_all(&dir).unwrap();
+    t.drop_db().await;
+}
+
 /// A version saved in the probe's words of an earlier release (`clean`, `grainy`,
 /// `grainy_when`) is answered in today's (`under`, `over`, `over_when`): two versions of the
 /// same settings compare as the same. A version the model does not read is answered as stored.

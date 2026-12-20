@@ -1475,6 +1475,71 @@ async fn each_act_does_its_one_thing_and_refuses_what_is_not_its() {
 }
 
 #[tokio::test]
+async fn adopt_rechecks_the_selected_folder_before_reading_the_edit() {
+    let Some(t) = TestDb::new("folder_adopt").await else {
+        return;
+    };
+    let dir = flows_folder("folder-adopt");
+    let targeted = CONVERT.replace(
+        "applies = { file",
+        "applies = { libraries = [\"recordings\"], file",
+    );
+    std::fs::write(dir.join("convert-hevc.toml"), targeted).unwrap();
+    let path = Box::leak(dir.to_string_lossy().into_owned().into_boxed_str());
+    let fake = Arc::new(FakeTdarr::default());
+    let st = state(&t.pool, Journal::new(), &fake, path);
+    allow_every_action(&st).await;
+    let app = routes::router(st.clone());
+    let at = "/api/v1/processing/flows/convert-hevc";
+    let (status, imported) = call(
+        &app,
+        "POST",
+        "/api/v1/processing/flows/import",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    let running = acts_runtime(&st);
+    let (_, applied) = call(&app, "POST", &format!("{at}/apply"), Some(json!({}))).await;
+    assert_eq!(applied["state"], "available", "{applied}");
+    let last = store::last_apply(&t.pool, "convert-hevc")
+        .await
+        .unwrap()
+        .unwrap();
+    let confirm = json!({"applied":last.id, "hash":applied["apply"]["hash"]});
+    let before = fake.writes();
+    let definition = json!({
+        "kind":"homevideo","choices":{"displayName":"Recordings","mode":"catalog","visible":true},
+        "destinations":[{"root":"/media/homemovies","relative":"Recordings"}]
+    });
+    sqlx::query("INSERT INTO defined_libraries(id,creation_key,definition) VALUES ('recordings','recordings',$1)")
+        .bind(&definition).execute(&t.pool).await.unwrap();
+    let (status, problem) = call(&app, "POST", &format!("{at}/adopt"), Some(confirm)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(problem["code"], "singularr.flow_refused");
+    assert_eq!(problem["spot"], json!({"field":"output.to"}));
+    assert_eq!(fake.writes(), before);
+    assert_eq!(
+        store::flow_versions(&t.pool, "convert-hevc")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store::last_apply(&t.pool, "convert-hevc")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        last.id
+    );
+    running.stop().await;
+    std::fs::remove_dir_all(dir).unwrap();
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn adopt_reads_the_reviewed_edit_once_or_refuses_the_first_unreadable_node() {
     let Some(t) = TestDb::new("controller_adopt").await else {
         return;

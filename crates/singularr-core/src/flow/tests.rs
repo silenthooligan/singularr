@@ -604,6 +604,9 @@ fn a_flow_that_serves_a_folder_library_cannot_import_through_a_manager() {
     let mut flow = example();
     flow.applies.libraries = vec!["misc".to_string()];
     assert_eq!(refused(&flow, &at), Some(Refusal::ManagerForFolderLibrary));
+    // The same spelling accepted by file selection.
+    flow.applies.libraries = vec!["MiSc".to_string()];
+    assert_eq!(refused(&flow, &at), Some(Refusal::ManagerForFolderLibrary));
     // In place, it may.
     flow.output.to = To::InPlace;
     flow.output.group = Vec::new();

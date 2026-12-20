@@ -2291,11 +2291,11 @@ impl Flow {
             return Err(Refusal::QualitySearchWithDolbyVisionCopy { step: i + 1 });
         }
         let takes_folders = self.managers.as_ref().is_some_and(Vec::is_empty)
-            || self
-                .applies
-                .libraries
-                .iter()
-                .any(|l| at.folder_libraries.contains(l));
+            || self.applies.libraries.iter().any(|l| {
+                at.folder_libraries
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(l))
+            });
         if self.output.to == To::Manager && takes_folders {
             return Err(Refusal::ManagerForFolderLibrary);
         }

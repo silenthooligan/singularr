@@ -634,8 +634,8 @@ pub async fn record_pinned(
 }
 
 /// What the installation offers a flow at save: the controller's launcher and queue roots, with
-/// the folders each root holds already. The folder libraries come with part P8; until then there
-/// are none.
+/// the folders each root holds already. The workspace supplies the selected
+/// folder library ids from the current catalog when checking a handoff.
 pub fn installation(controller: Option<&Controller>) -> Installation<'_> {
     let roots: &[Root] = match controller {
         Some(c) => &c.roots,

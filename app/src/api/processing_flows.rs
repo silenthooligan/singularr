@@ -911,9 +911,40 @@ fn refused(e: FlowError) -> Response {
 /// The words below `/processing/flows` that name routes of their own, which no flow's key takes.
 const NOT_KEYS: [&str; 2] = ["import", "schema"];
 
+/// Supply current folder ids to the model when a flow explicitly sends
+/// selected libraries to a manager. Batch the whole import before saving.
+async fn folder_targets<'a>(
+    state: &AppState,
+    flows: impl IntoIterator<Item = &'a Flow>,
+) -> Result<Vec<String>, sqlx::Error> {
+    let names: Vec<_> = flows
+        .into_iter()
+        .filter(|flow| flow.output.to == singularr_core::flow::To::Manager)
+        .flat_map(|flow| {
+            flow.applies
+                .libraries
+                .iter()
+                .map(|id| id.to_ascii_lowercase())
+        })
+        .collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        // Match the runtime's ASCII folding, independent of database locale.
+        r#"SELECT id FROM defined_libraries
+         WHERE NOT archived AND lower(id COLLATE "C") = ANY($1)
+           AND definition->>'kind' = ANY($2)"#,
+    )
+    .bind(names)
+    .bind(&crate::catalog::folders::FOLDER_KINDS[..])
+    .fetch_all(&state.pool)
+    .await
+}
+
 /// Hold a flow to the checks at save, with what the installation offers: the problem of the
 /// first check it fails, or none when it passes.
-fn refusal(flow: &Flow, folder: Option<&Folder>) -> Option<Response> {
+fn refusal(flow: &Flow, folder: Option<&Folder>, targets: &[String]) -> Option<Response> {
     if NOT_KEYS.contains(&flow.key.as_str()) {
         return Some(placed(
             AppError::bad_request(format!("`{}` cannot be a flow's key.", flow.key)).problem(),
@@ -924,9 +955,9 @@ fn refusal(flow: &Flow, folder: Option<&Folder>) -> Option<Response> {
         ));
     }
     let controller = folder.and_then(|f| f.controller.as_ref());
-    flow.check_save(&flows::installation(controller))
-        .err()
-        .map(refused)
+    let mut at = flows::installation(controller);
+    at.folder_libraries = targets;
+    flow.check_save(&at).err().map(refused)
 }
 
 /// Put the flows' source in force at once: while the flows folder is the source, each of its
@@ -1033,7 +1064,8 @@ async fn flows_save(
         )));
     }
     let folder = folder_of(&state, false).await;
-    if let Some(no) = refusal(&flow, folder.as_deref()) {
+    let targets = folder_targets(&state, [&flow]).await?;
+    if let Some(no) = refusal(&flow, folder.as_deref(), &targets) {
         return Ok(no);
     }
     flows::save(&state.pool, &state.journal, &flow, "saved", &caller.actor()).await?;
@@ -1138,7 +1170,8 @@ async fn flows_import(
                 return Ok(pinned(&state));
             }
             let flow = Flow::from_toml(&text).map_err(|e| AppError::bad_request(e.to_string()))?;
-            if let Some(no) = refusal(&flow, folder.as_deref()) {
+            let targets = folder_targets(&state, [&flow]).await?;
+            if let Some(no) = refusal(&flow, folder.as_deref(), &targets) {
                 return Ok(no);
             }
             let version = flows::save(&state.pool, &state.journal, &flow, "import", &actor).await?;
@@ -1170,8 +1203,9 @@ async fn flows_import(
                     format!("{var} keeps the flows folder in force."),
                 ));
             }
+            let targets = folder_targets(&state, folder.flows.iter().map(|(_, f)| f)).await?;
             for (_, flow) in &folder.flows {
-                if let Some(no) = refusal(flow, Some(folder)) {
+                if let Some(no) = refusal(flow, Some(folder), &targets) {
                     return Ok(no);
                 }
             }
@@ -1258,6 +1292,16 @@ async fn written_with(
     folder: Option<&Folder>,
     worker: Option<&Arc<dyn Processor>>,
 ) -> Result<(singularr_core::flow::compile::Compiled, Option<String>), String> {
+    // A saved version or pinned file can predate a folder library.
+    // Refuse an invalid handoff before reading the worker catalog.
+    let targets = folder_targets(state, [flow])
+        .await
+        .map_err(|_| "Could not check the selected folder libraries".to_string())?;
+    if !targets.is_empty() {
+        let mut at = flows::installation(folder.and_then(|f| f.controller.as_ref()));
+        at.folder_libraries = &targets;
+        flow.check_save(&at).map_err(|e| e.to_string())?;
+    }
     let catalog = if flows::native_on(flow, folder) {
         Some(catalog_of(state, worker).await?)
     } else {
@@ -1853,6 +1897,16 @@ async fn flows_adopt(
     else {
         return Ok(conflict("Review the latest applied version."));
     };
+    // Adoption can edit plugin settings, never the library selection.
+    // Name an invalid destination before the compiler reduces it to text.
+    if f.version == Some(last.version) {
+        let targets = folder_targets(&state, [&f.flow]).await?;
+        if !targets.is_empty()
+            && let Some(no) = refusal(&f.flow, folder.as_deref(), &targets)
+        {
+            return Ok(no);
+        }
+    }
     let docs = Documents::of_apply(&last);
     let roots = controller::roots_of(&installation_roots(folder.as_deref()), &docs.roots());
     let variants = controller::variants_of(
@@ -1867,7 +1921,8 @@ async fn flows_adopt(
         Ok(_) => return Ok(conflict("The settings changed. Review the new difference.")),
         Err(why) => return Ok(conflict(&why)),
     };
-    if let Some(no) = refusal(&edit.flow, folder.as_deref()) {
+    let targets = folder_targets(&state, [&edit.flow]).await?;
+    if let Some(no) = refusal(&edit.flow, folder.as_deref(), &targets) {
         return Ok(no);
     }
     let outcome = controller::write(
