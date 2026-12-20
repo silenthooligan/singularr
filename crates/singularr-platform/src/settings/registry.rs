@@ -161,6 +161,8 @@ pub struct Field<C> {
     /// text, or what is saved, or the default.
     pub read: Option<Read<C>>,
     pub check: Option<Check>,
+    /// On selected lists, keep the first of each checked value, up to this count.
+    pub distinct_max: Option<usize>,
     /// A person's own value, with the installation's value as the default for everyone.
     pub user: bool,
     /// The value can be saved here when nothing fixes it.
@@ -196,6 +198,7 @@ impl<C> Field<C> {
             file: None,
             read: None,
             check: None,
+            distinct_max: None,
             user: false,
             saves: false,
             restart: false,
@@ -225,6 +228,11 @@ impl<C> Field<C> {
 
     pub const fn check(mut self, check: Check) -> Field<C> {
         self.check = Some(check);
+        self
+    }
+
+    pub const fn distinct(mut self, max: usize) -> Field<C> {
+        self.distinct_max = Some(max);
         self
     }
 

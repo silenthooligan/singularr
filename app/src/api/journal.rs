@@ -218,6 +218,26 @@ fn episode_part(b: &Value) -> Option<String> {
 }
 
 /// A setting's value in words.
+fn setting_words(key: Option<&str>, v: Option<&Value>) -> String {
+    let v = v.unwrap_or(&Value::Null);
+    if key == Some(crate::processing::setup::ROOTS)
+        && let Some(rows) = v.as_array()
+        && !rows.is_empty()
+    {
+        return rows
+            .iter()
+            .map(|row| {
+                let id = text(row, "id").unwrap_or("Unknown root");
+                let path = text(row, "path").unwrap_or("unknown folder");
+                let cache = text(row, "cache").unwrap_or("unknown cache");
+                format!("{id} at {path} (cache {cache})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    value_words(v)
+}
+
 fn value_words(v: &Value) -> String {
     match v {
         Value::Null => "none".to_string(),
@@ -1373,8 +1393,9 @@ pub fn summary(e: &Event, names: &Names) -> String {
         }
         "setting_changed" => {
             let own = text(b, "scope") == Some("user");
-            let to = value_words(&b.get("to").cloned().unwrap_or(Value::Null));
-            let from = value_words(&b.get("from").cloned().unwrap_or(Value::Null));
+            let key = text(b, "key");
+            let to = setting_words(key, b.get("to"));
+            let from = setting_words(key, b.get("from"));
             match (own, flag(b, "reset")) {
                 (false, true) => format!("Reset to default: {to}"),
                 (true, true) => format!("Personal value reset: {to}"),

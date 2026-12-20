@@ -159,16 +159,26 @@
       /* the event drawer */
       let switching = false;
       const evRow = e => html`<button type="button" class="mq-list-row jr-evrow" data-open-ev="${e.id}">${kindDot(e.kind)}<div><b>${e.summary || kindOf(e.kind)[0]}</b><small>${MQ.join([e.subject?.label, actorOf(e.actor).label], ' · ')}</small></div><span class="mq-list-end"><time>${fmt.datetime(e.at)}</time>${icon('right', 'mq-icon--sm')}</span></button>`;
+      function queueChange(e) {
+        const body = e.body;
+        if (e.kind !== 'setting.changed' || body?.key !== 'integrations.processing.queueRoots'
+          || !matchMedia('(min-width: 721px)').matches) return null;
+        const rows = items => Array.isArray(items) && items.length
+          ? html`<dl class="jr-roots">${items.map(row => html`<dt>${row?.id || 'Unknown root'}</dt><dd>${row?.path || 'Unknown folder'}<small>Cache ${row?.cache || 'unknown'}</small></dd>`)}</dl>`
+          : html`<p class="muted">None</p>`;
+        return html`<h4>Before</h4>${rows(body.from)}<h4>${body.reset ? 'After reset' : 'After'}</h4>${rows(body.to)}`;
+      }
       function openEvent(e) {
+        const roots = queueChange(e);
         const [label, tone] = kindOf(e.kind);
         const cause = e.cause ? byId.get(e.cause) : null;
         const led = (effects.get(e.id) || []).slice().sort((a, b) => new Date(a.at) - new Date(b.at));
         const chain = []; let c = cause; while (c && chain.length < 8) { chain.push(c); c = c.cause ? byId.get(c.cause) : null; }
         switching = true;
         const d = MQ.drawer({
-          title: e.summary || label, label, sub: MQ.join([fmt.datetime(e.at), actorOf(e.actor).label], ' · '), wide: true,
-          head: html`<div class="mq-row" style="margin-top:6px">${MQ.badge(TONE_KEY[tone], label)}${subjectCell(e.subject)}</div>`,
-          body: html`<h4>Caused by</h4>${chain.length ? html`<div class="mq-panel jr-list"><div class="mq-list">${chain.map(evRow)}</div></div>` : html`<p class="muted">None</p>`}
+          title: roots ? 'Queue roots' : e.summary || label, label, sub: MQ.join([fmt.datetime(e.at), actorOf(e.actor).label], ' · '), wide: true,
+          head: html`<div class="mq-row" style="margin-top:6px">${MQ.badge(TONE_KEY[tone], label)}${roots ? '' : subjectCell(e.subject)}</div>`,
+          body: html`${roots || ''}<h4>Caused by</h4>${chain.length ? html`<div class="mq-panel jr-list"><div class="mq-list">${chain.map(evRow)}</div></div>` : html`<p class="muted">None</p>`}
             <h4>Led to</h4>${led.length ? html`<div class="mq-panel jr-list"><div class="mq-list">${led.map(evRow)}</div></div>` : html`<p class="muted">None</p>`}
             <h4>Event</h4><pre class="mq-code jr-json">${JSON.stringify(e, null, 2)}</pre>`,
           foot: html`${subjectHref(e.subject) ? html`<a class="mq-btn mq-btn--primary" href="${subjectHref(e.subject)}">Open ${String(SUBJECT[e.subject?.type]?.[0] || 'it').toLowerCase()}${icon('right', 'mq-icon--sm')}</a>` : ''}<button class="mq-btn" data-about>${icon('filter', 'mq-icon--sm')}Show related events</button><span class="mq-spacer"></span><button class="mq-btn mq-btn--ghost" data-copyjson>${icon('copy', 'mq-icon--sm')}Copy JSON</button>`,

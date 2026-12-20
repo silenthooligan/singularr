@@ -58,6 +58,9 @@ pub const SCAN_THREADS_DEFAULT: i64 = 2;
 /// The most queue roots the settings hold.
 pub const MOST_ROOTS: usize = 16;
 
+/// The upper bound on a saved list and a filter built from older settings.
+pub const MOST_CONTAINERS: usize = 64;
+
 /// A container's file extension: 1 to 8 letters or digits, stored in lower case without a dot.
 pub fn container(text: &str) -> Result<String, String> {
     let t = text.trim().trim_start_matches('.').to_ascii_lowercase();
@@ -101,9 +104,12 @@ pub fn library(settings: &Settings) -> Value {
         .unpinned(CONTAINERS)
         .as_array()
         .map(|items| {
+            let mut seen = std::collections::HashSet::new();
             items
                 .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
+                .filter_map(|v| container(v.as_str()?).ok())
+                .filter(|v| seen.insert(v.clone()))
+                .take(MOST_CONTAINERS)
                 .collect()
         })
         .filter(|items: &Vec<String>| !items.is_empty())
@@ -536,6 +542,30 @@ pub fn doctor_lines(
     mounts: &Mounts,
     own: &[Own],
 ) -> Vec<DoctorLine> {
+    checked_roots(folder, processor, true, mounts, own)
+}
+
+/// A failed database read cannot establish that no roots are configured.
+/// A controller file can still pin the roots or report its own read error.
+pub fn checked_roots(
+    folder: &Folder,
+    processor: bool,
+    saved_roots_read: bool,
+    mounts: &Mounts,
+    own: &[Own],
+) -> Vec<DoctorLine> {
+    if !saved_roots_read && !folder.pins.roots && folder.pins.unread.is_none() {
+        return if processor {
+            vec![DoctorLine {
+                level: Level::Warn,
+                what: "Queue roots".into(),
+                found: "The saved queue roots could not be read".into(),
+                hint: "Check the database connection and the settings read permissions",
+            }]
+        } else {
+            Vec::new()
+        };
+    }
     let dir = folder.path.trim_end_matches('/');
     if let Some(file) = folder.pins.unread.as_deref() {
         // The file pins the setup and does not read: no root is in force, the settings' neither.
@@ -1175,6 +1205,21 @@ mod tests {
 
     #[test]
     fn containers_are_short_extensions_in_lower_case() {
+        let field = crate::settings::registry::field(CONTAINERS).unwrap();
+        let checked = |list: &Value| singularr_platform::settings::validate(field, list);
+        assert_eq!(
+            checked(&json!([".MKV", "mp4", "mkv", ".MP4"])).unwrap(),
+            json!(["mkv", "mp4"])
+        );
+        let mut entries: Vec<_> = (0..MOST_CONTAINERS).map(|i| format!("v{i}")).collect();
+        assert_eq!(checked(&json!(entries)).unwrap(), json!(entries));
+        entries.push(".V0".to_string());
+        assert_eq!(
+            checked(&json!(entries)).unwrap().as_array().unwrap().len(),
+            MOST_CONTAINERS
+        );
+        entries.push("extra".to_string());
+        assert!(checked(&json!(entries)).unwrap_err().contains("64"));
         assert_eq!(container(".MKV").as_deref(), Ok("mkv"));
         assert_eq!(container("m2ts").as_deref(), Ok("m2ts"));
         assert!(container("mkv,mp4").is_err());
@@ -1258,6 +1303,26 @@ mod tests {
         let config = crate::core::config::Config::from(&env).unwrap();
         let settings = Settings::new(&config, &env, None);
         (dir, path, settings)
+    }
+
+    #[test]
+    fn an_older_saved_filter_is_bounded_without_changing_the_saved_value() {
+        use crate::settings::INSTANCE;
+        let (dir, _, settings) = flows_settings("older-containers");
+        let mut old = vec![json!(".MKV"), json!("mkv"), json!("a,b"), json!(false)];
+        old.extend((0..MOST_CONTAINERS).map(|i| json!(format!("v{i}"))));
+        settings.remember(INSTANCE, CONTAINERS, json!(old));
+        let document = library(&settings);
+        let fields: Vec<_> = document["containerFilter"]
+            .as_str()
+            .unwrap()
+            .split(',')
+            .collect();
+        assert_eq!(fields.len(), MOST_CONTAINERS);
+        assert_eq!(&fields[..2], &["mkv", "v0"]);
+        assert_eq!(fields.last(), Some(&"v62"));
+        assert_eq!(settings.value(CONTAINERS), json!(old));
+        let _ = std::fs::remove_dir(&dir);
     }
 
     /// A controller file that pinned the queue roots and the library template, then stops naming
@@ -1472,6 +1537,15 @@ mod tests {
             )
         );
         assert!(doctor_lines(&empty, false, &here, &[]).is_empty());
+        let missing = checked_roots(&empty, true, false, &here, &[]);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].found, "The saved queue roots could not be read");
+        assert_eq!(
+            checked_roots(&pinned, true, false, &here, &[]),
+            doctor_lines(&pinned, true, &here, &[])
+        );
+        assert_eq!(checked_roots(&empty, true, true, &here, &[]), lines);
+        assert!(checked_roots(&empty, false, false, &here, &[]).is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

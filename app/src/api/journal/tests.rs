@@ -1398,3 +1398,32 @@ fn the_upgrade_reads_as_a_plain_word() {
         ("system", "upgrade:0067", "Upgrade")
     );
 }
+
+#[test]
+fn queue_root_changes_name_the_folder_and_the_cache() {
+    let key = crate::processing::setup::ROOTS;
+    let root =
+        |id: &str| json!({"id":id,"path":format!("/queue/{id}"),"cache":format!("/cache/{id}")});
+    let change = |from: Value, to: Value, reset: bool| {
+        let event = ev(
+            "setting_changed",
+            "setting",
+            key,
+            "owner",
+            json!({"key":key,"scope":"instance","from":from,"to":to,"reset":reset}),
+        );
+        journal_event(&event, &names()).summary
+    };
+    assert_eq!(
+        change(json!([]), json!([root("media"), root("tv")]), false),
+        "Changed from none to media at /queue/media (cache /cache/media), tv at /queue/tv (cache /cache/tv)"
+    );
+    assert_eq!(
+        change(json!([root("media")]), json!([root("tv")]), false),
+        "Changed from media at /queue/media (cache /cache/media) to tv at /queue/tv (cache /cache/tv)"
+    );
+    assert_eq!(
+        change(json!([root("tv")]), json!([]), true),
+        "Reset to default: none"
+    );
+}

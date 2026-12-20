@@ -346,10 +346,11 @@ pub static SECTIONS: &[Section] = &[
                         setup::CONTAINERS,
                         "Containers scanned",
                         Kind::List,
-                        "File extensions a library picks up",
+                        "Up to 64 different file extensions for the library to scan",
                     )
                     .by_default(Fallback::List(setup::CONTAINERS_DEFAULT))
                     .check(setup::container)
+                    .distinct(setup::MOST_CONTAINERS)
                     .saves(),
                     Field::new(
                         setup::SCAN_THREADS,

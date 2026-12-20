@@ -23,6 +23,10 @@
   .jr-phone { display: none; }
 
 
+  .jr-roots { display: grid; grid-template-columns: minmax(6rem, 1fr) minmax(0, 3fr); gap: 0; margin: 0; overflow-wrap: anywhere; }
+  .jr-roots > * { padding: 10px 12px; border-block-end: 1px solid var(--line); margin: 0; }
+  .jr-roots dt { font-weight: 600; }
+  .jr-roots small { display: block; margin-block-start: 4px; color: var(--text-2); font-size: var(--fs-sm); }
   .jr-list { overflow: hidden; }
   .jr-evrow { inline-size: 100%; text-align: start; grid-template-columns: auto minmax(0, 1fr) auto; min-block-size: 48px; cursor: pointer; }
   .jr-evrow:hover { background: var(--head); }

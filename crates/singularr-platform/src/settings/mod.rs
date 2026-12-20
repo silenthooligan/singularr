@@ -1067,10 +1067,19 @@ pub fn validate<C>(f: &Field<C>, raw: &Value) -> Result<Value, String> {
                     return Err("List of text expected".to_string());
                 };
                 plain(t, 500)?;
-                out.push(match f.check {
+                let checked = match f.check {
                     Some(check) => check(t)?,
                     None => t.to_string(),
-                });
+                };
+                if let Some(max) = f.distinct_max {
+                    if out.contains(&checked) {
+                        continue;
+                    }
+                    if out.len() >= max {
+                        return Err(format!("Choose at most {max} different entries."));
+                    }
+                }
+                out.push(checked);
             }
             return Ok(json!(out));
         }
