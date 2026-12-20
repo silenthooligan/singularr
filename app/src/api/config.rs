@@ -1293,7 +1293,10 @@ async fn job_run(
 /// checks, as data, from what the process knows (it asks no integration); paths and links.
 #[utoipa::path(get, path = "/api/v1/system", tag = "system",
     responses((status = 200, body = SystemView), (status = 401, body = ProblemDoc)))]
-async fn system(State(state): State<AppState>) -> ApiResult<SystemView> {
+async fn system(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<SystemView> {
     let config = &state.config;
     let asked = std::time::Instant::now();
     let answered = core_store::ping(&state.pool).await;
@@ -1522,7 +1525,13 @@ async fn system(State(state): State<AppState>) -> ApiResult<SystemView> {
         config,
         crate::settings::path_warning(&state.settings),
     ));
+    let backup_history = if caller.owner_only("Backup history").is_ok() && answered.is_ok() {
+        crate::backup::history(&state.pool).await.ok()
+    } else {
+        None
+    };
     Ok(Json(SystemView {
+        backup_history,
         version: env!("CARGO_PKG_VERSION").to_string(),
         build: env!("SINGULARR_BUILD_ID").to_string(),
         started: state.settings.started(),

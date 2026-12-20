@@ -19677,6 +19677,62 @@
           }
         }
       },
+      "BackupHistory": {
+        "type": "object",
+        "description": "Recent host-local results for the owner. Never expose the stored manifest,\nfolder, digest or diagnostic text through this view.",
+        "required": [
+          "latestVerified"
+        ],
+        "properties": {
+          "checkFailedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "failedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "latestCheckFailedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Last failed check of the newest local dump, until that dump passes."
+          },
+          "latestVerified": {
+            "type": "boolean",
+            "description": "The most recent check of the newest local dump succeeded."
+          },
+          "madeAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "verifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "verifiedBackupAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
       "Billboard": {
         "type": "object",
         "description": "One title of the Discover billboard: a trending title with its backdrop and the facts the\nbillboard shows.",
@@ -42414,6 +42470,17 @@
           "links"
         ],
         "properties": {
+          "backupHistory": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BackupHistory",
+                "description": "Host backup and verification history. Only returned to the owner when readable."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "build": {
             "type": "string"
           },

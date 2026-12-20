@@ -715,6 +715,59 @@ pub async fn record_check(conn: &mut PgConnection, r: CheckRecord<'_>) -> Result
 /// When it finished, and what: a backup's folder, or why an attempt or a check failed.
 pub type Run = (DateTime<Utc>, String);
 
+/// Recent host-local results for the owner. Never expose the stored manifest,
+/// folder, digest or diagnostic text through this view.
+#[derive(
+    Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema, sqlx::FromRow,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupHistory {
+    pub made_at: Option<DateTime<Utc>>,
+    pub failed_at: Option<DateTime<Utc>>,
+    pub verified_at: Option<DateTime<Utc>>,
+    pub verified_backup_at: Option<DateTime<Utc>>,
+    pub check_failed_at: Option<DateTime<Utc>>,
+    /// Last failed check of the newest local dump, until that dump passes.
+    pub latest_check_failed_at: Option<DateTime<Utc>>,
+    /// The most recent check of the newest local dump succeeded.
+    pub latest_verified: bool,
+}
+
+/// A successful check can refer to a different backup. Use the dump identity
+/// even when the owner moved its folder. Keep only failures after a success.
+pub async fn history(pool: &sqlx::PgPool) -> Result<BackupHistory, sqlx::Error> {
+    sqlx::query_as(
+        "WITH made AS (
+             SELECT id, finished_at, dump_sha256 FROM backups WHERE result = 'made'
+             ORDER BY finished_at DESC, id DESC LIMIT 1
+         ), verified AS (
+             SELECT id, finished_at, dump_sha256 FROM restore_checks WHERE result = 'verified'
+             ORDER BY finished_at DESC, id DESC LIMIT 1
+         )
+         SELECT m.finished_at AS made_at, v.finished_at AS verified_at,
+                (SELECT b.finished_at FROM backups b
+                 WHERE b.result = 'made' AND b.dump_sha256 = v.dump_sha256
+                   AND b.finished_at <= v.finished_at
+                 ORDER BY b.finished_at DESC, b.id DESC LIMIT 1) AS verified_backup_at,
+                (SELECT b.finished_at FROM backups b WHERE b.result = 'failed'
+                   AND (m.id IS NULL OR (b.finished_at, b.id) > (m.finished_at, m.id))
+                 ORDER BY b.finished_at DESC, b.id DESC LIMIT 1) AS failed_at,
+                (SELECT c.finished_at FROM restore_checks c WHERE c.result = 'failed'
+                   AND (v.id IS NULL OR (c.finished_at, c.id) > (v.finished_at, v.id))
+                 ORDER BY c.finished_at DESC, c.id DESC LIMIT 1) AS check_failed_at,
+                CASE WHEN recent.result = 'failed' THEN recent.finished_at END AS latest_check_failed_at,
+                coalesce(recent.result = 'verified', false) AS latest_verified
+         FROM (SELECT 1) one LEFT JOIN made m ON true LEFT JOIN verified v ON true
+         LEFT JOIN LATERAL (
+             SELECT c.result, c.finished_at FROM restore_checks c
+             WHERE c.dump_sha256 = m.dump_sha256 AND c.finished_at >= m.finished_at
+             ORDER BY c.finished_at DESC, c.id DESC LIMIT 1
+         ) recent ON true",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 /// What the doctor reads of the record.
 pub struct LastRuns {
     /// The last backup made.

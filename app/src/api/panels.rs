@@ -1197,6 +1197,9 @@ pub struct SystemView {
     pub checks: Vec<CheckView>,
     pub paths: SystemPaths,
     pub links: SystemLinks,
+    /// Host backup and verification history. Only returned to the owner when readable.
+    #[serde(rename = "backupHistory", skip_serializing_if = "Option::is_none")]
+    pub backup_history: Option<crate::backup::BackupHistory>,
 }
 
 pub fn check(id: &str, label: &str, state: &str, detail: impl Into<String>) -> CheckView {

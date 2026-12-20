@@ -1372,6 +1372,27 @@
       };
 
       /* ------------------------------------------------------------ system */
+      const backupHistory = history => {
+        if (!MQ.live || MQ.caller?.kind !== 'owner') return '';
+        const when = at => at ? html`<time datetime="${at}">${fmt.datetime(at)}</time>` : html`<span class="faint">Never</span>`;
+        if (!history) return html`<section aria-label="Backup history">${MQ.callout('Backup history unavailable', 'Try reloading Settings.', 'warn')}</section>`;
+        const { madeAt, failedAt, verifiedAt, verifiedBackupAt, checkFailedAt, latestCheckFailedAt, latestVerified } = history;
+        return html`<section class="st-services" aria-label="Backup history">
+          <article class="mq-panel st-service">
+            <header>${icon('disk')}<h3>Last successful backup</h3></header>
+            <b class="st-provider">${when(madeAt)}</b>
+            ${latestCheckFailedAt ? html`<p><span class="mq-badge" data-tone="bad">Restore check failed</span> ${when(latestCheckFailedAt)}</p>`
+              : madeAt ? html`<p>${latestVerified ? 'Latest backup verified' : 'Latest backup not verified'}</p>` : ''}
+            ${failedAt ? html`<p><span class="mq-badge" data-tone="bad">Backup failed</span> ${when(failedAt)}</p>` : ''}
+          </article>
+          <article class="mq-panel st-service">
+            <header>${icon('check')}<h3>Last successful restore check</h3></header>
+            <b class="st-provider">${when(verifiedAt)}</b>
+            ${verifiedAt ? html`<p>${verifiedBackupAt ? html`Backup made ${when(verifiedBackupAt)}` : 'No matching backup in this history'}</p>` : ''}
+            ${checkFailedAt && checkFailedAt !== latestCheckFailedAt ? html`<p><span class="mq-badge" data-tone="bad">Check failed</span> ${when(checkFailedAt)}</p>` : ''}
+          </article>
+        </section>`;
+      };
       PANELS.services = async slot => {
         const d = (await get('system.json')) || { services: [], checks: [] };
         const ICON = { database: 'disk', search: 'search', cache: 'layers', artwork: 'grid' };
@@ -1380,7 +1401,7 @@
           const others = (s.choices || []).filter(c => c.id !== s.provider);
           return html`<article class="mq-panel st-service"><header>${icon(ICON[s.id] || 'settings')}<h3>${s.label}</h3>${MQ.stateDot(s.state)}</header><b class="st-provider">${now?.label || humanize(s.provider)}</b><p>${s.detail || ''}</p>
             ${others.length ? html`<div class="st-choices"><span>Alternatives</span>${others.map(c => html`<span class="mq-tag" data-tip="${c.needs ? `Needs ${c.needs}` : 'No requirements'}">${c.label}</span>`)}</div>` : html`<div class="st-choices"><span>${now?.needs || ''}</span></div>`}</article>`;
-        })}</div><div data-checks></div>`);
+        })}</div>${backupHistory(d.backupHistory)}<div data-checks></div>`);
         MQ.table($('[data-checks]', slot), {
           id: 'checks', rows: d.checks || [], toolbar: 'mini', title: 'Health checks', pageSize: 0, sticky: false, api: 'GET /api/v1/system',
           columns: [

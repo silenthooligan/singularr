@@ -16,6 +16,9 @@ pub mod manifest;
 mod store;
 mod tools;
 
+pub use store::BackupHistory;
+pub(crate) use store::history;
+
 use crate::core::config::Config;
 use crate::core::db::MIGRATOR;
 use crate::core::hold;

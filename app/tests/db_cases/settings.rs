@@ -1398,6 +1398,111 @@ async fn a_connected_pin_with_seerr_alone_starts_and_says_the_path_needs_a_manag
     t.drop_db().await;
 }
 
+#[tokio::test]
+async fn owner_backup_history_keeps_successes_separate_from_attempts() {
+    let Some(t) = TestDb::new("settings_backup_history").await else {
+        return;
+    };
+    let state = state_on(&t.pool, Journal::new(), &[], Recorded::new());
+    let (key, _) = granted(&state, "History reader", vec![Grant::whole(Area::All)]).await;
+    let app = routes::router(state);
+    let url = "/api/v1/system";
+    let empty = get_ok(&app, url).await;
+    assert!(empty["backupHistory"].is_object());
+    assert!(empty["backupHistory"]["madeAt"].is_null());
+    assert!(empty["backupHistory"]["verifiedAt"].is_null());
+    sqlx::raw_sql(
+        "INSERT INTO backups (started_at, finished_at, folder, bytes, dump_sha256, manifest, result)
+         VALUES ('2026-01-01', '2026-01-01 01:00Z', 'private-old', 64, repeat('a',64), '{}', 'made'),
+                ('2026-01-02', '2026-01-02 01:00Z', 'private-new', 64, repeat('b',64), '{}', 'made');
+         INSERT INTO backups (started_at, finished_at, folder, error, result)
+         VALUES ('2026-01-03', '2026-01-03 01:00Z', 'private-path', 'private-error', 'failed');
+         INSERT INTO restore_checks (started_at, finished_at, folder, dump_sha256, result, reason, seal_verified)
+         VALUES ('2026-01-01', '2026-01-01 04:00Z', 'private-moved', repeat('a',64), 'verified', NULL, true),
+                ('2026-01-03', '2026-01-03 04:00Z', 'private-new', repeat('b',64), 'failed', 'private-reason', false);",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let history = &get_ok(&app, url).await["backupHistory"];
+    assert_eq!(history["madeAt"], "2026-01-02T01:00:00Z");
+    assert_eq!(history["verifiedAt"], "2026-01-01T04:00:00Z");
+    assert_eq!(history["verifiedBackupAt"], "2026-01-01T01:00:00Z");
+    assert_eq!(history["latestVerified"], false);
+    assert_eq!(history["failedAt"], "2026-01-03T01:00:00Z");
+    assert_eq!(history["checkFailedAt"], "2026-01-03T04:00:00Z");
+    assert!(!history.to_string().contains("private-"));
+    assert!(!history.to_string().contains(&"a".repeat(64)));
+    let (status, _, system) = call(&app, "GET", url, &[("authorization", &key)], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(system.get("backupHistory").is_none());
+    sqlx::query(
+        "INSERT INTO restore_checks (started_at, finished_at, folder, dump_sha256, result, seal_verified)
+         VALUES ('2026-01-04', '2026-01-04 04:00Z', 'private-new', repeat('b',64), 'verified', true)",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let history = &get_ok(&app, url).await["backupHistory"];
+    assert_eq!(history["latestVerified"], true);
+    assert_eq!(history["verifiedBackupAt"], history["madeAt"]);
+    assert!(history["checkFailedAt"].is_null());
+    assert!(history["failedAt"].is_string());
+    // A check on a dump copied from a different host is still a success.
+    sqlx::query(
+        "INSERT INTO restore_checks (started_at, finished_at, folder, dump_sha256, result, seal_verified)
+         VALUES ('2026-01-05', '2026-01-05 04:00Z', 'private-new', repeat('c',64), 'verified', true)",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let history = &get_ok(&app, url).await["backupHistory"];
+    assert_eq!(history["verifiedAt"], "2026-01-05T04:00:00Z");
+    assert!(history["verifiedBackupAt"].is_null());
+    assert_eq!(history["latestVerified"], true);
+    // A later failure on the local dump supersedes its earlier success.
+    // Another host's success cannot clear that failure.
+    sqlx::query(
+        "INSERT INTO restore_checks (started_at, finished_at, folder, dump_sha256, result, reason, seal_verified)
+         VALUES ('2026-01-06', '2026-01-06 04:00Z', 'private-moved', repeat('b',64), 'failed', 'private-reason', true)",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let history = &get_ok(&app, url).await["backupHistory"];
+    assert_eq!(history["latestVerified"], false);
+    assert_eq!(history["checkFailedAt"], "2026-01-06T04:00:00Z");
+    assert_eq!(history["latestCheckFailedAt"], history["checkFailedAt"]);
+    assert_eq!(history["verifiedAt"], "2026-01-05T04:00:00Z");
+    sqlx::query(
+        "INSERT INTO restore_checks (started_at, finished_at, folder, dump_sha256, result, seal_verified)
+         VALUES ('2026-01-07', '2026-01-07 04:00Z', 'private-new', repeat('c',64), 'verified', true)",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let history = &get_ok(&app, url).await["backupHistory"];
+    assert_eq!(history["latestVerified"], false);
+    assert_eq!(history["latestCheckFailedAt"], "2026-01-06T04:00:00Z");
+    assert_eq!(history["verifiedAt"], "2026-01-07T04:00:00Z");
+    assert!(history["checkFailedAt"].is_null());
+    assert!(history["verifiedBackupAt"].is_null());
+    // Equal finish times use the last check ID, even after moving a dump.
+    sqlx::query(
+        "INSERT INTO restore_checks (started_at, finished_at, folder, dump_sha256, result, seal_verified)
+         VALUES ('2026-01-06', '2026-01-06 04:00Z', 'private-copy', repeat('b',64), 'verified', true)",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let history = &get_ok(&app, url).await["backupHistory"];
+    assert_eq!(history["latestVerified"], true);
+    assert!(history["latestCheckFailedAt"].is_null());
+    assert_eq!(history["verifiedAt"], "2026-01-07T04:00:00Z");
+    assert!(!history.to_string().contains("private-"));
+    t.drop_db().await;
+}
+
 /// A database that took a higher migration before a lower one was written (0010 before 0009)
 /// takes the lower one at the next start.
 #[tokio::test]
