@@ -798,6 +798,33 @@ mod tests {
             .collect()
     }
 
+    /// pg_restore skips comments. Review this choice before adding
+    /// a migration whose schema relies on one.
+    #[test]
+    fn no_migration_writes_comments_a_restore_would_drop() {
+        let comments = regex::Regex::new(r"(?s)/\*.*?\*/").unwrap();
+        let writes_comment = |sql: &str| {
+            words(&comments.replace_all(sql, " "))
+                .windows(2)
+                .any(|pair| pair == ["comment", "on"])
+        };
+        assert!(writes_comment(
+            "CoMmEnT -- note\n ON TABLE items IS 'note';"
+        ));
+        assert!(writes_comment(
+            "COMMENT /* note */ ON COLUMN items.name IS NULL;"
+        ));
+        assert!(!writes_comment("/* COMMENT ON TABLE items */ SELECT 1;"));
+        assert!(!writes_comment("-- COMMENT ON TABLE items\nSELECT 1;"));
+        for m in MIGRATOR.iter() {
+            assert!(
+                !writes_comment(m.sql.as_str()),
+                "migration {} writes COMMENT ON, which a restore would omit",
+                m.version
+            );
+        }
+    }
+
     /// The privilege statements of the migrations a restore does not run again, each with why.
     const NOT_SET_AGAIN: &[(i64, &str)] = &[
         // 0062's first block takes an insert from the roles an earlier role script gave it: a

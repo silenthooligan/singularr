@@ -1419,6 +1419,50 @@ fn names_in(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Refuse the configured link itself however the last component was written.
+#[tokio::test]
+async fn a_backup_refuses_a_link_even_with_a_trailing_separator() {
+    let Some(mut b) = Backed::new("bklinkdir").await else {
+        return;
+    };
+    let target = b.out.0.join("existing");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let link = b.out.0.join("linked");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for path in [link.clone(), link.join(""), link.join(".")] {
+        b.setup.dir = path;
+        let Err(refused) = backup::backup(&b.setup).await else {
+            panic!("a linked folder must be refused");
+        };
+        assert!(refused.0.contains("is not a folder"), "{refused}");
+    }
+    assert!(names_in(&target).is_empty());
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    b.source.drop_db().await;
+}
+
+/// A first backup must create its own private folder without an earlier doctor run.
+#[tokio::test]
+async fn the_first_backup_creates_a_private_folder() {
+    let Some(mut b) = Backed::new("bkprivate").await else {
+        return;
+    };
+    b.setup.dir = b.out.0.join("new").join("backups");
+    let made = backup::backup(&b.setup).await;
+    let mode = std::fs::metadata(&b.setup.dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    b.source.drop_db().await;
+    made.expect("first backup");
+    assert_eq!(mode, 0o700);
+}
+
 /// Review 2, finding 1: a backup folder another account may write is refused before anything in
 /// it is touched: no partial folder is made, and the one a killed backup left stays.
 #[tokio::test]
