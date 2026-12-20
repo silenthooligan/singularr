@@ -449,7 +449,7 @@ async fn queue_rows(
         grabbed.entry(key).or_insert(g);
     }
     let grab_of = |d: &Download| grabbed.get(&(d.client.clone(), d.hash.clone()));
-    // The failures recorded of those grabs (`acquire::failed`): each such download reads Failed.
+    // Recorded failures stay in history after a download resumes.
     let acts: Vec<i64> = grabbed.values().map(|g| g.act_id).collect();
     let failures: HashMap<i64, crate::acquire::failed::Failure> =
         crate::acquire::failed::of_acts(pool, &acts)
@@ -576,7 +576,19 @@ async fn queue_rows(
                 let by = integration_name(state, Some(owner)).unwrap_or_default();
                 refusal::read(&by, &messages)
             });
-        let failure = failure_of(d);
+        // Only a later import of this same grab supersedes the download failure.
+        // A torrent can be at 100% but still in error. Starting an import from its
+        // progress alone does not clear that error. Placement is stronger evidence.
+        let import = import_of(d);
+        let failure = failure_of(d).filter(|f| {
+            !import.is_some_and(|i| {
+                i.grab_act_id == Some(f.act_id)
+                    && i.updated_at >= f.failed_at
+                    && i.state != "cancelled"
+                    && (d.status.as_deref() != Some("failed")
+                        || crate::acquire::failed::IMPORT_DONE.contains(&i.state.as_str()))
+            })
+        });
         let attention = if let Some(f) = failure {
             Some(QueueAttention {
                 reason: f.reason(),
@@ -606,7 +618,7 @@ async fn queue_rows(
                 message: None,
             })
         } else {
-            import_of(d).and_then(import_attention)
+            import.and_then(import_attention)
         };
         let facts = HeldFacts::from_release(p);
         let season = p.season.map(i32::from);
@@ -691,7 +703,7 @@ async fn queue_rows(
                 manager: integration_name(state, d.owner.as_deref()),
                 stage: failure
                     .map(|_| "failed")
-                    .or_else(|| import_of(d).and_then(import_stage))
+                    .or_else(|| import.and_then(import_stage))
                     .unwrap_or_else(|| {
                         labels::queue_stage(
                             d.orphan,

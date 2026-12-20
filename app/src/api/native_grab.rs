@@ -26,6 +26,7 @@ use super::native_search::target;
 use super::processing::{SEND_WAIT, SYNC_OFF, titled};
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
+use crate::acquire::failed;
 use crate::acquire::grabs::{
     self, GRAB, Grab, KEPT_HOURS, LINK_GONE, LibraryRef, NEEDS_CATEGORY, NOT_OFFERED, ReleaseRef,
     TitleRef, VERDICT_MINUTES, scope_of,
@@ -482,6 +483,30 @@ pub(super) async fn take(
     let mut tx = s.journal.begin(&s.pool).await?;
     let act = match outbox.enqueue(&mut tx, new).await {
         Ok(Enqueued::New(act)) => {
+            // Failure recording and Allow again take this same journal lock. Recheck
+            // here so a search left open cannot send a newly refused release. Returning
+            // drops the whole transaction, including the send job. Replays stay replays.
+            if g.verdict == Verdict::Accepted.as_str() {
+                let release = &g.release;
+                let offered = failed::Offered {
+                    source: &release.source,
+                    indexer: release.indexer_id,
+                    key: &release.key,
+                    name: &release.name,
+                    protocol: Some(&release.protocol),
+                    info_hash: release.info_hash.as_deref(),
+                };
+                if failed::refusals(tx.conn(), &g.open_key())
+                    .await?
+                    .iter()
+                    .any(|f| f.matches(&offered))
+                {
+                    return Ok(Taken::Refused(conflict(
+                        "Search again",
+                        "Verdict out of date. Search again.",
+                    )));
+                }
+            }
             grabs::store::insert(tx.conn(), act.id, &g).await?;
             if let Some(intent) = intent {
                 grabs::store::serves(tx.conn(), act.id, intent).await?;

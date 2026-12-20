@@ -15,9 +15,10 @@
 //!   scope ([`refuse`]): in the interactive list and in the automatic search alike, as both search
 //!   through `api::native_search::discover`. Its first reason says where and when it failed
 //!   ([`Failure::reason`]). The owner may still grab it by confirming; a key cannot. The list is a
-//!   scope's (a movie and its cut, one episode), never a release's everywhere.
+//!   scope's (a movie and its cut, one episode), never a release's everywhere. Creating a grab
+//!   from an accepted offer rechecks the list inside the journal transaction.
 //! - **The hold.** A recorded failure no longer holds its scope (`grabs::store::named_of_scope`).
-//!   The download stays in its client; Activity shows it Failed with the reason.
+//!   Activity shows the failure until a later import of that grab takes over the row.
 //! - **The search again** (`api::failed_releases`): one automatic search of the scope a failure,
 //!   while the scope is wanted; [`SEARCHES_PER_DAY`] a scope in a day at most, then the failure
 //!   waits ([`SEARCH_CAPPED`]) and a press still searches.
@@ -51,7 +52,7 @@ pub const CODE: &str = "failed_download";
 pub const RECORDED: &str = "download_failed";
 pub const ALLOWED: &str = "failed_release_allowed";
 /// The states of an import that placed its download: placed, in the media server, imported.
-const IMPORT_DONE: [&str; 3] = ["placed", "in_server", "imported"];
+pub(crate) const IMPORT_DONE: [&str; 3] = ["placed", "in_server", "imported"];
 
 /// One recorded failure.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -128,7 +129,15 @@ impl Failure {
         if o.source == self.source && o.indexer == self.indexer_id && o.key == self.release_key {
             return true;
         }
-        if let (Some(a), Some(b)) = (o.info_hash, self.info_hash.as_deref()) {
+        // Older records of URL torrents have only the confirmed client ID.
+        let hash = self.info_hash.as_deref().or_else(|| {
+            let id = self.download_id.as_str();
+            (self.protocol == "torrent"
+                && id.len() == 40
+                && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(id)
+        });
+        if let (Some(a), Some(b)) = (o.info_hash, hash) {
             return a.eq_ignore_ascii_case(b);
         }
         o.protocol == Some(self.protocol.as_str()) && o.name.eq_ignore_ascii_case(&self.release)
@@ -188,7 +197,9 @@ pub async fn observe(
              download_id, release, protocol, client, client_name, message)
          SELECT g.act_id, a.open_key, g.library_id, g.kind, g.tmdb_id, g.title_id, g.title,
              g.season, g.episodes, g.edition, g.source, g.indexer_id, g.indexer, g.release_key,
-             g.info_hash, g.download_id, g.release, g.protocol, g.client,
+             coalesce(g.info_hash, CASE WHEN g.protocol = 'torrent'
+                 AND g.download_id ~ '^[0-9A-F]{{40}}$' THEN g.download_id END),
+             g.download_id, g.release, g.protocol, g.client,
              coalesce(nullif(a.request->>'client_name', ''), g.client), nullif(d.state, '')
          FROM native_grabs g
          JOIN acts a ON a.id = g.act_id
@@ -343,14 +354,17 @@ pub async fn refuse(
 // The store ---------------------------------------------------------------------------------------
 
 /// A scope's failures not allowed again, newest first.
-pub async fn refusals(pool: &PgPool, open_key: &str) -> Result<Vec<Failure>, sqlx::Error> {
+pub async fn refusals<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    open_key: &str,
+) -> Result<Vec<Failure>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM failed_releases
          WHERE open_key = $1 AND allowed_at IS NULL
          ORDER BY id DESC LIMIT 200"
     )))
     .bind(open_key)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await
 }
 
@@ -571,6 +585,24 @@ mod tests {
         )));
         // Without the offer's hash, its name of the same protocol.
         assert!(torrent.matches(&offered("rel-2", NAME, Some("torrent"), None)));
+    }
+
+    #[test]
+    fn only_a_torrent_uses_its_job_id_as_a_missing_hash() {
+        let renamed = offered("rel-2", "Renamed", Some("torrent"), Some(HASH));
+        let mut old = failure("torrent", None);
+        let same_name = offered("rel-2", NAME, Some("torrent"), Some(HASH));
+        assert!(old.matches(&same_name));
+        old.download_id = "Z".repeat(40);
+        assert!(old.matches(&same_name));
+        old.download_id = HASH.into();
+        assert!(old.matches(&renamed));
+        assert!(!old.matches(&offered("rel-2", NAME, Some("torrent"), Some(OTHER_HASH))));
+        old.info_hash = Some(OTHER_HASH.into());
+        assert!(!old.matches(&renamed));
+        let mut job = failure("usenet", None);
+        job.download_id = HASH.into();
+        assert!(!job.matches(&renamed));
     }
 
     #[test]
