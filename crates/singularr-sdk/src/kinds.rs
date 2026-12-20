@@ -1610,6 +1610,8 @@ pub trait RequestSite: Send + Sync {
     fn supports_ratings(&self) -> bool {
         false
     }
+    /// Mark each outbound ratings read with `CallKind::Ratings` so a provider
+    /// outage leaves the site's request and account reads available.
     async fn ratings(
         &self,
         _kind: TitleKind,

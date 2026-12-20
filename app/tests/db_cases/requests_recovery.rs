@@ -1702,6 +1702,74 @@ async fn a_read_with_no_answer_does_not_back_off_its_title() {
     t.drop_db().await;
 }
 
+#[tokio::test]
+async fn ratings_with_an_answer_keep_the_partial_result_and_the_pause() {
+    use singularr::requests::ratings;
+    let Some(t) = TestDb::new("ratings_partial_pause").await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO discover_items (list, position, kind, tmdb_id, title)
+         SELECT 'popular', n - 4201, 'movie', n, 'Movie ' || n FROM generate_series(4201, 4203) n",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let recorded = Recorded::new();
+    let path = "/ratingscombined";
+    recorded.answer_once(Method::Get, path, 200, r#"{"rt":{"criticsScore":91}}"#, &[]);
+    recorded.answer_once(Method::Get, path, 503, "{}", &[]);
+    recorded.answer_once(Method::Get, path, 429, "{}", &[("Retry-After", "60")]);
+    let site = seerr_site(&outbound(recorded.clone()));
+    let line = ratings::warm(&t.pool, site.as_ref()).await.unwrap();
+    assert!(
+        line.starts_with(
+            "1 with scores · 0 without scores · 1 waiting for the next read (Service error)"
+        ),
+        "{line}"
+    );
+    assert!(line.contains(" · Ratings reads paused until "), "{line}");
+    assert_eq!(recorded.urls_seen().len(), 3);
+    t.drop_db().await;
+}
+
+/// The last failed read opens a pause. The next refusal does not erase the failure.
+#[tokio::test]
+async fn ratings_with_no_answer_still_fail_when_the_next_read_is_paused() {
+    use singularr::requests::ratings;
+    let Some(t) = TestDb::new("ratings_failed_pause").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    recorded.answer(Method::Get, "/ratingscombined", 503, "{}");
+    let site = seerr_site(&outbound(recorded.clone()));
+    for tmdb in 4101..=4104 {
+        ratings::refresh(&t.pool, site.as_ref(), TitleKind::Movie, tmdb)
+            .await
+            .unwrap();
+    }
+    sqlx::raw_sql(
+        "INSERT INTO discover_items (list, position, kind, tmdb_id, title)
+         VALUES ('popular', 0, 'movie', 4105, 'Trial'), ('popular', 1, 'movie', 4106, 'Paused')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let failure = ratings::warm(&t.pool, site.as_ref())
+        .await
+        .expect_err("the only read sent failed")
+        .to_string();
+    assert!(failure.contains("Publisher ratings not read"), "{failure}");
+    assert!(failure.contains("Service error"), "{failure}");
+    assert!(
+        failure.contains(" · Ratings reads paused until "),
+        "{failure}"
+    );
+    assert!(failure.ends_with(" UTC"), "{failure}");
+    assert_eq!(recorded.urls_seen().len(), 5, "the last read was refused");
+    t.drop_db().await;
+}
+
 /// GitHub #151: ratings reads the site does not answer, past the limit of failures, pause the
 /// ratings reads alone. The request and account reads of the same site are still sent and
 /// answered, and the ratings job's line names the pause and when it ends.

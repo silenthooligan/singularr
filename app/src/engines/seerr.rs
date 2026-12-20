@@ -1065,6 +1065,11 @@ mod tests {
             Some("https://www.rottentomatoes.com/tv/example")
         );
         assert!(site.ratings(TitleKind::Movie, 41).await.unwrap().is_empty());
+        let calls = recorded.calls_sent();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].url.ends_with("/movie/42/ratingscombined"));
+        assert!(calls[1].url.ends_with("/tv/42/ratings"));
+        assert!(calls.iter().all(|call| call.kind == CallKind::Ratings));
         assert!(recorded.methods_seen().iter().all(|m| *m == Method::Get));
     }
 

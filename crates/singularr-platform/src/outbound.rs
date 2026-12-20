@@ -2093,6 +2093,68 @@ mod tests {
         assert_eq!(recorded.urls_seen().len(), 7);
     }
 
+    #[tokio::test]
+    async fn a_ratings_trial_excludes_only_ratings_and_can_fail_or_be_dropped() {
+        struct DelayedRatings(Arc<Recorded>);
+        #[async_trait]
+        impl Transport for DelayedRatings {
+            async fn send(&self, url: Url, req: &OutRequest) -> Result<OutResponse, String> {
+                if req.kind == CallKind::Ratings {
+                    tokio::task::yield_now().await;
+                }
+                self.0.send(url, req).await
+            }
+        }
+        let recorded = Recorded::new();
+        for _ in 0..6 {
+            recorded.answer_once(Method::Get, "/ratingscombined", 503, "", &[]);
+        }
+        recorded.answer(Method::Get, "/ratingscombined", 200, "{}");
+        recorded.answer(Method::Get, "/api/v1/request", 200, "{}");
+        let out = Outbound::with_transport(seerr(), Arc::new(DelayedRatings(recorded.clone())));
+        let guard = out.guard("seerr");
+        // End only an existing pause, without racing a short wall clock interval.
+        let expire = || {
+            let mut state = guard.state();
+            let until = state
+                .kind(CallKind::Ratings)
+                .open_until
+                .as_mut()
+                .expect("ratings paused");
+            *until = Instant::now();
+        };
+        for tmdb in 1..=5 {
+            assert_eq!(out.send(rating(tmdb)).await.unwrap().status, 503);
+        }
+        expire();
+        let mut trial = Box::pin(out.send(rating(6)));
+        assert!(futures::poll!(&mut trial).is_pending());
+        assert!(matches!(
+            out.send(rating(7)).await,
+            Err(OutboundError::CircuitOpen {
+                kind: CallKind::Ratings,
+                ..
+            })
+        ));
+        assert_eq!(out.send(request_page()).await.unwrap().status, 200);
+        assert_eq!(trial.await.unwrap().status, 503);
+        assert!(matches!(
+            out.send(rating(8)).await,
+            Err(OutboundError::CircuitOpen {
+                kind: CallKind::Ratings,
+                ..
+            })
+        ));
+        assert_eq!(out.send(request_page()).await.unwrap().status, 200);
+        expire();
+        let mut canceled = Box::pin(out.send(rating(9)));
+        assert!(futures::poll!(&mut canceled).is_pending());
+        drop(canceled);
+        assert_eq!(out.send(rating(10)).await.unwrap().status, 200);
+        assert!(guard.state().kind(CallKind::Ratings).open_until.is_none());
+        assert_eq!(recorded.calls_sent().len(), 9);
+    }
+
     /// The other way round: request reads that fail past the limit pause the site's calls, and
     /// the ratings reads go on.
     #[tokio::test]

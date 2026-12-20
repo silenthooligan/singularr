@@ -9,9 +9,9 @@
 //! stops when the site asks for a pause, when its ratings reads are paused, and after three reads
 //! in a row the site did not answer. Ratings reads keep a pause of their own on the way out
 //! (`CallKind::Ratings`): when they fail past its limit, the site's request and account reads go
-//! on. The batch fails its job only when no read of it was answered at all, with the cause. Its
-//! line counts every title that waits for its next read after a failed one, with each reason kept
-//! on them, and says until when the ratings reads are paused.
+//! on. If a batch has failures and no answers, the job fails with the cause even when the next
+//! read finds a pause. A pause alone fails no job. Both results include the end of a known
+//! pause. Successful batches count the titles waiting for another read and give the reasons.
 use super::store;
 use crate::catalog::model::TitleKind;
 use crate::core::error::{AppError, AppResult};
@@ -233,18 +233,21 @@ pub async fn warm(pool: &PgPool, site: &dyn RequestSite) -> AppResult<String> {
             }
         }
     }
-    if !answered && paused.is_none() && !failed.is_empty() {
-        return Err(AppError::Upstream(format!(
-            "Publisher ratings not read: {}",
-            reasons(&failed)
-        )));
-    }
-    let (_, waits) = waiting(pool, site).await?;
-    let mut line = format!("{scored} with scores · {empty} without scores · {waits}");
+    let outage = !answered && !failed.is_empty();
+    let mut line = if outage {
+        format!("Publisher ratings not read: {}", reasons(&failed))
+    } else {
+        let (_, waits) = waiting(pool, site).await?;
+        format!("{scored} with scores · {empty} without scores · {waits}")
+    };
     if let Some(until) = paused {
         line.push_str(&format!(" · {}", paused_until(until, Utc::now())));
     }
-    Ok(line)
+    if outage {
+        Err(AppError::Upstream(line))
+    } else {
+        Ok(line)
+    }
 }
 
 #[cfg(test)]

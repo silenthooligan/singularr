@@ -5,6 +5,10 @@ change settings or behavior.
 
 ## Unreleased
 
+### Connector SDK
+
+- `OutRequest` and `OutboundError::CircuitOpen` now include a `kind` field. Update struct literals and exhaustive patterns. Use `CallKind::Ratings` for publisher ratings and `CallKind::Other` for other calls. The request constructors default to `Other`.
+
 ## 0.3.0 (beta)
 
 **Before upgrading**, back up PostgreSQL, keep the connection key separately and take the updated Compose file. This version adds database migrations and a volume for backups. To roll back after migrating, restore your pre-upgrade database. See [Back up and restore](docs/backup.md).
