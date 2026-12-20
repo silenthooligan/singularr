@@ -171,17 +171,33 @@ pub async fn row(conn: &mut PgConnection, id: i64) -> Result<Option<NativeRow>, 
         .await
 }
 
+/// Bound a pass to the requests known at its start so that new arrivals
+/// cannot keep its searches from running.
+pub async fn open_end(pool: &PgPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT coalesce(max(intent_id), 0) FROM native_requests")
+        .fetch_one(pool)
+        .await
+}
+
 /// The requests still on their way: approved, downloading, importing or failed, oldest first.
 /// One whose search is asked for and not taken yet is left out: its search says first what
 /// became of it.
-pub async fn open(pool: &PgPool, limit: i64) -> Result<Vec<NativeRow>, sqlx::Error> {
+pub async fn open(
+    pool: &PgPool,
+    after: i64,
+    through: i64,
+    limit: i64,
+) -> Result<Vec<NativeRow>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{ROW} WHERE n.state NOT IN ('available', 'declined')
            AND (n.search_asked_at IS NULL
                 OR (n.searched_at IS NOT NULL AND n.searched_at >= n.search_asked_at))
+           AND n.intent_id > $2 AND n.intent_id <= $3
          ORDER BY n.intent_id LIMIT $1"
     )))
     .bind(limit)
+    .bind(after)
+    .bind(through)
     .fetch_all(pool)
     .await
 }
@@ -240,29 +256,6 @@ pub async fn ask_again(
 /// One intent, as the owner's list reads it.
 pub async fn intent(pool: &PgPool, id: i64) -> Result<Option<RequestIntent>, sqlx::Error> {
     store::intent(pool, id).await
-}
-
-/// The newest import of a request's scope that failed, was refused or cancelled, or waits for a
-/// match: the one its Retry examines again.
-pub async fn failed_import(pool: &PgPool, row: &NativeRow) -> Result<Option<i64>, sqlx::Error> {
-    let Some(library) = row.library_id.as_deref() else {
-        return Ok(None);
-    };
-    sqlx::query_scalar(
-        "SELECT n.id FROM native_imports n
-         WHERE n.library_id = $1 AND n.kind = $2 AND n.tmdb_id = $3
-           AND n.state IN ('failed', 'refused', 'cancelled', 'unmatched')
-           AND (cardinality($4::integer[]) = 0 OR n.season = ANY ($4))
-           AND ($5::integer IS NULL OR $5 = ANY (n.episodes))
-         ORDER BY n.id DESC LIMIT 1",
-    )
-    .bind(library)
-    .bind(&row.kind)
-    .bind(row.tmdb_id)
-    .bind(&row.seasons)
-    .bind(row.episode)
-    .fetch_optional(pool)
-    .await
 }
 
 /// A request's Native state and reason (`native_request_states`): none when it is not Native.
@@ -511,13 +504,13 @@ pub async fn approve_in(
     if let Some(refusal) = unlisted(&intent, record) {
         return Ok(Decision::Refused(refusal));
     }
+    // Archive also takes inventory before the library row.
+    catalog::lock_inventory(tx.conn()).await?;
     let Some(library) = library_of(tx.conn(), &intent.kind).await? else {
         return Ok(Decision::Refused(Refusal::NoLibrary));
     };
     let (seasons, episode) = scope_of(&intent);
     let mut events: Vec<NewEvent> = Vec::new();
-    // A media server's pass waits: it cannot remove the title between its choice and its row.
-    catalog::lock_inventory(tx.conn()).await?;
     let ids = catalog::titles_by_tmdb(tx.conn(), &intent.kind, intent.tmdb_id).await?;
     let mut title_id = (ids.len() == 1).then(|| ids[0]);
     if ids.is_empty() {
@@ -770,6 +763,13 @@ pub async fn ask_search_in(
     Ok(Decision::Made(Box::new(made)))
 }
 
+/// The import that failed for a particular movie or episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryImport {
+    pub id: i64,
+    pub episode: Option<(i32, i32)>,
+}
+
 /// What the library and its media server show of one part of a request: the movie, or one
 /// episode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -780,15 +780,15 @@ pub enum Part {
     Importing(Option<String>),
     /// Its grab is on its way.
     Downloading,
-    /// Its grab or its import failed, with why.
-    Failed(String),
+    /// Its grab or import failed. Only this request's retryable import has an id.
+    Failed(String, Option<RetryImport>),
     /// Nothing of it yet.
     Waiting,
 }
 
 /// What `part` reads: listed, the newest grab's act state and error, its import's state, why it
 /// closed and what it waits for, and whether a failure of either came after the request's last
-/// search.
+/// search. Last is the import id, only for the request that owns both rows.
 type PartRow = (
     bool,
     Option<String>,
@@ -797,6 +797,7 @@ type PartRow = (
     Option<String>,
     Option<String>,
     bool,
+    Option<i64>,
 );
 
 /// One part of a request as it stands: listed by the media server; else what the newest grab of
@@ -807,8 +808,8 @@ type PartRow = (
 /// (`native_fulfillments`, written when its import closed `imported` on Plex's read-back of the
 /// placed file, import part 3) for a part Singularr imported; or a file of it in the Native
 /// library's Plex section as the server's pass read it, for a title Plex already held (#66).
-pub async fn part(
-    pool: &PgPool,
+pub async fn part<'e>(
+    pool: impl sqlx::PgExecutor<'e>,
     library: &str,
     kind: &str,
     tmdb: i64,
@@ -830,9 +831,11 @@ pub async fn part(
                                                 ELSE 's' || $4::integer || 'e' || $5::integer END),
                 a.state, a.error, n.state, n.closed_why, n.wait_reason,
                 coalesce($6::timestamptz IS NOT NULL
-                         AND coalesce(n.closed_at, a.settled_at, a.updated_at) >= $6, false)
+                         AND coalesce(n.closed_at, a.settled_at, a.updated_at) >= $6, false),
+                CASE WHEN g.intent_id = $7 AND n.intent_id = $7 AND n.state IN ('failed', 'refused')
+                     THEN n.id END
          FROM (SELECT 1) one
-         LEFT JOIN LATERAL (SELECT g.act_id FROM native_grabs g
+         LEFT JOIN LATERAL (SELECT g.act_id, g.intent_id FROM native_grabs g
                             WHERE g.library_id = $1 AND g.kind = $2 AND g.tmdb_id = $3
                               AND ($4::integer IS NULL
                                    OR (g.season = $4 AND $5::integer = ANY (g.episodes)))
@@ -849,26 +852,81 @@ pub async fn part(
     .bind(intent)
     .fetch_one(pool)
     .await?;
-    let (listed, act_state, act_error, import_state, closed_why, wait_reason, recent) = row;
+    let (listed, act_state, act_error, import_state, closed_why, wait_reason, recent, retry) = row;
     if listed {
         return Ok(Part::Listed);
     }
     if let Some(state) = import_state {
         return Ok(match state.as_str() {
-            "failed" | "refused" | "cancelled" if recent => {
-                Part::Failed(closed_why.unwrap_or_else(|| "The import failed.".to_string()))
-            }
+            "failed" | "refused" | "cancelled" if recent => Part::Failed(
+                closed_why.unwrap_or_else(|| "The import failed.".to_string()),
+                retry.map(|id| RetryImport { id, episode }),
+            ),
             "failed" | "refused" | "cancelled" => Part::Waiting,
             _ => Part::Importing(wait_reason),
         });
     }
     Ok(match act_state.as_deref() {
         None => Part::Waiting,
-        Some("failed" | "cancelled") if recent => {
-            Part::Failed(act_error.unwrap_or_else(|| "The grab failed.".to_string()))
-        }
+        Some("failed" | "cancelled") if recent => Part::Failed(
+            act_error.unwrap_or_else(|| "The grab failed.".to_string()),
+            None,
+        ),
         Some("failed" | "cancelled") => Part::Waiting,
         Some(_) => Part::Downloading,
+    })
+}
+
+/// Serialize both Retry paths with Search again and reject a stale failure.
+pub async fn lock_failed(conn: &mut PgConnection, before: &NativeRow) -> Result<bool, sqlx::Error> {
+    let current = sqlx::query_scalar::<_, i64>(
+        "SELECT intent_id FROM native_requests
+         WHERE intent_id = $1 AND state = 'failed' AND library_id = $2
+           AND searched_at IS NOT DISTINCT FROM $3
+           AND search_asked_at IS NOT DISTINCT FROM $4
+         FOR UPDATE",
+    )
+    .bind(before.intent_id)
+    .bind(before.library_id.as_deref())
+    .bind(before.searched_at)
+    .bind(before.search_asked_at)
+    .fetch_optional(conn)
+    .await?;
+    Ok(current.is_some())
+}
+
+/// The import row is already locked. A search or a later grab might have
+/// superseded the failure while Retry waited. Serialize the decision with
+/// Search again, then read the same episode on this connection.
+pub async fn still_failed(
+    conn: &mut PgConnection,
+    before: &NativeRow,
+    target: RetryImport,
+) -> Result<bool, sqlx::Error> {
+    let Some(library) = before.library_id.as_deref() else {
+        return Ok(false);
+    };
+    if !lock_failed(conn, before).await? {
+        return Ok(false);
+    }
+    let latest = part(
+        conn,
+        library,
+        &before.kind,
+        before.tmdb_id,
+        target.episode,
+        before.searched_at,
+        before.intent_id,
+    )
+    .await?;
+    Ok(matches!(latest, Part::Failed(_, Some(now)) if now == target))
+}
+
+/// The exact failure the request shows, with the import it can retry, if any.
+pub fn failure(parts: &[Part]) -> Option<(&str, Option<RetryImport>)> {
+    parts.iter().find_map(|p| match p {
+        Part::Failed(why, import) => Some((why.as_str(), *import)),
+        _ => None,
     })
 }
 
@@ -880,7 +938,7 @@ pub fn reading(stored: (&str, Option<&str>), parts: &[Part]) -> (String, Option<
     if !parts.is_empty() && parts.iter().all(|p| *p == Part::Listed) {
         return ("available".into(), None);
     }
-    if let Some(Part::Failed(why)) = parts.iter().find(|p| matches!(p, Part::Failed(_))) {
+    if let Some((why, _)) = failure(parts) {
         return ("failed".into(), clean_reason(why));
     }
     if let Some(Part::Importing(why)) = parts.iter().find(|p| matches!(p, Part::Importing(_))) {
@@ -1023,6 +1081,29 @@ mod tests {
     }
 
     #[test]
+    fn retry_follows_the_failure_shown_for_a_season_with_two_failed_imports() {
+        let first = RetryImport {
+            id: 32,
+            episode: Some((1, 2)),
+        };
+        let second = RetryImport {
+            id: 41,
+            episode: Some((1, 3)),
+        };
+        let mut parts = [
+            Part::Listed,
+            Part::Failed("Missing file".into(), Some(first)),
+            Part::Failed("No space".into(), Some(second)),
+        ];
+        for (message, target) in [("Missing file", first), ("No space", second)] {
+            let (_, why) = reading(("approved", None), &parts);
+            assert_eq!(why.as_deref(), Some(message));
+            assert_eq!(failure(&parts), Some((message, Some(target))));
+            parts[1] = Part::Importing(None);
+        }
+    }
+
+    #[test]
     fn a_request_reads_available_only_once_every_part_is_listed() {
         let stored = ("approved", None);
         assert_eq!(
@@ -1040,7 +1121,7 @@ mod tests {
         assert_eq!(
             reading(
                 stored,
-                &[Part::Importing(None), Part::Failed("No space".into())]
+                &[Part::Importing(None), Part::Failed("No space".into(), None)]
             ),
             ("failed".to_string(), Some("No space".to_string()))
         );

@@ -197,6 +197,24 @@ async fn owner_reads(app: &axum::Router, id: i64) -> (Option<String>, Option<Str
     )
 }
 
+/// The list keeps the status, with no copy of the reason in its outcome.
+async fn reader_sees_status(app: &axum::Router, reader: &str, id: i64, expected: &str, why: &str) {
+    for suffix in ["", "?scope=native"] {
+        let path = format!("/api/v1/requests/intents{suffix}");
+        let (status, _, list) = call(app, "GET", &path, &[("authorization", reader)], None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let item = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap();
+        assert_eq!(item["nativeState"], expected);
+        assert!(item["nativeReason"].is_null());
+        assert!(!item.to_string().contains(why));
+    }
+}
+
 /// The journal's events of a kind, oldest first, by their body.
 async fn bodies(pool: &PgPool, kind: &str) -> Vec<Value> {
     sqlx::query_scalar("SELECT body FROM events WHERE kind = $1 ORDER BY id")
@@ -511,6 +529,8 @@ async fn a_declined_request_s_reason_reaches_both_sides() {
         portal.reads(&token, id).await,
         ("declined".to_string(), Some(why.to_string()), true)
     );
+    let (reader, _) = super::granted(&fx.st, "Request reader", Vec::new()).await;
+    reader_sees_status(&fx.app, &reader, id, "declined", why).await;
     let (status, _) = act(&fx.app, id, "approve", None).await;
     assert_eq!(status, StatusCode::CONFLICT);
     let moves = bodies(pool, "request_status_changed").await;
@@ -535,6 +555,14 @@ async fn a_declined_request_s_reason_reaches_both_sides() {
     assert_eq!(owner.as_deref(), Some("declined"));
     assert!(reason.is_some());
     let (viewer, seen, native) = portal.reads(&token, limited).await;
+    reader_sees_status(
+        &fx.app,
+        &reader,
+        limited,
+        "declined",
+        reason.as_deref().unwrap(),
+    )
+    .await;
     assert_eq!((viewer.as_str(), seen, native), ("declined", reason, true));
     portal.close(fx.t).await;
 }
@@ -1204,5 +1232,372 @@ async fn a_trimmed_request_reads_its_approved_seasons_and_why_on_both_sides() {
         (mine.status.as_str(), mine.seasons, mine.gate_reason),
         ("available", vec![1, 2], Some(why))
     );
+    portal.close(fx.t).await;
+}
+
+/// A retry never reopens a different viewer's import, or one the owner canceled.
+#[tokio::test]
+async fn retry_leaves_another_request_and_a_canceled_import_alone() {
+    let Some(fx) = monitoring::setup("native_requests_scoped_retry").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let first = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let second = portal.viewer(pool, 5002, "Second Viewer", false).await;
+    let a = portal.ask(&fx.st, &first, "movie", 605, &[], None).await;
+    let b = portal.ask(&fx.st, &second, "movie", 605, &[], None).await;
+    approve(&fx.app, a).await;
+    approve(&fx.app, b).await;
+    sqlx::query(
+        "UPDATE native_requests SET state = 'failed', search_asked_at = NULL, searched_at = now()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let grab = grabbed_and_imported(pool, 605, b, "placed").await;
+    for (id, state) in [(a, "failed"), (b, "cancelled")] {
+        sqlx::query(
+            "UPDATE native_imports SET state = $2, closed_at = now() WHERE grab_act_id = $1",
+        )
+        .bind(grab)
+        .bind(state)
+        .execute(pool)
+        .await
+        .unwrap();
+        let (status, answer) = act(&fx.app, id, "retry", None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let kept: String =
+            sqlx::query_scalar("SELECT state FROM native_imports WHERE grab_act_id = $1")
+                .bind(grab)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(kept, state);
+        let asked: bool = sqlx::query_scalar(
+            "SELECT search_asked_at IS NOT NULL FROM native_requests WHERE intent_id = $1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(asked);
+    }
+    portal.close(fx.t).await;
+}
+
+/// Older requests that never settle must not keep the next page from being read.
+#[tokio::test]
+async fn an_import_after_five_hundred_open_requests_is_seen() {
+    let Some(fx) = monitoring::setup("native_requests_after_page").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+    // Seed one full page of older approvals before the real request.
+    sqlx::raw_sql("BEGIN;
+        SET LOCAL session_replication_role = replica;
+        INSERT INTO request_intents (plex_account_id, display_name, kind, tmdb_id, seasons, state, created_at)
+          SELECT 5001, 'First Viewer', 'movie', 2000 + n, '{}', 'shadow', now() - interval '2 hours' FROM generate_series(1,500) n;
+        INSERT INTO native_requests (intent_id, library_id, state, decided_by)
+          SELECT id, 'films', 'approved', 'requests:auto' FROM request_intents WHERE tmdb_id BETWEEN 2001 AND 2500;
+        COMMIT;").execute(pool).await.unwrap();
+    let id = portal.ask(&fx.st, &token, "movie", 605, &[], None).await;
+    approve(&fx.app, id).await;
+    sqlx::query("UPDATE native_requests SET search_asked_at = NULL, searched_at = now() WHERE intent_id = $1")
+        .bind(id).execute(pool).await.unwrap();
+    grabbed_and_imported(pool, 605, id, "placed").await;
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &token, id).await, "importing");
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn a_native_intake_failure_is_private_on_both_request_lists() {
+    let Some(fx) = monitoring::setup("native_requests_intake_reason").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "movie", 606, &[], None).await;
+    let why = "This request could not be read";
+    sqlx::query("UPDATE request_intents SET state = 'failed', outcome = $2 WHERE id = $1")
+        .bind(id)
+        .bind(json!({"error": why}))
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        owner_reads(&fx.app, id).await,
+        (Some("failed".to_string()), Some(why.to_string()))
+    );
+    // The intent exists, but no decision started work that can be retried.
+    let (status, answer) = act(&fx.app, id, "retry", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(
+        act(&fx.app, id + 100, "retry", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        owner_reads(&fx.app, id).await,
+        (Some("failed".to_string()), Some(why.to_string()))
+    );
+    // A raw intake error is private to the owner, unlike a decline.
+    assert_eq!(portal.reads(&token, id).await.1, None);
+    let (reader, _) = super::granted(&fx.st, "Request reader", Vec::new()).await;
+    reader_sees_status(&fx.app, &reader, id, "failed", why).await;
+
+    // An intake failure has no decision row. After the last library
+    // is archived, only the full intents list still contains it.
+    sqlx::query(
+        "UPDATE defined_libraries SET archived = true, revision = revision + 1
+                 WHERE definition ->> 'kind' = 'movie' AND NOT archived",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let (status, _, page) = call(
+        &fx.app,
+        "GET",
+        "/api/v1/requests/intents",
+        &[("authorization", &reader)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let item = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id)
+        .unwrap();
+    assert!(item["nativeState"].is_null());
+    assert_eq!(item["state"], "failed");
+    assert!(!item.to_string().contains(why));
+    let (_, _, owner) = call(&fx.app, "GET", "/api/v1/requests/intents", &OWNER, None).await;
+    let item = owner["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id)
+        .unwrap();
+    assert_eq!(item["outcome"]["error"], why);
+    portal.close(fx.t).await;
+}
+
+async fn wait_for_retry(pool: &PgPool, blocker: i32) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database()
+                    AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Retry did not reach the locked row");
+}
+
+/// Another Retry can arrive after the import reopened but before the request settled.
+#[tokio::test]
+async fn retry_cannot_search_over_an_active_import() {
+    let Some(fx) = monitoring::setup("native_requests_retry_active").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "movie", 605, &[], None).await;
+    approve(&fx.app, id).await;
+    grabbed_and_imported(pool, 605, id, "found").await;
+    sqlx::query(
+        "UPDATE native_requests SET state = 'failed', search_asked_at = NULL,
+                searched_at = now() WHERE intent_id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (status, answer) = act(&fx.app, id, "retry", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT state = 'failed' AND search_asked_at IS NULL FROM native_requests WHERE intent_id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(unchanged);
+    portal.close(fx.t).await;
+}
+
+/// Even without an import to reopen, Retry must still refer to the same failed search.
+#[tokio::test]
+async fn retry_cannot_supersede_a_later_search() {
+    let Some(fx) = monitoring::setup("native_requests_retry_later_search").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "movie", 605, &[], None).await;
+    approve(&fx.app, id).await;
+    sqlx::query(
+        "UPDATE native_requests SET state = 'failed', search_asked_at = NULL,
+                searched_at = now() WHERE intent_id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar(
+        "UPDATE native_requests SET searched_at = searched_at + interval '1 second'
+         WHERE intent_id = $1 RETURNING pg_backend_pid()",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let release = async {
+        wait_for_retry(pool, blocker).await;
+        tx.commit().await.unwrap();
+    };
+    let ((status, answer), ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(act(&fx.app, id, "retry", None), release)
+    })
+    .await
+    .expect("Retry must finish after the request is unlocked");
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(act(&fx.app, id, "search", None).await.0, StatusCode::OK);
+    assert_eq!(
+        act(&fx.app, id, "retry", None).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(act(&fx.app, id, "search", None).await.0, StatusCode::OK);
+    portal.close(fx.t).await;
+}
+
+/// A user can request another search while Retry waits on the import row.
+/// A later grab can supersede the one Retry read, too.
+#[tokio::test]
+async fn retry_checks_the_latest_grab_and_search_after_locking_the_import() {
+    let Some(fx) = monitoring::setup("native_requests_stale_retry").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "movie", 605, &[], None).await;
+    approve(&fx.app, id).await;
+    let grab = grabbed_and_imported(pool, 605, id, "found").await;
+    for search in [true, false] {
+        sqlx::query(
+            "UPDATE native_requests SET state = 'failed', search_asked_at = NULL,
+                    searched_at = now() WHERE intent_id = $1",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE native_imports SET state = 'failed', closed_at = now()
+                    WHERE grab_act_id = $1",
+        )
+        .bind(grab)
+        .execute(pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM native_imports WHERE grab_act_id = $1 FOR UPDATE",
+        )
+        .bind(grab)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let supersede = async {
+            wait_for_retry(pool, blocker).await;
+            if search {
+                // A second writer has its own journal. Commit the state that
+                // Search again writes before releasing the import.
+                sqlx::query(
+                    "UPDATE native_requests SET state = 'approved', reason = NULL,
+                            search_asked_at = now(), changed_at = now() WHERE intent_id = $1",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            } else {
+                sqlx::query("WITH newer AS (
+                    INSERT INTO acts (integration, action, idempotency_key, request_hash, request, state, actor, kind)
+                    VALUES ('qbittorrent','grab','later-grab','h','{}','confirmed','user:requests','client') RETURNING id)
+                    INSERT INTO native_grabs (act_id, library_id, library_revision, library_name, kind, tmdb_id, title, profile, source, indexer_id, indexer, release_key, release, protocol, client, mark, searched_at, verdict, intent_id)
+                    SELECT newer.id, g.library_id, g.library_revision, g.library_name, g.kind, g.tmdb_id, g.title, g.profile, g.source, g.indexer_id, g.indexer, 'later', g.release, g.protocol, g.client, g.mark, now(), g.verdict, g.intent_id
+                    FROM newer, native_grabs g WHERE g.act_id = $1")
+                    .bind(grab).execute(pool).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+        };
+        let ((status, answer), ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(act(&fx.app, id, "retry", None), supersede)
+        })
+        .await
+        .expect("Retry must finish after the import is unlocked");
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM native_imports WHERE grab_act_id = $1")
+                .bind(grab)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "failed");
+    }
+    portal.close(fx.t).await;
+}
+
+/// Missing metadata is not proof that there is no failed import.
+#[tokio::test]
+async fn retry_keeps_the_failure_while_the_season_is_unavailable() {
+    let Some(fx) = monitoring::setup("native_requests_held_retry").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    title(pool, "show", 1396, Some(81189), "Breaking Bad").await;
+    let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "show", 1396, &[1], None).await;
+    approve(&fx.app, id).await;
+    sqlx::query(
+        "UPDATE native_requests SET state = 'failed', reason = 'Import failed',
+                search_asked_at = NULL, searched_at = now() WHERE intent_id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    fx.recorded
+        .answer(Method::Get, &format!("{TMDB}/tv/1396/season/1"), 503, "{}");
+    let (status, answer) = act(&fx.app, id, "retry", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    let row: (String, Option<String>, bool) = sqlx::query_as(
+        "SELECT state, reason, search_asked_at IS NULL FROM native_requests WHERE intent_id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(row, ("failed".into(), Some("Import failed".into()), true));
     portal.close(fx.t).await;
 }

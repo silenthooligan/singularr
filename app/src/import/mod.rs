@@ -1351,10 +1351,53 @@ pub async fn retry(
     owner: bool,
     places: bool,
 ) -> Result<Asked, sqlx::Error> {
+    retry_scoped(pool, journal, id, actor, owner, places, None).await
+}
+
+/// A request can retry only its own failed import. A canceled import can
+/// still be reopened from the owner's import controls.
+pub(crate) async fn retry_request(
+    pool: &PgPool,
+    journal: &Journal,
+    import: crate::requests::native::RetryImport,
+    actor: &str,
+    request: &crate::requests::native::NativeRow,
+) -> Result<Asked, sqlx::Error> {
+    retry_scoped(
+        pool,
+        journal,
+        import.id,
+        actor,
+        false,
+        true,
+        Some((request, import)),
+    )
+    .await
+}
+
+async fn retry_scoped(
+    pool: &PgPool,
+    journal: &Journal,
+    id: i64,
+    actor: &str,
+    owner: bool,
+    places: bool,
+    request: Option<(
+        &crate::requests::native::NativeRow,
+        crate::requests::native::RetryImport,
+    )>,
+) -> Result<Asked, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
     let Some(row) = store::lock(tx.conn(), id).await? else {
         return Ok(Asked::Missing);
     };
+    if let Some((before, target)) = request
+        && (row.intent_id != Some(before.intent_id)
+            || !matches!(row.state.as_str(), "failed" | "refused")
+            || !crate::requests::native::still_failed(tx.conn(), before, target).await?)
+    {
+        return Ok(Asked::Refused("The request's import has changed."));
+    }
     if row.state == "imported" {
         return Ok(Asked::Refused("Import closed"));
     }

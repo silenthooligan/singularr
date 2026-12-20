@@ -60,9 +60,9 @@ const ACTOR: &str = "requests:fulfillment";
 /// How often the fulfillment runs when nothing wakes it.
 const EVERY: Duration = Duration::from_secs(15);
 
-/// The open requests one pass reads, the searches it starts (as many runs as the fulfillment
+/// The open requests one page reads, the searches a pass starts (as many runs as the fulfillment
 /// may have going on), and the automatic approvals it makes.
-const OPEN_PER_PASS: i64 = 500;
+const OPEN_PER_PAGE: i64 = 500;
 const SEARCHES_PER_PASS: i64 = 10;
 const AUTO_PER_PASS: i64 = 50;
 
@@ -87,30 +87,18 @@ pub struct Passed {
     pub searches: Vec<JoinHandle<()>>,
 }
 
-/// The parts of a request as they stand since its last search was taken: its movie, its
-/// episode, or each aired episode of its seasons. `None` when a season's record cannot be read
-/// now: the request waits for the next pass.
-async fn parts(s: &AppState, row: &NativeRow) -> AppResult<Option<Vec<Part>>> {
-    let Some(library) = row.library_id.as_deref() else {
-        return Ok(Some(Vec::new()));
-    };
-    let since = row.searched_at;
-    let mut out = Vec::new();
-    if row.kind != "show" {
-        out.push(
-            native::part(
-                &s.pool,
-                library,
-                &row.kind,
-                row.tmdb_id,
-                None,
-                since,
-                row.intent_id,
-            )
-            .await?,
-        );
-        return Ok(Some(out));
+/// A movie has one part without an episode. Resolve season records before
+/// opening a transaction, including when Retry has to check the parts again.
+type Episode = Option<(i32, i32)>;
+
+async fn scopes(s: &AppState, row: &NativeRow) -> Option<Vec<Episode>> {
+    if row.library_id.is_none() {
+        return Some(Vec::new());
     }
+    if row.kind != "show" {
+        return Some(vec![None]);
+    }
+    let mut out = Vec::new();
     let records = s.metadata.records(&s.pool);
     let now = Utc::now();
     for season in &row.seasons {
@@ -126,26 +114,47 @@ async fn parts(s: &AppState, row: &NativeRow) -> AppResult<Option<Vec<Part>>> {
                 Err(e) => {
                     tracing::warn!(request = row.intent_id, error = %e,
                         "a requested season's record could not be read: the request waits");
-                    return Ok(None);
+                    return None;
                 }
             },
         };
-        for number in numbers {
+        out.extend(numbers.into_iter().map(|number| Some((*season, number))));
+    }
+    Some(out)
+}
+
+async fn read_parts(
+    conn: &mut sqlx::PgConnection,
+    row: &NativeRow,
+    scopes: &[Episode],
+) -> Result<Vec<Part>, sqlx::Error> {
+    let mut out = Vec::with_capacity(scopes.len());
+    if let Some(library) = row.library_id.as_deref() {
+        for episode in scopes {
             out.push(
                 native::part(
-                    &s.pool,
+                    &mut *conn,
                     library,
-                    "show",
+                    &row.kind,
                     row.tmdb_id,
-                    Some((*season, number)),
-                    since,
+                    *episode,
+                    row.searched_at,
                     row.intent_id,
                 )
                 .await?,
             );
         }
     }
-    Ok(Some(out))
+    Ok(out)
+}
+
+/// A missing season record leaves the request for the next pass.
+async fn parts(s: &AppState, row: &NativeRow) -> AppResult<Option<Vec<Part>>> {
+    let Some(scopes) = scopes(s, row).await else {
+        return Ok(None);
+    };
+    let mut conn = s.pool.acquire().await?;
+    Ok(Some(read_parts(&mut conn, row, &scopes).await?))
 }
 
 /// Read one request's state from its parts and write it when it moved. Returns whether it moved.
@@ -164,9 +173,16 @@ pub async fn pass(s: &AppState) -> AppResult<Passed> {
         moved: approve_automatic(s).await?,
         ..Passed::default()
     };
-    for row in native::open(&s.pool, OPEN_PER_PASS).await? {
-        if settle_one(s, &row).await? {
-            passed.moved += 1;
+    let through = native::open_end(&s.pool).await?;
+    let mut after = 0;
+    while after < through {
+        let rows = native::open(&s.pool, after, through, OPEN_PER_PAGE).await?;
+        let Some(last) = rows.last() else { break };
+        after = last.intent_id;
+        for row in rows {
+            if settle_one(s, &row).await? {
+                passed.moved += 1;
+            }
         }
     }
     for row in native::take_due(&s.pool, SEARCHES_PER_PASS, SEARCH_STALE).await? {
@@ -562,14 +578,36 @@ async fn retry(
 ) -> AppResult<Response> {
     let row = {
         let mut conn = s.pool.acquire().await?;
-        native::row(&mut conn, id).await?
+        let Some(row) = native::row(&mut conn, id).await? else {
+            // Intake can fail before a decision starts any work.
+            if native::state_of(&mut conn, id).await?.is_some() {
+                return Ok(conflict_of(
+                    "Not retried",
+                    "This request has no search or import to retry.",
+                ));
+            }
+            return Err(AppError::not_found("This request was not found."));
+        };
+        row
     };
-    let Some(row) = row.filter(|r| r.state == "failed") else {
-        return search_again(State(s), Extension(caller), ApiPath(id)).await;
+    let changed = || conflict_of("Not retried", "This request has changed. Check its status.");
+    if row.state != "failed" {
+        return Ok(changed());
+    }
+    let Some(scopes) = scopes(&s, &row).await else {
+        return Ok(conflict_of(
+            "Not retried",
+            "The season could not be read. Try again.",
+        ));
     };
-    if let Some(import) = native::failed_import(&s.pool, &row).await? {
+    let current = {
+        let mut conn = s.pool.acquire().await?;
+        read_parts(&mut conn, &row, &scopes).await?
+    };
+    if let Some((_, Some(import))) = native::failure(&current) {
         let actor = caller.actor();
-        return match crate::import::retry(&s.pool, &s.journal, import, &actor, true, true).await? {
+        return match crate::import::retry_request(&s.pool, &s.journal, import, &actor, &row).await?
+        {
             crate::import::Asked::Done(_) => {
                 settle_one(&s, &row).await?;
                 view(&s, id).await
@@ -580,7 +618,24 @@ async fn retry(
             }
         };
     }
-    search_again(State(s), Extension(caller), ApiPath(id)).await
+    // A previous Retry may already have reopened the import while the
+    // request still reads Failed. Only Search again can override active work.
+    if current
+        .iter()
+        .any(|p| matches!(p, Part::Downloading | Part::Importing(_)))
+        || (!current.is_empty() && current.iter().all(|p| *p == Part::Listed))
+    {
+        return Ok(changed());
+    }
+    let mut tx = s.journal.begin(&s.pool).await?;
+    if !native::lock_failed(tx.conn(), &row).await?
+        || read_parts(tx.conn(), &row, &scopes).await? != current
+    {
+        return Ok(changed());
+    }
+    let d = native::ask_search_in(&mut tx, id, &caller.actor()).await?;
+    tx.commit().await?;
+    decided(&s, id, d).await
 }
 
 pub fn router() -> Router<AppState> {

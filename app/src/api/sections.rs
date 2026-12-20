@@ -40,18 +40,45 @@ type ApiResult<T> = Result<Json<T>, AppError>;
     responses((status = 200, body = Page<RequestIntent>), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn request_intents(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<IntentQuery>,
 ) -> ApiResult<Page<RequestIntent>> {
-    Ok(Json(
-        crate::requests::intents::list_scoped(
-            &state.pool,
-            q.state.as_deref(),
-            q.scope.as_deref(),
-            q.page,
-            q.per_page,
-        )
-        .await?,
-    ))
+    let mut page = crate::requests::intents::list_scoped(
+        &state.pool,
+        q.state.as_deref(),
+        q.scope.as_deref(),
+        q.page,
+        q.per_page,
+    )
+    .await?;
+    // The viewer reads their own reason in the portal. Only the owner
+    // needs those reasons on the workspace list.
+    if caller.owner_only("Reading request reasons").is_err() {
+        for item in &mut page.items {
+            // A portal request without a decision row can lose its
+            // Native status when the last matching library is archived.
+            if item.native_state.is_none() && item.seerr_user_id.is_some() {
+                continue;
+            }
+            item.native_reason = None;
+            // Rule decisions and intake failures also supply the reason
+            // through the stored outcome. Redact the response copy only.
+            if let Some(outcome) = item
+                .outcome
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                outcome.remove("error");
+                if let Some(gate) = outcome
+                    .get_mut("gate")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    gate.remove("reason");
+                }
+            }
+        }
+    }
+    Ok(Json(page))
 }
 
 /// One request, with the other requests for the same title on either site.

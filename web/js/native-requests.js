@@ -29,6 +29,7 @@
     const episode = i.kind === 'show' && seasons.length === 1 && positive(i.episode_number) ? i.episode_number : null;
     return {
       id: 'native-' + i.id, nativeId: i.id, kind: i.kind,
+      intakeFailed: i.nativeState === 'failed' && i.state === 'failed' && !Array.isArray(i.nativeSeasons),
       title: { id: i.kind + '-' + i.tmdb_id, kind: i.kind, title: i.title || (i.kind === 'show' ? 'Show ' : 'Movie ') + i.tmdb_id, year: i.year },
       by: { name: i.requested_by }, at: i.asked_at, status: i.nativeState, reason: typeof i.nativeReason === 'string' ? i.nativeReason : '', trimmed,
       code: episode ? code(seasons[0], episode) : '',
@@ -74,8 +75,10 @@
       onClose: closed });
     const host = $('[data-native-body]', drawer.el);
     let state = row.status, reason = row.reason, busy = false;
+    // Intake failed before approval. No search or import ran for this request.
+    const available = () => row.intakeFailed ? {} : actions(state);
     function render(message = '', focus = false) {
-      const can = actions(state);
+      const can = available();
       host.innerHTML = String(html`<section class="rq-native"><header><h3 tabindex="-1">${row.title.title}</h3>
           ${row.code ? html`<span class="ep-scope">${row.code}</span>` : ''}
           <a class="mq-link" href="${MQ.link(row.title.id)}">Open ${row.kind === 'show' ? 'show' : 'movie'}</a></header>
@@ -96,7 +99,7 @@
       if (focus) (message ? $('[data-native-note]', host) : $('h3', host)).focus();
     }
     async function act(action) {
-      if (busy || !actions(state)[action]) return;
+      if (busy || !available()[action]) return;
       const body = action === 'decline' ? { reason: $('#rq-native-reason', host)?.value.trim() || '' } : undefined;
       if (action === 'decline' && !body.reason) return;
       busy = true;
