@@ -36,8 +36,8 @@ pub use singularr_sdk::http::{
     Access, AccessSwitch, ActCall, Allowlist, Body, BodyRule, BodyTest, Breaker, CallKind, Calls,
     Class, Expect, GetCall, Grant, HostRule, HttpProfile, Method, OutRequest, OutResponse,
     PLEX_PIN_PATH, PLEX_SIGN_OUT_PATH, PLEX_TV_HOST, Part, QueryRule, QueryValue, Rate, ReadCall,
-    Retry, SendCheck, TARGET_ADDRESS, TMDB_HOST, TVDB_HOST, TVMAZE_HOST, Target, Targets,
-    Transport, multipart, retry_after,
+    Retry, SendCheck, TARGET_ADDRESS, TMDB_HOST, TMDB_IMAGE_HOST, TVDB_HOST, TVMAZE_HOST, Target,
+    Targets, Transport, multipart, retry_after,
 };
 /// The recorded transport of the SDK's test kit, at its old path.
 pub use singularr_sdk::testkit as recorded;

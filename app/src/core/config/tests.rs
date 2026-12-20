@@ -400,16 +400,25 @@ fn the_portal_role_is_a_plain_name() {
     assert!(plain_role_name(&"p".repeat(63)));
 }
 
-/// The two downloads of Singularr's own are listed under labels no integration can have
-/// as its id: an integration named `guides` or `db-ip` shares no profile and no pause with
-/// them.
+/// A provider pause or profile must stay separate from an integration of the same name.
 #[test]
-fn the_labels_of_the_two_downloads_are_no_integration_id() {
-    for label in [crate::guides::source::LABEL, crate::core::geoip::LABEL] {
+fn the_labels_of_internal_downloads_are_no_integration_id() {
+    use crate::core::outbound::{Allowlist, Method};
+    let allow = Allowlist::with_metadata_providers();
+    let (_, image) = allow
+        .check(Method::Get, "https://image.tmdb.org/t/p/w500/pier.png")
+        .unwrap();
+    assert_eq!(image.profile.max_body, 4 * 1024 * 1024);
+    assert_eq!(image.profile.in_flight, 2);
+    for label in [
+        crate::guides::source::LABEL,
+        crate::core::geoip::LABEL,
+        &image.label,
+    ] {
         assert!(!valid_id(label), "{label}");
         assert!(label.starts_with("singularr:"), "{label}");
     }
-    assert!(valid_id("guides") && valid_id("db-ip"));
+    assert!(valid_id("guides") && valid_id("db-ip") && valid_id("tmdb-images"));
 }
 
 #[test]

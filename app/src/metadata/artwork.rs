@@ -2,6 +2,7 @@
 //! No network requests, catalog paths or viewer input determine a file name.
 //! The caller decides which entries a principal may see and how long to keep them.
 mod retention;
+pub mod source;
 pub use retention::Budget;
 
 use super::thumbhash;
@@ -507,6 +508,138 @@ mod tests {
         let after = bounded(&home.0, &illustration(128), 1, 1_000_000).unwrap();
         assert_eq!(read(&home.0, &after.id, Size::Card).unwrap().artwork, after);
         assert!(!home.0.join("artwork").join(&first.id).exists());
+    }
+
+    #[test]
+    fn recorded_artwork_is_one_fixed_provider_image() {
+        use super::source::{Kind, Reference};
+        let key = |kind, name| Reference::recorded(kind, name).map(|r| r.key());
+        let path = "/Movie-421_p.jpg";
+        let poster = key(Kind::Poster, path).unwrap();
+        assert_eq!(poster, "https://image.tmdb.org/t/p/w500/Movie-421_p.jpg");
+        assert_eq!(
+            Some(poster.clone()),
+            key(
+                Kind::Poster,
+                "https://image.tmdb.org/t/p/original/Movie-421_p.jpg"
+            )
+        );
+        assert_ne!(Some(poster.clone()), key(Kind::Backdrop, path));
+        assert_ne!(Some(poster), key(Kind::Poster, "/Updated.jpg"));
+        for name in [
+            "",
+            "/",
+            "//cdn.test/a.jpg",
+            "/a%2Fb.png",
+            "/a.jpg?x=1",
+            "/a.png#b",
+            "/a/../b.jpg",
+            "/.jpg",
+            "/cover.svg",
+            "/a.gif",
+            "http://image.tmdb.org/t/p/w500/a.jpg",
+            "https://image.tmdb.org.other.test/t/p/w500/a.jpg",
+            "https://image.tmdb.org/t/p/foo/a.jpg",
+            "https://image.tmdb.org/t/p/original/a/b.jpeg",
+        ] {
+            assert!(Reference::recorded(Kind::Poster, name).is_none(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_workspace_reads_one_bounded_provider_image_without_a_token() {
+        use super::source::{Kind, Reference};
+        use crate::core::outbound::{Allowlist, Method, Outbound, recorded::Recorded};
+        let home = Scratch::new();
+        let budget = Budget {
+            entries: 2,
+            bytes: 1_000_000,
+        };
+        let art = Reference::recorded(Kind::Backdrop, "/pier.png").unwrap();
+        let url = "https://image.tmdb.org/t/p/w1280/pier.png";
+        assert_eq!(art.key(), url);
+        let recorded = Recorded::new();
+        recorded.answer_bytes_with(
+            Method::Get,
+            "image.tmdb.org/t/p/w1280/pier.png",
+            200,
+            &poster(),
+            &[("content-type", "image/png")],
+        );
+        let allow = Allowlist::with_metadata_providers();
+        assert!(
+            Allowlist::for_requests_face()
+                .check(Method::Get, url)
+                .is_err()
+        );
+        assert!(allow.check(Method::Post, url).is_err());
+        assert!(allow.check(Method::Get, &format!("{url}?q=extra")).is_err());
+        assert!(
+            allow
+                .check(Method::Get, "https://image.tmdb.org/t/p/original/pier.png")
+                .is_err()
+        );
+        let out = Outbound::with_transport(allow, recorded.clone());
+        let item = art.fetch(&out, &home.0, budget).await.unwrap().unwrap();
+        assert_eq!(read(&home.0, &item.id, Size::Detail).unwrap().artwork, item);
+        let sent = recorded.calls_sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].url, url);
+        assert!(
+            sent[0]
+                .headers
+                .iter()
+                .all(|(name, _)| name.eq_ignore_ascii_case("accept"))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unusable_image_never_replaces_the_stored_one() {
+        use super::source::{Kind, Reference};
+        use crate::core::outbound::{Allowlist, Method, Outbound, recorded::Recorded};
+        let home = Scratch::new();
+        let budget = Budget {
+            entries: 1,
+            bytes: 1_000_000,
+        };
+        let old = super::keep(&home.0, "image/png", &poster(), budget).unwrap();
+        let image = Reference::recorded(Kind::Poster, "/test.png").unwrap();
+        for (status, kind, bytes) in [
+            (404, "image/png", vec![]),
+            (302, "image/png", poster()),
+            (200, "text/html", poster()),
+            (200, "image/jpeg", poster()),
+            (200, "image/png", vec![0; SOURCE_LIMIT + 1]),
+        ] {
+            let recorded = Recorded::new();
+            recorded.answer_bytes_with(
+                Method::Get,
+                "image.tmdb.org/t/p/w500/test.png",
+                status,
+                &bytes,
+                &[
+                    ("content-type", kind),
+                    ("location", "https://example.org/a.jpg"),
+                ],
+            );
+            let out =
+                Outbound::with_transport(Allowlist::with_metadata_providers(), recorded.clone());
+            let answer = image.fetch(&out, &home.0, budget).await;
+            if bytes.len() > SOURCE_LIMIT {
+                assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::FileTooLarge);
+            } else if status == 404 {
+                assert_eq!(answer.unwrap(), None);
+            } else {
+                assert!(answer.is_err());
+            }
+            assert!(
+                recorded
+                    .calls_sent()
+                    .iter()
+                    .all(|call| call.url == image.key())
+            );
+            assert_eq!(read(&home.0, &old.id, Size::Card).unwrap().artwork, old);
+        }
     }
 
     #[test]

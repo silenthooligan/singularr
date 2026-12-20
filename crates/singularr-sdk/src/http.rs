@@ -41,6 +41,8 @@ use std::time::Duration;
 use url::Url;
 
 pub const TMDB_HOST: &str = "api.themoviedb.org";
+/// Public image files are a different origin and never use the metadata token.
+pub const TMDB_IMAGE_HOST: &str = "image.tmdb.org";
 pub const TVDB_HOST: &str = "api4.thetvdb.com";
 pub const TVMAZE_HOST: &str = "api.tvmaze.com";
 /// plex.tv: the Plex sign-in of Singularr Requests (PIN, then the account). The person's browser
@@ -1341,6 +1343,14 @@ impl Allowlist {
                 HostRule::new(label, true, posts(sign_in.as_slice())),
             );
         }
+        let images = Calls::default()
+            .get_exact("/t/p/w500/{any}", &[], &[])
+            .get_exact("/t/p/w1280/{any}", &[], &[]);
+        let mut rule = HostRule::new("singularr:tmdb-images", true, images);
+        rule.profile.max_body = 4 * 1024 * 1024;
+        rule.profile.in_flight = 2;
+        list.rules
+            .insert(format!("https://{TMDB_IMAGE_HOST}:443"), rule);
         list
     }
 

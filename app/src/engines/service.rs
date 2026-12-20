@@ -977,13 +977,15 @@ mod tests {
             } else {
                 assert!(rule.acts.is_empty(), "{origin} must take no act");
             }
-            // The location database's download is the one host held to a GET of its own: the
-            // month's file.
-            // The guide catalog's two hosts are held to GETs of their own too.
+            // Keep each internal download limited to its own paths.
             if rule.label == geoip::LABEL {
                 assert_eq!(rule.gets.len(), 1, "{origin}");
             } else if rule.label == "qbittorrent" {
                 assert_eq!(rule.gets.len(), 4, "{origin}");
+            } else if rule.label == "singularr:tmdb-images" {
+                assert_eq!(origin, "https://image.tmdb.org:443");
+                let paths: Vec<_> = rule.gets.iter().map(|get| get.path.as_str()).collect();
+                assert_eq!(paths, ["/t/p/w500/{any}", "/t/p/w1280/{any}"]);
             } else if rule.label == guides::LABEL {
                 assert!(!rule.gets.is_empty() && rule.reads.is_empty(), "{origin}");
             } else {
@@ -996,6 +998,26 @@ mod tests {
                 );
             }
         }
+        for size in ["w500", "w1280"] {
+            let path = format!("https://image.tmdb.org/t/p/{size}/pier.jpg");
+            assert_eq!(
+                allow.check(Method::Get, &path).unwrap().1.label,
+                "singularr:tmdb-images"
+            );
+            assert!(
+                allow
+                    .check(Method::Get, &format!("{path}?key=extra"))
+                    .is_err()
+            );
+            for method in [Method::Post, Method::Put, Method::Delete] {
+                assert!(allow.check(method, &path).is_err());
+            }
+        }
+        assert!(
+            allow
+                .check(Method::Get, "https://image.tmdb.org/t/p/original/pier.jpg")
+                .is_err()
+        );
         // The guarantee, end to end on the real list: under read access no write reaches a
         // manager, and the download client takes none at all.
         for method in [Method::Post, Method::Put, Method::Delete] {
