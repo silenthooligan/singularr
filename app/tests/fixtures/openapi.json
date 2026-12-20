@@ -31499,6 +31499,16 @@
             "$ref": "#/components/schemas/DecisionView",
             "description": "The automatic choice: the offer it takes, or a hold and its reason."
           },
+          "destinations": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Folders configured for this revision, in library order. Only the owner sees paths.\nImport chooses the final location after checking for an existing title folder."
+          },
           "edition": {
             "type": [
               "string",

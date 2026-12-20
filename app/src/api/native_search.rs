@@ -84,6 +84,10 @@ pub(super) struct NativeSearch {
     title: String,
     library: String,
     revision: i64,
+    /// Folders configured for this revision, in library order. Only the owner sees paths.
+    /// Import chooses the final location after checking for an existing title folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destinations: Option<Vec<String>>,
     profile: String,
     policy_hash: String,
     season: Option<i32>,
@@ -462,6 +466,14 @@ pub(super) async fn releases(
             title: id,
             library: q.library,
             revision: q.revision,
+            destinations: matches!(caller, crate::core::auth::Caller::Owner { .. }).then(|| {
+                library
+                    .definition
+                    .destinations
+                    .iter()
+                    .map(crate::import::destination_path)
+                    .collect()
+            }),
             profile: lane.label.clone(),
             policy_hash: policy.hash.clone(),
             season: q.season,

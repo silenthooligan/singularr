@@ -502,6 +502,59 @@ fn only(answer: &Value) -> &Value {
     &searches[0]
 }
 
+/// The interactive list describes the same library revision as the verdict.
+/// A key can read the verdict without learning the owner's folder paths.
+#[tokio::test]
+async fn search_folders_belong_to_the_selected_revision_and_the_owner() {
+    let Some(fx) = setup("native_search_folders").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    let path = "/api/v1/titles/movie-603/native-releases?library=films&revision=1";
+    let empty = get_ok(&fx.app, path).await;
+    assert_eq!(empty["destinations"], json!([]));
+    let folders = json!([
+        {"root":"/media/a", "relative":"Films", "plexFolder":"/server/movies"},
+        {"root":"/media/b", "relative":""}
+    ]);
+    sqlx::query(
+        "UPDATE defined_libraries SET definition=jsonb_set(definition, '{destinations}', $1),
+                 revision=revision+1 WHERE id='films'",
+    )
+    .bind(folders)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (status, _, changed) = call(&fx.app, "GET", path, &OWNER, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{changed}");
+    let latest = path.replace("revision=1", "revision=2");
+    let answer = get_ok(&fx.app, &latest).await;
+    assert_eq!(answer["revision"], 2);
+    assert_eq!(answer["library"], "films");
+    assert_eq!(answer["profile"], empty["profile"]);
+    assert_eq!(
+        answer["destinations"],
+        json!(["/media/a/Films", "/media/b"])
+    );
+    assert!(!answer.to_string().contains("/server/movies"));
+    let (key, _) = granted(&fx.st, "Reader", vec![Grant::only(Area::Acquire, &[])]).await;
+    let (status, _, limited) = call(
+        &fx.app,
+        "GET",
+        &latest,
+        &[("authorization", key.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{limited}");
+    assert!(limited.get("destinations").is_none());
+    assert!(!limited.to_string().contains("/media/"));
+    assert_eq!(limited["decision"], answer["decision"]);
+    assert_eq!(grabs(pool).await, 0);
+    fx.t.drop_db().await;
+}
+
 /// A Native movie: the search the interactive list runs, its automatic choice taken and sent
 /// through the grab's act, the grab's record, the Activity row at once and the journal's entry by
 /// who started it. A scope no title can have is refused before anything is searched.

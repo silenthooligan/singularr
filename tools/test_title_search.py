@@ -264,18 +264,22 @@ def check_native_search(page):
     calls = []
     library = {"name": "Home series", "id": "home-shows", "kind": "show",
                "ownerDefined": True, "nativeSearchRevision": 7}
+    empty = {**library, "name": "Other shows", "id": "no-folder", "nativeSearchRevision": 8}
     page.route("**/api/v1/workspace", lambda r: r.fulfill(json={"name": "Native", "server": {},
-               "user": {"name": "Tester", "role": "owner"}, "libraries": [library], "integrations": []}))
+               "user": {"name": "Tester", "role": "owner"}, "libraries": [library, empty], "integrations": []}))
     page.route("**/api/v1/metadata/titles/show/20", lambda r: r.fulfill(json={**SHOW, "library": None}))
     def releases(route):
         query = parse_qs(urlparse(route.request.url).query)
         calls.append(query)
-        route.fulfill(json=NATIVE_YEAR if query.get("episode") == ["3"]
-                      else NATIVE_HOLD if query.get("source") == ["direct"] else NATIVE_TAKE)
+        result = NATIVE_YEAR if query.get("episode") == ["3"] else (
+            NATIVE_HOLD if query.get("source") == ["direct"] else NATIVE_TAKE)
+        folders = [] if query["library"] == ["no-folder"] else ["/media/a/Series & Specials", "/media/b"]
+        route.fulfill(json={**result, "revision": int(query["revision"][0]), "destinations": folders})
     page.route("**/api/v1/titles/show-20/native-releases?*", releases)
     page.goto("http://singularr.test/title.html?id=show-20")
     page.get_by_role("button", name="Native interactive search", exact=True).press("Enter")
     drawer = page.get_by_role("dialog", name="Native interactive search")
+    drawer.get_by_label("Library", exact=True).select_option("home-shows")
     drawer.get_by_label("Season", exact=True).select_option("2")
     drawer.get_by_label("Episode", exact=True).select_option("2")
     expect(drawer.get_by_label("Search with")).to_have_value("collected")
@@ -283,6 +287,9 @@ def check_native_search(page):
     # The collected releases: the automatic choice is named and its row marked, each row has its verdict.
     decision = drawer.locator(".mq-native-decision")
     expect(decision).to_have_attribute("data-action", "take")
+    folders = drawer.locator("[data-native-folders]")
+    expect(drawer.locator(".mq-release-head")).to_contain_text("Home series · Shows, 1080p · Revision 7")
+    expect(folders.locator("code")).to_have_text(["/media/a/Series & Specials", "/media/b"])
     expect(decision).to_contain_text("Test.Show.S02E02.1080p.WEB-DL.x265-GRP")
     expect(decision).to_contain_text("No file held")
     chosen = drawer.locator('tr[data-choice="take"]')
@@ -346,6 +353,12 @@ def check_native_search(page):
     assert [call for call in calls if call.get("source")!=["collected"]] == live
     assert drawer.get_by_role("button", name="Grab", exact=True).count()==0
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    drawer.get_by_label("Search with").select_option("collected")
+    drawer.get_by_label("Library", exact=True).select_option("no-folder")
+    expect(folders).to_contain_text("No library folder configured")
+    expect(drawer.locator(".mq-release-head")).to_contain_text("Other shows · Shows, 1080p · Revision 8")
+    expect(folders.locator("code")).to_have_count(0)
+    assert calls[-1]["library"] == ["no-folder"] and calls[-1]["revision"] == ["8"]
     page.keyboard.press("Escape")
 
 

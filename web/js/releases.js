@@ -294,6 +294,14 @@
     $('[data-copy-name]', d.el)?.addEventListener('click', () => MQ.copy(r.name, 'Release name'));
   }
 
+  function nativeFolders(data) {
+    const paths = data.destinations;
+    if (!Array.isArray(paths)) return '';
+    return html`<span class="mq-native-current" data-native-folders>${paths.length
+      ? paths.map(path => html`<span class="mq-native-current"><code>${path}</code></span>`)
+      : 'No library folder configured'}</span>`;
+  }
+
   function nativeDecision(data, offers) {
     const choice = data.decision;
     if (!choice) return '';
@@ -303,7 +311,8 @@
       ['Automatic choice', take ? html`<code>${named.name}</code>` : 'None'],
       ['Reason', choice.reason.detail && !take ? reasonText(choice.reason) : choice.reason.label],
       ['Release', !take && named ? html`<code>${named.name}</code>` : ''],
-      ['Current file', currentText(data.current)]])}</div>`;
+      ['Current file', currentText(data.current)],
+      ['Library folders', nativeFolders(data)]])}</div>`;
   }
 
   function nativeLibraries(t) {
@@ -394,11 +403,11 @@
         shown = { data, offers };
         const answered = sources.filter(s => s.status === 'Answered');
         const omitted = sources.reduce((n, s) => n + s.omitted, 0);
-        out.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(offers.length, 'release')}</h3><span>${lib.name} · ${data.profile}</span></div>
+        out.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(offers.length, 'release')}</h3><span>${lib.name} · ${data.profile}${Number.isSafeInteger(data.revision) ? ` · Revision ${data.revision}` : ''}</span></div>
           ${local ? html`<p>Stored releases scored with this library’s current profile. ${omitted ? MQ.plural(omitted, 'offer') + ' omitted. ' : ''}${offers.length?'':'Choose a live source to check upstream.'}</p>` : sources.length ? html`<details class="mq-native-sources"><summary>${answered.length} of ${sources.length} sources answered${omitted ? ' · ' + MQ.plural(omitted, 'offer') + ' omitted' : ''}</summary>
           <ul>${sources.map(s => html`<li><b>${s.name}</b> · ${s.status}${s.status === 'Answered' ? ' · ' + MQ.plural(s.returned, 'offer') : ''}${s.omitted ? ' · ' + s.omitted + ' omitted' : ''}</li>`)}</ul></details>`
           : html`<p>No enabled indexers answered for this source. <a class="mq-link" href="${MQ.to('settings')}#tab=indexers">Manage indexers</a></p>`}
-          ${sources.length || offers.length ? nativeDecision(data, offers) : ''}
+          ${(sources.length || offers.length) && data.decision ? nativeDecision(data, offers) : MQ.kv([['Library folders', nativeFolders(data)]])}
           ${openElsewhere ? html`<p class="mq-native-open"><span class="mq-badge" data-tone="${openLabel(openElsewhere.state)[1]}">${openLabel(openElsewhere.state)[0]}</span> <code>${openElsewhere.release}</code></p>` : ''}
           <div data-native-offers></div>`);
         const alive = () => drawer.el.isConnected && token === version;
