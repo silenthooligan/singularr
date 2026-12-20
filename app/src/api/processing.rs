@@ -1053,6 +1053,9 @@ const READ_ONLY: &str = "Read-only";
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct OptionsQuery {
+    /// Optional catalog copy selected on this title. A stale selection is refused.
+    #[serde(rename = "copyId")]
+    pub copy_id: Option<i64>,
     /// The title's id: `movie-603`, `show-1396`.
     pub title: Option<String>,
     /// The name of one of the title's files, as the title's record lists it. Never a path:
@@ -1186,6 +1189,9 @@ pub struct SendOptions {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendRequest {
+    /// Optional catalog copy selected on this title. A stale selection is refused.
+    #[serde(rename = "copyId")]
+    pub copy_id: Option<i64>,
     /// Owner action. Retain a manual native conversion without handing it back.
     #[serde(default)]
     pub trial: bool,
@@ -1326,12 +1332,62 @@ fn sender(state: &AppState, asked: Option<&str>) -> AppResult<(Arc<dyn Processor
     Ok((processor, name))
 }
 
+/// Compare catalog paths without changing the name sent to a manager.
+/// Treat both separator styles alike. A parent step or a relative path
+/// does not establish a distinct source when a filename is shared.
+fn source_name(path: &str) -> Option<String> {
+    let slash = path.replace('\\', "/");
+    let drive = slash.as_bytes().get(1..3) == Some(b":/");
+    if !drive && !slash.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in slash.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            name => parts.push(name),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// A path may be remote to the bridge. On mounted storage also compare
+/// the underlying file so local aliases cannot become separate sends.
+async fn separate_sources(first: &str, second: &str) -> bool {
+    let (Some(a), Some(b)) = (source_name(first), source_name(second)) else {
+        return false;
+    };
+    if a.eq_ignore_ascii_case(&b) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (
+            tokio::fs::metadata(first).await,
+            tokio::fs::metadata(second).await,
+        ) {
+            return (a.dev(), a.ino()) != (b.dev(), b.ino());
+        }
+    }
+    #[cfg(not(unix))]
+    if let (Ok(a), Ok(b)) = (
+        tokio::fs::canonicalize(first).await,
+        tokio::fs::canonicalize(second).await,
+    ) {
+        return a != b;
+    }
+    true
+}
+
 /// One file of a title, by the title's id and the file's name: the title, the file as the
 /// catalog holds it, and where it lies. The path never comes from the caller.
 pub(super) async fn title_file(
     state: &AppState,
     title: &str,
     file: &str,
+    copy_id: Option<i64>,
 ) -> AppResult<(TitleRef, TitleFile, String)> {
     let unknown = || AppError::not_found(format!("There is no title `{title}` in the library."));
     let ids = title_ids(state, title).await?;
@@ -1351,6 +1407,27 @@ pub(super) async fn title_file(
         .next()
         .ok_or_else(unknown)?;
     let mut files = catalog_store::title_files_named(&state.pool, id, file).await?;
+    if let Some(copy_id) = copy_id {
+        let changed = || {
+            AppError::bad_request(
+                "The selected library copy changed. Reopen the title and select the file again.",
+            )
+        };
+        let selected = files
+            .iter()
+            .find(|f| f.copy_id == Some(copy_id))
+            .ok_or_else(changed)?;
+        let path = selected.full_path().ok_or_else(changed)?;
+        // The choice can resolve equal filenames in separate folders,
+        // never competing claims to the same physical path.
+        for other in files.iter().filter(|f| f.copy_id != Some(copy_id)) {
+            let competing = other.full_path().ok_or_else(ambiguous)?;
+            if !separate_sources(&path, &competing).await {
+                return Err(ambiguous());
+            }
+        }
+        files.retain(|f| f.copy_id == Some(copy_id));
+    }
     if files.len() > 1 {
         return Err(ambiguous());
     }
@@ -1445,10 +1522,10 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
         .and_then(|id| state.engines.processor(&id).cloned())
         .filter(|p| p.kind() == crate::processing::controller::WORKER)
     {
-        return super::processing_runs::options(state, &title, &file, &worker).await;
+        return super::processing_runs::options(state, &title, &file, q.copy_id, &worker).await;
     }
     let (processor, name) = sender(state, word(&q.service).as_deref())?;
-    let (title_ref, held, path) = title_file(state, &title, &file).await?;
+    let (title_ref, held, path) = title_file(state, &title, &file, q.copy_id).await?;
     let service = processor.id().to_string();
     let access = state.engines.access.of(&service).of("send");
     let (lines, codec) = file_facts(state, &held).await?;
@@ -1738,9 +1815,12 @@ async fn send(
     caller.may(Need::act(Area::Processing, processor.id(), sends::ACTION))?;
     // A key that names a send already is that send as it stands, however the files moved on.
     let actor = caller.actor();
-    let identity = serde_json::json!({
+    let mut identity = serde_json::json!({
         "title": body.title.trim(), "file": body.file, "flow": body.flow.trim()
     });
+    if let Some(copy) = body.copy_id {
+        identity["copyId"] = serde_json::json!(copy);
+    }
     match super::acts::named_by_key(state, headers, &actor, None).await {
         Err(r) => return Ok(*r),
         Ok(Some(act)) if !super::acts::same_ask(&act, processor.id(), sends::ACTION, &identity) => {
@@ -1756,7 +1836,8 @@ async fn send(
         }
         Ok(None) => {}
     }
-    let (title_ref, held, path) = title_file(state, body.title.trim(), &body.file).await?;
+    let (title_ref, held, path) =
+        title_file(state, body.title.trim(), &body.file, body.copy_id).await?;
     let wanted = body.flow.trim();
     let offered = processor.flows();
     let Some(flow) = offered.iter().find(|f| f.id == wanted) else {
@@ -2254,7 +2335,11 @@ mod tests {
             .iter()
             .map(|p| p["name"].as_str().unwrap())
             .collect();
-        assert_eq!(asked, vec!["title", "file", "service"]);
+        assert_eq!(asked, vec!["copyId", "title", "file", "service"]);
+        let copy = &paths["/api/v1/processing/options"]["get"]["parameters"][0];
+        assert_eq!(copy["in"], "query");
+        assert_eq!(copy["required"], false);
+        assert_eq!(copy["schema"]["format"], "int64");
         let schemas = doc["components"]["schemas"].as_object().unwrap();
         for name in [
             "ProcessingPage",

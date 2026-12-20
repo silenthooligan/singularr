@@ -732,6 +732,7 @@ pub async fn title_files_named(
               FROM copies c
               LEFT JOIN title_engines te
                      ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
+                    AND te.title_id = c.title_id AND te.library_id = c.library_id
               WHERE c.title_id = $1
               UNION ALL
               SELECT NULL, NULL, u.path, u.size_bytes, u.resolution,

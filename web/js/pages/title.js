@@ -652,7 +652,7 @@
     return rows;
   };
   /* The runs of a title that are about one file: it is what a run made, or what a run was sent. */
-  const runsOf = (t, f) => (t.processing?.runs || []).filter(r => r.id === f.processing?.run || r.result?.file === f.fileName || r.source?.file === f.fileName);
+  const runsOf = (t, f) => MQ.proc.fileRuns(t, f);
   const megabits = f => (f.size && typeof f.runtime === 'number' && f.runtime > 0 ? (f.size * 8) / (f.runtime * 60) / 1e6 : null);
 
   /* The runs of a show that are about one episode, newest first. */

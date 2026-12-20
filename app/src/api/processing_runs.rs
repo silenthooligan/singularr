@@ -62,6 +62,9 @@ type ApiResult<T> = Result<Json<T>, AppError>;
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanRequest {
+    /// Optional catalog copy selected on this title. A stale selection is refused.
+    #[serde(rename = "copyId")]
+    pub copy_id: Option<i64>,
     /// The title's id: `movie-603`.
     pub title: String,
     /// The name of one of the title's files. Never a path.
@@ -221,9 +224,10 @@ async fn read_file(
     state: &AppState,
     title: &str,
     file: &str,
+    selected: Option<i64>,
     capture: bool,
 ) -> AppResult<FileRead> {
-    let (title_ref, held, path) = title_file(state, title.trim(), file).await?;
+    let (title_ref, held, path) = title_file(state, title.trim(), file, selected).await?;
     let copy_id = held.copy_id.ok_or_else(|| {
         AppError::bad_request("The file is no manager's: folder libraries come later.")
     })?;
@@ -669,14 +673,15 @@ async fn planned(
     service: &str,
     title: &str,
     file: &str,
+    selected: Option<i64>,
     key: &str,
     chosen: &Chosen,
 ) -> AppResult<Planned> {
-    let read = read_file(state, title, file, true).await?;
+    let read = read_file(state, title, file, selected, true).await?;
     let p = plan_read(state, service, title, &read, key, chosen).await?;
     // The catalog can change while the manager and the media probe are being read.
     // Repeat the same unique lookup for every manual run, including trials.
-    let (current, held, path) = title_file(state, title.trim(), file).await?;
+    let (current, held, path) = title_file(state, title.trim(), file, selected).await?;
     if current.id != read.title_ref.id
         || current.id != p.title_id
         || held.copy_id != Some(read.copy.id)
@@ -1043,6 +1048,7 @@ pub(super) async fn options(
     state: &AppState,
     title: &str,
     file: &str,
+    selected: Option<i64>,
     worker: &Arc<dyn Processor>,
 ) -> AppResult<SendOptions> {
     let service = worker.id().to_string();
@@ -1054,7 +1060,7 @@ pub(super) async fn options(
             .unwrap_or_else(|| id.to_string())
     };
     let name = name_of(&service);
-    let read = read_file(state, title, file, false).await?;
+    let read = read_file(state, title, file, selected, false).await?;
     let installed = installed(state).await?;
     if installed.flows.is_empty() {
         return Err(AppError::not_found(format!("{name} has no flows.")));
@@ -1484,6 +1490,7 @@ pub(super) async fn start(
         processor.id(),
         &body.title,
         &body.file,
+        body.copy_id,
         &body.flow,
         &chosen,
     )
@@ -1685,6 +1692,7 @@ async fn processing_plan(
         processor.id(),
         &body.title,
         &body.file,
+        body.copy_id,
         &body.flow,
         &chosen_of(&body.settings),
     )

@@ -724,6 +724,18 @@ fn state_with_root(
     worker: bool,
     movies: Option<String>,
 ) -> AppState {
+    state_for_sources(pool, journal, fake, flows, (tdarr, worker), movies, false)
+}
+
+fn state_for_sources(
+    pool: &PgPool,
+    journal: Journal,
+    fake: &Arc<FakeTdarr>,
+    flows: &str,
+    (tdarr, worker): (bool, bool),
+    movies: Option<String>,
+    second: bool,
+) -> AppState {
     let flows: &'static str = Box::leak(flows.to_string().into_boxed_str());
     let mut env = BTreeMap::from([
         ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
@@ -738,6 +750,24 @@ fn state_with_root(
         env.insert("TDARR_URL", TDARR);
     }
     let mut config = Config::from(&env).unwrap();
+    let other = "http://192.0.2.75:7878";
+    if second {
+        let mut manager = config.integration("radarr").unwrap().clone();
+        manager.id = "radarr-other".into();
+        manager.name = "Other movies".into();
+        manager.url = Some(other.into());
+        config.integrations.push(manager);
+        let mut arr = config
+            .arrs
+            .iter()
+            .find(|a| a.id == "radarr")
+            .unwrap()
+            .clone();
+        arr.id = "radarr-other".into();
+        arr.library = arr.id.clone();
+        arr.url = Some(other.into());
+        config.arrs.push(arr);
+    }
     config.movie_folders.roots.extend(movies);
     config.placement_socket = worker.then(|| {
         Path::new(flows)
@@ -748,6 +778,15 @@ fn state_with_root(
             .into_owned()
     });
     let mut allow = Allowlist::with_metadata_providers();
+    if second {
+        allow
+            .allow_integration(
+                "radarr-other",
+                other,
+                singularr::engines::arr::calls(singularr::core::config::ArrKind::Radarr),
+            )
+            .unwrap();
+    }
     if tdarr {
         allow
             .allow_integration("tdarr", TDARR, singularr::engines::tdarr::calls())
@@ -2207,6 +2246,10 @@ struct Ruled {
 }
 
 async fn ruled(name: &str) -> Option<Ruled> {
+    ruled_sources(name, false).await
+}
+
+async fn ruled_sources(name: &str, second: bool) -> Option<Ruled> {
     let t = TestDb::new(name).await?;
     let place = Place::new(name);
     if !make_movie(&place.source()) {
@@ -2224,7 +2267,15 @@ async fn ruled(name: &str) -> Option<Ruled> {
         .insert(MOVIE, vec![source_record(&place.source(), size)]);
     fake.worker(None);
     let journal = Journal::new();
-    let st = state(&t.pool, journal.clone(), &fake, &place.at("flows"));
+    let st = state_for_sources(
+        &t.pool,
+        journal.clone(),
+        &fake,
+        &place.at("flows"),
+        (true, true),
+        None,
+        second,
+    );
     flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
         .await
         .unwrap();
@@ -2394,6 +2445,145 @@ async fn key_with(st: &AppState, name: &str, grants: Vec<singularr::core::model:
     .await
     .unwrap();
     format!("Bearer {}", made.secret)
+}
+
+/// The title drawer can distinguish the same filename on two Radarr
+/// integrations. Neither an omitted id nor a stale id can pick another file.
+#[tokio::test]
+async fn selected_copy_keeps_the_second_manager_through_options_plan_and_run() {
+    let Some(r) = ruled_sources("selected_copy", true).await else {
+        return;
+    };
+    let other = r.second_copy().await;
+    let copy = r.copy_at(&other).await;
+    let pool = &r.t.pool;
+    sqlx::raw_sql(
+        "UPDATE title_engines SET engine='radarr-other' WHERE engine_title_id=124;
+         UPDATE copies SET engine='radarr-other' WHERE engine_file_id=457;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let options = format!(
+        "/api/v1/processing/options?title=movie-603&file={}&service=tdarr",
+        singularr::core::outbound::encode_component(NAME)
+    );
+    let plan = "/api/v1/processing/plans";
+    let runs = "/api/v1/processing/runs";
+    let mut ask = json!({"title":"movie-603","file":NAME,"flow":"convert-hevc","service":"tdarr"});
+    assert_eq!(
+        call(&r.app, "GET", &options, None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for url in [plan, runs] {
+        assert_eq!(
+            call(&r.app, "POST", url, Some(ask.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    ask["copyId"] = json!(copy);
+    let selected = format!("{options}&copyId={copy}");
+    assert_eq!(call(&r.app, "GET", &selected, None).await.0, StatusCode::OK);
+    let (status, view) = call(&r.app, "POST", plan, Some(ask.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["file"]["path"], other);
+    assert_eq!(view["title"]["manager"]["integration"], "radarr-other");
+    assert_eq!(view["title"]["manager"]["file"], 457);
+    // The same two manager rows can temporarily point at the very
+    // same file. Choosing a catalog row cannot resolve that conflict.
+    let folder: String =
+        sqlx::query_scalar("SELECT path FROM title_engines WHERE engine='radarr-other'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let first = r.copy_at(&r.place.source()).await;
+    let primary: String =
+        sqlx::query_scalar("SELECT path FROM title_engines WHERE engine='radarr'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let mut same = ask.clone();
+    same["copyId"] = json!(first);
+    let alias = r.place.at("media/movies/Alias");
+    std::fs::create_dir_all(&alias).unwrap();
+    std::fs::hard_link(r.place.source(), format!("{alias}/{NAME}")).unwrap();
+    for other_path in [
+        primary.clone(),
+        format!("{primary}/./"),
+        primary.replace("/movies/", "/movies//"),
+        primary.replace('/', "\\"),
+        alias,
+    ] {
+        sqlx::query("UPDATE title_engines SET path=$1 WHERE engine='radarr-other'")
+            .bind(other_path)
+            .execute(pool)
+            .await
+            .unwrap();
+        let selected = format!("{options}&copyId={first}");
+        assert_eq!(
+            call(&r.app, "GET", &selected, None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        for url in [plan, runs] {
+            assert_eq!(
+                call(&r.app, "POST", url, Some(same.clone())).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+    std::fs::remove_file(r.place.at(&format!("media/movies/Alias/{NAME}"))).unwrap();
+    sqlx::query("UPDATE title_engines SET path=$1 WHERE engine='radarr-other'")
+        .bind(&folder)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // A real copy of another title cannot be selected by id.
+    sqlx::raw_sql("INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title)
+                     VALUES ('movie:604','movie',604,'Next Film','next film');
+                   UPDATE copies SET title_id=(SELECT id FROM titles WHERE tmdb_id=604) WHERE engine='radarr-other';")
+        .execute(pool).await.unwrap();
+    assert_eq!(
+        call(&r.app, "POST", runs, Some(ask.clone())).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    sqlx::query("UPDATE copies SET title_id=(SELECT id FROM titles WHERE tmdb_id=603) WHERE engine='radarr-other'")
+        .execute(pool).await.unwrap();
+    // The name still identifies a real file in the first library.
+    sqlx::query("UPDATE copies SET relative_path='renamed.mkv' WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&r.app, "GET", &selected, None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for url in [plan, runs] {
+        assert_eq!(
+            call(&r.app, "POST", url, Some(ask.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let queued = || {
+        sqlx::query_scalar::<_, String>("SELECT source_path FROM processing_runs").fetch_all(pool)
+    };
+    assert!(queued().await.unwrap().is_empty());
+    sqlx::query("UPDATE copies SET relative_path=$2 WHERE id=$1")
+        .bind(copy)
+        .bind(NAME)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (status, started) = call(&r.app, "POST", runs, Some(ask)).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let run = store::one(pool, started["run"]["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.source_path.as_deref(), Some(other.as_str()));
+    assert_eq!(queued().await.unwrap(), vec![other]);
+    r.done().await;
 }
 
 /// Two records of one movie under one file name, in two libraries and folders, and a rule whose

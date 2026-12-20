@@ -398,6 +398,16 @@
       bridge, a group each, named by what runs it; for each flow whether it fits this file and, when it does not, why;
       for a flow of Singularr's, what its plan says. Sending is a change in another service: without write access
       the Send button is a control that cannot act. */
+  // Runs are indexed by filename. If another copy has the same name,
+  // keep the run on the title instead of attaching it to either copy.
+  function fileRuns(title, file) {
+    const name = file?.fileName;
+    if (!name) return [];
+    const matches = (title?.library?.editions || []).flatMap(e => e.files || []).filter(f => f.fileName === name);
+    if (matches.length > 1 || (file?.copyId != null && (matches.length !== 1 || matches[0].copyId !== file.copyId))) return [];
+    return (title?.processing?.runs || []).filter(r => r.id === file?.processing?.run || r.source?.file === name || r.result?.file === name);
+  }
+
   async function send(title, file) {
     const s = await summary();
     if (!s) { MQ.toast("Couldn't load processing", 'bad'); return; }
@@ -408,7 +418,13 @@
        whether a run of it would start now (another worker answers with none). An older server has no such route: the
        dialog then shows the bridge's flows and says how one is started today. The demo reads its samples. */
     const asks = MQ.live && title?.id && file?.fileName;
-    const q = asks ? `/processing/options?title=${encodeURIComponent(title.id)}&file=${encodeURIComponent(file.fileName)}` : '';
+    const selected = asks && file.copyId != null;
+    if (selected && (!Number.isSafeInteger(file.copyId) || file.copyId < 1)) {
+      MQ.toast('Reopen the title to select the library file again.', 'bad');
+      return;
+    }
+    const source = { title: title?.id, file: file?.fileName, ...(selected ? { copyId: file.copyId } : {}) };
+    const q = asks ? `/processing/options?title=${encodeURIComponent(source.title)}&file=${encodeURIComponent(source.file)}${selected ? '&copyId=' + source.copyId : ''}` : '';
     const workers = (s.services || []).filter(x => x.role === 'worker');
     const sample = MQ.live ? null : await sampleOf(title, file);
     /* A missing route on an older server can fall back to its flows. A refused
@@ -421,16 +437,16 @@
     const [opt, ...theirs] = asks
       ? await Promise.all([readOptions(q), ...workers.map(w => readOptions(`${q}&service=${encodeURIComponent(w.id)}`))])
       : [null, sample?.options || null];
-    if (refused && !opt && !theirs.some(Boolean)) {
+    if ((refused || selected) && !opt && !theirs.some(Boolean)) {
       MQ.dialog({
         title: 'Send to processing',
-        body: html`<p role="alert">Could not select one library file. Review the copies of this title and make sure the file name is unique.</p>`,
+        body: html`<p role="alert">Could not select one library file. Review the copies of this title and reopen the file you want to process.</p>`,
         foot: html`<button type="button" class="mq-btn" data-close>Close</button>`,
       });
       return;
     }
     const options = Array.isArray(opt?.options) ? opt.options : null;
-    const mine = (title?.processing?.runs || []).filter(r => r.source?.file === file?.fileName || r.result?.file === file?.fileName);
+    const mine = fileRuns(title, file);
     /* What the file is, in the names of every table (`media`); an answer without them gives its words. */
     const media = file?.media && (file.media.video || file.media.audio || file.media.range) ? file.media : { video: file?.codec, bitDepth: file?.bitDepth, range: file?.hdr, audio: file?.audio };
     /* Why a flow of the bridge does not fit this file, from what the service says the flow needs; '' when it fits. */
@@ -455,7 +471,7 @@
     }));
     const bridge = options
       ? options.map(o => ({ ...o, id: o.flow, service: opt.service?.id, tag: tagOf(o.flow), answer: opt }))
-      : (s.flows || []).filter(f => svc(f.service)?.role !== 'worker').map(f => ({ ...f, answer: null })).sort((a, b) => rank(a) - rank(b) || (b.runs || 0) - (a.runs || 0));
+      : selected ? [] : (s.flows || []).filter(f => svc(f.service)?.role !== 'worker').map(f => ({ ...f, answer: null })).sort((a, b) => rank(a) - rank(b) || (b.runs || 0) - (a.runs || 0));
     if (bridge.length) groups.push({ name: String(svcName) || 'Processing service', flows: bridge });
     const entries = groups.flatMap(g => g.flows);
     entries.forEach((f, i) => { f.key = String(i); });
@@ -505,7 +521,7 @@
       const settings = settingsOf(f);
       const k = `${f.key}|${JSON.stringify(settings)}`;
       if (!plans.has(k)) {
-        const body = { title: title.id, file: file.fileName, flow: f.flow, service: f.service, ...(settings ? { settings } : {}) };
+        const body = { ...source, flow: f.flow, service: f.service, ...(settings ? { settings } : {}) };
         plans.set(k, MQ.live
           ? MQ.send('POST', '/processing/plans', body).then(r => (r.ok && r.data ? r.data : { failed: true, detail: r.data?.detail || '' }))
           : Promise.resolve(sample?.plans?.[f.flow] || null));
@@ -574,7 +590,7 @@
     const dlg = MQ.dialog({
       title: 'Send to processing', wide: true,
       body: html`<div class="mq-proc-error" id="proc-error"></div>
-        <div class="mq-proc-this"><span>File</span><div><code>${file?.fileName || title?.title || ''}</code><small>${MQ.join([MQ.quality(file), MQ.media.video(media), MQ.media.audio(media), fmt.size(file?.size)], ' · ')}</small></div></div>
+        <div class="mq-proc-this"><span>File</span><div><code>${file?.fileName || title?.title || ''}</code><small>${MQ.join([file?.library, (file?.quality || file?.resolution || file?.source || file?.hdr) ? MQ.quality(file) : '', MQ.media.video(media), MQ.media.audio(media), fmt.size(file?.size)], ' · ')}</small></div></div>
         ${mine.length ? html`<div class="mq-proc-prior">${icon('clock', 'mq-icon--sm')}<span>${sentence(mine[0])}</span></div>` : ''}
         ${entries.length ? html`<div class="mq-proc-groups" role="radiogroup" aria-label="Flow">${groups.map(group)}</div>` : html`<h4>Flow</h4>${MQ.empty('No flows', '', 'refresh')}`}
         <p class="mq-proc-how" id="proc-how">${how(pick())}</p>
@@ -657,7 +673,7 @@
       const label = btn.innerHTML;
       btn.disabled = true; btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Sending`);
       const settings = settingsOf(f);
-      const r = await MQ.send('POST', '/processing/runs', { title: title.id, file: file.fileName, flow: f.flow, service: f.service, ...(settings ? { settings } : {}), ...(trial ? { trial: true } : {}) });
+      const r = await MQ.send('POST', '/processing/runs', { ...source, flow: f.flow, service: f.service, ...(settings ? { settings } : {}), ...(trial ? { trial: true } : {}) });
       if (r.ok) {
         cached = null;
         dlg.close();
@@ -680,7 +696,7 @@
       const btn = e.currentTarget; const label = btn.innerHTML;
       sending(true);
       btn.disabled = true; btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Sending`);
-      let r = await MQ.send('POST', '/processing/runs', { title: title.id, file: file.fileName, flow: f.id, service: opt.service?.id });
+      let r = await MQ.send('POST', '/processing/runs', { ...source, flow: f.id, service: opt.service?.id });
       /* The service did not answer within the wait: the dialog follows the act until it rests, then shows what the
          route answers at rest. A closed dialog follows it no more. */
       if (r.status === 202) {
@@ -735,5 +751,5 @@
     ].filter(Boolean);
   }
 
-  MQ.proc = { summary, runs, isOpen, word, mark, change, span, percent, sentence, drawer, workerDrawer, send, columns, normalize, STATES, OPEN };
+  MQ.proc = { summary, runs, isOpen, word, mark, change, span, percent, sentence, drawer, workerDrawer, send, fileRuns, columns, normalize, STATES, OPEN };
 })();
