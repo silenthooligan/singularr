@@ -182,6 +182,10 @@ pub struct ServiceDid {
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LogView {
+    /// The receipt of a held import that can be checked again. The server
+    /// rechecks the rule, file and the caller when a retry is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_entry: Option<String>,
     pub at: DateTime<Utc>,
     /// `shadow`, `held`, `skipped`, `sending`, `sent`, `queued`, `refused` or `failed`.
     pub outcome: String,
@@ -214,6 +218,9 @@ pub struct LogView {
 /// `GET /api/v1/processing/rules/{id}/log`.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct LogPage {
+    /// Use as the before parameter for the next page of older decisions.
+    #[serde(skip_serializing_if = "Option::is_none", rename = "nextBefore")]
+    pub next_before: Option<String>,
     pub entries: Vec<LogView>,
     pub counts: OutcomeCounts,
 }
@@ -221,6 +228,8 @@ pub struct LogPage {
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct LogQuery {
+    /// The entry returned as nextBefore on the previous page.
+    pub before: Option<i64>,
     /// Entries, newest first: 100 when left out, at most 500.
     #[param(value_type = Option<i64>)]
     pub limit: Option<String>,
@@ -644,7 +653,7 @@ async fn rules_log(
     ApiPath(id): ApiPath<i64>,
     ApiQuery(q): ApiQuery<LogQuery>,
 ) -> AppResult<Json<LogPage>> {
-    store::rule(&state.pool, id)
+    let rule = store::rule(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no rule {id}.")))?;
     let limit = match q.limit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -654,7 +663,18 @@ async fn rules_log(
             .map_err(|_| AppError::bad_request(format!("`limit` is a whole number, not `{n}`.")))?,
     }
     .clamp(1, LOG_MAX);
-    let rows = store::rule_log(&state.pool, id, limit).await?;
+    let mut rows = store::rule_log_before(&state.pool, id, limit + 1, q.before).await?;
+    let next_before = if rows.len() > limit as usize {
+        rows.pop();
+        rows.last().map(|r| r.id.to_string())
+    } else {
+        None
+    };
+    let receipts = {
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let mut conn = state.pool.acquire().await?;
+        store::held_imports(&mut conn, &rule, &ids).await?
+    };
     let mut counts = OutcomeCounts::default();
     for n in store::log_counts(&state.pool)
         .await?
@@ -669,11 +689,16 @@ async fn rules_log(
     let cards = super::processing::run_titles(&state, &titles).await?;
     let did = service_runs(store::of_titles(&state.pool, &titles, 2000).await?);
     Ok(Json(LogPage {
+        next_before,
         entries: rows
             .into_iter()
             .map(|r| {
                 let file = file_name(&r.path).to_string();
                 LogView {
+                    retry_entry: receipts
+                        .iter()
+                        .find(|e| e.id == r.id)
+                        .map(|e| e.id.to_string()),
                     service_did: r
                         .title_id
                         .and_then(|t| did.get(&(t, file.clone())))
@@ -784,6 +809,68 @@ async fn rules_run(
     .into_response())
 }
 
+/// The run opened for a single import.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportRetry {
+    pub run: String,
+}
+
+/// Check a held import again without replaying the rest of the rule. Use only
+/// the receipt returned in `retryEntry`. The same import cannot be claimed twice.
+#[utoipa::path(post,path="/api/v1/processing/rules/{id}/log/{entry}/retry",tag="processing",
+    params(("id" = i64,Path,description = "The rule's id"),("entry" = i64,Path,description = "The held import receipt")),
+    responses((status = 200,body = ImportRetry),(status = 401,body = ProblemDoc),
+        (status = 403,body = ProblemDoc),(status = 404,body = ProblemDoc),
+        (status = 409,description = "The entry changed or the file cannot be queued",body = ProblemDoc)))]
+async fn retry_import(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath((id, entry)): ApiPath<(i64, i64)>,
+) -> AppResult<Response> {
+    let rule = store::rule(&state.pool, id)
+        .await?
+        .ok_or_else(|| AppError::not_found(format!("There is no rule {id}.")))?;
+    let changed = || {
+        problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Import changed",
+            "This import is no longer available to retry. Reload the rule log.",
+        )
+    };
+    if !rule.enabled || rule.run_on != ON_IMPORT || !triggers::names_a_flow(&rule) {
+        return Ok(changed());
+    }
+    let info = flow_info(&state).await?;
+    may_start(&caller, &rule.service, &rule.flow, &info)?;
+    let active = state.policy.current();
+    let starter = super::processing_runs::RuleStarter(state.clone());
+    match rules::retry_import(
+        &state.pool,
+        &state.journal,
+        &state.engines,
+        &active.policy,
+        &rule,
+        entry,
+        state.config.sync.enabled,
+        &state.outbox(),
+        &caller.actor(),
+        &starter,
+    )
+    .await
+    {
+        Ok(Some(run)) => Ok(Json(ImportRetry { run }).into_response()),
+        Ok(None) => Ok(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Import still held",
+            "The file could not be queued. Check title protection, active runs, the source file and processing access.",
+        )),
+        Err(rules::RequestRunError::Changed) => Ok(changed()),
+        Err(e) => Err(AppError::Internal(e.to_string())),
+    }
+}
+
 /// The processing rules routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -795,6 +882,10 @@ pub fn router() -> Router<AppState> {
         )
         .route("/processing/rules/{id}/log", get(rules_log))
         .route("/processing/rules/{id}/run", post(rules_run))
+        .route(
+            "/processing/rules/{id}/log/{entry}/retry",
+            post(retry_import),
+        )
 }
 
 #[derive(OpenApi)]
@@ -806,7 +897,8 @@ pub fn router() -> Router<AppState> {
     rules_remove,
     rules_preview,
     rules_log,
-    rules_run
+    rules_run,
+    retry_import
 ))]
 struct RulesDoc;
 

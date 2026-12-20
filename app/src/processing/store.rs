@@ -654,8 +654,8 @@ pub async fn insert_log(conn: &mut PgConnection, entries: &[NewLog]) -> Result<u
         written += sqlx::query(
             "INSERT INTO processing_rule_log
                  (rule_id, rule_version, event_id, title_id, copy_id, path, service, flow,
-                  outcome, detail, evidence, run_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                  outcome, detail, evidence, run_id, import_identity)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT DO NOTHING",
         )
         .bind(e.rule_id)
@@ -670,6 +670,7 @@ pub async fn insert_log(conn: &mut PgConnection, entries: &[NewLog]) -> Result<u
         .bind(&e.detail)
         .bind(&e.evidence)
         .bind(&e.run_id)
+        .bind(&e.import_identity)
         .execute(&mut *conn)
         .await?
         .rows_affected();
@@ -677,22 +678,102 @@ pub async fn insert_log(conn: &mut PgConnection, entries: &[NewLog]) -> Result<u
     Ok(written)
 }
 
+/// Recheck both a saved edit and its actual worker documents under the flow lock.
+pub async fn same_worker_apply(
+    conn: &mut PgConnection,
+    key: &str,
+    version: i32,
+    worker: &str,
+    apply: i64,
+) -> Result<bool, sqlx::Error> {
+    lock_flow(conn, key).await?;
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM processing_flows WHERE key=$1 AND current_version=$2 AND removed_at IS NULL)
+         AND EXISTS (SELECT FROM processing_flow_applies WHERE key=$1 AND id=$3 AND integration=$4 AND state='applied')
+         AND NOT EXISTS (SELECT FROM processing_flow_applies WHERE key=$1 AND (id>$3 OR state='pending'))"
+    ).bind(key).bind(version).bind(apply).bind(worker).fetch_one(conn).await
+}
+
+/// The original import receipt. A retry cannot choose its own title, path or copy.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct HeldImport {
+    pub id: i64,
+    pub import_identity: serde_json::Value,
+    pub event_id: i64,
+    pub title_id: i64,
+    pub copy_id: i64,
+    pub path: String,
+}
+
+/// Only the newest decision for this rule and copy can be retried. The caller
+/// supplies the ids of a page of log entries or of a single entry to recheck.
+pub async fn held_imports(
+    conn: &mut PgConnection,
+    rule: &RuleRow,
+    entries: &[i64],
+) -> Result<Vec<HeldImport>, sqlx::Error> {
+    if entries.is_empty()
+        || !rule.enabled
+        || rule.run_on != super::rules::ON_IMPORT
+        || !super::triggers::names_a_flow(rule)
+    {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as::<_, HeldImport>(
+        "SELECT l.id, l.event_id, l.title_id, l.copy_id, l.path, l.import_identity
+         FROM processing_rule_log l
+         JOIN copies c ON c.id=l.copy_id AND c.title_id=l.title_id
+         JOIN titles t ON t.id=c.title_id
+         WHERE l.id = ANY($1) AND l.rule_id = $2 AND l.rule_version = $3
+           AND l.import_identity = jsonb_build_array(c.engine,c.engine_title_id,c.engine_file_id,t.kind,t.tmdb_id)
+           AND l.service = $4 AND l.flow = $5
+           AND l.event_id IS NOT NULL AND l.title_id IS NOT NULL AND l.copy_id IS NOT NULL
+           AND l.path <> '' AND l.run_id IS NULL AND l.act_id IS NULL
+           AND (l.outcome = 'held' OR (l.outcome = 'skipped' AND l.detail = $6))
+           AND NOT EXISTS (SELECT FROM processing_rule_log newer
+                  WHERE newer.rule_id=l.rule_id AND newer.copy_id=l.copy_id
+                    AND newer.event_id IS NOT NULL AND newer.id > l.id)
+           AND NOT EXISTS (SELECT FROM processing_rule_log claimed
+                  WHERE claimed.path=l.path AND claimed.outcome IN ('sending', 'sent', 'queued'))",
+    )
+    .bind(entries)
+    .bind(rule.id)
+    .bind(rule.version)
+    .bind(&rule.service)
+    .bind(&rule.flow)
+    .bind(super::rules::OPEN_RUN)
+    .fetch_all(conn)
+    .await
+}
+
 /// A rule's log, the newest first, at most `limit` entries. A claim needs a look while its act is
 /// unknown: its send got no clear answer. No read found the run it opened. A claim whose act the
 /// owner marked not sent is failed: its file can be sent again.
 pub async fn rule_log(pool: &PgPool, rule: i64, limit: i64) -> Result<Vec<LogRow>, sqlx::Error> {
+    rule_log_before(pool, rule, limit, None).await
+}
+
+/// Keep the existing time and id order even when more imports arrive.
+pub async fn rule_log_before(
+    pool: &PgPool,
+    rule: i64,
+    limit: i64,
+    before: Option<i64>,
+) -> Result<Vec<LogRow>, sqlx::Error> {
     sqlx::query_as::<_, LogRow>(
         "SELECT l.id, l.rule_id, l.rule_version, l.at, l.event_id, l.title_id, l.copy_id, l.path,
                 l.service, l.flow, l.outcome, l.detail, l.evidence, l.run_id, l.act_id,
                 COALESCE(l.outcome = 'sending' AND a.state = 'unknown', false) AS attention,
                 COALESCE(a.state = 'failed' AND a.error_class = $3, false) AS marked_not_sent
          FROM processing_rule_log l LEFT JOIN acts a ON a.id = l.act_id
-         WHERE l.rule_id = $1
+         WHERE l.rule_id = $1 AND ($4::bigint IS NULL OR (l.at,l.id) <
+             (SELECT at,id FROM processing_rule_log WHERE rule_id=$1 AND id=$4))
          ORDER BY l.at DESC, l.id DESC LIMIT $2",
     )
     .bind(rule)
     .bind(limit)
     .bind(crate::core::outbox::BY_HAND)
+    .bind(before)
     .fetch_all(pool)
     .await
 }

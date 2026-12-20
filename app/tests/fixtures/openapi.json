@@ -9941,6 +9941,16 @@
             }
           },
           {
+            "name": "before",
+            "in": "query",
+            "description": "The entry returned as nextBefore on the previous page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
             "name": "limit",
             "in": "query",
             "description": "Entries, newest first: 100 when left out, at most 500.",
@@ -9971,6 +9981,86 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/processing/rules/{id}/log/{entry}/retry": {
+      "post": {
+        "tags": [
+          "processing"
+        ],
+        "summary": "Check a held import again without replaying the rest of the rule. Use only\nthe receipt returned in `retryEntry`. The same import cannot be claimed twice.",
+        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`, the worker's `enqueue` and the manager actions needed for the file.",
+        "operationId": "retry_import",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The rule's id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "entry",
+            "in": "path",
+            "description": "The held import receipt",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportRetry"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The entry changed or the file cannot be queued",
             "content": {
               "application/json": {
                 "schema": {
@@ -27302,6 +27392,18 @@
         },
         "additionalProperties": false
       },
+      "ImportRetry": {
+        "type": "object",
+        "description": "The run opened for a single import.",
+        "required": [
+          "run"
+        ],
+        "properties": {
+          "run": {
+            "type": "string"
+          }
+        }
+      },
       "ImportView": {
         "type": "object",
         "description": "One import as the API shows it.",
@@ -30115,6 +30217,13 @@
             "items": {
               "$ref": "#/components/schemas/LogView"
             }
+          },
+          "nextBefore": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Use as the before parameter for the next page of older decisions."
           }
         }
       },
@@ -30185,6 +30294,13 @@
           },
           "path": {
             "type": "string"
+          },
+          "retryEntry": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The receipt of a held import that can be checked again. The server\nrechecks the rule, file and the caller when a retry is requested."
           },
           "run": {
             "type": [

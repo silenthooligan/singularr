@@ -161,6 +161,7 @@ pub struct NewLog {
     /// Its row was written as a claim with its send's act ([`store::claim_send`]). The act's
     /// changes settle it.
     pub claimed: bool,
+    pub import_identity: Option<Value>,
     pub rule_id: i64,
     pub rule_version: i32,
     pub event_id: Option<i64>,
@@ -182,6 +183,7 @@ pub use super::sends::NO_CLEAR_ANSWER;
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuleFile {
     pub copy: i64,
+    pub import_identity: Value,
     pub title: TitleRef,
     pub library: String,
     /// The whole path. `None` when its manager names no folder.
@@ -226,6 +228,7 @@ impl RuleFile {
         RuleFile {
             copy: row.id,
             path: row.full_path(),
+            import_identity: row.import_identity,
             title: TitleRef {
                 id: row.title_id,
                 kind: row.kind,
@@ -547,6 +550,9 @@ async fn apply(
         };
         let mut entry = NewLog {
             claimed: false,
+            import_identity: event
+                .filter(|_| triggers::names_a_flow(rule))
+                .map(|_| file.import_identity.clone()),
             rule_id: rule.id,
             rule_version: rule.version,
             event_id: event,
@@ -1056,6 +1062,113 @@ pub enum RequestRunError {
     Queue(String),
 }
 
+/// Retry one import decision without touching either cursor. A still-held
+/// import leaves no new log row. A successful retry keeps the original
+/// receipt and writes the new claim and run in the same transaction.
+#[allow(clippy::too_many_arguments)]
+pub async fn retry_import(
+    pool: &PgPool,
+    journal: &Journal,
+    engines: &EngineSet,
+    policy: &Policy,
+    rule: &RuleRow,
+    entry: i64,
+    sync: bool,
+    outbox: &Outbox,
+    actor: &str,
+    starter: &dyn Starter,
+) -> Result<Option<String>, RequestRunError> {
+    let (original, snapshot) = {
+        let mut conn = pool.acquire().await?;
+        let original = store::held_imports(&mut conn, rule, &[entry])
+            .await?
+            .pop()
+            .ok_or(RequestRunError::Changed)?;
+        let snapshot = catalog_store::lock_rule_copy(&mut conn, original.copy_id)
+            .await?
+            .ok_or(RequestRunError::Changed)?;
+        (original, snapshot)
+    };
+    if snapshot.file.import_identity != original.import_identity
+        || snapshot.file.title_id != original.title_id
+        || snapshot.file.full_path().as_deref() != Some(original.path.as_str())
+    {
+        return Err(RequestRunError::Changed);
+    }
+    let file = RuleFile::of(snapshot.file.clone());
+    let evidence = matches(&rule.conditions, &file, policy).ok_or(RequestRunError::Changed)?;
+    let Some(applied) = store::last_apply(pool, &rule.flow).await? else {
+        return Ok(None);
+    };
+    let flows = flow_plans(pool, engines, sync, Some(starter), &[(rule, &file)]).await?;
+    let Some(Ok(plan)) = flows.prepared.get(&(rule.flow.clone(), file.copy)) else {
+        return Ok(None);
+    };
+    if plan.worker != applied.integration
+        || plan.flow_key != rule.flow
+        || plan.source_path != original.path
+        || plan.source_size != file.size
+        || plan.title_id != Some(file.title.id)
+    {
+        return Err(RequestRunError::Changed);
+    }
+    let Some(print) = plan.planned_print.as_deref() else {
+        return Ok(None);
+    };
+    if runs::source_print(&original.path, file.size)
+        .await
+        .ok()
+        .as_deref()
+        != Some(print)
+    {
+        return Ok(None);
+    }
+    // The manager and the file probe are slow. Never hold the journal across
+    // those reads and never accept a changed receipt, rule or copy afterwards.
+    let mut tx = journal.begin(pool).await?;
+    if !store::lock_enabled_version(tx.conn(), rule.id, rule.version).await?
+        || !store::same_worker_apply(
+            tx.conn(),
+            &rule.flow,
+            plan.flow_version,
+            &plan.worker,
+            applied.id,
+        )
+        .await?
+        || store::held_imports(tx.conn(), rule, &[entry])
+            .await?
+            .as_slice()
+            != std::slice::from_ref(&original)
+        || catalog_store::lock_rule_copy(tx.conn(), file.copy)
+            .await?
+            .as_ref()
+            != Some(&snapshot)
+    {
+        return Err(RequestRunError::Changed);
+    }
+    sqlx::query("LOCK TABLE processing_protections IN SHARE MODE")
+        .execute(tx.conn())
+        .await?;
+    let mut entries = apply(
+        &mut tx,
+        pool,
+        engines,
+        sync,
+        outbox,
+        Some(actor),
+        &flows,
+        vec![(rule, &file, evidence, Some(original.event_id))],
+        &mut HashSet::new(),
+    )
+    .await
+    .map_err(RequestRunError::Queue)?;
+    let Some(run) = entries.pop().filter(|e| e.claimed).and_then(|e| e.run_id) else {
+        return Ok(None);
+    };
+    tx.commit().await?;
+    Ok(Some(run))
+}
+
 /// Run a rule now for the files it matches: the ones not sent before, at most [`REQUEST_MAX`],
 /// each decided and logged like an import. The caller checks that the rule is on. The sends go to
 /// `outbox`. Without a starter ([`request_run_with`]) a rule on one of Singularr's flows queues
@@ -1178,6 +1291,7 @@ mod tests {
         let media = run_time.map(|t| serde_json::json!({"runTime": t}));
         RuleFile::of(RuleFileRow {
             id: 1,
+            import_identity: Value::Null,
             title_id: 7,
             title: "Title".to_string(),
             kind: "movie".to_string(),

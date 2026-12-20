@@ -317,14 +317,53 @@
       }
 
       /* A rule's log in a drawer: what it sent and would have sent, next to what the service did. */
-      async function log(rule) {
-        const page = await MQ.api(`/processing/rules/${rule.id}/log`);
-        const entries = page?.entries || [];
-        const d = MQ.drawer({ title: rule.name, label: rule.name, wide: true, sub: rule.when === 'request' ? 'On request' : 'On import', body: html`<div id="pr-log"></div>` });
+      async function log(rule, before = '') {
+        const d = MQ.drawer({ title: rule.name, label: rule.name, wide: true,
+          sub: rule.when === 'request' ? 'On request' : 'On import',
+          body: html`<div role="status">Loading log…</div>` });
+        const body = $('.mq-drawer-body', d.el);
+        const query = before ? `?before=${encodeURIComponent(before)}` : '';
+        const page = await MQ.api(`/processing/rules/${rule.id}/log${query}`);
+        if (MQ.drawer.current !== d || !d.el.isConnected || shownTab !== 'rules') return;
+        if (!Array.isArray(page?.entries)) {
+          body.innerHTML = String(html`<p role="alert">Couldn't load this part of the rule log.</p>
+            <button type="button" class="mq-btn" data-reload-log>Retry</button>`);
+          $('[data-reload-log]', body).onclick = () => log(rule, before);
+          return;
+        }
+        const entries = page.entries;
+        body.innerHTML = String(html`<div id="pr-log"></div><div class="mq-row pr-log-nav">
+          ${before ? html`<button type="button" class="mq-btn mq-btn--sm" data-log-newest>Newest entries</button>` : ''}
+          ${page.nextBefore ? html`<button type="button" class="mq-btn mq-btn--sm" data-log-older>Older entries</button>` : ''}</div>`);
         /* A send not confirmed holds its file: the row offers Mark not sent alone. Marked, the file is free and the
            row offers Send: the send dialog, a click each time. It opens with the whole title record: its line of the
            file's last run shows. A title that does not load opens nothing. */
         d.el.addEventListener('click', async e => {
+          if (e.target.closest('[data-log-newest], [data-log-older]')) {
+            const next = e.target.closest('[data-log-older]') ? page.nextBefore : '';
+            await log(rule, next);
+            return;
+          }
+          const retry = e.target.closest('[data-retry-import]');
+          if (retry && !retry.disabled) {
+            const receipt = retry.dataset.retryImport;
+            if (!entries.some(x => x.retryEntry === receipt)) return;
+            retry.disabled = true;
+            retry.textContent = 'Checking…';
+            const r = await MQ.send('POST', `/processing/rules/${rule.id}/log/${encodeURIComponent(receipt)}/retry`);
+            if (!r.ok) {
+              retry.disabled = false;
+              retry.textContent = 'Retry import';
+              const message = r.status === 409 && typeof r.data?.detail === 'string'
+                ? r.data.detail : "Couldn't retry the import. Refresh the log before trying again.";
+              MQ.toast(message, 'bad');
+              return;
+            }
+            MQ.toast('Import queued', 'ok');
+            if (MQ.drawer.current === d && shownTab === 'rules') await log(rule);
+            if (shownTab === 'rules') await rules();
+            return;
+          }
           const n = e.target.closest('[data-notsent]');
           if (n) { MQ.notSent(n.dataset.notsent, () => log(rule), 'Rules can send this file again.'); return; }
           const b = e.target.closest('[data-resend]'); if (!b) return;
@@ -334,13 +373,13 @@
           const held = (t.library?.editions || []).flatMap(ed => ed.files || []).find(file => file.fileName === x.file);
           MQ.proc.send(t, held || { fileName: x.file });
         });
-        MQ.table($('#pr-log', d.el), { id: 'pr-log', rows: entries, toolbar: false, pageSize: 50, empty: { title: 'No matches' },
+        MQ.table($('#pr-log', d.el), { id: 'pr-log-entries', rows: entries, toolbar: false, pageSize: 0, empty: { title: 'No matches' },
           columns: [
             { key: 'at', label: 'Date', type: 'rel', always: true, cls: 'c-dim' },
-            { key: 'file', label: 'File', render: x => html`<span class="mq-cell-two"><b>${x.title?.title || x.file}</b><small class="mono">${x.file}</small></span>` },
-            { key: 'outcome', label: 'Status', render: x => html`${outcome(x.attention ? 'unconfirmed' : outcomeOf(rule, x.outcome))}${x.detail ? html` <span class="pr-meta">${x.detail}</span>` : ''}${x.attention && x.act ? html` <button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}">Mark not sent</button>` : ''}${x.markedNotSent ? html` <button type="button" class="mq-btn mq-btn--sm" data-resend="${x.path}">Send</button>` : ''}` },
+            { key: 'file', label: 'File', cls: 'c-wrap', render: x => html`<span class="mq-cell-two"><b>${x.title?.title || x.file}</b>${x.retryEntry && x.path ? html`<small class="mono pr-log-path">${x.path}</small>` : x.title?.title ? html`<small class="mono">${x.file}</small>` : ''}</span>` },
+            { key: 'outcome', label: 'Status', cls: 'c-wrap', render: x => html`<span class="pr-log-result">${outcome(x.attention ? 'unconfirmed' : outcomeOf(rule, x.outcome))}${x.detail ? html` <span class="pr-meta">${x.detail}</span>` : ''}${x.retryEntry && rule.enabled && rule.canRun && rule.when === 'import' && rule.service === OWN ? html` <button type="button" class="mq-btn mq-btn--sm" data-retry-import="${x.retryEntry}">Retry import</button>` : ''}${x.attention && x.act ? html` <button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}">Mark not sent</button>` : ''}${x.markedNotSent ? html` <button type="button" class="mq-btn mq-btn--sm" data-resend="${x.path}">Send</button>` : ''}</span>` },
             { key: 'serviceDid', label: 'Service run', render: x => (x.serviceDid ? html`<span class="mq-cell-two"><b>${x.serviceDid.flow}</b><small>${MQ.join([P().word({ state: x.serviceDid.state }), x.serviceDid.trigger], ' · ')}</small></span>` : html`<span class="faint">None</span>`) },
-            { key: 'evidence', label: 'Why', cls: 'hide-md c-dim' },
+            { key: 'evidence', label: 'Why', cls: 'hide-md c-dim c-wrap' },
           ] });
       }
 

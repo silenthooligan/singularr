@@ -181,6 +181,7 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
     let path = "/movies/A Movie (2020)/A Movie.mkv".to_string();
     let entry = NewLog {
         claimed: false,
+        import_identity: None,
         rule_id: rule.id,
         rule_version: rule.version,
         event_id: None,
@@ -656,6 +657,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
         .unwrap();
     let cut_short = NewLog {
         claimed: false,
+        import_identity: None,
         rule_id: on_import.id,
         rule_version: on_import.version,
         event_id: Some(imported),
@@ -1069,6 +1071,7 @@ async fn claimed_send(
     drop(conn);
     let entry = NewLog {
         claimed: false,
+        import_identity: None,
         rule_id: rule.id,
         rule_version: rule.version,
         event_id: None,

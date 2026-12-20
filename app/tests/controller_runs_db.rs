@@ -705,6 +705,18 @@ fn state_with(
     tdarr: bool,
     worker: bool,
 ) -> AppState {
+    state_with_root(pool, journal, fake, flows, tdarr, worker, None)
+}
+
+fn state_with_root(
+    pool: &PgPool,
+    journal: Journal,
+    fake: &Arc<FakeTdarr>,
+    flows: &str,
+    tdarr: bool,
+    worker: bool,
+    movies: Option<String>,
+) -> AppState {
     let flows: &'static str = Box::leak(flows.to_string().into_boxed_str());
     let mut env = BTreeMap::from([
         ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
@@ -719,6 +731,7 @@ fn state_with(
         env.insert("TDARR_URL", TDARR);
     }
     let mut config = Config::from(&env).unwrap();
+    config.movie_folders.roots.extend(movies);
     config.placement_socket = worker.then(|| {
         Path::new(flows)
             .parent()
@@ -2702,6 +2715,404 @@ async fn a_pass_reads_a_file_once_for_two_rules_and_none_that_processing_made() 
             (other.as_str(), "skipped", Some("Processing result"))
         );
     }
+    assert_eq!(r.rule_runs().await, 1);
+    r.done().await;
+}
+
+/// A manual run can temporarily prevent the import from claiming a source.
+/// A newer import of that copy retires the old receipt even before it queues.
+#[tokio::test]
+async fn a_held_import_waits_for_an_open_run_and_retires_an_older_receipt() {
+    use singularr::processing::rules;
+    let Some(r) = ruled("held_behind_manual").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    let starter = singularr::api::processing_runs::RuleStarter(r.st.clone());
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = r.st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&starter),
+        )
+    };
+    pass().await.unwrap();
+    let rule = r.rule(OWNER, "Convert H.264", rules::ON_IMPORT, &[]).await;
+    let copy = r.copy_at(&r.place.source()).await;
+    let request = json!({"title":"movie-603","file":NAME,"flow":"convert-hevc","service":"tdarr"});
+    let (status, opened) = call(&r.app, "POST", "/api/v1/processing/runs", Some(request)).await;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    let log = format!("/api/v1/processing/rules/{rule}/log");
+    let mut receipts = Vec::new();
+    for _ in 0..2 {
+        r.import(copy).await;
+        assert_eq!(pass().await.unwrap().sent, 0);
+        let (_, page) = call(&r.app, "GET", &log, None).await;
+        let latest = &page["entries"][0];
+        // An already open run is held during preparation. A race at the
+        // claim can instead produce a skipped entry with the same reason.
+        assert_eq!(latest["outcome"], "held", "{page}");
+        assert_eq!(latest["detail"], rules::OPEN_RUN);
+        let entry = latest["retryEntry"].as_str().unwrap();
+        let retry = format!("{log}/{entry}/retry");
+        assert_eq!(
+            call(&r.app, "POST", &retry, None).await.0,
+            StatusCode::CONFLICT
+        );
+        receipts.push(retry);
+    }
+    assert!(r.claims().await.is_empty());
+    // A manual check while the file is still held must not supersede its import.
+    let (status, check) = call(
+        &r.app,
+        "POST",
+        &format!("/api/v1/processing/rules/{rule}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{check}");
+    assert_eq!(check["sent"], 0);
+    let (_, page) = call(&r.app, "GET", &log, None).await;
+    assert!(page["entries"][0]["event"].is_null());
+    assert!(page["entries"][1]["retryEntry"].is_string(), "{page}");
+    assert!(page["entries"][2].get("retryEntry").is_none());
+    let markers = || {
+        sqlx::query_as::<_, (String, Value)>(
+            "SELECT name,value FROM markers WHERE scope='processing' ORDER BY name",
+        )
+        .fetch_all(pool)
+    };
+    let before = markers().await.unwrap();
+    sqlx::query("UPDATE processing_runs SET state='cancelled' WHERE id=$1")
+        .bind(opened["run"]["id"].as_str().unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&r.app, "POST", &receipts[0], None).await.0,
+        StatusCode::CONFLICT
+    );
+    // The movie mount is back for the first retry. Reading the MKV fills
+    // the previously empty probe cache without changing its edition.
+    let st = state_with_root(
+        pool,
+        r.st.journal.clone(),
+        &r.fake,
+        &r.place.at("flows"),
+        true,
+        true,
+        Some(r.place.at("media/movies")),
+    );
+    st.engines
+        .access
+        .set(pool, &st.journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let mounted = routes::router(st);
+    let probe = || {
+        sqlx::query_scalar::<_, Option<String>>("SELECT edition_probe_path FROM copies WHERE id=$1")
+            .bind(copy)
+            .fetch_one(pool)
+    };
+    assert_eq!(probe().await.unwrap(), None);
+    let (status, queued) = call(&mounted, "POST", &receipts[1], None).await;
+    assert_eq!(
+        probe().await.unwrap().as_deref(),
+        Some(r.place.source().as_str())
+    );
+    assert_eq!(status, StatusCode::OK, "{queued}");
+    assert_eq!(r.rule_runs().await, 1);
+    assert_eq!(r.claims().await, vec![r.place.source()]);
+    assert_eq!(markers().await.unwrap(), before);
+    r.done().await;
+}
+
+/// Change something only after the real planner has finished reading it.
+struct ChangedAfterPlan<'a> {
+    starter: &'a singularr::api::processing_runs::RuleStarter,
+    change: &'static str,
+}
+
+#[async_trait::async_trait]
+impl singularr::processing::triggers::Starter for ChangedAfterPlan<'_> {
+    async fn ready(&self, key: &str) -> Result<singularr::processing::triggers::Ready, String> {
+        self.starter.ready(key).await
+    }
+    async fn prepare(
+        &self,
+        file: &singularr::processing::rules::RuleFile,
+        flows: &[&singularr::processing::triggers::Ready],
+    ) -> Vec<Result<singularr::processing::triggers::Prepared, String>> {
+        let plans = self.starter.prepare(file, flows).await;
+        assert!(plans[0].is_ok(), "{plans:?}");
+        let pool = &self.starter.0.pool;
+        match self.change {
+            "file" => {
+                let path = file.path.as_ref().unwrap();
+                let mut bytes = std::fs::read(path).unwrap();
+                bytes[0] ^= 1;
+                std::fs::write(path, bytes).unwrap();
+            }
+            "flow" => {
+                sqlx::query(
+                    "UPDATE processing_flows SET removed_at=now(),removed_by='owner' WHERE key=$1",
+                )
+                .bind(&flows[0].key)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            "edition" => {
+                sqlx::query(
+                    "UPDATE copies SET edition_label='Extended',edition_marked=true WHERE id=$1",
+                )
+                .bind(file.copy)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        plans
+    }
+}
+
+/// An import can be retried only through its own receipt. Without a readable
+/// source the same receipt remains available. Changing a rule retires it.
+#[tokio::test]
+async fn a_held_import_rechecks_the_exact_copy_and_queues_it_once() {
+    use singularr::core::model::{Area, Grant, SINGULARR};
+    use singularr::processing::rules;
+    let Some(r) = ruled("held_import").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    let starter = singularr::api::processing_runs::RuleStarter(r.st.clone());
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = r.st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&starter),
+        )
+    };
+    pass().await.unwrap();
+    let rule = r.rule(OWNER, "Convert H.264", rules::ON_IMPORT, &[]).await;
+    let other = r.second_copy().await;
+    let copy = r.copy_at(&other).await;
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes+1 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    r.import(copy).await;
+    assert_eq!(pass().await.unwrap().sent, 0);
+    let cursor = store::rules_cursor(pool).await.unwrap();
+    let log = format!("/api/v1/processing/rules/{rule}/log");
+    let (_, entries) = call(&r.app, "GET", &log, None).await;
+    let row = &entries["entries"][0];
+    assert_eq!(row["outcome"], "held", "{entries}");
+    let entry = row["retryEntry"].as_str().unwrap();
+    let retry = format!("{log}/{entry}/retry");
+    let again = || call(&r.app, "POST", &retry, None);
+    assert_eq!(again().await.0, StatusCode::CONFLICT);
+    assert!(r.claims().await.is_empty());
+    // A catalog correction may preserve the row ids and the file path.
+    sqlx::query("UPDATE titles SET tmdb_id=604 WHERE tmdb_id=603")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(again().await.0, StatusCode::CONFLICT);
+    let (_, remapped) = call(&r.app, "GET", &log, None).await;
+    assert!(remapped["entries"][0].get("retryEntry").is_none());
+    sqlx::query("UPDATE titles SET tmdb_id=603 WHERE tmdb_id=604")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE copies SET engine_file_id=458 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (_, remapped) = call(&r.app, "GET", &log, None).await;
+    assert!(remapped["entries"][0].get("retryEntry").is_none());
+    sqlx::query("UPDATE copies SET engine_file_id=457 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes-1 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let active = store::rule(pool, rule).await.unwrap().unwrap();
+    let bytes = std::fs::read(&other).unwrap();
+    for change in ["file", "flow", "edition"] {
+        let changed = ChangedAfterPlan {
+            starter: &starter,
+            change,
+        };
+        let result = rules::retry_import(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            &active,
+            entry.parse().unwrap(),
+            true,
+            &outbox,
+            ACTOR,
+            &changed,
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(None) | Err(rules::RequestRunError::Changed)),
+            "{change}: {result:?}"
+        );
+        assert!(r.claims().await.is_empty());
+        assert_eq!(r.rule_runs().await, 0);
+        assert_eq!(store::rule_log(pool, rule, 10).await.unwrap().len(), 1);
+        if change == "file" {
+            std::fs::write(&other, &bytes).unwrap();
+        }
+        if change == "flow" {
+            sqlx::query("UPDATE processing_flows SET removed_at=NULL,removed_by=NULL WHERE key=$1")
+                .bind(&active.flow)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        if change == "edition" {
+            sqlx::query(
+                "UPDATE copies SET edition_label='Theatrical',edition_marked=false WHERE id=$1",
+            )
+            .bind(copy)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+    // Neither a runs-only key nor an owner can skip a required check.
+    let key = key_with(
+        &r.st,
+        "Starts",
+        vec![Grant::only(Area::Processing, &[(SINGULARR, &["runs"])])],
+    )
+    .await;
+    assert_eq!(
+        call_as(
+            &r.app,
+            ("authorization", key.as_str()),
+            "POST",
+            &retry,
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let limited = key_with(
+        &r.st,
+        "No manager",
+        vec![Grant::only(
+            Area::Processing,
+            &[(SINGULARR, &["runs"]), ("tdarr", &["enqueue"])],
+        )],
+    )
+    .await;
+    let (status, problem) = call_as(
+        &r.app,
+        ("authorization", limited.as_str()),
+        "POST",
+        &retry,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert!(r.claims().await.is_empty());
+    let protect = "/api/v1/processing/protections/movie-603";
+    assert_eq!(
+        call(&r.app, "PUT", protect, Some(json!({}))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(again().await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        call(&r.app, "DELETE", protect, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    sqlx::query("UPDATE copies SET relative_path='new.mkv' WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(again().await.0, StatusCode::CONFLICT);
+    sqlx::query("UPDATE copies SET relative_path=$2 WHERE id=$1")
+        .bind(copy)
+        .bind(NAME)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(r.claims().await.is_empty());
+    assert_eq!(r.rule_runs().await, 0);
+    let (a, b) = tokio::join!(again(), again());
+    let mut codes = [a.0.as_u16(), b.0.as_u16()];
+    codes.sort();
+    assert_eq!(codes, [200, 409], "{a:?} {b:?}");
+    assert_eq!(r.claims().await, vec![other]);
+    assert_eq!(r.rule_runs().await, 1);
+    assert_eq!(store::rules_cursor(pool).await.unwrap(), cursor);
+    let (_, updated) = call(&r.app, "GET", &log, None).await;
+    let history = updated["entries"].as_array().unwrap();
+    assert_eq!(history.len(), 2, "{updated}");
+    assert_eq!(history[0]["event"], row["event"]);
+    assert_eq!(history[0]["outcome"], "queued");
+    assert_eq!(history[1]["outcome"], "held");
+    let (_, first_page) = call(&r.app, "GET", &format!("{log}?limit=1"), None).await;
+    let boundary = first_page["nextBefore"].as_str().unwrap();
+    let (_, second_page) = call(
+        &r.app,
+        "GET",
+        &format!("{log}?limit=1&before={boundary}"),
+        None,
+    )
+    .await;
+    assert_eq!(first_page["entries"][0], history[0]);
+    assert_eq!(second_page["entries"][0], history[1]);
+    assert!(second_page.get("nextBefore").is_none());
+    assert!(history.iter().all(|e| e.get("retryEntry").is_none()));
+    assert_eq!(again().await.0, StatusCode::CONFLICT);
+
+    // A new hold from a different import cannot be replayed under an edited rule.
+    let first = r.copy_at(&r.place.source()).await;
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes+1 WHERE id=$1")
+        .bind(first)
+        .execute(pool)
+        .await
+        .unwrap();
+    r.import(first).await;
+    assert_eq!(pass().await.unwrap().sent, 0);
+    let (_, fresh) = call(&r.app, "GET", &log, None).await;
+    let stale = fresh["entries"][0]["retryEntry"].as_str().unwrap();
+    sqlx::query("UPDATE processing_rules SET version=version+1 WHERE id=$1")
+        .bind(rule)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (status, error) = call(&r.app, "POST", &format!("{log}/{stale}/retry"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
     assert_eq!(r.rule_runs().await, 1);
     r.done().await;
 }

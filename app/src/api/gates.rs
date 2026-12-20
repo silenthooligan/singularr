@@ -349,6 +349,12 @@ pub const GATES: &[Gate] = &[
         PROCESSING,
         Does::Act(&["send"]),
     ),
+    gate_of(
+        "post",
+        "/processing/rules/{id}/log/{entry}/retry",
+        PROCESSING,
+        Does::Change("runs"),
+    ),
     // Protected from processing: Singularr's own mark on a title.
     gate_of(
         "put",
@@ -873,6 +879,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
             search, grab, import or removal, else `processing`; whole or narrowed. Only the owner may read a trial act."
             .to_string(),
         Does::Read => format!("**Grant:** `{area}`, whole or narrowed."),
+        Does::Change("runs") if path == "/processing/rules/{id}/log/{entry}/retry" => {
+            format!("**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: runs`, the worker's `enqueue` and the manager actions needed for the file.")
+        }
         Does::Change("runs") if path.starts_with("/processing/runs/{id}/") => {
             format!(
                 "**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: runs`. Only the owner may change a trial."

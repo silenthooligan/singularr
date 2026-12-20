@@ -491,6 +491,7 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
     drop(conn);
     let entry = NewLog {
         claimed: false,
+        import_identity: None,
         rule_id: rule.id,
         rule_version: rule.version,
         event_id: None,

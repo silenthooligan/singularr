@@ -408,9 +408,11 @@ pub async fn sim_rows(pool: &PgPool) -> Result<Vec<SimRow>, sqlx::Error> {
 
 /// A file of the library with what a processing rule asks of it: its parse, its probe, its
 /// title's tags and where it lies.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct RuleFileRow {
     pub id: i64,
+    /// Manager, record, file and title identity when the rule saw this copy.
+    pub import_identity: serde_json::Value,
     pub title_id: i64,
     pub title: String,
     pub kind: String,
@@ -455,6 +457,37 @@ pub async fn rule_files(
         .await
 }
 
+/// The manager record and file as well as the facts checked by the rule.
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+pub struct ImportCopy {
+    #[sqlx(flatten)]
+    pub file: RuleFileRow,
+    // Edition, scene, episode membership and any other naming inputs.
+    copy_facts: serde_json::Value,
+}
+
+/// Recheck the catalog facts used to plan one held import, keeping them stable
+/// through the claim. A missing manager link is no longer a usable source.
+pub async fn lock_rule_copy(
+    conn: &mut sqlx::PgConnection,
+    copy: i64,
+) -> Result<Option<ImportCopy>, sqlx::Error> {
+    sqlx::query_as::<_,ImportCopy>(
+        // The planner can fill the probe cache on the first read of a restored mount.
+        // Keep the actual title tag and assessed edition in the comparison.
+        "SELECT to_jsonb(c) - 'edition_probe_path' - 'edition_probe_mtime' AS copy_facts,
+                jsonb_build_array(c.engine,c.engine_title_id,c.engine_file_id,t.kind,t.tmdb_id) AS import_identity,
+                c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
+                te.path AS folder, c.relative_path, c.size_bytes, c.held, c.indexer_flags, c.media_info,
+                c.languages, t.original_language, COALESCE(te.tags, '{}') AS tags
+         FROM copies c
+         JOIN titles t ON t.id = c.title_id
+         JOIN title_engines te ON te.engine=c.engine AND te.engine_title_id=c.engine_title_id
+              AND te.title_id=c.title_id
+         WHERE c.id=$1 FOR SHARE OF c,t,te"
+    ).bind(copy).fetch_optional(conn).await
+}
+
 /// Yield copies in catalog order from a single PostgreSQL snapshot.
 pub fn rule_file_rows<'p>(
     pool: &'p PgPool,
@@ -465,6 +498,7 @@ pub fn rule_file_rows<'p>(
 ) -> futures::stream::BoxStream<'p, Result<RuleFileRow, sqlx::Error>> {
     sqlx::query_as::<_, RuleFileRow>(
         "SELECT c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
+                jsonb_build_array(c.engine,c.engine_title_id,c.engine_file_id,t.kind,t.tmdb_id) AS import_identity,
                 te.path AS folder, c.relative_path, c.size_bytes, c.held, c.indexer_flags, c.media_info,
                 c.languages, t.original_language, COALESCE(te.tags, '{}') AS tags
          FROM copies c
