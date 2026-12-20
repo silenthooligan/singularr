@@ -34,6 +34,36 @@
     return MQ.join([facts, changes.length ? changes.join('. ') : 'No tag changes.'], ' · ');
   };
   const owner = () => MQ.live && MQ.caller?.kind === 'owner';
+  function historyCheck(seq, id) {
+    if (!owner() || !Number.isSafeInteger(seq) || seq < 1 || !id) return '';
+    return html`<span class="mq-import-check"><button type="button" class="mq-btn mq-btn--sm" data-movie-history="${seq}">Check import history</button><span role="status"></span></span>`;
+  }
+  document.addEventListener('click', async event => {
+    const button = event.target.closest('.mq-import-check [data-movie-history]');
+    if (!button || button.getAttribute('aria-disabled') === 'true' || !owner()) return;
+    const seq = Number(button.dataset.movieHistory);
+    if (!Number.isSafeInteger(seq) || seq < 1) return;
+    const status = button.nextElementSibling;
+    button.setAttribute('aria-disabled', 'true');
+    status.textContent = 'Checking Radarr history...';
+    try {
+      const result = await MQ.fetchJson(`/journal/${seq}/movie-history`, { tries: 1, cache: 'no-store' });
+      const labels = {
+        missingFacts: 'The catalog lacks a file date or another detail needed for this comparison.',
+        noImport: 'No matching import among the last 500 Radarr events.',
+        ambiguous: 'The recent Radarr records conflict. Check the original import.',
+        importOnly: 'Found an import by movie, path, size and time. Could not confirm a related grab in the last 500 Radarr events.',
+        relatedGrab: 'Radarr lists an import with the same movie, path, size and time. A grab shares its download ID. This cannot confirm the contents of the current file.',
+      };
+      if (typeof result !== 'string' || !Object.hasOwn(labels, result)) throw new Error();
+      status.textContent = labels[result];
+    } catch (error) {
+      status.textContent = error.status === 404 ? 'Catalog entry unavailable or changed.' :
+        error.kind === 'auth' ? 'Sign in again to check import history.' : 'Could not check Radarr history. Try again.';
+    } finally {
+      button.removeAttribute('aria-disabled');
+    }
+  });
   const measure = (seq, id) => !owner() || !Number.isSafeInteger(seq) || seq < 1 || !id ? '' :
     html`<span class="mq-import-check"><button type="button" class="mq-btn mq-btn--sm" data-movie-length="${seq}">Check file length</button><span role="status"></span></span>`;
   document.addEventListener('click', async event => {
@@ -64,6 +94,6 @@
       || !matchMedia('(min-width: 721px)').matches) return null;
     const rows = [['Length', p.runtime && runtime(p.runtime)], ['Folder', p.folder && folder(p.folder)],
       ['Tags', p.tags && tags(p.tags)]].filter(([, text]) => text);
-    return !rows.length ? null : html`<dl class="mq-import-preview">${rows.map(([label, text]) => html`<dt>${label}</dt><dd>${text}${label === 'Length' ? measure(e.seq, p.runtime?.sourceId) : ''}</dd>`)}</dl>`;
+    return !rows.length ? null : html`<dl class="mq-import-preview">${rows.map(([label, text]) => html`<dt>${label}</dt><dd>${text}${label === 'Length' ? [measure(e.seq, p.runtime?.sourceId), historyCheck(e.seq, p.runtime?.sourceId)] : ''}</dd>`)}</dl>`;
   };
 })();

@@ -586,6 +586,14 @@ pub trait LibraryEngine: Send + Sync {
     /// The newest `limit` records of the manager's history, every kind of event, newest
     /// first.
     async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError>;
+    /// A complete first page for comparing movie imports. A display history
+    /// may skip incomplete rows and cannot establish that a match is unique.
+    async fn movie_import_history(
+        &self,
+        _limit: u32,
+    ) -> Result<Option<Vec<HistoryEntry>>, EngineError> {
+        Ok(None)
+    }
     /// The manager's wanted list: monitored titles it is missing, or with `cutoff` the
     /// ones it holds below the cutoff of their profile. At most `limit` entries.
     async fn wanted(&self, cutoff: bool, limit: u32) -> Result<WantedPage, EngineError>;

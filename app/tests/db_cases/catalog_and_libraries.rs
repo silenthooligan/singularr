@@ -2275,6 +2275,30 @@ async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {
         movies[0]["runtime"] = json!(100);
         movies[0]["movieFile"]["mediaInfo"] = json!({"runTime":"00:40:00"});
         movies[0]["movieFile"]["releaseGroup"] = json!("North");
+        movies[0]["path"] = json!("/movies/Pier");
+        movies[0]["movieFile"]["relativePath"] = json!("Pier.mkv");
+        movies[0]["movieFile"]["size"] = json!(53100);
+        movies[0]["movieFile"]["dateAdded"] = json!("2026-11-12T10:00:00Z");
+        let history = format!(
+            "{RADARR}/api/v3/history?page=1&pageSize=500&sortKey=date&sortDirection=descending"
+        );
+        let movie = &movies[0]["id"];
+        let import = json!({"id":90,"movieId":movie,"eventType":"downloadFolderImported",
+            "date":"2026-11-12T10:00:00Z","downloadId":"transfer-one",
+            "data":{"importedPath":"/movies/Pier/Pier.mkv","size":"53100"}});
+        let grab = json!({"id":80,"movieId":movie,"eventType":"grabbed",
+            "date":"2026-11-12T09:00:00Z","downloadId":"transfer-one"});
+        let mut records = vec![import, grab.clone()];
+        if may_act {
+            records.push(grab);
+        }
+        recorded.answer(
+            Method::Get,
+            &history,
+            200,
+            &json!({"page":1,"pageSize":500,"records":records,"totalRecords":records.len()})
+                .to_string(),
+        );
         record_radarr(
             &recorded,
             RADARR,
@@ -2341,6 +2365,81 @@ async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {
         assert_eq!(preview["runtime"]["outcome"], "shortReported");
         assert_eq!(preview["folder"]["outcome"], "outside");
         assert_eq!(preview["tags"]["add"], json!(["north"]));
+        let uri = format!("/api/v1/journal/{}/movie-history", event.id);
+        let owner = [("x-auth-request-email", "owner@example.com")];
+        let (key, _) = granted(&st, "Read", vec![Grant::only(Area::Library, &[])]).await;
+        let app = routes::router(st);
+        let before = recorded.calls_sent().len();
+        assert_eq!(
+            call(&app, "GET", &uri, &[("authorization", key.as_str())], None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/v1/journal/-1/movie-history",
+                &owner,
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(recorded.calls_sent().len(), before);
+        let (status, _, result) = call(&app, "GET", &uri, &owner, None).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(
+            result,
+            if may_act {
+                json!("ambiguous")
+            } else {
+                json!("relatedGrab")
+            }
+        );
+        let sent = recorded.calls_sent();
+        assert_eq!(sent.len(), before + 1);
+        assert!(sent[before].url.ends_with(&history));
+        let page = |rows: Vec<serde_json::Value>| json!({"page":1,"pageSize":500,"totalRecords":rows.len(),"records":rows});
+        let mut undated = records[1].clone();
+        undated["date"] = json!(null);
+        undated["id"] = json!(75);
+        let mut wrong = records[0].clone();
+        wrong["seriesId"] = wrong["movieId"].clone();
+        wrong["movieId"] = json!(null);
+        let mut broken = records[1].clone();
+        broken["downloadId"] = json!({"id":1});
+        let mut truncated = page(records.clone());
+        truncated["totalRecords"] = json!(500);
+        for bad in [
+            json!({"page":1,"pageSize":500,"totalRecords":0}),
+            json!({"page":1,"pageSize":500,"totalRecords":0,"records":null}),
+            page(vec![records[0].clone(), records[1].clone(), undated]),
+            page(vec![wrong, records[1].clone()]),
+            page(vec![records[0].clone(), broken]),
+            truncated,
+        ] {
+            recorded.answer_once(Method::Get, &history, 200, &bad.to_string(), &[]);
+            let (status, _, body) = call(&app, "GET", &uri, &owner, None).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+            assert!(!body.to_string().contains("transfer-one"));
+        }
+        recorded.answer_once(Method::Get, &history, 200, &page(vec![]).to_string(), &[]);
+        let (status, _, result) = call(&app, "GET", &uri, &owner, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result, json!("noImport"));
+        let after = recorded.calls_sent().len();
+        sqlx::query("UPDATE copies SET engine_file_id=engine_file_id+50000")
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            call(&app, "GET", &uri, &owner, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(recorded.calls_sent().len(), after);
         let calls = recorded.methods_seen();
         assert!(!calls.is_empty() && calls.iter().all(|m| *m == Method::Get));
         let actions: i64 = sqlx::query_scalar("SELECT count(*) FROM acts")

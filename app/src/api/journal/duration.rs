@@ -1,5 +1,6 @@
 //! Measure a single movie import from its Journal identity on the owner's
 //! read-only movie mount. No path or integration id comes from the caller.
+pub(super) mod history;
 use super::AppState;
 use crate::catalog::{movie_imports, scan};
 use crate::core::error::{AppError, AppResult};
@@ -21,6 +22,9 @@ fn unavailable() -> AppError {
 #[derive(sqlx::FromRow, PartialEq)]
 struct Source {
     at: DateTime<Utc>,
+    added: Option<DateTime<Utc>>,
+    engine: String,
+    library: String,
     folder: String,
     relative_path: String,
     size_bytes: i64,
@@ -31,7 +35,8 @@ struct Source {
 
 async fn source(state: &AppState, id: i64) -> AppResult<Source> {
     let item = sqlx::query_as::<_, Source>(
-        "SELECT e.at, te.path AS folder, c.relative_path, c.size_bytes, c.engine_title_id, c.engine_file_id,
+        "SELECT e.at, c.date_added AS added, c.engine, c.library_id AS library,
+                te.path AS folder, c.relative_path, c.size_bytes, c.engine_title_id, c.engine_file_id,
                 e.body #>> '{movieImport,runtime,sourceId}' AS marker
          FROM events e
          JOIN copies c ON c.id = CASE WHEN e.subject_id ~ '^[0-9]{1,18}$' THEN e.subject_id::bigint END
@@ -93,6 +98,9 @@ fn movie_measurement_stays_under_the_configured_root() {
     let roots = ["/cinema".to_owned()];
     let mut item = Source {
         at: Utc::now(),
+        added: None,
+        engine: String::new(),
+        library: String::new(),
         folder: "/cinema/Pier".to_owned(),
         relative_path: "Selected.mkv".to_owned(),
         size_bytes: 20,

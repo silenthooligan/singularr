@@ -3,6 +3,54 @@ use super::*;
 use singularr_sdk::kinds::ResolvedLabels;
 use std::collections::{BTreeMap, HashSet};
 
+// A null or absent records array is not an empty sample. Reject the
+// whole page when a missing row could hide a second grab or a failure.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportPage {
+    page: u32,
+    page_size: u32,
+    total_records: usize,
+    records: Vec<Value>,
+}
+
+impl ImportPage {
+    fn read(self, limit: u32) -> Option<Vec<HistoryEntry>> {
+        if self.page != 1
+            || self.page_size != limit
+            || self.records.len() != self.total_records.min(limit as usize)
+        {
+            return None;
+        }
+        self.records
+            .into_iter()
+            .map(|row| {
+                // The display parser tolerates a series id and mistyped optional
+                // fields. Here neither may stand in for missing movie evidence.
+                if !row["seriesId"].is_null()
+                    || !row["movieId"].as_i64().is_some_and(|id| id > 0)
+                    || (!row["downloadId"].is_null() && !row["downloadId"].is_string())
+                    || (!row["data"].is_null() && !row["data"].is_object())
+                {
+                    return None;
+                }
+                let path = &row["data"]["importedPath"];
+                if !path.is_null() && !path.as_str().is_some_and(|s| s.trim() == s) {
+                    return None;
+                }
+                let entry = history_entry(serde_json::from_value(row).ok()?)?;
+                if entry.id <= 0
+                    || entry.event.trim().is_empty()
+                    || entry.event.trim() != entry.event
+                {
+                    return None;
+                }
+                Some(entry)
+            })
+            .collect()
+    }
+}
+
 /// Keep the same names for catalog use. Previews must also know about
 /// missing ids, repeated ids and names that could refer to several ids.
 #[derive(Default)]
@@ -355,6 +403,22 @@ impl LibraryEngine for Radarr {
 
     async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
         self.client.history_records(limit, "").await
+    }
+
+    async fn movie_import_history(
+        &self,
+        limit: u32,
+    ) -> Result<Option<Vec<HistoryEntry>>, EngineError> {
+        let limit = limit.clamp(1, PAGES_MAX);
+        let page: ImportPage = self
+            .client
+            .get_limited(
+                "movie import history",
+                &format!("/history?page=1&pageSize={limit}&sortKey=date&sortDirection=descending"),
+                8 * 1024 * 1024,
+            )
+            .await?;
+        Ok(page.read(limit))
     }
 
     async fn wanted(&self, cutoff: bool, limit: u32) -> Result<WantedPage, EngineError> {

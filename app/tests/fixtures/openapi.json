@@ -4774,6 +4774,75 @@
         }
       }
     },
+    "/api/v1/journal/{id}/movie-history": {
+      "get": {
+        "tags": [
+          "journal"
+        ],
+        "summary": "Check one catalog entry against its manager's most recent history.\nThe history can relate a grab to an import but cannot identify today's bytes.",
+        "description": "**Grant:** the owner's alone. Only the owner may check movie import history.",
+        "operationId": "movie_history",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Journal sequence number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MovieHistory"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/keys": {
       "get": {
         "tags": [
@@ -30932,6 +31001,16 @@
             "minimum": 0
           }
         }
+      },
+      "MovieHistory": {
+        "type": "string",
+        "enum": [
+          "missingFacts",
+          "noImport",
+          "ambiguous",
+          "importOnly",
+          "relatedGrab"
+        ]
       },
       "MovieImportOption": {
         "type": "object",

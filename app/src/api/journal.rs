@@ -1683,15 +1683,30 @@ async fn movie_duration(
     Ok(Json(duration::measure(&state, id).await?))
 }
 
+/// Check one catalog entry against its manager's most recent history.
+/// The history can relate a grab to an import but cannot identify today's bytes.
+#[utoipa::path(get, path = "/api/v1/journal/{id}/movie-history", tag = "journal",
+    params(("id" = i64, Path, description = "Journal sequence number")),
+    responses((status = 200, body = duration::history::MovieHistory),
+              (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
+              (status = 404, body = ProblemDoc), (status = 502, body = ProblemDoc)))]
+async fn movie_history(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<duration::history::MovieHistory>, AppError> {
+    Ok(Json(duration::history::check(&state, id).await?))
+}
+
 /// The journal route, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/journal", get(journal))
         .route("/journal/{id}/movie-duration", get(movie_duration))
+        .route("/journal/{id}/movie-history", get(movie_history))
 }
 
 #[derive(OpenApi)]
-#[openapi(paths(journal, movie_duration))]
+#[openapi(paths(journal, movie_duration, movie_history))]
 struct JournalDoc;
 
 /// The journal route's part of the OpenAPI document.
