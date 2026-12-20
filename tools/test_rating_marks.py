@@ -57,12 +57,12 @@ def check(browser, base, width):
                      for source, score, scale in SCORES] if number == "20" else []
             return route.fulfill(json={"kind": kind, "id": kind + "-" + number,
                                        "title": "Signal Coast", "year": 2025, "ratingSources": facts})
-        if key in ("library/movies/browse", "library/shows"):
-            kind = "show" if key.endswith("shows") else "movie"
+        if key in ("library/movies/browse", "library/shows/browse"):
+            kind = "show" if "/shows/" in key else "movie"
             scores = [{"source": source, "score": score, "scale": scale} for source, score, scale in SCORES]
             columns = ["id", "title", "ratingSources"]
             rows = [[kind + "-20", "Signal Coast", scores if tables_populated else []], [kind + "-21", "Unrated Coast", []]]
-            return route.fulfill(json=browse_reply(url.query, columns, rows) if kind == "movie" else {"columns": columns, "rows": rows})
+            return route.fulfill(json=browse_reply(url.query, columns, rows))
         replies = {"whoami": {"kind": "owner"}, "workspace": {"name": "Workspace", "integrations": [], "libraries": []},
                    "discover": {"rows": []}}
         return route.fulfill(status=200 if key in replies else 404, json=replies.get(key, {}))

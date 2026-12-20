@@ -16,15 +16,6 @@
   const none = (text = 'None') => html`<span class="faint">${text}</span>`;
   /* A link that sets a filter on this page without losing the rest of the address. */
   const filterLink = (key, value, label) => html`<a class="lib-filter" href="#f.${key}=${encodeURIComponent(value)}" data-f="${key}" data-v="${value}">${label ?? value}</a>`;
-  function browsePath(s, library, ids = false) {
-    const params = new URLSearchParams({ view: s.view, sort: s.sort.key, dir: s.sort.dir, page: s.page, size: s.size });
-    if (s.q) params.set('q', s.q);
-    if (library) params.set('library', library);
-    if (Object.keys(s.f).length) params.set('filters', JSON.stringify(s.f));
-    if (ids) params.set('select', 'ids');
-    if (ids || s.facets === false) params.set('facets', 'false');
-    return '/library/movies/browse?' + params;
-  }
 
   MQ.page({
     id: 'movies', title: 'Movies',
@@ -116,26 +107,9 @@
       })}<div id="lib"></div></div>`);
 
       const host = $('#lib', root);
-      const library = MQ.param('library');
-      const remote = MQ.live && {
-        async page(s, signal) {
-          const reply = await MQ.fetchJson(browsePath(s, library), { tries: 1, cache: 'no-store', signal });
-          if (reply?.ready === false) return { ready: false };
-          if (reply?.ready !== true || !Array.isArray(reply.rows) || !Array.isArray(reply.columns)
-              || !Array.isArray(reply.sources) || !Number.isSafeInteger(reply.total) || !Number.isSafeInteger(reply.libraryTotal))
-            throw new Error('Incomplete movie browse response');
-          return { ...reply, rows: MQ.rows(reply) };
-        },
-        loaded(reply) {
-          $('.mq-head-meta', root).textContent = [MQ.plural(reply.libraryTotal, 'movie'), fmt.size(reply.libraryBytes)].filter(Boolean).join(' · ');
-        },
-        async ids(s, signal) {
-          const reply = await MQ.fetchJson(browsePath(s, library, true), { tries: 1, cache: 'no-store', signal });
-          if (!reply?.ready || !Array.isArray(reply.ids) || reply.ids.length !== reply.total)
-            throw new Error('Incomplete movie selection');
-          return reply.ids;
-        },
-      };
+      const remote = MQ.live && MQ.libraryBrowse('movie', selectedLibrary, reply => {
+        $('.mq-head-meta', root).textContent = [MQ.plural(reply.libraryTotal, 'movie'), fmt.size(reply.libraryBytes)].filter(Boolean).join(' · ');
+      });
       /* Bulk actions need write access to the movie manager: without onClick the table draws them as controls that cannot act. */
       const bulk = label => ({ label, needs: 'manager', kind: 'movie' });
       MQ.table(host, {
@@ -154,7 +128,7 @@
           flag: r.state === 'available' ? '' : undefined,
           meta: MQ.join([r.year, hasFile(r) ? MQ.quality(r) : html`<span>${MQ.state(r.state).label}</span>`], dot),
         }),
-        api: MQ.live ? s => ({ req: 'GET /api/v1' + browsePath(s, library) }) : 'GET /api/v1/library/movies',
+        api: remote ? remote.api : 'GET /api/v1/library/movies',
         empty: { title: 'No movies', text: lib?.ownerDefined && !lib.plexKey ? 'Choose an available Plex source in Settings → Libraries to browse its titles here.' : '', icon: 'movie' },
       });
 

@@ -143,6 +143,35 @@ async fn browse_movies(
     Ok(Json(browse::answer(&state, query).await?))
 }
 
+/// One page of the show library with counts for the entire chosen library.
+/// With `select=ids`, return every matching local ID and omit rows and facet counts.
+#[utoipa::path(get, path = "/api/v1/library/shows/browse", tag = "pages", params(browse::BrowseQuery),
+    responses((status = 200, body = browse::shows::ShowBrowse), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn browse_shows(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<browse::BrowseQuery>,
+) -> ApiResult<browse::shows::ShowBrowse> {
+    Ok(Json(browse::shows::answer(&state, query).await?))
+}
+
+/// Resolve section membership and Native choices on every scoped request, including ID reads.
+async fn show_scope(state: &AppState, id: &str) -> Result<Vec<i64>, AppError> {
+    Ok(sqlx::query_scalar(
+        "SELECT title_id FROM defined_plex_titles WHERE id=$1
+            UNION SELECT t.title_id FROM title_server t JOIN linkable_plex_sections s
+              ON s.library=t.library_id AND s.source=t.server
+            WHERE s.library=$1 AND s.kind='show'
+            UNION SELECT t.id FROM native_monitoring m
+              JOIN titles t ON t.kind=m.kind AND t.tmdb_id=m.tmdb_id
+              JOIN defined_libraries d ON d.id=m.library_id AND NOT d.archived
+               AND d.definition->'choices'->>'mode'='native'
+            WHERE m.library_id=$1 AND m.kind='show'",
+    )
+    .bind(id)
+    .fetch_all(&state.pool)
+    .await?)
+}
+
 #[derive(serde::Deserialize)]
 struct ShowLibraryQuery {
     library: Option<String>,
@@ -163,20 +192,7 @@ async fn library_shows(
         // A scoped read never reuses the global show-table cache or falls back to a display name.
         // What the library's section holds, and the shows an active Native library has a
         // choice for (`native_monitoring`), held or not.
-        let ids: Vec<i64> = sqlx::query_scalar(
-            "SELECT title_id FROM defined_plex_titles WHERE id=$1
-            UNION SELECT t.title_id FROM title_server t JOIN linkable_plex_sections s
-              ON s.library=t.library_id AND s.source=t.server
-            WHERE s.library=$1 AND s.kind='show'
-            UNION SELECT t.id FROM native_monitoring m
-              JOIN titles t ON t.kind=m.kind AND t.tmdb_id=m.tmdb_id
-              JOIN defined_libraries d ON d.id=m.library_id AND NOT d.archived
-               AND d.definition->'choices'->>'mode'='native'
-            WHERE m.library_id=$1 AND m.kind='show'",
-        )
-        .bind(id)
-        .fetch_all(&state.pool)
-        .await?;
+        let ids = show_scope(&state, &id).await?;
         let table = library::table(
             &state.pool,
             TitleKind::Show,
@@ -318,6 +334,7 @@ pub fn router() -> Router<AppState> {
         .route("/library/movies", get(library_movies))
         .route("/library/movies/browse", get(browse_movies))
         .route("/library/shows", get(library_shows))
+        .route("/library/shows/browse", get(browse_shows))
         .route("/activity/queue", get(activity_queue))
         .route("/activity/history", get(activity_history))
         .route("/activity/wanted", get(activity_wanted))
@@ -329,7 +346,7 @@ pub fn router() -> Router<AppState> {
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        workspace_route, library_movies, browse_movies, library_shows, activity_queue, activity_history,
+        workspace_route, library_movies, browse_movies, library_shows, browse_shows, activity_queue, activity_history,
         activity_wanted, requests_route, calendar_route, home_route
     ),
     tags((name = "pages", description = "What the workspace's pages read, in the shapes of the web client's data"))
@@ -352,6 +369,7 @@ mod tests {
             "/api/v1/library/movies",
             "/api/v1/library/movies/browse",
             "/api/v1/library/shows",
+            "/api/v1/library/shows/browse",
             "/api/v1/activity/queue",
             "/api/v1/activity/history",
             "/api/v1/activity/wanted",

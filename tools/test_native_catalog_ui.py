@@ -74,9 +74,9 @@ def api(route):
             ["movie-42", MOVIE, "plex-a", ["plex-a", "plex-b"], "inPlex", None, None, None, None, [], "/api/v1/library/posters/movie/42"],
             ["movie-43", "Another Film", "plex-a", ["plex-a"], "inPlex", None, None, None, None, [], None],
         ]),
-        "library/shows": {"columns": COLUMNS, "rows": [
+        "library/shows/browse": lambda: browse_reply(url.query, COLUMNS, [
             ["show-42", SHOW, "plex-tv", ["plex-tv"], "inPlex", None, None, None, None, [], "/api/v1/library/posters/show/42"],
-        ]},
+        ]),
         "metadata/shows/42/seasons/1": {"show": "show-42", "number": 1, "episodes": [{"number": 1, "title": "Harbour", "state": "unverified"}]},
     }
     for kind, title, sections in [("movie", MOVIE, SECTIONS[:2]), ("show", SHOW, SECTIONS[2:])]:

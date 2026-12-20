@@ -1,6 +1,7 @@
 //! Paged movie reads over the persistent, incrementally maintained title projection.
 
 mod cache;
+pub(super) mod shows;
 use super::{labels, library::MOVIE_COLUMNS};
 use crate::api::state::AppState;
 use crate::core::error::{AppError, AppResult};
@@ -72,7 +73,7 @@ pub(super) fn projection_fields(item: &Value) -> (Value, String) {
         }
     };
     let mut search = Vec::new();
-    for key in ["title", "studio", "collection", "group"] {
+    for key in ["title", "studio", "collection", "group", "network"] {
         if let Some(value) = item[key].as_str() {
             search.push(value.to_owned());
         }
@@ -87,7 +88,7 @@ pub(super) fn projection_fields(item: &Value) -> (Value, String) {
             search.push(value.to_owned());
         }
     }
-    for key in ["source", "certification", "profile"] {
+    for key in ["source", "certification", "profile", "network", "status"] {
         if let Some(value) = item[key].as_str() {
             add(key, value);
         }
@@ -156,19 +157,19 @@ pub(super) fn projection_fields(item: &Value) -> (Value, String) {
 #[derive(Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub(super) struct BrowseQuery {
-    /// Search words across titles, studios, genres, editions and media names.
+    /// Search titles, genres and media names, plus movie studios and editions or show networks.
     q: Option<String>,
-    /// Saved view: all, missing, below, editions, recent, unreleased, unmonitored.
+    /// Saved view. Shows also support soon, continuing and ended. Movies support editions and unreleased.
     view: Option<String>,
     /// Media server library ID.
     library: Option<String>,
-    /// Movie table column key. Defaults to title, or added in the recent view.
+    /// Table column key. Defaults to title, added for recent or nextAir for soon.
     sort: Option<String>,
     /// asc or desc.
     dir: Option<String>,
     /// One-based page number. A page beyond the final page returns the final page.
     page: Option<i64>,
-    /// Rows per page (1 to 250, default 24).
+    /// Rows per page (1 to 250, default 24 for movies or 100 for shows).
     size: Option<i64>,
     /// JSON object of facet keys and selected string values. Rating ranges use min=N and max=N.
     filters: Option<String>,
@@ -235,11 +236,11 @@ fn rating_scale(key: &str) -> Option<f64> {
 }
 
 enum Filter {
-    Values(Vec<Value>),
+    Values(Vec<String>),
     Rating { min: Option<f64>, max: Option<f64> },
 }
 
-fn filters(input: Option<&str>) -> AppResult<BTreeMap<String, Filter>> {
+fn filters(input: Option<&str>, facets: &[&str]) -> AppResult<BTreeMap<String, Filter>> {
     let choices: Choices = serde_json::from_str(input.unwrap_or("{}"))
         .map_err(|_| AppError::bad_request("filters must be a JSON object of string arrays"))?;
     let mut out = BTreeMap::new();
@@ -264,10 +265,10 @@ fn filters(input: Option<&str>) -> AppResult<BTreeMap<String, Filter>> {
                 }
             }
             Filter::Rating { min, max }
-        } else if FACETS.contains(&key.as_str()) {
-            Filter::Values(values.iter().map(|v| json!({(&key): [v]})).collect())
+        } else if facets.contains(&key.as_str()) {
+            Filter::Values(values.clone())
         } else {
-            return Err(AppError::bad_request("unknown movie facet"));
+            return Err(AppError::bad_request("unknown library facet"));
         };
         if !values.is_empty() {
             out.insert(key, filter);
@@ -384,7 +385,7 @@ impl Search {
             descending: dir == "desc",
             page,
             size,
-            filters: filters(q.filters.as_deref())?,
+            filters: filters(q.filters.as_deref(), &FACETS)?,
             facets: q.facets.unwrap_or(true),
             ids: q.select.is_some(),
             since: Utc::now() - TimeDelta::days(30),
@@ -451,7 +452,7 @@ impl Search {
                         if i > 0 {
                             b.push(" OR ");
                         }
-                        b.push("b.facets @> ").push_bind(value.clone());
+                        b.push("b.facets @> ").push_bind(json!({(key): [value]}));
                     }
                 }
                 Filter::Rating { min, max } => {

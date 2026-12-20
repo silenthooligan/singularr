@@ -22,18 +22,12 @@
       const libs = (ws.libraries || []).filter(l => l.kind === 'show');
       const selectedLibrary = MQ.param('library');
       const lib = selectedLibrary ? libs.find(l => l.id === selectedLibrary) : libs.length === 1 && !libs[0].ownerDefined ? libs[0] : null;
-      const linked = MQ.live && lib?.ownerDefined && lib.plexKey;
-      const unbound = selectedLibrary && (!lib || (lib.ownerDefined && !linked));
-      let data;
-      if (linked) {
-        data = await MQ.fetchJson('/library/shows?library=' + encodeURIComponent(lib.id), {cache: 'no-store'});
-        if (!Array.isArray(data?.rows)) throw new Error('Incomplete show library response');
-      } else data = unbound ? {columns: [], rows: []} : await MQ.data('library-shows.json');
+      const data = MQ.live || (selectedLibrary && !lib) ? {columns: [], rows: []} : await MQ.data('library-shows.json');
       const all = MQ.rows(data);
       /* The words a search finds a codec by beside its name (x264 finds H.264), from the server. */
       const words = data?.words || {};
-      const rows = !linked && lib && libs.length > 1 ? all.filter(r => MQ.inSection(r, lib)) : all;
-      const libraries = [...new Set(rows.flatMap(MQ.libraryKeys))];
+      const rows = lib && libs.length > 1 ? all.filter(r => MQ.inSection(r, lib)) : all;
+      const multipleLibraries = MQ.live ? libs.length > 1 : new Set(rows.flatMap(MQ.libraryKeys)).size > 1;
       const total = rows.reduce((n, r) => n + (r.size || 0), 0);
       const eps = rows.reduce((n, r) => n + (r.episodes || 0), 0);
       const have = rows.reduce((n, r) => n + (r.have || 0), 0);
@@ -42,7 +36,9 @@
       const since = new Date(MQ.now - 30 * DAY).toISOString();
 
       const genres = r => (r.genres?.length ? MQ.join(r.genres.slice(0, 3).map(g => filterLink('genre', g)), ', ') : none('No genres'));
-      const stateCell = r => html`<span class="mq-inline" style="gap:6px">${MQ.stateDot(r.state)}${r.monitored === false ? html`<span class="faint" data-tip="Unmonitored">${icon('eyeoff', 'mq-icon--sm')}</span>` : ''}</span>`;
+      const stateCell = r => r.monitored === false
+        ? html`<span class="mq-inline" style="gap:6px">${MQ.stateDot(r.state)}<span class="faint" data-tip="Unmonitored">${icon('eyeoff', 'mq-icon--sm')}</span></span>`
+        : MQ.stateDot(r.state);
       /* The next episode: its date and how soon, and which episode when the row names it. */
       const nextCell = r => {
         if (!r.nextAir) return r.status === 'ended' ? none('Ended') : none('Not announced');
@@ -53,9 +49,9 @@
       const seasonsCell = r => (r.seasonsHave != null && r.seasons ? html`<span class="num">${fmt.num(r.seasonsHave)} <span class="faint">of</span> ${fmt.num(r.seasons)}</span>` : r.seasons ? fmt.num(r.seasons) : '');
       const episodesCell = r => (r.episodes ? MQ.progress(pct(r), complete(r) ? 'ok' : 'info', `${fmt.num(r.have || 0)} of ${fmt.num(r.episodes)}`) : none(r.episodes == null ? 'Unknown' : 'No episodes'));
 
-      const ratings = MQ.table.ratings(rows);
+      const ratings = MQ.table.ratings(rows, MQ.live ? Object.keys(MQ.ratingDisplay.sources) : undefined);
       const columns = [
-        { key: 'title', label: 'Title', always: true, m: 'main', width: '28%', value: r => r.title, sortValue: r => sortTitle(r.title), render: r => MQ.titleCell(r, genres(r), { plain: true }) },
+        { key: 'title', label: 'Title', always: true, m: 'main', width: '28%', value: r => r.title, sortValue: r => sortTitle(r.title), render: r => MQ.titleCell(r, genres(r), { plain: true, href: r.id ? MQ.link(r.id) : false }) },
         { key: 'network', label: 'Network', cls: 'hide-md', render: r => (r.network ? filterLink('network', r.network) : '') },
         { key: 'status', label: 'Show status', m: 'hide', cls: 'hide-lg', value: r => fmt.cap(r.status), render: r => (r.status ? MQ.stateDot(r.status) : '') },
         { key: 'seasons', label: 'Seasons', type: 'num', tip: 'Seasons in the library', sortValue: r => r.seasons || 0, render: seasonsCell },
@@ -66,7 +62,7 @@
         { key: 'state', label: 'Status', m: 'side', value: r => MQ.state(r.state).label, render: stateCell },
         ...ratings.columns,
         { key: 'certification', label: 'Certification', optional: true, render: r => (r.certification ? html`<span class="mq-cert">${r.certification}</span>` : '') },
-        { key: 'library', label: 'Library', optional: libraries.length < 2, cls: 'c-dim', value: r => MQ.libraryKeys(r).map(id => libs.find(l => l.id === id)?.name || id).join(', ') },
+        { key: 'library', label: 'Library', optional: !multipleLibraries, cls: 'c-dim', value: r => MQ.libraryKeys(r).map(id => libs.find(l => l.id === id)?.name || id).join(', ') },
         { key: 'profile', label: 'Quality profile', optional: true, cls: 'c-dim' },
         { key: 'plays', label: 'Plays', type: 'num', optional: true, render: r => (r.plays ? fmt.num(r.plays) : none('0')) },
         { key: 'video', label: 'Video', cls: 'hide-lg c-dim', value: r => MQ.media.video(r.media?.[0]), render: r => MQ.media.cell(r.media, 'video') },
@@ -83,22 +79,28 @@
         { id: 'continuing', label: 'Continuing', filter: r => r.status === 'continuing' },
         { id: 'ended', label: 'Ended', filter: r => r.status === 'ended' },
         { id: 'unmonitored', label: 'Unmonitored', filter: r => r.monitored === false },
-      ].filter((v, i) => !i || rows.some(v.filter) || MQ.hash.get('view') === v.id);
+      ].filter((v, i) => MQ.live || !i || rows.some(v.filter) || MQ.hash.get('view') === v.id);
       const facets = [
         ...ratings.facets,
         { key: 'status', label: 'Show status', labels: { continuing: 'Continuing', ended: 'Ended', upcoming: 'Upcoming' }, order: ['continuing', 'upcoming', 'ended'] },
         { key: 'network', label: 'Network', sort: 'count' },
         ...MQ.media.facets(r => r.media),
         { key: 'genre', label: 'Genre', value: r => r.genres },
-        { key: 'decade', label: 'Decade', value: r => decade(r.year), order: decades },
+        { key: 'decade', label: 'Decade', value: r => decade(r.year), order: decades, descending: MQ.live },
         { key: 'certification', label: 'Certification', sort: 'count' },
         { key: 'profile', label: 'Quality profile', sort: 'count' },
-        libraries.length > 1 && { key: 'library', label: 'Library', value: MQ.libraryKeys, labels: Object.fromEntries(libs.map(l => [l.id, l.name])) },
+        multipleLibraries && { key: 'library', label: 'Library', value: MQ.libraryKeys, labels: Object.fromEntries(libs.map(l => [l.id, l.name])) },
       ].filter(Boolean);
 
+      const summary = (count, held, episodes, bytes) => [
+        MQ.plural(count, 'show'), episodes ? `${fmt.num(held)} of ${fmt.num(episodes)} episodes` : '', fmt.size(bytes),
+      ].filter(Boolean).join(' · ');
+      const remote = MQ.live && MQ.libraryBrowse('show', selectedLibrary, reply => {
+        $('.mq-head-meta', root).textContent = summary(reply.libraryTotal, reply.have, reply.episodes, reply.libraryBytes);
+      });
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({
         title: lib?.name || 'Shows',
-        meta: MQ.join([MQ.plural(rows.length, 'show'), eps ? `${fmt.num(have)} of ${fmt.num(eps)} episodes` : '', fmt.size(total || lib?.size)], ' · '),
+        meta: remote ? '' : summary(rows.length, have, eps, total || lib?.size),
         actions: html`<a class="mq-btn" href="${MQ.to('discover', null, { kind: 'show' })}">${icon('plus', 'mq-icon--sm')}Add show</a><button class="mq-btn mq-btn--icon" data-more aria-label="More actions" data-tip="More actions">${icon('more')}</button>`,
       })}<div id="lib"></div></div>`);
 
@@ -107,22 +109,25 @@
       const bulk = label => ({ label, needs: 'manager', kind: 'show' });
       MQ.table(host, {
         id: '', rows, columns, views, facets, noun: 'show', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' }, virtual: true, keepPlace: true,
+        remote,
         searchPlaceholder: 'Filter by title, network, genre, codec', terms: MQ.media.terms(words, rows.map(r => r.media)),
         search: r => `${r.title} ${r.year || ''} ${r.network || ''} ${(r.genres || []).join(' ')} ${MQ.media.text(r.media, words)}`,
         bulk: [
           { ...bulk('Search missing'), icon: 'search' }, { ...bulk('Refresh metadata'), icon: 'refresh' },
           { ...bulk('Change quality profile'), icon: 'sliders' }, { ...bulk('Unmonitor'), icon: 'eyeoff' }, { ...bulk('Delete shows'), icon: 'trash', tone: 'bad' },
         ],
-        rowHref: r => MQ.link(r.id),
+        rowId: r => r.selectionId || r.id,
+        rowHref: r => r.id ? MQ.link(r.id) : null,
         grid: r => {
           const card = String(MQ.card({ ...r, kind: 'show' }, {
+            href: r.id ? MQ.link(r.id) : false,
             flag: r.state === 'available' ? '' : undefined, progress: r.episodes ? pct(r) : null,
             meta: MQ.join([r.year, r.episodes ? `${fmt.num(r.have || 0)} of ${fmt.num(r.episodes)} episodes` : r.episodes == null ? MQ.state(r.state).label : 'No episodes'], dot),
           }));
           /* A show with every episode in the library carries an olive bar. */
           return raw(complete(r) ? card.replace('<span style="--p:', '<span data-tone="ok" style="--p:') : card);
         },
-        api: `GET /api/v1/library/shows${linked ? `?library=${encodeURIComponent(lib.id)}` : ''}`,
+        api: remote ? remote.api : 'GET /api/v1/library/shows',
         empty: { title: 'No shows', text: lib?.ownerDefined && !lib.plexKey ? 'Choose an available Plex source in Settings → Libraries to browse its titles here.' : '', icon: 'show' },
       });
 

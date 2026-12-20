@@ -100,6 +100,58 @@ pub struct LibraryRow {
     pub media: Option<serde_json::Value>,
 }
 
+/// Recheck the facts which can change a show's membership in a saved view
+/// without changing the title ID. PostgreSQL replaces a row's xmin on update.
+/// Only compare for equality within the short lifetime of the in-memory index.
+pub async fn show_inventory(pool: &PgPool) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH shows AS MATERIALIZED (
+            SELECT id, tmdb_id, xmin::text::bigint AS revision FROM titles WHERE kind='show'
+         )
+         SELECT id, revision FROM shows
+         UNION ALL SELECT e.title_id, e.xmin::text::bigint FROM title_engines e JOIN shows s ON s.id=e.title_id
+         UNION ALL SELECT t.title_id, t.xmin::text::bigint FROM title_server t JOIN shows s ON s.id=t.title_id
+         UNION ALL SELECT s.id, m.xmin::text::bigint FROM native_monitoring m
+           JOIN shows s ON s.tmdb_id=m.tmdb_id
+           JOIN defined_libraries d ON d.id=m.library_id AND NOT d.archived
+            AND d.definition->'choices'->>'mode'='native'
+           WHERE m.kind='show'
+         ORDER BY 1,2",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// A discovered server section can belong to Plex, Jellyfin or Emby. Physical
+/// holdings take precedence over a manager's fallback section. Owner-defined
+/// scopes use only their explicit links and Native choices.
+pub async fn discovered_shows(pool: &PgPool, id: &str) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH section AS (
+            SELECT l.id,l.integration,l.section_key,s.managed_by
+            FROM libraries l JOIN workspace_library_sources s ON s.id=l.id
+            WHERE l.id=$1 AND l.kind='show'
+              AND NOT EXISTS (SELECT FROM defined_libraries WHERE id=$1)
+         )
+         SELECT t.title_id FROM title_server t JOIN section s
+           ON s.id=t.library_id AND s.integration=t.server
+         UNION
+         SELECT e.title_id FROM title_engines e JOIN section s ON s.id=e.library_id
+           WHERE s.section_key IS NULL
+         UNION
+         SELECT e.title_id FROM title_engines e JOIN section s ON s.managed_by=e.engine
+           WHERE s.section_key IS NOT NULL
+             AND NOT EXISTS (SELECT FROM title_server t JOIN libraries l ON l.id=t.library_id
+                             WHERE t.title_id=e.title_id)
+             AND s.id=(SELECT sl.id FROM workspace_library_sources sl
+                       WHERE sl.managed_by=e.engine AND sl.section_key IS NOT NULL
+                       ORDER BY sl.section_key,sl.id LIMIT 1)",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+}
+
 /// The small index used to draw a library before loading its file and policy data.
 #[derive(sqlx::FromRow)]
 pub struct PosterIndexRow {
@@ -177,7 +229,7 @@ pub async fn library_rows_for(
              LEFT JOIN LATERAL (
                  SELECT sl.name FROM workspace_library_sources sl
                  WHERE sl.managed_by = te.engine AND sl.section_key IS NOT NULL
-                 ORDER BY sl.section_key LIMIT 1
+                 ORDER BY sl.section_key, sl.id LIMIT 1
              ) s ON true
              WHERE te.title_id = t.id
          ) e ON true

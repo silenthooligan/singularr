@@ -1283,6 +1283,8 @@ async fn movies_and_shows_read_the_native_choice() {
         }
     };
     assert_eq!(shows(pool).await, vec![(Some(1396), Some(false))]);
+    let off = "/api/v1/library/shows/browse?library=series&view=unmonitored";
+    assert_eq!(get_ok(&fx.app, off).await["total"], 1);
     put_ok(
         &fx,
         "show-1396",
@@ -1290,6 +1292,10 @@ async fn movies_and_shows_read_the_native_choice() {
     )
     .await;
     assert_eq!(shows(pool).await, vec![(Some(1396), Some(true))]);
+    let chosen = get_ok(&fx.app, &format!("{off}&select=ids")).await;
+    assert_eq!(chosen["ids"], json!([]));
+    assert_eq!(chosen["views"]["unmonitored"], 0);
+    assert!(table_rows(&get_ok(&fx.app, off).await).is_empty());
     let scoped = get_ok(&fx.app, "/api/v1/library/shows?library=series").await;
     let listed: Vec<(Option<String>, Option<bool>)> = table_rows(&scoped)
         .into_iter()
@@ -1301,6 +1307,10 @@ async fn movies_and_shows_read_the_native_choice() {
         })
         .collect();
     assert_eq!(listed, vec![(Some("show-1396".to_string()), Some(true))]);
+    let block = get_ok(&fx.app, "/api/v1/library/shows/browse?library=series").await;
+    assert_eq!(block["total"], 1);
+    assert_eq!(table_rows(&block)[0]["id"], "show-1396");
+    assert_eq!(table_rows(&block)[0]["monitored"], true);
     fx.t.drop_db().await;
 }
 

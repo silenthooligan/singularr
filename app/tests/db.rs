@@ -182,6 +182,8 @@ mod requests_speed;
 mod restore_hold;
 #[path = "db_cases/settings.rs"]
 mod settings;
+#[path = "db_cases/show_browse.rs"]
+mod show_browse;
 #[path = "db_cases/support.rs"]
 mod support;
 #[path = "db_cases/title_history.rs"]

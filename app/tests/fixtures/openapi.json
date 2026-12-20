@@ -5333,7 +5333,7 @@
           {
             "name": "q",
             "in": "query",
-            "description": "Search words across titles, studios, genres, editions and media names.",
+            "description": "Search titles, genres and media names, plus movie studios and editions or show networks.",
             "required": false,
             "schema": {
               "type": "string"
@@ -5342,7 +5342,7 @@
           {
             "name": "view",
             "in": "query",
-            "description": "Saved view: all, missing, below, editions, recent, unreleased, unmonitored.",
+            "description": "Saved view. Shows also support soon, continuing and ended. Movies support editions and unreleased.",
             "required": false,
             "schema": {
               "type": "string"
@@ -5360,7 +5360,7 @@
           {
             "name": "sort",
             "in": "query",
-            "description": "Movie table column key. Defaults to title, or added in the recent view.",
+            "description": "Table column key. Defaults to title, added for recent or nextAir for soon.",
             "required": false,
             "schema": {
               "type": "string"
@@ -5388,7 +5388,7 @@
           {
             "name": "size",
             "in": "query",
-            "description": "Rows per page (1 to 250, default 24).",
+            "description": "Rows per page (1 to 250, default 24 for movies or 100 for shows).",
             "required": false,
             "schema": {
               "type": "integer",
@@ -5585,6 +5585,139 @@
           },
           "304": {
             "description": "The tag sent is current"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/library/shows/browse": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "One page of the show library with counts for the entire chosen library.\nWith `select=ids`, return every matching local ID and omit rows and facet counts.",
+        "description": "**Grant:** none. The owner and every key may call it.",
+        "operationId": "browse_shows",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Search titles, genres and media names, plus movie studios and editions or show networks.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "description": "Saved view. Shows also support soon, continuing and ended. Movies support editions and unreleased.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "library",
+            "in": "query",
+            "description": "Media server library ID.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "Table column key. Defaults to title, added for recent or nextAir for soon.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dir",
+            "in": "query",
+            "description": "asc or desc.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "One-based page number. A page beyond the final page returns the final page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "description": "Rows per page (1 to 250, default 24 for movies or 100 for shows).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "filters",
+            "in": "query",
+            "description": "JSON object of facet keys and selected string values. Rating ranges use min=N and max=N.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "facets",
+            "in": "query",
+            "description": "Set to false to skip filter counts and return an empty facets object. Defaults to true.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "select",
+            "in": "query",
+            "description": "Set to ids for every matching selectionId, including local titles without a TMDB ID.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShowBrowse"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           },
           "401": {
             "content": {
@@ -40799,6 +40932,116 @@
           },
           "rows": {
             "$ref": "#/components/schemas/Page_ShadowRow"
+          }
+        }
+      },
+      "ShowBrowse": {
+        "type": "object",
+        "required": [
+          "columns",
+          "rows",
+          "words",
+          "total",
+          "libraryTotal",
+          "libraryBytes",
+          "episodes",
+          "have",
+          "views",
+          "facets",
+          "sources",
+          "ready"
+        ],
+        "properties": {
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "episodes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "facets": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "propertyNames": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "have": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "libraryBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "libraryTotal": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object"
+              }
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "views": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "words": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
