@@ -585,6 +585,12 @@ pub struct TitleRecord {
     pub genres: Vec<String>,
     pub poster: Option<String>,
     pub backdrop: Option<String>,
+    /// Base64 ThumbHash of the current locally stored poster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_hash: Option<String>,
+    /// Base64 ThumbHash of the current locally stored backdrop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_hash: Option<String>,
     pub ratings: Ratings,
     #[serde(default, rename = "ratingSources")]
     pub rating_sources: Vec<RatingSource>,

@@ -1,6 +1,7 @@
 //! Local artwork for a trusted instance data directory. Call from a blocking worker.
 //! No network requests, catalog paths or viewer input determine a file name.
 //! The caller decides which entries a principal may see and how long to keep them.
+pub(crate) mod references;
 mod retention;
 pub mod source;
 pub use retention::Budget;

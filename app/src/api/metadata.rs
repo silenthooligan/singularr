@@ -11,6 +11,7 @@
 //! catalog's copies. Every route needs a caller with `read`.
 
 mod native_history;
+mod title_art;
 
 use super::pages::labels;
 use super::processing::{FileMarks, title_processing};
@@ -964,7 +965,7 @@ async fn title_record(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath((kind, tmdb)): ApiPath<(String, i64)>,
-) -> ApiResult<TitleRecord> {
+) -> AppResult<impl axum::response::IntoResponse> {
     let kind = parse_kind(&kind)?;
     let pool = &state.pool;
     let records = state.metadata.records(pool);
@@ -1017,9 +1018,6 @@ async fn title_record(
     mark(pool, &mut lists).await?;
     let key = (kind.as_str().to_string(), tmdb);
     let states = card_states(pool, std::slice::from_ref(&key)).await?;
-    if r.poster.is_none() {
-        r.poster = states.posters.get(&key).cloned();
-    }
     let card_state = states.states.get(&key).copied();
     r.requests = requests_store::title_requests(pool, kind.as_str(), tmdb)
         .await?
@@ -1153,7 +1151,23 @@ async fn title_record(
         None => card_state.map(str::to_string),
     };
     project_ratings(&mut r);
-    Ok(Json(r))
+    if super::gates::decide(
+        &caller,
+        "get",
+        Some("/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}"),
+    )
+    .is_ok()
+    {
+        title_art::attach(&state, kind, tmdb, &mut r).await;
+    }
+    if r.poster.is_none() {
+        r.poster = states.posters.get(&key).cloned();
+    }
+    // Title artwork depends on the caller just as the image read does.
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(r),
+    ))
 }
 
 /// Everything of a title's cast and crew: the cast in billing order (a show's over all its
@@ -1502,6 +1516,10 @@ async fn browse_list(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/metadata/titles/{kind}/{tmdb}", get(title_record))
+        .route(
+            "/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}",
+            get(title_art::get_image),
+        )
         .route("/metadata/titles/{kind}/{tmdb}/credits", get(title_credits))
         .route(
             "/metadata/movies/{tmdb}/companion-files",
@@ -1518,6 +1536,7 @@ pub fn router() -> Router<AppState> {
 #[derive(OpenApi)]
 #[openapi(paths(
     title_record,
+    title_art::get_image,
     title_credits,
     movie_companions,
     season_record,
@@ -1890,6 +1909,7 @@ mod tests {
         for path in [
             "/api/v1/metadata/titles/{kind}/{tmdb}",
             "/api/v1/metadata/titles/{kind}/{tmdb}/credits",
+            "/api/v1/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}",
             "/api/v1/metadata/shows/{tmdb}/seasons/{n}",
             "/api/v1/metadata/people/{id}",
             "/api/v1/metadata/collections/{id}",

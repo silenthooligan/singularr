@@ -544,6 +544,10 @@ pub const PLAIN: &[(&str, &str)] = &[
 /// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
 pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/home-movies/{id}/facts"),
+    (
+        "get",
+        "/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}",
+    ),
     ("get", "/journal/{id}/movie-duration"),
     ("get", "/journal/{id}/movie-history"),
     ("get", "/requests/viewers"),
@@ -786,6 +790,11 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner may measure a movie file.".to_owned())
             });
         }
+        if path == "/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}" {
+            return caller.owner_only("Title artwork").map_err(|_| {
+                AppError::Forbidden("Only the owner may read this title image.".to_owned())
+            });
+        }
         if path == "/home-movies/{id}/facts" {
             return caller.owner_only("Recording media details").map_err(|_| {
                 AppError::Forbidden("Only the owner may read recording media details.".to_owned())
@@ -881,6 +890,12 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path == "/journal/{id}/movie-duration" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Only the owner may measure a movie file."
             .to_string();
+    }
+    if path == "/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}"
+        && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** the owner's alone. Only the owner may read this title image."
+            .to_owned();
     }
     if path == "/home-movies/{id}/facts" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Only the owner may read recording media details."

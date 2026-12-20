@@ -2,6 +2,256 @@
 use super::*;
 
 #[tokio::test]
+async fn artwork_rollback_preserves_links_if_a_later_migration_is_installed() {
+    use super::native_monitoring_down::applied;
+    let Some(t) = TestDb::new("artwork_down").await else {
+        return;
+    };
+    let mut conn = t.pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO artwork_references (source, artwork) VALUES (repeat('a',64),repeat('b',64));
+         INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         SELECT max(version)+1, 'later', true, 'test'::bytea, 0 FROM _sqlx_migrations",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let err = sqlx::raw_sql(include_str!("../../rollback/0105_artwork_references.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    assert!(
+        err.to_string()
+            .contains("Another migration was applied after 0105")
+    );
+    assert!(applied(&t.pool, 105).await);
+    let links: i64 = sqlx::query_scalar("SELECT count(*) FROM artwork_references")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(links, 1);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn title_artwork_belongs_to_the_current_record_and_owner() {
+    use serde_json::json;
+    use singularr::catalog::model::TitleKind;
+    use singularr::metadata::{
+        records::{localized, title_path},
+        store,
+    };
+    let Some(t) = TestDb::new("title_art").await else {
+        return;
+    };
+    let data = Folder::new("title-art");
+    let env = [("SINGULARR_DATA_DIR", data.0.to_str().unwrap())];
+    let mock = Recorded::new();
+    let poster_color = [18, 80, 123];
+    let backdrop_color = [134, 50, 74];
+    let hash = |[r, g, b]: [u8; 3]| {
+        singularr_platform::smtp::base64(
+            &singularr::metadata::thumbhash::encode(20, 30, &[r, g, b, 255].repeat(600)).unwrap(),
+        )
+    };
+    let expected = hash(poster_color);
+    let wide = hash(backdrop_color);
+    assert_ne!(expected, wide);
+    for (image, color) in [
+        ("w500/dock.png", poster_color),
+        ("w1280/pier.png", backdrop_color),
+    ] {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let rgb = image::RgbImage::from_pixel(20, 30, image::Rgb(color));
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        mock.answer_bytes_with(
+            Method::Get,
+            &format!("https://image.tmdb.org/t/p/{image}"),
+            200,
+            bytes.get_ref(),
+            &[("content-type", "image/png")],
+        );
+    }
+    let state = state_on(&t.pool, Journal::new(), &env, mock.clone());
+    let (key, _) = granted(&state, "Library", vec![Grant::only(Area::Library, &[])]).await;
+    let app = routes::router(state);
+    let owner = &[("x-auth-request-email", "owner@example.com")];
+    let reader = &[("authorization", key.as_str())];
+    let title = "/api/v1/metadata/titles/movie/819";
+    let path = title_path(TitleKind::Movie, 819);
+    let mut raw =
+        json!({"id":819,"title":"Dock","poster_path":"/dock.png","backdrop_path":"/pier.png"});
+    store::put(&t.pool, &path, Some(&raw)).await.unwrap();
+    let (status, _, first) = call(&app, "GET", title, owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let poster = first["poster"].as_str().unwrap();
+    let backdrop = first["backdrop"].as_str().unwrap();
+    assert!(
+        poster.starts_with(&format!("{title}/artwork/poster/")),
+        "{poster}"
+    );
+    assert!(backdrop.starts_with(&format!("{title}/artwork/backdrop/")));
+    assert!(first.get("posterHash").is_none() && first.get("backdropHash").is_none());
+    assert_eq!(
+        call(&app, "GET", poster, reader, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, "GET", poster, &[], None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(mock.urls_seen().is_empty());
+    for (url, color) in [(poster, poster_color), (backdrop, backdrop_color)] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(url)
+                    .header(owner[0].0, owner[0].1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["cache-control"], "private, no-store");
+        assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+        let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        let picture = image::load_from_memory(&body).unwrap().to_rgb8();
+        assert_eq!(picture.dimensions(), (20, 30));
+        // Opaque images are rendered as JPEG. Compare the measured
+        // color with rounding tolerance, but require exact hash bytes.
+        for (actual, expected) in picture.get_pixel(0, 0).0.into_iter().zip(color) {
+            assert!(actual.abs_diff(expected) <= 2);
+        }
+    }
+    assert_eq!(mock.urls_seen().len(), 2);
+    let offline = Recorded::new();
+    let restart = routes::router(state_on(&t.pool, Journal::new(), &env, offline.clone()));
+    let (_, _, cached) = call(&restart, "GET", title, owner, None).await;
+    assert_eq!(cached["posterHash"], expected);
+    assert_eq!(cached["backdropHash"], wide);
+    assert_eq!(
+        call(&restart, "GET", poster, owner, None).await.0,
+        StatusCode::OK
+    );
+    let (status, _, external) = call(&restart, "GET", title, reader, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(external["poster"], "/dock.png");
+    assert!(external.get("posterHash").is_none());
+    for (header, value) in [owner[0], reader[0]] {
+        let res = restart
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(title)
+                    .header(header, value)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+    }
+    let other = title_path(TitleKind::Show, 819);
+    store::put(&t.pool, &other, Some(&raw)).await.unwrap();
+    let show = poster.replace("/movie/", "/show/");
+    assert_eq!(
+        call(&restart, "GET", &show, owner, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    store::put(
+        &t.pool,
+        &other,
+        Some(&json!({"id":819,"name":"Pier","poster_path":"/dock.png"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call(&restart, "GET", &show, owner, None).await.0,
+        StatusCode::OK
+    );
+    let mut translated = raw.clone();
+    translated["poster_path"] = json!("/spanish.png");
+    store::put(&t.pool, &localized(&path, "es-ES"), Some(&translated))
+        .await
+        .unwrap();
+    for language in ["es-ES", "en-US"] {
+        let body = json!({"values":{"general.language":language}}).to_string();
+        let (status, _, saved) =
+            call(&restart, "PATCH", "/api/v1/settings", owner, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let (_, _, local) = call(&restart, "GET", title, owner, None).await;
+        if language == "es-ES" {
+            assert_ne!(local["poster"], poster);
+            assert!(local.get("posterHash").is_none());
+            assert_eq!(
+                call(&restart, "GET", poster, owner, None).await.0,
+                StatusCode::NOT_FOUND
+            );
+        } else {
+            assert_eq!(local["poster"], poster);
+            assert_eq!(local["posterHash"], expected);
+        }
+        assert_eq!(local["backdropHash"], wide);
+    }
+    raw["poster_path"] = json!("/boat.png");
+    store::put(&t.pool, &path, Some(&raw)).await.unwrap();
+    assert_eq!(
+        call(&restart, "GET", poster, owner, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, _, changed) = call(&restart, "GET", title, owner, None).await;
+    assert!(changed.get("posterHash").is_none());
+    assert_eq!(changed["backdropHash"], wide);
+    assert!(offline.urls_seen().is_empty());
+    let absent = changed["poster"].as_str().unwrap();
+    offline.answer(
+        Method::Get,
+        "https://image.tmdb.org/t/p/w500/boat.png",
+        503,
+        "{}",
+    );
+    assert_eq!(
+        call(&restart, "GET", absent, owner, None).await.0,
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(
+        call(&restart, "GET", backdrop, owner, None).await.0,
+        StatusCode::OK
+    );
+    raw["poster_path"] = json!("//example.org/file.png");
+    store::put(&t.pool, &path, Some(&raw)).await.unwrap();
+    let (_, _, invalid) = call(&restart, "GET", title, owner, None).await;
+    assert!(invalid["poster"].is_null());
+    assert!(invalid.get("posterHash").is_none());
+    assert_eq!(invalid["backdropHash"], wide);
+    assert_eq!(
+        call(&restart, "GET", absent, owner, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    raw["id"] = json!(900);
+    store::put(&t.pool, &path, Some(&raw)).await.unwrap();
+    assert_eq!(
+        call(&restart, "GET", backdrop, owner, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
     let Some(t) = TestDb::new("metadata").await else {
         return;

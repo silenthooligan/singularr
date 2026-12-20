@@ -217,6 +217,16 @@ fn text(v: Option<String>) -> Option<String> {
 }
 
 impl Tmdb {
+    pub(crate) async fn title_image(
+        &self,
+        source: &super::artwork::source::Reference,
+        data: &std::path::Path,
+    ) -> std::io::Result<Option<super::artwork::Artwork>> {
+        source
+            .fetch(&self.out, data, super::artwork::references::LIMIT)
+            .await
+    }
+
     pub fn new(token: Option<String>, out: Outbound) -> Self {
         Tmdb { token, out }
     }

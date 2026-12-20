@@ -6795,6 +6795,101 @@
         }
       }
     },
+    "/api/v1/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}": {
+      "get": {
+        "tags": [
+          "metadata"
+        ],
+        "summary": "Read the current poster or backdrop selected by the owner's title record.",
+        "description": "**Grant:** the owner's alone. Only the owner may read this title image.",
+        "operationId": "get_image",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "movie or show",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tmdb",
+            "in": "path",
+            "description": "TMDB id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "description": "poster or backdrop",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "path",
+            "description": "Image revision from the current title",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified local artwork",
+            "content": {
+              "image/jpeg": {},
+              "image/png": {},
+              "image/webp": {}
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/metadata/titles/{kind}/{tmdb}/credits": {
       "get": {
         "tags": [
@@ -44170,6 +44265,13 @@
               "null"
             ]
           },
+          "backdropHash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Base64 ThumbHash of the current locally stored backdrop."
+          },
           "budget": {
             "type": [
               "integer",
@@ -44342,6 +44444,13 @@
               "string",
               "null"
             ]
+          },
+          "posterHash": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Base64 ThumbHash of the current locally stored poster."
           },
           "processing": {
             "oneOf": [

@@ -983,6 +983,8 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
             .collect(),
         poster: image(raw, "poster_path"),
         backdrop: image(raw, "backdrop_path"),
+        poster_hash: None,
+        backdrop_hash: None,
         ratings: Ratings {
             tmdb: rating.as_ref().map(|r| Score {
                 score: r.score,

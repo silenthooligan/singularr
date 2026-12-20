@@ -368,9 +368,10 @@ pub(super) fn state_over(
     ]);
     env.extend(extra.iter().copied());
     let config = Config::from(&env).unwrap();
+    let settings = Arc::new(singularr::settings::Settings::new(&config, &env, None));
     AppState::new(Inner {
         engines: Arc::new(EngineSet::from_config(&config, out)),
-        metadata: Arc::new(ProviderSet::from_config(&config, out)),
+        metadata: Arc::new(ProviderSet::from_config(&config, out).with_locale(settings.locale())),
         owners: singularr::core::identity::Allowlist::parse(&config.bootstrap.owner_emails),
         requests: Arc::new(Requests::new(&config.request_rules)),
         music: Arc::new(MusicLibrary::new(&config.music.root)),
@@ -378,7 +379,7 @@ pub(super) fn state_over(
             &config.home_movies.root,
             &config.videos.root,
         )),
-        settings: Arc::new(singularr::settings::Settings::new(&config, &env, None)),
+        settings,
         pages: Default::default(),
         native_searches: Default::default(),
         guides: Default::default(),

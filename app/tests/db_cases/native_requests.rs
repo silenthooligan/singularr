@@ -1423,6 +1423,11 @@ async fn approval_rollback_never_discards_a_chosen_cut() {
         return;
     };
     let pool = &fx.t.pool;
+    sqlx::raw_sql(include_str!("../../rollback/0105_artwork_references.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(!applied(pool, 105).await);
     const PARTS: &str = include_str!("../../rollback/0104_readable_movie_parts.sql");
     sqlx::raw_sql(PARTS).execute(pool).await.unwrap();
     assert!(!applied(pool, 104).await);
@@ -1446,7 +1451,8 @@ async fn approval_rollback_never_discards_a_chosen_cut() {
             .contains("Cannot discard a movie edition")
     );
     assert!(applied(pool, 103).await);
-    super::db::MIGRATOR.run_to(104, pool).await.unwrap();
+    super::db::MIGRATOR.run_to(105, pool).await.unwrap();
+    assert!(applied(pool, 105).await);
     let before = get_ok(&fx.app, "/api/v1/requests/intents?scope=native").await;
     assert_eq!(before["items"][0]["nativeEdition"], "Extended");
     portal.close(fx.t).await;
