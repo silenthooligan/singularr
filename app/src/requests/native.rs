@@ -808,6 +808,12 @@ type PartRow = (
 /// (`native_fulfillments`, written when its import closed `imported` on Plex's read-back of the
 /// placed file, import part 3) for a part Singularr imported; or a file of it in the Native
 /// library's Plex section as the server's pass read it, for a title Plex already held (#66).
+/// A title alone cannot prove the cut. When this request's latest movie grab asks
+/// for an edition, require its import's Plex confirmation, even if the library
+/// already has a different edition or another viewer has grabbed the title.
+/// Use that same grab for progress and Retry. The fulfillment row is the
+/// first for the movie, so it can point to an older cut. Check the current
+/// cut's own import reached imported, even when the first row was kept.
 pub async fn part<'e>(
     pool: impl sqlx::PgExecutor<'e>,
     library: &str,
@@ -823,10 +829,12 @@ pub async fn part<'e>(
                         JOIN defined_plex_sections p ON p.library = c.library_id AND p.source = c.engine
                         JOIN titles t ON t.id = c.title_id
                         WHERE p.id = $1 AND t.kind = $2 AND t.tmdb_id = $3
+                          AND own.cut IS NULL
                           AND ($4::integer IS NULL
                                OR (c.season_number = $4 AND $5::integer = ANY (c.episode_numbers))))
                 OR EXISTS (SELECT 1 FROM native_fulfillments f
                            WHERE f.reference = 'intent:' || $7::bigint
+                             AND (own.cut IS NULL OR (n.state = 'imported' AND btrim(n.edition) = own.cut))
                              AND f.scope = CASE WHEN $4::integer IS NULL THEN 'movie'
                                                 ELSE 's' || $4::integer || 'e' || $5::integer END),
                 a.state, a.error, n.state, n.closed_why, n.wait_reason,
@@ -835,13 +843,19 @@ pub async fn part<'e>(
                 CASE WHEN g.intent_id = $7 AND n.intent_id = $7 AND n.state IN ('failed', 'refused')
                      THEN n.id END
          FROM (SELECT 1) one
+         LEFT JOIN (SELECT act_id, nullif(btrim(edition), '') AS cut FROM native_grabs
+                    WHERE $2 = 'movie' AND intent_id = $7 AND library_id = $1
+                      AND kind = $2 AND tmdb_id = $3
+                    ORDER BY act_id DESC LIMIT 1) own ON true
          LEFT JOIN LATERAL (SELECT g.act_id, g.intent_id FROM native_grabs g
                             WHERE g.library_id = $1 AND g.kind = $2 AND g.tmdb_id = $3
+                              AND (own.cut IS NULL OR g.act_id = own.act_id)
                               AND ($4::integer IS NULL
                                    OR (g.season = $4 AND $5::integer = ANY (g.episodes)))
                             ORDER BY g.act_id DESC LIMIT 1) g ON true
          LEFT JOIN acts a ON a.id = g.act_id
-         LEFT JOIN native_imports n ON n.grab_act_id = g.act_id",
+         LEFT JOIN native_imports n ON n.grab_act_id = g.act_id
+                                    AND (own.cut IS NULL OR n.intent_id = $7)",
     )
     .bind(library)
     .bind(kind)

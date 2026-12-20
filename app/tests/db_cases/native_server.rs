@@ -1612,6 +1612,89 @@ async fn a_folder_held_at_the_first_round_is_scanned_at_the_later_rounds_under_i
     fx.db.drop_db().await;
 }
 
+/// Keep the requested cut from grab to fulfillment, with a different
+/// edition already in the library and a later revision of its settings.
+#[tokio::test]
+async fn the_grabbed_edition_reaches_plex_before_the_request_is_fulfilled() {
+    let Some((fx, _top, _worker, deps)) = with_plex("server_requested_cut").await else {
+        return;
+    };
+    switch_on(&fx).await;
+    library(&fx, "films", "movie", "Films", "1").await;
+    let held = fx
+        .movies
+        .join("Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv");
+    video(&held);
+    let release = "Fixture.Film.1999.Extended.1080p.WEB-DL.DDP5.1.H.264-GRP";
+    video(&fx.downloads.join(release).join(format!("{release}.mkv")));
+    let mut g = film("films", "SRVE3");
+    g.edition = Some("Extended");
+    g.release = release;
+    grab(&fx, &g, "confirmed", true).await;
+    request(&fx, g.hash, "films", "movie", 4242, None).await;
+    download(&fx, g.hash, &fx.content(release), 1.0).await;
+    sqlx::query("UPDATE defined_libraries SET revision = revision + 1 WHERE id = 'films'")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    settle(&fx.deps).await;
+    let (row, files) = super::native_import::only(fx.pool()).await;
+    assert_eq!(row.library_revision, 1);
+    assert_eq!(row.intent_id, Some(INTENT));
+    assert_eq!(row.edition.as_deref(), Some("Extended"));
+    let file = files.iter().find(|f| f.kind == "video").unwrap();
+    assert_eq!(file.decided().unwrap().outcome, "edition_not_held");
+    let destination = file.destination.as_deref().unwrap();
+    assert!(destination.contains("{edition-Extended}"), "{destination}");
+    deliver(&fx).await;
+    settle(&fx.deps).await;
+    assert_eq!(states(&fx).await, ["placed:placed"]);
+    assert!(held.exists());
+    let (_, path, bytes) = placed_file(&fx).await;
+    assert_eq!(path, destination);
+    // A sync sees the original movie in this exact Plex section.
+    // The existing copy must not fulfill the request for a different cut.
+    sqlx::raw_sql(
+        "INSERT INTO engine_state (engine, kind) VALUES ('plex', 'plex') ON CONFLICT DO NOTHING;
+         INSERT INTO libraries (id, name, kind, integration, section_key, machine_id)
+         VALUES ('plex-1', 'Films', 'movie', 'plex', '1', 'm1');
+         INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, year)
+         SELECT 'movie:4242', 'movie', 4242, 'Fixture Film', 'fixture film', 1999
+         WHERE NOT EXISTS (SELECT FROM titles WHERE kind = 'movie' AND tmdb_id = 4242);
+         INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             episode_numbers, relative_path, release_name, name_source, size_bytes, parsed, held)
+         SELECT id, 'plex-1', 'plex', id, 902, '{}', 'Fixture Film (1999) [WEBDL-720p]-OLD.mkv',
+                'Fixture.Film.1999.720p.WEB-DL-OLD', 'scene', 4294967296, '{}', '{}'
+         FROM titles WHERE kind = 'movie' AND tmdb_id = 4242;",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    assert_eq!(count(&fx, "SELECT count(*) FROM copies c JOIN defined_plex_sections p ON p.library = c.library_id AND p.source = c.engine WHERE p.id = 'films'").await, 1);
+    assert_eq!(request_state(&fx).await, "importing");
+    sections(&fx);
+    films(&fx, vec![movie("501", 4242, None, &path, bytes)]);
+    started_ago(&fx, 20).await;
+    import::pass(&deps).await.unwrap();
+    assert_eq!(states(&fx).await, ["placed:placed"]);
+    assert_eq!(request_state(&fx).await, "importing");
+    assert_eq!(
+        count(&fx, "SELECT count(*) FROM native_fulfillments").await,
+        0
+    );
+
+    films(
+        &fx,
+        vec![movie("501", 4242, Some("Extended"), &path, bytes)],
+    );
+    started_ago(&fx, 30).await;
+    import::pass(&deps).await.unwrap();
+    assert_eq!(states(&fx).await, ["imported:in_server"]);
+    assert_eq!(request_state(&fx).await, "available");
+    assert_eq!(kinds_after(fx.pool(), "request_fulfilled").await, 1);
+    fx.db.drop_db().await;
+}
+
 /// Review 1, note 8: the edition compared with Plex's is the cut's label as the file name carries
 /// it: a `:` in the label is a `-` in the name.
 #[tokio::test]

@@ -178,6 +178,11 @@
   const placement = f => html`${path('Source', f.source)}${path('Destination', f.destination)}${f.receipt
     ? path('Receipt', `${fmt.size(f.receipt.bytes)} · SHA-256 ${f.receipt.sha256.slice(0, 16)}${f.placedAt ? ` · ${fmt.datetime(f.placedAt)}` : ''}`) : ''}${f.inServerAt
     ? path('In Plex', `${f.plexEdition ? `Edition ${f.plexEdition} · ` : ''}${fmt.datetime(f.inServerAt)}`) : ''}`;
+  const importLocation = f => {
+    if (f.mode && f.destination) return placement(f);
+    if (f.state === 'named' && f.destination) return path('Planned destination', f.destination);
+    return f.target ? path('Target name', f.target) : '';
+  };
   const importFile = (f, imp) => {
     const [word, tone, why] = fileState(f, imp);
     const d = f.decision;
@@ -187,7 +192,7 @@
       <div class="mq-file-head"><div class="mq-file-id"><b>${KIND[f.kind] || f.kind}</b>${dot(word, tone)}</div></div>
       <div class="mq-file-name">${icon('file', 'mq-icon--sm')}<code>${f.name}</code></div>
       ${facts.length ? html`<dl class="mq-facts-row">${facts.map(x => html`<div class="mq-fact"><dt>${x[0]}</dt><dd><b>${x[1]}</b><small>${x[2]}</small></dd></div>`)}</dl>` : ''}
-      ${f.mode && f.destination ? placement(f) : f.target ? path('Target name', f.target) : ''}
+      ${importLocation(f)}
       ${why ? html`<p class="ac-import-why" data-tone="${tone}">${why}</p>` : ''}
     </article>`;
   };
@@ -195,9 +200,11 @@
     const placed = imp.files.filter(f => !setAside(f));
     const aside = imp.files.filter(setAside);
     const changed = imp.actions.includes('use-current');
+    const revision = Number.isSafeInteger(imp.library.revision) && Number.isSafeInteger(imp.library.current)
+      ? `Using revision ${imp.library.revision}. Current revision ${imp.library.current}.` : '';
     return html`<h4>Import</h4>
       ${MQ.kv([['Status', html`${dot(imp.status, importTone(imp))}${imp.expected && imp.reason ? html`<small class="ac-import-reason">${imp.reason}</small>` : ''}`], ['Library', imp.library.name], ['Quality profile', q.profile]])}
-      ${changed ? html`<div class="ac-import-note">${MQ.callout('Library changed', '', 'info', html`<button type="button" class="mq-btn mq-btn--sm" data-import-act="use-current">Use current settings</button>`)}</div>` : ''}
+      ${changed ? html`<div class="ac-import-note">${MQ.callout('Library changed', revision, 'info', html`<button type="button" class="mq-btn mq-btn--sm" data-import-act="use-current">Use current settings</button>`)}</div>` : ''}
       ${placed.length ? html`<div class="mq-files ac-import-files">${placed.map(f => importFile(f, imp))}</div>` : ''}
       ${aside.length ? html`<details class="mq-why ac-import-aside"><summary>${MQ.plural(aside.length, 'file set aside', 'files set aside')}</summary>
         <ul>${aside.map(f => html`<li><code>${f.name}</code><small>${f.reason || KIND[f.kind] || f.kind}</small></li>`)}</ul></details>` : ''}`;

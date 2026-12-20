@@ -336,14 +336,19 @@ async fn a_single_episode_request_leaves_its_neighbors_unmonitored() {
 
 /// A grab of an approved movie as a search leaves it, and its import at `state`: the grab's act.
 async fn grabbed_and_imported(pool: &PgPool, tmdb: i64, intent: i64, state: &str) -> i64 {
+    movie_import(pool, tmdb, intent, state, HASH_1).await
+}
+
+async fn movie_import(pool: &PgPool, tmdb: i64, intent: i64, state: &str, hash: &str) -> i64 {
     let act: i64 = sqlx::query_scalar(
         "INSERT INTO acts (integration, action, idempotency_key, request_hash, request, state,
                            actor, kind)
-         VALUES ('qbittorrent', 'grab', 'grab-fixture-' || $1::text, 'h', '{}', 'confirmed',
+         VALUES ('qbittorrent', 'grab', 'grab-fixture-' || $1::text || '-' || $2::text, 'h', '{}', 'confirmed',
                  'user:requests', 'client')
          RETURNING id",
     )
     .bind(tmdb)
+    .bind(hash)
     .fetch_one(pool)
     .await
     .unwrap();
@@ -357,7 +362,7 @@ async fn grabbed_and_imported(pool: &PgPool, tmdb: i64, intent: i64, state: &str
     )
     .bind(act)
     .bind(tmdb)
-    .bind(HASH_1)
+    .bind(hash)
     .bind(intent)
     .execute(pool)
     .await
@@ -369,7 +374,7 @@ async fn grabbed_and_imported(pool: &PgPool, tmdb: i64, intent: i64, state: &str
                  'A.Film.1999.1080p.WEB-DL.x265-GRP', 'torrent', $4, $5)",
     )
     .bind(act)
-    .bind(HASH_1)
+    .bind(hash)
     .bind(tmdb)
     .bind(state)
     .bind(intent)
@@ -377,6 +382,124 @@ async fn grabbed_and_imported(pool: &PgPool, tmdb: i64, intent: i64, state: &str
     .await
     .unwrap();
     act
+}
+
+/// Only the viewer whose grab named an edition has to wait for that cut.
+#[tokio::test]
+async fn a_catalog_copy_fulfills_the_unrestricted_request_but_not_the_specific_cut() {
+    let Some(fx) = monitoring::setup("native_requests_edition").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let first = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let second = portal.viewer(pool, 5002, "Second Viewer", false).await;
+    let cut = portal.ask(&fx.st, &first, "movie", 605, &[], None).await;
+    let any = portal.ask(&fx.st, &second, "movie", 605, &[], None).await;
+    approve(&fx.app, cut).await;
+    approve(&fx.app, any).await;
+    let earlier = movie_import(
+        pool,
+        605,
+        cut,
+        "placed",
+        "D23FE1C06BBA254A9DC9F519B335AA7C1367A88B",
+    )
+    .await;
+    let grab = grabbed_and_imported(pool, 605, cut, "placed").await;
+    sqlx::query("UPDATE native_grabs SET edition = 'Extended' WHERE act_id = $1")
+        .bind(grab)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE native_imports SET edition = 'Extended' WHERE grab_act_id = $1")
+        .bind(grab)
+        .execute(pool)
+        .await
+        .unwrap();
+    pass(&fx.st).await;
+    file(
+        pool,
+        605,
+        "s1",
+        9605,
+        None,
+        "Fixture.Second.1999.720p.WEB-DL.x265-GRP",
+    )
+    .await;
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &first, cut).await, "importing");
+    assert_eq!(portal.both(&fx.app, &second, any).await, "available");
+
+    // A newer failed import for another viewer cannot hide the placed cut.
+    let newer = movie_import(
+        pool,
+        605,
+        any,
+        "placed",
+        "E34FE1C06BBA254A9DC9F519B335AA7C1367A88C",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE native_imports SET state='failed', closed_at=now(),
+                 closed_why='Other viewer' WHERE grab_act_id=$1",
+    )
+    .bind(newer)
+    .execute(pool)
+    .await
+    .unwrap();
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &first, cut).await, "importing");
+    assert_eq!(portal.both(&fx.app, &second, any).await, "available");
+
+    // The first fulfillment per movie is kept. An older cut can close
+    // while Extended is still waiting, but cannot make it available.
+    sqlx::query(
+        "WITH previous AS (
+                    UPDATE native_imports SET state='imported', closed_at=now()
+                    WHERE grab_act_id=$1 RETURNING id, intent_id)
+                 INSERT INTO native_fulfillments (reference, scope, import_id, ordinal)
+                 SELECT 'intent:' || intent_id, 'movie', id, 1 FROM previous",
+    )
+    .bind(earlier)
+    .execute(pool)
+    .await
+    .unwrap();
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &first, cut).await, "importing");
+
+    // Retry belongs to this request's failed import, not the newer grab.
+    sqlx::query(
+        "UPDATE native_imports SET state='failed', closed_at=now(),
+                 closed_why='Requested cut' WHERE grab_act_id=$1",
+    )
+    .bind(grab)
+    .execute(pool)
+    .await
+    .unwrap();
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &first, cut).await, "failed");
+    let (status, answer) = act(&fx.app, cut, "retry", None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let states: Vec<(i64, String)> =
+        sqlx::query_as("SELECT grab_act_id, state FROM native_imports ORDER BY grab_act_id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(states[0], (earlier, "imported".into()));
+    assert_eq!(states[1], (grab, "found".into()));
+    assert_eq!(states[2], (newer, "failed".into()));
+    sqlx::query(
+        "UPDATE native_imports SET state='imported', closed_at=now()
+                 WHERE grab_act_id=$1",
+    )
+    .bind(grab)
+    .execute(pool)
+    .await
+    .unwrap();
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &first, cut).await, "available");
+    portal.close(fx.t).await;
 }
 
 /// A movie whose import placed its file, and that the media server has not listed, reads
