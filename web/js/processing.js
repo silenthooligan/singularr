@@ -726,7 +726,7 @@
       kind && { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, m: 'main', width: '26%', value: r => r.title.title, render: r => (r.title.id ? MQ.titleCell(r.title, r.source?.file || '', { mono: true }) : html`<span class="mq-cell-title"><span class="mq-noart">${icon('file', 'mq-icon--sm')}</span><span><b>${r.title.title}</b><small class="faint">${r.title.unlinked ? 'Unmatched' : r.source?.file || ''}</small></span></span>`) },
       (kind === 'show' || opts.episode) && { key: 'episode', label: 'Episode', width: '90px', value: r => (r.episode ? r.episode.season * 1000 + r.episode.number : 0), render: epCell },
       { key: 'flow', label: 'Flow', m: kind ? 'sub' : 'main', value: r => flowOf(r), render: r => html`<b style="font-weight:550">${flowOf(r)}</b>` },
-      { key: 'state', label: 'Status', m: 'side', value: r => word(r), sortValue: r => (r.stuck ? 0 : isOpen(r) ? 1 : ['failed', 'refused'].includes(r.state) ? 2 : 3), render: mark },
+      { key: 'state', label: 'Status', m: 'side', value: r => word(r), stateValue: r => JSON.stringify([word(r), !!r.stuck]), sortValue: r => (r.stuck ? 0 : isOpen(r) ? 1 : ['failed', 'refused'].includes(r.state) ? 2 : 3), render: mark },
       { key: 'size', label: 'Size', sort: true, value: r => r.source?.size || 0, cls: 'hide-md', render: r => (change(r) || (r.source?.size ? fmt.size(r.source.size) : '')) },
       { key: 'saved', label: 'Saved', type: 'size', cls: 'hide-lg', value: r => (r.saved > 0 ? r.saved : null) },
       { key: 'took', label: 'Duration', align: 'end', cls: 'hide-md c-dim', value: r => r.took ?? null, render: r => (r.took != null ? span(r.took) : isOpen(r) ? html`<span class="faint">${span((MQ.now - new Date(r.at)) / 1000)} so far</span>` : '') },

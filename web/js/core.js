@@ -1486,7 +1486,7 @@
   applyScheme();
   deviceLight?.addEventListener?.('change', applyScheme);
   /* The poster tone: a card and a title header take a tone from the title's poster. Its ThumbHash gives it at once
-     (MQ.thumb, below); without one, the image is read again with CORS into a small canvas. The hue and chroma in
+     (MQ.thumb, below). Otherwise, sample the loaded poster or a small CORS copy for remote art. The hue and chroma in
      OKLab, weighted toward the colorful pixels, become --tint-h and --tint-c on the card or the header, and the
      stylesheet fixes the lightness so text keeps its contrast. */
   {
@@ -1522,16 +1522,21 @@
         if (host) put(host, t);
       }
     };
-    const tint = (src, host) => {
+    const tint = (img, host) => {
+      const src = img.currentSrc || img.src;
       if (tones.has(src)) { put(host, tones.get(src)); return; }
-      const probe = new Image(); probe.crossOrigin = 'anonymous';
-      probe.onload = () => {
+      const sample = poster => {
+        if ((img.currentSrc || img.src) !== src || hostOf(img) !== host) return;
         try {
           const c = doc.createElement('canvas'); c.width = 12; c.height = 18;
-          const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(probe, 0, 0, 12, 18);
+          const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(poster, 0, 0, 12, 18);
           const t = toneOf(g.getImageData(0, 0, 12, 18).data); tones.set(src, t); put(host, t);
         } catch { /* a canvas the image tainted: the card keeps the neutral ground */ }
       };
+      // Library images can be served with no-store. Reuse the decoded pixels.
+      if (new URL(src, location.href).origin === location.origin) { sample(img); return; }
+      const probe = new Image(); probe.crossOrigin = 'anonymous';
+      probe.onload = () => sample(probe);
       /* Its own small address: the poster on the page was fetched without CORS, and a CORS read of that cached
          response fails. TMDB answers w92 with the CORS header and ignores the query. */
       probe.src = /image\.tmdb\.org/.test(src) ? src.replace(/\/t\/p\/[a-z0-9]+\//, '/t/p/w92/') + '?tint' : src.replace(/([?&]size=)\d+/, '$164');
@@ -1539,7 +1544,7 @@
     doc.addEventListener('load', e => {
       const img = e.target; if (img.tagName !== 'IMG' || !img.src || img.dataset.th != null) return;
       const host = hostOf(img);
-      if (host) tint(img.currentSrc || img.src, host);
+      if (host) tint(img, host);
     }, true);
   }
   /* ThumbHash (Evan Wallace's format, MIT): a picture of about 25 bytes the server keeps beside each poster and

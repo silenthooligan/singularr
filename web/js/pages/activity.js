@@ -583,6 +583,7 @@
              so "Select all on this page" picks a page, as many as Search takes at a time. */
           tables[k] = MQ.table($('#tables', view), {
             id: `${tab}-${k}`, toolbar: 'mini', rows: [], columns: set.columns(k), sort: set.sort,
+            transitionId: tab === 'queue' ? downloadKey : undefined,
             title: html`<span class="mq-kind-icon">${icon(k)}</span>${label}`,
             extra: html`<span class="mq-kind-meta" data-meta></span>${kind === 'all' ? html`<a class="mq-link mq-kind-only" href="#kind=${k}" data-only="${k}">View all</a>` : ''}`,
             pageSize: kind === 'all' ? SHARED_ROWS : set.pageSize ?? 0, virtual: kind !== 'all' && !set.selectable,

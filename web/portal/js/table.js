@@ -6,9 +6,11 @@
    config:
      id         a short name; prefixes the address keys when a page holds several tables ('' for one)
      rows       array of objects
+     transitionId(row)  when ids can be reused, the identity for state changes and patches. Defaults to rowId.
      columns    [{ key, label, type, value(row), render(row), sortValue(row), sort: false, align: 'end'|'center',
                    cls: 'hide-lg', width: '120px', optional: true (hidden until chosen), always: true (cannot hide), tip,
-                   live: true (the cell is redrawn alone by patch(row), for values that change while the page is open),
+                   live: true (patch redraws live cells and status columns),
+                   stateValue(row)  the status to compare across draws, excluding progress. Defaults to value(row).
                    m: 'main' | 'side' | 'sub' | 'hide' }]   on a phone a row is stacked: 'main' (the first column unless one says so) is the main line, 'side' sits at its
                    right, 'sub' goes on a line below, the rest is left out. Without m, a column keyed stage, state, status or
                    event is 'side' and a progress column is 'sub'
@@ -69,8 +71,29 @@
   };
   let active = null; // the table the keyboard works on
   /* Virtual scrolling: lists longer than this draw a window; the margin drawn beyond the screen each way, in px; the
-     columns whose change of value is a change of state (a patched row settles). */
-  const VIRTUAL_MIN = 120; const MARGIN = 600; const STATEFUL = ['stage', 'state', 'status', 'event'];
+     columns whose change of value is a change of state. */
+  const VIRTUAL_MIN = 120; const MARGIN = 600; const STATEFUL = ['stage', 'state', 'status', 'event', 'lastResult'];
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  // Keep the value shown on the last draw, even if a caller mutates its rows.
+  // A status can include secondary details like a live percentage.
+  const transitionId = tr => tr.dataset.transitionId ?? tr.dataset.id;
+  const stateWords = tr => Array.from(tr.cells)
+    .filter(td => STATEFUL.includes(td.dataset.k))
+    .map(td => td.dataset.stateValue ?? td.textContent);
+  const settle = (tr, before) => {
+    if (!before?.length || motion.matches || tr.hasAttribute('data-settle')) return;
+    const after = stateWords(tr);
+    if (before.length !== after.length || before.every((word, i) => word === after[i])) return;
+    const done = e => {
+      if (e.animationName !== 'mq-settle' || e.target.parentElement !== tr) return;
+      tr.removeAttribute('data-settle');
+      tr.removeEventListener('animationend', done);
+      tr.removeEventListener('animationcancel', done);
+    };
+    tr.addEventListener('animationend', done);
+    tr.addEventListener('animationcancel', done);
+    tr.dataset.settle = '';
+  };
   const clearBtn = html`<button type="button" class="mq-btn mq-btn--sm" data-clear>${icon('x', 'mq-icon--sm')}Clear filters</button>`;
 
   /* ---- facets, shared with the lists a page draws itself (the episodes of a show) */
@@ -139,6 +162,12 @@
     const views = cfg.views || [];
     const rowId = cfg.rowId || (r => r.id);
     const val = (c, r) => (c.value ? c.value(r) : r[c.key]);
+    const cellBody = (c, r) => {
+      const body = c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r));
+      return html`${Array.isArray(body) ? body.join(', ') : body}`;
+    };
+    const stateValue = (c, r) => STATEFUL.includes(c.key)
+      ? (c.stateValue ? c.stateValue(r) : val(c, r)) : null;
     const mainKey = (cols.find(c => c.m === 'main') || cols[0]).key;
     const phone = c => (c.key === mainKey ? 'm-main' : c.m === 'hide' ? '' : c.m ? 'm-' + c.m : ['stage', 'state', 'status', 'event'].includes(c.key) ? 'm-side' : c.type === 'progress' ? 'm-sub' : '');
     const store = k => { try { return JSON.parse(localStorage.getItem(`mq:table:${cfg.id || location.pathname}:${k}`)); } catch { return null; } };
@@ -492,16 +521,16 @@
       const scoreShown = visible.includes(scoreOrder);
       const cells = r => visible.map((c, ci) => {
             const al = c.align || (['num', 'size'].includes(c.type) ? 'end' : '');
-            const body = c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r));
+            const state = stateValue(c, r);
             const metric = c.key === mainKey && scoreOrder && scoreOrder.value(r) != null
               ? html`<span class="mq-row-rating${scoreShown ? ' mq-row-rating--in-column' : ''}">${scoreOrder.label} ${scoreOrder.render(r)}</span>` : '';
-            return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}">${Array.isArray(body) ? body.join(', ') : body}${metric}</td>`;
+            return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}"${state == null ? '' : html` data-state-value="${String(state)}"`}>${cellBody(c, r)}${metric}</td>`;
           });
       const tb = $('tbody', table);
       const rowHtml = (r, i) => {
         const rid = rowId(r);
         const href = cfg.rowHref?.(r);
-        return String(html`<tr data-i="${i}" data-id="${rid}"${raw(win && !win.grid ? ` aria-rowindex="${i + 2}"` : '')}${raw(remote ? ' tabindex="-1"' : '')}${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${cells(r)}</tr>`);
+        return String(html`<tr data-i="${i}" data-id="${rid}"${cfg.transitionId ? html` data-transition-id="${cfg.transitionId(r)}"` : ''}${raw(win && !win.grid ? ` aria-rowindex="${i + 2}"` : '')}${raw(remote ? ' tabindex="-1"' : '')}${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${cells(r)}</tr>`);
       };
       /* A list read in blocks draws a window whenever a block is still to read. */
       const long = virtual && (shown.length > VIRTUAL_MIN || (blocks && shown.length > BLOCK));
@@ -978,19 +1007,29 @@
       el, state: st, visible: () => shown, selected: () => rows.filter(r => selected.has(rowId(r))), mode: () => mode, setMode(m) { if (cfg.grid && modeIn(m)) { mode = m; keep('mode', m); set({ mode: m }); } },
       /** Apply this table's search and facets to rows before a page's own switches narrow them. */
       matching(candidates) { return filtered(st(), candidates); },
-      update(next) { rows = next; selected.clear(); draw(); },
-      /** Redraws the live cells of one row in place; the rest of the table is not touched. */
-      patch(r) {
-        const tr = [...table.tBodies[0].rows].find(x => x.dataset.id === String(rowId(r))); if (!tr) return;
-        let moved = false;
-        for (const c of cols) {
-          if (!c.live) continue; const td = [...tr.cells].find(x => x.dataset.k === c.key); if (!td) continue;
-          const was = td.textContent;
-          td.innerHTML = String(c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r)));
-          if (STATEFUL.includes(c.key) && td.textContent !== was) moved = true;
+      update(next) {
+        const before = new Map();
+        const current = () => Array.from(table.tBodies[0].rows).filter(tr => tr.dataset.id != null);
+        if (!motion.matches && cols.some(c => STATEFUL.includes(c.key))) {
+          for (const tr of current()) before.set(transitionId(tr), stateWords(tr));
         }
-        /* A row whose state changed settles: its ground lights and fades (none under reduced motion). */
-        if (moved) { tr.dataset.settle = ''; tr.addEventListener('animationend', () => tr.removeAttribute('data-settle'), { once: true }); }
+        rows = next; selected.clear(); draw();
+        if (before.size) for (const tr of current()) settle(tr, before.get(transitionId(tr)));
+      },
+      /** Redraw the live cells and status of one row in place. */
+      patch(r) {
+        const id = String((cfg.transitionId || rowId)(r));
+        const tr = [...table.tBodies[0].rows].find(x => transitionId(x) === id); if (!tr) return;
+        const before = stateWords(tr);
+        for (const c of cols) {
+          if (!c.live && !STATEFUL.includes(c.key)) continue;
+          const td = [...tr.cells].find(x => x.dataset.k === c.key); if (!td) continue;
+          const state = stateValue(c, r);
+          if (state != null) td.dataset.stateValue = String(state);
+          else delete td.dataset.stateValue;
+          td.innerHTML = String(cellBody(c, r));
+        }
+        settle(tr, before);
       },
       key(e) {
         if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); move(1); }

@@ -1118,7 +1118,7 @@
           columns: [
             { key: 'label', label: 'Job', always: true, m: 'main', width: '26%', render: j => html`<span class="mq-cell-two"><b>${j.label}</b><small>${j.description || ''}</small></span>` },
             { key: 'every', label: 'Interval', m: 'hide', type: 'num', render: j => dur(j.every) },
-            { key: 'lastResult', label: 'Last run', m: 'side', value: j => j.lastRun, render: j => html`<span class="st-jobres" data-tip="${j.lastDetail || ''}">${j.running ? MQ.stateDot('searching', 'Running') : j.lastResult === 'failed' ? MQ.stateDot('failed', 'Failed') : j.lastResult === 'ok' ? MQ.stateDot('ok', 'Succeeded') : html`<span class="faint">Never</span>`}<small>${j.lastRun ? fmt.rel(j.lastRun) : ''}</small></span>`, live: true },
+            { key: 'lastResult', label: 'Last run', m: 'side', value: j => j.lastRun, stateValue: j => j.running ? 'running' : j.lastResult, render: j => html`<span class="st-jobres" data-tip="${j.lastDetail || ''}">${j.running ? MQ.stateDot('searching', 'Running') : j.lastResult === 'failed' ? MQ.stateDot('failed', 'Failed') : j.lastResult === 'ok' ? MQ.stateDot('ok', 'Succeeded') : html`<span class="faint">Never</span>`}<small>${j.lastRun ? fmt.rel(j.lastRun) : ''}</small></span>`, live: true },
             { key: 'lastDetail', label: 'Result', m: 'sub', cls: 'c-dim', td: 'st-jobdetail' },
             { key: 'took', label: 'Duration', align: 'end', m: 'hide', cls: 'hide-lg', render: j => took(j.took) },
             { key: 'nextRun', label: 'Next run', m: 'hide', type: 'rel', cls: 'c-dim' },
