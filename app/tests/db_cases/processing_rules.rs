@@ -1578,7 +1578,7 @@ async fn processing_rules_watch_imports_and_send_once() {
     };
     // The owner's own protection rules out the bridge, including a shadow match.
     use singularr::processing::protections;
-    protections::set(&t.pool, "movie", 1495, None, owner)
+    protections::set(&t.pool, &journal, "movie", 1495, None, owner)
         .await
         .unwrap();
     import(kingdom).await;
@@ -1590,7 +1590,7 @@ async fn processing_rules_watch_imports_and_send_once() {
     }
     assert_eq!(staged_calls(&recorded), 0);
     assert!(
-        protections::clear(&t.pool, "movie", 1495, &[], owner)
+        protections::clear(&t.pool, &journal, "movie", 1495, &[], owner)
             .await
             .unwrap()
     );

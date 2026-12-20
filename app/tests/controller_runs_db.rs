@@ -1846,8 +1846,6 @@ async fn a_rule_on_a_singularr_flow_shadows_then_queues_one_run_of_its_class() {
             Some(&starter as &dyn Starter),
         )
     };
-    // The first pass marks where the journal stands.
-    assert_eq!(pass().await.unwrap(), rules::ImportPassed::default());
     let rule = |name: &str, enabled: bool, flow: &str| RuleBody {
         name: name.to_string(),
         enabled,
@@ -1867,6 +1865,17 @@ async fn a_rule_on_a_singularr_flow_shadows_then_queues_one_run_of_its_class() {
         }
     };
     let watch = add(rule("Convert H.264", false, "convert-hevc")).await;
+    // A shadow rule needs the controller too. The first pass saves the
+    // boundary so that an import during startup cannot fall through.
+    let baseline = singularr::core::store::latest_event_id(&t.pool)
+        .await
+        .unwrap();
+    assert!(
+        rules::import_pass(&t.pool, &journal, &st.engines, &policy, true, &outbox)
+            .await
+            .is_err()
+    );
+    assert_eq!(store::rules_cursor(&t.pool).await.unwrap(), Some(baseline));
     let gone = add(rule("Gone", true, "no-such-flow")).await;
     let copy: i64 = sqlx::query_scalar("SELECT id FROM copies")
         .fetch_one(&t.pool)
@@ -1909,9 +1918,24 @@ async fn a_rule_on_a_singularr_flow_shadows_then_queues_one_run_of_its_class() {
         }
     };
 
-    // Before Apply the flow holds, and a flow not in force holds: each says why, nothing runs.
+    // An unbound starter cannot consume this import, including the shadow decision.
+    let before = store::rules_cursor(&t.pool).await.unwrap();
     import().await;
-    pass().await.unwrap();
+    let starting = rules::import_pass(&t.pool, &journal, &st.engines, &policy, true, &outbox)
+        .await
+        .expect_err("the controller is starting");
+    assert!(starting.contains("starting"));
+    assert_eq!(store::rules_cursor(&t.pool).await.unwrap(), before);
+    assert!(
+        store::rule_log(&t.pool, watch.id, 50)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(rule_runs().await, 0);
+    // Before Apply the flow holds, and a flow not in force holds: each says why, nothing runs.
+    assert_eq!(pass().await.unwrap().imports, 1);
+    assert_eq!(pass().await.unwrap().imports, 0);
     assert_eq!(
         newest(watch.id).await,
         ("held".to_string(), Some("Needs Apply".to_string()), None)
@@ -7320,7 +7344,7 @@ async fn a_hand_back_retry_needs_no_worker() {
     .unwrap();
     let app = routes::router(st.clone());
     use singularr::processing::protections;
-    protections::set(&t.pool, "movie", 603, None, ACTOR)
+    protections::set(&t.pool, &st.journal, "movie", 603, None, ACTOR)
         .await
         .unwrap();
     let (status, reply) = call(
@@ -7333,7 +7357,7 @@ async fn a_hand_back_retry_needs_no_worker() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
     assert_eq!(reply["detail"], protections::PROTECTED);
     assert!(
-        protections::clear(&t.pool, "movie", 603, &[], ACTOR)
+        protections::clear(&t.pool, &st.journal, "movie", 603, &[], ACTOR)
             .await
             .unwrap()
     );

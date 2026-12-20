@@ -261,6 +261,20 @@ fn every_kind() -> Vec<Event> {
             act_body("pending", None),
         ),
         ev(
+            "processing_protection_set",
+            "title",
+            "7",
+            "user:owner@example.org",
+            json!({"kind":"movie","tmdb_id":603}),
+        ),
+        ev(
+            "processing_protection_cleared",
+            "title",
+            "7",
+            "user:owner@example.org",
+            json!({"kind":"movie","tmdb_id":603}),
+        ),
+        ev(
             "processing_rule_saved",
             "rule",
             "3",
@@ -852,6 +866,24 @@ fn runs_and_channels_read_in_words() {
         (guides.actor.kind.as_str(), guides.actor.name.as_str()),
         ("system", "Guide catalog")
     );
+}
+
+#[test]
+fn a_protection_keeps_the_original_title_after_a_catalog_correction() {
+    let mut names = names();
+    for action in ["processing_protection_set", "processing_protection_cleared"] {
+        let entry = ev(
+            action,
+            "title",
+            "7",
+            "user:owner@example.org",
+            json!({"kind":"show","tmdb_id":1396,"title":"Original title"}),
+        );
+        names.titles.get_mut(&7).unwrap().tmdb_id = Some(999);
+        let subject = journal_event(&entry, &names).subject;
+        assert_eq!(subject.id, "show-1396");
+        assert_eq!(subject.label, "Original title");
+    }
 }
 
 #[test]

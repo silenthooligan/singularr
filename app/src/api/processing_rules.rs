@@ -747,8 +747,7 @@ async fn rules_run(
         }
     }
     // A manager tag a processing service names protects its titles once, before any rule runs.
-    let unread = protections::unread(&state.pool, &state.engines).await?;
-    protections::read_tags(&state.pool, &unread).await?;
+    protections::read_ready_tags(&state.pool, &state.engines).await?;
     let active = state.policy.current();
     let starter = super::processing_runs::RuleStarter(state.clone());
     let ran = match rules::request_run_with(

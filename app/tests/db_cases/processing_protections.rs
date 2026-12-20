@@ -30,6 +30,130 @@ async fn tag(pool: &PgPool, tmdb: i64, tags: &str) {
     .unwrap();
 }
 
+/// A lost journal transaction rolls back both the state and the event.
+#[tokio::test]
+async fn protection_changes_commit_with_their_events() {
+    struct Refuse;
+    #[async_trait::async_trait]
+    impl singularr::core::journal::Fence for Refuse {
+        async fn check(&self, _: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+            Err(sqlx::Error::Protocol("test journal refused".into()))
+        }
+    }
+    let Some((t, st)) = protecting("protection_rollback").await else {
+        return;
+    };
+    let pool = &t.pool;
+    let failing = st.journal.fenced(std::sync::Arc::new(Refuse));
+    let latest = || singularr::core::store::latest_event_id(pool);
+    let before = latest().await.unwrap();
+    assert!(
+        protections::set(pool, &failing, "movie", KINGDOM, None, "owner")
+            .await
+            .is_err()
+    );
+    assert!(
+        protections::of(pool, "movie", KINGDOM)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(latest().await.unwrap(), before);
+    let row = protections::set(pool, &st.journal, "movie", KINGDOM, None, "owner")
+        .await
+        .unwrap();
+    let after = latest().await.unwrap();
+    assert!(after > before);
+    assert!(
+        protections::clear(pool, &failing, "movie", KINGDOM, &[], "owner")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        protections::of(pool, "movie", KINGDOM).await.unwrap(),
+        Some(row)
+    );
+    assert_eq!(latest().await.unwrap(), after);
+}
+
+/// An early pass reads neither the marker nor a partial snapshot as final.
+#[tokio::test]
+async fn the_tag_read_waits_for_every_manager_catalog() {
+    use singularr::lifecycle::claims;
+    let Some(t) = TestDb::new("protection_first_read").await else {
+        return;
+    };
+    let pool = &t.pool;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = state_on(
+        pool,
+        journal.clone(),
+        &[
+            ("HUSH_URL", HUSH),
+            ("RADARR_API_KEY", "k"),
+            ("SONARR_API_KEY", "k"),
+        ],
+        recorded.clone(),
+    );
+    let read = || protections::read_ready_tags(pool, &st.engines);
+    let unread = || protections::unread(pool, &st.engines);
+    assert_eq!(read().await.unwrap(), 0);
+    assert_eq!(unread().await.unwrap(), ["hush-keep"]);
+    ledger_catalog(pool, &journal, &recorded).await;
+    tag(pool, KINGDOM, "{hush-keep}").await;
+    tag(pool, DAMSEL, "{hush-keep}").await;
+    let king = title_with_tmdb(pool, KINGDOM).await;
+    let clear = title_with_tmdb(pool, DAMSEL).await;
+    // The test catalog reads its files without the job that marks a full pass.
+    sqlx::query("DELETE FROM markers WHERE name=$1")
+        .bind(claims::FILES_FULL_AT)
+        .execute(pool)
+        .await
+        .unwrap();
+    for manager in ["radarr", "sonarr"] {
+        assert_eq!(read().await.unwrap(), 0);
+        assert!(
+            protections::of(pool, "movie", KINGDOM)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            protections::protected(pool, king, &unread().await.unwrap())
+                .await
+                .unwrap()
+        );
+        claims::mark(
+            &mut pool.acquire().await.unwrap(),
+            manager,
+            claims::FILES_FULL_AT,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        if manager == "radarr" {
+            assert!(
+                protections::clear(
+                    pool,
+                    &journal,
+                    "movie",
+                    DAMSEL,
+                    &unread().await.unwrap(),
+                    "owner"
+                )
+                .await
+                .unwrap()
+            );
+        }
+    }
+    assert_eq!(read().await.unwrap(), 1);
+    assert!(unread().await.unwrap().is_empty());
+    assert!(protections::protected(pool, king, &[]).await.unwrap());
+    assert!(!protections::protected(pool, clear, &[]).await.unwrap());
+    assert_eq!(read().await.unwrap(), 0);
+}
+
 /// The titles a manager tag keeps away are protected once, by the first read of the tag: a second
 /// read changes nothing, a title a person cleared stays cleared, and a tag put on after the read
 /// protects nothing for Singularr's flows.
@@ -185,6 +309,8 @@ async fn a_protection_needs_the_processing_grant_and_a_runs_key_cannot_clear_one
     };
     let pool = &t.pool;
     let app = routes::router(st.clone());
+    use singularr::core::store as events;
+    let before = events::latest_event_id(pool).await.unwrap();
     let kingdom = format!("/api/v1/processing/protections/movie-{KINGDOM}");
     let damsel = format!("/api/v1/processing/protections/movie-{DAMSEL}");
     let (status, _, set) = call(
@@ -270,6 +396,51 @@ async fn a_protection_needs_the_processing_grant_and_a_runs_key_cannot_clear_one
         .unwrap()
         .unwrap();
     assert_eq!(cleared.cleared_by.as_deref(), Some(by_key.set_by.as_str()));
+
+    // Setting the title again replaces the current row but not who cleared it.
+    let (status, _, again) = call(&app, "PUT", &damsel, &OWNER, Some("{}")).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    let history: Vec<_> = events::events_after(pool, before, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind.starts_with("processing_protection_"))
+        .collect();
+    assert_eq!(
+        history.len(),
+        4,
+        "forbidden calls and a second clear leave no event"
+    );
+    let actor = owner_set.set_by.as_str();
+    let keeper = by_key.set_by.as_str();
+    let id = title_with_tmdb(pool, DAMSEL).await.to_string();
+    for (change, (action, who)) in history.iter().zip([
+        ("processing_protection_set", actor),
+        ("processing_protection_set", keeper),
+        ("processing_protection_cleared", keeper),
+        ("processing_protection_set", actor),
+    ]) {
+        assert_eq!(change.kind, action);
+        assert_eq!(change.actor, who);
+        assert_eq!(change.subject_type, "title");
+        assert!(change.body.get("reason").is_none());
+        assert!(!change.body.to_string().contains("theatrical master"));
+    }
+    for event in &history[1..] {
+        assert_eq!(event.subject_id, id);
+        assert_eq!(event.body["tmdb_id"], DAMSEL);
+        assert_eq!(event.body["title"], "Damsel");
+    }
+    let cleared = get_ok(&app, "/api/v1/journal?kind=processing.unprotected").await;
+    assert_eq!(cleared["events"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        cleared["events"][0]["summary"],
+        "Processing protection removed"
+    );
+    assert_eq!(
+        cleared["events"][0]["subject"]["id"],
+        format!("movie-{DAMSEL}")
+    );
 
     // What is wrong with a request.
     let long = format!(r#"{{"reason":"{}"}}"#, "x".repeat(201));

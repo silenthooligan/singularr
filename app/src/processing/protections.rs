@@ -10,7 +10,7 @@
 //! **The tag read.** A processing service may name a tag with which the owner keeps a title away
 //! from it in the title's manager ([`crate::engines::Processor::protecting_tag`]). The titles
 //! that carry such a tag, as the catalog read them from their managers, are protected once, by
-//! the first rules pass that sees the tag ([`read_tags`]); the marker `protections.tags` keeps
+//! the first pass after all managers have been read ([`read_ready_tags`]). The marker `protections.tags` keeps
 //! the tags read. A title that has a protection row, held or cleared, is never touched by a read:
 //! a second read changes nothing, and a title a person cleared stays cleared. A read is a read of
 //! the catalog: nothing is asked of a manager and nothing is written to one. Until its tag is
@@ -18,6 +18,7 @@
 //! it, Singularr's mark alone is honored for Singularr's flows. A bridge keeps honoring its own
 //! tag for its sends.
 
+use crate::core::journal::{Journal, JournalTx, event};
 use crate::engines::service::EngineSet;
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
@@ -115,15 +116,50 @@ pub async fn holding(pool: &PgPool) -> Result<Vec<Protection>, sqlx::Error> {
     .await
 }
 
+/// Record the change in the same transaction as the title mark. A clear must still
+/// be visible after a later set replaces the current row. Keep private notes off the journal.
+async fn record_change(
+    tx: &mut JournalTx,
+    action: &str,
+    kind: &str,
+    tmdb: i64,
+    actor: &str,
+) -> Result<(), sqlx::Error> {
+    let title: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, title FROM titles WHERE kind = $1 AND tmdb_id = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(kind)
+    .bind(tmdb)
+    .fetch_optional(tx.conn())
+    .await?;
+    let subject = title
+        .as_ref()
+        .map(|(id, _)| id.to_string())
+        .unwrap_or_else(|| format!("{kind}-{tmdb}"));
+    tx.append_one(event(
+        action,
+        "title",
+        subject,
+        actor,
+        serde_json::json!({
+            "kind":kind, "tmdb_id":tmdb, "title":title.map(|(_,label)|label)
+        }),
+    ))
+    .await?;
+    Ok(())
+}
+
 /// Protect a title, or protect it again: who, why and now. A cleared protection holds again.
 pub async fn set(
     pool: &PgPool,
+    journal: &Journal,
     kind: &str,
     tmdb_id: i64,
     reason: Option<&str>,
     by: &str,
 ) -> Result<Protection, sqlx::Error> {
-    sqlx::query_as::<_, Protection>(sqlx::AssertSqlSafe(format!(
+    let mut tx = journal.begin(pool).await?;
+    let row = sqlx::query_as::<_, Protection>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO processing_protections (kind, tmdb_id, reason, set_by)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (kind, tmdb_id) DO UPDATE
@@ -135,8 +171,11 @@ pub async fn set(
     .bind(tmdb_id)
     .bind(reason)
     .bind(by)
-    .fetch_one(pool)
-    .await
+    .fetch_one(tx.conn())
+    .await?;
+    record_change(&mut tx, "processing_protection_set", kind, tmdb_id, by).await?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 /// Clear a title's protection: the row stays, cleared, by whom and when. A title one of the
@@ -144,13 +183,14 @@ pub async fn set(
 /// Answers whether a protection was in force.
 pub async fn clear(
     pool: &PgPool,
+    journal: &Journal,
     kind: &str,
     tmdb_id: i64,
     tags: &[String],
     by: &str,
 ) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    read_tags_of(&mut tx, tags, Some((kind, tmdb_id))).await?;
+    let mut tx = journal.begin(pool).await?;
+    read_tags_of(tx.conn(), tags, Some((kind, tmdb_id))).await?;
     let cleared = sqlx::query(
         "UPDATE processing_protections SET cleared_by = $3, cleared_at = now()
          WHERE kind = $1 AND tmdb_id = $2 AND cleared_at IS NULL",
@@ -158,9 +198,12 @@ pub async fn clear(
     .bind(kind)
     .bind(tmdb_id)
     .bind(by)
-    .execute(&mut *tx)
+    .execute(tx.conn())
     .await?
     .rows_affected();
+    if cleared > 0 {
+        record_change(&mut tx, "processing_protection_cleared", kind, tmdb_id, by).await?;
+    }
     tx.commit().await?;
     Ok(cleared > 0)
 }
@@ -189,6 +232,26 @@ pub async fn unread(pool: &PgPool, engines: &EngineSet) -> Result<Vec<String>, s
     let mut conn = pool.acquire().await?;
     let read = tags_read(&mut conn).await?;
     Ok(all.into_iter().filter(|t| !read.contains(t)).collect())
+}
+
+/// A fresh database has no catalog yet. A rules pass may see some managers before
+/// others or a manager may still be starting. Keep using unread tags on individual
+/// decisions until the first full catalog read of every manager has succeeded.
+pub async fn read_ready_tags(pool: &PgPool, engines: &EngineSet) -> Result<u64, sqlx::Error> {
+    use crate::lifecycle::claims;
+    let tags = unread(pool, engines).await?;
+    if tags.is_empty() || !engines.every_arr_configured() {
+        return Ok(0);
+    }
+    for manager in engines.arr_ids() {
+        if claims::marked_at(pool, &manager, claims::FILES_FULL_AT)
+            .await?
+            .is_none()
+        {
+            return Ok(0);
+        }
+    }
+    read_tags(pool, &tags).await
 }
 
 /// The tag read: once for each of `tags`, every title of the catalog that carries it in a manager

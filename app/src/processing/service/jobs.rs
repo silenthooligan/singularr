@@ -355,13 +355,9 @@ impl Handler for RulesJob {
         // The rules run with the sync alone.
         let outbox = super::sends::outbox(&deps.pool, &deps.journal, &deps.engines, true);
         // A manager tag a processing service names protects its titles once, before the rules.
-        let unread = crate::processing::protections::unread(&deps.pool, &deps.engines).await;
-        if let Err(e) = match unread {
-            Ok(tags) => crate::processing::protections::read_tags(&deps.pool, &tags)
-                .await
-                .map(|_| ()),
-            Err(e) => Err(e),
-        } {
+        if let Err(e) =
+            crate::processing::protections::read_ready_tags(&deps.pool, &deps.engines).await
+        {
             tracing::warn!(error = %e, "the protecting tags were not read");
         }
         match super::rules::import_pass_with(

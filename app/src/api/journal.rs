@@ -304,6 +304,8 @@ pub const KINDS: &[(&str, &str)] = &[
     ("notification_channel_removed", "notification.removed"),
     ("notification_channel_tested", "notification.tested"),
     ("processing_worker_changed", "processing.worker"),
+    ("processing_protection_set", "processing.protected"),
+    ("processing_protection_cleared", "processing.unprotected"),
     ("processing_rule_saved", "rule.saved"),
     ("processing_rule_removed", "rule.removed"),
     ("processing_flow_saved", "flow.saved"),
@@ -483,7 +485,12 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
     };
     match e.subject_type.as_str() {
         "title" | "copy" => {
-            let id = int(b, "title_id").or_else(|| own_title(e));
+            // Protection belongs to the saved kind and TMDB id. An in-place
+            // correction to a show's catalog mapping cannot move that decision.
+            let id = match e.kind.as_str() {
+                "processing_protection_set" | "processing_protection_cleared" => None,
+                _ => int(b, "title_id").or_else(|| own_title(e)),
+            };
             let (page_id, label) = title_id(id, b, names);
             let mut label = label.unwrap_or_else(|| "A title".to_string());
             if let Some(ep) = episode_part(b) {
@@ -894,6 +901,8 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 None => format!("Access changed to {to}"),
             }
         }
+        "processing_protection_set" => "Protected from processing".to_string(),
+        "processing_protection_cleared" => "Processing protection removed".to_string(),
         // A processing rule the owner added or saved again, or removed.
         "processing_rule_saved" => {
             let name = text(b, "name").unwrap_or("A rule");

@@ -780,10 +780,21 @@ pub struct ImportPassed {
     pub sent: usize,
 }
 
+/// Bridge rules can run without a starter. A rule in shadow also needs its flow
+/// to decide what it would have queued. Wait for the controller in either mode.
+fn require_starter(rules: &[RuleRow], starter: Option<&dyn Starter>) -> Result<(), String> {
+    if starter.is_none() && rules.iter().any(triggers::names_a_flow) {
+        return Err(
+            "The processing controller is starting. Imports will be checked again.".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// One pass over the imports since the last: every import rule, on or off, against every file
 /// imported, each match decided and logged. A first pass only marks where the journal stands:
 /// the rules start with the imports that come after them. The sends go to `outbox`. Without a
-/// starter ([`import_pass_with`]) a rule on one of Singularr's flows queues nothing.
+/// starter ([`import_pass_with`]) a pass with a Singularr flow waits without advancing the cursor.
 pub async fn import_pass(
     pool: &PgPool,
     journal: &Journal,
@@ -807,14 +818,26 @@ pub async fn import_pass_with(
 ) -> Result<ImportPassed, String> {
     let db = |e: sqlx::Error| e.to_string();
     let Some(after) = store::rules_cursor(pool).await.map_err(db)? else {
+        // Save the first boundary even while the controller starts. Seeding at
+        // the next pass instead would lose imports made between the two passes.
         let latest = core_store::latest_event_id(pool).await.map_err(db)?;
         let mut tx = journal.begin(pool).await.map_err(db)?;
+        let status = if starter.is_none() {
+            require_starter(&store::import_rules(tx.conn()).await.map_err(db)?, starter)
+        } else {
+            Ok(())
+        };
         store::advance_rules_cursor(tx.conn(), None, latest)
             .await
             .map_err(db)?;
         tx.commit().await.map_err(db)?;
+        status?;
         return Ok(ImportPassed::default());
     };
+    if starter.is_none() {
+        let mut conn = pool.acquire().await.map_err(db)?;
+        require_starter(&store::import_rules(&mut conn).await.map_err(db)?, starter)?;
+    }
     let events = core_store::events_after(pool, after, EVENTS_AT_ONCE)
         .await
         .map_err(db)?;
@@ -873,6 +896,9 @@ pub async fn import_pass_with(
         return Ok(passed);
     }
     let rules = store::import_rules(tx.conn()).await.map_err(db)?;
+    // A rule can change between the catalog read and the transaction. Roll back
+    // the cursor too if the pass can no longer decide every import.
+    require_starter(&rules, starter)?;
     let mut matched = Vec::new();
     for (event, copy) in &imports {
         let Some(file) = files.get(copy) else {

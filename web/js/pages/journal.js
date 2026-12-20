@@ -12,6 +12,7 @@
     'request.created': ['Request made', 'warn'], 'request.asked': ['Requested here', 'warn'], 'request.pending': ['Request pending', 'warn'], 'request.approved': ['Request approved', 'info'], 'request.processing': ['Request processing', 'info'],
     'request.available': ['Request available', 'ok'], 'request.declined': ['Request declined', 'mute'], 'request.failed': ['Request failed', 'bad'], 'request.removed': ['Request removed', 'mute'], 'request.withdrawn': ['Request withdrawn', 'mute'], 'request.updated': ['Request updated', 'mute'],
     'account.removed': ['Account removed', 'mute'],
+    'processing.protected': ['Protection set', 'info'], 'processing.unprotected': ['Protection cleared', 'mute'],
     'download.added': ['Download added', 'info'], 'download.completed': ['Download completed', 'ok'], 'download.attention': ['Needs attention', 'bad'], 'download.orphaned': ['Download orphaned', 'warn'], 'download.removed': ['Download removed', 'mute'],
     'download.forced': ['Import anyway', 'warn'], 'download.dropped': ['Removed from queue', 'mute'], 'release.searched': ['Search accepted', 'info'], 'release.grabbed': ['Release grabbed', 'info'],
     'title.added': ['Title added', 'info'], 'title.arrived': ['Title arrived', 'info'], 'title.removed': ['Title removed', 'mute'], 'monitoring.changed': ['Monitoring changed', 'info'],
