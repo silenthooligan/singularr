@@ -56,10 +56,12 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   DATA="$ID-data"
   # The owner's own installation: no proxy, password sign-in.
   OWN="$ID-own"
+  RECOVERY="$ID-recovery"
   cleanup() {
-    docker rm -f "$ID-curl" "$ID-face-curl" "$ID-own-curl" "$OFF-curl" "$APP" "$FACE" "$OWN" "$OFF" "$ID-pg" "$ID-meili" >/dev/null 2>&1 || true
+    docker rm -f "$RECOVERY-curl" "$RECOVERY" "$ID-curl" "$ID-face-curl" "$ID-own-curl" "$OFF-curl" "$APP" "$FACE" "$OWN" "$OFF" "$ID-pg" "$ID-meili" >/dev/null 2>&1 || true
+    docker network rm "$RECOVERY" >/dev/null 2>&1 || true
     docker network rm "$ID" >/dev/null 2>&1 || true
-    docker volume rm "$DATA" "$OWN-data" "$OFF_DATA" >/dev/null 2>&1 || true
+    docker volume rm "$RECOVERY-data" "$DATA" "$OWN-data" "$OFF_DATA" >/dev/null 2>&1 || true
     # The backups volume of the image's backup checks, when they began: a run stopped between
     # its making and its removal leaves no dump behind.
     if [ -n "${BACKUPS:-}" ]; then
@@ -672,12 +674,29 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   fi
 fi
 
+# A stop ends the job runtime, then the process: exit 0 inside the 15 s a compose stop allows.
+if [ -n "${SMOKE_IMAGE:-}" ]; then
+  stop_began="$(date +%s)"
+  docker stop -t 15 "$APP" >/dev/null 2>&1 || true
+  stop_took=$(( $(date +%s) - stop_began ))
+  stop_code="$(docker inspect -f '{{.State.ExitCode}}' "$APP" 2>/dev/null || echo none)"
+  stop_log="$(docker logs "$APP" 2>&1 || true)"
+  if [ "$stop_code" = 0 ] && [ "$stop_took" -lt 15 ] \
+      && grep -qF "the job runtime stopped" <<<"$stop_log"; then
+    echo "ok    a stop ends the job runtime, then the process (${stop_took} s)"
+  else
+    echo "FAIL  a stop: exit $stop_code after ${stop_took} s, the job runtime's stop logged $(grep -cF 'the job runtime stopped' <<<"$stop_log") times"; fail=1
+  fi
+fi
+
 # Backups (image mode; singularr::backup). The image's pg_dump and pg_restore are PostgreSQL 18's.
 # `singularrd backup` writes a backup into a new volume at /backups, as the public compose file
 # mounts one; `singularrd restore` loads it into a second, empty database, and `singularrd
 # restore-check` into a third, which it reads back: Verified. Each runs in a container of its own
-# on the read-only root, with the data volume, where the backup makes the connection key.
+# on the read-only root. The restore uses a new data volume with only the smoke key.
 if [ -n "${SMOKE_IMAGE:-}" ]; then
+  source "$ROOT/tools/smoke-recovery.sh"
+  recovery_fixture
   for tool in pg_dump pg_restore; do
     said="$(docker run --rm "$SMOKE_IMAGE" "$tool" --version 2>&1 || true)"
     if grep -qE "^$tool \(PostgreSQL\) 18\." <<<"$said"; then
@@ -693,9 +712,10 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
       || { echo "FAIL  the database $db was not made"; fail=1; }
   done
   in_image() { # database, then the arguments of singularrd
-    local db="$1"; shift
+    local db="$1" data="$DATA"; shift
+    if [ "$db" = restored ]; then data="$RECOVERY-data"; fi
     docker run --rm --network "$ID" --read-only --tmpfs /tmp:size=64m \
-      -v "$DATA:/data" -v "$BACKUPS:/backups" \
+      -v "$data:/data" -v "$BACKUPS:/backups" \
       -e DATABASE_URL="postgres://singularr:$PASS@$ID-pg:5432/$db" \
       "$SMOKE_IMAGE" /app/singularrd "$@" 2>&1
   }
@@ -707,11 +727,13 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
     -c "stat -c '%u %a' '${folder:-/backups/none}'" 2>&1 || true)"
   if [ -n "$folder" ] && [ "$mode" = "10001 700" ]; then
     echo "ok    singularrd backup: $folder, uid 10001, mode 0700"
+    recovery_storage
   else
     echo "FAIL  singularrd backup ($mode): $said"; fail=1
   fi
   if [ -n "$folder" ] && said="$(in_image restored restore "$folder")"; then
     echo "ok    singularrd restore into an empty database"
+    recovery_first_start
   else
     echo "FAIL  singularrd restore: $said"; fail=1
   fi
@@ -751,21 +773,6 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
     fi
   done
   docker volume rm "$BACKUPS" >/dev/null 2>&1 || true
-fi
-
-# A stop ends the job runtime, then the process: exit 0 inside the 15 s a compose stop allows.
-if [ -n "${SMOKE_IMAGE:-}" ]; then
-  stop_began="$(date +%s)"
-  docker stop -t 15 "$APP" >/dev/null 2>&1 || true
-  stop_took=$(( $(date +%s) - stop_began ))
-  stop_code="$(docker inspect -f '{{.State.ExitCode}}' "$APP" 2>/dev/null || echo none)"
-  stop_log="$(docker logs "$APP" 2>&1 || true)"
-  if [ "$stop_code" = 0 ] && [ "$stop_took" -lt 15 ] \
-      && grep -qF "the job runtime stopped" <<<"$stop_log"; then
-    echo "ok    a stop ends the job runtime, then the process (${stop_took} s)"
-  else
-    echo "FAIL  a stop: exit $stop_code after ${stop_took} s, the job runtime's stop logged $(grep -cF 'the job runtime stopped' <<<"$stop_log") times"; fail=1
-  fi
 fi
 
 # The startup printout must hold no secret: the token of this run is one.
