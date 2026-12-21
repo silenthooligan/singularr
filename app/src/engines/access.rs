@@ -150,7 +150,9 @@ mod tests {
                 "remove",
                 "import-file",
                 "edit",
-                "import-edit"
+                "import-edit",
+                "delete-file",
+                "mark-failed"
             ]
         );
         assert_eq!(

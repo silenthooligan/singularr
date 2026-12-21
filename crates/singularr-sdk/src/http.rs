@@ -900,6 +900,8 @@ pub struct ReadCall {
 /// A call that changes something in the service. It passes only while the access is `act`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActCall {
+    /// The last segment is a positive record id. No options or body are allowed.
+    pub record_only: bool,
     /// The action it is, by the id its manifest lists: `grab`, `send`.
     pub action: &'static str,
     pub method: Method,
@@ -918,6 +920,17 @@ pub struct ActCall {
 
 impl ActCall {
     fn matches(&self, method: Method, url: &Url, body: &Body) -> bool {
+        if self.record_only {
+            let segment = url.path().rsplit('/').next().unwrap_or_default();
+            if !matches!(body, Body::None)
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || segment.starts_with('0')
+                || !segment.parse::<i32>().is_ok_and(|id| id > 0)
+            {
+                return false;
+            }
+        }
         let parts_hold = match (&self.parts, body) {
             (None, Body::Multipart(_)) => false,
             (None, _) => true,
@@ -1059,11 +1072,27 @@ impl Calls {
     /// included: a service that takes a command on GET declares its GETs that read beside it.
     pub fn act(mut self, action: &'static str, method: Method, path: &str) -> Calls {
         self.acts.push(ActCall {
+            record_only: false,
             action,
             method,
             path: path.to_string(),
             body: None,
             query: None,
+            parts: None,
+        });
+        self
+    }
+
+    /// One record by its canonical positive number. The path is the
+    /// collection path without the trailing slash. No body or query.
+    pub fn act_record(mut self, action: &'static str, method: Method, collection: &str) -> Calls {
+        self.acts.push(ActCall {
+            record_only: true,
+            action,
+            method,
+            path: format!("{collection}/{{id}}"),
+            body: None,
+            query: Some(Vec::new()),
             parts: None,
         });
         self
@@ -1079,6 +1108,7 @@ impl Calls {
         rule: BodyRule,
     ) -> Calls {
         self.acts.push(ActCall {
+            record_only: false,
             action,
             method,
             path: path.to_string(),
@@ -1099,6 +1129,7 @@ impl Calls {
         keys: &[(&str, QueryValue)],
     ) -> Calls {
         self.acts.push(ActCall {
+            record_only: false,
             action,
             method,
             path: path.to_string(),
@@ -1124,6 +1155,7 @@ impl Calls {
         keys: &[(&str, QueryValue)],
     ) -> Calls {
         self.acts.push(ActCall {
+            record_only: false,
             action,
             method,
             path: path.to_string(),
@@ -1149,6 +1181,7 @@ impl Calls {
         parts: &[&str],
     ) -> Calls {
         self.acts.push(ActCall {
+            record_only: false,
             action,
             method,
             path: path.to_string(),

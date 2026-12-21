@@ -733,7 +733,9 @@ async fn the_settings_panels_answer_in_the_brief_s_shapes() {
             "Remove a download",
             "Import a processed file",
             "Change a movie's profile and folder",
-            "Edit movies from import rules (also requires movie editing)"
+            "Edit movies from import rules (also requires movie editing)",
+            "Recycle a movie file from import rules",
+            "Mark a movie grab as failed from import rules"
         ])
     );
     let inventory = "/api/v1/integrations/prowlarr/indexers";

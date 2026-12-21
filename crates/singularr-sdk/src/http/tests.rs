@@ -1422,3 +1422,50 @@ fn each_action_has_its_own_switch() {
     assert_eq!(Grant::parse("grab; remove"), None);
     assert_eq!(Grant::parse(" , "), None);
 }
+
+#[test]
+fn record_calls_require_one_canonical_id_without_options_or_body() {
+    let mut allow = Allowlist::default();
+    let base = "http://192.0.2.50:7878/films";
+    let calls = Calls::default().act_record("delete-file", Method::Delete, "/api/v3/moviefile");
+    allow.allow_integration("films", base, calls).unwrap();
+    let access = allow.switch("films").unwrap();
+    let check = |id: &str, body: &Body| {
+        allow
+            .check_call(
+                Method::Delete,
+                &format!("{base}/api/v3/moviefile/{id}"),
+                body,
+            )
+            .is_ok()
+    };
+    assert!(!check("1", &Body::None));
+    access.set(Access::Act);
+    assert!(!check("1", &Body::None));
+    access.set_actions(["delete-file"]);
+    assert!(check("1", &Body::None));
+    assert!(check("2147483647", &Body::None));
+    for bad in [
+        "0",
+        "-1",
+        "01",
+        "2147483648",
+        "7/8",
+        "%37",
+        "7?",
+        "7?force=true",
+        "7#test",
+        "+7",
+        "bulk",
+        "editor",
+    ] {
+        assert!(!check(bad, &Body::None), "{bad}");
+    }
+    for body in [
+        Body::Json("{}".into()),
+        Body::Form(vec![]),
+        Body::Multipart(vec![]),
+    ] {
+        assert!(!check("7", &body));
+    }
+}

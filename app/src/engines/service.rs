@@ -972,11 +972,15 @@ mod tests {
                         (Method::Post, "/api/v3/command"), // title-scoped rescan after placement
                         (Method::Delete, "/api/v3/queue/{id}"),
                         (Method::Put, "/api/v3/movie/{id}"),
+                        (Method::Delete, "/api/v3/moviefile/{id}"),
+                        (Method::Post, "/api/v3/history/failed/{id}"),
                     ],
                     "{origin}"
                 );
                 assert!(rule.never.iter().any(|p| p == "/api/v3/movie/editor"));
-                assert!(rule.never.iter().any(|p| p == "/api/v3/moviefile/{id}"));
+                assert!(rule.never.iter().any(|p| p == "/api/v3/moviefile/bulk"));
+                assert!(!rule.access.allows("delete-file"));
+                assert!(!rule.access.allows("mark-failed"));
                 assert_eq!(rule.access.get(), Access::Read, "{origin}");
             } else if rule.label == "qbittorrent" {
                 // qBittorrent adds a release and deletes its grab's mark, read-only until the

@@ -860,11 +860,15 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    // Seven for Radarr, five for Sonarr, a grab for qBittorrent and a request for Seerr.
+    // Nine for Radarr, five for Sonarr, a grab for qBittorrent and a request for Seerr.
+    for action in ["delete-file", "mark-failed"] {
+        assert!(recorded.contains(&("radarr".to_owned(), action.to_owned())));
+        assert!(!book.allows("radarr", action));
+    }
     assert!(recorded.contains(&("radarr".to_owned(), "import-edit".to_owned())));
     assert!(!book.allows("radarr", "import-edit"));
     assert!(recorded.contains(&("seerr".to_owned(), "request".to_owned())));
-    assert_eq!(recorded.len(), 14, "{recorded:?}");
+    assert_eq!(recorded.len(), 16, "{recorded:?}");
 
     // The last start knew three of Radarr's four actions and two of Sonarr's.
     sqlx::query(
@@ -929,6 +933,10 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     manager.as_array_mut().unwrap().push(
         json!({"id":"import-edit", "label":"Edit movies from import rules (also requires movie editing)", "access":"read"}),
     );
+    manager.as_array_mut().unwrap().extend([
+        json!({"id":"delete-file","label":"Recycle a movie file from import rules","access":"read"}),
+        json!({"id":"mark-failed","label":"Mark a movie grab as failed from import rules","access":"read"}),
+    ]);
 
     // All integrations, including the request site, start read-only.
     let ws = get_ok(&app, "/api/v1/workspace").await;
@@ -1560,7 +1568,7 @@ async fn a_settings_key_cannot_enable_request_or_import_actions() {
     assert!(!state.engines.access.allows("radarr", "import-edit"));
     let owner = &[("x-auth-request-email", "owner@example.com")];
     for (value, acting) in [("act", true), ("read", false)] {
-        let body = serde_json::json!({"actions":{"import-edit":value}}).to_string();
+        let body = serde_json::json!({"actions":{"import-edit":value,"delete-file":value,"mark-failed":value}}).to_string();
         let (status, _, result) = call(
             &app,
             "PATCH",
@@ -1570,7 +1578,10 @@ async fn a_settings_key_cannot_enable_request_or_import_actions() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{result}");
-        assert_eq!(state.engines.access.allows("radarr", "import-edit"), acting);
+        for action in ["import-edit", "delete-file", "mark-failed"] {
+            assert_eq!(state.engines.access.allows("radarr", action), acting);
+            assert!(!state.engines.access.allows("sonarr", action));
+        }
         assert!(state.engines.access.allows("radarr", "edit"));
         assert!(!state.engines.access.allows("sonarr", "import-edit"));
     }

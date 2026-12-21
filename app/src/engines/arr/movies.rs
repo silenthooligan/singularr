@@ -1,7 +1,9 @@
 //! Radarr as a library engine: movies, their files and their custom formats.
 use super::*;
 use crate::core::outbound::SendCheck;
-use singularr_sdk::kinds::{ImportEdit, ImportMovie, ResolvedLabels};
+use singularr_sdk::kinds::{
+    ImportEdit, ImportEvidence, ImportMovie, ImportRecovery, RecoveryReceipt, ResolvedLabels,
+};
 use std::collections::{BTreeMap, HashSet};
 
 // A null or absent records array is not an empty sample. Reject the
@@ -421,6 +423,23 @@ impl LibraryEngine for Radarr {
         edit: &ImportEdit,
     ) -> Result<bool, EngineError> {
         self.verify_edit(before, edit).await
+    }
+
+    async fn recover_import(
+        &self,
+        source: &ImportEvidence,
+        operation: ImportRecovery,
+        check: &dyn SendCheck,
+    ) -> Result<ManagerActed, EngineError> {
+        self.submit_recovery(source, operation, check).await
+    }
+
+    async fn import_recovery_confirmed(
+        &self,
+        source: &ImportEvidence,
+        operation: ImportRecovery,
+    ) -> Result<Option<RecoveryReceipt>, EngineError> {
+        self.verify_recovery(source, operation).await
     }
 
     async fn movie_recycle_bin(&self) -> Result<Option<bool>, EngineError> {

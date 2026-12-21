@@ -16,7 +16,9 @@
 //! manual import of one path with the title's ids, the processing controller's hand-back), and on
 //! Radarr change a movie's profile, folder, tags or monitoring (`edit`: `PUT /movie/{id}` with
 //! `moveFiles`). Import rules also require `import-edit`. Never, whatever is asked: shutting down, restarting or restoring the manager,
-//! deleting a movie, a series or a file, editing a series or a file, any setting or profile.
+//! deleting a movie or series, editing a series or a file, any setting or profile.
+//! A separate import permission is required for each single movie file
+//! recycling call and each failed grab report. Neither is a bulk action.
 //!
 //! The `/movie` and `/series` lists also give what a title is (overview, genres, runtime,
 //! certification, studio or network, rating, images, dates, and a show's seasons with their
@@ -57,6 +59,7 @@ mod acts;
 mod client;
 mod facts;
 mod import_edit;
+mod import_recovery;
 mod movies;
 mod releases;
 mod series;

@@ -240,7 +240,9 @@ fn the_types_and_groups_are_data() {
             "Remove a download",
             "Import a processed file",
             "Change a movie's profile and folder",
-            "Edit movies from import rules (also requires movie editing)"
+            "Edit movies from import rules (also requires movie editing)",
+            "Recycle a movie file from import rules",
+            "Mark a movie grab as failed from import rules"
         ]
     );
     let sonarr = kinds.iter().find(|k| k.kind == "sonarr").unwrap();

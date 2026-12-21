@@ -42,11 +42,10 @@ pub(super) const NEVER: [&str; 12] = [
     "/api/v3/delayprofile/{id}",
     "/api/v3/delayprofile/reorder/{id}",
 ];
-/// Radarr's paths that delete or edit movies in bulk or a movie's file. A movie's own record
+/// Radarr's paths that delete or edit movies or files in bulk. A movie's own record
 /// (`/movie/{id}`) takes the declared `edit` alone: no other call but a GET passes there.
-pub(super) const NEVER_RADARR: [&str; 4] = [
+pub(super) const NEVER_RADARR: [&str; 3] = [
     "/api/v3/movie/editor",
-    "/api/v3/moviefile/{id}",
     "/api/v3/moviefile/bulk",
     "/api/v3/moviefile/editor",
 ];
@@ -65,6 +64,8 @@ pub(super) const NEVER_SONARR: [&str; 6] = [
 pub const IMPORT_FILE: &str = "import-file";
 pub const EDIT: &str = "edit";
 pub const IMPORT_EDIT: &str = "import-edit";
+pub const DELETE_FILE: &str = "delete-file";
+pub const MARK_FAILED: &str = "mark-failed";
 
 /// What Singularr can do to Radarr beyond reading it, when the owner allows it. A new action
 /// starts read for an integration whose access was saved per action.
@@ -96,6 +97,14 @@ pub const RADARR_ACTIONS: &[Action] = &[
     Action {
         id: IMPORT_EDIT,
         label: "Edit movies from import rules (also requires movie editing)",
+    },
+    Action {
+        id: DELETE_FILE,
+        label: "Recycle a movie file from import rules",
+    },
+    Action {
+        id: MARK_FAILED,
+        label: "Mark a movie grab as failed from import rules",
     },
 ];
 
@@ -266,19 +275,22 @@ pub fn calls(kind: ArrKind) -> Calls {
     // A movie's change: its whole record, with its id, profile, folder, tags and monitoring,
     // and whether its files move. What may differ from the record read is held at the send.
     let calls = match kind {
-        ArrKind::Radarr => calls.act_with_query(
-            EDIT,
-            Method::Put,
-            MOVIE_PATH,
-            BodyRule::new()
-                .id("/id")
-                .id("/qualityProfileId")
-                .text("/path")
-                .text("/rootFolderPath")
-                .flag("/monitored")
-                .scalars("/tags", TAGS_MAX),
-            &[("moveFiles", QueryValue::Flag)],
-        ),
+        ArrKind::Radarr => calls
+            .act_with_query(
+                EDIT,
+                Method::Put,
+                MOVIE_PATH,
+                BodyRule::new()
+                    .id("/id")
+                    .id("/qualityProfileId")
+                    .text("/path")
+                    .text("/rootFolderPath")
+                    .flag("/monitored")
+                    .scalars("/tags", TAGS_MAX),
+                &[("moveFiles", QueryValue::Flag)],
+            )
+            .act_record(DELETE_FILE, Method::Delete, "/api/v3/moviefile")
+            .act_record(MARK_FAILED, Method::Post, "/api/v3/history/failed"),
         ArrKind::Sonarr => calls,
     };
     let titles: &[&str] = match kind {

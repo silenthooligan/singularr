@@ -27,7 +27,7 @@ impl SendCheck for Authority<'_> {
     }
 }
 
-fn id(n: i64) -> bool {
+pub(super) fn id(n: i64) -> bool {
     (1..=i64::from(i32::MAX)).contains(&n)
 }
 
@@ -35,7 +35,7 @@ fn name(s: &str) -> bool {
     !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control)
 }
 
-fn folder(path: &str) -> bool {
+pub(super) fn folder(path: &str) -> bool {
     path.strip_prefix('/').is_some_and(|s| {
         s.split('/')
             .all(|part| name(part) && !matches!(part, "." | "..") && !part.contains('\\'))
@@ -116,7 +116,7 @@ fn known(rows: &[Record], field: &str, (expected, label): &(i64, String)) -> boo
 
 // Read the full record, keeping unrelated fields. Never accept a
 // duplicate property, including a case variant of a writable field.
-struct Record(Value);
+pub(super) struct Record(pub(super) Value);
 
 impl<'de> Deserialize<'de> for Record {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -136,8 +136,10 @@ impl<'de> Deserialize<'de> for Record {
                     if !keys.insert(key.to_lowercase()) {
                         return Err(serde::de::Error::custom("duplicate property"));
                     }
-                    let value = if key.eq_ignore_ascii_case("movieFile") {
-                        if key != "movieFile" {
+                    let value = if key.eq_ignore_ascii_case("movieFile")
+                        || key.eq_ignore_ascii_case("data")
+                    {
+                        if key != "movieFile" && key != "data" {
                             return Err(serde::de::Error::custom("unexpected file property"));
                         }
                         map.next_value::<Option<Record>>()?
@@ -155,7 +157,7 @@ impl<'de> Deserialize<'de> for Record {
 }
 
 impl Record {
-    fn matches(&self, expected: &ImportMovie) -> bool {
+    pub(super) fn matches(&self, expected: &ImportMovie) -> bool {
         let row = &self.0;
         let Some(tags) = row["tags"].as_array() else {
             return false;
@@ -193,7 +195,7 @@ impl Record {
 impl Radarr {
     // A more specific integration path can override the manager's
     // normal base address. Check before sending a key to any such path.
-    async fn read_import<T: DeserializeOwned>(
+    pub(super) async fn read_import<T: DeserializeOwned>(
         &self,
         what: &'static str,
         path: &str,

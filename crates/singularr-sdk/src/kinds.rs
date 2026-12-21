@@ -513,6 +513,37 @@ pub struct ImportMovie {
     pub path: String,
 }
 
+/// Evidence for a single Radarr import. Dates and sizes must still
+/// match that manager's history and movie file at submission time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportEvidence {
+    pub before: ImportMovie,
+    /// Persist this operation start before sending. Reuse it during recovery.
+    pub started: DateTime<Utc>,
+    pub bytes: i64,
+    pub added: DateTime<Utc>,
+    pub import_id: i64,
+    pub imported: DateTime<Utc>,
+    pub grab_id: i64,
+    pub grabbed: DateTime<Utc>,
+    pub download_id: String,
+}
+
+/// These are separate operations with independent permissions and
+/// receipts. A missing answer must be resolved with a read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportRecovery {
+    Recycle,
+    MarkFailed(RecoveryReceipt),
+}
+
+/// Exact history record observed after a submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryReceipt {
+    pub id: i64,
+    pub at: DateTime<Utc>,
+}
+
 /// Only additive tag changes and enabling monitoring are offered.
 /// A folder change keeps the name and uses a configured root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -631,6 +662,27 @@ pub trait LibraryEngine: Send + Sync {
         _edit: &ImportEdit,
     ) -> Result<bool, EngineError> {
         Ok(false)
+    }
+
+    /// First check the original media, rule approval and eligibility
+    /// in the caller. Never treat a history match as proof of file contents.
+    async fn recover_import(
+        &self,
+        _source: &ImportEvidence,
+        _operation: ImportRecovery,
+        _check: &dyn SendCheck,
+    ) -> Result<ManagerActed, EngineError> {
+        Ok(ManagerActed::NotOffered)
+    }
+
+    /// Evidence in the manager alone. File absence cannot establish
+    /// physical recovery from a recycle bin.
+    async fn import_recovery_confirmed(
+        &self,
+        _source: &ImportEvidence,
+        _operation: ImportRecovery,
+    ) -> Result<Option<RecoveryReceipt>, EngineError> {
+        Ok(None)
     }
 
     /// Whether the movie manager reports a recycle bin location. A location
