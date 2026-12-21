@@ -5,6 +5,10 @@ change settings or behavior.
 
 ## Unreleased
 
+### Notifications
+
+- Late replies can no longer change a delivery after its two-minute attempt expires. Retried webhooks keep the same delivery ID. The Journal and the saved channel test agree when a reply arrives too late.
+
 ### Backups
 
 - The first backup or doctor check creates a missing backup directory with mode 0700. Existing permissions stay unchanged. A restore report keeps an unexpected table name on one line.

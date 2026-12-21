@@ -1360,12 +1360,42 @@ async fn a_round_gives_back_the_attempts_a_dropped_round_left_sending() {
             .await
             .unwrap();
     assert_eq!(active, 4);
-    assert_eq!(
-        store::reset_stranded(&t.pool, 3, Duration::from_secs(120))
+    // No dispatcher has reclaimed these attempts yet. A delayed success
+    // or failure cannot win the race against recovery once the lease ends.
+    let expired: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM notification_deliveries WHERE next_at < now() - interval '5 minutes'",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(expired.len(), 3);
+    for id in expired {
+        let row = of(&n, slack.id)
             .await
-            .unwrap(),
-        3
-    );
+            .into_iter()
+            .find(|d| d.id == id)
+            .unwrap();
+        for (state, status) in [
+            (store::SENT, 200),
+            (store::FAILED, 503),
+            (store::PENDING, 429),
+        ] {
+            let ended = store::Ended {
+                state,
+                next_at: Some(Utc::now() + Span::seconds(30)),
+                at: row.next_at,
+                status: Some(status),
+                detail: Some("late".into()),
+            };
+            assert!(
+                !store::finish(&t.pool, id, row.attempts, &ended)
+                    .await
+                    .unwrap(),
+                "expired attempt recorded a late {state} before recovery"
+            );
+        }
+    }
+    assert_eq!(store::reset_stranded(&t.pool, 3).await.unwrap(), 3);
     let states: Vec<(i32, String)> =
         sqlx::query_as("SELECT attempts, state FROM notification_deliveries ORDER BY id")
             .fetch_all(&t.pool)

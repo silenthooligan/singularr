@@ -1472,6 +1472,7 @@ async fn a_key_reads_no_delivery_s_words() {
 /// A way out that holds each call until it is let go, and says when a call reached it.
 #[derive(Default)]
 struct Gate {
+    delivery: Mutex<Option<String>>,
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -1482,7 +1483,12 @@ impl Transport for Gate {
         false
     }
 
-    async fn send(&self, _url: Url, _req: &OutRequest) -> Result<OutResponse, String> {
+    async fn send(&self, _url: Url, req: &OutRequest) -> Result<OutResponse, String> {
+        *self.delivery.lock().unwrap() = req
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Singularr-Delivery")
+            .map(|(_, id)| id.clone());
         self.reached.notify_one();
         self.release.notified().await;
         Ok(answered())
@@ -1497,6 +1503,139 @@ impl Transport for Gate {
     ) -> Result<OutResponse, String> {
         self.send(url, req).await
     }
+}
+
+#[tokio::test]
+async fn an_expired_webhook_cannot_acknowledge_another_senders_retry() {
+    let Some(t) = TestDb::new("notify_overlap").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let gate = Arc::new(Gate::default());
+    let first = Notifier::new(
+        t.pool.clone(),
+        journal.clone(),
+        Outbound::with_transport(Allowlist::default(), gate.clone()),
+        Mails::new(),
+    );
+    let url = "https://203.0.113.41/hook";
+    let hook = first
+        .create(
+            &input(
+                json!({"type":"webhook","name":"Events","settings":{"url":url},
+                     "events":["integration.down"]}),
+            ),
+            OWNER,
+        )
+        .await
+        .unwrap();
+    append(
+        &t.pool,
+        &journal,
+        "engine_down",
+        ("engine", "radarr"),
+        json!({"error":"connection refused"}),
+    )
+    .await;
+    assert_eq!(first.dispatch(&Plain).await.unwrap(), 1);
+    let recorded = Recorded::new();
+    recorded.answer(Method::Post, url, 503, "busy");
+    let peer = Notifier::new(
+        t.pool.clone(),
+        journal,
+        way_out(recorded.clone()),
+        Mails::new(),
+    );
+    let later = async {
+        gate.reached.notified().await;
+        peer.load().await.unwrap();
+        assert_eq!(store::reset_stranded(&t.pool, 3).await.unwrap(), 0);
+        assert_eq!(peer.send_due(Utc::now()).await.unwrap(), 0);
+        let id = of(&peer, hook.id).await[0].id;
+        expire_attempt(&t.pool, hook.id).await;
+        assert_eq!(store::reset_stranded(&t.pool, 3).await.unwrap(), 1);
+        assert_eq!(
+            peer.send_due(Utc::now() + Span::seconds(1)).await.unwrap(),
+            1
+        );
+        let sent = recorded.calls_sent();
+        assert_eq!(sent.len(), 1);
+        let header = ("Singularr-Delivery".to_string(), id.to_string());
+        assert!(sent[0].headers.contains(&header));
+        assert_eq!(*gate.delivery.lock().unwrap(), Some(id.to_string()));
+        gate.release.notify_one();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (sent, ()) = tokio::join!(first.send_due(Utc::now() + Span::seconds(1)), later);
+        assert_eq!(sent.unwrap(), 1);
+    })
+    .await
+    .unwrap();
+    let deliveries = of(&first, hook.id).await;
+    assert_eq!(deliveries.len(), 1);
+    let d = &deliveries[0];
+    assert_eq!(
+        (d.state.as_str(), d.attempts, d.status),
+        ("pending", 2, Some(503))
+    );
+    assert!(d.finished_at.is_none());
+    t.drop_db().await;
+}
+
+async fn expire_attempt(pool: &PgPool, channel: i64) {
+    let changed = sqlx::query(
+        "UPDATE notification_deliveries SET next_at=now()-interval '121 seconds'
+         WHERE channel_id=$1 AND state='sending'",
+    )
+    .bind(channel)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+}
+
+#[tokio::test]
+async fn a_saved_test_that_outlives_its_lease_records_no_success() {
+    let Some(t) = TestDb::new("notify_late_test").await else {
+        return;
+    };
+    let gate = Arc::new(Gate::default());
+    let n = Notifier::new(
+        t.pool.clone(),
+        Journal::new(),
+        Outbound::with_transport(Allowlist::default(), gate.clone()),
+        Mails::new(),
+    );
+    let hook = n
+        .create(
+            &input(json!({"type":"webhook","name":"Events","settings":{
+            "url":"https://203.0.113.41/hook"}})),
+            OWNER,
+        )
+        .await
+        .unwrap();
+    let delay = async {
+        gate.reached.notified().await;
+        expire_attempt(&t.pool, hook.id).await;
+        gate.release.notify_one();
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let (response, ()) = tokio::join!(n.test_saved(hook.id, OWNER), delay);
+        response.unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!result.ok);
+    assert_eq!(result.status, None);
+    assert!(result.detail.contains("before the reply arrived"));
+    let events = test_records(&t.pool).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["outcome"], "failed");
+    assert_eq!(store::reset_stranded(&t.pool, 3).await.unwrap(), 1);
+    let rows = of(&n, hook.id).await;
+    assert_eq!((rows[0].state.as_str(), rows[0].attempts), ("failed", 1));
+    assert_eq!(n.send_due(Utc::now() + Span::hours(1)).await.unwrap(), 0);
+    t.drop_db().await;
 }
 
 /// A test whose caller hangs up once the message went still leaves its record, and the address

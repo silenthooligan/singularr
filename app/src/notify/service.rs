@@ -1085,8 +1085,6 @@ impl Notifier {
             },
         )
         .await?;
-        self.record_test(Some(id), &row.name, kind, &checked, &attempt, by)
-            .await?;
         let attempt = if recorded {
             attempt
         } else {
@@ -1099,6 +1097,8 @@ impl Notifier {
                 refused: false,
             }
         };
+        self.record_test(Some(id), &row.name, kind, &checked, &attempt, by)
+            .await?;
         Ok(outcome_for(by, attempt, Some(delivery)))
     }
 
@@ -1425,10 +1425,10 @@ impl Notifier {
                     detail: Some(attempt.detail),
                 }
             };
-            store::finish(&self.pool, d.id, number, &ended)
+            let recorded = store::finish(&self.pool, d.id, number, &ended)
                 .await
                 .map_err(|e| e.to_string())?;
-            if unanswered {
+            if !recorded || unanswered {
                 break;
             }
         }
@@ -1438,10 +1438,9 @@ impl Notifier {
     /// One round of the dispatcher, as its loop ran each turn: the journal into deliveries, then
     /// the deliveries that are due. The next round comes when the next delivery is due, a minute
     /// at most, after a failed round too. A commit asks for one sooner ([`spawn_trigger`]). An
-    /// attempt still sending after `stranded` was cut short with a dropped round: the round gives
-    /// it back first.
-    pub async fn round(&self, describe: &dyn Describe, stranded: Duration) -> Result<Done, Failed> {
-        match store::reset_stranded(&self.pool, ATTEMPTS, stranded).await {
+    /// attempt that outlived its own lease is recovered first.
+    pub async fn round(&self, describe: &dyn Describe) -> Result<Done, Failed> {
+        match store::reset_stranded(&self.pool, ATTEMPTS).await {
             Ok(0) => {}
             Ok(n) => tracing::warn!(
                 deliveries = n,
@@ -1496,10 +1495,8 @@ pub struct DispatchJob {
 
 #[async_trait]
 impl Handler for DispatchJob {
-    async fn run(&self, cx: Cx) -> Result<Done, Failed> {
-        self.notifier
-            .round(self.describe.as_ref(), cx.lease.length())
-            .await
+    async fn run(&self, _cx: Cx) -> Result<Done, Failed> {
+        self.notifier.round(self.describe.as_ref()).await
     }
 }
 

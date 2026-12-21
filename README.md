@@ -117,9 +117,11 @@ episodes and their availability. Your request history shows the exact episode yo
   owner turns that off. IP geolocation by [DB-IP](https://db-ip.com).
 - **Calendar:** episodes and movies by air and release date.
 - **Notifications:** a choice of channels per event: Slack, Discord, email, webhooks, ntfy, Telegram,
-  Pushover and Gotify. Webhooks use at-least-once delivery. A retry carries the same
-  `Singularr-Delivery` header. A receiver can commit that identifier with its local changes
-  in one transaction, or pass it as an idempotency key to the service it calls. Configure an
+  Pushover and Gotify. Webhooks use at-least-once delivery. If a receiver acts but its reply
+  arrives after the two-minute attempt expires, Singularr can send the same event again.
+  All three attempts use the same `Singularr-Delivery` header. Commit that identifier with
+  local changes in one transaction, or pass it as an idempotency key to the service you call.
+  Return success for an event you already handled. Configure an
   optional signing secret in Settings → Notifications to authenticate deliveries with HMAC-SHA256.
   The [Python receiver](examples/webhook_receiver.py) verifies signatures and records each
   delivery once in SQLite. It accepts a five-minute clock difference. Use a separate receiver
