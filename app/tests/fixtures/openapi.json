@@ -4843,6 +4843,75 @@
         }
       }
     },
+    "/api/v1/journal/{id}/movie-recycle-bin": {
+      "get": {
+        "tags": [
+          "journal"
+        ],
+        "summary": "Read only whether the preview's movie manager reports a recycle bin location.\nThis check does not test storage access or change a rule.",
+        "description": "**Grant:** the owner's alone. Only the owner may check the movie recycle bin.",
+        "operationId": "movie_recycle_bin",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Journal sequence number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MovieRecycleBin"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/keys": {
       "get": {
         "tags": [
@@ -31145,6 +31214,13 @@
             ]
           }
         }
+      },
+      "MovieRecycleBin": {
+        "type": "string",
+        "enum": [
+          "configured",
+          "notConfigured"
+        ]
       },
       "Music": {
         "type": "object",

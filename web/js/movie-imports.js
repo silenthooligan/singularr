@@ -34,21 +34,27 @@
     return MQ.join([facts, changes.length ? changes.join('. ') : 'No tag changes.'], ' · ');
   };
   const owner = () => MQ.live && MQ.caller?.kind === 'owner';
-  function historyCheck(seq, id) {
+  function managerChecks(seq, id) {
     if (!owner() || !Number.isSafeInteger(seq) || seq < 1 || !id) return '';
-    return html`<span class="mq-import-check"><button type="button" class="mq-btn mq-btn--sm" data-movie-history="${seq}">Check import history</button><span role="status"></span></span>`;
+    return html`<span class="mq-import-check"><button type="button" class="mq-btn mq-btn--sm" data-movie-history="${seq}">Check import history</button><span role="status"></span></span>
+      <span class="mq-import-check"><button type="button" class="mq-btn mq-btn--sm" data-movie-bin="${seq}">Check recycle bin</button><span role="status"></span></span>`;
   }
   document.addEventListener('click', async event => {
-    const button = event.target.closest('.mq-import-check [data-movie-history]');
+    const button = event.target.closest('.mq-import-check [data-movie-history], .mq-import-check [data-movie-bin]');
     if (!button || button.getAttribute('aria-disabled') === 'true' || !owner()) return;
-    const seq = Number(button.dataset.movieHistory);
+    const bin = button.hasAttribute('data-movie-bin');
+    const seq = Number(bin ? button.dataset.movieBin : button.dataset.movieHistory);
     if (!Number.isSafeInteger(seq) || seq < 1) return;
     const status = button.nextElementSibling;
     button.setAttribute('aria-disabled', 'true');
-    status.textContent = 'Checking Radarr history...';
+    const resource = bin ? 'movie-recycle-bin' : 'movie-history';
+    status.textContent = bin ? 'Checking the Radarr recycle bin...' : 'Checking Radarr history...';
     try {
-      const result = await MQ.fetchJson(`/journal/${seq}/movie-history`, { tries: 1, cache: 'no-store' });
-      const labels = {
+      const result = await MQ.fetchJson(`/journal/${seq}/${resource}`, { tries: 1, cache: 'no-store' });
+      const labels = bin ? {
+        configured: 'Radarr reports a recycle bin location. This check cannot tell whether Radarr can save or recover files there.',
+        notConfigured: 'Radarr has no recycle bin location. The preview does not change the movie.',
+      } : {
         missingFacts: 'The catalog lacks a file date or another detail needed for this comparison.',
         noImport: 'No matching import among the last 500 Radarr events.',
         ambiguous: 'The recent Radarr records conflict. Check the original import.',
@@ -59,7 +65,8 @@
       status.textContent = labels[result];
     } catch (error) {
       status.textContent = error.status === 404 ? 'Catalog entry unavailable or changed.' :
-        error.kind === 'auth' ? 'Sign in again to check import history.' : 'Could not check Radarr history. Try again.';
+        error.kind === 'auth' ? 'Sign in again to check these details.' :
+        bin ? 'Could not check the Radarr recycle bin. Try again.' : 'Could not check Radarr history. Try again.';
     } finally {
       button.removeAttribute('aria-disabled');
     }
@@ -94,6 +101,6 @@
       || !matchMedia('(min-width: 721px)').matches) return null;
     const rows = [['Length', p.runtime && runtime(p.runtime)], ['Folder', p.folder && folder(p.folder)],
       ['Tags', p.tags && tags(p.tags)]].filter(([, text]) => text);
-    return !rows.length ? null : html`<dl class="mq-import-preview">${rows.map(([label, text]) => html`<dt>${label}</dt><dd>${text}${label === 'Length' ? [measure(e.seq, p.runtime?.sourceId), historyCheck(e.seq, p.runtime?.sourceId)] : ''}</dd>`)}</dl>`;
+    return !rows.length ? null : html`<dl class="mq-import-preview">${rows.map(([label, text]) => html`<dt>${label}</dt><dd>${text}${label === 'Length' ? [measure(e.seq, p.runtime?.sourceId), managerChecks(e.seq, p.runtime?.sourceId)] : ''}</dd>`)}</dl>`;
   };
 })();

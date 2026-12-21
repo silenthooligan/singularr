@@ -1697,16 +1697,34 @@ async fn movie_history(
     Ok(Json(duration::history::check(&state, id).await?))
 }
 
+/// Read only whether the preview's movie manager reports a recycle bin location.
+/// This check does not test storage access or change a rule.
+#[utoipa::path(get, path = "/api/v1/journal/{id}/movie-recycle-bin", tag = "journal",
+    params(("id" = i64, Path, description = "Journal sequence number")),
+    responses((status = 200, body = duration::MovieRecycleBin),
+              (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
+              (status = 404, body = ProblemDoc), (status = 502, body = ProblemDoc)))]
+async fn movie_recycle_bin(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<impl axum::response::IntoResponse, AppError> {
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(duration::recycle_bin(&state, id).await?),
+    ))
+}
+
 /// The journal route, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/journal", get(journal))
         .route("/journal/{id}/movie-duration", get(movie_duration))
         .route("/journal/{id}/movie-history", get(movie_history))
+        .route("/journal/{id}/movie-recycle-bin", get(movie_recycle_bin))
 }
 
 #[derive(OpenApi)]
-#[openapi(paths(journal, movie_duration, movie_history))]
+#[openapi(paths(journal, movie_duration, movie_history, movie_recycle_bin))]
 struct JournalDoc;
 
 /// The journal route's part of the OpenAPI document.

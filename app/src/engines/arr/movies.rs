@@ -405,6 +405,30 @@ impl LibraryEngine for Radarr {
         self.client.history_records(limit, "").await
     }
 
+    async fn movie_recycle_bin(&self) -> Result<Option<bool>, EngineError> {
+        // Require the field, even when its value is null. Do not expose a
+        // location or any of the manager's other settings to the caller.
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Settings {
+            recycle_bin: serde_json::Value,
+            // Flattening makes Serde request a map. A positional array
+            // cannot supply this field. Duplicate names still fail.
+            #[serde(flatten)]
+            _other: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
+        }
+        let settings: Settings = self
+            .client
+            .get_limited("movie recycle bin", "/config/mediamanagement", 64 * 1024)
+            .await?;
+        Ok(match settings.recycle_bin {
+            serde_json::Value::Null => Some(false),
+            serde_json::Value::String(s) if s.trim().is_empty() => Some(false),
+            serde_json::Value::String(s) if !s.chars().any(char::is_control) => Some(true),
+            _ => None,
+        })
+    }
+
     async fn movie_import_history(
         &self,
         limit: u32,

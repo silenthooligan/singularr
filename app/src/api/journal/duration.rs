@@ -1,6 +1,39 @@
 //! Measure a single movie import from its Journal identity on the owner's
 //! read-only movie mount. No path or integration id comes from the caller.
 pub(super) mod history;
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum MovieRecycleBin {
+    Configured,
+    NotConfigured,
+}
+
+pub(super) async fn recycle_bin(state: &AppState, id: i64) -> AppResult<MovieRecycleBin> {
+    let item = source(state, id).await?;
+    let manager = state
+        .engines
+        .arr(&item.engine)
+        .filter(|arr| {
+            let info = arr.engine();
+            info.id == item.engine
+                && info.library == item.library
+                && info.kind == crate::catalog::model::TitleKind::Movie
+        })
+        .ok_or_else(unavailable)?;
+    let configured = manager.movie_recycle_bin().await.ok().flatten();
+    if source(state, id).await? != item {
+        return Err(unavailable());
+    }
+    match configured {
+        Some(true) => Ok(MovieRecycleBin::Configured),
+        Some(false) => Ok(MovieRecycleBin::NotConfigured),
+        None => Err(AppError::Upstream(
+            "Could not check the movie manager's recycle bin.".to_owned(),
+        )),
+    }
+}
+
 use super::AppState;
 use crate::catalog::{movie_imports, scan};
 use crate::core::error::{AppError, AppResult};

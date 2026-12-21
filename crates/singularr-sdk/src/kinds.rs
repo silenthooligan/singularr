@@ -586,6 +586,11 @@ pub trait LibraryEngine: Send + Sync {
     /// The newest `limit` records of the manager's history, every kind of event, newest
     /// first.
     async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError>;
+    /// Whether the movie manager reports a recycle bin location. A location
+    /// is not evidence that a file can be moved there or recovered.
+    async fn movie_recycle_bin(&self) -> Result<Option<bool>, EngineError> {
+        Ok(None)
+    }
     /// A complete first page for comparing movie imports. A display history
     /// may skip incomplete rows and cannot establish that a match is unique.
     async fn movie_import_history(

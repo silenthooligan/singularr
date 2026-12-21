@@ -2430,6 +2430,66 @@ async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {
         let (status, _, result) = call(&app, "GET", &uri, &owner, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(result, json!("noImport"));
+        let bin = format!("/api/v1/journal/{}/movie-recycle-bin", event.id);
+        let resource = "/api/v3/config/mediamanagement";
+        let untouched = recorded.calls_sent().len();
+        assert_eq!(
+            call(&app, "GET", &bin, &[("authorization", key.as_str())], None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/v1/journal/-1/movie-recycle-bin",
+                &owner,
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(recorded.calls_sent().len(), untouched);
+        for (reply, expected) in [
+            (
+                json!({"recycleBin":"/kept/movies","other":"not for display"}),
+                Some("configured"),
+            ),
+            (json!({"recycleBin":null}), Some("notConfigured")),
+            (json!({"recycleBin":"   "}), Some("notConfigured")),
+            (json!({"other":"/kept/movies"}), None),
+            (json!(["/kept/movies"]), None),
+            (json!([null]), None),
+            (json!({"recycleBin":false}), None),
+            (json!({"recycleBin":"bad\nlocation"}), None),
+        ] {
+            recorded.answer_once(Method::Get, resource, 200, &reply.to_string(), &[]);
+            let previous = recorded.calls_sent().len();
+            let (status, _, body) = call(&app, "GET", &bin, &owner, None).await;
+            if let Some(label) = expected {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body, json!(label));
+            } else {
+                assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+                assert!(!body.to_string().contains("/kept/"));
+            }
+            let reads = recorded.calls_sent();
+            assert_eq!(reads.len(), previous + 1);
+            assert!(reads[previous].url.ends_with(resource));
+        }
+        recorded.answer_once(
+            Method::Get,
+            resource,
+            200,
+            r#"{"recycleBin":null,"recycleBin":"/kept/movies"}"#,
+            &[],
+        );
+        assert_eq!(
+            call(&app, "GET", &bin, &owner, None).await.0,
+            StatusCode::BAD_GATEWAY
+        );
         let after = recorded.calls_sent().len();
         sqlx::query("UPDATE copies SET engine_file_id=engine_file_id+50000")
             .execute(&t.pool)
@@ -2437,6 +2497,10 @@ async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {
             .unwrap();
         assert_eq!(
             call(&app, "GET", &uri, &owner, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "GET", &bin, &owner, None).await.0,
             StatusCode::NOT_FOUND
         );
         assert_eq!(recorded.calls_sent().len(), after);

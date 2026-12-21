@@ -550,6 +550,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ),
     ("get", "/journal/{id}/movie-duration"),
     ("get", "/journal/{id}/movie-history"),
+    ("get", "/journal/{id}/movie-recycle-bin"),
     ("get", "/requests/viewers"),
     ("put", "/requests/viewers/{plex_account_id}"),
     ("post", "/requests/removals"),
@@ -780,6 +781,11 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         return Ok(());
     }
     if OWNER_ONLY.contains(&(method, path)) {
+        if path == "/journal/{id}/movie-recycle-bin" {
+            return caller.owner_only("Movie recycle bin").map_err(|_| {
+                AppError::Forbidden("Only the owner may check the movie recycle bin.".to_owned())
+            });
+        }
         if path == "/journal/{id}/movie-history" {
             return caller.owner_only("Movie import history").map_err(|_| {
                 AppError::Forbidden("Only the owner may check movie import history.".to_owned())
@@ -882,6 +888,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path == "/integrations/plex/connection" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages Plex connection credentials."
             .to_owned();
+    }
+    if path == "/journal/{id}/movie-recycle-bin" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Only the owner may check the movie recycle bin."
+            .to_string();
     }
     if path == "/journal/{id}/movie-history" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Only the owner may check movie import history."
