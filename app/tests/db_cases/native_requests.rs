@@ -1423,6 +1423,12 @@ async fn approval_rollback_never_discards_a_chosen_cut() {
         return;
     };
     let pool = &fx.t.pool;
+    sqlx::raw_sql(include_str!(
+        "../../rollback/0110_movie_rule_observations.sql"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0109_viewer_artwork.sql"))
         .execute(pool)
         .await

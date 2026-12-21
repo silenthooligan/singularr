@@ -10161,6 +10161,48 @@
         }
       }
     },
+    "/api/v1/processing/rules/movie-observations": {
+      "get": {
+        "tags": [
+          "processing"
+        ],
+        "summary": "Successful automatic reads and previews for each current movie import\ncheck and source. A quiet read counts only as a read. Owner only.",
+        "description": "**Grant:** the owner's alone. Only the owner can review movie import checks.",
+        "operationId": "movie_observations",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Observation"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/processing/rules/preview": {
       "post": {
         "tags": [
@@ -32398,6 +32440,54 @@
             "items": {
               "$ref": "#/components/schemas/TypeView"
             }
+          }
+        }
+      },
+      "Observation": {
+        "type": "object",
+        "required": [
+          "source",
+          "manager",
+          "rule",
+          "largestGapSeconds",
+          "passes",
+          "previews"
+        ],
+        "properties": {
+          "firstAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "largestGapSeconds": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "lastAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "manager": {
+            "type": "string"
+          },
+          "passes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "previews": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
           }
         }
       },

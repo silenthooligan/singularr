@@ -18,16 +18,23 @@
     margin-block-start: 6px;
   }
   #more-imports { grid-column: 1 / -1; }
-  #more-imports .mq-import-history { margin-block: 12px; }
-  #more-imports .mq-import-history p { margin: 10px 0 4px; color: var(--text-2); }
-  #more-imports .mq-import-history table { width: 100%; border-collapse: collapse; }
-  #more-imports .mq-import-history :is(th, td) {
+  #more-imports :is(.mq-import-history, [data-import-observations]) { margin-block: 12px; }
+  #more-imports :is(.mq-import-history, [data-import-observations]) p { margin: 10px 0 4px; color: var(--text-2); }
+  #more-imports :is(.mq-import-history, [data-import-observations]) table { width: 100%; border-collapse: collapse; }
+  #more-imports :is(.mq-import-history, [data-import-observations]) :is(th, td) {
     text-align: start;
     padding: 8px 12px 8px 0;
     border-bottom: 1px solid var(--line);
     overflow-wrap: anywhere;
   }
-  #more-imports .mq-import-history a { text-decoration: underline; text-underline-offset: 3px; }
+  #more-imports :is(.mq-import-history, [data-import-observations]) a { text-decoration: underline; text-underline-offset: 3px; }
+  #more-imports [data-import-observations] table { table-layout: fixed; }
+  #more-imports [data-import-observations] thead th:first-child { width: 26%; }
+  #more-imports [data-import-observations] thead th:nth-child(2) { width: 10%; }
+  #more-imports [data-import-observations] thead th:nth-child(3) { width: 12%; }
+  #more-imports [data-import-observations] thead th:last-child { width: 15%; }
+  #more-imports [data-import-observations] small { display: block; font-weight: 400; color: var(--text-2); }
+  #more-imports [data-import-observations]:empty { display: none; }
   #more-imports .mq-panel-head { justify-content: space-between; }
   #more-imports [data-import-previews] > p { margin: 0 0 12px; }
   #more-imports article { border-block-start: 1px solid var(--line); padding-block: 12px 4px; }

@@ -90,6 +90,15 @@ pub struct RequestReport {
     /// Entries of the listing that could not be read, and rows the database refused.
     pub unreadable: usize,
     pub events: usize,
+    /// A complete read can establish the site's baseline even before a target
+    /// is set. Count an approval once across approval and availability events.
+    pub(crate) approval_checks: Option<ApprovalChecks>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ApprovalChecks {
+    pub initial: bool,
+    pub previews: usize,
 }
 
 /// What one read of a site's list says of itself.
@@ -371,9 +380,6 @@ pub(crate) async fn requests_pass_with_settings(
     let target = if let Some(s) = settings
         && listing.complete
         && listing.unreadable == 0
-        && incoming
-            .iter()
-            .any(|r| r.is_4k && r.kind == "movie" && r.request_status == "approved")
     {
         let saved = s
             .fresh_instance_value(pool, APPROVAL)
@@ -463,7 +469,7 @@ fn last_complete(
     complete: bool,
 ) -> DateTime<Utc> {
     match before {
-        Some(at) if !complete => at,
+        Some(at) if !complete || at >= began => at,
         _ => began,
     }
 }
@@ -548,6 +554,7 @@ async fn apply_observed(
         }
         _ => HashMap::new(),
     };
+    let proposed = approvals.len();
     for change in changes {
         match change {
             Change::Add(i) => {
@@ -643,6 +650,18 @@ async fn apply_observed(
     };
     report.held = held.ids.len();
     report.removals_held = !listing.complete || report.held > 0;
+    // A doubtful request is excluded individually in uhd::previews. One
+    // historical request must not erase another request's valid preview.
+    if listing.complete
+        && report.unreadable == 0
+        && !report.removals_held
+        && last_read.is_none_or(|last| last < listing.began)
+    {
+        report.approval_checks = Some(ApprovalChecks {
+            initial: last_read.is_none(),
+            previews: proposed - approvals.len(),
+        });
+    }
     let read_at = last_complete(last_read, listing.began, listing.complete);
     store::put_site_read(tx.conn(), site, store::REQUESTS, &held, read_at).await?;
     report.events = events.len();
@@ -980,6 +999,19 @@ pub async fn discover_pass(pool: &PgPool, site: &Arc<dyn RequestSite>) -> usize 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consecutive_stale_reads_cannot_move_the_last_complete_read_backward() {
+        let original = Utc::now();
+        let first = last_complete(
+            Some(original),
+            original - chrono::Duration::minutes(10),
+            true,
+        );
+        let second = last_complete(Some(first), original - chrono::Duration::minutes(9), true);
+        assert_eq!(first, original);
+        assert_eq!(second, original);
+    }
 
     #[test]
     fn a_read_is_complete_only_when_every_page_names_the_same_total() {

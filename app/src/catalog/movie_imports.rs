@@ -2,6 +2,7 @@
 //! Adding a mapping enables its check. Removing the last mapping turns it off.
 use super::manager_rules::{Fact, Mode, ProfileRoot, Rules, Settings, TagRule};
 pub use super::manager_rules::{MINIMUM_MINUTES, SHORT_PERCENT};
+pub(crate) mod observations;
 use serde_json::Value;
 use singularr_sdk::kinds::ResolvedLabels;
 use std::collections::BTreeMap;

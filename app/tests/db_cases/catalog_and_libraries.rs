@@ -2742,3 +2742,329 @@ async fn movie_previews_require_resolved_labels_and_keep_recorded_editions() {
     );
     t.drop_db().await;
 }
+
+/// A due pass, as opposed to a manual run of the same schedule.
+async fn due_check(pool: &sqlx::PgPool, key: &str) {
+    let prior: i64 =
+        sqlx::query_scalar("SELECT coalesce(max(id),0) FROM jobs WHERE schedule_key=$1")
+            .bind(key)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE job_schedules SET next_run_at=now() WHERE key=$1")
+        .bind(key)
+        .execute(pool)
+        .await
+        .unwrap();
+    singularr_platform::runtime::store::queue_due(pool)
+        .await
+        .unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE schedule_key=$1 AND id>$2 AND automatic ORDER BY id LIMIT 1",
+    )
+    .bind(key)
+    .bind(prior)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let outcome = singularr_platform::runtime::ended(pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(outcome.ok(), "{key} {outcome:?}");
+}
+
+#[tokio::test]
+async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choices() {
+    use serde_json::{Value, json};
+    use singularr::catalog::movie_imports::{APPROVAL, GROUPS, MINIMUM, RUNTIME};
+    let Some(t) = TestDb::new("movie_check_counts").await else {
+        return;
+    };
+    let pool = &t.pool;
+    let recorded = Recorded::new();
+    let movies = |upgraded: bool| {
+        let suffix = if upgraded { "_upgraded" } else { "" };
+        record_radarr(
+            &recorded,
+            RADARR,
+            &fixture(&format!("radarr_movie{suffix}.json")),
+            &fixture(&format!("radarr_moviefile{suffix}.json")),
+        );
+    };
+    movies(false);
+    let requests = |status: i32| {
+        record_seerr(
+            &recorded,
+            &json!({"results":[{"id":101,"type":"movie","createdAt":"2026-01-01T00:00:00Z","is4k":true,
+               "status":status,"media":{"tmdbId":603,"status":5,"status4k":if status==1{2}else{3}},
+               "requestedBy":{"id":7,"displayName":"Viewer"}},
+                 {"id":102,"type":"movie","updatedAt":"2025-01-01T00:00:00Z","is4k":false,"status":2,
+                  "media":{"tmdbId":604,"status":5},"requestedBy":{"id":8,"displayName":"Other"}}]}),
+            100,
+        );
+    };
+    requests(1);
+    let instance = format!(
+        r#"[[integration]]
+        id = "radarr-4k"
+        type = "radarr"
+        url = "{RADARR4K}""#
+    );
+    record_radarr(
+        &recorded,
+        RADARR4K,
+        &fixture("radarr_movie.json"),
+        &fixture("radarr_moviefile.json"),
+    );
+    let st = state_with_instance(
+        pool,
+        Journal::new(),
+        &[
+            ("RADARR_API_KEY", "test-key"),
+            ("RADARR_4K_API_KEY", "test-key"),
+            ("SEERR_API_KEY", "test-key"),
+        ],
+        &outbound(recorded.clone()),
+        Some(&instance),
+    );
+    let route = "/api/v1/processing/rules/movie-observations";
+    let app = routes::router(st.clone());
+    let read = || async { get_ok(&app, route).await };
+    let (key, _) = granted(&st, "Settings", vec![Grant::whole(Area::Settings)]).await;
+    let headers = &[("authorization", key.as_str())];
+    assert_eq!(
+        call(&app, "GET", route, headers, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(read().await, json!([]));
+    save_preview_value(
+        pool,
+        singularr::catalog::movie_imports::PROFILES,
+        json!([{"profile":"HD","root":"/films"}]),
+    )
+    .await;
+    save_preview_value(pool, RUNTIME, json!(true)).await;
+    save_preview_value(pool, GROUPS, json!([{"group":"North","tag":"north"}])).await;
+    save_preview_value(
+        pool,
+        APPROVAL,
+        json!([{"manager":"radarr","profile":"Cinema","root":"/films/uhd"}]),
+    )
+    .await;
+    let rows = read().await;
+    assert_eq!(rows.as_array().unwrap().len(), 7, "{rows}");
+    assert!(!rows.to_string().contains("/films"));
+    let stats = |rows: &Value, rule: &str| {
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["rule"] == rule && r["manager"] == "radarr")
+            .unwrap();
+        assert_eq!(row["manager"], "radarr");
+        assert_eq!(
+            row["source"],
+            if rule == "approval4k" {
+                "seerr"
+            } else {
+                "radarr"
+            }
+        );
+        (
+            row["passes"].as_i64().unwrap(),
+            row["previews"].as_i64().unwrap(),
+        )
+    };
+    let (jobs, sync) = start_sync_jobs(&st).await;
+    record_seerr(&recorded, &json!({"results":[{"id":101}]}), 100);
+    due_check(pool, "seerr:requests").await;
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM movie_rule_sources WHERE source='seerr')"
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    );
+    requests(1);
+    for key in ["radarr:titles", "seerr:requests"] {
+        let result = singularr_platform::runtime::run_and_wait(pool, key, json!({}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.ok(), "{result:?}");
+    }
+    // Even a scheduled run cannot count the first inventory.
+    due_check(pool, "radarr-4k:titles").await;
+    let second_reads = |rows: &Value| {
+        let second: Vec<_> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["manager"] == "radarr-4k")
+            .collect();
+        assert_eq!(second.len(), 3);
+        assert!(
+            second
+                .iter()
+                .all(|r| r["source"] == "radarr-4k" && r["previews"] == 0)
+        );
+        second
+            .iter()
+            .map(|r| r["passes"].as_i64().unwrap())
+            .sum::<i64>()
+    };
+    let first = read().await;
+    assert_eq!(second_reads(&first), 0);
+    for rule in ["runtime", "folder", "tags", "approval4k"] {
+        assert_eq!(stats(&first, rule), (0, 0), "{first}");
+    }
+    due_check(pool, "radarr:titles").await;
+    let quiet = read().await;
+    assert_eq!(stats(&quiet, "runtime"), (1, 0));
+    assert_eq!(stats(&quiet, "approval4k"), (0, 0));
+    due_check(pool, "radarr-4k:titles").await;
+    assert_eq!(second_reads(&read().await), 3);
+    movies(true);
+    requests(2);
+    due_check(pool, "radarr:titles").await;
+    due_check(pool, "seerr:requests").await;
+    let changed = read().await;
+    assert_eq!(stats(&changed, "runtime"), (2, 1), "{changed}");
+    assert_eq!(stats(&changed, "tags"), (2, 1));
+    assert_eq!(stats(&changed, "approval4k"), (1, 1), "{changed}");
+    assert_eq!(stats(&changed, "folder"), (2, 1));
+    assert_eq!(second_reads(&changed), 3);
+    record_seerr(&recorded, &json!({"results":[{"id":101}]}), 100);
+    due_check(pool, "seerr:requests").await;
+    assert_eq!(stats(&read().await, "approval4k"), (1, 1));
+    requests(2);
+    save_preview_value(pool, MINIMUM, json!(73)).await;
+    let reset = read().await;
+    assert_eq!(stats(&reset, "runtime"), (0, 0));
+    assert_eq!(stats(&reset, "tags"), (2, 1));
+    due_check(pool, "radarr:titles").await;
+    due_check(pool, "seerr:requests").await;
+    let next = read().await;
+    assert_eq!(second_reads(&next), 2);
+    assert_eq!(stats(&next, "runtime"), (1, 0));
+    assert_eq!(stats(&next, "tags"), (3, 1));
+    assert_eq!(stats(&next, "approval4k"), (2, 1));
+    sqlx::query("DELETE FROM settings WHERE scope='instance' AND key=$1")
+        .bind(RUNTIME)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await.as_array().unwrap().len(), 5);
+    save_preview_value(pool, RUNTIME, json!(true)).await;
+    assert_eq!(stats(&read().await, "runtime"), (0, 0));
+    jobs.stop().await;
+    sync.stop();
+    let mut conn = pool.acquire().await.unwrap();
+    let err = sqlx::raw_sql(include_str!(
+        "../../rollback/0110_movie_rule_observations.sql"
+    ))
+    .execute(&mut *conn)
+    .await
+    .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    assert!(
+        err.to_string()
+            .contains("Rollback would discard recorded movie rule checks")
+    );
+    assert_eq!(stats(&read().await, "tags"), (3, 1));
+    // Simulate a restart with both IDs retained from different endpoints.
+    // The generic inventory and site timestamps still exist.
+    sqlx::query(
+        "UPDATE movie_rule_sources SET identity_hash='prior' WHERE source IN ('radarr','seerr')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let (jobs, sync) = start_sync_jobs(&st).await;
+    for count in [0, 1] {
+        due_check(pool, "radarr:titles").await;
+        due_check(pool, "seerr:requests").await;
+        let current = read().await;
+        assert_eq!(stats(&current, "tags"), (count, 0), "{current}");
+        assert_eq!(stats(&current, "approval4k"), (count, 0), "{current}");
+        assert_eq!(second_reads(&current), 2);
+    }
+    // Restoring the original connector after its inventory was pruned
+    // also needs a baseline, even when the endpoint is identical.
+    sqlx::raw_sql(
+        "DELETE FROM markers WHERE scope='radarr' AND name='files.full_at';
+         DELETE FROM request_site_reads WHERE what='requests'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let pruned = read().await;
+    assert_eq!(stats(&pruned, "tags"), (0, 0));
+    assert_eq!(stats(&pruned, "approval4k"), (0, 0));
+    record_seerr(&recorded, &json!({"results":[{"id":101}]}), 100);
+    due_check(pool, "seerr:requests").await;
+    assert_eq!(stats(&read().await, "approval4k"), (0, 0));
+    requests(2);
+    for count in [0, 1] {
+        due_check(pool, "radarr:titles").await;
+        due_check(pool, "seerr:requests").await;
+        let restored = read().await;
+        assert_eq!(stats(&restored, "tags"), (count, 0));
+        assert_eq!(stats(&restored, "approval4k"), (count, 0));
+    }
+    jobs.stop().await;
+    sync.stop();
+
+    // Two successive configurations use the same request inventory, even
+    // when a new ID points at the same address. The first must start over.
+    let mut allow = test_allowlist();
+    allow.allow_engine("alternate", SEERR, &[]).unwrap();
+    let other = format!(
+        r#"{instance}
+        [[integration]]
+        id = "alternate"
+        type = "seerr"
+        url = "{SEERR}""#
+    );
+    let peer = state_with_instance(
+        pool,
+        Journal::new(),
+        &[
+            ("RADARR_API_KEY", "test-key"),
+            ("RADARR_4K_API_KEY", "test-key"),
+            ("ALTERNATE_API_KEY", "test-key"),
+        ],
+        &Outbound::with_transport(allow, recorded.clone()),
+        Some(&other),
+    );
+    let (jobs, sync) = start_sync_jobs(&peer).await;
+    due_check(pool, "alternate:requests").await;
+    jobs.stop().await;
+    sync.stop();
+    assert_eq!(stats(&read().await, "approval4k"), (0, 0));
+    let (jobs, sync) = start_sync_jobs(&st).await;
+    for count in [0, 1] {
+        due_check(pool, "seerr:requests").await;
+        let returned = read().await;
+        assert_eq!(stats(&returned, "approval4k"), (count, 0));
+        assert_eq!(stats(&returned, "tags"), (1, 0));
+    }
+    // Keeping Seerr does not preserve evidence about a removed target.
+    sqlx::query("DELETE FROM markers WHERE scope='radarr' AND name='files.full_at'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(stats(&read().await, "approval4k"), (0, 0));
+    due_check(pool, "seerr:requests").await;
+    assert_eq!(stats(&read().await, "approval4k"), (0, 0));
+    due_check(pool, "radarr:titles").await;
+    assert_eq!(stats(&read().await, "approval4k"), (0, 0));
+    due_check(pool, "seerr:requests").await;
+    assert_eq!(stats(&read().await, "approval4k"), (1, 0));
+    jobs.stop().await;
+    sync.stop();
+    t.drop_db().await;
+}

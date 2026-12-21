@@ -164,10 +164,43 @@
           </table>
         </details>`;
       }
+      async function observations(host) {
+        const body = $('[data-import-observations]', host);
+        if (!body || MQ.caller?.kind !== 'owner') return;
+        body.textContent = 'Reading automatic checks…';
+        const rows = await MQ.api('/processing/rules/movie-observations').catch(() => null);
+        if (!Array.isArray(rows)) {
+          body.innerHTML = String(html`<p>Could not read automatic checks.</p><button type="button" class="mq-btn" data-read-checks>Try again</button>`);
+          $('[data-read-checks]', body).addEventListener('click', () => observations(host));
+          return;
+        }
+        if (!rows.length) {
+          body.textContent = 'No movie import checks are on for the configured services.';
+          return;
+        }
+        const labels = { runtime: 'Length', tags: 'Tags', folder: 'Folder', approval4k: '4K approvals' };
+        const gap = seconds => seconds >= 86400 ? `${Math.floor(seconds / 86400)} d ${Math.floor(seconds / 3600) % 24} h`
+          : seconds >= 3600 ? `${Math.floor(seconds / 3600)} h ${Math.floor(seconds / 60) % 60} min`
+            : seconds >= 60 ? `${Math.floor(seconds / 60)} min` : `${seconds} s`;
+        body.innerHTML = String(html`<h4>Automatic checks with current settings</h4>
+          <p>Compare a week of checks for each source. Review gaps and previews before deciding what to change. Initial inventories and manual scans do not count.</p>
+          <table aria-label="Automatic movie checks"><thead><tr><th scope="col">Check and source</th>
+            <th scope="col">Reads</th><th scope="col">Previews</th><th scope="col">First read</th>
+            <th scope="col">Latest read</th><th scope="col">Longest gap</th></tr></thead>
+            <tbody>${rows.map(r => html`<tr>
+              <th scope="row">${labels[r.rule] || r.rule}<small>${r.source}${r.manager !== r.source ? ' to ' + r.manager : ''}</small></th>
+              <td>${fmt.num(r.passes)}</td><td>${fmt.num(r.previews)}</td>
+              ${r.passes ? html`<td>${fmt.datetime(r.firstAt)}</td><td>${fmt.datetime(r.lastAt)}</td>
+                <td>${r.passes > 1 ? gap(r.largestGapSeconds) : 'One read'}</td>` :
+                html`<td colspan="3">Waiting for the first automatic check</td>`}
+            </tr>`)}</tbody></table>
+          <p>Each read can produce zero or more previews. The longest gap is between completed reads. Changing a check starts its count over.</p>`);
+      }
       function importsSection(pane) {
         if (!MQ.live || !matchMedia('(min-width: 721px)').matches) return;
         const host = $('#more-imports', pane);
         if (!host) return;
+        observations(host);
         const body = $('[data-import-previews]', host);
         const read = async () => {
           body.textContent = 'Reading import previews…';
@@ -232,6 +265,7 @@
                 <summary>What can these checks change?</summary>
                 <p>These checks only record previews in Journal. Even with Radarr write access, files, folders and tags stay unchanged. A short runtime cannot mark a download as failed or start a search. A 4K preview compares the catalog with the chosen profile and folder. It cannot verify that Radarr still offers them.</p>
               </details>
+              <div data-import-observations></div>
               <div class="mt-3" data-import-previews></div>
             </div>
           </section>` : ''}

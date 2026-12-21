@@ -17,6 +17,7 @@ use super::claims;
 use super::downloads::{DownloadsReport, reconcile_at};
 use super::formats;
 use crate::catalog::ingest::Assess;
+use crate::catalog::movie_imports::observations::Pass as MovieChecks;
 use crate::catalog::store as catalog_store;
 use crate::catalog::sync::{ApplyReport, apply_files, apply_titles_with_rules, reassess};
 use crate::core::checks::{self, Check};
@@ -521,7 +522,9 @@ pub(crate) enum Last {
     Titles {
         full_at: Option<DateTime<Utc>>,
         formats: FormatChanges,
+        checks: Option<MovieChecks>,
     },
+    Approvals(MovieChecks),
 }
 
 /// One run of a pass: its job, the journal its writes go through, the integration it reads and
@@ -698,12 +701,17 @@ async fn write_end(
                     claims::mark(tx.conn(), run.engine, name, Utc::now()).await?;
                 }
             }
+            Last::Approvals(checks) => checks.finish(tx.conn()).await?,
             Last::Titles {
                 full_at,
                 formats: changes,
+                checks,
             } => {
                 if let Some(at) = full_at {
                     claims::mark(tx.conn(), run.engine, claims::FILES_FULL_AT, at).await?;
+                }
+                if let Some(checks) = checks {
+                    checks.finish(tx.conn()).await?;
                 }
                 formats::write(tx.conn(), run.engine, &changes).await?;
             }
@@ -750,12 +758,30 @@ impl Handler for TitlesJob {
             .await
             .map_err(|e| Failed::from(format!("the format book could not be read: {e}")))?;
         let (started, at) = (Instant::now(), Utc::now());
+        let checks = if engine.engine().kind == crate::catalog::model::TitleKind::Movie {
+            MovieChecks::start(
+                &deps.pool,
+                &deps.settings,
+                cx.job.id,
+                &id,
+                false,
+                full_at.is_some(),
+            )
+            .await
+            .map_err(|e| Failed::from(e.to_string()))?
+        } else {
+            None
+        };
         let (outcome, last) = match titles_pass_since(&deps, &engine, full, &book, full_at).await {
-            Ok((ok, _, formats)) => (
+            Ok((ok, report, formats)) => (
                 Ok(ok),
                 Last::Titles {
                     full_at: full.then_some(at),
                     formats,
+                    checks: checks.map(|mut c| {
+                        c.previews = report.copies_added + report.copies_replaced;
+                        c
+                    }),
                 },
             ),
             Err(e) => (Err(e), Last::Nothing),
@@ -972,6 +998,16 @@ impl Handler for RequestsJob {
         let id = site.id().to_string();
         let journal = sync.deps.journal.fenced(Arc::new(cx.lease.clone()));
         let started = Instant::now();
+        let checks = MovieChecks::start(
+            &sync.deps.pool,
+            &sync.deps.settings,
+            cx.job.id,
+            &id,
+            true,
+            true,
+        )
+        .await
+        .map_err(|e| Failed::from(e.to_string()))?;
         let outcome = requests_pass_with_settings(
             &sync.deps.pool,
             &journal,
@@ -981,6 +1017,17 @@ impl Handler for RequestsJob {
         )
         .await;
         let line = outcome.as_ref().ok().map(|(ok, report)| report.line(ok));
+        let last = match (
+            checks,
+            outcome.as_ref().ok().and_then(|(_, r)| r.approval_checks),
+        ) {
+            (Some(mut c), Some(read)) => {
+                c.initial = read.initial;
+                c.previews = read.previews;
+                Last::Approvals(c)
+            }
+            _ => Last::Nothing,
+        };
         let run = Run {
             cx: &cx,
             journal: &journal,
@@ -994,7 +1041,7 @@ impl Handler for RequestsJob {
             started,
             outcome.map(|(ok, _)| ok),
             line,
-            Last::Nothing,
+            last,
         )
         .await
         .1

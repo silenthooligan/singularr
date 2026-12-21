@@ -357,6 +357,16 @@ pub(super) fn state_over(
     extra: &[(&str, &str)],
     out: &Outbound,
 ) -> AppState {
+    state_with_instance(pool, journal, extra, out, None)
+}
+
+pub(super) fn state_with_instance(
+    pool: &PgPool,
+    journal: Journal,
+    extra: &[(&str, &str)],
+    out: &Outbound,
+    instance: Option<&str>,
+) -> AppState {
     let mut env = BTreeMap::from([
         ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
         ("SINGULARR_OWNER_EMAILS", "owner@example.com"),
@@ -367,8 +377,12 @@ pub(super) fn state_over(
         ("SEERR_URL", SEERR),
     ]);
     env.extend(extra.iter().copied());
-    let config = Config::from(&env).unwrap();
-    let settings = Arc::new(singularr::settings::Settings::new(&config, &env, None));
+    let config = match instance {
+        Some(file) => Config::with_instance(&env, Some(("test.toml", file))),
+        None => Config::from(&env),
+    }
+    .unwrap();
+    let settings = Arc::new(singularr::settings::Settings::new(&config, &env, instance));
     AppState::new(Inner {
         engines: Arc::new(EngineSet::from_config(&config, out)),
         metadata: Arc::new(ProviderSet::from_config(&config, out).with_locale(settings.locale())),

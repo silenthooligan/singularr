@@ -450,6 +450,19 @@ async fn journaled(
 
 // Handlers ------------------------------------------------------------------------------------
 
+/// Successful automatic reads and previews for each current movie import
+/// check and source. A quiet read counts only as a read. Owner only.
+#[utoipa::path(get,path="/api/v1/processing/rules/movie-observations",tag="processing",
+    responses((status=200,body=Vec<crate::catalog::movie_imports::observations::Observation>),
+    (status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn movie_observations(
+    State(state): State<AppState>,
+) -> AppResult<Json<Vec<crate::catalog::movie_imports::observations::Observation>>> {
+    Ok(Json(
+        crate::catalog::movie_imports::observations::current(&state.pool, &state.settings).await?,
+    ))
+}
+
 /// Every processing rule, oldest first, with what its log holds.
 #[utoipa::path(get, path = "/api/v1/processing/rules", tag = "processing",
     responses((status = 200, body = RuleList), (status = 401, body = ProblemDoc)))]
@@ -877,6 +890,10 @@ pub fn router() -> Router<AppState> {
         .route("/processing/rules", get(rules_list).post(rules_add))
         .route("/processing/rules/preview", post(rules_preview))
         .route(
+            "/processing/rules/movie-observations",
+            get(movie_observations),
+        )
+        .route(
             "/processing/rules/{id}",
             get(rules_one).put(rules_save).delete(rules_remove),
         )
@@ -891,6 +908,7 @@ pub fn router() -> Router<AppState> {
 #[derive(OpenApi)]
 #[openapi(paths(
     rules_list,
+    movie_observations,
     rules_one,
     rules_add,
     rules_save,
