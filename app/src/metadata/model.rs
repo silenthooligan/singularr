@@ -2,30 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
-pub struct ProviderInfo {
-    /// `tmdb`, `tvdb` or `tvmaze`.
-    pub id: String,
-    pub name: String,
-    /// False when the provider needs a key that is not set. It is then not called.
-    pub configured: bool,
-    /// The variable that configures it, when it needs one.
-    pub needs: Option<String>,
-    /// What it can look up: `movie`, `show`.
-    pub kinds: Vec<String>,
-    /// The host Singularr calls for it.
-    pub host: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
-pub struct SeasonInfo {
-    pub season: i32,
-    pub episodes: i32,
-    /// `YYYY-MM-DD`.
-    pub first_air_date: Option<String>,
-}
+pub use singularr_sdk::metadata::{ProviderInfo, SeasonInfo};
 
 /// One provider's answer about one title.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

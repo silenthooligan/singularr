@@ -135,6 +135,20 @@ where
     Ok(serde_json::from_value(value).ok())
 }
 
+/// A TMDB image path as Seerr or TMDB gives it (`/abc123.jpg`), or nothing. Anything else is
+/// dropped, so a URL built from it always points at TMDB's image host.
+pub fn tmdb_path(path: Option<String>) -> Option<String> {
+    let p = path?.trim().to_string();
+    let ok = p.len() > 1
+        && p.len() <= 200
+        && p.starts_with('/')
+        && !p.contains("..")
+        && p[1..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    ok.then_some(p)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

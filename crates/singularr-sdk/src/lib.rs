@@ -23,6 +23,7 @@ pub mod http;
 pub mod indexers;
 pub mod kinds;
 pub mod manifest;
+pub mod metadata;
 pub mod model;
 pub mod read;
 #[cfg(feature = "testkit")]

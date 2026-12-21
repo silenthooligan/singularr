@@ -193,19 +193,7 @@ pub fn image_url(path: Option<&str>, size: &str) -> Option<String> {
     path.map(|p| format!("{TMDB_IMAGES}{size}{p}"))
 }
 
-/// A TMDB image path as Seerr or TMDB gives it (`/abc123.jpg`), or nothing. Anything else is
-/// dropped, so a URL built from it always points at TMDB's image host.
-pub fn tmdb_path(path: Option<String>) -> Option<String> {
-    let p = path?.trim().to_string();
-    let ok = p.len() > 1
-        && p.len() <= 200
-        && p.starts_with('/')
-        && !p.contains("..")
-        && p[1..]
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    ok.then_some(p)
-}
+pub use singularr_sdk::read::tmdb_path;
 
 /// The year of a date Seerr gives as text (`2004-05-31`).
 fn year_of(date: Option<&str>) -> Option<i32> {

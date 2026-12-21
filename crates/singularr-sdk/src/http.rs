@@ -1304,6 +1304,8 @@ pub fn retry_after(value: Option<&str>) -> Option<Duration> {
 /// What one listed host may be asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRule {
+    // A configured integration may share a provider's display label.
+    metadata_provider: bool,
     /// Who this is, for logs and errors: the integration's id (`radarr`), or `tmdb`.
     pub label: String,
     /// Only GET passes, plus `reads`, plus `acts` while the access is `act`. False for one of
@@ -1326,9 +1328,21 @@ pub struct HostRule {
 }
 
 impl HostRule {
+    fn provider(spec: &crate::metadata::ProviderSpec) -> Self {
+        let mut rule = Self::new(spec.id, true, spec.calls());
+        rule.metadata_provider = true;
+        rule
+    }
+
+    /// Provider credentials belong only to a built-in metadata rule.
+    pub fn is_provider(&self, id: &str) -> bool {
+        self.metadata_provider && self.label == id
+    }
+
     fn new(label: &str, read_only: bool, calls: Calls) -> HostRule {
         HostRule {
             label: label.to_string(),
+            metadata_provider: false,
             read_only,
             reads: calls.reads,
             acts: calls.acts,
@@ -1404,14 +1418,10 @@ impl Allowlist {
     /// The metadata providers every installation may reach. Read-only, with the one login.
     pub fn with_metadata_providers() -> Self {
         let mut list = Allowlist::default();
-        for (host, label, sign_in) in [
-            (TMDB_HOST, "tmdb", None),
-            (TVDB_HOST, "tvdb", Some("/v4/login")),
-            (TVMAZE_HOST, "tvmaze", None),
-        ] {
+        for provider in crate::metadata::PROVIDERS {
             list.rules.insert(
-                format!("https://{host}:443"),
-                HostRule::new(label, true, posts(sign_in.as_slice())),
+                format!("https://{}:443", provider.host),
+                HostRule::provider(provider),
             );
         }
         let images = Calls::default()
@@ -1432,7 +1442,7 @@ impl Allowlist {
         let mut list = Allowlist::default();
         list.rules.insert(
             format!("https://{TMDB_HOST}:443"),
-            HostRule::new("tmdb", true, Calls::default()),
+            HostRule::provider(&crate::metadata::TMDB),
         );
         list.rules.insert(
             format!("https://{PLEX_TV_HOST}:443"),

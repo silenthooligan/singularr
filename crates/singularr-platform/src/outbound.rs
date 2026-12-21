@@ -1042,6 +1042,21 @@ impl Outbound {
             .inspect_err(|e| Self::refused(req.method, e))
     }
 
+    /// Metadata credentials are limited to built-in provider reads. Reject a
+    /// more specific integration path even if it uses the same label.
+    pub fn admit_provider(&self, req: &OutRequest, id: &str) -> Result<(), OutboundError> {
+        self.allow
+            .classify(req.method, &req.url, &req.body)
+            .and_then(|(_, rule, class)| {
+                if class == Class::Read && rule.is_provider(id) {
+                    Ok(())
+                } else {
+                    Err(OutboundError::AuthorityUnavailable)
+                }
+            })
+            .inspect_err(|e| Self::refused(req.method, e))
+    }
+
     fn refused(method: Method, error: &OutboundError) {
         tracing::warn!(target: "singularr::outbound", method = method.as_str(), error = %error, "refused");
         metrics::counter!("singularr_outbound_refused_total").increment(1);

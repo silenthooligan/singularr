@@ -2,9 +2,8 @@
 
 use super::model::{CompareQuery, CompareResponse, ProviderInfo, ProviderTitle};
 use super::tmdb::Tmdb;
-use super::tvdb::Tvdb;
-use super::tvmaze::Tvmaze;
 use super::{MetadataError, MetadataProvider, TitleIds};
+use super::{tvdb, tvmaze};
 use crate::catalog::model::TitleKind;
 use crate::core::config::Config;
 use crate::core::error::{AppError, AppResult};
@@ -28,8 +27,8 @@ impl ProviderSet {
         ProviderSet {
             providers: vec![
                 tmdb.clone(),
-                Arc::new(Tvdb::new(config.tvdb_key.clone(), out.clone())),
-                Arc::new(Tvmaze::new(out.clone())),
+                Arc::new(tvdb::connect(config.tvdb_key.clone(), out.clone())),
+                Arc::new(tvmaze::connect(out.clone())),
             ],
             tmdb,
             locale: Locale::new("en-US", &config.watch_region),
@@ -232,12 +231,151 @@ mod tests {
         ProviderSet {
             providers: vec![
                 tmdb.clone(),
-                Arc::new(Tvdb::new(tvdb.then(|| "tvdb-key".to_string()), out.clone())),
-                Arc::new(Tvmaze::new(out)),
+                Arc::new(tvdb::connect(
+                    tvdb.then(|| "tvdb-key".to_string()),
+                    out.clone(),
+                )),
+                Arc::new(tvmaze::connect(out)),
             ],
             tmdb,
             locale: Locale::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn provider_credentials_stay_with_the_selected_service() {
+        let recorded = Recorded::new();
+        let mut allow = Allowlist::with_metadata_providers();
+        allow
+            .allow_service("tmdb", "https://api.themoviedb.org/3/movie")
+            .unwrap();
+        allow
+            .allow_service("other", "https://api4.thetvdb.com/v4/login")
+            .unwrap();
+        allow
+            .allow_integration(
+                "tmdb",
+                "https://api.themoviedb.org/3/tv",
+                crate::core::outbound::Calls::default(),
+            )
+            .unwrap();
+        let out = Outbound::with_transport(allow, recorded.clone());
+        let tmdb = Tmdb::new(Some("test-token".into()), out.clone());
+        let tvdb = tvdb::connect(Some("test-key".into()), out);
+        assert!(tmdb.get_json("/movie/19").await.is_err());
+        assert!(tmdb.get_json("/tv/19").await.is_err());
+        let ids = TitleIds {
+            kind: TitleKind::Show,
+            tmdb: None,
+            tvdb: Some(7),
+            imdb: None,
+        };
+        assert!(tvdb.lookup(&ids).await.is_err());
+        assert_eq!(recorded.calls_sent().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refused_tvdb_session_is_renewed_only_once() {
+        let answers = Recorded::new();
+        let site = set(answers.clone(), false, true);
+        let login = "api4.thetvdb.com/v4/login";
+        let series = "api4.thetvdb.com/v4/series/7/extended";
+        answers.answer_once(
+            Method::Post,
+            login,
+            200,
+            r#"{"data":{"token":"first"}}"#,
+            &[],
+        );
+        answers.answer(Method::Post, login, 200, r#"{"data":{"token":"second"}}"#);
+        answers.answer_once(Method::Get, series, 401, "", &[]);
+        answers.answer(
+            Method::Get,
+            series,
+            200,
+            r#"{"data":{"id":7,"name":"Fixture"}}"#,
+        );
+        let ids = TitleIds {
+            kind: TitleKind::Show,
+            tmdb: None,
+            tvdb: Some(7),
+            imdb: None,
+        };
+        let tvdb = &site.providers[1];
+        assert_eq!(tvdb.lookup(&ids).await.unwrap().unwrap().title, "Fixture");
+        assert_eq!(answers.calls_sent().len(), 4);
+        let calls = answers.calls_sent();
+        assert!(calls[1].headers.iter().any(|(_, v)| v == "Bearer first"));
+        assert!(calls[3].headers.iter().any(|(_, v)| v == "Bearer second"));
+        answers.answer_once(Method::Get, series, 401, "", &[]);
+        answers.answer_once(Method::Get, series, 401, "", &[]);
+        assert!(matches!(
+            tvdb.lookup(&ids).await,
+            Err(MetadataError::Refused(_))
+        ));
+        assert_eq!(answers.calls_sent().len(), 7);
+    }
+
+    #[tokio::test]
+    async fn each_leg_of_an_imdb_lookup_can_renew_one_refused_tvdb_session() {
+        let answers = Recorded::new();
+        let site = set(answers.clone(), false, true);
+        let login = "api4.thetvdb.com/v4/login";
+        let search = "api4.thetvdb.com/v4/search/remoteid/tt0000007";
+        let title = "api4.thetvdb.com/v4/series/7/extended";
+        for token in ["first", "second", "third"] {
+            answers.answer_once(
+                Method::Post,
+                login,
+                200,
+                &serde_json::json!({"data":{"token":token}}).to_string(),
+                &[],
+            );
+        }
+        for (path, body) in [
+            (search, r#"{"data":[{"series":{"id":7}}]}"#),
+            (title, r#"{"data":{"id":7,"name":"Fixture"}}"#),
+        ] {
+            answers.answer_once(Method::Get, path, 401, "", &[]);
+            answers.answer(Method::Get, path, 200, body);
+        }
+        let ids = TitleIds {
+            kind: TitleKind::Show,
+            tmdb: None,
+            tvdb: None,
+            imdb: Some("tt0000007".into()),
+        };
+        let found = site.providers[1].lookup(&ids).await.unwrap().unwrap();
+        assert_eq!(found.title, "Fixture");
+        let calls = answers.calls_sent();
+        assert_eq!(calls.len(), 7);
+        for (index, token) in [(1, "first"), (3, "second"), (4, "second"), (6, "third")] {
+            assert!(
+                calls[index]
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("Authorization")
+                        && v == &format!("Bearer {token}"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_in_refusal_never_reaches_a_title() {
+        let answers = Recorded::new();
+        let site = set(answers.clone(), false, true);
+        answers.answer(Method::Post, "api4.thetvdb.com/v4/login", 401, "");
+        let ids = TitleIds {
+            kind: TitleKind::Show,
+            tmdb: None,
+            tvdb: Some(7),
+            imdb: None,
+        };
+        assert!(matches!(
+            site.providers[1].lookup(&ids).await,
+            Err(MetadataError::Refused(_))
+        ));
+        assert_eq!(answers.calls_sent().len(), 1);
     }
 
     fn record_all(recorded: &Recorded) {
