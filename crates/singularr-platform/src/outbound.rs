@@ -1049,6 +1049,13 @@ impl Outbound {
             ),
             _ => None,
         };
+        // Caller validation and dispatch admission can both wait. Recheck
+        // the live grant on the exact route after both, before handing an
+        // action to the transport. Reads and notification targets have no
+        // action grant.
+        if matches!(checked.class, Class::Act(_)) {
+            self.admit(req, None)?;
+        }
         let transport = match &self.direct_integration {
             Some((id, direct)) if !checked.target && id == &label => direct,
             _ => &self.transport,
@@ -1454,6 +1461,33 @@ mod tests {
         assert!(matches!(refused, Err(OutboundError::NotAllowed { .. })));
         assert_eq!(yes.asked.lock().unwrap().len(), 2);
         assert_eq!(recorded.calls_sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_revocation_during_dispatch_admission_keeps_the_action_local() {
+        struct Revoke(AccessSwitch);
+        #[async_trait]
+        impl DispatchAdmission for Revoke {
+            async fn acquire(&self) -> Option<Box<dyn Send>> {
+                self.0.set(Access::Read);
+                Some(Box::new(()))
+            }
+        }
+        let recorded = Recorded::new();
+        let allow = integrations();
+        let switch = allow.switch("bridge").unwrap();
+        switch.set(Access::Act);
+        let out = Outbound::with_transport(allow, recorded.clone())
+            .with_admission("bridge", Arc::new(Revoke(switch)));
+        let stage = OutRequest::post(
+            format!("{BRIDGE}/stage"),
+            json(r#"{"path": "/library/a.mkv", "flow": "convert"}"#),
+        );
+        assert!(matches!(
+            out.send(stage).await,
+            Err(OutboundError::NotAllowed { .. })
+        ));
+        assert!(recorded.calls_sent().is_empty());
     }
 
     #[tokio::test]

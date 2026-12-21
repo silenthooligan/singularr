@@ -1,11 +1,12 @@
-//! The Seerr adapter (API v1), read-only, for a Seerr integration.
+//! Seerr API v1. The request action is disabled until explicitly granted.
 //!
-//! Endpoints used, all GET, with the key in `X-Api-Key`: `/status`, `/request/count`,
+//! Read endpoints with the key in `X-Api-Key`: `/status`, `/request/count`,
 //! `/request?take=&skip=&sort=added&filter=all`, `/user?take=&skip=&sort=created`,
 //! `/movie/{tmdbId}`, `/tv/{tmdbId}`, `/discover/trending`, `/discover/movies`,
 //! `/discover/tv` and `/discover/movies/upcoming`.
 //!
-//! The requester is read as a display name only. Seerr's own `displayName` falls back to the
+//! A submission uses POST /request and a separate GET /request/{id} for verification.
+//! The requester is read by id and display name only. Seerr's own `displayName` falls back to the
 //! account's email address when the account has no user name, so a name that holds an `@` is
 //! never taken; such an account is named `user <id>`. The types here have no field for an
 //! address, so none can be kept by accident.
@@ -18,6 +19,7 @@
 //! Names and titles are read through `singularr_sdk::read::plain_text`: no control character
 //! reaches a row, a page or a log.
 
+mod submit;
 use super::arr::{lenient, null_as_default};
 use super::model::DiscoverList;
 use super::{
@@ -33,6 +35,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use singularr_sdk::model::RatingSource;
 use singularr_sdk::read::plain_text;
+pub use submit::calls;
 
 pub const API: &str = "/api/v1";
 /// The kind of engine a Seerr site is, in the engine list.
@@ -549,6 +552,21 @@ fn native_ratings(kind: TitleKind, answer: &serde_json::Value) -> Vec<RatingSour
 
 #[async_trait]
 impl RequestSite for Seerr {
+    async fn submit_request(
+        &self,
+        request: &super::SiteSubmission,
+        check: &dyn crate::core::outbound::SendCheck,
+    ) -> Result<i64, EngineError> {
+        self.submit(request, check).await
+    }
+    async fn request_status(
+        &self,
+        id: i64,
+        request: &super::SiteSubmission,
+    ) -> Result<super::SiteReceipt, EngineError> {
+        self.verify(id, request).await
+    }
+
     fn supports_ratings(&self) -> bool {
         true
     }
@@ -737,7 +755,7 @@ mod tests {
 
     fn allow() -> Allowlist {
         let mut allow = Allowlist::default();
-        allow.allow_engine("seerr", BASE, &[]).unwrap();
+        allow.allow_integration("seerr", BASE, calls()).unwrap();
         allow
     }
 
@@ -796,7 +814,7 @@ mod tests {
     /// The safety guarantee toward Seerr: approving, declining, requesting and clearing are
     /// refused before anything is sent.
     #[tokio::test]
-    async fn nothing_but_get_reaches_a_seerr_site() {
+    async fn a_read_only_site_rejects_submissions_and_other_changes() {
         let allow = allow();
         for (method, path) in [
             (Method::Post, "/api/v1/request"),

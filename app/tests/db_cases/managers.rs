@@ -860,8 +860,9 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    // Radarr's six, Sonarr's five and the grab of the qBittorrent the state lists.
-    assert_eq!(recorded.len(), 12, "{recorded:?}");
+    // Six for Radarr, five for Sonarr, a grab for qBittorrent and a request for Seerr.
+    assert!(recorded.contains(&("seerr".to_owned(), "request".to_owned())));
+    assert_eq!(recorded.len(), 13, "{recorded:?}");
 
     // The last start knew three of Radarr's four actions and two of Sonarr's.
     sqlx::query(
@@ -924,9 +925,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         json!({"id": "edit", "label": "Change a movie's profile and folder", "access": "read"}),
     );
 
-    // By default Singularr observes: every integration is read, and only the processing
-    // services, the managers and the download clients that add releases have actions that could
-    // be allowed.
+    // All integrations, including the request site, start read-only.
     let ws = get_ok(&app, "/api/v1/workspace").await;
     assert_eq!(
         (&ws["mode"], &ws["acting"]),
@@ -991,6 +990,8 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
                 manager.clone()
             } else if panel["id"] == "sonarr" {
                 sonarr_actions.clone()
+            } else if panel["id"] == "seerr" {
+                json!([{"id":"request","label":"Submit a movie or whole seasons for the requester","access":"read"}])
             } else if panel["id"] == "qbittorrent" {
                 json!([{"id": "grab", "label": "Add a release", "access": "read"}])
             } else {
@@ -1037,9 +1038,9 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         access["options"],
         json!([{"value": "read", "label": "Read-only"}, {"value": "act", "label": "Write access"}])
     );
-    // A type without an action has no such field; a manager has.
+    // Request sites and managers both list action permissions.
     let one = get_ok(&app, "/api/v1/integrations/seerr").await;
-    assert!(field(&one, "integrations.seerr.access").is_none());
+    assert!(field(&one, "integrations.seerr.access").is_some());
     let one = get_ok(&app, "/api/v1/integrations/radarr").await;
     assert!(field(&one, "integrations.radarr.access").is_some());
 
@@ -1074,11 +1075,10 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let (status, _, _) = call(&app, "PATCH", "/api/v1/integrations/hush", &[], Some(act)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // What cannot be asked for: an integration that is not there, a type without an action
-    // (a request site, a metadata provider), a word that is neither, a field that is not
+    // (a metadata provider), a word that is neither, a field that is not
     // `access`.
     for (path, body, expected) in [
         ("/api/v1/integrations/nothing", act, StatusCode::NOT_FOUND),
-        ("/api/v1/integrations/seerr", act, StatusCode::BAD_REQUEST),
         ("/api/v1/integrations/tmdb", act, StatusCode::BAD_REQUEST),
         (
             "/api/v1/integrations/hush",
@@ -1099,7 +1099,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
             "{path}"
         );
     }
-    let (_, _, no_action) = call(
+    let (status, _, limited) = call(
         &app,
         "PATCH",
         "/api/v1/integrations/seerr",
@@ -1107,7 +1107,8 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         Some(act),
     )
     .await;
-    assert_eq!(no_action["detail"], "Seerr is read-only.");
+    assert_eq!(status, StatusCode::OK, "{limited}");
+    assert!(!st.engines.access.allows("seerr", "request"));
     assert!(!may_stage(&out) && st.engines.access.acting().is_empty());
     let events = |pool: &PgPool| {
         let pool = pool.clone();
@@ -1551,5 +1552,61 @@ async fn a_settings_key_cannot_enable_request_or_import_actions() {
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert!(state.engines.access.allows("radarr", "edit"));
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn only_the_owner_can_grant_the_site_permission_to_request() {
+    use singularr::core::outbound::Body;
+    let Some(t) = TestDb::new("request_access").await else {
+        return;
+    };
+    let mut allow = Allowlist::with_metadata_providers();
+    allow
+        .allow_integration("seerr", SEERR, singularr::engines::seerr::calls())
+        .unwrap();
+    let transport = Recorded::new();
+    let out = Outbound::with_transport(allow, transport.clone());
+    let state = state_over(
+        &t.pool,
+        Journal::new(),
+        &[("SEERR_API_KEY", "test-key")],
+        &out,
+    );
+    let (settings, _) = granted(&state, "settings", vec![Grant::whole(Area::Settings)]).await;
+    let key = &[("authorization", settings.as_str())];
+    let owner = &[("x-auth-request-email", "owner@example.com")];
+    let app = routes::router(state.clone());
+    let body = Body::Json(
+        serde_json::json!({"mediaType":"movie","mediaId":42,"userId":11,"is4k":false}).to_string(),
+    );
+    let url = format!("{SEERR}/api/v1/request");
+    let passes = || {
+        out.allowlist()
+            .check_call(Method::Post, &url, &body)
+            .is_ok()
+    };
+    let specific = r#"{"actions":{"request":"act"}}"#;
+    assert!(!passes());
+    for (actor, patch, status, enabled) in [
+        (owner, r#"{"access":"act"}"#, StatusCode::OK, false),
+        (key, specific, StatusCode::FORBIDDEN, false),
+        (owner, specific, StatusCode::OK, true),
+        (key, r#"{"access":"read"}"#, StatusCode::OK, false),
+        (key, r#"{"access":"act"}"#, StatusCode::OK, false),
+    ] {
+        let (actual, _, result) = call(
+            &app,
+            "PATCH",
+            "/api/v1/integrations/seerr",
+            actor,
+            Some(patch),
+        )
+        .await;
+        assert_eq!(actual, status, "{result}");
+        assert_eq!(state.engines.access.allows("seerr", "request"), enabled);
+        assert_eq!(passes(), enabled);
+    }
+    assert!(transport.seen.lock().unwrap().is_empty());
     t.drop_db().await;
 }

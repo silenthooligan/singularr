@@ -129,6 +129,7 @@ mod tests {
                         | IntegrationType::Sonarr
                         | IntegrationType::Qbittorrent
                         | IntegrationType::Sabnzbd
+                        | IntegrationType::Seerr
                         | IntegrationType::Plex
                 ),
                 "{}",
@@ -148,6 +149,7 @@ mod tests {
             ids(IntegrationType::Sonarr),
             ["search", "grab", "import", "remove", "import-file"]
         );
+        assert_eq!(ids(IntegrationType::Seerr), ["request"]);
         // The two download clients that add a release.
         for kind in [IntegrationType::Qbittorrent, IntegrationType::Sabnzbd] {
             assert_eq!(ids(kind), ["grab"]);
@@ -232,7 +234,7 @@ mod tests {
         );
         assert!(may_stage(&allow));
 
-        // `act` for a type without an action changes nothing: it is read.
+        // A fixed blanket grant cannot authorize a Seerr request.
         let c = config(
             &[
                 ("SEERR_URL", "http://10.0.0.62:5055"),
@@ -243,7 +245,7 @@ mod tests {
         );
         let book = access_book(&c, &Allowlist::default());
         let seerr = book.of("seerr");
-        assert_eq!((seerr.access, seerr.source), (Access::Read, "default"));
+        assert_eq!((seerr.access, seerr.source), (Access::Read, "environment"));
         assert!(book.acting().is_empty());
         // A manager's access is fixed by the environment like any other.
         let c = config(&[("RADARR_ACCESS", "act")], None);

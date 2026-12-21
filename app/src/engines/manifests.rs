@@ -375,7 +375,10 @@ pub const SEERR: Manifest = Manifest {
     web_url: false,
     default_address: "http://seerr:5055",
     max_instances: Some(1),
-    actions: &[],
+    actions: &[singularr_sdk::manifest::Action {
+        id: "request",
+        label: "Submit a movie or whole seasons for the requester",
+    }],
     passes: &[pass("syncEvery", "Sync interval", "jobs.requests")],
     counts: &[REQUESTS, PENDING],
     maturity: Maturity::Stable,

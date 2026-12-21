@@ -186,14 +186,20 @@ fn the_types_and_groups_are_data() {
         assert!(groups.contains(&k.group), "{}", k.kind);
         // Every type has a secret.
         assert!(k.fields.iter().any(|f| f.kind == "secret"), "{}", k.kind);
-        // Only the processing services, the managers, the download clients that add a
-        // release and Plex (asked to scan a library folder) have something Singularr can
-        // change in them.
+        // Only the listed integrations have actions. The request site
+        // still requires the owner's explicit request grant.
         assert_eq!(
             !k.writes.is_empty(),
             matches!(
                 k.kind.as_str(),
-                "hush" | "tdarr" | "radarr" | "sonarr" | "qbittorrent" | "sabnzbd" | "plex"
+                "hush"
+                    | "tdarr"
+                    | "radarr"
+                    | "sonarr"
+                    | "qbittorrent"
+                    | "sabnzbd"
+                    | "plex"
+                    | "seerr"
             ),
             "{}",
             k.kind
@@ -209,6 +215,11 @@ fn the_types_and_groups_are_data() {
         assert_eq!((k.group.as_str(), k.max), ("processing", None), "{id}");
         assert!(k.fields.iter().any(|f| f.key == "syncEvery"), "{id}");
     }
+    let seerr = kinds.iter().find(|k| k.kind == "seerr").unwrap();
+    assert_eq!(
+        seerr.writes,
+        vec!["Submit a movie or whole seasons for the requester"]
+    );
     let hush = kinds.iter().find(|k| k.kind == "hush").unwrap();
     assert_eq!(hush.label, "HUSH");
     assert_eq!(

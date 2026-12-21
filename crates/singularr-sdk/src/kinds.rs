@@ -1626,8 +1626,32 @@ pub trait PlayHistory: Send + Sync {
     ) -> Result<HistoryPage, EngineError>;
 }
 
-/// A Seerr site, read-only in stage 1: its requests, its title lookups, its discover
-/// lists. Approving, declining and requesting are stage 2.
+/// A standard request for one movie or a set of whole seasons.
+/// A single episode cannot be converted to a season here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SiteScope {
+    Movie,
+    Seasons(Vec<i32>),
+}
+
+/// The mapped account and exact title a request belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteSubmission {
+    pub user_id: i64,
+    pub tmdb_id: i64,
+    pub scope: SiteScope,
+}
+
+/// The verified request status and any distinct decisions for its seasons.
+/// A missing season decision cannot be inferred from the overall status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteReceipt {
+    pub request_status: i32,
+    pub season_statuses: BTreeMap<i32, Option<i32>>,
+}
+
+/// A request site. A submission returns a number for later verification.
+/// A read of that number must confirm the selected scope and account.
 #[async_trait]
 pub trait RequestSite: Send + Sync {
     /// The integration id.
@@ -1636,6 +1660,29 @@ pub trait RequestSite: Send + Sync {
     fn site(&self) -> &str;
     async fn status(&self) -> Result<EngineInfo, EngineError>;
     async fn count(&self) -> Result<SiteRequestCount, EngineError>;
+    /// Send at most once. A receipt number alone does not confirm the request.
+    async fn submit_request(
+        &self,
+        _request: &SiteSubmission,
+        _check: &dyn SendCheck,
+    ) -> Result<i64, EngineError> {
+        Err(EngineError::NotSent {
+            engine: self.id().to_string(),
+            message: "This site cannot submit requests.".into(),
+        })
+    }
+    /// Read a receipt without resubmitting. Only return the status of an
+    /// exact match to the request, including the requesting account.
+    async fn request_status(
+        &self,
+        _id: i64,
+        _request: &SiteSubmission,
+    ) -> Result<SiteReceipt, EngineError> {
+        Err(EngineError::NotSent {
+            engine: self.id().to_string(),
+            message: "This site cannot verify requests.".into(),
+        })
+    }
     /// One page of every request, newest first.
     async fn requests(&self, take: u32, skip: u32) -> Result<SiteRequestPage, EngineError>;
     /// One page of the site's accounts, oldest first.

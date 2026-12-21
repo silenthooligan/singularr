@@ -604,7 +604,9 @@
       ],
       "selectsConnected": false,
       "type": "seerr",
-      "writes": []
+      "writes": [
+        "Submit a movie or whole seasons for the requester"
+      ]
     },
     {
       "available": true,

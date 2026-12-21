@@ -202,7 +202,7 @@ fn media_server(
 /// declares. A download client takes the reads its adapter lists and nothing that acts (the
 /// qBittorrent sign-in, Transmission's `torrent-get` and no GET, Deluge's sign-in and listing
 /// and no GET, NZBGet's three reading methods and no GET, SABnzbd's queue and history GETs
-/// alone); a Seerr integration takes GET alone; a media server takes the GETs its adapter
+/// alone); a Seerr integration reads and can submit a request; a media server takes the GETs its adapter
 /// declares and nothing else; a manager takes GET and its acts (search, grab, import, remove);
 /// a processing service takes what its adapter lists (a worker's record store in its reading
 /// modes, its acts). Every act passes only while that integration's access is `act`.
@@ -228,7 +228,7 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
         }
     }
     for site in config.seerr.iter().filter(|s| s.configured()) {
-        allow.allow_engine(&site.id, &site.url, &[])?;
+        allow.allow_integration(&site.id, &site.url, seerr::calls())?;
     }
     for m in config.media_servers.iter().filter(|m| m.secret.is_some()) {
         if let Some(url) = m.endpoint() {
@@ -876,14 +876,33 @@ mod tests {
     }
 
     #[test]
-    fn a_seerr_integration_is_listed_only_with_a_key_and_takes_no_write() {
+    fn only_an_individual_request_grant_permits_a_mapped_seerr_movie() {
+        let allow = allowlist(&config()).unwrap();
+        let url = format!("{}/api/v1/request", config().seerr[0].url);
+        let body = crate::core::outbound::Body::Json(
+            serde_json::json!({"mediaId":42,"mediaType":"movie","userId":11,"is4k":false})
+                .to_string(),
+        );
+        let switch = allow.switch("seerr").unwrap();
+        assert!(allow.check_call(Method::Post, &url, &body).is_err());
+        switch.set(crate::core::outbound::Access::Act);
+        assert!(allow.check_call(Method::Post, &url, &body).is_err());
+        switch.set_actions(["request"]);
+        assert!(allow.check_call(Method::Post, &url, &body).is_ok());
+    }
+
+    #[test]
+    fn a_seerr_integration_requires_a_key_and_starts_read_only() {
         let allow = allowlist(&config()).unwrap();
         let rule = allow
             .hosts()
             .find(|(h, _)| h.as_str() == "http://10.0.0.62:5055")
             .map(|(_, r)| r.clone())
             .expect("the Seerr integration is listed");
-        assert!(rule.read_only && rule.reads.is_empty() && rule.acts.is_empty());
+        assert!(rule.read_only && rule.reads.is_empty());
+        assert_eq!(rule.acts.len(), 2);
+        assert!(rule.acts.iter().all(|call| call.action == "request"));
+        assert!(!rule.access.allows("request"));
         assert_eq!(rule.label, "seerr");
         for method in [Method::Post, Method::Put, Method::Delete] {
             assert!(
@@ -937,7 +956,7 @@ mod tests {
             "no integration is a free host"
         );
         for (origin, rule) in allow.hosts() {
-            // A manager has its acts and the paths it never takes; nothing else has an act.
+            // Check the complete list of actions for each integration.
             // A movie's record takes the declared change alone; its bulk editor none.
             if rule.label.starts_with("radarr") {
                 assert_eq!(
@@ -974,6 +993,17 @@ mod tests {
                     "{origin}"
                 );
                 assert_eq!(rule.access.get(), Access::Read, "{origin}");
+            } else if rule.label == "seerr" {
+                assert_eq!(
+                    rule.acts
+                        .iter()
+                        .map(|c| (c.action, c.method, c.path.as_str()))
+                        .collect::<Vec<_>>(),
+                    vec![("request", Method::Post, "/api/v1/request"); 2],
+                    "{origin}"
+                );
+                assert_eq!(rule.access.get(), Access::Read, "{origin}");
+                assert!(!rule.access.allows("request"));
             } else {
                 assert!(rule.acts.is_empty(), "{origin} must take no act");
             }
