@@ -1696,6 +1696,7 @@ async fn processing_rules_watch_imports_and_send_once() {
     .await
     .unwrap();
     assert_eq!((ran.matched, ran.logged, ran.sent, ran.left), (2, 2, 0, 0));
+    assert_eq!(ran.skipped["Processing result"], 2);
     // A rule on request is no import rule: the imports pass it by.
     import(kingdom).await;
     pass().await.unwrap();
@@ -1706,7 +1707,7 @@ async fn processing_rules_watch_imports_and_send_once() {
         "INSERT INTO copies SELECT (jsonb_populate_record(NULL::copies, to_jsonb(c) ||
              jsonb_build_object('id', nextval(pg_get_serial_sequence('copies', 'id')),
                  'engine_file_id', -9000-n, 'relative_path', 'batch-' || n || '.mkv'))).*
-         FROM copies c CROSS JOIN generate_series(1, 53) n WHERE c.id = $1",
+         FROM copies c CROSS JOIN generate_series(1, 103) n WHERE c.id = $1",
     )
     .bind(sample[0].0.copy)
     .execute(&t.pool)
@@ -1725,7 +1726,9 @@ async fn processing_rules_watch_imports_and_send_once() {
         )
     };
     let first = run_batch().await.unwrap();
-    assert_eq!((first.logged, first.sent, first.left), (50, 0, 5));
+    assert_eq!((first.logged, first.sent, first.left), (100, 0, 5));
+    assert_eq!(first.held["Integration sync is off"], 98);
+    assert_eq!(first.skipped["Processing result"], 2);
     // A new copy after the sweep began belongs to the next sweep.
     sqlx::query(
         "INSERT INTO copies SELECT (jsonb_populate_record(NULL::copies, to_jsonb(c) ||
@@ -1746,7 +1749,7 @@ async fn processing_rules_watch_imports_and_send_once() {
         "SELECT count(DISTINCT l.copy_id) FROM processing_rule_log l JOIN copies c ON c.id=l.copy_id
          WHERE l.rule_id=$1 AND c.engine_file_id < -9000",
     ).bind(asked.id).fetch_one(&t.pool).await.unwrap();
-    assert_eq!(covered, 53);
+    assert_eq!(covered, 103);
     // A preview selected before an edit or a pause cannot enqueue or record work.
     sqlx::query("UPDATE processing_rules SET version=version+1 WHERE id=$1")
         .bind(asked.id)
@@ -1774,5 +1777,130 @@ async fn processing_rules_watch_imports_and_send_once() {
             .unwrap()
     );
     tx.rollback().await.unwrap();
+    t.drop_db().await;
+}
+
+/// Protected files take log entries, never send slots. Stop at fifty claims and resume at the
+/// next copy, even when the entire sweep fits on one catalog page.
+#[tokio::test]
+async fn manual_rule_counts_sends_after_protected_files() {
+    let Some(t) = TestDb::new("manual_rule_limit").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::core::outbound::Access;
+    use singularr::processing::{protections, rules::RuleBody};
+
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = state_on(
+        &t.pool,
+        journal.clone(),
+        &[("HUSH_URL", HUSH), ("SINGULARR_SYNC_ENABLED", "true")],
+        recorded.clone(),
+    );
+    ledger_catalog(&t.pool, &journal, &recorded).await;
+    let actor = "user:owner@example.com";
+    st.engines
+        .access
+        .set(&t.pool, &journal, actor, "hush", Access::Act)
+        .await
+        .unwrap();
+    protections::set(&t.pool, &journal, "movie", 1495, None, actor)
+        .await
+        .unwrap();
+    // Seed two distinct titles in a known copy order, then discard the three originals.
+    for (file, start, end) in [(9100, 1_i32, 50_i32), (18475, 51, 151)] {
+        sqlx::query(
+            "INSERT INTO copies SELECT (jsonb_populate_record(NULL::copies, to_jsonb(c) ||
+                 jsonb_build_object('id', nextval(pg_get_serial_sequence('copies', 'id')),
+                     'engine_file_id', -n, 'relative_path', 'manual-' || n || '.mkv'))).*
+             FROM copies c CROSS JOIN generate_series($1::int, $2::int) n
+             WHERE c.engine_file_id = $3",
+        )
+        .bind(start)
+        .bind(end)
+        .bind(file)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("DELETE FROM copies WHERE engine_file_id > 0")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let mut conn = t.pool.acquire().await.unwrap();
+    let rule = processing_store::insert_rule(
+        &mut conn,
+        &RuleBody {
+            name: "Manual check".to_string(),
+            enabled: true,
+            when: "request".to_string(),
+            conditions: Default::default(),
+            service: "hush".to_string(),
+            flow: "audio".to_string(),
+        },
+        "key:editor",
+    )
+    .await
+    .unwrap();
+    drop(conn);
+
+    let app = routes::router(st);
+    let path = format!("/api/v1/processing/rules/{}/run", rule.id);
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let (status, _, first) = call(&app, "POST", &path, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["matched"], 151, "{first}");
+    assert_eq!(first["sent"], 50, "{first}");
+    assert_eq!(first["logged"], 100);
+    assert_eq!(first["left"], 51);
+    assert_eq!(first["skipped"], json!({(protections::PROTECTED): 50}));
+    assert_eq!(first["held"], json!({}));
+    let (status, _, second) = call(&app, "POST", &path, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["matched"], 151);
+    assert_eq!(second["logged"], 50);
+    assert_eq!(second["sent"], 50);
+    assert_eq!(second["left"], 1);
+    assert_eq!(second["skipped"], json!({}));
+    let (status, _, third) = call(&app, "POST", &path, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+    assert_eq!(third["matched"], 151);
+    assert_eq!(third["logged"], 1);
+    assert_eq!(third["sent"], 1);
+    assert_eq!(third["left"], 0);
+    let claims: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT l.copy_id) FROM processing_rule_log l
+         JOIN acts a ON a.id = l.act_id
+         JOIN copies c ON c.id = l.copy_id
+         WHERE l.rule_id=$1 AND l.rule_version=$2 AND a.actor=$3 AND c.engine_file_id <= -51
+           AND a.idempotency_key LIKE 'rule:' || l.rule_id || ':' || l.copy_id || ':%'",
+    )
+    .bind(rule.id)
+    .bind(rule.version)
+    .bind(actor)
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(claims, 101);
+    let receipts: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT body FROM events WHERE kind='processing_rule_ran' AND subject_type='rule'
+           AND subject_id=$1 AND actor=$2 ORDER BY id",
+    )
+    .bind(rule.id.to_string())
+    .bind(actor)
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(receipts.len(), 3);
+    for (mut receipt, answer) in receipts.into_iter().zip([first, second, third]) {
+        assert_eq!(
+            receipt.as_object_mut().unwrap().remove("version"),
+            Some(json!(rule.version))
+        );
+        assert_eq!(receipt, answer);
+    }
+    assert_eq!(staged_calls(&recorded), 0);
     t.drop_db().await;
 }

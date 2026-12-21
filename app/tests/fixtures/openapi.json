@@ -10627,7 +10627,7 @@
         "tags": [
           "processing"
         ],
-        "summary": "Run a rule now for the files it matches: the ones not sent before, at most fifty, each\ndecided and logged like an import. For a rule that is on, while Singularr may act on its\nservice, and for a key whose `processing` grant covers the service's `send`; for a rule on one\nof Singularr's flows, its `runs` and the worker's `enqueue`.",
+        "summary": "Check up to 100 unclaimed matches now. Queue at most 50 files and log each decision. For a rule that is on, while Singularr may act on its\nservice, and for a key whose `processing` grant covers the service's `send`; for a rule on one\nof Singularr's flows, its `runs` and the worker's `enqueue`.",
         "description": "**Grant:** `processing`, or `processing` narrowed to the integration's `send`. The `send` action is for a bridge. For a controller flow, a narrowed grant must include `singularr: runs` and the worker's `enqueue`. A file can also require manager actions for hand-back.",
         "operationId": "rules_run",
         "parameters": [
@@ -40001,17 +40001,30 @@
           "matched",
           "logged",
           "sent",
+          "skipped",
+          "held",
           "left"
         ],
         "properties": {
+          "held": {
+            "type": "object",
+            "description": "Files held in this request, counted by reason.",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "left": {
             "type": "integer",
-            "description": "Estimated matches left in this sweep. Zero when no further eligible file was found.",
+            "description": "Estimated matches still to check in this sweep. Eligibility is unknown.",
             "minimum": 0
           },
           "logged": {
             "type": "integer",
-            "description": "The ones this run took: each is an entry of the log.",
+            "description": "Files evaluated and logged in this request, up to 100.",
             "minimum": 0
           },
           "matched": {
@@ -40021,8 +40034,19 @@
           },
           "sent": {
             "type": "integer",
-            "description": "Of those, the files claimed with their send queued: each an act of the outbox.",
+            "description": "Files queued for a run or send in this request, up to 50.",
             "minimum": 0
+          },
+          "skipped": {
+            "type": "object",
+            "description": "Files skipped in this request, counted by reason.",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },

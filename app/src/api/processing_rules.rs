@@ -36,7 +36,7 @@ use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 /// Files a preview lists, at most; `count` says how many match.
@@ -240,11 +240,15 @@ pub struct LogQuery {
 pub struct RunAnswer {
     /// Matching files counted at the start of this sweep.
     pub matched: usize,
-    /// The ones this run took: each is an entry of the log.
+    /// Files evaluated and logged in this request, up to 100.
     pub logged: usize,
-    /// Of those, the files claimed with their send queued: each an act of the outbox.
+    /// Files queued for a run or send in this request, up to 50.
     pub sent: usize,
-    /// Estimated matches left in this sweep. Zero when no further eligible file was found.
+    /// Files skipped in this request, counted by reason.
+    pub skipped: BTreeMap<String, usize>,
+    /// Files held in this request, counted by reason.
+    pub held: BTreeMap<String, usize>,
+    /// Estimated matches still to check in this sweep. Eligibility is unknown.
     pub left: usize,
 }
 
@@ -751,8 +755,7 @@ async fn rules_log(
     }))
 }
 
-/// Run a rule now for the files it matches: the ones not sent before, at most fifty, each
-/// decided and logged like an import. For a rule that is on, while Singularr may act on its
+/// Check up to 100 unclaimed matches now. Queue at most 50 files and log each decision. For a rule that is on, while Singularr may act on its
 /// service, and for a key whose `processing` grant covers the service's `send`; for a rule on one
 /// of Singularr's flows, its `runs` and the worker's `enqueue`.
 #[utoipa::path(post, path = "/api/v1/processing/rules/{id}/run", tag = "processing",
@@ -825,11 +828,14 @@ async fn rules_run(
         }
         Err(error) => return Err(AppError::Internal(error.to_string())),
     };
-    debug_assert!(ran.logged <= REQUEST_MAX);
+    debug_assert!(ran.sent <= REQUEST_MAX);
+    debug_assert!(ran.logged <= rules::REQUEST_DECISIONS);
     Ok(Json(RunAnswer {
         matched: ran.matched,
         logged: ran.logged,
         sent: ran.sent,
+        skipped: ran.skipped,
+        held: ran.held,
         left: ran.left,
     })
     .into_response())

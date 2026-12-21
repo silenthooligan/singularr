@@ -274,6 +274,25 @@
       let ownFlows = [];
       const targetFlows = id => (id === OWN ? ownFlows.map(f => ({ id: f.key, label: f.name })) : flowsFor(id));
       let lastRuleRun = null;
+      function receipt(run) {
+        const total = reasons => Object.values(reasons).reduce((sum, n) => sum + n, 0);
+        const details = (label, reasons) => {
+          if (!reasons || !total(reasons)) return '';
+          const counts = Object.entries(reasons).map(([why, n]) => `${why} (${fmt.num(n)})`);
+          return html`<div class="pr-meta">${label} · ${counts.join(' · ')}</div>`;
+        };
+        const summary = MQ.join([
+          `${fmt.num(run.matched)} matched`, `${fmt.num(run.logged)} checked`, `${fmt.num(run.sent)} queued`,
+          run.skipped && `${fmt.num(total(run.skipped))} skipped`, run.held && `${fmt.num(total(run.held))} held`,
+          run.left ? `about ${fmt.num(run.left)} left to check` : 'Sweep complete',
+        ], ' · ');
+        return html`<section class="mq-panel pr-receipt" aria-label="Last rule run">
+          <strong>${run.name}</strong><div role="status">${summary}
+            ${details('Skipped', run.skipped)}${details('Held', run.held)}
+          </div>
+          <button type="button" class="mq-btn mq-btn--sm" data-log="${run.id}">View rule log</button>
+        </section>`;
+      }
       async function rules() {
         const [list, own] = MQ.live ? await Promise.all([MQ.api('/processing/rules'), MQ.api('/processing/flows')]) : [null, null];
         ownFlows = own?.flows || [];
@@ -287,7 +306,7 @@
           <span class="pr-meta">${MQ.join(Object.entries(r.counts || {}).filter(([, n]) => n).map(([k, n]) => `${fmt.num(n)} ${(OUTCOME[outcomeOf(r, k)] || [k])[0].toLowerCase()}`), ' · ') || 'No matches'}</span>
           <div class="mq-row"><button type="button" class="mq-btn mq-btn--sm" data-edit="${r.id}">Edit</button><button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-log="${r.id}">View log</button>${r.when === 'request' && r.enabled ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-run="${r.id}"${raw(grant(r) ? '' : ` aria-disabled="true" data-tip="${r.service === OWN ? 'Run access is required for this rule' : 'Send access is required for this rule'}"`)}>${lastRuleRun?.id === r.id && lastRuleRun.left ? 'Run next batch' : 'Run now'}</button>` : ''}</div></div></article>`;
         view.innerHTML = String(html`<div class="mq-toolbar"><span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--primary" data-add${raw(MQ.live && (ownFlows.length || services.length) ? '' : ` aria-disabled="true" data-tip="Not available"`)}>${icon('plus', 'mq-icon--sm')}Add rule</button></div>
-          ${lastRuleRun ? html`<section class="mq-panel pr-receipt" aria-label="Last rule run"><strong>${lastRuleRun.name}</strong><span role="status">${fmt.num(lastRuleRun.logged)} evaluated · ${fmt.num(lastRuleRun.sent)} queued · ${lastRuleRun.left ? `about ${fmt.num(lastRuleRun.left)} remaining` : 'batch sequence complete'}</span><button type="button" class="mq-btn mq-btn--sm" data-log="${lastRuleRun.id}">View rule log</button></section>` : ''}
+          ${lastRuleRun ? receipt(lastRuleRun) : ''}
           ${all.length ? html`<div class="pr-cards">${all.map(card)}</div>` : MQ.empty('No rules')}`);
         view.onclick = async e => {
           const t = e.target.closest('button'); if (!t || t.getAttribute('aria-disabled') === 'true') return;

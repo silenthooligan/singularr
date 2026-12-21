@@ -40,7 +40,7 @@ use serde_json::Value;
 use singularr_core::policy::{Condition, EvalContext, Policy};
 use singularr_core::release::ParsedRelease;
 use sqlx::PgPool;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// The events an import is: a file the catalog did not hold, or one that took another's place.
@@ -49,6 +49,8 @@ pub const IMPORT_KINDS: [&str; 2] = ["copy_added", "copy_replaced"];
 pub const EVENTS_AT_ONCE: i64 = 500;
 /// Files one request sends at most; the answer says how many matched.
 pub const REQUEST_MAX: usize = 50;
+/// At most two batches of candidates to plan and log, even when every file is protected.
+pub const REQUEST_DECISIONS: usize = REQUEST_MAX * 2;
 /// The words of a rule's two moments.
 pub const ON_IMPORT: &str = "import";
 pub const ON_REQUEST: &str = "request";
@@ -522,6 +524,7 @@ async fn apply(
     flows: &FlowPlans,
     matched: Vec<(&RuleRow, &RuleFile, String, Option<i64>)>,
     sent: &mut HashSet<String>,
+    claim_limit: Option<usize>,
 ) -> Result<Vec<NewLog>, String> {
     let files: Vec<&RuleFile> = matched.iter().map(|(_, f, ..)| *f).collect();
     let processed = processed_names(tx.conn(), &files)
@@ -535,6 +538,10 @@ async fn apply(
         .map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(matched.len());
     for (rule, file, evidence, event) in matched {
+        // Each successful claim adds a distinct path. Manual runs start with an empty set.
+        if claim_limit.is_some_and(|limit| sent.len() >= limit) {
+            break;
+        }
         let processor = engines.processor(&rule.service);
         let path = file.path.clone().unwrap_or_default();
         let was_processed = file
@@ -931,7 +938,7 @@ pub async fn import_pass_with(
     });
     let mut sent: HashSet<String> = claims.iter().map(|(path, ..)| path.clone()).collect();
     let entries = apply(
-        &mut tx, pool, engines, sync, outbox, None, &flows, matched, &mut sent,
+        &mut tx, pool, engines, sync, outbox, None, &flows, matched, &mut sent, None,
     )
     .await?;
     passed.logged = entries.len();
@@ -965,16 +972,45 @@ pub async fn matching(
 }
 
 /// What a run on request did.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestRun {
     /// Matching files counted at the start of this sweep.
     pub matched: usize,
-    /// Of those, the ones taken in this run (at most [`REQUEST_MAX`]): each is an entry.
+    /// Decisions logged this time, at most [`REQUEST_DECISIONS`].
     pub logged: usize,
-    /// Of those, the ones claimed with their send's act queued.
+    /// Successful claims in this request, at most [`REQUEST_MAX`].
     pub sent: usize,
-    /// Estimated matches left in this sweep. Zero when no further eligible file was found.
+    /// Counts by display reason in this request.
+    pub skipped: BTreeMap<String, usize>,
+    pub held: BTreeMap<String, usize>,
+    /// Estimated unexamined matches remaining in the sweep, before eligibility checks.
     pub left: usize,
+}
+
+// Keep arbitrary worker messages, paths, tag names and key details out of run summaries.
+// The file log retains the individual decisions.
+fn receipt_reason(entry: &NewLog) -> &'static str {
+    match entry.detail.as_deref().unwrap_or_default() {
+        PROTECTED => PROTECTED,
+        reason if reason.starts_with("Protected by tag ") => "Protected by tag",
+        "Processing result" => "Processing result",
+        "Sent before" => "Sent before",
+        "Sending" => "Sending",
+        QUEUED_BEFORE => QUEUED_BEFORE,
+        OPEN_RUN => OPEN_RUN,
+        SOURCE_CHANGED => SOURCE_CHANGED,
+        NOT_STARTED => NOT_STARTED,
+        triggers::NEEDS_APPLY => triggers::NEEDS_APPLY,
+        triggers::NOT_RECORDED => triggers::NOT_RECORDED,
+        triggers::FLOW_MISSING => triggers::FLOW_MISSING,
+        "No file path" => "No file path",
+        "No TMDB id" => "No TMDB id",
+        "Read-only" => "Read-only",
+        reason if reason.starts_with("Not in the key's grants") => "Missing permission",
+        "Service not configured" => "Service not configured",
+        "Integration sync is off" => "Integration sync is off",
+        _ => "Other",
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -996,7 +1032,7 @@ struct ManualBatch {
 }
 
 /// Count a new sweep once. Later batches resume at the saved copy, recheck current facts,
-/// and stop as soon as one more eligible file proves that another batch exists.
+/// and stop as soon as one more unclaimed match proves that another batch exists.
 async fn manual_batch(
     pool: &PgPool,
     rule: &RuleRow,
@@ -1039,7 +1075,7 @@ async fn manual_batch(
             if file.path.as_ref().is_some_and(|p| claimed.contains(p)) {
                 continue;
             }
-            if batch.files.len() < REQUEST_MAX {
+            if batch.files.len() < REQUEST_DECISIONS {
                 batch.files.push((file, why));
             } else if let Some(progress) = resume {
                 batch.remaining = progress.remaining.saturating_sub(batch.files.len()).max(1);
@@ -1159,6 +1195,7 @@ pub async fn retry_import(
         &flows,
         vec![(rule, &file, evidence, Some(original.event_id))],
         &mut HashSet::new(),
+        None,
     )
     .await
     .map_err(RequestRunError::Queue)?;
@@ -1169,7 +1206,7 @@ pub async fn retry_import(
     Ok(Some(run))
 }
 
-/// Run a rule now for the files it matches: the ones not sent before, at most [`REQUEST_MAX`],
+/// Check up to [`REQUEST_DECISIONS`] unclaimed matches and queue up to [`REQUEST_MAX`],
 /// each decided and logged like an import. The caller checks that the rule is on. The sends go to
 /// `outbox`. Without a starter ([`request_run_with`]) a rule on one of Singularr's flows queues
 /// nothing.
@@ -1212,18 +1249,16 @@ pub async fn request_run_with(
         .as_ref()
         .filter(|p| p.version == rule.version && p.after_copy > 0);
     let batch = manual_batch(pool, rule, policy, resume).await?;
-    let next = serde_json::json!(ManualProgress {
+    // Reserve this generation as complete. If the scan or claim limit leaves work,
+    // save the last actual decision under the same marker lock before commit.
+    let mut next = ManualProgress {
         version: rule.version,
         generation: progress.as_ref().map_or(1, |p| p.generation + 1),
-        after_copy: batch
-            .files
-            .last()
-            .filter(|_| batch.remaining > 0)
-            .map_or(0, |(f, _)| f.copy),
+        after_copy: 0,
         through: batch.through,
         matched: batch.matched,
-        remaining: batch.remaining,
-    });
+        remaining: 0,
+    };
 
     let candidates: Vec<(&RuleRow, &RuleFile)> =
         batch.files.iter().map(|(f, _)| (rule, f)).collect();
@@ -1232,7 +1267,13 @@ pub async fn request_run_with(
     // anything. Its acts, cursor, file log and receipt either all commit or all roll back.
     let mut tx = journal.begin(pool).await?;
     if !store::lock_enabled_version(tx.conn(), rule.id, rule.version).await?
-        || !store::advance_manual_batch(tx.conn(), &marker, previous.as_ref(), &next).await?
+        || !store::advance_manual_batch(
+            tx.conn(),
+            &marker,
+            previous.as_ref(),
+            &serde_json::json!(&next),
+        )
+        .await?
     {
         return Err(RequestRunError::Changed);
     }
@@ -1251,15 +1292,31 @@ pub async fn request_run_with(
         &flows,
         taken,
         &mut HashSet::new(),
+        Some(REQUEST_MAX),
     )
     .await
     .map_err(RequestRunError::Queue)?;
-    let result = RequestRun {
+    let mut result = RequestRun {
         matched: batch.matched,
         logged: entries.len(),
         sent: entries.iter().filter(|e| e.claimed).count(),
-        left: batch.remaining,
+        left: batch.remaining + (batch.files.len() - entries.len()),
+        ..RequestRun::default()
     };
+    for entry in &entries {
+        let counts = match entry.outcome {
+            "skipped" => &mut result.skipped,
+            "held" => &mut result.held,
+            _ => continue,
+        };
+        *counts.entry(receipt_reason(entry).to_string()).or_default() += 1;
+    }
+    if result.left > 0 {
+        next.after_copy = batch.files[result.logged - 1].0.copy;
+        next.remaining = result.left;
+        crate::core::markers::put(tx.conn(), "processing", &marker, &serde_json::json!(next))
+            .await?;
+    }
     store::insert_log(tx.conn(), &entries).await?;
     tx.append_one(crate::core::journal::event(
         "processing_rule_ran",
@@ -1268,7 +1325,7 @@ pub async fn request_run_with(
         actor,
         serde_json::json!({
             "version": rule.version, "matched": result.matched, "logged": result.logged,
-            "sent": result.sent, "left": result.left
+            "sent": result.sent, "left": result.left, "skipped": result.skipped, "held": result.held
         }),
     ))
     .await?;

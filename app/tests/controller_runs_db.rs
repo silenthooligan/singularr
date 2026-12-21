@@ -4018,6 +4018,63 @@ async fn selected_copy_keeps_the_second_manager_through_options_plan_and_run() {
     r.done().await;
 }
 
+/// A protected prefix must not hide the next eligible controller source. None of the
+/// protected paths exist on disk and only the final copy can start a run.
+#[tokio::test]
+async fn a_manual_controller_rule_reaches_the_file_after_fifty_protected_copies() {
+    use singularr::processing::{protections, rules::ON_REQUEST};
+    let Some(r) = ruled("rule_protected_prefix").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    sqlx::raw_sql(
+        "INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title)
+           VALUES ('movie:604','movie',604,'Next Film','next film');
+         INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,path)
+           SELECT 'radarr',124,t.id,'radarr',te.path || '/protected'
+           FROM titles t CROSS JOIN title_engines te WHERE t.tmdb_id=604 AND te.engine_title_id=123;
+         INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,
+                            relative_path,release_name,name_source,parsed,held,size_bytes)
+           SELECT te.title_id,'radarr','radarr',124,500+n,'protected-'||n||'.mkv',
+                  c.release_name,c.name_source,c.parsed,c.held,c.size_bytes
+           FROM copies c CROSS JOIN title_engines te CROSS JOIN generate_series(1,50) n
+           WHERE c.engine_file_id=456 AND te.engine_title_id=124;
+         UPDATE copies SET id=DEFAULT WHERE engine_file_id=456;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    protections::set(pool, &r.st.journal, "movie", 604, None, ACTOR)
+        .await
+        .unwrap();
+    let rule = r.rule(OWNER, "Convert H.264", ON_REQUEST, &[]).await;
+    let (status, ran) = call(
+        &r.app,
+        "POST",
+        &format!("/api/v1/processing/rules/{rule}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(
+        ran,
+        json!({"matched":51, "logged":51, "sent":1, "left":0,
+            "skipped":{(protections::PROTECTED):50}, "held":{}})
+    );
+    assert_eq!(r.claims().await, vec![r.place.source()]);
+    let initiated: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM processing_rule_log l JOIN processing_runs r ON r.id=l.run_id
+         WHERE l.rule_id=$1 AND l.outcome='queued' AND r.requested_by=$2 AND r.class='rule'",
+    )
+    .bind(rule)
+    .bind(ACTOR)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(initiated, 1);
+    r.done().await;
+}
+
 /// Two records of one movie under one file name, in two libraries and folders, and a rule whose
 /// conditions match only the second (by its library): the run a request queues is of the file the
 /// rule matched, and its claim and its entry name that file. The run is queued without its source
@@ -4219,6 +4276,7 @@ async fn a_rule_on_a_singularr_flow_asks_a_key_for_runs_and_the_hand_back_s_gran
         (&json!(1), &json!(0)),
         "{ran}"
     );
+    assert_eq!(ran["held"], json!({"Missing permission": 1}));
     let (_, outcome, detail, run) = r.newest(id).await;
     assert_eq!(
         (outcome.as_str(), detail.as_deref(), run),
