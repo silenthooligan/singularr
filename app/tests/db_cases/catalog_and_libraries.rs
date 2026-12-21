@@ -32,11 +32,12 @@ async fn a_radarr_listing_becomes_titles_copies_and_journal_events() {
     let deps = deps(&t.pool, &journal, engines.clone(), &policy);
 
     // A new library has no inventory to compare against, even with a rule enabled.
-    deps.settings.remember(
-        singularr::settings::INSTANCE,
+    save_preview_value(
+        &t.pool,
         singularr::catalog::movie_imports::RUNTIME,
         serde_json::json!(true),
-    );
+    )
+    .await;
     let (ok, report, _) = lifecycle_sync::titles_pass_since(
         &deps,
         &engine,
@@ -1900,12 +1901,24 @@ async fn a_lost_plex_lease_cannot_write_inventory_through_reconnected_workers() 
     t.drop_db().await;
 }
 
+// Save through a separate connection without refreshing the worker's cache.
+async fn save_preview_value(pool: &sqlx::PgPool, key: &str, value: serde_json::Value) {
+    sqlx::query(
+        "INSERT INTO settings(scope,key,value,saved_by) VALUES ('instance',$1,$2,'owner')
+        ON CONFLICT(scope,key) DO UPDATE SET value=excluded.value",
+    )
+    .bind(key)
+    .bind(value)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn movie_previews_only_travel_with_new_and_replaced_files_after_the_first_scan() {
     use serde_json::json;
     use singularr::catalog::movie_imports;
     use singularr::engines::FormatBook;
-    use singularr::settings::INSTANCE;
     let Some(t) = TestDb::new("import_previews").await else {
         return;
     };
@@ -1938,13 +1951,13 @@ async fn movie_previews_only_travel_with_new_and_replaced_files_after_the_first_
     let policy = Arc::new(ActivePolicy::builtin());
     let deps = deps(&t.pool, &journal, engines, &policy);
     assert!(movie_imports::configured(&deps.settings).is_none());
-    deps.settings
-        .remember(INSTANCE, movie_imports::RUNTIME, json!(true));
-    deps.settings.remember(
-        INSTANCE,
+    save_preview_value(&t.pool, movie_imports::RUNTIME, json!(true)).await;
+    save_preview_value(
+        &t.pool,
         movie_imports::GROUPS,
         json!([{"group":"North","tag":"north"}]),
-    );
+    )
+    .await;
     let (_, report, _) = lifecycle_sync::titles_pass_since(
         &deps,
         &engine,
@@ -1983,6 +1996,19 @@ async fn movie_previews_only_travel_with_new_and_replaced_files_after_the_first_
     .unwrap();
     assert!(!report.changed());
     assert_eq!(core_store::latest_event_id(&t.pool).await.unwrap(), last);
+    // A peer removes the tag mapping and replaces the length check with a
+    // folder mapping. Do not reload this worker by hand between passes.
+    sqlx::query("DELETE FROM settings WHERE scope='instance' AND key=ANY($1)")
+        .bind(&[movie_imports::RUNTIME, movie_imports::GROUPS][..])
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    save_preview_value(
+        &t.pool,
+        movie_imports::PROFILES,
+        json!([{"profile":"HD","root":"/films"}]),
+    )
+    .await;
     let upgraded = Recorded::new();
     record_radarr(
         &upgraded,
@@ -2011,6 +2037,28 @@ async fn movie_previews_only_travel_with_new_and_replaced_files_after_the_first_
     let events = core_store::events_after(&t.pool, last, 100).await.unwrap();
     let replacement = events.iter().find(|e| e.kind == "copy_replaced").unwrap();
     assert_eq!(replacement.body["movieImport"]["mode"], "shadow");
+    assert!(replacement.body["movieImport"].get("folder").is_some());
+    assert!(replacement.body["movieImport"].get("runtime").is_none());
+    assert!(replacement.body["movieImport"].get("tags").is_none());
+    let after = core_store::latest_event_id(&t.pool).await.unwrap();
+    sqlx::query("DELETE FROM settings WHERE scope='instance' AND key=$1")
+        .bind(movie_imports::PROFILES)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, back, _) = lifecycle_sync::titles_pass_since(
+        &deps,
+        &engine,
+        false,
+        &FormatBook::default(),
+        Some(chrono::Utc::now()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(back.copies_replaced, 1);
+    let cleared = core_store::events_after(&t.pool, after, 100).await.unwrap();
+    assert!(cleared.iter().any(|e| e.kind == "copy_replaced"));
+    assert!(cleared.iter().all(|e| e.body.get("movieImport").is_none()));
     assert!(
         events
             .iter()
@@ -2032,7 +2080,6 @@ async fn measured_import_length_requires_the_recorded_copy_and_the_owner() {
     use serde_json::json;
     use singularr::catalog::movie_imports;
     use singularr::engines::FormatBook;
-    use singularr::settings::INSTANCE;
     if template().is_none() {
         return;
     }
@@ -2076,8 +2123,7 @@ async fn measured_import_length_requires_the_recorded_copy_and_the_owner() {
         engines,
         &Arc::new(ActivePolicy::builtin()),
     );
-    deps.settings
-        .remember(INSTANCE, movie_imports::RUNTIME, json!(true));
+    save_preview_value(&t.pool, movie_imports::RUNTIME, json!(true)).await;
     lifecycle_sync::titles_pass_since(
         &deps,
         &engine,
@@ -2263,7 +2309,6 @@ async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {
     use singularr::catalog::movie_imports;
     use singularr::core::outbound::Access;
     use singularr::engines::FormatBook;
-    use singularr::settings::INSTANCE;
 
     for (label, may_act, named, ambiguous) in [
         ("import_read", false, false, false),
@@ -2357,18 +2402,19 @@ async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {
         let engine = &st.engines.arrs[0];
         let policy = Arc::new(ActivePolicy::builtin());
         let deps = deps(&t.pool, &journal, st.engines.clone(), &policy);
-        deps.settings
-            .remember(INSTANCE, movie_imports::RUNTIME, json!(true));
-        deps.settings.remember(
-            INSTANCE,
+        save_preview_value(&t.pool, movie_imports::RUNTIME, json!(true)).await;
+        save_preview_value(
+            &t.pool,
             movie_imports::GROUPS,
             json!([{"group":"North","tag":"north"}]),
-        );
-        deps.settings.remember(
-            INSTANCE,
+        )
+        .await;
+        save_preview_value(
+            &t.pool,
             movie_imports::PROFILES,
             json!([{"profile":"HD-1080p","root":"/other"}]),
-        );
+        )
+        .await;
         let last = core_store::latest_event_id(&t.pool).await.unwrap();
         lifecycle_sync::titles_pass_since(
             &deps,
@@ -2546,7 +2592,6 @@ async fn movie_previews_require_resolved_labels_and_keep_recorded_editions() {
     use serde_json::json;
     use singularr::catalog::movie_imports;
     use singularr::engines::FormatBook;
-    use singularr::settings::INSTANCE;
     let Some(t) = TestDb::new("preview_labels").await else {
         return;
     };
@@ -2626,23 +2671,25 @@ async fn movie_previews_require_resolved_labels_and_keep_recorded_editions() {
     let journal = Journal::new();
     let policy = Arc::new(ActivePolicy::builtin());
     let deps = deps(&t.pool, &journal, engines, &policy);
-    deps.settings.remember(
-        INSTANCE,
+    save_preview_value(
+        &t.pool,
         movie_imports::GROUPS,
         json!([{"group":"North","tag":"north"}]),
-    );
-    deps.settings.remember(INSTANCE,movie_imports::PROFILES,json!([
+    )
+    .await;
+    save_preview_value(&t.pool,movie_imports::PROFILES,json!([
         {"profile":"Standard","root":"/standard"},{"profile":"HD","root":"/hd"},{"profile":"SD","root":"/sd"}
-    ]));
-    deps.settings.remember(
-        INSTANCE,
+    ])).await;
+    save_preview_value(
+        &t.pool,
         movie_imports::EDITIONS,
         json!([
             {"edition":"Eagle Pictures Release","tag":"custom"},
             {"edition":"Unrated Extended","tag":"composite"},
             {"edition":"Theatrical","tag":"default"}
         ]),
-    );
+    )
+    .await;
     lifecycle_sync::titles_pass_since(
         &deps,
         &engine,

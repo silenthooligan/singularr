@@ -249,7 +249,10 @@ pub async fn titles_pass_since(
     let latency = started.elapsed();
     let previews = if last_inventory.is_some() && me.kind == crate::catalog::model::TitleKind::Movie
     {
-        crate::catalog::movie_imports::configured(&deps.settings)
+        deps.settings
+            .with_fresh_instance(&deps.pool, crate::catalog::movie_imports::configured)
+            .await
+            .map_err(|e| e.to_string())?
     } else {
         None
     };

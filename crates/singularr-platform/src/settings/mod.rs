@@ -284,9 +284,21 @@ impl<C: Described> Settings<C> {
         pool: &PgPool,
         key: &str,
     ) -> Result<Value, sqlx::Error> {
-        self.refresh_scopes(pool, Some(&[INSTANCE.to_string()]))
+        self.with_fresh_instance(pool, |settings| settings.value(key))
+            .await
+    }
+
+    /// Resolve related values while the same instance read is held. A save or
+    /// another refresh on this replica cannot split a worker's configuration.
+    pub async fn with_fresh_instance<T>(
+        &self,
+        pool: &PgPool,
+        project: impl FnOnce(&Self) -> T,
+    ) -> Result<T, sqlx::Error> {
+        let _guard = self.save_lock.lock().await;
+        self.refresh_locked(pool, Some(&[INSTANCE.to_string()]))
             .await?;
-        Ok(self.value(key))
+        Ok(project(self))
     }
 
     /// A live API read observes commits from other servers and then resolves the caller's
@@ -310,6 +322,14 @@ impl<C: Described> Settings<C> {
         scopes: Option<&[String]>,
     ) -> Result<usize, sqlx::Error> {
         let _guard = self.save_lock.lock().await;
+        self.refresh_locked(pool, scopes).await
+    }
+
+    async fn refresh_locked(
+        &self,
+        pool: &PgPool,
+        scopes: Option<&[String]>,
+    ) -> Result<usize, sqlx::Error> {
         let rows = store::for_scopes(pool, scopes).await?;
         let saved: BTreeMap<_, _> = rows
             .into_iter()
