@@ -544,12 +544,17 @@ pub struct RecoveryReceipt {
     pub at: DateTime<Utc>,
 }
 
-/// Only additive tag changes and enabling monitoring are offered.
+/// A tag change names the precise additions and removals. Monitoring can only be enabled.
 /// A folder change keeps the name and uses a configured root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportEdit {
     Monitor,
     AddTags(Vec<(i64, String)>),
+    /// Remove only explicit mapped labels and apply any additions in the same update.
+    ChangeTags {
+        add: Vec<(i64, String)>,
+        remove: Vec<(i64, String)>,
+    },
     Folder {
         root: String,
         profile: Option<(i64, String)>,

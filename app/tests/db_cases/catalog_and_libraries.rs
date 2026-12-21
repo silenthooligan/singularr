@@ -2265,7 +2265,12 @@ async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {
     use singularr::engines::FormatBook;
     use singularr::settings::INSTANCE;
 
-    for (label, may_act) in [("import_read", false), ("import_act", true)] {
+    for (label, may_act, named, ambiguous) in [
+        ("import_read", false, false, false),
+        ("import_act", true, false, true),
+        ("import_named", true, true, true),
+        ("import_named_grab", true, true, false),
+    ] {
         let Some(t) = TestDb::new(label).await else {
             return;
         };
@@ -2289,7 +2294,7 @@ async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {
         let grab = json!({"id":80,"movieId":movie,"eventType":"grabbed",
             "date":"2026-11-12T09:00:00Z","downloadId":"transfer-one"});
         let mut records = vec![import, grab.clone()];
-        if may_act {
+        if ambiguous {
             records.push(grab);
         }
         recorded.answer(
@@ -2320,6 +2325,27 @@ async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {
                 )
                 .await
                 .unwrap();
+        }
+        let grants = ["import-edit", "delete-file", "mark-failed"];
+        if named {
+            st.engines
+                .access
+                .set_actions(
+                    &t.pool,
+                    &journal,
+                    "user:owner@example.com",
+                    "radarr",
+                    &grants.map(|name| (name.to_owned(), Access::Act)),
+                )
+                .await
+                .unwrap();
+        }
+        for action in grants {
+            assert_eq!(
+                st.engines.access.allows("radarr", action),
+                named,
+                "{action}"
+            );
         }
         for action in ["edit", "remove", "import", "search"] {
             assert_eq!(
@@ -2393,7 +2419,7 @@ async fn movie_previews_do_not_queue_or_send_even_with_manager_access() {
         assert_eq!(status, StatusCode::OK, "{result}");
         assert_eq!(
             result,
-            if may_act {
+            if ambiguous {
                 json!("ambiguous")
             } else {
                 json!("relatedGrab")

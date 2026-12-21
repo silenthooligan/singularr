@@ -454,3 +454,188 @@ async fn the_import_grant_must_survive_dispatch_admission() {
     assert_eq!(out.methods_seen(), [Method::Get]);
     assert!(result.unwrap_err().act_settled_no());
 }
+
+fn tag_change(add: &[(i64, &str)], remove: &[(i64, &str)]) -> ImportEdit {
+    let names = |tags: &[(i64, &str)]| tags.iter().map(|(n, s)| (*n, s.to_string())).collect();
+    ImportEdit::ChangeTags {
+        add: names(add),
+        remove: names(remove),
+    }
+}
+
+const LABELS: &str =
+    r#"[{"id":3,"label":"extended"},{"id":4,"label":"personal"},{"id":6,"label":"preferred"}]"#;
+
+#[tokio::test]
+async fn mixed_tag_preview_preserves_other_tags_and_recovers_by_reading() {
+    use crate::catalog::manager_rules::{
+        Fact, Mode, MovieImport, Observed, Rules, Settings, TagRule,
+    };
+    let rules = Rules::new(Settings {
+        release_tags: Mode::Shadow,
+        tags: vec![
+            TagRule {
+                fact: Fact::Edition,
+                value: "Extended".into(),
+                tag: "extended".into(),
+            },
+            TagRule {
+                fact: Fact::ReleaseGroup,
+                value: "Ridge".into(),
+                tag: "preferred".into(),
+            },
+        ],
+        ..Settings::default()
+    })
+    .unwrap();
+    let held = ["extended".into(), "personal".into()];
+    let mut facts = MovieImport {
+        tags: Some(&held),
+        release_groups: Observed::known(&["Ridge"]),
+        ..Default::default()
+    };
+    let incomplete = rules.evaluate(&facts).tags.unwrap();
+    assert!(incomplete.remove.is_empty());
+    assert_eq!(incomplete.unknown, ["extended"]);
+    facts.editions = Observed::known(&["Standard"]);
+    let selected = rules.evaluate(&facts).tags.unwrap();
+    assert_eq!(selected.add, ["preferred"]);
+    assert_eq!(selected.remove, ["extended"]);
+    let edit = tag_change(&[(6, &selected.add[0])], &[(3, &selected.remove[0])]);
+    let (engine, _, out) = manager();
+    out.answer(Method::Get, "/tag", 200, LABELS);
+    out.fail_once(Method::Put, MOVIE, "interrupted");
+    assert!(
+        engine
+            .edit_import(&before(), &edit, &Current(true))
+            .await
+            .is_err()
+    );
+    let mut changed = movie();
+    changed["tags"] = json!([4, 6]);
+    assert_eq!(
+        puts(&out),
+        [(
+            format!("{BASE_RADARR}{MOVIE}?moveFiles=false"),
+            changed.clone()
+        )]
+    );
+    assert!(
+        !engine
+            .import_edit_confirmed(&before(), &edit)
+            .await
+            .unwrap()
+    );
+    out.answer(Method::Get, MOVIE, 200, &changed.to_string());
+    out.answer_once(
+        Method::Get,
+        "/tag",
+        200,
+        &LABELS.replace("extended", "reassigned"),
+        &[],
+    );
+    assert!(
+        !engine
+            .import_edit_confirmed(&before(), &edit)
+            .await
+            .unwrap()
+    );
+    assert!(
+        engine
+            .import_edit_confirmed(&before(), &edit)
+            .await
+            .unwrap()
+    );
+    assert_eq!(puts(&out).len(), 1);
+}
+
+#[tokio::test]
+async fn removals_need_current_membership_exact_labels_and_both_permissions() {
+    let (engine, grant, out) = manager();
+    out.answer(Method::Get, "/tag", 200, LABELS);
+    let remove = tag_change(&[], &[(3, "extended")]);
+    for permissions in [vec![EDIT], vec![IMPORT_EDIT]] {
+        grant.set_actions(permissions);
+        assert!(
+            engine
+                .edit_import(&before(), &remove, &Current(true))
+                .await
+                .is_err()
+        );
+    }
+    assert!(out.calls_sent().is_empty());
+    grant.set_actions([EDIT, IMPORT_EDIT]);
+    let mut malformed = before();
+    malformed.tags = vec![3, 3];
+    assert!(
+        engine
+            .edit_import(&malformed, &remove, &Current(true))
+            .await
+            .is_err()
+    );
+    for label in ["../extended", "-extended", "extended|new", "external name"] {
+        out.answer(Method::Get, "/tag", 200, &LABELS.replace("extended", label));
+        assert!(
+            engine
+                .edit_import(&before(), &tag_change(&[], &[(3, label)]), &Current(true))
+                .await
+                .is_err()
+        );
+    }
+    assert!(out.calls_sent().is_empty());
+    out.answer(Method::Get, "/tag", 200, LABELS);
+    for edit in [
+        tag_change(&[], &[]),
+        tag_change(&[], &[(6, "preferred")]),
+        tag_change(&[], &[(3, "alias")]),
+        tag_change(&[], &[(3, "extended"), (3, "extended")]),
+        tag_change(&[(3, "extended")], &[(3, "extended")]),
+        tag_change(&[(6, "preferred")], &[(4, "extended")]),
+        tag_change(&[(4, "personal")], &[(3, "extended")]),
+    ] {
+        assert!(
+            engine
+                .edit_import(&before(), &edit, &Current(true))
+                .await
+                .is_err()
+        );
+    }
+    for altered in [
+        LABELS.replace("extended", "obsolete"),
+        LABELS.replace("preferred", "Extended"),
+    ] {
+        out.answer_once(Method::Get, "/tag", 200, &altered, &[]);
+        assert!(
+            engine
+                .edit_import(&before(), &remove, &Current(true))
+                .await
+                .is_err()
+        );
+    }
+    let mut copy = movie();
+    copy["tags"] = json!([4]);
+    out.answer_once(Method::Get, MOVIE, 200, &copy.to_string(), &[]);
+    assert!(
+        engine
+            .edit_import(&before(), &remove, &Current(true))
+            .await
+            .is_err()
+    );
+    assert!(
+        engine
+            .edit_import(&before(), &remove, &Current(false))
+            .await
+            .is_err()
+    );
+    assert!(puts(&out).is_empty());
+    let mut last = before();
+    last.tags = vec![3];
+    copy["tags"] = json!([3]);
+    out.answer(Method::Get, MOVIE, 200, &copy.to_string());
+    engine
+        .edit_import(&last, &remove, &Current(true))
+        .await
+        .unwrap();
+    assert_eq!(puts(&out).len(), 1);
+    assert_eq!(puts(&out)[0].1["tags"], json!([]));
+}

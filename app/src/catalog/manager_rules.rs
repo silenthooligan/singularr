@@ -211,7 +211,7 @@ fn folder_path(path: &str) -> Option<&str> {
     Some(path)
 }
 
-pub(super) fn valid_tag(label: &str) -> bool {
+pub(crate) fn valid_tag(label: &str) -> bool {
     label
         .as_bytes()
         .first()

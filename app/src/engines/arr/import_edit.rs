@@ -42,6 +42,41 @@ pub(super) fn folder(path: &str) -> bool {
     })
 }
 
+fn change_tags(
+    current: &mut Vec<i64>,
+    add: &[(i64, String)],
+    remove: &[(i64, String)],
+) -> Option<()> {
+    if current.len() > TAGS_MAX
+        || !current.iter().copied().all(id)
+        || current.iter().collect::<HashSet<_>>().len() != current.len()
+        || add.len() > TAGS_MAX
+        || remove.len() > TAGS_MAX
+        || (add.is_empty() && remove.is_empty())
+    {
+        return None;
+    }
+    let mut names = HashSet::new();
+    let mut ids = HashSet::new();
+    for (number, label) in add.iter().chain(remove) {
+        if !id(*number)
+            || !crate::catalog::manager_rules::valid_tag(label)
+            || !names.insert(label.to_ascii_lowercase())
+            || !ids.insert(*number)
+        {
+            return None;
+        }
+    }
+    if remove.iter().any(|(n, _)| !current.contains(n))
+        || add.iter().any(|(n, _)| current.contains(n))
+    {
+        return None;
+    }
+    current.retain(|n| !ids.contains(n));
+    current.extend(add.iter().map(|(n, _)| *n));
+    Some(())
+}
+
 // A move can change the root alone. It cannot introduce a new name,
 // pick a nested directory or move an entire root.
 fn target(before: &ImportMovie, edit: &ImportEdit) -> Option<ImportMovie> {
@@ -62,14 +97,8 @@ fn target(before: &ImportMovie, edit: &ImportEdit) -> Option<ImportMovie> {
     let mut after = before.clone();
     match edit {
         ImportEdit::Monitor => after.monitored = true,
-        ImportEdit::AddTags(tags) => {
-            if tags.is_empty() || tags.len() > TAGS_MAX {
-                return None;
-            }
-            for (tag, _) in tags {
-                after.tags.push(*tag);
-            }
-        }
+        ImportEdit::AddTags(add) => change_tags(&mut after.tags, add, &[])?,
+        ImportEdit::ChangeTags { add, remove } => change_tags(&mut after.tags, add, remove)?,
         ImportEdit::Folder { root, profile } => {
             if !folder(root)
                 || root.starts_with(&format!("{}/", before.root))
@@ -217,11 +246,15 @@ impl Radarr {
     async fn available(&self, edit: &ImportEdit) -> Result<bool, EngineError> {
         match edit {
             ImportEdit::Monitor => Ok(true),
-            ImportEdit::AddTags(tags) => {
+            ImportEdit::AddTags(tags) | ImportEdit::ChangeTags { add: tags, .. } => {
                 let rows = self
                     .read_import::<Vec<Record>>("tags", "/tag", 1024 * 1024)
                     .await?;
-                Ok(tags.iter().all(|t| known(&rows, "label", t)))
+                let removed = match edit {
+                    ImportEdit::ChangeTags { remove, .. } => remove.as_slice(),
+                    _ => &[],
+                };
+                Ok(tags.iter().chain(removed).all(|t| known(&rows, "label", t)))
             }
             ImportEdit::Folder { root, profile } => {
                 if let Some(p) = profile {
@@ -299,8 +332,9 @@ impl Radarr {
             .ok_or_else(|| self.stale())?;
         match edit {
             ImportEdit::Monitor => body["monitored"] = json!(true),
-            ImportEdit::AddTags(tags) => {
+            ImportEdit::AddTags(tags) | ImportEdit::ChangeTags { add: tags, .. } => {
                 let current = body["tags"].as_array_mut().ok_or_else(|| self.stale())?;
+                current.retain(|value| value.as_i64().is_some_and(|n| after.tags.contains(&n)));
                 current.extend(tags.iter().map(|t| json!(t.0)));
             }
             ImportEdit::Folder { .. } => {
