@@ -4248,7 +4248,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests and import rules.\nThese require an explicit entry in `actions` for `request`, `import-edit`, `delete-file` and `mark-failed`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
+        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `export-recording` and\n`replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
         "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: access`.",
         "operationId": "integration_patch",
         "parameters": [

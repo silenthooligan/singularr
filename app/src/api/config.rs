@@ -195,7 +195,7 @@ fn conflict(why: &str) -> Response {
 /// Every integration's panel, the configured ones in the configuration's order, then the
 /// metadata providers.
 async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>> {
-    crate::engines::service::refresh_request_access(
+    crate::engines::service::refresh_panel_access(
         &state.pool,
         &state.config,
         &state.engines.access,
@@ -627,8 +627,9 @@ async fn integration_detail(
 }
 
 /// Choose the actions Singularr may take on this integration.
-/// Only an owner may enable `place` or the actions reserved for requests and import rules.
-/// These require an explicit entry in `actions` for `request`, `import-edit`, `delete-file` and `mark-failed`.
+/// Only an owner may enable `place` or the actions reserved for requests, imports and recordings.
+/// Each of `request`, `import-edit`, `delete-file`, `mark-failed`, `export-recording` and
+/// `replace-recording` requires an explicit entry in `actions`.
 /// A blanket `act` leaves them unchanged. A blanket `read` revokes every action.
 /// Changes take effect immediately and each creates an `integration_access_changed` event.
 /// Unknown actions return 400. Fixed configuration returns 409 with its source.
@@ -683,10 +684,12 @@ async fn integration_patch(
         && each.iter().any(|(action, access)| {
             *access == Access::Act && crate::engines::access::requires_named_grant(action)
         })
-        && caller.owner_only("Request and import actions").is_err()
+        && caller
+            .owner_only("Request, import and recording actions")
+            .is_err()
     {
         return Err(AppError::Forbidden(
-            "Only the owner may enable request and import actions.".to_owned(),
+            "Only the owner may enable request, import and recording actions.".to_owned(),
         ));
     }
     // A key can still turn off placement.

@@ -630,6 +630,10 @@ async fn owner_generation(
         singularr::api::state::prune_unconfigured(&pool, &journal, &config)
             .await
             .map_err(|e| format!("the rows of removed integrations could not be removed: {e}"))?
+    } else if starting && trusted {
+        singularr::api::state::prune_worker_access(&pool, &journal, &config)
+            .await
+            .map_err(|e| format!("placement permissions could not be checked: {e}"))?
     } else {
         Default::default()
     };

@@ -276,6 +276,28 @@ impl AccessBook {
         self.of(id).allows(action)
     }
 
+    /// Read all current action choices for one editable integration in a
+    /// single snapshot. Legacy blanket rows never grant new permissions.
+    pub async fn refresh_actions(&self, pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
+        let Some(entry) = self.entry(id).filter(|e| e.fixed.is_none()) else {
+            return Ok(());
+        };
+        let mut tx = pool.begin().await?;
+        store::lock_access(&mut tx, id, false).await?;
+        let current = store::integration_access(&mut tx, id)
+            .await?
+            .into_iter()
+            .filter(|(action, _)| entry.actions.iter().any(|a| a.id == action))
+            .filter_map(|(action, word)| Access::parse(&word).map(|value| (action, value)))
+            .collect::<BTreeMap<_, _>>();
+        {
+            let mut saved = self.saved.write().unwrap_or_else(PoisonError::into_inner);
+            entry.switch.set_actions(entry.acting(&current));
+            saved.insert(id.to_owned(), current);
+        }
+        tx.commit().await
+    }
+
     /// Refresh one explicitly named action before a worker sends on another
     /// replica's behalf. Ignore legacy blanket rows and retain fixed policy.
     /// The dispatch guard still checks the original grant under its own lock.

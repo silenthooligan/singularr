@@ -408,9 +408,10 @@ impl EngineSet {
         let mut set = EngineSet::new(arrs, download_clients, slots)
             .with_request_sites(request_sites)
             .with_processors(processors);
-        set.placement_socket = config
-            .placement_socket
-            .as_ref()
+        // The reserved id can also belong to a configured integration. Only
+        // the actual worker may keep its permissions or receive placements.
+        set.placement_socket = super::access::placement(config)
+            .and(config.placement_socket.as_ref())
             .map(std::path::PathBuf::from);
         set.media_servers = media_servers;
         set.plexes = plexes;
@@ -713,11 +714,14 @@ pub fn processing_role(kind: IntegrationType) -> Option<&'static str> {
 /// The owner may grant or revoke on any replica. Refresh the named permission
 /// before drawing the workspace or the integration controls, including the
 /// action switch, its source and the workspace's read-only indicator.
-pub(crate) async fn refresh_request_access(
+pub(crate) async fn refresh_panel_access(
     pool: &PgPool,
     config: &Config,
     access: &AccessBook,
 ) -> Result<(), sqlx::Error> {
+    if let Some(worker) = super::access::placement(config) {
+        access.refresh_actions(pool, &worker.id).await?;
+    }
     for site in &config.seerr {
         access.refresh_named(pool, &site.id, "request").await?;
     }
@@ -731,7 +735,7 @@ pub async fn integrations(
     config: &Config,
     access: &AccessBook,
 ) -> AppResult<Vec<IntegrationView>> {
-    refresh_request_access(pool, config, access).await?;
+    refresh_panel_access(pool, config, access).await?;
     let rows = store::list(pool).await?;
     Ok(config
         .integrations

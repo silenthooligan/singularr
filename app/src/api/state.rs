@@ -284,6 +284,53 @@ impl PruneReport {
     }
 }
 
+/// A worker can be the only configured service. Retire its permissions on a
+/// trusted removal even when general pruning would erase unrelated history.
+pub async fn prune_worker_access(
+    pool: &PgPool,
+    journal: &Journal,
+    config: &Config,
+) -> Result<PruneReport, sqlx::Error> {
+    let mut tx = journal.begin(pool).await?;
+    let report = PruneReport {
+        access: prune_worker_rows(tx.conn(), config).await?,
+        ..PruneReport::default()
+    };
+    if !report.is_empty() {
+        tx.append_one(event(
+            "integrations_pruned",
+            "config",
+            "integrations",
+            "config",
+            serde_json::to_value(&report).unwrap_or_default(),
+        ))
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(report)
+}
+
+async fn prune_worker_rows(
+    conn: &mut sqlx::PgConnection,
+    config: &Config,
+) -> Result<u64, sqlx::Error> {
+    let worker = crate::engines::access::placement(config);
+    Ok(sqlx::query(
+        "DELETE FROM integration_access WHERE integration = $1 AND (action = ANY($2)) <> $3",
+    )
+    .bind(crate::engines::access::PLACEMENT)
+    .bind(
+        crate::engines::access::PLACEMENT_ACTIONS
+            .iter()
+            .map(|a| a.id)
+            .collect::<Vec<_>>(),
+    )
+    .bind(worker.is_some())
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// The read models follow the configuration: rows that came from an integration it no longer
 /// lists are removed (copies, untracked files, title links, the titles only it held, the
 /// downloads it owned, the requests and accounts of a request site that is gone, its engine
@@ -307,7 +354,7 @@ pub async fn prune_unconfigured(
             [singularr_sdk::manifest::Kind::Indexer]
         )
     }) {
-        return Ok(PruneReport::default());
+        return prune_worker_access(pool, journal, config).await;
     }
     let keep = config.integration_ids();
     let mut tx = journal.begin(pool).await?;
@@ -336,15 +383,7 @@ pub async fn prune_unconfigured(
         access_ids.push(entry.id.clone());
     }
     report.access = crate::engines::store::prune_access(tx.conn(), &access_ids).await?;
-    report.access += sqlx::query(
-        "DELETE FROM integration_access WHERE integration = $1 AND (action = $2) <> $3",
-    )
-    .bind(crate::engines::access::PLACEMENT)
-    .bind(crate::engines::access::PLACE)
-    .bind(worker.is_some())
-    .execute(tx.conn())
-    .await?
-    .rows_affected();
+    report.access += prune_worker_rows(tx.conn(), config).await?;
     if !report.is_empty() {
         let mut events = vec![event(
             "integrations_pruned",

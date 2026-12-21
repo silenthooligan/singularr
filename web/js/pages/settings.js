@@ -547,14 +547,14 @@
             ${i.type === 'prowlarr' && MQ.live && i.configured ? html`<section class="st-indexers" aria-label="Prowlarr indexers" data-indexers><header><h4>Indexers</h4><button type="button" class="mq-btn mq-btn--ghost">Refresh indexers</button></header><div data-indexer-list aria-live="polite"></div></section>` : ''}
             ${accessBlock(i)}
             <div class="st-dgroups">${conn.fields.length ? group(conn, { flush: true }) : ''}${sched.fields.length ? group(sched, { flush: true }) : ''}</div>
-            ${!conn.fields.length && !sched.fields.length ? html`<p class="st-fine mt-3">${MQ.live ? 'No connection fields' : ''}</p>` : ''}
-            <div class="st-dgrid">
+            ${i.type !== 'placement' && !conn.fields.length && !sched.fields.length ? html`<p class="st-fine mt-3">${MQ.live ? 'No connection fields' : ''}</p>` : ''}
+            ${i.type === 'placement' && i.actions?.length ? '' : html`<div class="st-dgrid">
               <div><h4>Reads</h4>${(i.reads || []).length ? html`<ul class="st-ticks">${i.reads.map(r => html`<li>${icon('eye', 'mq-icon--sm')}${r}</li>`)}</ul>` : html`<p class="muted">None</p>`}</div>
               <div><h4>Writes</h4>${writes.length ? html`<ul class="st-ticks st-ticks--off">${writes.map(r => html`<li>${icon('lock', 'mq-icon--sm')}${r}</li>`)}</ul>${readOnly ? html`<p class="st-fine">Read-only</p>` : ''}` : html`<p class="muted">None</p>`}</div>
-            </div>
+            </div>`}
             <h4>Recent checks</h4><div data-log></div>
             <h4>Details</h4>${MQ.facts([['Type', i.typeLabel], ['ID', html`<code>${i.id}</code>`], ['Version', i.version], ['Items', countsText(i)], ['Last synced', i.lastSync ? ago(i.lastSync) : ''], ['Last checked', i.lastCheck ? ago(i.lastCheck) : ''], ['Latency', i.latencyMs != null ? html`<span class="st-lat">${spark(i.latency)}<span class="num">${fmt.num(i.latencyMs)} ms</span></span>` : '']], 'st-dfacts')}`,
-          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button>${i.type === 'prowlarr' ? '' : html`<button type="button" class="mq-btn" data-sync="${i.id}"${checkAvailability}>${icon('refresh', 'mq-icon--sm')}Sync now</button>`}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
+          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button>${['prowlarr', 'placement'].includes(i.type) ? '' : html`<button type="button" class="mq-btn" data-sync="${i.id}"${checkAvailability}>${icon('refresh', 'mq-icon--sm')}Sync now</button>`}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
           onClose: () => { MQ.table.unmark(); if (MQ.hash.get('open')) MQ.hash.set({ open: null }); },
         });
         if (MQ.hash.get('open') !== id) MQ.hash.set({ open: id });

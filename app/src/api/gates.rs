@@ -734,6 +734,8 @@ pub fn grantable(state: &AppState) -> Vec<GrantableArea> {
                     actions: worker
                         .actions
                         .iter()
+                        // Only the owner can run a recording. Keys may place downloads.
+                        .filter(|a| a.id == crate::engines::access::PLACE)
                         .map(|a| GrantableAction {
                             id: a.id.to_string(),
                             label: a.label.to_string(),

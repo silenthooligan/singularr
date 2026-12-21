@@ -298,12 +298,17 @@ struct Acting {
     actions: std::collections::BTreeSet<String>,
 }
 
-/// Reserved for Seerr submissions and Radarr import rules. A blanket
-/// write grant can predate these actions. Each needs an explicit choice.
+/// Requests, import rules and recording outputs need an explicit choice.
+/// A blanket grant can predate these actions.
 pub fn requires_named_grant(action: &str) -> bool {
     matches!(
         action,
-        "request" | "import-edit" | "delete-file" | "mark-failed"
+        "request"
+            | "import-edit"
+            | "delete-file"
+            | "mark-failed"
+            | "export-recording"
+            | "replace-recording"
     )
 }
 

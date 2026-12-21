@@ -14,17 +14,30 @@ pub fn actions_of(kind: IntegrationType) -> &'static [Action] {
 
 /// The placement worker as an integration: listed when its socket is configured.
 pub const PLACEMENT: &str = "placement";
-/// Its one action: place a download's file in a library.
+/// Place a download's file in a library.
 pub const PLACE: &str = "place";
-/// What the worker does on the workspace's word: the import's placement of a download's file.
-/// The hand-back's placement stays its manager's `import-file`.
-pub const PLACEMENT_ACTIONS: &[Action] = &[Action {
-    id: PLACE,
-    label: "Place a download's file in a library",
-}];
+/// Export a processed recording without removing the original.
+pub const EXPORT_RECORDING: &str = "export-recording";
+/// Replace a recording and keep the original for recovery.
+pub const REPLACE_RECORDING: &str = "replace-recording";
+/// Managed processing still requires the manager's `import-file`.
+pub const PLACEMENT_ACTIONS: &[Action] = &[
+    Action {
+        id: PLACE,
+        label: "Place a download's file in a library",
+    },
+    Action {
+        id: EXPORT_RECORDING,
+        label: "Export recordings to a folder",
+    },
+    Action {
+        id: REPLACE_RECORDING,
+        label: "Replace recordings and keep the originals for recovery",
+    },
+];
 
 /// The placement worker's entry in the access book, when the configuration names its socket:
-/// read-only until the owner switches `place` on; nothing in the configuration fixes it.
+/// read-only until the owner chooses actions in Settings.
 pub fn placement(config: &Config) -> Option<Listed> {
     (config.placement_socket.is_some() && config.integration(PLACEMENT).is_none()).then(|| Listed {
         id: PLACEMENT.to_string(),

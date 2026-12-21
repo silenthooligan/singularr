@@ -1241,6 +1241,11 @@ async fn a_remote_client_named_placement_cannot_share_the_workers_permission() {
         .unwrap()
         .id = "placement".to_string();
     let mut conn = fx.pool().acquire().await.unwrap();
+    for action in ["export-recording", "replace-recording"] {
+        store::save_access(&mut conn, "placement", action, "act", "user:owner")
+            .await
+            .unwrap();
+    }
     store::save_access(&mut conn, "placement", "grab", "act", "user:owner")
         .await
         .unwrap();
@@ -1248,7 +1253,7 @@ async fn a_remote_client_named_placement_cannot_share_the_workers_permission() {
     let removed = prune_unconfigured(fx.pool(), journal, &remote)
         .await
         .unwrap();
-    assert_eq!(removed.access, 1);
+    assert_eq!(removed.access, 3);
     let saved = store::saved_access(fx.pool()).await.unwrap();
     assert_eq!(
         saved,
@@ -1274,6 +1279,302 @@ async fn a_remote_client_named_placement_cannot_share_the_workers_permission() {
     returned.load(fx.pool()).await.unwrap();
     assert!(!returned.allows("placement", "place"));
     assert!(store::saved_access(fx.pool()).await.unwrap().is_empty());
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn recording_outputs_require_separate_owner_permissions() {
+    use singularr::api::state::prune_unconfigured;
+    use singularr::engines::store;
+    let top = Folder::new("recording_permissions-worker");
+    let socket = socket_in(&top.0).display().to_string();
+    let Some(fx) = fixture_with(
+        "recording_permissions",
+        &[
+            ("SINGULARR_PLACEMENT_SOCKET", socket.as_str()),
+            ("QBIT_URL", "http://downloads.example:8080"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let _worker = start(&top.0, &[&fx.movies, &fx.shows], &fx.downloads);
+    let app = routes::router(fx.st.clone());
+    let path = "/api/v1/integrations/placement";
+    let (settings, _) = granted(&fx.st, "settings", vec![Grant::whole(Area::Settings)]).await;
+    let key: &[(&str, &str)] = &[("authorization", settings.as_str())];
+    let export = "export-recording";
+    let replace = "replace-recording";
+    let book = &fx.st.engines.access;
+    let peer = deps_of(&fx.st).access;
+    let (status, _, grants) = call(&app, "GET", "/api/v1/keys/grants", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{grants}");
+    assert!(grants.to_string().contains("\"placement\""));
+    for action in [export, replace] {
+        assert!(!grants.to_string().contains(action));
+        assert!(!book.allows("placement", action));
+    }
+    // A blanket choice predating recordings can only enable downloads.
+    let mut conn = fx.pool().acquire().await.unwrap();
+    store::save_access(&mut conn, "placement", "*", "act", "user:owner")
+        .await
+        .unwrap();
+    drop(conn);
+    peer.load(fx.pool()).await.unwrap();
+    for action in [export, replace] {
+        assert!(!peer.allows("placement", action));
+    }
+    prune_unconfigured(fx.pool(), &fx.st.journal, &fx.st.config)
+        .await
+        .unwrap();
+    let (status, _, detail) = call(&app, "PATCH", path, OWNER, Some(r#"{"access":"act"}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(book.allows("placement", "place"));
+    for action in [export, replace] {
+        assert!(!book.allows("placement", action));
+        assert!(detail.to_string().contains(action), "{detail}");
+        let body = json!({"actions":{(action):"act"}}).to_string();
+        let (status, _, problem) = call(&app, "PATCH", path, key, Some(&body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert!(!book.allows("placement", action));
+        let (status, _, detail) = call(&app, "PATCH", path, OWNER, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert!(book.allows("placement", action));
+        assert!(
+            peer.refresh_named(fx.pool(), "placement", action)
+                .await
+                .unwrap()
+        );
+    }
+    let kept = prune_unconfigured(fx.pool(), &fx.st.journal, &fx.st.config)
+        .await
+        .unwrap();
+    assert_eq!(kept.access, 0);
+    let restarted = deps_of(&fx.st).access;
+    restarted.load(fx.pool()).await.unwrap();
+    assert!(restarted.allows("placement", export));
+    assert!(restarted.allows("placement", replace));
+    let (status, _, detail) = call(
+        &app,
+        "PATCH",
+        path,
+        OWNER,
+        Some(r#"{"actions":{"replace-recording":"read"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(
+        !peer
+            .refresh_named(fx.pool(), "placement", replace)
+            .await
+            .unwrap()
+    );
+    assert!(!peer.allows("placement", replace));
+    assert!(
+        peer.refresh_named(fx.pool(), "placement", export)
+            .await
+            .unwrap()
+    );
+    assert!(book.allows("placement", "place"));
+    let (status, _, detail) = call(&app, "PATCH", path, OWNER, Some(r#"{"access":"read"}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(
+        !peer
+            .refresh_named(fx.pool(), "placement", export)
+            .await
+            .unwrap()
+    );
+    assert!(!book.allows("placement", "place"));
+    let (status, _, detail) = call(
+        &app,
+        "PATCH",
+        path,
+        OWNER,
+        Some(r#"{"actions":{"export-recording":"act","replace-recording":"act"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let mut without = fx.st.config.clone();
+    without.placement_socket = None;
+    prune_unconfigured(fx.pool(), &fx.st.journal, &without)
+        .await
+        .unwrap();
+    restarted.load(fx.pool()).await.unwrap();
+    assert!(!restarted.allows("placement", export));
+    assert!(!restarted.allows("placement", replace));
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn recording_permissions_survive_conflicting_owners() {
+    use singularr::api::state::prune_unconfigured;
+    use singularr::engines::{service::EngineSet, store};
+    use singularr::lifecycle::plex_runtime::Lease;
+    use sqlx::ConnectOptions;
+    use std::collections::BTreeMap;
+    let Some(db) = super::TestDb::new("recording_leases").await else {
+        return;
+    };
+    let url = db.pool.connect_options().to_url_lossy();
+    let env = BTreeMap::from([("DATABASE_URL", url.as_str())]);
+    let gone = super::Config::from(&env).unwrap();
+    let mut owner = gone.clone();
+    owner.placement_socket = Some("/tmp/recording-test.sock".into());
+    let mut collision = super::Config::from(&BTreeMap::from([
+        ("DATABASE_URL", url.as_str()),
+        ("PROWLARR_URL", "http://indexers:9696"),
+        ("PROWLARR_API_KEY", "test-indexers"),
+    ]))
+    .unwrap();
+    collision.integrations.first_mut().unwrap().id = "placement".to_owned();
+    collision.placement_socket = owner.placement_socket.clone();
+    let out = super::outbound(super::Recorded::new());
+    let mut active = Lease::acquire(&owner, 0).await.unwrap();
+    active
+        .start_requests(
+            &EngineSet::from_config(&owner, &out),
+            true,
+            &owner.request_rules,
+        )
+        .await
+        .unwrap();
+    let mut conn = db.pool.acquire().await.unwrap();
+    for action in ["place", "export-recording", "replace-recording"] {
+        store::save_access(&mut conn, "placement", action, "act", "user:owner")
+            .await
+            .unwrap();
+    }
+    drop(conn);
+    let journal = super::Journal::new();
+    for (config, compatible) in [(&owner, true), (&gone, false), (&collision, false)] {
+        let mut peer = Lease::acquire(config, 0).await.unwrap();
+        let joined = peer
+            .start_requests(
+                &EngineSet::from_config(config, &out),
+                true,
+                &config.request_rules,
+            )
+            .await;
+        if joined.is_ok() {
+            prune_unconfigured(&db.pool, &journal, config)
+                .await
+                .unwrap();
+        }
+        assert_eq!(store::saved_access(&db.pool).await.unwrap().len(), 3);
+        assert_eq!(joined.is_ok(), compatible);
+    }
+    drop(active);
+    let mut next = Lease::acquire(&gone, 0).await.unwrap();
+    next.start_requests(
+        &EngineSet::from_config(&gone, &out),
+        true,
+        &gone.request_rules,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        prune_unconfigured(&db.pool, &journal, &gone)
+            .await
+            .unwrap()
+            .access,
+        3
+    );
+    assert!(store::saved_access(&db.pool).await.unwrap().is_empty());
+    drop(next);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn recording_permissions_retire_without_a_download_client() {
+    use singularr::api::state::prune_unconfigured;
+    use singularr::engines::store;
+    let Some((fx, _top, _worker)) = with_worker("recording_retire").await else {
+        return;
+    };
+    let mut gone = fx.st.config.clone();
+    gone.integrations.clear();
+    gone.placement_socket = None;
+    let mut index = super::Config::from(&std::collections::BTreeMap::from([
+        ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
+        ("PROWLARR_URL", "http://indexers:9696"),
+        ("PROWLARR_API_KEY", "test-indexers"),
+    ]))
+    .unwrap();
+    index.integrations.first_mut().unwrap().id = "placement".to_owned();
+    for config in [&gone, &index] {
+        let mut conn = fx.pool().acquire().await.unwrap();
+        for action in ["export-recording", "replace-recording"] {
+            store::save_access(&mut conn, "placement", action, "act", "user:owner")
+                .await
+                .unwrap();
+        }
+        store::save_access(&mut conn, "other", "search", "act", "user:owner")
+            .await
+            .unwrap();
+        drop(conn);
+        let report = prune_unconfigured(fx.pool(), &fx.st.journal, config)
+            .await
+            .unwrap();
+        assert_eq!(report.access, 2);
+        let restored = deps_of(&fx.st).access;
+        restored.load(fx.pool()).await.unwrap();
+        assert!(!restored.allows("placement", "export-recording"));
+        assert!(!restored.allows("placement", "replace-recording"));
+        assert!(
+            store::saved_access(fx.pool())
+                .await
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| id == "other")
+        );
+    }
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn recording_permissions_follow_a_peer_in_settings() {
+    let Some((fx, top, _worker)) = with_worker("recording_peers").await else {
+        return;
+    };
+    let socket = socket_in(&top.0).display().to_string();
+    let app = routes::router(fx.st.clone());
+    let peer = routes::router(super::state_on(
+        fx.pool(),
+        super::Journal::new(),
+        &[("SINGULARR_PLACEMENT_SOCKET", socket.as_str())],
+        super::Recorded::new(),
+    ));
+    let path = "/api/v1/integrations/placement";
+    for (export, replace) in [("act", "read"), ("read", "act"), ("read", "read")] {
+        let patch =
+            json!({"actions":{"export-recording":export,"replace-recording":replace}}).to_string();
+        let (status, _, detail) = call(&app, "PATCH", path, OWNER, Some(&patch)).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        for url in ["/api/v1/integrations", path] {
+            let (status, _, panel) = call(&peer, "GET", url, OWNER, None).await;
+            assert_eq!(status, StatusCode::OK, "{panel}");
+            let worker = if url == path {
+                &panel
+            } else {
+                panel["integrations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|i| i["id"] == "placement")
+                    .unwrap()
+            };
+            for (key, expected) in [("export-recording", export), ("replace-recording", replace)] {
+                let row = worker["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["id"] == key)
+                    .unwrap();
+                assert_eq!(row["access"], expected, "{url} {key}");
+            }
+        }
+    }
     fx.db.drop_db().await;
 }
 
