@@ -13,23 +13,19 @@
 
 use super::pages::labels;
 use super::pages::model::Attention;
-use super::routes::ApiPath;
 use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use crate::core::http::Problem;
-use crate::core::model::Need;
+use crate::core::model::Area;
 use crate::core::outbox::{self, Act, Outbox};
-use crate::core::schema::ProblemDoc;
-use axum::extract::State;
+use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
-use chrono::{DateTime, Utc};
-use serde::Serialize;
+use chrono::Utc;
 use serde_json::Value;
-use utoipa::{OpenApi, ToSchema};
+pub use singularr_platform::api::acts::{ActList, ActSubject, ActView, GrabDownload, openapi};
+use singularr_platform::api::acts::{ActPolicy, Settlement};
 
 /// The header that names an act's key.
 pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
@@ -117,111 +113,6 @@ pub fn mismatch_problem(act: &Act) -> Problem {
     p.with_act(act.id)
 }
 
-/// What an act is about.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-pub struct ActSubject {
-    /// `title`.
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub id: String,
-}
-
-/// One act of the outbox.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ActView {
-    /// Current status of the unique client download identified by a confirmed grab.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub download: Option<GrabDownload>,
-    pub id: i64,
-    /// The integration it is sent to.
-    pub integration: String,
-    /// The kind of integration: `bridge`, `manager`, `worker`.
-    pub kind: String,
-    /// The action: `send`.
-    pub action: String,
-    /// `pending`, `sending`, `sent`, `unknown`, `confirmed`, `failed` or `cancelled`.
-    pub state: String,
-    /// Who asked: `user:<address>`, `key:<id>:<name>`, `rule:<id>`.
-    #[serde(serialize_with = "singularr_platform::auth::serialize_actor")]
-    pub actor: String,
-    pub subject: Option<ActSubject>,
-    /// What is sent, secrets left out.
-    #[schema(value_type = Object)]
-    pub request: serde_json::Value,
-    /// What the service answered. A read's finding is under `confirmed`.
-    #[schema(value_type = Option<Object>)]
-    pub result: Option<serde_json::Value>,
-    pub error: Option<String>,
-    /// Why it failed, in a word: `refused`, `access`, `by_hand`. A confirmed act the owner
-    /// marked done: `done_by_hand`.
-    pub error_class: Option<String>,
-    /// Its sends so far.
-    pub attempts: i32,
-    pub created_at: DateTime<Utc>,
-    /// When its last send went out.
-    pub sent_at: Option<DateTime<Utc>>,
-    /// When it was confirmed, failed or cancelled.
-    pub settled_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-pub struct GrabDownload {
-    pub client: String,
-    pub status: String,
-}
-
-/// The acts of one ask as they stand: a search from the wanted list makes one per manager.
-#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
-pub struct ActList {
-    pub acts: Vec<ActView>,
-}
-
-impl ActView {
-    pub fn of(a: &Act) -> ActView {
-        let mut request = a.request.clone();
-        if a.kind == "manager"
-            && a.action == "remove"
-            && let Some(fields) = request.as_object_mut()
-        {
-            fields.remove("instance");
-        }
-        ActView {
-            download: None,
-            id: a.id,
-            integration: a.integration.clone(),
-            kind: a.kind.clone(),
-            action: a.action.clone(),
-            state: a.state.clone(),
-            actor: a.actor.clone(),
-            subject: match (&a.subject_type, &a.subject_id) {
-                (Some(kind), Some(id)) => Some(ActSubject {
-                    kind: kind.clone(),
-                    id: id.clone(),
-                }),
-                _ => None,
-            },
-            request,
-            result: a.result.clone().map(|mut result| {
-                if let Some(by) = result.pointer_mut("/confirmed/by")
-                    && let Some(actor) = by.as_str()
-                {
-                    *by = serde_json::Value::String(
-                        singularr_platform::auth::response_actor(actor).to_string(),
-                    );
-                }
-                result
-            }),
-            error: a.error.clone(),
-            error_class: a.error_class.clone(),
-            attempts: a.attempts,
-            created_at: a.created_at,
-            sent_at: a.sent_at,
-            settled_at: a.settled_at,
-        }
-    }
-}
-
 /// The acts that need the owner's look, as items of the attention list. An unconfirmed act is
 /// `warn`: its item names the act for the control that marks it not sent. A send a person asked
 /// for that failed after its dialog closed is `bad` for seven days: it failed after the route's
@@ -298,12 +189,6 @@ fn item(outbox: &Outbox, act: &Act, integration: &str) -> Attention {
     }
 }
 
-async fn found(state: &AppState, id: i64) -> AppResult<Act> {
-    outbox::act(&state.pool, id)
-        .await?
-        .ok_or_else(|| AppError::not_found(format!("There is no act {id}.")))
-}
-
 /// The owner restriction follows a trial through the worker's outbox too.
 async fn trial_access(state: &AppState, caller: &Caller, act: &Act) -> AppResult<()> {
     if act.subject_type.as_deref() == Some("recording_run") {
@@ -334,25 +219,9 @@ async fn trial_access(state: &AppState, caller: &Caller, act: &Act) -> AppResult
     Ok(())
 }
 
-/// An act a caller may settle: the owner's, or a key's whose grants cover its area, integration
-/// and action.
-async fn settled_by(state: &AppState, caller: &Caller, id: i64) -> AppResult<Act> {
-    let act = found(state, id).await?;
-    trial_access(state, caller, &act).await?;
-    if act.kind == crate::requests::connected::KIND {
-        caller.owner_only("Managing a viewer request")?;
-    }
-    if crate::acquire::acts::is_episode_import(&act) {
-        caller.owner_only("Managing an episode request's import")?;
-    }
-    let area = super::gates::area_of_act(&act.kind, &act.action);
-    caller.may(Need::act(area, &act.integration, &act.action))?;
-    Ok(act)
-}
-
 /// A hand-back can release the controller's recovery copy. Only the manager's observed
 /// file can settle this attempt, including when a delivery acknowledgement was lost.
-fn controller_import_evidence(act: &Act) -> Option<Response> {
+fn controller_import_evidence(act: &Act) -> Option<Problem> {
     if act.kind == crate::processing::handback::KIND
         && act.action == crate::engines::arr::IMPORT_FILE
         && act.request["run"].is_string()
@@ -363,218 +232,100 @@ fn controller_import_evidence(act: &Act) -> Option<Response> {
             "File verification required",
         );
         problem.detail = Some("Open the processing run to check the manager's file. The recovery copy is retained while the outcome is unknown.".into());
-        Some(problem.with_act(act.id).into_response())
+        Some(problem.with_act(act.id))
     } else {
         None
     }
 }
 
-/// An act that is not in the state a hand on it needs.
-fn not_now(act: &Act, title: &str) -> Response {
-    let mut p = Problem::new(StatusCode::CONFLICT, "singularr.conflict", title);
-    p.detail = Some(format!("Act {} is {}.", act.id, act.state));
-    p.with_act(act.id).into_response()
-}
+#[async_trait::async_trait]
+impl ActPolicy for AppState {
+    fn outbox(&self) -> Outbox {
+        AppState::outbox(self)
+    }
 
-/// One act as it stands: what was asked, of which integration, its state, what the service
-/// answered and what a read found.
-#[utoipa::path(get, path = "/api/v1/acts/{id}", tag = "acts",
-    params(("id" = i64, Path, description = "The act's id")),
-    responses((status = 200, body = ActView), (status = 403, body = ProblemDoc),
-        (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn acts_one(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiPath(id): ApiPath<i64>,
-) -> AppResult<Json<ActView>> {
-    let act = found(&state, id).await?;
-    trial_access(&state, &caller, &act).await?;
-    if act.kind == crate::requests::connected::KIND {
-        caller.owner_only("Reading a viewer request")?;
-    }
-    if crate::acquire::acts::is_episode_import(&act) {
-        caller.owner_only("Reading an episode request's import")?;
-    }
-    caller.may(Need::read(super::gates::area_of_act(
-        &act.kind,
-        &act.action,
-    )))?;
-    let mut view = ActView::of(&act);
-    if act.kind == "manager"
-        && act.action == "grab"
-        && act.state == "confirmed"
-        && let Some(hash) = act
-            .result
-            .as_ref()
-            .and_then(|r| r.pointer("/confirmed/verified_download"))
-            .and_then(|v| v.as_str())
-        && let Some(title) = act.request.pointer("/title/id").and_then(|v| v.as_i64())
-    {
-        let rows = sqlx::query_as::<_, (String, Option<String>)>(
-            "SELECT client, status FROM downloads WHERE hash = upper($1) AND owner = $2 AND title_id = $3 AND absent_since IS NULL LIMIT 2"
-        ).bind(hash).bind(&act.integration).bind(title).fetch_all(&state.pool).await?;
-        if let [(client, Some(status))] = rows.as_slice() {
-            view.download = Some(GrabDownload {
-                client: client.clone(),
-                status: status.clone(),
-            });
+    async fn check_subject(&self, caller: &Caller, act: &Act, change: bool) -> AppResult<Area> {
+        trial_access(self, caller, act).await?;
+        if act.kind == crate::requests::connected::KIND {
+            caller.owner_only(if change {
+                "Managing a viewer request"
+            } else {
+                "Reading a viewer request"
+            })?;
         }
-    }
-    // A native grab: the download its client lists under the id a read or the answer named.
-    if act.kind == crate::acquire::grabs::KIND
-        && act.action == crate::acquire::grabs::GRAB
-        && let Some(grab) = crate::acquire::grabs::store::one(&state.pool, act.id).await?
-        && let Some(hash) = grab.download_id
-    {
-        let rows = sqlx::query_as::<_, (String, Option<String>)>(
-            "SELECT client, status FROM downloads WHERE hash = $1 AND client = $2 AND absent_since IS NULL LIMIT 2",
-        )
-        .bind(&hash)
-        .bind(&act.integration)
-        .fetch_all(&state.pool)
-        .await?;
-        if let [(client, Some(status))] = rows.as_slice() {
-            view.download = Some(GrabDownload {
-                client: client.clone(),
-                status: status.clone(),
-            });
+        if crate::acquire::acts::is_episode_import(act) {
+            caller.owner_only(if change {
+                "Managing an episode request's import"
+            } else {
+                "Reading an episode request's import"
+            })?;
         }
+        Ok(super::gates::area_of_act(&act.kind, &act.action))
     }
-    Ok(Json(view))
-}
 
-/// Cancel a pending act before a worker takes it. Nothing is sent.
-#[utoipa::path(post, path = "/api/v1/acts/{id}/cancel", tag = "acts",
-    params(("id" = i64, Path, description = "The act's id")),
-    responses((status = 200, body = ActView), (status = 403, body = ProblemDoc),
-        (status = 404, body = ProblemDoc),
-        (status = 409, description = "`singularr.conflict`: the act is no longer pending", body = ProblemDoc),
-        (status = 401, body = ProblemDoc)))]
-async fn acts_cancel(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiPath(id): ApiPath<i64>,
-) -> AppResult<Response> {
-    let act = settled_by(&state, &caller, id).await?;
-    if act.request["phase"] == "rescan"
-        && let Some(problem) = controller_import_evidence(&act)
-    {
-        return Ok(problem);
+    fn check_settlement(
+        &self,
+        caller: &Caller,
+        act: &Act,
+        change: Settlement,
+    ) -> AppResult<Option<Problem>> {
+        if (change != Settlement::Cancel || act.request["phase"] == "rescan")
+            && let Some(problem) = controller_import_evidence(act)
+        {
+            return Ok(Some(problem));
+        }
+        if change != Settlement::Done {
+            return Ok(None);
+        }
+        if crate::acquire::acts::is_episode_import(act) {
+            let mut problem = Problem::new(
+                StatusCode::CONFLICT,
+                "singularr.conflict",
+                "Native evidence required",
+            );
+            problem.detail = Some("Use the episode request to verify it in Plex. A manual confirmation cannot certify this import.".into());
+            return Ok(Some(problem.with_act(act.id)));
+        }
+        // Confirmation can release further acts under the original principal.
+        if act.actor != caller.actor()
+            && (act.kind == crate::processing::controller_acts::KIND
+                || (act.kind == crate::processing::handback::KIND
+                    && act.action == crate::engines::arr::IMPORT_FILE))
+        {
+            caller.owner_only("Confirming another caller's processing workflow")?;
+        }
+        Ok(None)
     }
-    match state.outbox().cancel(id, &caller.actor()).await? {
-        Some(cancelled) => Ok(Json(ActView::of(&cancelled)).into_response()),
-        None => Ok(not_now(&act, "Not pending")),
-    }
-}
 
-/// Settle an unknown act as done: the owner's word that the service took it. It is confirmed by
-/// hand (class `done_by_hand`) and its key is free. What a confirmation records is recorded: a
-/// rule's claim is sent, a grab is journaled.
-#[utoipa::path(post, path = "/api/v1/acts/{id}/done", tag = "acts",
-    params(("id" = i64, Path, description = "The act's id")),
-    responses((status = 200, body = ActView), (status = 403, body = ProblemDoc),
-        (status = 404, body = ProblemDoc),
-        (status = 409, description = "`singularr.conflict`: the act is still sending, was sent or is settled", body = ProblemDoc),
-        (status = 401, body = ProblemDoc)))]
-async fn acts_done(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiPath(id): ApiPath<i64>,
-) -> AppResult<Response> {
-    let act = settled_by(&state, &caller, id).await?;
-    if let Some(problem) = controller_import_evidence(&act) {
-        return Ok(problem);
-    }
-    if crate::acquire::acts::is_episode_import(&act) {
-        let mut problem = Problem::new(
-            StatusCode::CONFLICT,
-            "singularr.conflict",
-            "Native evidence required",
-        );
-        problem.detail = Some("Use the episode request to verify it in Plex. A manual confirmation cannot certify this import.".into());
-        return Ok(problem.with_act(id).into_response());
-    }
-    // A manual success can release additional acts under the original principal.
-    // Another principal can vouch for an external workflow only as its owner.
-    if act.actor != caller.actor()
-        && (act.kind == crate::processing::controller_acts::KIND
-            || (act.kind == crate::processing::handback::KIND
-                && act.action == crate::engines::arr::IMPORT_FILE))
-    {
-        caller.owner_only("Confirming another caller's processing workflow")?;
-    }
-    match state.outbox().done_by_hand(id, &caller.actor()).await? {
-        Some(settled) => Ok(Json(ActView::of(&settled)).into_response()),
-        None => refused_by_hand(&state, id, act).await,
+    async fn download(&self, act: &Act) -> AppResult<Option<GrabDownload>> {
+        use crate::lifecycle::store;
+        let status = if act.kind == "manager"
+            && act.action == "grab"
+            && act.state == "confirmed"
+            && let Some(hash) = act
+                .result
+                .as_ref()
+                .and_then(|r| r.pointer("/confirmed/verified_download"))
+                .and_then(|v| v.as_str())
+            && let Some(title) = act.request.pointer("/title/id").and_then(|v| v.as_i64())
+        {
+            store::manager_grab_status(&self.pool, hash, &act.integration, title).await?
+        } else if act.kind == crate::acquire::grabs::KIND
+            && act.action == crate::acquire::grabs::GRAB
+            && let Some(grab) = crate::acquire::grabs::store::one(&self.pool, act.id).await?
+            && let Some(hash) = grab.download_id
+        {
+            store::native_grab_status(&self.pool, &hash, &act.integration).await?
+        } else {
+            None
+        };
+        Ok(status.map(|(client, status)| GrabDownload { client, status }))
     }
 }
 
-/// Why a hand on an unknown act did not settle it: a read of it is queued or running and its
-/// delivery waits for it, or it is not unknown.
-async fn refused_by_hand(state: &AppState, id: i64, act: Act) -> AppResult<Response> {
-    let now = found(state, id).await.unwrap_or(act);
-    if now.state == outbox::UNKNOWN && outbox::checking(&state.pool, id).await? {
-        let mut p = Problem::new(StatusCode::CONFLICT, "singularr.conflict", "Still checking");
-        p.detail = Some(format!(
-            "Act {id} has a read on its way. Try again once it settles."
-        ));
-        return Ok(p.with_act(id).into_response());
-    }
-    Ok(not_now(&now, unsettled_title(&now)))
-}
-
-/// Why a hand on an act is refused: it is not unknown.
-fn unsettled_title(act: &Act) -> &'static str {
-    match act.state.as_str() {
-        outbox::PENDING | outbox::SENDING => "Still sending",
-        outbox::SENT | outbox::CONFIRMED => "Already sent",
-        _ => "Already settled",
-    }
-}
-
-/// Settle an unknown act as not sent: the owner's word that the service did not take it. It
-/// fails. Its file is free for the rules and for a new send.
-#[utoipa::path(post, path = "/api/v1/acts/{id}/not-sent", tag = "acts",
-    params(("id" = i64, Path, description = "The act's id")),
-    responses((status = 200, body = ActView), (status = 403, body = ProblemDoc),
-        (status = 404, body = ProblemDoc),
-        (status = 409, description = "`singularr.conflict`: the act is still sending, was sent or is settled", body = ProblemDoc),
-        (status = 401, body = ProblemDoc)))]
-async fn acts_not_sent(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiPath(id): ApiPath<i64>,
-) -> AppResult<Response> {
-    let act = settled_by(&state, &caller, id).await?;
-    if let Some(problem) = controller_import_evidence(&act) {
-        return Ok(problem);
-    }
-    match state.outbox().not_sent(id, &caller.actor()).await? {
-        Some(settled) => Ok(Json(ActView::of(&settled)).into_response()),
-        // The act as it stands now: it may have moved since it was read.
-        None => refused_by_hand(&state, id, act).await,
-    }
-}
-
-/// The acts routes, relative to `/api/v1`.
+/// The host mounts the platform's outbox operations under its read and grant checks.
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/acts/{id}", get(acts_one))
-        .route("/acts/{id}/cancel", post(acts_cancel))
-        .route("/acts/{id}/not-sent", post(acts_not_sent))
-        .route("/acts/{id}/done", post(acts_done))
-}
-
-#[derive(OpenApi)]
-#[openapi(
-    paths(acts_one, acts_cancel, acts_not_sent, acts_done),
-    tags((name = "acts", description = "What Singularr asked a service to do: each act as it was sent and settled"))
-)]
-struct ActsDoc;
-
-/// The acts routes' part of the OpenAPI document.
-pub fn openapi() -> utoipa::openapi::OpenApi {
-    ActsDoc::openapi()
+    singularr_platform::api::acts::router()
 }
 
 #[cfg(test)]

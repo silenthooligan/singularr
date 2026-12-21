@@ -48,6 +48,49 @@ pub async fn all(pool: &PgPool) -> Result<Vec<Download>, sqlx::Error> {
     qb.build_query_as::<Download>().fetch_all(pool).await
 }
 
+/// A confirmed manager grab identifies the current download by owner, title and hash.
+pub async fn manager_grab_status(
+    pool: &PgPool,
+    hash: &str,
+    manager: &str,
+    title: i64,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    let rows = sqlx::query_as(
+        "SELECT client, status FROM downloads WHERE hash = upper($1) AND owner = $2
+         AND title_id = $3 AND absent_since IS NULL LIMIT 2",
+    )
+    .bind(hash)
+    .bind(manager)
+    .bind(title)
+    .fetch_all(pool)
+    .await?;
+    Ok(unique_status(rows))
+}
+
+/// A native grab names the client and its exact download identifier.
+pub async fn native_grab_status(
+    pool: &PgPool,
+    hash: &str,
+    client: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    let rows = sqlx::query_as(
+        "SELECT client, status FROM downloads WHERE hash = $1 AND client = $2
+         AND absent_since IS NULL LIMIT 2",
+    )
+    .bind(hash)
+    .bind(client)
+    .fetch_all(pool)
+    .await?;
+    Ok(unique_status(rows))
+}
+
+fn unique_status(rows: Vec<(String, Option<String>)>) -> Option<(String, String)> {
+    let [(client, Some(status))] = rows.as_slice() else {
+        return None;
+    };
+    Some((client.clone(), status.clone()))
+}
+
 /// Current downloads for the visible queue rows. The stored hash is normalized at ingestion.
 pub async fn current_by_hash(
     pool: &PgPool,

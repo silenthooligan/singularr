@@ -1695,3 +1695,23 @@ async fn delegated_replacement_rechecks_the_removal_grant_in_storage() {
     }
     t.drop_db().await;
 }
+
+/// A mounted outbox router cannot read or settle an act until a caller was identified.
+#[tokio::test]
+async fn outbox_handlers_reject_anonymous_calls_before_reading_an_act() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(200))
+        .connect_lazy("postgres://x@127.0.0.1:1/x")
+        .unwrap();
+    let app = singularr::api::acts::router().with_state(state(&pool, Journal::new()));
+    for (method, path) in [
+        ("GET", "/acts/1"),
+        ("POST", "/acts/1/cancel"),
+        ("POST", "/acts/1/done"),
+        ("POST", "/acts/1/not-sent"),
+    ] {
+        let (status, _, problem) = call(&app, method, path, &[], None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(problem["code"], "singularr.unauthorized", "{method} {path}");
+    }
+}

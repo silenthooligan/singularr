@@ -1,9 +1,10 @@
 //! The platform's routes under `/api/v1`: the health of the program, who is calling, the journal
-//! (its history and its live stream) and the API keys with their grants.
+//! (its history and its live stream), API keys, settings, jobs and acts.
 //!
-//! - [`public`] holds `/health`: it needs no sign-in. [`router`] holds the rest. It applies no
-//!   guard itself: the app layers [`require_read`] over it. Every handler of it takes the caller
-//!   ([`Caller`]): a router merged without the check answers 401 to everyone. The app merges both
+//! - [`public`] holds `/health`: it needs no sign-in. [`router`] serves identity, events and keys.
+//!   The app also merges [`administration`] and [`acts`]. Each protected router applies no
+//!   outer guard itself. The app layers [`require_read`] over it. Every handler of it takes the caller
+//!   ([`Caller`]). Without a caller the protected handlers answer 401. The app merges both
 //!   into its router and [`openapi`] into its document.
 //! - Their state is [`PlatformState`]: the pool, the journal, the owners and the [`Report`] the
 //!   health route shows. The app's state gives it (`FromRef`).
@@ -12,6 +13,7 @@
 //!   every write carries its CSRF token. The sign-in's own routes are in [`signin`]. The keys' routes are the owner's alone: a key never makes, widens or revokes a key
 //!   ([`Caller::owner_only`]).
 
+pub mod acts;
 pub mod administration;
 pub mod signin;
 
