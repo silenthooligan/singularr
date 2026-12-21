@@ -137,6 +137,12 @@ const MOVIE_PROFILE: &[Column] = &[
     column("root", "Root folder", Cell::Path),
 ];
 
+const MOVIE_APPROVAL: &[Column] = &[
+    column("manager", "Radarr ID", Cell::Text),
+    column("profile", "Quality profile", Cell::Text),
+    column("root", "Root folder", Cell::Path),
+];
+
 const MOVIE_TAG: &[Column] = &[
     column("group", "Release group", Cell::Text),
     column("tag", "Tag", Cell::Text),
@@ -399,7 +405,7 @@ pub static SECTIONS: &[Section] = &[
             Group {
                 id: "movieImports",
                 label: "Movie import checks",
-                help: "Preview new Radarr imports in Journal. No movies or tags change",
+                help: "Preview Radarr imports and 4K approvals without changing movies or tags",
                 fields: &[
                     Field::new(
                         imports::RUNTIME,
@@ -438,6 +444,14 @@ pub static SECTIONS: &[Section] = &[
                         "Profile folders",
                         Kind::Rows { columns: MOVIE_PROFILE, max: 64 },
                         "Preview folder changes for these profiles only",
+                    )
+                    .by_default(Fallback::List(&[]))
+                    .saves(),
+                    Field::new(
+                        imports::APPROVAL,
+                        "4K movie approvals",
+                        Kind::Rows { columns: MOVIE_APPROVAL, max: 1 },
+                        "Preview profile, folder and search changes. Remove the row to disable",
                     )
                     .by_default(Fallback::List(&[]))
                     .saves(),

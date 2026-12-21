@@ -17,7 +17,57 @@ pub const PERCENT: &str = "integrations.movieImports.shortPercent";
 pub const PROFILES: &str = "integrations.movieImports.profiles";
 pub const GROUPS: &str = "integrations.movieImports.groups";
 pub const EDITIONS: &str = "integrations.movieImports.editions";
-pub const FIELDS: [&str; 6] = [RUNTIME, MINIMUM, PERCENT, PROFILES, GROUPS, EDITIONS];
+pub const APPROVAL: &str = "integrations.movieImports.approval4k";
+pub const FIELDS: [&str; 7] = [
+    RUNTIME, MINIMUM, PERCENT, PROFILES, GROUPS, EDITIONS, APPROVAL,
+];
+
+/// One explicit destination, independent of rules for already imported files.
+/// The manager's path is a comparison value only. Never open it on this host.
+pub(crate) struct ApprovalTarget {
+    pub manager: String,
+    pub library: String,
+    pub profile: String,
+    pub root: String,
+}
+
+pub(crate) fn approval_target(
+    config: &crate::core::config::Config,
+    value: &Value,
+) -> Result<Option<ApprovalTarget>, String> {
+    use super::manager_rules::{folder_path, name};
+    use crate::core::config::ArrKind;
+    let rows = value.as_array().ok_or("List of rows expected")?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let [row] = rows.as_slice() else {
+        return Err("Choose one destination for 4K movies".into());
+    };
+    let manager = config
+        .arrs
+        .iter()
+        .find(|m| {
+            m.kind == ArrKind::Radarr
+                && m.configured()
+                && Some(m.id.as_str()) == row["manager"].as_str()
+        })
+        .ok_or("Row 1: Enter the ID of a configured Radarr integration")?;
+    let profile = row["profile"]
+        .as_str()
+        .filter(|p| name(p))
+        .ok_or("Row 1: Enter the quality profile name")?;
+    let root = row["root"]
+        .as_str()
+        .and_then(folder_path)
+        .ok_or("Row 1: Choose an absolute folder below /")?;
+    Ok(Some(ApprovalTarget {
+        manager: manager.id.clone(),
+        library: manager.library.clone(),
+        profile: profile.into(),
+        root: root.into(),
+    }))
+}
 
 fn mappings(settings: &mut Settings, key: &str, value: &Value) -> Result<(), String> {
     let rows = value.as_array().ok_or("List of rows expected")?;

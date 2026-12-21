@@ -1098,6 +1098,8 @@ pub struct SiteRequest {
     pub requested_by: String,
     /// Seerr's id of the requesting account.
     pub requested_by_id: Option<i64>,
+    /// False when only an update time was available for ordinary sync.
+    pub creation_reported: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: Option<DateTime<Utc>>,
     /// Seasons asked for, sorted. Empty for a movie.

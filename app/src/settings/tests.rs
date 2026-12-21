@@ -954,6 +954,42 @@ async fn only_the_owner_can_preview_movie_imports_and_a_bad_mapping_names_its_ro
         assert!(check(key, json!(bad)).is_err());
     }
     let bad_path = json!([{"profile":"Standard", "root":"/films/../shows"}]);
+    let key = imports::APPROVAL;
+    let configured = settings(&[
+        ("RADARR_URL", "http://movies.example.test"),
+        ("RADARR_API_KEY", "test-key"),
+    ]);
+    let target = json!([{"manager":"radarr","profile":"Cinema","root":"/films/uhd/"}]);
+    assert!(
+        imports::approval_target(s.config(), &s.value(key))
+            .unwrap()
+            .is_none()
+    );
+    assert!(s.config().refuse(key, &target).await.is_some());
+    let clean = check(key, target.clone()).unwrap();
+    assert!(configured.config().refuse(key, &clean).await.is_none());
+    save(&configured, INSTANCE, key, clean);
+    assert!(imports::configured(&configured).is_none());
+    let plan = imports::approval_target(configured.config(), &configured.value(key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.root, "/films/uhd");
+    assert!(check(key, json!([target[0], target[0]])).is_err());
+    for (field, value) in [
+        ("manager", "sonarr"),
+        ("root", "/films/../other"),
+        ("profile", " "),
+    ] {
+        let mut bad = target.clone();
+        bad[0][field] = json!(value);
+        assert!(configured.config().refuse(key, &bad).await.is_some());
+    }
+    save(&configured, INSTANCE, key, json!([]));
+    assert!(
+        imports::approval_target(configured.config(), &configured.value(key))
+            .unwrap()
+            .is_none()
+    );
     assert!(
         check(imports::PROFILES, bad_path)
             .unwrap_err()

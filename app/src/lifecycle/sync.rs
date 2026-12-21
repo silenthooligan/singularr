@@ -32,7 +32,7 @@ use crate::engines::{
 };
 use crate::requests::discover;
 use crate::requests::rules::Rules;
-use crate::requests::sync::{PassConfig, discover_pass, requests_pass, users_pass};
+use crate::requests::sync::{PassConfig, discover_pass, requests_pass_with_settings, users_pass};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, StreamExt};
@@ -956,7 +956,7 @@ impl Handler for ServerJob {
     }
 }
 
-/// `requests.pass`: one read of a Seerr site's requests ([`requests_pass`]). Its writes go
+/// `requests.pass`: one read of a Seerr site's requests ([`requests_pass_with_settings`]). Its writes go
 /// through a journal fenced by the run's lease. Its line names what it could not read and the
 /// removals it holds.
 pub struct RequestsJob(pub Arc<SyncJobs>);
@@ -969,7 +969,14 @@ impl Handler for RequestsJob {
         let id = site.id().to_string();
         let journal = sync.deps.journal.fenced(Arc::new(cx.lease.clone()));
         let started = Instant::now();
-        let outcome = requests_pass(&sync.deps.pool, &journal, &site, PassConfig::default()).await;
+        let outcome = requests_pass_with_settings(
+            &sync.deps.pool,
+            &journal,
+            &site,
+            PassConfig::default(),
+            Some(&sync.deps.settings),
+        )
+        .await;
         let line = outcome.as_ref().ok().map(|(ok, report)| report.line(ok));
         let run = Run {
             cx: &cx,

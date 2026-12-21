@@ -195,12 +195,12 @@ pub struct Rules {
     targets: BTreeMap<String, BTreeSet<(Fact, String)>>,
 }
 
-fn name(text: &str) -> bool {
+pub(crate) fn name(text: &str) -> bool {
     !text.is_empty() && text.trim() == text && !text.chars().any(char::is_control)
 }
 
 // These are manager paths, not paths to open on the Singularr server.
-fn folder_path(path: &str) -> Option<&str> {
+pub(crate) fn folder_path(path: &str) -> Option<&str> {
     let path = path.strip_suffix('/').unwrap_or(path);
     let rest = path.strip_prefix('/')?;
     if rest.split('/').any(|p| {

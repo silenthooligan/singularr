@@ -277,6 +277,18 @@ impl<C: Described> Settings<C> {
         self.refresh_scopes(pool, None).await
     }
 
+    /// Background workers also need changes saved on other replicas. Refresh
+    /// instance values under the save lock without loading per-user settings.
+    pub async fn fresh_instance_value(
+        &self,
+        pool: &PgPool,
+        key: &str,
+    ) -> Result<Value, sqlx::Error> {
+        self.refresh_scopes(pool, Some(&[INSTANCE.to_string()]))
+            .await?;
+        Ok(self.value(key))
+    }
+
     /// A live API read observes commits from other servers and then resolves the caller's
     /// effective values with the usual environment, file and integration precedence.
     pub async fn fresh_view(

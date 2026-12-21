@@ -96,6 +96,20 @@
     }
   });
   MQ.moviePreview = e => {
+    const approval = e.body?.approval4k;
+    if (approval?.mode === 'shadow' && e.body?.kind === 'movie' && e.body.is_4k === true &&
+      ['request.created', 'request.approved'].includes(e.kind) && matchMedia('(min-width: 721px)').matches) {
+      const proposal = approval.outcome === 'preview' && approval.search === true
+        && typeof approval.changeProfile === 'boolean' && typeof approval.moveFolder === 'boolean';
+      const result = proposal
+        ? MQ.join([approval.changeProfile ? 'Would change the profile' : 'Profile already matches',
+          approval.moveFolder ? 'Would move to the configured folder' : 'Folder already matches',
+          'Would then search'], ' · ')
+        : approval.outcome === 'missing' ? 'Movie missing from this manager. No change proposed'
+          : approval.outcome === 'ambiguous' ? 'Multiple matching movies. No change proposed'
+            : 'Incomplete movie details. No change proposed';
+      return html`<dl class="mq-import-preview"><dt>4K approval</dt><dd>${approval.manager} · ${approval.profile}<br>${result}. No changes sent.</dd></dl>`;
+    }
     const p = e.body?.movieImport;
     if (p?.mode !== 'shadow' || !['file.added', 'file.upgraded', 'file.replaced'].includes(e.kind)
       || !matchMedia('(min-width: 721px)').matches) return null;

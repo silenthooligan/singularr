@@ -55,6 +55,7 @@ impl Described for Config {
             "general.managementPath" => (value.as_str() == Some("connected")
                 && !self.integrations.iter().any(|i| i.configured_manager()))
             .then(|| "Needs a configured Radarr or Sonarr".to_string()),
+            imports::APPROVAL => imports::approval_target(self, value).err(),
             imports::PROFILES | imports::GROUPS | imports::EDITIONS => imports::refuse(key, value),
             setup::ROOTS => {
                 let own = setup::own_folders(self);

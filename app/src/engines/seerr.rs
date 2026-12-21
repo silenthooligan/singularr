@@ -386,6 +386,7 @@ fn site_request(raw: RawRequest) -> Option<SiteRequest> {
         tvdb_id: media.and_then(|m| m.tvdb_id).filter(|n| *n > 0),
         requested_by: display_name(&user),
         requested_by_id: user.id,
+        creation_reported: raw.created_at.is_some(),
         created_at,
         updated_at: raw.updated_at,
         seasons: if kind == TitleKind::Show {

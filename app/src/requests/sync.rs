@@ -104,6 +104,8 @@ pub struct Listing {
     pub unreadable_ids: Vec<i64>,
     /// When the read began, before its first page: a request made later may be missing from it.
     pub began: DateTime<Utc>,
+    /// An update time alone or a repeated id cannot establish a new approval.
+    pub uncertain_approvals: HashSet<i64>,
 }
 
 impl Listing {
@@ -304,17 +306,35 @@ async fn read_requests(
     }
     // A request listed twice (a new one pushed the list down while it was read) counts once.
     let mut seen = HashSet::new();
-    listed.retain(|r: &SiteRequest| seen.insert(r.seerr_id));
+    listed.retain(|r: &SiteRequest| {
+        let first = seen.insert(r.seerr_id);
+        if !first || !r.creation_reported {
+            listing.uncertain_approvals.insert(r.seerr_id);
+        }
+        first
+    });
     listing.complete = whole && totals_agree(&totals, listed.len() + listing.unreadable);
     Ok((listed, listing))
 }
 
-/// One pass over one site.
+mod uhd;
+
+/// One pass over one site without optional approval previews.
 pub async fn requests_pass(
     pool: &PgPool,
     journal: &Journal,
     site: &Arc<dyn RequestSite>,
     config: PassConfig,
+) -> Result<(PassOk, RequestReport), String> {
+    requests_pass_with_settings(pool, journal, site, config, None).await
+}
+
+pub(crate) async fn requests_pass_with_settings(
+    pool: &PgPool,
+    journal: &Journal,
+    site: &Arc<dyn RequestSite>,
+    config: PassConfig,
+    settings: Option<&crate::settings::Settings>,
 ) -> Result<(PassOk, RequestReport), String> {
     let started = Instant::now();
     let info = site.status().await.map_err(|e| e.to_string())?;
@@ -347,14 +367,33 @@ pub async fn requests_pass(
         .map(|r| facts(site.site(), r, &links))
         .collect();
 
-    let mut report = apply(
+    use crate::catalog::movie_imports::{APPROVAL, approval_target};
+    let target = if let Some(s) = settings
+        && listing.complete
+        && listing.unreadable == 0
+        && incoming
+            .iter()
+            .any(|r| r.is_4k && r.kind == "movie" && r.request_status == "approved")
+    {
+        let saved = s
+            .fresh_instance_value(pool, APPROVAL)
+            .await
+            .map_err(|e| e.to_string())?;
+        approval_target(s.config(), &saved).ok().flatten()
+    } else {
+        None
+    };
+    let mut report = apply_observed(
         pool,
         journal,
         site.id(),
         site.site(),
         &incoming,
         &listing,
-        &titles,
+        Observed {
+            titles: &titles,
+            target: target.as_ref(),
+        },
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -440,6 +479,36 @@ pub async fn apply(
     listing: &Listing,
     titles: &HashMap<(String, i64), String>,
 ) -> Result<RequestReport, sqlx::Error> {
+    apply_observed(
+        pool,
+        journal,
+        engine,
+        site,
+        incoming,
+        listing,
+        Observed {
+            titles,
+            target: None,
+        },
+    )
+    .await
+}
+
+struct Observed<'a> {
+    titles: &'a HashMap<(String, i64), String>,
+    target: Option<&'a crate::catalog::movie_imports::ApprovalTarget>,
+}
+
+async fn apply_observed(
+    pool: &PgPool,
+    journal: &Journal,
+    engine: &str,
+    site: &str,
+    incoming: &[RequestFacts],
+    listing: &Listing,
+    observed: Observed<'_>,
+) -> Result<RequestReport, sqlx::Error> {
+    let Observed { titles, target } = observed;
     let actor = format!("sync:{engine}");
     let title_of = |f: &RequestFacts| {
         f.tmdb_id
@@ -463,7 +532,23 @@ pub async fn apply(
         ..RequestReport::default()
     };
     let mut events = Vec::new();
-    for change in diff(&stored, incoming, false) {
+    let changes = diff(&stored, incoming, false);
+    let mut approvals = match target {
+        Some(target) if listing.complete && listing.unreadable == 0 && last_read.is_some() => {
+            uhd::previews(
+                tx.conn(),
+                target,
+                &changes,
+                incoming,
+                &stored,
+                &listing.uncertain_approvals,
+                first_read,
+            )
+            .await?
+        }
+        _ => HashMap::new(),
+    };
+    for change in changes {
         match change {
             Change::Add(i) => {
                 let f = &incoming[i];
@@ -475,6 +560,9 @@ pub async fn apply(
                 let mut b = body(f, title_of(f));
                 if first_read(f) {
                     b["first_read"] = json!(true);
+                }
+                if let Some(preview) = approvals.remove(&i) {
+                    b["approval4k"] = preview;
                 }
                 events.push(event("request_added", "request", id, &actor, b));
             }
@@ -488,6 +576,9 @@ pub async fn apply(
                 let mut b = body(f, title_of(f));
                 b["from"] = json!(from);
                 b["to"] = json!(f.status);
+                if let Some(preview) = approvals.remove(&new) {
+                    b["approval4k"] = preview;
+                }
                 // Approved and made available between two reads: the approval is journaled,
                 // then the availability, each told once.
                 if from == "pending" && f.status == "available" {

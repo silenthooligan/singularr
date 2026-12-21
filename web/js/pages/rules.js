@@ -145,18 +145,18 @@
       /* ============================================================ More */
       function importHistory(previews) {
         if (!previews.length) return '';
-        const checks = [['Length', 'runtime'], ['Folder', 'folder'], ['Tags', 'tags']];
+        const checks = [['Length', 'runtime'], ['Folder', 'folder'], ['Tags', 'tags'], ['4K approvals', 'approval4k']];
         const dated = previews.map(([event]) => event)
           .filter(e => typeof e.at === 'string' && Number.isFinite(Date.parse(e.at)))
           .sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || b.seq - a.seq);
         const when = e => html`<a href="${MQ.to('journal', null, { ev: e.id })}"><time datetime="${e.at}">${MQ.fmt.datetime(e.at)}</time></a>`;
         return html`<details class="mq-import-history">
           <summary>When did each check run?</summary>
-          <p>Only dated previews in these file changes count. They can span different settings and libraries. They cannot confirm a continuous week of checks.</p>
+          <p>Only dated previews in these events count. They can span different settings and libraries. They cannot confirm a continuous week of checks.</p>
           <table aria-label="Recorded movie import checks">
             <thead><tr><th scope="col">Check</th><th scope="col">Previews</th><th scope="col">Oldest</th><th scope="col">Newest</th></tr></thead>
             <tbody>${checks.map(([label, key]) => {
-              const items = dated.filter(e => e.body.movieImport[key]);
+              const items = dated.filter(e => key === 'approval4k' ? e.body.approval4k : e.body.movieImport?.[key]);
               return html`<tr><th scope="row">${label}</th><td>${items.length}</td>
                 ${items.length > 1 ? html`<td>${when(items.at(-1))}</td><td>${when(items[0])}</td>` :
                   html`<td colspan="2">${items.length ? when(items[0]) : 'No dated previews'}</td>`}</tr>`;
@@ -171,20 +171,37 @@
         const body = $('[data-import-previews]', host);
         const read = async () => {
           body.textContent = 'Reading import previews…';
-          const page = await MQ.api('/journal?limit=100&kind=file.added,file.upgraded,file.replaced').catch(() => null);
-          if (!Array.isArray(page?.events)) {
+          // Journal limits the stored rows before it separates approvals from
+          // other status changes. Even an empty page may have a continuation.
+          const events = [];
+          let before = '';
+          let failed = false;
+          while (events.length < 100) {
+            const cursor = before ? '&before=' + encodeURIComponent(before) : '';
+            const page = await MQ.api('/journal?limit=100&kind=file.added,file.upgraded,file.replaced,request.created,request.approved' + cursor).catch(() => null);
+            if (!body.isConnected) return;
+            if (!Array.isArray(page?.events)) { failed = true; break; }
+            events.push(...page.events.slice(0, 100 - events.length));
+            if (!page.next || events.length === 100) break;
+            if (!/^e-[1-9][0-9]*$/.test(page.next) || (before && BigInt(page.next.slice(2)) >= BigInt(before.slice(2)))) {
+              failed = true;
+              break;
+            }
+            before = page.next;
+          }
+          if (failed) {
             body.innerHTML = String(html`<p class="muted">Could not read Journal</p><button type="button" class="mq-btn" data-retry-previews>Try again</button>`);
             $('[data-retry-previews]', body).addEventListener('click', read);
             return;
           }
-          const previews = page.events.map(e => [e, MQ.moviePreview(e)]).filter(([, preview]) => preview);
+          const previews = events.map(e => [e, MQ.moviePreview(e)]).filter(([, preview]) => preview);
           const recent = previews.slice(0, 5);
-          body.innerHTML = String(html`<p class="muted">Up to 5 previews from the latest 100 file additions and replacements across all libraries. No changes sent to Radarr.</p>
+          body.innerHTML = String(html`<p class="muted">Up to 5 previews from the latest 100 file additions, replacements, new requests and approvals. These checks send no changes or searches to Radarr.</p>
             ${importHistory(previews)}
             ${recent.length ? recent.map(([e, preview]) => html`<article>
               <h4><a href="${MQ.to('journal', null, { ev: e.id })}">${e.body.title || e.subject?.label || 'Movie import'}</a></h4>
               <small>${MQ.fmt.datetime(e.at)}</small>${preview}
-            </article>`) : html`<p>No previews in these file changes.</p>`}`);
+            </article>`) : html`<p>No previews in these events.</p>`}`);
         };
         read();
       }
@@ -213,7 +230,7 @@
             <div class="mq-panel-body">
               <details>
                 <summary>What can these checks change?</summary>
-                <p>These checks only record previews in Journal. Even with Radarr write access, files, folders and tags stay unchanged. A short runtime cannot mark a download as failed or start a search.</p>
+                <p>These checks only record previews in Journal. Even with Radarr write access, files, folders and tags stay unchanged. A short runtime cannot mark a download as failed or start a search. A 4K preview compares the catalog with the chosen profile and folder. It cannot verify that Radarr still offers them.</p>
               </details>
               <div class="mt-3" data-import-previews></div>
             </div>
