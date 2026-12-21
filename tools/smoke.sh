@@ -689,7 +689,7 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   fi
 fi
 
-# Backups (image mode; singularr::backup). The image's pg_dump and pg_restore are PostgreSQL 18's.
+# Backups (image mode; singularr::backup). The Debian package uses 19. The private Void test target still uses 18.
 # `singularrd backup` writes a backup into a new volume at /backups, as the public compose file
 # mounts one; `singularrd restore` loads it into a second, empty database, and `singularrd
 # restore-check` into a third, which it reads back: Verified. Each runs in a container of its own
@@ -699,7 +699,7 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   recovery_fixture
   for tool in pg_dump pg_restore; do
     said="$(docker run --rm "$SMOKE_IMAGE" "$tool" --version 2>&1 || true)"
-    if grep -qE "^$tool \(PostgreSQL\) 18\." <<<"$said"; then
+    if grep -qE "^$tool \(PostgreSQL\) ${SMOKE_PG_CLIENT_MAJOR:-19}\." <<<"$said"; then
       echo "ok    $tool in the image: ${said#* (PostgreSQL) }"
     else
       echo "FAIL  $tool in the image: $said"; fail=1

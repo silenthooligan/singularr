@@ -39,7 +39,7 @@ On a network share the owner and modes shown are the mount's, not the files' own
 
 `singularrd doctor` (`docker compose exec singularr /app/singularrd doctor`) shows `pg_dump` and `pg_restore` with their versions (Backup tools), and the last backup and the last check (Backups). It warns when the backup directory is a symbolic link, belongs to another account, takes no file or lets another account write, when no backup is younger than 7 days, when an attempt failed after the last backup, when the last check failed, and when a partial folder is older than an hour. A third line, Hold after a restore, warns while the workspace is held, and after a restore whose hold the next start will set.
 
-The image holds PostgreSQL 18's `pg_dump` and `pg_restore`. A database server of a later major version needs its own client programs: set `SINGULARR_PG_BIN` to their folder. The commands refuse programs older than the server and name both versions.
+The image holds PostgreSQL 19's `pg_dump` and `pg_restore`. A database server of a later major version needs its own client programs: set `SINGULARR_PG_BIN` to their folder. The commands refuse programs older than the server and name both versions.
 
 ## Move to a new host
 

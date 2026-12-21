@@ -11,7 +11,7 @@
 #   ffmpeg-static   ffmpeg and ffprobe: FFmpeg-Builds' LGPL static build for the target
 #             architecture, pinned to one release and checked against its SHA-256, with its
 #             license and SOURCE.txt
-#   pg-client   pg_dump and pg_restore of PostgreSQL 18 (singularr::backup), from the PostgreSQL
+#   pg-client   pg_dump and pg_restore of PostgreSQL 19 (singularr::backup), from the PostgreSQL
 #             project's Debian repository, with the libraries they load that the runtime lacks
 #   runtime-base, media-static, media-distro   Debian slim with pg_dump and pg_restore, then with
 #             the media tools at /usr/local/bin too: the static build, or Debian's packages.
@@ -148,13 +148,13 @@ RUN --mount=type=cache,id=singularr-cargo-registry,target=/usr/local/cargo/regis
     && bash tools/gate.sh
 
 # pg_dump and pg_restore for `singularrd backup`, `restore` and `restore-check`
-# (singularr::backup): PostgreSQL 18's client programs from the PostgreSQL project's Debian
+# (singularr::backup): PostgreSQL 19's client programs from the PostgreSQL project's Debian
 # repository. The package brings Perl for its wrappers: the runtime takes only the two programs
 # (at /usr/local/bin), the libraries they load that Debian slim lacks, at the paths they have
 # here, and the copyright files of their packages. A library Debian slim has is not copied: the
 # list is taken before anything is installed. Nothing records them as packages in the runtime,
 # so its `apt-get upgrade` does not update them and a scanner reading dpkg does not see them: a
-# rebuild of this stage is their update path, and the image takes PGDG's newest 18.x then. The
+# rebuild of this stage is their update path, and the image takes PGDG's newest 19.x then. The
 # packages and versions copied are in `versions` beside the copyright files, and printed here and
 # by the runtime's build (the image job's log).
 FROM ${RUNTIME_IMAGE} AS pg-client
@@ -163,12 +163,12 @@ RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates postgresql-common; \
     /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y; \
-    apt-get install -y --no-install-recommends postgresql-client-18; \
-    bin=/usr/lib/postgresql/18/bin; \
+    apt-get install -y --no-install-recommends postgresql-client-19; \
+    bin=/usr/lib/postgresql/19/bin; \
     licenses=/out/usr/local/share/licenses/postgresql-client; \
     mkdir -p /out/usr/local/bin "$licenses"; \
     install -p -m 0755 "$bin/pg_dump" "$bin/pg_restore" /out/usr/local/bin/; \
-    cp "/usr/share/doc/postgresql-client-18/copyright" "$licenses/postgresql-client-18.copyright"; \
+    cp "/usr/share/doc/postgresql-client-19/copyright" "$licenses/postgresql-client-19.copyright"; \
     ldd "$bin/pg_dump" "$bin/pg_restore" | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | sort -u \
       | while read -r lib; do \
           path="$(realpath "$(dirname "$lib")")/$(basename "$lib")"; \
@@ -184,7 +184,7 @@ RUN set -eu; \
           echo "pg-client: $path${pkg:+ ($pkg)}"; \
           if [ -n "$pkg" ]; then echo "$pkg" >> /tmp/pg-client-packages; fi; \
         done; \
-    { echo postgresql-client-18; cat /tmp/pg-client-packages 2>/dev/null || true; } | sort -u \
+    { echo postgresql-client-19; cat /tmp/pg-client-packages 2>/dev/null || true; } | sort -u \
       | xargs dpkg-query -W -f='${Package} ${Version}\n' > "$licenses/versions"; \
     cat "$licenses/versions"; \
     /out/usr/local/bin/pg_dump --version; \
@@ -199,7 +199,7 @@ RUN ldconfig \
     && sed 's/^/pg-client package: /' /usr/local/share/licenses/postgresql-client/versions \
     && for t in pg_dump pg_restore; do \
          if ldd "/usr/local/bin/$t" | grep -E 'not found'; then exit 1; fi; \
-         "/usr/local/bin/$t" --version | grep -E "^$t \(PostgreSQL\) 18\." || exit 1; \
+         "/usr/local/bin/$t" --version | grep -E "^$t \(PostgreSQL\) 19\." || exit 1; \
        done \
     && mkdir -p /backups && chown 10001:10001 /backups
 

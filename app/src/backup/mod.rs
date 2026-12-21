@@ -1510,7 +1510,7 @@ pub async fn doctor_lines(setup: &Setup, pool: Option<&sqlx::PgPool>) -> Vec<Doc
         warn: problem.is_some(),
         what: "Backup tools",
         found: problem.unwrap_or_else(|| found.join(", ")),
-        hint: "The image carries PostgreSQL 18's pg_dump and pg_restore at /usr/local/bin. For a later server, set SINGULARR_PG_BIN to the folder of its client programs",
+        hint: "The image carries pg_dump and pg_restore at /usr/local/bin. For a later server, set SINGULARR_PG_BIN to the folder of its client programs",
     };
 
     let mut warn = false;
