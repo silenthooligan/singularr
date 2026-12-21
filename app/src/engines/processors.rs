@@ -81,7 +81,8 @@ impl Configured {
         // A more specific route or a duplicate base can select another integration.
         // Check the exact request before attaching a credential. The sender still checks
         // access again at dispatch, after any wait.
-        self.out.admit_integration(&req, &self.integration)?;
+        self.out
+            .admit_integration(&req, &self.integration, &self.base, None)?;
         if let Some(key) = &self.key {
             req = match self.auth {
                 Authentication::ApiKey => req.header("x-api-key", key.clone()),
@@ -238,6 +239,35 @@ mod tests {
             assert!(matches!(response, Err(OutboundError::AuthorityUnavailable)));
             assert!(recorded.calls_sent().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn nested_reads_with_the_same_label_cannot_receive_processor_credentials() {
+        let base = "https://processing.example.org/service";
+        let config = ProcessorConfig {
+            id: "primary".to_string(),
+            kind: ProcessorKind::Tdarr,
+            url: Some(base.to_string()),
+            api_key: Some("fixture-key".to_string()),
+        };
+        let mut allow = Allowlist::default();
+        allow
+            .allow_integration(&config.id, base, (registration(config.kind).calls)())
+            .unwrap();
+        allow
+            .allow_integration(
+                &config.id,
+                &format!("{base}/api/v2"),
+                crate::core::outbound::Calls::default(),
+            )
+            .unwrap();
+        let recorded = Recorded::new();
+        recorded.answer(Method::Get, "/api/v2/status", 200, "{}");
+        let out = Outbound::with_transport(allow, recorded.clone());
+        let endpoint = endpoint(&config, &out).unwrap();
+        let response = endpoint.get("/api/v2/status", Status::Success).await;
+        assert!(matches!(response, Err(OutboundError::AuthorityUnavailable)));
+        assert!(recorded.calls_sent().is_empty());
     }
 
     #[tokio::test]

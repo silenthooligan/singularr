@@ -8,7 +8,7 @@ use super::clients;
 use super::jellyfin::{self, Dialect, Jellyfin};
 use super::model::{EngineStatus, IntegrationView, ShadowParseRequest, ShadowParseResponse};
 use super::plex::{self, Plex};
-use super::seerr::{self, Seerr};
+use super::seerr;
 use super::store;
 use super::tautulli::{self, Tautulli};
 use super::{
@@ -228,7 +228,7 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
         }
     }
     for site in config.seerr.iter().filter(|s| s.configured()) {
-        allow.allow_integration(&site.id, &site.url, seerr::calls())?;
+        allow.allow_integration(&site.id, &site.url, (seerr::REGISTRATION.calls)())?;
     }
     for m in config.media_servers.iter().filter(|m| m.secret.is_some()) {
         if let Some(url) = m.endpoint() {
@@ -321,7 +321,7 @@ impl EngineSet {
         }
         let mut request_sites: Vec<Arc<dyn RequestSite>> = Vec::new();
         for site in &config.seerr {
-            let client = Seerr::new(site, out.clone());
+            let client = seerr::connect(site, out.clone());
             slots.push(EngineSlot {
                 id: site.id.clone(),
                 kind: seerr::KIND.to_string(),
@@ -329,7 +329,7 @@ impl EngineSet {
                 configured: client.is_some(),
             });
             if let Some(client) = client {
-                request_sites.push(Arc::new(client));
+                request_sites.push(client);
             }
         }
         let mut media_servers: Vec<Arc<dyn MediaServer>> = Vec::new();

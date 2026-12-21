@@ -546,7 +546,7 @@ pub(super) fn seerr_site(out: &Outbound) -> Arc<dyn RequestSite> {
         url: SEERR.to_string(),
         api_key: Some("test-key".to_string()),
     };
-    Arc::new(Seerr::new(&config, out.clone()).unwrap())
+    singularr::engines::seerr::connect(&config, out.clone()).unwrap()
 }
 
 /// The catalog of the recorded Radarr and Sonarr: 10 Cloverfield Lane and Prisoner of Azkaban

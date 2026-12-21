@@ -1016,22 +1016,30 @@ impl Outbound {
         }
     }
 
-    /// Check the destination before an adapter supplies a credential. An integration
-    /// name can also be the label of a host service. That service accepts unrestricted
-    /// calls, so it cannot supply the authority for an integration read or action.
-    /// Sending still checks the request again, including its current grant.
+    /// Bind a credential to the configured integration before attaching it.
+    /// A matching label alone can name another path or an unrestricted service.
+    /// The sender checks access again after any wait and at dispatch.
     pub fn admit_integration(
         &self,
         req: &OutRequest,
         integration: &str,
+        base: &str,
+        expected: Option<Class>,
     ) -> Result<(), OutboundError> {
-        let selected = self.admit(req, None)?;
-        if selected.target || selected.class == Class::Own || selected.label != integration {
-            let error = OutboundError::AuthorityUnavailable;
-            Self::refused(req.method, &error);
-            return Err(error);
-        }
-        Ok(())
+        self.allow
+            .classify(req.method, &req.url, &req.body)
+            .and_then(|(_, rule, class)| {
+                if class != Class::Own
+                    && expected.is_none_or(|required| class == required)
+                    && rule.label == integration
+                    && self.allow.registered_at(base, rule)
+                {
+                    Ok(())
+                } else {
+                    Err(OutboundError::AuthorityUnavailable)
+                }
+            })
+            .inspect_err(|e| Self::refused(req.method, e))
     }
 
     fn refused(method: Method, error: &OutboundError) {

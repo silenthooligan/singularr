@@ -237,18 +237,20 @@ fi
 # The SDK alone, with no feature: what a connector built on it compiles against. Each connector
 # alone, with its own features.
 tests "singularr-sdk, no features" -p singularr-sdk
-# A processor uses the SDK and pure logic. Its normal dependency tree stays clear of
+# Check that each connector's normal dependency tree stays clear of
 # the application, the host's platform, the database and HTTP clients.
-processor_dependencies() {
+connector_dependencies() {
   local tree
-  tree="$(cargo tree --locked -p singularr-connector-processing --edges normal --prefix none)" || return 1
+  tree="$(cargo tree --locked -p "singularr-connector-$1" --edges normal --prefix none)" || return 1
   if grep -E '^(singularr|singularr-platform|sqlx|sqlx-core|reqwest|hyper|ureq) v' <<<"$tree"; then
-    echo "The processing connector depends on the host or a network or database client" >&2
+    echo "The $1 connector depends on the host or a network or database client" >&2
     return 1
   fi
 }
-step other "processing connector dependency check" processor_dependencies
-for connector in znab prowlarr tautulli processing; do
+for connector in processing requests; do
+  step other "$connector connector dependency check" connector_dependencies "$connector"
+done
+for connector in znab prowlarr tautulli processing requests; do
   tests "singularr-connector-$connector alone" -p "singularr-connector-$connector"
 done
 # The platform alone, against the same server: its database tests (keys, the journal, the

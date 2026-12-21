@@ -1,10 +1,16 @@
-use super::*;
+use super::super::{REGISTRATION, connect};
+use crate::core::outbound::{Body, Calls, Method, SendCheck};
+use serde_json::{Value, json};
+use singularr_sdk::kinds::{SiteScope, SiteSubmission};
+
 use crate::core::config::SeerrConfig;
 use crate::core::outbound::{Access, Allowlist, Outbound, recorded::Recorded};
 use crate::engines::RequestSite;
 use async_trait::async_trait;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+const PATH: &str = "/api/v1/request";
 const BASE: &str = "http://192.0.2.62:5055";
 struct Authority(bool);
 #[async_trait]
@@ -14,38 +20,45 @@ impl SendCheck for Authority {
     }
 }
 
-fn site() -> (Seerr, Arc<Recorded>, Allowlist) {
+fn bound(allow: Allowlist, out: Arc<Recorded>) -> Arc<dyn RequestSite> {
+    connect(
+        &SeerrConfig {
+            id: "seerr".into(),
+            url: BASE.into(),
+            api_key: Some("test-key".into()),
+        },
+        Outbound::with_transport(allow, out),
+    )
+    .unwrap()
+}
+
+fn site() -> (Arc<dyn RequestSite>, Arc<Recorded>, Allowlist) {
     let out = Recorded::new();
     let mut allow = Allowlist::default();
-    allow.allow_integration("seerr", BASE, calls()).unwrap();
-    let config = SeerrConfig {
-        id: "seerr".into(),
-        url: BASE.into(),
-        api_key: Some("test-key".into()),
-    };
-    let client = Seerr::new(
-        &config,
-        Outbound::with_transport(allow.clone(), out.clone()),
-    )
-    .unwrap();
+    allow
+        .allow_integration("seerr", BASE, (REGISTRATION.calls)())
+        .unwrap();
+    let client = bound(allow.clone(), out.clone());
     (client, out, allow)
 }
 
 #[tokio::test]
 async fn another_registration_cannot_receive_or_confirm_a_request() {
-    let (mut client, out, mut allow) = site();
+    let (_, out, mut allow) = site();
     let request = submission(SiteScope::Movie);
     allow.switch("seerr").unwrap().set_actions(["request"]);
     allow
         .allow_integration("other", &format!("{BASE}{PATH}/17"), Calls::default())
         .unwrap();
-    client.out = Outbound::with_transport(allow.clone(), out.clone());
+    let mut client = bound(allow.clone(), out.clone());
     out.answer(Method::Get, "/api/v1/request/17", 200, &movie().to_string());
     assert!(client.request_status(17, &request).await.is_err());
 
-    allow.allow_integration("second", BASE, calls()).unwrap();
+    allow
+        .allow_integration("second", BASE, (REGISTRATION.calls)())
+        .unwrap();
     allow.switch("second").unwrap().set_actions(["request"]);
-    client.out = Outbound::with_transport(allow, out.clone());
+    client = bound(allow, out.clone());
     out.answer(Method::Post, PATH, 201, r#"{"id":17}"#);
     assert!(
         client
@@ -146,7 +159,7 @@ async fn request_needs_explicit_permission_and_a_current_mapping() {
 fn the_site_never_accepts_overrides_or_approval() {
     let (_, _, allow) = site();
     allow.switch("seerr").unwrap().set_actions(["request"]);
-    let movie = payload(&submission(SiteScope::Movie)).unwrap();
+    let movie = json!({"mediaType":"movie","mediaId":42,"userId":11,"is4k":false});
     let check = |suffix: &str, value: &Value| {
         allow
             .check_call(
@@ -642,7 +655,7 @@ async fn bad_or_unrelated_request_pages_are_never_used() {
     allow
         .allow_integration("other", &format!("{BASE}{PATH}"), Calls::default())
         .unwrap();
-    client.out = Outbound::with_transport(allow, out.clone());
+    client = bound(allow, out.clone());
     assert!(client.request_view(&request).await.is_err());
     assert!(
         client

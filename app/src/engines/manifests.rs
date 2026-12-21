@@ -24,8 +24,6 @@ const QUEUE: CountWords = words("queue", "in queue", "in queue");
 const GRABS: CountWords = words("grabs_known", "grab", "grabs");
 const TORRENTS: CountWords = words("torrents", "torrent", "torrents");
 const DOWNLOADS: CountWords = words("downloads", "download", "downloads");
-const REQUESTS: CountWords = words("requests", "request", "requests");
-const PENDING: CountWords = words("pending_on_site", "pending", "pending");
 const PLAYS: CountWords = words("plays", "play", "plays");
 
 const fn pass(field: &'static str, label: &'static str, setting: &'static str) -> PassSpec {
@@ -290,37 +288,7 @@ pub use singularr_connector_prowlarr::MANIFEST as PROWLARR;
 pub const TDARR: Manifest = *singularr_connector_processing::WORKER.manifest;
 pub const HUSH: Manifest = *singularr_connector_processing::BRIDGE.manifest;
 
-/// `PLEXSEERR` is the older name of `SEERR` and keeps working.
-pub const SEERR: Manifest = Manifest {
-    type_id: "seerr",
-    name: "Seerr",
-    label: "Seerr",
-    kinds: &[Kind::RequestSource],
-    group: Group::Requests,
-    role: "requests",
-    description: "Requests made in Seerr",
-    reads: &[
-        "Requests and status",
-        "Requester display names",
-        "Title lookups",
-        "Discover lists",
-        "Publisher ratings",
-    ],
-    env_prefixes: &["SEERR", "PLEXSEERR"],
-    secret: API_KEY,
-    takes_user: false,
-    web_url: false,
-    default_address: "http://seerr:5055",
-    max_instances: Some(1),
-    actions: &[singularr_sdk::manifest::Action {
-        id: "request",
-        label: "Submit a movie or whole seasons for the requester",
-    }],
-    passes: &[pass("syncEvery", "Sync interval", "jobs.requests")],
-    counts: &[REQUESTS, PENDING],
-    maturity: Maturity::Stable,
-    http: HttpProfile::DEFAULT,
-};
+pub const SEERR: Manifest = *singularr_connector_requests::REGISTRATION.manifest;
 
 pub use singularr_connector_tautulli::MANIFEST as TAUTULLI;
 

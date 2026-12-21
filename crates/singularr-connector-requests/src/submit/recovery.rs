@@ -2,9 +2,8 @@
 //! A matching title somewhere on the site is insufficient. Demand a
 //! single new receipt, a stable predecessor and a separate read by id.
 use super::*;
-use crate::engines::{RequestSite, SiteRequestView};
 use chrono::{DateTime, Duration, Utc};
-use sha2::{Digest, Sha256};
+use singularr_sdk::kinds::{RequestSite, SiteRequestView};
 
 const TAKE: u32 = 2;
 
@@ -66,11 +65,11 @@ impl Recent {
 }
 
 impl Seerr {
-    pub(in crate::engines::seerr) fn endpoint(&self) -> String {
-        hex::encode(Sha256::digest(self.url("/request").as_bytes()))
+    pub(crate) fn endpoint(&self) -> String {
+        self.request_identity.clone()
     }
 
-    pub(in crate::engines::seerr) async fn same_account(&self, user: i64, plex: i64) -> bool {
+    pub(crate) async fn same_account(&self, user: i64, plex: i64) -> bool {
         #[derive(Deserialize)]
         struct Account {
             id: i64,
@@ -84,16 +83,6 @@ impl Seerr {
             return false;
         }
         let path = format!("/user/{user}");
-        let Ok((_, host, Class::Read)) =
-            self.out
-                .allowlist()
-                .classify(Method::Get, &self.url(&path), &Body::None)
-        else {
-            return false;
-        };
-        if host.label != self.id {
-            return false;
-        }
         let Ok(res) = self.fetch(&path).await else {
             return false;
         };
@@ -110,14 +99,6 @@ impl Seerr {
 
     async fn recent_for(&self, user: i64) -> Result<Recent, EngineError> {
         let path = format!("/request?take={TAKE}&skip=0&sort=added&filter=all&requestedBy={user}");
-        let (_, host, class) = self
-            .out
-            .allowlist()
-            .classify(Method::Get, &self.url(&path), &Body::None)
-            .map_err(|_| self.unverified())?;
-        if host.label != self.id || class != Class::Read {
-            return Err(self.unverified());
-        }
         let res = self.fetch(&path).await.map_err(|_| self.unverified())?;
         if res.status != 200 || res.body.len() > 1024 * 1024 {
             return Err(self.unverified());
@@ -129,7 +110,7 @@ impl Seerr {
         Ok(page)
     }
 
-    pub(in crate::engines::seerr) async fn before_submission(
+    pub(crate) async fn before_submission(
         &self,
         request: &SiteSubmission,
     ) -> Result<SiteRequestView, EngineError> {
@@ -148,7 +129,7 @@ impl Seerr {
         })
     }
 
-    pub(in crate::engines::seerr) async fn after_interruption(
+    pub(crate) async fn after_interruption(
         &self,
         request: &SiteSubmission,
         before: &SiteRequestView,

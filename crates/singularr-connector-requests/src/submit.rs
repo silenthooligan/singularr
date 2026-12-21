@@ -1,17 +1,13 @@
 //! Standard movie and whole-season submissions only. Keep receipt reads
 //! independent so an interrupted acknowledgment never needs a second POST.
 use super::Seerr;
-use crate::core::outbound::{
-    Body, BodyRule, Calls, Class, Method, OutRequest, SendCheck, expect_ok,
-};
-use crate::engines::{EngineError, SiteReceipt, SiteScope, SiteSubmission};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use singularr_sdk::http::{BodyRule, Calls, Method, SendCheck};
+use singularr_sdk::kinds::{EngineError, SiteReceipt, SiteScope, SiteSubmission};
 use std::collections::BTreeMap;
 
 mod recovery;
-#[cfg(test)]
-mod tests;
 
 const PATH: &str = "/api/v1/request";
 const MAX: usize = 100;
@@ -156,18 +152,7 @@ impl Seerr {
             engine: self.id.clone(),
             message: "Check the requester, title and season selection.".into(),
         })?;
-        let url = self.url("/request");
-        let out = OutRequest::post(&url, Body::Json(body.to_string()))
-            .header("X-Api-Key", self.api_key.clone());
-        let (_, site, class) = self.out.allowlist().classify(out.method, &url, &out.body)?;
-        if site.label != self.id || class != Class::Act("request") {
-            return Err(EngineError::NotSent {
-                engine: self.id.clone(),
-                message: "Check the request site address.".into(),
-            });
-        }
-        let res = self.out.send_checked(out, check).await?;
-        expect_ok(&url, &res)?;
+        let res = self.endpoint.submit(&body, check).await?;
         if res.status != 201 {
             return Err(self.unverified());
         }
@@ -196,14 +181,6 @@ impl Seerr {
             return Err(self.unverified());
         }
         let path = format!("/request/{id}");
-        let (_, site, class) = self
-            .out
-            .allowlist()
-            .classify(Method::Get, &self.url(&path), &Body::None)
-            .map_err(|_| self.unverified())?;
-        if site.label != self.id || class != Class::Read {
-            return Err(self.unverified());
-        }
         let res = self.fetch(&path).await.map_err(|_| self.unverified())?;
         if res.status != 200 {
             return Err(self.unverified());

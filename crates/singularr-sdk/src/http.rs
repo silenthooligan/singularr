@@ -1380,6 +1380,16 @@ pub struct Allowlist {
 }
 
 impl Allowlist {
+    /// Is this the exact rule selected from this list at the configured base?
+    /// Nested registrations may have identical labels and even identical calls.
+    pub fn registered_at(&self, base: &str, selected: &HostRule) -> bool {
+        Url::parse(base)
+            .ok()
+            .and_then(|url| rule_key(&url))
+            .and_then(|key| self.rules.get(&key))
+            .is_some_and(|configured| std::ptr::eq(configured, selected))
+    }
+
     /// Does a registered authority cover this base address, or would the base cover a
     /// registered authority? Compare whole path segments on their canonical origin.
     pub fn overlaps(&self, url: &str) -> bool {
