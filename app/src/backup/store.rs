@@ -715,23 +715,7 @@ pub async fn record_check(conn: &mut PgConnection, r: CheckRecord<'_>) -> Result
 /// When it finished, and what: a backup's folder, or why an attempt or a check failed.
 pub type Run = (DateTime<Utc>, String);
 
-/// Recent host-local results for the owner. Never expose the stored manifest,
-/// folder, digest or diagnostic text through this view.
-#[derive(
-    Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema, sqlx::FromRow,
-)]
-#[serde(rename_all = "camelCase")]
-pub struct BackupHistory {
-    pub made_at: Option<DateTime<Utc>>,
-    pub failed_at: Option<DateTime<Utc>>,
-    pub verified_at: Option<DateTime<Utc>>,
-    pub verified_backup_at: Option<DateTime<Utc>>,
-    pub check_failed_at: Option<DateTime<Utc>>,
-    /// Last failed check of the newest local dump, until that dump passes.
-    pub latest_check_failed_at: Option<DateTime<Utc>>,
-    /// The most recent check of the newest local dump succeeded.
-    pub latest_verified: bool,
-}
+pub use singularr_platform::api::integrations::BackupHistory;
 
 /// A successful check can refer to a different backup. Use the dump identity
 /// even when the owner moved its folder. Keep only failures after a success.

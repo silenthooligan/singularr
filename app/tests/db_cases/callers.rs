@@ -107,6 +107,48 @@ async fn settings_and_jobs_require_a_caller_even_without_the_read_layer() {
     }
 }
 
+/// No integration call, scheduling decision or system diagnostic can happen before
+/// identifying the caller, even if the outer read and grant layers are missing.
+#[tokio::test]
+async fn integration_and_system_routes_check_the_caller_before_contacting_services() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(200))
+        .connect_lazy("postgres://x@127.0.0.1:1/x")
+        .unwrap();
+    let app = singularr::api::config::router().with_state(state(&pool, Journal::new()));
+    for (method, path) in [
+        ("GET", "/integrations"),
+        ("GET", "/integrations/unknown"),
+        ("GET", "/integrations/unknown/indexers"),
+        ("PATCH", "/integrations/unknown"),
+        ("POST", "/integrations/unknown/test"),
+        ("POST", "/integrations/unknown/sync"),
+        ("GET", "/system"),
+    ] {
+        let (status, _, problem) = call(&app, method, path, &[], None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(problem["code"], "singularr.unauthorized", "{method} {path}");
+    }
+    let reader = app.layer(axum::Extension(singularr::core::auth::Caller::Key {
+        id: 1,
+        name: "Reader".to_string(),
+        grants: Vec::new(),
+    }));
+    for (method, path, body) in [
+        ("GET", "/integrations/unknown/indexers", None),
+        (
+            "PATCH",
+            "/integrations/unknown",
+            Some(r#"{"access":"act"}"#),
+        ),
+        ("POST", "/integrations/unknown/sync", None),
+    ] {
+        let (status, _, problem) = call(&reader, method, path, &[], body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(problem["code"], "singularr.forbidden", "{method} {path}");
+    }
+}
+
 /// Every write of the API's document, sent with the owner's session from another site, is
 /// refused before it does anything (403 `singularr.cross_origin`): an `Origin` that is not the
 /// workspace's, or a `Sec-Fetch-Site` that is not `same-origin` or `none`. The same write from

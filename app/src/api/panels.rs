@@ -10,9 +10,8 @@ use crate::core::config::{Config, Integration, IntegrationType};
 use crate::core::model::Grant;
 use crate::core::outbound::short_reason;
 use crate::core::runtime::ScheduleState;
-use crate::engines::model::{ActionView, IntegrationView};
+use crate::engines::model::IntegrationView;
 use crate::engines::store::EngineStateRow;
-use crate::settings::model::FieldView;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,202 +24,15 @@ use std::collections::BTreeMap;
 
 // Integrations -----------------------------------------------------------------------------------
 
-/// One integration, as the Settings page lists it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct IntegrationPanel {
-    pub id: String,
-    /// `plex`, `radarr`, `sonarr`, the download clients `qbittorrent`,
-    /// `transmission`, `deluge`, `sabnzbd` and `nzbget`, `prowlarr`, `tdarr`, `hush`, `seerr`,
-    /// `tautulli`, and the metadata providers `tmdb`, `tvdb`.
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// The group of its type: `server`, `managers`, `downloads`, `indexers`, `processing`,
-    /// `requests`, `metadata`.
-    pub group: String,
-    pub name: String,
-    pub role: String,
-    /// `ok`, `warn` or `down`.
-    pub state: String,
-    pub detail: String,
-    pub version: Option<String>,
-    /// Its address, without credentials.
-    pub address: Option<String>,
-    /// `environment` (the environment form) or `file` (the instance file).
-    pub source: String,
-    /// With `environment`: the variable that sets it.
-    pub env: Option<String>,
-    /// With `file`: the instance file.
-    pub file: Option<String>,
-    /// Always false in this version: integrations are configuration.
-    pub editable: bool,
-    /// Its address and (where its type needs one) its secret are set, so it is asked.
-    pub configured: bool,
-    /// The last contact: a pass of its jobs or a test.
-    pub last_check: Option<DateTime<Utc>>,
-    /// The last pass that succeeded.
-    pub last_sync: Option<DateTime<Utc>>,
-    pub latency_ms: Option<i32>,
-    /// The last round trips, oldest first.
-    pub latency: Vec<i32>,
-    /// What its passes counted: `{"titles": 4470, "queue": 3}`.
-    #[schema(value_type = Object)]
-    pub counts: Value,
-    /// What Singularr reads from it, in words.
-    pub reads: Vec<String>,
-    /// What Singularr can change in it, in words: the labels of `actions`. It changes nothing
-    /// while `access` is `read`.
-    pub writes: Vec<String>,
-    /// Why its last call failed.
-    pub error: Option<String>,
-    /// The ids of the jobs that read it (`GET /api/v1/jobs`).
-    pub jobs: Vec<String>,
-    /// What Singularr may do with it: `read`, or `act` (read it and do what `actions` lists).
-    /// The owner changes it with `PATCH /api/v1/integrations/{id}`.
-    pub access: String,
-    /// Where `access` comes from, in the words of a setting's source: `default`,
-    /// `environment`, `file` or `saved`. The environment and the file fix it; the variable or
-    /// the file is named by the field `integrations.<id>.access` of the integration's own
-    /// record.
-    pub access_source: String,
-    /// What Singularr can do to an integration of this type beyond reading it. Empty: it can
-    /// only be read.
-    pub actions: Vec<ActionView>,
-}
-
-/// A group of integration types.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct IntegrationGroup {
-    pub id: String,
-    pub label: String,
-    pub description: String,
-    /// Singularr fills this role itself: `managers` while the management path is `native`
-    /// (`general.managementPath`). False for every role an integration fills.
-    pub native: bool,
-}
-
-/// A field an integration of a type has: what an instance file entry or the environment form
-/// gives it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct TypeField {
-    pub key: String,
-    pub label: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub placeholder: Option<String>,
-    pub help: String,
-    /// `connection` or `schedule`.
-    pub part: String,
-}
-
-/// A type of integration this version knows.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct IntegrationKind {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub label: String,
-    pub group: String,
-    pub description: String,
-    /// How many of the type this version reads; absent for no limit.
-    pub max: Option<u32>,
-    /// This version reads it. A type it only lists says false.
-    pub available: bool,
-    pub reads: Vec<String>,
-    /// What Singularr can change in an integration of the type once its access is `act`, in
-    /// words.
-    pub writes: Vec<String>,
-    pub fields: Vec<TypeField>,
-    /// A configured integration of this type selects the Connected management path: a
-    /// manager (`IntegrationType::external_manager`).
-    pub selects_connected: bool,
-}
+pub use singularr_platform::api::integrations::{
+    AccessWord, CheckEntry, IntegrationDetail, IntegrationGroup, IntegrationKind, IntegrationPanel,
+    IntegrationPanels, IntegrationPatch, IntegrationTest, TypeField,
+};
 
 /// Whether this version imports a completed download into a Native library itself. False
 /// until Native import lands: on the Native path a completed download stays in the download
 /// client.
 pub const NATIVE_IMPORT: bool = false;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct IntegrationPanels {
-    /// Always false in this version: integrations are added in the environment or the instance
-    /// file.
-    pub editable: bool,
-    /// The instance file, when one is read.
-    pub file: Option<String>,
-    pub groups: Vec<IntegrationGroup>,
-    pub types: Vec<IntegrationKind>,
-    pub integrations: Vec<IntegrationPanel>,
-    /// The library placement worker is configured (`SINGULARR_PLACEMENT_SOCKET`): the one
-    /// writer of library files, which the import of a Native library needs. Configured, not
-    /// asked: the doctor checks that it answers.
-    pub placement_worker: bool,
-    /// Singularr imports completed downloads into Native libraries itself: false in this
-    /// version, where a completed download stays in the download client. The pages say what
-    /// fills Import from it.
-    pub native_import: bool,
-}
-
-/// One check of an integration: a pass of one of its jobs, a test, or a change between up and
-/// down from the journal.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct CheckEntry {
-    pub at: DateTime<Utc>,
-    /// `ok` or `down`.
-    pub state: String,
-    pub detail: String,
-    /// What was asked: a job's pass (`titles`), `test`, or `journal`.
-    pub via: String,
-    pub ms: Option<i64>,
-}
-
-/// `GET /api/v1/integrations/{id}`: the integration, its fields and its recent checks.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct IntegrationDetail {
-    #[serde(flatten)]
-    pub integration: IntegrationPanel,
-    /// Its configuration as settings fields (`integrations.<id>.address`, the secret only as
-    /// set or not, how often it is read), each with its source and its `part`.
-    pub settings: Vec<FieldView>,
-    /// Recent checks, newest first.
-    pub log: Vec<CheckEntry>,
-}
-
-/// `PATCH /api/v1/integrations/{id}`: what Singularr may do with the integration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct IntegrationPatch {
-    /// Use `read` to revoke all actions. Use `act` to allow actions except
-    /// `request`, `import-edit`, `delete-file` and `mark-failed`, which keep
-    /// their current permissions. Only the owner can enable them by name.
-    #[serde(default)]
-    #[schema(value_type = Option<AccessWord>)]
-    pub access: Option<String>,
-    /// Action by action: `{"grab": "act", "remove": "read"}`. The actions it leaves out keep
-    /// their access.
-    #[serde(default)]
-    #[schema(value_type = Option<BTreeMap<String, AccessWord>>)]
-    pub actions: Option<BTreeMap<String, String>>,
-}
-
-/// What Singularr may do with an action: `read` (it is not done) or `act`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum AccessWord {
-    Read,
-    Act,
-}
-
-/// `POST /api/v1/integrations/{id}/test`: one read-only call now.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct IntegrationTest {
-    pub ok: bool,
-    /// How long it took.
-    pub ms: i64,
-    pub version: Option<String>,
-    pub detail: String,
-}
 
 /// The groups of integration types, in the page's order. None is marked as Singularr's own.
 pub fn groups() -> Vec<IntegrationGroup> {
@@ -1077,69 +889,9 @@ pub fn schedule_view(s: &ScheduleState, pass: &str, of: &str) -> JobView {
 
 // System -----------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct ServiceChoice {
-    pub id: String,
-    pub label: String,
-    /// What it needs.
-    pub needs: String,
-}
-
-/// A platform service Singularr uses.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct ServiceView {
-    /// `database`, `search`, `cache`, `artwork`.
-    pub id: String,
-    pub label: String,
-    /// The choice in use.
-    pub provider: String,
-    pub choices: Vec<ServiceChoice>,
-    /// `ok`, `warn` or `down`.
-    pub state: String,
-    pub detail: String,
-}
-
-/// One check, as `singularrd doctor` makes it, from what the process knows (no new call to an
-/// integration).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct CheckView {
-    pub id: String,
-    pub label: String,
-    /// `ok`, `warn` or `down`.
-    pub state: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct SystemPaths {
-    pub web: String,
-    pub policy: String,
-    pub editions: String,
-    pub instance: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct SystemLinks {
-    pub reference: String,
-    pub openapi: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct SystemView {
-    pub version: String,
-    pub build: String,
-    pub started: DateTime<Utc>,
-    /// `observe` while Singularr may act on no integration: it reads them and changes none of
-    /// them. `act` once the access of one of them is `act`.
-    pub mode: String,
-    pub services: Vec<ServiceView>,
-    pub checks: Vec<CheckView>,
-    pub paths: SystemPaths,
-    pub links: SystemLinks,
-    /// Host backup and verification history. Only returned to the owner when readable.
-    #[serde(rename = "backupHistory", skip_serializing_if = "Option::is_none")]
-    pub backup_history: Option<crate::backup::BackupHistory>,
-}
+pub use singularr_platform::api::integrations::{
+    CheckView, ServiceChoice, ServiceView, SystemLinks, SystemPaths, SystemView,
+};
 
 pub fn check(id: &str, label: &str, state: &str, detail: impl Into<String>) -> CheckView {
     CheckView {

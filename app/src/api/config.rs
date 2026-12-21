@@ -13,11 +13,10 @@
 
 use super::panels::{
     self, CacheView, CheckEntry, IntegrationDetail, IntegrationPanel, IntegrationPanels,
-    IntegrationPatch, IntegrationTest, LibraryFacts, LibraryPanels, PeoplePanel, PersonView,
-    ServiceView, Started, SystemLinks, SystemPaths, SystemView, check, integration_name,
-    integration_panel, libraries_panel, provider_panel, schedule_view,
+    IntegrationTest, LibraryFacts, LibraryPanels, PeoplePanel, PersonView, ServiceView,
+    SystemLinks, SystemPaths, SystemView, check, integration_name, integration_panel,
+    libraries_panel, provider_panel, schedule_view,
 };
-use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
 use crate::catalog::folders;
 use crate::catalog::store as catalog_store;
@@ -33,7 +32,7 @@ use crate::core::schema::ProblemDoc;
 use crate::core::store as core_store;
 use crate::core::units;
 use crate::engines::Protocol;
-use crate::engines::access::{AccessError, AccessState};
+use crate::engines::access::{AccessBook, AccessState};
 use crate::engines::service::integration_view;
 use crate::engines::store as engine_store;
 use crate::settings::model::{FieldView, OptionView, SettingsSaved};
@@ -45,6 +44,7 @@ use axum::{Extension, Json, Router};
 use chrono::Utc;
 use serde_json::json;
 use singularr_platform::api::administration;
+use singularr_platform::api::integrations::{self, AccessTarget};
 use singularr_sdk::indexers::IndexerInventory;
 use singularr_sdk::manifest::{Kind, Manifest};
 use utoipa::OpenApi;
@@ -222,11 +222,6 @@ pub(super) fn conflict_of(title: &str, why: &str) -> Response {
     p.into_response()
 }
 
-/// A problem document for a request that cannot start anything now.
-fn conflict(why: &str) -> Response {
-    conflict_of("Not started", why)
-}
-
 /// Every integration's panel, the configured ones in the configuration's order, then the
 /// metadata providers.
 async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>> {
@@ -300,31 +295,107 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
     Ok(out)
 }
 
-/// The configured integrations (and the metadata providers) with their group, their address
-/// without credentials, where they are configured, their health, the last contact and sync,
-/// latency, what their passes counted, what Singularr reads from each, and what it may do with
-/// each (`access`: `read`, or `act` for the `actions` the type has); the integration types
-/// this version knows and their groups, as data. A group Singularr fills itself says so
-/// (`native`): the managers' group while the management path is `native`; a type whose
-/// configuration selects the Connected path says so (`selectsConnected`). Whether the library
-/// placement worker is configured (`placementWorker`), and whether Singularr imports completed
-/// downloads into Native libraries itself (`nativeImport`, false in this version).
-#[utoipa::path(get, path = "/api/v1/integrations", tag = "system",
-    responses((status = 200, body = IntegrationPanels), (status = 401, body = ProblemDoc)))]
-async fn integrations(State(state): State<AppState>) -> ApiResult<IntegrationPanels> {
-    let management_path = state
-        .settings
-        .text("general.managementPath")
-        .unwrap_or_else(|| state.config.management_path.to_owned());
-    Ok(Json(IntegrationPanels {
-        editable: false,
-        file: state.config.bootstrap.instance_path.clone(),
-        groups: panels::groups_on(&management_path),
-        types: panels::kinds(),
-        integrations: integration_panels(&state).await?,
-        placement_worker: state.engines.placement_socket.is_some(),
-        native_import: panels::NATIVE_IMPORT,
-    }))
+#[async_trait::async_trait]
+impl integrations::Integrations for AppState {
+    async fn panels(&self) -> AppResult<IntegrationPanels> {
+        let management_path = self
+            .settings
+            .text("general.managementPath")
+            .unwrap_or_else(|| self.config.management_path.to_owned());
+        Ok(IntegrationPanels {
+            editable: false,
+            file: self.config.bootstrap.instance_path.clone(),
+            groups: panels::groups_on(&management_path),
+            types: panels::kinds(),
+            integrations: integration_panels(self).await?,
+            placement_worker: self.engines.placement_socket.is_some(),
+            native_import: panels::NATIVE_IMPORT,
+        })
+    }
+
+    async fn detail(&self, caller: &Caller, id: &str) -> AppResult<IntegrationDetail> {
+        integration_detail(self, caller, id).await
+    }
+
+    async fn indexers(&self, id: &str) -> AppResult<IndexerInventory> {
+        if !self
+            .config
+            .integration(id)
+            .is_some_and(|i| i.kind == IntegrationType::Prowlarr)
+        {
+            return Err(AppError::not_found(
+                "There is no indexer connector with this ID.",
+            ));
+        }
+        let source = self
+            .engines
+            .indexers
+            .iter()
+            .find(|s| s.id() == id)
+            .ok_or_else(|| {
+                AppError::bad_request("Configure the indexer address and API key first.")
+            })?;
+        source
+            .inventory()
+            .await
+            .map_err(|error| AppError::Upstream(indexer_failure(&error).into()))
+    }
+
+    async fn test_integration(&self, id: &str) -> AppResult<IntegrationTest> {
+        probe_integration(self, id).await
+    }
+
+    fn access_target(&self, id: &str) -> AppResult<AccessTarget> {
+        let worker = crate::engines::access::placement(&self.config).is_some_and(|w| w.id == id);
+        if self.config.integration(id).is_none() && !worker {
+            // A metadata provider is listed with the integrations: it is asked for records and
+            // nothing else.
+            let provider = self
+                .metadata
+                .list()
+                .into_iter()
+                .find(|p| p.id == id && matches!(p.id.as_str(), "tmdb" | "tvdb"));
+            return Err(match provider {
+                Some(p) => AppError::bad_request(format!("{} is read-only.", p.name)),
+                None => AppError::not_found(format!("There is no integration `{id}`.")),
+            });
+        }
+        Ok(if worker {
+            AccessTarget::Placement {
+                action: crate::engines::access::PLACE,
+            }
+        } else {
+            AccessTarget::Integration
+        })
+    }
+
+    fn access_book(&self) -> &AccessBook {
+        &self.engines.access
+    }
+
+    fn schedules(&self, id: &str) -> AppResult<Vec<String>> {
+        if self.config.integration(id).is_none() {
+            return Err(AppError::not_found(format!(
+                "There is no integration `{id}`."
+            )));
+        }
+        // The passes of an integration are schedules of the job runtime.
+        let scheduled: Vec<String> =
+            crate::lifecycle::jobs::integration_keys(&self.config, &self.engines)
+                .into_iter()
+                .filter(|(of, _)| *of == id)
+                .map(|(_, key)| key)
+                .collect();
+        Ok(scheduled)
+    }
+
+    fn sync_enabled(&self) -> bool {
+        self.config.sync.enabled
+    }
+
+    async fn system_report(&self, include_backup: bool) -> AppResult<SystemView> {
+        system_report(self, include_backup).await
+    }
 }
 
 /// A field of an integration's own configuration: read-only, with its source.
@@ -512,48 +583,6 @@ fn access_field(id: &str, access: &AccessState, may: bool) -> FieldView {
     f
 }
 
-/// One integration: its panel, its configuration as fields (each with its source; the secret
-/// only as set or not; how often it is read; what Singularr may do with it, for a type that has
-/// an action) and its recent checks, newest first.
-#[utoipa::path(get, path = "/api/v1/integrations/{id}", tag = "system", params(("id" = String, Path, description = "The integration's id")),
-    responses((status = 200, body = IntegrationDetail), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn integration_one(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiPath(id): ApiPath<String>,
-) -> ApiResult<IntegrationDetail> {
-    Ok(Json(integration_detail(&state, &caller, &id).await?))
-}
-
-/// The configured indexers, their movie and episode capabilities, and current readiness.
-#[utoipa::path(get, path = "/api/v1/integrations/{id}/indexers", tag = "system", params(("id" = String, Path)),
-    responses((status = 200, body = IndexerInventory), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 400, body = ProblemDoc)))]
-async fn integration_indexers(
-    State(state): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> ApiResult<IndexerInventory> {
-    if !state
-        .config
-        .integration(&id)
-        .is_some_and(|i| i.kind == IntegrationType::Prowlarr)
-    {
-        return Err(AppError::not_found(
-            "There is no indexer connector with this ID.",
-        ));
-    }
-    let source = state
-        .engines
-        .indexers
-        .iter()
-        .find(|s| s.id() == id)
-        .ok_or_else(|| AppError::bad_request("Configure the indexer address and API key first."))?;
-    source
-        .inventory()
-        .await
-        .map(Json)
-        .map_err(|error| AppError::Upstream(indexer_failure(&error).into()))
-}
-
 fn indexer_failure(error: &singularr_sdk::kinds::EngineError) -> &'static str {
     use singularr_sdk::{error::OutboundError, kinds::EngineError};
     match error {
@@ -661,137 +690,17 @@ async fn integration_detail(
     })
 }
 
-/// Choose the actions Singularr may take on this integration.
-/// Only an owner may enable `place` or the actions reserved for requests, imports and recordings.
-/// Each of `request`, `import-edit`, `delete-file`, `mark-failed`, `export-recording` and
-/// `replace-recording` requires an explicit entry in `actions`.
-/// A blanket `act` leaves them unchanged. A blanket `read` revokes every action.
-/// Changes take effect immediately and each creates an `integration_access_changed` event.
-/// Unknown actions return 400. Fixed configuration returns 409 with its source.
-#[utoipa::path(patch, path = "/api/v1/integrations/{id}", tag = "system", request_body = IntegrationPatch,
-    params(("id" = String, Path, description = "The integration's id")),
-    responses((status = 200, body = IntegrationDetail), (status = 400, body = ProblemDoc),
-        (status = 403, description = "A key whose `settings` grant does not cover Singularr's `access`, or a key that would enable an owner-only action", body = ProblemDoc),
-        (status = 404, body = ProblemDoc), (status = 409, description = "The environment or the instance file fixes it", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn integration_patch(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiPath(id): ApiPath<String>,
-    ApiJson(patch): ApiJson<IntegrationPatch>,
-) -> Result<Response, AppError> {
-    let word = |text: &str| {
-        Access::parse(text).ok_or_else(|| {
-            AppError::bad_request(format!(
-                "An access is `read` or `act`. `{}` is neither.",
-                text.trim()
-            ))
-        })
-    };
-    let asked = match (&patch.access, &patch.actions) {
-        (Some(all), None) => Asked::All(word(all)?),
-        (None, Some(each)) if !each.is_empty() => Asked::Each(
-            each.iter()
-                .map(|(action, text)| Ok((action.trim().to_string(), word(text)?)))
-                .collect::<Result<Vec<_>, AppError>>()?,
-        ),
-        _ => {
-            return Err(AppError::bad_request(
-                "Send either `access` for the integration or `actions` for individual permissions.",
-            ));
-        }
-    };
-    let missing = || AppError::not_found(format!("There is no integration `{id}`."));
-    let worker = crate::engines::access::placement(&state.config).is_some_and(|w| w.id == id);
-    if state.config.integration(&id).is_none() && !worker {
-        // A metadata provider is listed with the integrations: it is asked for records and
-        // nothing else.
-        let provider = state
-            .metadata
-            .list()
-            .into_iter()
-            .find(|p| p.id == id && matches!(p.id.as_str(), "tmdb" | "tvdb"));
-        return Err(match provider {
-            Some(p) => AppError::bad_request(format!("{} is read-only.", p.name)),
-            None => missing(),
-        });
-    }
-    if let Asked::Each(each) = &asked
-        && each.iter().any(|(action, access)| {
-            *access == Access::Act && crate::engines::access::requires_named_grant(action)
-        })
-        && caller
-            .owner_only("Request, import and recording actions")
-            .is_err()
-    {
-        return Err(AppError::Forbidden(
-            "Only the owner may enable request, import and recording actions.".to_owned(),
-        ));
-    }
-    // A key can still turn off placement.
-    let place_on = match &asked {
-        Asked::All(access) => *access == Access::Act,
-        Asked::Each(each) => each.iter().any(|(action, access)| {
-            action == crate::engines::access::PLACE && *access == Access::Act
-        }),
-    };
-    if worker && place_on && caller.owner_only("Writing into a library").is_err() {
-        return Err(AppError::Forbidden(
-            "Writing into a library is the owner's to switch on: a key cannot set `place` to `act`."
-                .to_string(),
-        ));
-    }
-    let book = &state.engines.access;
-    let actor = caller.actor();
-    let set = match asked {
-        Asked::All(access) => book
-            .set(&state.pool, &state.journal, &actor, &id, access)
-            .await
-            .map(|_| ()),
-        Asked::Each(each) => book
-            .set_actions(&state.pool, &state.journal, &actor, &id, &each)
-            .await
-            .map(|_| ()),
-    };
-    match set {
-        Ok(()) => {}
-        Err(AccessError::Unknown(_)) => return Err(missing()),
-        Err(e @ (AccessError::NoActions { .. } | AccessError::UnknownAction { .. })) => {
-            return Err(AppError::bad_request(e.to_string()));
-        }
-        Err(e @ AccessError::Fixed { .. }) => {
-            return Ok(conflict_of("Set in configuration", &e.to_string()));
-        }
-        Err(AccessError::Db(e)) => return Err(AppError::Db(e)),
-    }
-    Ok(Json(integration_detail(&state, &caller, &id).await?).into_response())
-}
-
-/// Apply the integration policy or name individual actions.
-enum Asked {
-    All(Access),
-    Each(Vec<(String, Access)>),
-}
-
-/// One read-only call to an integration now, with the time it took: its status, its identity,
-/// its list of downloads, or TMDB's configuration. The answer says why when it cannot be asked.
-#[utoipa::path(post, path = "/api/v1/integrations/{id}/test", tag = "system", params(("id" = String, Path, description = "The integration's id")),
-    responses((status = 200, body = IntegrationTest), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn integration_test(
-    State(state): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> ApiResult<IntegrationTest> {
-    let refused = |detail: &str| {
-        Json(IntegrationTest {
-            ok: false,
-            ms: 0,
-            version: None,
-            detail: detail.to_string(),
-        })
+async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationTest> {
+    let refused = |detail: &str| IntegrationTest {
+        ok: false,
+        ms: 0,
+        version: None,
+        detail: detail.to_string(),
     };
     if (id == "plex"
         || state
             .config
-            .integration(&id)
+            .integration(id)
             .is_some_and(|i| i.kind == IntegrationType::Plex))
         && !state.plex_is_current().await?
     {
@@ -800,14 +709,14 @@ async fn integration_test(
         ));
     }
     let started = std::time::Instant::now();
-    let outcome: Result<(Option<String>, String), String> = match state.config.integration(&id) {
+    let outcome: Result<(Option<String>, String), String> = match state.config.integration(id) {
         Some(i) => {
             if let Some(why) = i.missing() {
                 return Ok(refused(&format!("Not configured: {why}")));
             }
             let label = i.kind.label();
             match test_route(i.kind.manifest()) {
-                Some(Kind::Manager) => match state.engines.arr(&id) {
+                Some(Kind::Manager) => match state.engines.arr(id) {
                     Some(engine) => engine
                         .status()
                         .await
@@ -822,7 +731,7 @@ async fn integration_test(
                         .map_err(|e| e.to_string()),
                     None => Err("Not configured".to_string()),
                 },
-                Some(Kind::DownloadClient) => match state.engines.download_client(&id) {
+                Some(Kind::DownloadClient) => match state.engines.download_client(id) {
                     Some(client) => client
                         .downloads()
                         .await
@@ -853,7 +762,7 @@ async fn integration_test(
                         None => Err("Only the first request source is used".to_string()),
                     }
                 }
-                Some(Kind::MediaServer) => match state.engines.media_server_of(&id) {
+                Some(Kind::MediaServer) => match state.engines.media_server_of(id) {
                     Some(server) => server
                         .identity()
                         .await
@@ -861,7 +770,7 @@ async fn integration_test(
                         .map_err(|e| e.to_string()),
                     None => Err("Not read: first of its type only".to_string()),
                 },
-                Some(Kind::Processor) => match state.engines.processor(&id) {
+                Some(Kind::Processor) => match state.engines.processor(id) {
                     Some(processor) => processor
                         .status()
                         .await
@@ -952,7 +861,7 @@ async fn integration_test(
         }
     };
     checks::recent().record(
-        &id,
+        id,
         Check {
             at: Utc::now(),
             ok,
@@ -961,60 +870,12 @@ async fn integration_test(
             detail: detail.clone(),
         },
     );
-    Ok(Json(IntegrationTest {
+    Ok(IntegrationTest {
         ok,
         ms,
         version,
         detail,
-    }))
-}
-
-/// Read an integration now: every job that reads it is woken. A job of the library, like a folder
-/// scan: it asks the integration more.
-#[utoipa::path(post, path = "/api/v1/integrations/{id}/sync", tag = "system", params(("id" = String, Path, description = "The integration's id")),
-    responses((status = 202, body = Started), (status = 404, body = ProblemDoc), (status = 409, description = "Nothing to start: the sync is off, nothing reads it, or its jobs are running", body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn integration_sync(
-    State(state): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Response, AppError> {
-    if state.config.integration(&id).is_none() {
-        return Err(AppError::not_found(format!(
-            "There is no integration `{id}`."
-        )));
-    }
-    // The passes of an integration are schedules of the job runtime.
-    let scheduled: Vec<String> =
-        crate::lifecycle::jobs::integration_keys(&state.config, &state.engines)
-            .into_iter()
-            .filter(|(of, _)| *of == id)
-            .map(|(_, key)| key)
-            .collect();
-    if scheduled.is_empty() {
-        return Ok(conflict(if state.config.sync.enabled {
-            "No job reads this integration."
-        } else {
-            "Integration sync is off (SINGULARR_SYNC_ENABLED)."
-        }));
-    }
-    let mut started: Vec<String> = Vec::new();
-    for key in scheduled {
-        if runtime::run_now(&state.pool, &key).await? == runtime::RunNow::Started {
-            started.push(key);
-        }
-    }
-    if started.is_empty() {
-        return Ok(conflict(
-            "The jobs of this integration are already running.",
-        ));
-    }
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(Started {
-            started: true,
-            jobs: started,
-        }),
-    )
-        .into_response())
+    })
 }
 
 /// The libraries: the media servers' sections with what each section's manager holds (titles,
@@ -1241,15 +1102,7 @@ async fn people(
     }))
 }
 
-/// This build and this process: version, build, when it started, the mode; the platform
-/// services (database, search, cache, artwork) with what each runs on; what `singularrd doctor`
-/// checks, as data, from what the process knows (it asks no integration); paths and links.
-#[utoipa::path(get, path = "/api/v1/system", tag = "system",
-    responses((status = 200, body = SystemView), (status = 401, body = ProblemDoc)))]
-async fn system(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-) -> ApiResult<SystemView> {
+async fn system_report(state: &AppState, include_backup: bool) -> AppResult<SystemView> {
     let config = &state.config;
     let asked = std::time::Instant::now();
     let answered = core_store::ping(&state.pool).await;
@@ -1401,7 +1254,7 @@ async fn system(
             format!("{web} has no index.html"),
         )
     });
-    let integrations = integration_panels(&state).await?;
+    let integrations = integration_panels(state).await?;
     // The processing services have a check each, below: one that is silent leaves files as
     // they were imported, and that is said by name.
     let asked_ones: Vec<&IntegrationPanel> = integrations
@@ -1478,12 +1331,12 @@ async fn system(
         config,
         crate::settings::path_warning(&state.settings),
     ));
-    let backup_history = if caller.owner_only("Backup history").is_ok() && answered.is_ok() {
+    let backup_history = if include_backup && answered.is_ok() {
         crate::backup::history(&state.pool).await.ok()
     } else {
         None
     };
-    Ok(Json(SystemView {
+    Ok(SystemView {
         backup_history,
         version: env!("CARGO_PKG_VERSION").to_string(),
         build: env!("SINGULARR_BUILD_ID").to_string(),
@@ -1501,21 +1354,14 @@ async fn system(
             reference: "/api/docs".to_string(),
             openapi: "/api/v1/openapi.json".to_string(),
         },
-    }))
+    })
 }
 
 /// The configuration routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
         .merge(administration::router())
-        .route("/integrations", get(integrations))
-        .route(
-            "/integrations/{id}",
-            get(integration_one).patch(integration_patch),
-        )
-        .route("/integrations/{id}/indexers", get(integration_indexers))
-        .route("/integrations/{id}/test", post(integration_test))
-        .route("/integrations/{id}/sync", post(integration_sync))
+        .merge(integrations::router())
         .route(
             "/libraries",
             get(libraries).post(super::defined_libraries::create_library),
@@ -1543,17 +1389,10 @@ pub fn router() -> Router<AppState> {
             post(super::defined_libraries::apply_scan),
         )
         .route("/people", get(people))
-        .route("/system", get(system))
 }
 
 #[derive(OpenApi)]
 #[openapi(paths(
-    integrations,
-    integration_one,
-    integration_patch,
-    integration_test,
-    integration_indexers,
-    integration_sync,
     libraries,
     super::defined_libraries::create_library,
     super::defined_libraries::read_defined_library,
@@ -1564,14 +1403,15 @@ pub fn router() -> Router<AppState> {
     super::defined_libraries::library_folders,
     super::library_configuration::read,
     super::library_configuration::update,
-    people,
-    system
+    people
 ))]
 struct ConfigDoc;
 
 /// The configuration routes' part of the OpenAPI document.
 pub fn openapi() -> utoipa::openapi::OpenApi {
-    ConfigDoc::openapi().merge_from(administration::openapi())
+    ConfigDoc::openapi()
+        .merge_from(administration::openapi())
+        .merge_from(integrations::openapi())
 }
 
 #[cfg(test)]
@@ -1604,6 +1444,7 @@ mod tests {
             ("/api/v1/integrations", "get"),
             ("/api/v1/integrations/{id}", "get"),
             ("/api/v1/integrations/{id}", "patch"),
+            ("/api/v1/integrations/{id}/indexers", "get"),
             ("/api/v1/integrations/{id}/test", "post"),
             ("/api/v1/integrations/{id}/sync", "post"),
             ("/api/v1/libraries", "get"),
