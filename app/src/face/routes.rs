@@ -448,6 +448,7 @@ async fn discover(State(state): State<FaceState>, headers: HeaderMap) -> Respons
                     ratings: &i.rating_sources,
                     year: i.year,
                     poster_path: i.poster_path.as_deref(),
+                    poster_hash: i.poster_hash.as_deref(),
                     state: marks.get(&(i.kind.clone(), i.tmdb_id)).map(String::as_str),
                 })
                 .collect();
@@ -502,7 +503,11 @@ async fn search(
         .iter()
         .map(|r| (r.kind.as_str().to_string(), r.tmdb_id))
         .collect();
-    let mut readings = cached_ratings(&state, &keys).await;
+    let (mut readings, artwork) = tokio::join!(
+        cached_ratings(&state, &keys),
+        requests_store::face_artwork(&state.pool, &ids)
+    );
+    let artwork = artwork.unwrap_or_default();
     for (key, r) in keys.iter().zip(&found) {
         RatingSource::prefer_tmdb(
             readings.entry(key.clone()).or_default(),
@@ -521,6 +526,7 @@ async fn search(
                 ratings: readings.get(key).map(Vec::as_slice).unwrap_or_default(),
                 year: r.year,
                 poster_path: r.poster_path.as_deref(),
+                poster_hash: artwork.poster(kind, r.tmdb_id, r.poster_path.as_deref()),
                 state: marks.get(key).map(String::as_str),
             }
         })
@@ -587,7 +593,12 @@ async fn title_page_with_selection(
             .filter_map(|card| card.key()),
     );
     let ids: Vec<_> = keys.iter().map(|(_, id)| *id).collect();
-    let (marks, mut cached) = tokio::join!(states(state, &ids), cached_ratings(state, &keys));
+    let (marks, mut cached, art) = tokio::join!(
+        states(state, &ids),
+        cached_ratings(state, &keys),
+        requests_store::face_artwork(&state.pool, &ids)
+    );
+    t.details.artwork = art.unwrap_or_default();
     let title_state = marks.get(&key).cloned();
     for card in t
         .details

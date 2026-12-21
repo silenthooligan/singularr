@@ -400,6 +400,18 @@ pub struct FaceDiscoverItem {
     pub rating: Option<f64>,
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
+    #[serde(
+        default,
+        rename = "posterHash",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub poster_hash: Option<String>,
+    #[serde(
+        default,
+        rename = "backdropHash",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub backdrop_hash: Option<String>,
     pub fetched_at: DateTime<Utc>,
 }
 

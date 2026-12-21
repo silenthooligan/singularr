@@ -1049,7 +1049,7 @@ pub const FACE_EPISODES: FaceGrant = FaceGrant {
 };
 pub const FACE_DISCOVER: FaceGrant = FaceGrant {
     relation: "face_discover",
-    columns: "list, position, kind, tmdb_id, title, year, overview, rating, poster_path, backdrop_path, fetched_at",
+    columns: "list, position, kind, tmdb_id, title, year, overview, rating, poster_path, backdrop_path, fetched_at, poster_hash, backdrop_hash",
 };
 pub const FACE_RATING_SOURCES: FaceGrant = FaceGrant {
     relation: "face_rating_sources",
@@ -1486,6 +1486,46 @@ pub async fn face_ratings(
             .push(reading);
     }
     Ok(result)
+}
+
+/// One bounded read for the page. Never project private title metadata,
+/// manager ids or file locations into the Requests service.
+pub async fn face_artwork(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<crate::metadata::tmdb::ViewerArtwork, sqlx::Error> {
+    use crate::metadata::tmdb::ViewerArtwork;
+    if ids.is_empty() || ids.len() > 250 {
+        return Ok(ViewerArtwork::default());
+    }
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT DISTINCT kind, tmdb_id, poster_path, poster_hash, backdrop_path, backdrop_hash
+         FROM face_discover WHERE tmdb_id=ANY($1) AND tmdb_id>0
+          AND (poster_hash IS NOT NULL OR backdrop_hash IS NOT NULL) LIMIT 250",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut images = ViewerArtwork::default();
+    for (kind, id, poster, small, backdrop, wide) in rows {
+        if let Some((path, hash)) = poster.zip(small) {
+            images.posters.insert((kind.clone(), id, path), hash);
+        }
+        if let Some((path, hash)) = backdrop.zip(wide) {
+            images.backdrops.insert((kind, id, path), hash);
+        }
+    }
+    Ok(images)
 }
 
 /// Every stored discover list, in order.

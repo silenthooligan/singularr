@@ -16,6 +16,15 @@ async fn artwork_rollback_preserves_links_if_a_later_migration_is_installed() {
     .execute(&mut *conn)
     .await
     .unwrap();
+    let err = sqlx::raw_sql(include_str!("../../rollback/0109_viewer_artwork.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    assert!(
+        err.to_string()
+            .contains("Another migration was applied after 0109")
+    );
     let err = sqlx::raw_sql(include_str!("../../rollback/0105_artwork_references.sql"))
         .execute(&mut *conn)
         .await
@@ -137,6 +146,64 @@ async fn title_artwork_belongs_to_the_current_record_and_owner() {
     let (_, _, cached) = call(&restart, "GET", title, owner, None).await;
     assert_eq!(cached["posterHash"], expected);
     assert_eq!(cached["backdropHash"], wide);
+    // The same recorded images are eligible only through the viewer's own list.
+    use singularr::requests::store as rs;
+    let (role, face) = face_role(&t).await;
+    let viewer = |kind: &'static str, id: i64| {
+        let face = &face;
+        async move {
+            let art = rs::face_artwork(face, &[id]).await?;
+            Ok::<_, sqlx::Error>((
+                art.poster(kind, id, Some("/dock.png")).map(str::to_owned),
+                art.backdrop(kind, id, Some("/pier.png")).map(str::to_owned),
+            ))
+        }
+    };
+    assert_eq!(viewer("movie", 819).await.unwrap(), (None, None));
+    sqlx::query("INSERT INTO discover_items(list,position,kind,tmdb_id,title,poster_path,backdrop_path,fetched_at)
+         VALUES ('popular',0,'movie',819,'Dock','/dock.png','/pier.png',now()),
+                ('popular',1,'show',819,'Pier','/pier.png','/dock.png',now())")
+       .execute(&t.pool).await.unwrap();
+    let visible = rs::face_discover(&face).await.unwrap();
+    sqlx::query("UPDATE artwork_references SET thumbhash=NULL WHERE source=$1")
+        .bind(poster.rsplit('/').next().unwrap())
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        viewer("movie", 819).await.unwrap(),
+        (None, Some(wide.clone()))
+    );
+    assert_eq!(
+        call(&restart, "GET", poster, owner, None).await.0,
+        StatusCode::OK
+    );
+    assert!(offline.urls_seen().is_empty());
+    assert_eq!(visible.len(), 2);
+    let record = json!(visible[0]);
+    assert_eq!(record["posterHash"], expected);
+    assert_eq!(record["backdropHash"], wide);
+    assert!(record.get("source").is_none() && record.get("artwork").is_none());
+    assert_eq!(
+        viewer("movie", 819).await.unwrap(),
+        (Some(expected.clone()), Some(wide.clone()))
+    );
+    assert_eq!(viewer("movie", 820).await.unwrap(), (None, None));
+    assert_eq!(viewer("show", 819).await.unwrap(), (None, None));
+    assert!(visible[1].poster_hash.is_none() && visible[1].backdrop_hash.is_none());
+    sqlx::query("UPDATE discover_items SET poster_path='/changed.png' WHERE kind='movie'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        viewer("movie", 819).await.unwrap(),
+        (None, Some(wide.clone()))
+    );
+    sqlx::query("DELETE FROM discover_items")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(viewer("movie", 819).await.unwrap(), (None, None));
     assert_eq!(
         call(&restart, "GET", poster, owner, None).await.0,
         StatusCode::OK
@@ -325,7 +392,25 @@ async fn title_artwork_belongs_to_the_current_record_and_owner() {
         call(&restart, "GET", backdrop, owner, None).await.0,
         StatusCode::NOT_FOUND
     );
-    t.drop_db().await;
+    // A custom viewer role retains its original SELECT and no access to the table.
+    let mut conn = t.pool.acquire().await.unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0109_viewer_artwork.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert!(!super::native_monitoring_down::applied(&t.pool, 109).await);
+    sqlx::query("SELECT poster_path,backdrop_path FROM face_discover LIMIT 0")
+        .execute(&face)
+        .await
+        .unwrap();
+    assert!(denied(
+        &sqlx::query("SELECT * FROM artwork_references")
+            .execute(&face)
+            .await
+            .unwrap_err()
+    ));
+    drop_role(t, &role, face).await;
 }
 
 #[tokio::test]

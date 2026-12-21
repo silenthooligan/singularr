@@ -61,8 +61,8 @@ impl Reference {
     }
 
     pub(crate) async fn local(&self, pool: &PgPool, data: &Path) -> Option<Picture> {
-        let id = sqlx::query_scalar::<_, String>(
-            "SELECT artwork FROM artwork_references WHERE source = $1",
+        let (id, needs_hash) = sqlx::query_as::<_, (String, bool)>(
+            "SELECT artwork, thumbhash IS NULL FROM artwork_references WHERE source = $1",
         )
         .bind(self.revision())
         .fetch_optional(pool)
@@ -70,16 +70,34 @@ impl Reference {
         .ok()??;
         let permit = READERS.acquire().await.ok()?;
         let data = data.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let picture = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             read(&data, &id, Size::Detail)
         })
         .await
         .ok()?
-        .ok()
+        .ok()?;
+        // Older links have no placeholder. Backfill only the exact entry
+        // verified on disk, without refreshing retention or changing a newer link.
+        if needs_hash {
+            let _ = sqlx::query(
+                "UPDATE artwork_references SET thumbhash = $3
+                  WHERE source = $1 AND artwork = $2 AND thumbhash IS NULL",
+            )
+            .bind(self.revision())
+            .bind(&picture.artwork.id)
+            .bind(&picture.artwork.thumbhash)
+            .execute(pool)
+            .await;
+        }
+        Some(picture)
     }
 
-    pub(crate) async fn link(&self, pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
+    pub(crate) async fn link(
+        &self,
+        pool: &PgPool,
+        artwork: &super::Artwork,
+    ) -> Result<(), sqlx::Error> {
         // Serialize only the short admission transaction. An evicted file
         // leaves a cache miss. The next successful fetch replaces the link.
         let mut tx = pool.begin().await?;
@@ -87,12 +105,14 @@ impl Reference {
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "INSERT INTO artwork_references (source, artwork) VALUES ($1, $2)
+            "INSERT INTO artwork_references (source, artwork, thumbhash) VALUES ($1, $2, $3)
                      ON CONFLICT (source) DO UPDATE SET artwork = EXCLUDED.artwork,
+                     thumbhash = EXCLUDED.thumbhash,
                      stored_at = clock_timestamp()",
         )
         .bind(self.revision())
-        .bind(id)
+        .bind(&artwork.id)
+        .bind(&artwork.thumbhash)
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM artwork_references WHERE source IN

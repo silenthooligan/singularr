@@ -120,6 +120,9 @@ p { margin: 0 0 var(--mq-3); }
 .rq-detail-hero--poster { grid-template-columns: clamp(68px, 18vw, 146px) minmax(0, 1fr); }
 .rq-title-backdrop { position: absolute; z-index: -1; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: .16; }
 .rq-title-poster { inline-size: 100%; height: auto; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 6px; grid-row: 1 / 3; align-self: start; }
+.rq-preview { display: block; overflow: hidden; }
+.rq-preview:not(.rq-title-backdrop) { position: relative; }
+.rq-preview > svg, .rq-preview > .rq-loaded { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .rq-title-heading, .rq-title-action { min-inline-size: 0; }
 .rq-detail h1 { font-size: clamp(1.6rem, 4vw, 3.2rem); line-height: 1.08; margin-block: 4px 8px; overflow-wrap: anywhere; }
 .rq-detail-hero .rq-facts, .rq-type { margin: 0; }

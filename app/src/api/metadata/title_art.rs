@@ -145,7 +145,7 @@ pub(super) async fn get_image(
                 .await
                 .map_err(|_| unavailable())?
                 .ok_or_else(missing)?;
-            image.link(&state.pool, &stored.id).await?;
+            image.link(&state.pool, &stored).await?;
             image
                 .local(&state.pool, data)
                 .await

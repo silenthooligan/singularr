@@ -52,6 +52,8 @@ pub(super) async fn the_face_role_holds(t: TestDb, journal: &Journal, recorded: 
     // with the players' addresses.
     for table in [
         "setup_state",
+        "artwork_references",
+        "discover_items",
         "plex_connection",
         "episode_fulfillments",
         "episode_fulfillment_facts",

@@ -93,9 +93,32 @@ pub struct TmdbTitle {
     pub seasons: Vec<TmdbSeason>,
 }
 
+/// Only a matching image from the signed-in viewer's Discover list is eligible.
+/// Records fetched directly for a title or search can be newer than that list.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ViewerArtwork {
+    pub(crate) posters: std::collections::HashMap<(String, i64, String), String>,
+    pub(crate) backdrops: std::collections::HashMap<(String, i64, String), String>,
+}
+
+impl ViewerArtwork {
+    pub fn poster(&self, kind: &str, id: i64, path: Option<&str>) -> Option<&str> {
+        self.posters
+            .get(&(kind.to_owned(), id, path?.to_owned()))
+            .map(String::as_str)
+    }
+    pub fn backdrop(&self, kind: &str, id: i64, path: Option<&str>) -> Option<&str> {
+        self.backdrops
+            .get(&(kind.to_owned(), id, path?.to_owned()))
+            .map(String::as_str)
+    }
+}
+
 /// Public metadata from the signed-in viewer's one TMDB read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ViewerDetails {
+    /// Supplied by the viewer's Discover view after the title read.
+    pub artwork: ViewerArtwork,
     pub certification: Option<String>,
     pub region: String,
     pub tagline: Option<String>,
@@ -130,6 +153,7 @@ pub fn viewer_record(
         .collect();
     Some(TmdbTitle {
         details: ViewerDetails {
+            artwork: ViewerArtwork::default(),
             certification: title.certification,
             region: region.to_string(),
             tagline: title.tagline,

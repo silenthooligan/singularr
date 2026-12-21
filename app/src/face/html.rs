@@ -9,6 +9,8 @@ use crate::requests::model::{FaceMyRequest, FaceRules, FaceSession};
 use crate::requests::rules::seasons_text;
 use std::sync::LazyLock;
 
+mod placeholder;
+
 /// Text for an HTML text node or a quoted attribute.
 pub fn esc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -244,6 +246,7 @@ pub struct Card<'a> {
     pub title: &'a str,
     pub year: Option<i32>,
     pub poster_path: Option<&'a str>,
+    pub poster_hash: Option<&'a str>,
     pub state: Option<&'a str>,
     pub ratings: &'a [RatingSource],
 }
@@ -254,12 +257,16 @@ pub fn title_href(kind: &str, tmdb_id: i64) -> String {
     format!("/{segment}/{tmdb_id}")
 }
 
-fn poster(path: Option<&str>, alt: &str) -> String {
+fn poster(path: Option<&str>, alt: &str, hash: Option<&str>) -> String {
     match image_url(path, POSTER_SIZE) {
-        Some(url) => format!(
-            r#"<img class="rq-poster" src="{}" alt="{}" loading="lazy" width="342" height="513" referrerpolicy="no-referrer">"#,
-            esc(&url),
-            esc(alt)
+        Some(url) => placeholder::under(
+            format!(
+                r#"<img class="rq-poster" src="{}" alt="{}" loading="lazy" width="342" height="513" referrerpolicy="no-referrer">"#,
+                esc(&url),
+                esc(alt)
+            ),
+            "rq-poster",
+            hash,
         ),
         None => r#"<div class="rq-poster-none" aria-hidden="true"></div>"#.to_string(),
     }
@@ -457,7 +464,7 @@ pub fn cards(items: &[Card<'_>], selection: Option<&[&str]>) -> String {
         out.push_str(&format!(
             r#"<li class="rq-card"><a href="{}">{}<div class="rq-card-title">{}{}</div>{year}{ratings}</a></li>"#,
             title_href(c.kind, c.tmdb_id),
-            poster(c.poster_path, ""),
+            poster(c.poster_path, "", c.poster_hash),
             esc(c.title),
             state_badge(c.state)
         ));
@@ -583,6 +590,7 @@ fn related_section(t: &TmdbTitle, selection: Option<&[&str]>) -> String {
                 title: &r.title,
                 year: r.year,
                 poster_path: r.poster.as_deref(),
+                poster_hash: t.details.artwork.poster(&r.kind, id, r.poster.as_deref()),
                 state: r.state.as_deref(),
                 ratings: &r.rating_sources,
             })
@@ -710,6 +718,28 @@ pub fn title(
             )
         })
         .unwrap_or_default();
+    let art = if art.is_empty() {
+        art
+    } else {
+        placeholder::under(
+            art,
+            "rq-title-poster",
+            t.details
+                .artwork
+                .poster(kind, t.tmdb_id, t.poster_path.as_deref()),
+        )
+    };
+    let backdrop = if backdrop.is_empty() {
+        backdrop
+    } else {
+        placeholder::under(
+            backdrop,
+            "rq-title-backdrop",
+            t.details
+                .artwork
+                .backdrop(kind, t.tmdb_id, t.backdrop_path.as_deref()),
+        )
+    };
     let visual = if art.is_empty() {
         ""
     } else {
@@ -1726,6 +1756,7 @@ mod tests {
                 title: "Signal Coast",
                 year: Some(2026),
                 poster_path: None,
+                poster_hash: None,
                 state: None,
                 ratings: &facts,
             }],
@@ -1906,6 +1937,88 @@ mod tests {
     }
 
     #[test]
+    fn desktop_viewer_artwork() {
+        let viewer = person(false);
+        let shell = Shell {
+            person: &viewer,
+            owner_url: None,
+            poster_sources: None,
+            here: Here::Title,
+        };
+        let fixture = |wide: bool| {
+            let (w, h) = if wide { (40, 20) } else { (20, 30) };
+            let rgba: Vec<u8> = (0..h)
+                .flat_map(|y| {
+                    (0..w).flat_map(move |x| {
+                        if x + y < 24 {
+                            [15, 70, 132, 255]
+                        } else {
+                            [180, 124, 61, 255]
+                        }
+                    })
+                })
+                .collect();
+            singularr_platform::smtp::base64(
+                &crate::metadata::thumbhash::encode(w, h, &rgba).unwrap(),
+            )
+        };
+        let poster = fixture(false);
+        let wide = fixture(true);
+        let mut t = a_title(crate::catalog::model::TitleKind::Movie);
+        t.poster_path = Some("/poster.png".into());
+        t.backdrop_path = Some("/backdrop.png".into());
+        let render = |t: &TmdbTitle| title(&shell, t, &[], None, &[], None, None);
+        let plain = render(&t);
+        assert!(!plain.contains("data-thumbhash"));
+        let key = |path: &str| ("movie".to_owned(), 42, path.to_owned());
+        t.details
+            .artwork
+            .posters
+            .insert(key("/poster.png"), "invalid<value>".into());
+        t.details
+            .artwork
+            .backdrops
+            .insert(key("/backdrop.png"), "AAAAAAAA".into());
+        assert_eq!(render(&t), plain);
+        t.details
+            .artwork
+            .posters
+            .insert(key("/poster.png"), poster.clone());
+        t.details
+            .artwork
+            .backdrops
+            .insert(key("/backdrop.png"), wide);
+        let detail = render(&t);
+        assert_eq!(detail.matches("data-thumbhash=").count(), 2);
+        assert_eq!(detail.matches("<rect width=").count(), 2);
+        let list = discover(
+            &shell,
+            &[(
+                "Popular movies",
+                vec![Card {
+                    kind: "movie",
+                    tmdb_id: 42,
+                    title: "Signal Coast",
+                    year: Some(2026),
+                    poster_path: Some("/poster.png"),
+                    poster_hash: Some(&poster),
+                    state: None,
+                    ratings: &[],
+                }],
+            )],
+            true,
+        );
+        assert_eq!(list.matches("data-thumbhash=").count(), 1);
+        for page in [&detail, &list] {
+            assert!(!page.contains("<script") && !page.contains(" style="));
+        }
+        println!(
+            "DESKTOP_VIEWER_ART {}",
+            serde_json::json!({"detail":detail,"discover":list,"plain":plain,"csp":crate::face::routes::CSP})
+        );
+    }
+
+    #[test]
     fn a_title_card_links_to_its_page_with_its_state() {
         let html = cards(
             &[Card {
@@ -1914,6 +2027,7 @@ mod tests {
                 title: "A Show",
                 year: Some(2008),
                 poster_path: Some("/p.jpg"),
+                poster_hash: None,
                 state: Some("requested"),
                 ratings: &[],
             }],
