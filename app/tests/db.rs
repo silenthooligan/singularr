@@ -30,7 +30,7 @@ use singularr::core::runtime;
 use singularr::core::{db, store as core_store};
 use singularr::engines::RequestSite;
 use singularr::engines::arr::{ArrClient, Radarr, Sonarr};
-use singularr::engines::qbit::Qbit;
+use singularr::engines::qbit::connect as connect_qbit;
 use singularr::engines::service::{EngineSet, EngineSlot, PassOk, statuses};
 use singularr::engines::{ClientDownload, DownloadClient, LibraryEngine};
 use singularr::homemovies::model::{InboxQuery, TapePatch, TapeQuery};

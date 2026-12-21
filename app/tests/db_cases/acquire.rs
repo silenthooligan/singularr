@@ -34,7 +34,7 @@ async fn downloads_get_owners_and_stuck_ones_and_orphans_are_journaled() {
         RADARR,
         &out,
     )));
-    let qbit = Qbit::new(
+    let qbit = connect_qbit(
         &DownloadClientConfig {
             id: "qbittorrent".to_string(),
             kind: ClientKind::Qbittorrent,

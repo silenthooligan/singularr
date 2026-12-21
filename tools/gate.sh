@@ -247,10 +247,10 @@ connector_dependencies() {
     return 1
   fi
 }
-for connector in processing requests metadata; do
+for connector in processing requests metadata downloads; do
   step other "$connector connector dependency check" connector_dependencies "$connector"
 done
-for connector in znab prowlarr tautulli processing requests metadata; do
+for connector in znab prowlarr tautulli processing requests metadata downloads; do
   tests "singularr-connector-$connector alone" -p "singularr-connector-$connector"
 done
 # The platform alone, against the same server: its database tests (keys, the journal, the

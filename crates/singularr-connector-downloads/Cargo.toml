@@ -1,0 +1,17 @@
+[package]
+name = "singularr-connector-downloads"
+description = "Download client protocols for Singularr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tokio = { version = "1", features = ["time"] }
+serde.workspace = true
+serde_json.workspace = true
+singularr-sdk.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

@@ -89,7 +89,7 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
         200,
         &torrents.to_string(),
     );
-    let qbit = Qbit::new(
+    let qbit = connect_qbit(
         &DownloadClientConfig {
             id: "qbittorrent".to_string(),
             kind: ClientKind::Qbittorrent,
