@@ -12,6 +12,7 @@
 //!   every write carries its CSRF token. The sign-in's own routes are in [`signin`]. The keys' routes are the owner's alone: a key never makes, widens or revokes a key
 //!   ([`Caller::owner_only`]).
 
+pub mod administration;
 pub mod signin;
 
 use crate::auth::{self, Caller};

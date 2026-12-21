@@ -66,6 +66,47 @@ async fn every_operation_but_the_health_refuses_a_request_without_a_caller() {
     assert!(asked > 100, "{asked} operations asked");
 }
 
+/// Even without the read middleware, each administration handler requires the caller before
+/// reading the database, parsing a body or looking up a job.
+#[tokio::test]
+async fn settings_and_jobs_require_a_caller_even_without_the_read_layer() {
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(200))
+        .connect_lazy("postgres://x@127.0.0.1:1/x")
+        .unwrap();
+    let app =
+        singularr_platform::api::administration::router().with_state(state(&pool, Journal::new()));
+    for (method, path) in [
+        ("GET", "/settings"),
+        ("PATCH", "/settings"),
+        ("GET", "/jobs"),
+        ("POST", "/jobs/unknown/run"),
+    ] {
+        let (status, _, problem) = call(&app, method, path, &[], None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+        assert_eq!(problem["code"], "singularr.unauthorized", "{method} {path}");
+    }
+
+    let key = singularr::core::auth::Caller::Key {
+        id: 1,
+        name: "Reader".to_string(),
+        grants: Vec::new(),
+    };
+    let reader = app.layer(axum::Extension(key));
+    for (method, path, body) in [
+        (
+            "PATCH",
+            "/settings",
+            Some(r#"{"values":{"general.name":"Changed"}}"#),
+        ),
+        ("POST", "/jobs/unknown/run", None),
+    ] {
+        let (status, _, problem) = call(&reader, method, path, &[], body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        assert_eq!(problem["code"], "singularr.forbidden", "{method} {path}");
+    }
+}
+
 /// Every write of the API's document, sent with the owner's session from another site, is
 /// refused before it does anything (403 `singularr.cross_origin`): an `Origin` that is not the
 /// workspace's, or a `Sec-Fetch-Site` that is not `same-origin` or `none`. The same write from

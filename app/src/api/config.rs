@@ -13,9 +13,9 @@
 
 use super::panels::{
     self, CacheView, CheckEntry, IntegrationDetail, IntegrationPanel, IntegrationPanels,
-    IntegrationPatch, IntegrationTest, JobsPanel, LibraryFacts, LibraryPanels, PeoplePanel,
-    PersonView, ServiceView, Started, SystemLinks, SystemPaths, SystemView, check,
-    integration_name, integration_panel, libraries_panel, provider_panel, schedule_view,
+    IntegrationPatch, IntegrationTest, LibraryFacts, LibraryPanels, PeoplePanel, PersonView,
+    ServiceView, Started, SystemLinks, SystemPaths, SystemView, check, integration_name,
+    integration_panel, libraries_panel, provider_panel, schedule_view,
 };
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
@@ -36,10 +36,7 @@ use crate::engines::Protocol;
 use crate::engines::access::{AccessError, AccessState};
 use crate::engines::service::integration_view;
 use crate::engines::store as engine_store;
-use crate::settings::PatchError;
-use crate::settings::model::{
-    FieldView, OptionView, SettingsPatch, SettingsRefused, SettingsSaved, SettingsView,
-};
+use crate::settings::model::{FieldView, OptionView, SettingsSaved};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -47,6 +44,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::Utc;
 use serde_json::json;
+use singularr_platform::api::administration;
 use singularr_sdk::indexers::IndexerInventory;
 use singularr_sdk::manifest::{Kind, Manifest};
 use utoipa::OpenApi;
@@ -59,123 +57,160 @@ pub fn setting(state: &AppState, key: &str) -> serde_json::Value {
     state.settings.value(key)
 }
 
-/// Every setting: the sections of the Settings page, their groups and fields, each field with
-/// its type, its value in force, its default, where the value comes from (`default`,
-/// `environment` with the variable, `file` with the instance file, `saved`) and whether it can
-/// be saved here. A secret is never sent: it says only whether it is set. Values each person sets
-/// for themselves (`scope: user`) are the caller's own, with the installation's next to them.
-#[utoipa::path(get, path = "/api/v1/settings", tag = "settings",
-    responses((status = 200, body = SettingsView), (status = 401, body = ProblemDoc)))]
-async fn settings_view(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-) -> Result<Json<SettingsView>, AppError> {
-    read_pins(&state).await;
-    Ok(Json(state.settings.fresh_view(&state.pool, &caller).await?))
-}
+#[async_trait::async_trait]
+impl administration::Administration for AppState {
+    type Config = crate::core::config::Config;
 
-/// The settings show what the flows folder's controller file pins as it was last read
-/// (`processing::setup`): read the folder first, again only when one of its files changed, so a
-/// view and a save know what the file names.
-async fn read_pins(state: &AppState) {
-    if state.config.flows_path.is_some() {
-        crate::processing::flows::setup(state.config.flows_path.as_deref(), &state.settings, false)
-            .await;
+    fn settings(&self) -> &crate::settings::Settings {
+        &self.settings
     }
-}
 
-/// Save settings: `{"values": {"general.name": "Home"}}`. `null` takes a saved value away.
-/// With `"scope": "user"` the values are the caller's own (appearance). All or nothing: a value
-/// that is refused stores none, and the answer is 422 with the reason per key. Every change is a
-/// `setting_changed` event; it takes effect at once unless `restart` says otherwise.
-#[utoipa::path(patch, path = "/api/v1/settings", tag = "settings", request_body = SettingsPatch,
-    responses((status = 200, body = SettingsSaved), (status = 422, description = "Nothing was saved: why, by key", body = SettingsRefused),
-        (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn settings_patch(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiJson(patch): ApiJson<SettingsPatch>,
-) -> Result<Response, AppError> {
-    read_pins(&state).await;
-    let saved = match state
-        .settings
-        .patch(&state.pool, &state.journal, &caller, &patch)
-        .await
-    {
-        Ok(saved) => saved,
-        Err(PatchError::Forbidden(why)) => return Err(AppError::Forbidden(why)),
-        Err(PatchError::Refused(errors)) => {
-            return Ok((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(SettingsRefused { errors }),
+    /// The settings show what the flows folder's controller file pins as it was last read
+    /// (`processing::setup`): read the folder first, again only when one of its files changed, so a
+    /// view and a save know what the file names.
+    async fn read_pins(&self) {
+        if self.config.flows_path.is_some() {
+            crate::processing::flows::setup(
+                self.config.flows_path.as_deref(),
+                &self.settings,
+                false,
             )
-                .into_response());
+            .await;
         }
-        Err(PatchError::Db(e)) => return Err(AppError::Db(e)),
-    };
-    // The portal links the owner to the workspace's address from its own table.
-    if saved.saved.iter().any(|k| k == "general.url") {
-        let rules = &state.requests.rules;
-        crate::requests::store::write_face_settings(
-            &state.pool,
-            i32::try_from(rules.max_seasons).unwrap_or(i32::MAX),
-            &rules.gated_sites(),
-            state.settings.text("general.url").as_deref(),
-        )
-        .await?;
     }
-    // The policy's source puts the policy file or the saved model in force at once.
-    if saved
-        .saved
-        .iter()
-        .any(|k| k == crate::policy::saved::SOURCE)
-    {
-        super::profiles::apply_source(&state).await?;
+
+    async fn apply_saved(&self, saved: &SettingsSaved) -> AppResult<()> {
+        // The portal links the owner to the workspace's address from its own table.
+        if saved.saved.iter().any(|k| k == "general.url") {
+            let rules = &self.requests.rules;
+            crate::requests::store::write_face_settings(
+                &self.pool,
+                i32::try_from(rules.max_seasons).unwrap_or(i32::MAX),
+                &rules.gated_sites(),
+                self.settings.text("general.url").as_deref(),
+            )
+            .await?;
+        }
+        // The policy's source puts the policy file or the saved model in force at once.
+        if saved
+            .saved
+            .iter()
+            .any(|k| k == crate::policy::saved::SOURCE)
+        {
+            super::profiles::apply_source(self).await?;
+        }
+        // The flows' source puts the flows folder in force at once: its changed flows are recorded.
+        if saved
+            .saved
+            .iter()
+            .any(|k| k == crate::processing::flows::SOURCE)
+        {
+            super::processing_flows::apply_source(self).await?;
+        }
+        // The location database's download, turned on or off: its job runs now.
+        if saved
+            .saved
+            .iter()
+            .any(|k| k == crate::plays::locations::DOWNLOAD)
+        {
+            crate::plays::locations::wake(&self.pool).await;
+        }
+        // The guide catalog's download, turned on or off: its job runs now.
+        if saved.saved.iter().any(|k| k == crate::guides::DOWNLOAD)
+            && let Err(e) = crate::guides::pass::wake(&self.pool).await
+        {
+            tracing::warn!(error = %e, "the guide catalog's job was not asked for");
+        }
+        // The histories' interval: their schedules take it now. The setting is saved either way: a
+        // schedule that does not take it takes it at the next start.
+        if saved
+            .saved
+            .iter()
+            .any(|k| k == crate::plays::model::HISTORY_EVERY)
+            && let Err(e) =
+                crate::lifecycle::jobs::retime_plays(&self.pool, &self.settings, &self.engines)
+                    .await
+        {
+            tracing::warn!(error = %e, "the plays' schedules did not take the saved interval: the next start applies it");
+        }
+        // Addresses turned off: the kept ones go now, not at the next housekeeping (which never
+        // runs with the sync off).
+        if saved
+            .saved
+            .iter()
+            .any(|k| k == crate::plays::model::KEEP_ADDRESSES)
+            && !crate::plays::service::keep_addresses(&self.settings)
+        {
+            crate::plays::store::forget_addresses(&self.pool).await?;
+        }
+        Ok(())
     }
-    // The flows' source puts the flows folder in force at once: its changed flows are recorded.
-    if saved
-        .saved
-        .iter()
-        .any(|k| k == crate::processing::flows::SOURCE)
-    {
-        super::processing_flows::apply_source(&state).await?;
+
+    fn sync_enabled(&self) -> bool {
+        self.config.sync.enabled
     }
-    // The location database's download, turned on or off: its job runs now.
-    if saved
-        .saved
-        .iter()
-        .any(|k| k == crate::plays::locations::DOWNLOAD)
-    {
-        crate::plays::locations::wake(&state.pool).await;
+
+    async fn cache(&self) -> AppResult<Vec<CacheView>> {
+        let mut cache = Vec::new();
+        if let Some((entries, size)) =
+            crate::settings::store::table_facts(&self.pool, "metadata_cache").await?
+        {
+            cache.push(CacheView {
+                id: "metadata".to_string(),
+                label: "Metadata".to_string(),
+                entries,
+                size,
+                detail: format!(
+                    "Records {} d, lists and searches {} d",
+                    crate::metadata::records::RECORD_TTL,
+                    crate::metadata::records::LIST_TTL
+                ),
+            });
+        }
+        if let Some((entries, size)) =
+            crate::settings::store::table_facts(&self.pool, "request_media").await?
+        {
+            cache.push(CacheView {
+                id: "lookups".to_string(),
+                label: "Title lookups".to_string(),
+                entries,
+                size,
+                detail: "Request titles from Seerr".to_string(),
+            });
+        }
+        cache.push(CacheView {
+            id: "images".to_string(),
+            label: "Artwork".to_string(),
+            entries: 0,
+            size: 0,
+            detail: "Not cached".to_string(),
+        });
+        Ok(cache)
     }
-    // The guide catalog's download, turned on or off: its job runs now.
-    if saved.saved.iter().any(|k| k == crate::guides::DOWNLOAD)
-        && let Err(e) = crate::guides::pass::wake(&state.pool).await
-    {
-        tracing::warn!(error = %e, "the guide catalog's job was not asked for");
+
+    fn job_keys(&self) -> Vec<String> {
+        crate::lifecycle::jobs::listed_keys(&self.config, &self.engines)
     }
-    // The histories' interval: their schedules take it now. The setting is saved either way: a
-    // schedule that does not take it takes it at the next start.
-    if saved
-        .saved
-        .iter()
-        .any(|k| k == crate::plays::model::HISTORY_EVERY)
-        && let Err(e) =
-            crate::lifecycle::jobs::retime_plays(&state.pool, &state.settings, &state.engines).await
-    {
-        tracing::warn!(error = %e, "the plays' schedules did not take the saved interval: the next start applies it");
+
+    fn job_view(&self, s: &runtime::ScheduleState) -> Option<panels::JobView> {
+        let pass = crate::lifecycle::jobs::listed(&s.key)?;
+        // A media server's sessions read no pass of the server: their label names it all the
+        // same.
+        let sessions = (pass == crate::plays::service::SESSIONS)
+            .then(|| s.key.rsplit_once(':').map(|(server, _)| server))
+            .flatten();
+        let of = s
+            .integration
+            .as_deref()
+            .or(sessions)
+            .map(|id| integration_name(&self.config, id))
+            .unwrap_or_default();
+        Some(schedule_view(s, pass, &of))
     }
-    // Addresses turned off: the kept ones go now, not at the next housekeeping (which never
-    // runs with the sync off).
-    if saved
-        .saved
-        .iter()
-        .any(|k| k == crate::plays::model::KEEP_ADDRESSES)
-        && !crate::plays::service::keep_addresses(&state.settings)
-    {
-        crate::plays::store::forget_addresses(&state.pool).await?;
+
+    fn listed_job(&self, key: &str) -> bool {
+        crate::lifecycle::jobs::listed(key).is_some()
     }
-    Ok(Json(saved).into_response())
 }
 
 // The panels ---------------------------------------------------------------------------------------
@@ -1206,105 +1241,6 @@ async fn people(
     }))
 }
 
-/// Every job this process lists from the job runtime's tables: the reads of each integration,
-/// the plays, the folder scans and the processing rules. Each with how often it runs, its last
-/// run, the result, how long it took, its runs since this start and when it runs next. And what
-/// Singularr keeps to answer faster.
-#[utoipa::path(get, path = "/api/v1/jobs", tag = "system",
-    responses((status = 200, body = JobsPanel), (status = 401, body = ProblemDoc)))]
-async fn jobs_list(State(state): State<AppState>) -> ApiResult<JobsPanel> {
-    let mut cache = Vec::new();
-    if let Some((entries, size)) =
-        crate::settings::store::table_facts(&state.pool, "metadata_cache").await?
-    {
-        cache.push(CacheView {
-            id: "metadata".to_string(),
-            label: "Metadata".to_string(),
-            entries,
-            size,
-            detail: format!(
-                "Records {} d, lists and searches {} d",
-                crate::metadata::records::RECORD_TTL,
-                crate::metadata::records::LIST_TTL
-            ),
-        });
-    }
-    if let Some((entries, size)) =
-        crate::settings::store::table_facts(&state.pool, "request_media").await?
-    {
-        cache.push(CacheView {
-            id: "lookups".to_string(),
-            label: "Title lookups".to_string(),
-            entries,
-            size,
-            detail: "Request titles from Seerr".to_string(),
-        });
-    }
-    cache.push(CacheView {
-        id: "images".to_string(),
-        label: "Artwork".to_string(),
-        entries: 0,
-        size: 0,
-        detail: "Not cached".to_string(),
-    });
-    let mut views = Vec::new();
-    let listed = crate::lifecycle::jobs::listed_keys(&state.config, &state.engines);
-    let keys: Vec<&str> = listed.iter().map(String::as_str).collect();
-    for s in runtime::states(&state.pool, state.settings.started(), &keys).await? {
-        if let Some(pass) = crate::lifecycle::jobs::listed(&s.key) {
-            // A media server's sessions read no pass of the server: their label names it all the
-            // same.
-            let sessions = (pass == crate::plays::service::SESSIONS)
-                .then(|| s.key.rsplit_once(':').map(|(server, _)| server))
-                .flatten();
-            let of = s
-                .integration
-                .as_deref()
-                .or(sessions)
-                .map(|id| integration_name(&state.config, id))
-                .unwrap_or_default();
-            views.push(schedule_view(&s, pass, &of));
-        }
-    }
-    views.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(Json(JobsPanel {
-        jobs: views,
-        cache,
-        sync_enabled: state.config.sync.enabled,
-        since: state.settings.started(),
-    }))
-}
-
-/// Run a job now: its schedule queues a run at once, then keeps its interval.
-#[utoipa::path(post, path = "/api/v1/jobs/{id}/run", tag = "system", params(("id" = String, Path, description = "The job's id: radarr:titles, folder:music")),
-    responses((status = 202, body = Started), (status = 404, body = ProblemDoc), (status = 409, description = "It is running now", body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn job_run(
-    State(state): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Response, AppError> {
-    let none = || AppError::not_found(format!("There is no job `{id}`."));
-    if crate::lifecycle::jobs::listed(&id).is_none() {
-        return Err(none());
-    }
-    let started = match runtime::run_now(&state.pool, &id).await? {
-        runtime::RunNow::Started => true,
-        runtime::RunNow::Running => false,
-        runtime::RunNow::Unknown => return Err(none()),
-    };
-    Ok(if started {
-        (
-            StatusCode::ACCEPTED,
-            Json(Started {
-                started: true,
-                jobs: vec![id],
-            }),
-        )
-            .into_response()
-    } else {
-        conflict("The job is already running.")
-    })
-}
-
 /// This build and this process: version, build, when it started, the mode; the platform
 /// services (database, search, cache, artwork) with what each runs on; what `singularrd doctor`
 /// checks, as data, from what the process knows (it asks no integration); paths and links.
@@ -1571,7 +1507,7 @@ async fn system(
 /// The configuration routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/settings", get(settings_view).patch(settings_patch))
+        .merge(administration::router())
         .route("/integrations", get(integrations))
         .route(
             "/integrations/{id}",
@@ -1607,24 +1543,35 @@ pub fn router() -> Router<AppState> {
             post(super::defined_libraries::apply_scan),
         )
         .route("/people", get(people))
-        .route("/jobs", get(jobs_list))
-        .route("/jobs/{id}/run", post(job_run))
         .route("/system", get(system))
 }
 
 #[derive(OpenApi)]
-#[openapi(
-    paths(
-        settings_view, settings_patch, integrations, integration_one, integration_patch,
-        integration_test, integration_indexers, integration_sync, libraries, super::defined_libraries::create_library, super::defined_libraries::read_defined_library, super::defined_libraries::update_defined_library, super::defined_libraries::archive_library, super::defined_libraries::apply_scan, super::defined_libraries::library_editor_options, super::defined_libraries::library_folders, super::library_configuration::read, super::library_configuration::update, people, jobs_list, job_run, system
-    ),
-    tags((name = "settings", description = "Every setting with its value and its source, and saving them"))
-)]
+#[openapi(paths(
+    integrations,
+    integration_one,
+    integration_patch,
+    integration_test,
+    integration_indexers,
+    integration_sync,
+    libraries,
+    super::defined_libraries::create_library,
+    super::defined_libraries::read_defined_library,
+    super::defined_libraries::update_defined_library,
+    super::defined_libraries::archive_library,
+    super::defined_libraries::apply_scan,
+    super::defined_libraries::library_editor_options,
+    super::defined_libraries::library_folders,
+    super::library_configuration::read,
+    super::library_configuration::update,
+    people,
+    system
+))]
 struct ConfigDoc;
 
 /// The configuration routes' part of the OpenAPI document.
 pub fn openapi() -> utoipa::openapi::OpenApi {
-    ConfigDoc::openapi()
+    ConfigDoc::openapi().merge_from(administration::openapi())
 }
 
 #[cfg(test)]

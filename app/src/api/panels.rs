@@ -17,6 +17,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use singularr_core::Policy;
+pub use singularr_platform::api::administration::{
+    CacheView, JobDeadline, JobView, JobsPanel, Started,
+};
 use singularr_sdk::manifest::{Group, Manifest};
 use std::collections::BTreeMap;
 
@@ -217,13 +220,6 @@ pub struct IntegrationTest {
     pub ms: i64,
     pub version: Option<String>,
     pub detail: String,
-}
-
-/// A run asked for: the jobs woken.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Started {
-    pub started: bool,
-    pub jobs: Vec<String>,
 }
 
 /// The groups of integration types, in the page's order. None is marked as Singularr's own.
@@ -935,64 +931,6 @@ pub fn roles() -> Vec<RoleView> {
 }
 
 // Jobs -------------------------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct JobDeadline {
-    /// The report up to the time the wait ends.
-    pub label: String,
-    pub at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct JobView {
-    /// `radarr:titles`, `folder:music`.
-    pub id: String,
-    pub label: String,
-    pub description: String,
-    /// The integration it reads, when it reads one.
-    pub integration: Option<String>,
-    /// Seconds between runs.
-    pub every: u64,
-    pub last_run: Option<DateTime<Utc>>,
-    /// `ok` or `failed`; absent before its first run.
-    pub last_result: Option<String>,
-    pub last_detail: Option<String>,
-    /// A dated pause from the last run. Older clock-only reports keep their UTC text.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_deadline: Option<JobDeadline>,
-    /// How long the last run took, in milliseconds.
-    pub took: Option<i64>,
-    pub next_run: Option<DateTime<Utc>>,
-    pub running: bool,
-    pub can_run: bool,
-    /// Runs since the process started.
-    pub runs: u64,
-}
-
-/// Something Singularr keeps to answer faster.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct CacheView {
-    pub id: String,
-    pub label: String,
-    /// PostgreSQL's estimate of its rows.
-    pub entries: i64,
-    /// Bytes on disk.
-    pub size: i64,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct JobsPanel {
-    pub jobs: Vec<JobView>,
-    pub cache: Vec<CacheView>,
-    /// The integrations are read (`SINGULARR_SYNC_ENABLED`); off, their jobs do not run.
-    pub sync_enabled: bool,
-    /// What a job knows is since this start.
-    pub since: DateTime<Utc>,
-}
 
 /// A job's words: its label, and what it reads in a few words.
 fn job_words(pass: &str, of: &str) -> (String, String) {
