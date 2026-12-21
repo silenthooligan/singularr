@@ -1904,3 +1904,316 @@ async fn manual_rule_counts_sends_after_protected_files() {
     assert_eq!(staged_calls(&recorded), 0);
     t.drop_db().await;
 }
+
+/// A report only changes the evidence. Sending still requires an enabled rule
+/// and an unclaimed file, including when two workers race.
+#[tokio::test]
+async fn recent_demand_narrows_a_rule_and_never_sends_by_itself() {
+    demand_wait_case("expiry").await;
+}
+
+#[tokio::test]
+async fn demand_wait_respects_a_new_title_protection() {
+    demand_wait_case("protect").await;
+}
+
+#[tokio::test]
+async fn demand_wait_refuses_the_old_file_after_a_rename() {
+    demand_wait_case("rename").await;
+}
+
+#[tokio::test]
+async fn demand_wait_rechecks_the_window_after_a_competing_claim_rolls_back() {
+    demand_wait_case("claim").await;
+}
+
+#[tokio::test]
+async fn demand_wait_records_the_count_at_the_winning_claim() {
+    demand_wait_case("growth").await;
+}
+
+async fn demand_wait_case(change: &'static str) {
+    let Some(t) = TestDb::new(&format!("demand_{change}")).await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::core::outbound::Access;
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    record_processing(&recorded, "hush_health_live.json");
+    let st = state_on(
+        &t.pool,
+        journal.clone(),
+        &[("HUSH_URL", HUSH), ("SINGULARR_SYNC_ENABLED", "true")],
+        recorded.clone(),
+    );
+    ledger_catalog(&t.pool, &journal, &recorded).await;
+    let bridge = st.engines.processor("hush").unwrap().clone();
+    processing::pass(&t.pool, &bridge, processing::Read::Whole)
+        .await
+        .unwrap();
+    st.engines
+        .access
+        .set(
+            &t.pool,
+            &journal,
+            "user:owner@example.com",
+            "hush",
+            Access::Act,
+        )
+        .await
+        .unwrap();
+    let app = routes::router(st.clone());
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let rules = "/api/v1/processing/rules";
+    let app_ref = &app;
+    let auth = &owner;
+    let preview = |min: i32, atmos: bool| async move {
+        call(
+            app_ref,
+            "POST",
+            "/api/v1/processing/rules/preview",
+            auth,
+            Some(&json!({"conditions":{"minDemand":min,"file":{"atmos":atmos}}}).to_string()),
+        )
+        .await
+    };
+    assert_eq!(preview(0, true).await.0, StatusCode::BAD_REQUEST);
+    let (status, _, empty) = preview(2, true).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["count"], 0);
+    let mut draft = json!({"name":"In demand","enabled":false,"when":"request","service":"hush","flow":"audio",
+        "conditions":{"minDemand":0,"file":{"atmos":true}}});
+    assert_eq!(
+        call(&app, "POST", rules, &owner, Some(&draft.to_string()))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    draft["conditions"]["minDemand"] = json!(2);
+    let (status, _, created) = call(&app, "POST", rules, &owner, Some(&draft.to_string())).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_i64().unwrap();
+    let path = format!("{rules}/{id}");
+    let run = format!("{path}/run");
+    let log = format!("{path}/log");
+    let send = || call(&app, "POST", &run, &owner, None);
+    let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let stamp_ref = &stamp;
+    let report = |delivery: String| async move {
+        call(
+            app_ref,
+            "POST",
+            "/api/v1/processing/demand",
+            auth,
+            Some(
+                &json!({
+                  "schemaVersion":1,"deliveryId":delivery,"title":"movie-1495",
+                  "observedAt":stamp_ref
+                })
+                .to_string(),
+            ),
+        )
+        .await
+    };
+    let first = uuid::Uuid::new_v4().to_string();
+    assert_eq!(report(first.clone()).await.0, StatusCode::CREATED);
+    assert_eq!(report(first).await.0, StatusCode::OK);
+    assert_eq!(preview(2, true).await.2["count"], 0);
+    assert_eq!(
+        report(uuid::Uuid::new_v4().to_string()).await.0,
+        StatusCode::CREATED
+    );
+    let found = preview(2, true).await.2;
+    assert_eq!(found["count"], 1, "{found}");
+    assert!(
+        found["files"][0]["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("2 demand reports")
+    );
+    assert_eq!(preview(2, false).await.2["count"], 0);
+    assert_eq!(preview(3, true).await.2["count"], 0);
+    for change in [
+        "UPDATE demand_events SET observed_at=now()-interval '168 hours'",
+        "UPDATE demand_events SET observed_at=now()+interval '60 seconds'",
+        "UPDATE demand_events SET title_key='show-1495'",
+    ] {
+        sqlx::query(change).execute(&t.pool).await.unwrap();
+        assert_eq!(preview(2, true).await.2["count"], 0, "{change}");
+        sqlx::query("UPDATE demand_events SET observed_at=now(), title_key='movie-1495'")
+            .execute(&t.pool)
+            .await
+            .unwrap();
+    }
+    // A reported observation is not an import. The next import reads the
+    // same evidence and logs a shadow decision for a rule that is off.
+    use singularr::core::journal::event;
+    use singularr::processing::rules;
+    let mut watching = draft.clone();
+    watching["when"] = json!("import");
+    let (status, _, watch) = call(&app, "POST", rules, &owner, Some(&watching.to_string())).await;
+    assert_eq!(status, StatusCode::CREATED, "{watch}");
+    let outbox = st.outbox();
+    let policy = ActivePolicy::builtin().policy;
+    let pass = || rules::import_pass(&t.pool, &journal, &st.engines, &policy, true, &outbox);
+    assert_eq!(pass().await.unwrap(), rules::ImportPassed::default());
+    let copy: i64 = sqlx::query_scalar("SELECT id FROM copies WHERE relative_path=$1")
+        .bind(KINGDOM_FILE)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    let mut tx = journal.begin(&t.pool).await.unwrap();
+    tx.append_one(event("copy_added", "copy", copy, "sync:radarr", json!({})))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let import = pass().await.unwrap();
+    assert_eq!((import.imports, import.logged, import.sent), (1, 1, 0));
+    let shadow = processing_store::rule_log(&t.pool, watch["id"].as_i64().unwrap(), 1)
+        .await
+        .unwrap();
+    assert_eq!(shadow[0].outcome, "shadow");
+    assert_eq!(
+        shadow[0].evidence.as_deref(),
+        found["files"][0]["evidence"].as_str()
+    );
+    let history = || call(&app, "GET", &log, &owner, None);
+    assert_eq!(history().await.2["entries"], json!([]));
+    let (status, _, paused) = send().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{paused}");
+    assert_eq!(history().await.2["entries"], json!([]));
+    draft["enabled"] = json!(true);
+    let (status, _, saved) = call(&app, "PUT", &path, &owner, Some(&draft.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    // Wait for the first decision before a second transaction changes it.
+    let mut edit = t.pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *edit)
+        .await
+        .unwrap();
+    if matches!(change, "claim" | "growth") {
+        sqlx::query(
+            "INSERT INTO processing_rule_log
+            (rule_id,rule_version,title_id,copy_id,path,service,flow,outcome)
+            SELECT rule_id,rule_version,title_id,copy_id,path,service,flow,'sending'
+            FROM processing_rule_log WHERE id=$1",
+        )
+        .bind(shadow[0].id)
+        .execute(&mut *edit)
+        .await
+        .unwrap();
+    } else {
+        sqlx::query("SELECT id FROM copies WHERE id=$1 FOR UPDATE")
+            .bind(copy)
+            .execute(&mut *edit)
+            .await
+            .unwrap();
+    }
+    if matches!(change, "expiry" | "claim") {
+        sqlx::query(
+            "UPDATE demand_events SET observed_at=now()-interval '168 hours'+interval '3 seconds'",
+        )
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    }
+    let change_during_wait = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10),async {
+            loop {
+                let waiting:bool=sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))"
+                ).bind(blocker).fetch_one(&t.pool).await.unwrap();
+                if waiting { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.expect("the rule waits for the other transaction");
+        if matches!(change, "expiry" | "claim") {
+            sqlx::query("SELECT pg_sleep(GREATEST(0,extract(epoch FROM max(observed_at)+interval '168 hours'-clock_timestamp()))) FROM demand_events")
+                .execute(&t.pool).await.unwrap();
+            edit.rollback().await.unwrap();
+        } else if change == "growth" {
+            sqlx::query("INSERT INTO demand_events (delivery_id,sender,title_id,title_key,observed_at)
+                         SELECT gen_random_uuid()::text,0,title_id,'movie-1495',now() FROM copies WHERE id=$1")
+                .bind(copy).execute(&t.pool).await.unwrap();
+            edit.rollback().await.unwrap();
+        } else {
+            if change == "protect" {
+                singularr::processing::protections::set(
+                    &t.pool,
+                    &Journal::new(),
+                    "movie",
+                    1495,
+                    None,
+                    "owner",
+                )
+                .await
+                .unwrap();
+            } else {
+                sqlx::query("UPDATE copies SET relative_path='renamed.mkv' WHERE id=$1")
+                    .bind(copy)
+                    .execute(&mut *edit)
+                    .await
+                    .unwrap();
+            }
+            edit.commit().await.unwrap();
+        }
+    };
+    let ((status, _, decision), ()) = tokio::join!(send(), change_during_wait);
+    assert_eq!(status, StatusCode::OK, "{change}: {decision}");
+    if change == "growth" {
+        assert_eq!(decision["sent"], 1, "{decision}");
+        let latest = processing_store::rule_log(&t.pool, id, 1).await.unwrap();
+        assert!(
+            latest[0]
+                .evidence
+                .as_deref()
+                .unwrap()
+                .contains("3 demand reports")
+        );
+        t.drop_db().await;
+        return;
+    }
+    assert_eq!(decision["sent"], 0, "{change}: {decision}");
+    let blocked = history().await.2;
+    assert_eq!(
+        blocked["entries"][0]["outcome"], "skipped",
+        "{change}: {blocked}"
+    );
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM processing_rule_log WHERE rule_id=$1 AND (act_id IS NOT NULL OR run_id IS NOT NULL OR outcome IN ('sending','queued'))")
+       .bind(id).fetch_one(&t.pool).await.unwrap(),0);
+    if change != "expiry" {
+        t.drop_db().await;
+        return;
+    }
+    sqlx::query("UPDATE demand_events SET observed_at=now()")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(send(), send());
+    for status in [a.0, b.0] {
+        assert!(matches!(status, StatusCode::OK | StatusCode::CONFLICT));
+    }
+    assert_eq!(
+        a.2["sent"].as_i64().unwrap_or_default() + b.2["sent"].as_i64().unwrap_or_default(),
+        1
+    );
+    let recent = history().await.2;
+    assert!(
+        recent["entries"][0]["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("2 demand reports")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM processing_rule_log WHERE rule_id=$1 AND act_id IS NOT NULL"
+        )
+        .bind(id)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap(),
+        1
+    );
+    t.drop_db().await;
+}

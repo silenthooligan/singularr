@@ -74,6 +74,31 @@ pub struct RuleConditions {
     /// is not known matches neither.
     pub min_bitrate: Option<f64>,
     pub max_bitrate: Option<f64>,
+    /// Minimum accepted reports for this title during the preceding 168 hours.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_minimum"
+    )]
+    #[schema(schema_with = demand_schema)]
+    pub min_demand: Option<u32>,
+}
+
+// The automatically derived optional integer has a null default. Only
+// omission is valid here, and values above the signed 32-bit range are valid.
+fn demand_schema() -> utoipa::openapi::schema::Object {
+    use utoipa::openapi::schema::{ObjectBuilder, Type};
+    ObjectBuilder::new()
+        .schema_type(Type::Integer)
+        .description(Some("Minimum accepted reports for this title during the preceding 168 hours. Omit to disable."))
+        .minimum(Some(1_i64))
+        .maximum(Some(i64::from(u32::MAX)))
+        .build()
+}
+
+// Omission keeps old rules unchanged. An explicit null or zero cannot
+// silently remove a condition while editing an enabled rule.
+fn read_minimum<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    std::num::NonZeroU32::deserialize(d).map(|minimum| Some(minimum.get()))
 }
 
 impl RuleConditions {
@@ -83,6 +108,7 @@ impl RuleConditions {
             && self.traits.is_empty()
             && self.min_bitrate.is_none()
             && self.max_bitrate.is_none()
+            && self.min_demand.is_none()
             && self.file == Condition::default()
     }
 }
@@ -184,6 +210,7 @@ pub use super::sends::NO_CLEAR_ANSWER;
 /// A file of the library, read for the rules.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RuleFile {
+    pub demand: i64,
     pub copy: i64,
     pub import_identity: Value,
     pub title: TitleRef,
@@ -228,6 +255,7 @@ impl RuleFile {
             .and_then(|t| t.as_str())
             .and_then(seconds);
         RuleFile {
+            demand: row.demand,
             copy: row.id,
             path: row.full_path(),
             import_identity: row.import_identity,
@@ -257,6 +285,13 @@ impl RuleFile {
 /// Whether a file meets a rule's conditions, and on what evidence. `None`: it does not.
 pub fn matches(c: &RuleConditions, f: &RuleFile, policy: &Policy) -> Option<String> {
     let mut why: Vec<String> = Vec::new();
+    if let Some(minimum) = c.min_demand {
+        if minimum == 0 || f.demand < i64::from(minimum) {
+            return None;
+        }
+        let reports = if f.demand == 1 { "report" } else { "reports" };
+        why.push(format!("{} demand {reports} in the last 7 days", f.demand));
+    }
     if !c.libraries.is_empty() {
         if !c.libraries.iter().any(|l| l == &f.library) {
             return None;
@@ -510,6 +545,61 @@ async fn processed_names(
         .collect())
 }
 
+fn skip_demand(entry: &mut NewLog) {
+    entry.outcome = "skipped";
+    entry.evidence = None;
+    entry.detail = Some("The title or its recent demand changed. Preview the rule again.".into());
+}
+
+/// Check after waiting on the catalog and any delegated permission checks.
+/// Evidence must describe the count that authorized this claim.
+async fn current_match(
+    tx: &mut JournalTx,
+    rule: &RuleRow,
+    file: &RuleFile,
+    policy: &Policy,
+    entry: &mut NewLog,
+) -> Result<bool, String> {
+    if rule.conditions.min_demand.is_none() {
+        return Ok(true);
+    }
+    let mut current = file.clone();
+    current.demand = catalog_store::current_rule_demand(tx.conn(), file.title.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    entry.evidence = matches(&rule.conditions, &current, policy);
+    if entry.evidence.is_none() {
+        skip_demand(entry);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// A competing transaction can keep the unique path locked past the
+/// cutoff. Only the winner checks the final count and keeps its evidence.
+async fn confirm_claim(
+    tx: &mut JournalTx,
+    claim: i64,
+    rule: &RuleRow,
+    file: &RuleFile,
+    policy: &Policy,
+    entry: &mut NewLog,
+) -> Result<bool, String> {
+    if rule.conditions.min_demand.is_none() {
+        return Ok(true);
+    }
+    let previous = entry.evidence.take();
+    if !current_match(tx, rule, file, policy, entry).await? {
+        return Ok(false);
+    }
+    if entry.evidence != previous {
+        store::claim_evidence(tx.conn(), claim, entry.evidence.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(true)
+}
+
 /// The rules and the files they matched, as entries to write: each decided. The sends of the
 /// files an on rule may send are enqueued now, and the runs an on rule may queue are stored. `sent`
 /// holds the paths claimed, sent or queued so far, by this call and before it.
@@ -517,6 +607,7 @@ async fn processed_names(
 async fn apply(
     tx: &mut JournalTx,
     pool: &PgPool,
+    policy: &Policy,
     engines: &EngineSet,
     sync: bool,
     outbox: &Outbox,
@@ -527,6 +618,27 @@ async fn apply(
     claim_limit: Option<usize>,
 ) -> Result<Vec<NewLog>, String> {
     let files: Vec<&RuleFile> = matched.iter().map(|(_, f, ..)| *f).collect();
+    // A slow probe can outlive the oldest observation. Check all affected
+    // copies together before allowing a send or a controller claim.
+    let demand_copies: Vec<_> = matched
+        .iter()
+        .filter(|(r, ..)| r.conditions.min_demand.is_some())
+        .map(|(_, f, ..)| f.copy)
+        .collect();
+    let locked: HashMap<_, _> = catalog_store::lock_rule_demand(tx.conn(), &demand_copies)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|row| (row.id, RuleFile::of(row)))
+        .collect();
+    // Read protections after the catalog lock wait, including the first
+    // protection created by another instance. Keep them through commit.
+    if !demand_copies.is_empty() {
+        sqlx::query("LOCK TABLE processing_protections IN SHARE MODE")
+            .execute(tx.conn())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     let processed = processed_names(tx.conn(), &files)
         .await
         .map_err(|e| e.to_string())?;
@@ -573,6 +685,18 @@ async fn apply(
             evidence: Some(evidence),
             run_id: None,
         };
+        if rule.conditions.min_demand.is_some() {
+            let mut planned = file.clone();
+            planned.demand = 0;
+            if locked.get(&file.copy) != Some(&planned) {
+                entry.outcome = "skipped";
+                entry.evidence = None;
+                entry.detail =
+                    Some("The file or its title changed. Preview the rule again.".into());
+                out.push(entry);
+                continue;
+            }
+        }
         if triggers::names_a_flow(rule) {
             let ready = flows.ready.get(&rule.flow);
             let decision = decide_flow(
@@ -600,6 +724,7 @@ async fn apply(
             queue_run(
                 tx,
                 pool,
+                policy,
                 flows,
                 actor,
                 rule,
@@ -610,6 +735,10 @@ async fn apply(
                 sent,
             )
             .await?;
+            out.push(entry);
+            continue;
+        }
+        if !current_match(tx, rule, file, policy, &mut entry).await? {
             out.push(entry);
             continue;
         }
@@ -642,6 +771,13 @@ async fn apply(
                     out.push(entry);
                     continue;
                 };
+                if !confirm_claim(tx, claim, rule, file, policy, &mut entry).await? {
+                    store::release_unqueued_claim(tx.conn(), claim)
+                        .await
+                        .map_err(db)?;
+                    out.push(entry);
+                    continue;
+                }
                 let mut act = sends::by_rule(RuleSend {
                     rule: rule.id,
                     copy: file.copy,
@@ -701,6 +837,7 @@ async fn apply(
 async fn queue_run(
     tx: &mut JournalTx,
     pool: &PgPool,
+    policy: &Policy,
     flows: &FlowPlans,
     actor: Option<&str>,
     rule: &RuleRow,
@@ -716,7 +853,11 @@ async fn queue_run(
         entry.detail = Some(why);
     };
     match decision {
-        Decision::Shadow => entry.detail = ready.map(Ready::would_queue),
+        Decision::Shadow => {
+            if current_match(tx, rule, file, policy, entry).await? {
+                entry.detail = ready.map(Ready::would_queue);
+            }
+        }
         Decision::Held(why) => held(entry, "held", why),
         Decision::Skipped(why) => held(entry, "skipped", why),
         Decision::Send => {
@@ -746,11 +887,20 @@ async fn queue_run(
                 held(entry, "held", why);
                 return Ok(());
             }
+            if !current_match(tx, rule, file, policy, entry).await? {
+                return Ok(());
+            }
             entry.detail = ready.map(Ready::would_queue);
             let Some(claim) = store::claim_run(tx.conn(), entry).await.map_err(db)? else {
                 held(entry, "skipped", QUEUED_BEFORE.to_string());
                 return Ok(());
             };
+            if !confirm_claim(tx, claim, rule, file, policy, entry).await? {
+                store::release_run_claim(tx.conn(), claim)
+                    .await
+                    .map_err(db)?;
+                return Ok(());
+            }
             let chosen = Value::Object(Default::default());
             // The source's whole content is read when the run is staged.
             let started = runs::queue_in(tx, pool, &p.ask(&chosen, &actor), None)
@@ -863,21 +1013,31 @@ pub async fn import_pass_with(
         .filter_map(|e| Some((e.id, e.subject_id.parse::<i64>().ok()?)))
         .collect();
     let ids: Vec<i64> = imports.iter().map(|(_, copy)| *copy).collect();
-    let files: HashMap<i64, RuleFile> = catalog_store::rule_files(pool, Some(ids.as_slice()))
-        .await
-        .map_err(db)?
-        .into_iter()
-        .map(|row| (row.id, RuleFile::of(row)))
-        .collect();
+    let planned_rules = if imports.is_empty() {
+        Vec::new()
+    } else {
+        let mut conn = pool.acquire().await.map_err(db)?;
+        store::import_rules(&mut conn).await.map_err(db)?
+    };
+    let include_demand = planned_rules
+        .iter()
+        .any(|rule| rule.conditions.min_demand.is_some());
+    use futures::TryStreamExt;
+    let files: HashMap<i64, RuleFile> =
+        catalog_store::rule_file_rows(pool, Some(&ids), 0, i64::MAX, None, include_demand)
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|row| (row.id, RuleFile::of(row)))
+            .collect();
     // The runs the rules on Singularr's flows would queue are planned before the transaction: a
     // plan probes the file and reads its manager.
     let flows = {
-        let rules = match starter {
-            Some(_) if !imports.is_empty() => {
-                let mut conn = pool.acquire().await.map_err(db)?;
-                store::import_rules(&mut conn).await.map_err(db)?
-            }
-            _ => Vec::new(),
+        let rules = if starter.is_some() {
+            planned_rules
+        } else {
+            Vec::new()
         };
         let mut matched = Vec::new();
         for (_, copy) in &imports {
@@ -912,6 +1072,9 @@ pub async fn import_pass_with(
     // A rule can change between the catalog read and the transaction. Roll back
     // the cursor too if the pass can no longer decide every import.
     require_starter(&rules, starter)?;
+    if !include_demand && rules.iter().any(|r| r.conditions.min_demand.is_some()) {
+        return Err("An import rule now requires demand. Retry the import pass.".into());
+    }
     let mut matched = Vec::new();
     for (event, copy) in &imports {
         let Some(file) = files.get(copy) else {
@@ -938,7 +1101,7 @@ pub async fn import_pass_with(
     });
     let mut sent: HashSet<String> = claims.iter().map(|(path, ..)| path.clone()).collect();
     let entries = apply(
-        &mut tx, pool, engines, sync, outbox, None, &flows, matched, &mut sent, None,
+        &mut tx, pool, policy, engines, sync, outbox, None, &flows, matched, &mut sent, None,
     )
     .await?;
     passed.logged = entries.len();
@@ -956,7 +1119,14 @@ pub async fn matching(
     sample_limit: usize,
 ) -> Result<(usize, Vec<(RuleFile, String)>), sqlx::Error> {
     use futures::TryStreamExt;
-    let mut rows = catalog_store::rule_file_rows(pool, None, 0, i64::MAX, None);
+    let mut rows = catalog_store::rule_file_rows(
+        pool,
+        None,
+        0,
+        i64::MAX,
+        None,
+        conditions.min_demand.is_some(),
+    );
     let mut count = 0;
     let mut sample = Vec::new();
     while let Some(row) = rows.try_next().await? {
@@ -1056,9 +1226,16 @@ async fn manual_batch(
     };
     let mut after = resume.map_or(0, |p| p.after_copy);
     while after < through {
-        let page: Vec<_> = catalog_store::rule_file_rows(pool, None, after, through, Some(256))
-            .try_collect()
-            .await?;
+        let page: Vec<_> = catalog_store::rule_file_rows(
+            pool,
+            None,
+            after,
+            through,
+            Some(256),
+            rule.conditions.min_demand.is_some(),
+        )
+        .try_collect()
+        .await?;
         let Some(last) = page.last() else { break };
         after = last.id;
         let found: Vec<_> = page
@@ -1092,6 +1269,8 @@ async fn manual_batch(
 pub enum RequestRunError {
     #[error("The rule or its batch changed. Reload its current state before running again.")]
     Changed,
+    #[error("Recent demand is below this rule's minimum. Retry this import when demand recovers.")]
+    Demand,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
     #[error("{0}")]
@@ -1114,15 +1293,19 @@ pub async fn retry_import(
     actor: &str,
     starter: &dyn Starter,
 ) -> Result<Option<String>, RequestRunError> {
-    let (original, snapshot) = {
+    let (original, mut snapshot) = {
         let mut conn = pool.acquire().await?;
         let original = store::held_imports(&mut conn, rule, &[entry])
             .await?
             .pop()
             .ok_or(RequestRunError::Changed)?;
-        let snapshot = catalog_store::lock_rule_copy(&mut conn, original.copy_id)
-            .await?
-            .ok_or(RequestRunError::Changed)?;
+        let snapshot = catalog_store::lock_rule_copy(
+            &mut conn,
+            original.copy_id,
+            rule.conditions.min_demand.is_some(),
+        )
+        .await?
+        .ok_or(RequestRunError::Changed)?;
         (original, snapshot)
     };
     if snapshot.file.import_identity != original.import_identity
@@ -1132,6 +1315,16 @@ pub async fn retry_import(
         return Err(RequestRunError::Changed);
     }
     let file = RuleFile::of(snapshot.file.clone());
+    // Demand is a live condition, not a property of the held file. Compare
+    // stable facts below and test the current window in apply after locking.
+    snapshot.file.demand = 0;
+    if rule
+        .conditions
+        .min_demand
+        .is_some_and(|min| file.demand < i64::from(min))
+    {
+        return Err(RequestRunError::Demand);
+    }
     let evidence = matches(&rule.conditions, &file, policy).ok_or(RequestRunError::Changed)?;
     let Some(applied) = store::last_apply(pool, &rule.flow).await? else {
         return Ok(None);
@@ -1175,7 +1368,7 @@ pub async fn retry_import(
             .await?
             .as_slice()
             != std::slice::from_ref(&original)
-        || catalog_store::lock_rule_copy(tx.conn(), file.copy)
+        || catalog_store::lock_rule_copy(tx.conn(), file.copy, false)
             .await?
             .as_ref()
             != Some(&snapshot)
@@ -1188,6 +1381,7 @@ pub async fn retry_import(
     let mut entries = apply(
         &mut tx,
         pool,
+        policy,
         engines,
         sync,
         outbox,
@@ -1285,6 +1479,7 @@ pub async fn request_run_with(
     let entries = apply(
         &mut tx,
         pool,
+        policy,
         engines,
         sync,
         outbox,
@@ -1347,6 +1542,7 @@ mod tests {
     ) -> RuleFile {
         let media = run_time.map(|t| serde_json::json!({"runTime": t}));
         RuleFile::of(RuleFileRow {
+            demand: 0,
             id: 1,
             import_identity: Value::Null,
             title_id: 7,
@@ -1365,6 +1561,31 @@ mod tests {
             original_language: None,
             tags: tags.iter().map(|t| t.to_string()).collect(),
         })
+    }
+
+    #[test]
+    fn demand_requires_a_positive_count_or_an_omitted_condition() {
+        use serde_json::json;
+        for bad in [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(4294967296_u64),
+            json!("1"),
+        ] {
+            assert!(serde_json::from_value::<RuleConditions>(json!({"minDemand":bad})).is_err());
+        }
+        let old: RuleConditions = serde_json::from_value(json!({"file":{}})).unwrap();
+        assert!(old.is_empty());
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("minDemand")
+                .is_none()
+        );
+        let threshold: RuleConditions = serde_json::from_value(json!({"minDemand":1})).unwrap();
+        assert!(!threshold.is_empty());
     }
 
     const H264: &str = "Movie (1999) [Bluray-1080p][DTS-HD MA 5.1][x264]-GRP.mkv";

@@ -4685,6 +4685,22 @@ impl singularr::processing::triggers::Starter for ChangedAfterPlan<'_> {
         assert!(plans[0].is_ok(), "{plans:?}");
         let pool = &self.starter.0.pool;
         match self.change {
+            "more demand" => {
+                sqlx::query(
+                    "INSERT INTO demand_events (delivery_id,sender,title_id,title_key,observed_at)
+                             VALUES (gen_random_uuid()::text,0,$1,'movie-603',now())",
+                )
+                .bind(file.title.id)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            "expired demand" => {
+                sqlx::query("UPDATE demand_events SET observed_at=now()-interval '168 hours'")
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
             "file" => {
                 let path = file.path.as_ref().unwrap();
                 let mut bytes = std::fs::read(path).unwrap();
@@ -4713,6 +4729,126 @@ impl singularr::processing::triggers::Starter for ChangedAfterPlan<'_> {
         }
         plans
     }
+}
+
+#[tokio::test]
+async fn a_held_import_rechecks_current_demand_without_freezing_its_count() {
+    use singularr::processing::rules;
+    let Some(r) = ruled("held_demand").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    let starter = singularr::api::processing_runs::RuleStarter(r.st.clone());
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = r.st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&starter),
+        )
+    };
+    pass().await.unwrap();
+    let rule = r.rule(OWNER, "Convert H.264", rules::ON_IMPORT, &[]).await;
+    let other = r.second_copy().await;
+    let copy = r.copy_at(&other).await;
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes+1 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"UPDATE processing_rules SET conditions=conditions || '{"minDemand":2}' WHERE id=$1"#,
+    )
+    .bind(rule)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO demand_events (delivery_id,sender,title_id,title_key,observed_at)
+                 SELECT gen_random_uuid()::text,0,title_id,'movie-603',now()
+                 FROM copies CROSS JOIN generate_series(1,2) WHERE id=$1",
+    )
+    .bind(copy)
+    .execute(pool)
+    .await
+    .unwrap();
+    r.import(copy).await;
+    assert_eq!(pass().await.unwrap().sent, 0);
+    let log = format!("/api/v1/processing/rules/{rule}/log");
+    let (_, entries) = call(&r.app, "GET", &log, None).await;
+    let entry = entries["entries"][0]["retryEntry"].as_str().unwrap();
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes-1 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    // The receipt remains usable when the window temporarily falls short.
+    sqlx::query("UPDATE demand_events SET observed_at=now()-interval '169 hours'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let (code, held) = call(&r.app, "POST", &format!("{log}/{entry}/retry"), None).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{held}");
+    assert!(
+        held["detail"].as_str().unwrap().contains("demand"),
+        "{held}"
+    );
+    assert!(r.claims().await.is_empty());
+    let (_, entries) = call(&r.app, "GET", &log, None).await;
+    assert_eq!(entries["entries"][0]["retryEntry"].as_str(), Some(entry));
+    sqlx::query("UPDATE demand_events SET observed_at=now()")
+        .execute(pool)
+        .await
+        .unwrap();
+    let active = store::rule(pool, rule).await.unwrap().unwrap();
+    for change in ["expired demand", "more demand"] {
+        let changed = ChangedAfterPlan {
+            starter: &starter,
+            change,
+        };
+        let result = rules::retry_import(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            &active,
+            entry.parse().unwrap(),
+            true,
+            &outbox,
+            ACTOR,
+            &changed,
+        )
+        .await;
+        if change == "expired demand" {
+            assert!(
+                matches!(result, Ok(None) | Err(rules::RequestRunError::Changed)),
+                "{result:?}"
+            );
+            assert_eq!(r.rule_runs().await, 0);
+            assert!(r.claims().await.is_empty());
+            sqlx::query("UPDATE demand_events SET observed_at=now()")
+                .execute(pool)
+                .await
+                .unwrap();
+        } else {
+            assert!(matches!(result, Ok(Some(_))), "{result:?}");
+            assert_eq!(r.rule_runs().await, 1);
+            let latest = store::rule_log(pool, rule, 1).await.unwrap();
+            assert!(
+                latest[0]
+                    .evidence
+                    .as_deref()
+                    .unwrap()
+                    .contains("3 demand reports")
+            );
+        }
+    }
+    r.done().await;
 }
 
 /// An import can be retried only through its own receipt. Without a readable

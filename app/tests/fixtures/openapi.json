@@ -10421,7 +10421,7 @@
           "processing"
         ],
         "summary": "The library files a draft's conditions match now, with a count. Nothing is sent or saved.",
-        "description": "**Grant:** none. The owner and every key may call it.",
+        "description": "A minimum demand count includes accepted reports for each title in the last seven days.\n\n**Grant:** none. The owner and every key may call it.",
         "operationId": "rules_preview",
         "requestBody": {
           "content": {
@@ -39974,6 +39974,12 @@
             "format": "double",
             "description": "Its bitrate in Mbit/s, from its size and its running time. A file whose running time\nis not known matches neither.",
             "default": null
+          },
+          "minDemand": {
+            "type": "integer",
+            "description": "Minimum accepted reports for this title during the preceding 168 hours. Omit to disable.",
+            "maximum": 4294967295,
+            "minimum": 1
           },
           "traits": {
             "type": "array",

@@ -62,3 +62,17 @@ On a 401 or 403, check the key and its grants. For a new observation, a 404 mean
 In Settings, open Notifications and choose **Title demand reported** under Processing to receive `demand.reported`. Existing subscriptions keep their selections. The notification has its own signed delivery ID and the journal's event ID. It preserves the title as reported and omits the reporting identity, incoming delivery ID and bearer token. Reporting demand alone starts no processing work.
 
 Before downgrading past migration 0112, remove the demand condition from every remaining rule, including disabled rules, or remove those rules. Stop both services before rollback. The rollback refuses to discard recorded demand or delivery receipts.
+
+## Filter a processing rule by demand
+
+In Processing, open Rules and choose **Add rule**. Pick a flow and choose **On request** for a manual run or **On import** for newly imported copies. Add **Minimum demand reports**. Set a positive whole number, such as 3, and add any file conditions, such as H.264. Open the preview to inspect the titles, filenames and report counts before saving.
+
+Each title needs that many accepted observations in the preceding 168 hours. Multiple copies share the title's count. A duplicate delivery counts once. A single viewer can generate several reports. Future observations start counting at their recorded time. An observation exactly seven days old has expired. Counts are checked again before a claim.
+
+For the API, send the same conditions to `POST /api/v1/processing/rules/preview` and in a saved rule.
+
+```json
+{"conditions":{"minDemand":3,"file":{"video_codec":["H264"]}}}
+```
+
+Omit `minDemand` to remove the threshold. Zero and null are invalid. A matching file can still be protected, already claimed or waiting for write access. Controller runs wait for worker capacity. Turn the rule on and save it to allow work. For an on-request rule, choose **Run now**. Check the rule log for decisions and Runs for queued work. Turning a rule off prevents new claims. It does not cancel work already queued.

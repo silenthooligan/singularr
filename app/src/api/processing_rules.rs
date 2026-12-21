@@ -614,6 +614,8 @@ async fn rules_remove(
 }
 
 /// The library files a draft's conditions match now, with a count. Nothing is sent or saved.
+///
+/// A minimum demand count includes accepted reports for each title in the last seven days.
 #[utoipa::path(post, path = "/api/v1/processing/rules/preview", tag = "processing", request_body = PreviewRequest,
     responses((status = 200, body = PreviewAnswer), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn rules_preview(
@@ -896,9 +898,15 @@ async fn retry_import(
             StatusCode::CONFLICT,
             "singularr.conflict",
             "Import still held",
-            "The file could not be queued. Check title protection, active runs, the source file and processing access.",
+            "The file could not be queued. Check the rule conditions, title protection, active runs, the source file and processing access.",
         )),
         Err(rules::RequestRunError::Changed) => Ok(changed()),
+        Err(e @ rules::RequestRunError::Demand) => Ok(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Import still held",
+            e.to_string(),
+        )),
         Err(e) => Err(AppError::Internal(e.to_string())),
     }
 }

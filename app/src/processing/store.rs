@@ -1017,6 +1017,17 @@ pub async fn claim_send(
     .await
 }
 
+/// A competing claim can block the insert. Keep the evidence observed after
+/// winning it, before an act or run is attached to this transaction's row.
+pub async fn claim_evidence(
+    conn: &mut PgConnection,
+    claim: i64,
+    evidence: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_rule_log SET evidence=$2 WHERE id=$1 AND act_id IS NULL AND run_id IS NULL")
+        .bind(claim).bind(evidence).execute(conn).await.map(|_| ())
+}
+
 /// Another open act already owns the send. Drop only this transaction's tentative claim.
 pub async fn release_unqueued_claim(
     conn: &mut PgConnection,

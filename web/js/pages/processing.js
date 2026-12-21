@@ -30,6 +30,7 @@
     { key: 'group', label: 'Release group', words: true },
     { key: 'title_tag', label: 'Tag', words: true },
     { key: 'libraries', label: 'Library', top: true, libraries: true },
+    { key: 'minDemand', label: 'Minimum demand reports', top: true, number: true },
     { key: 'min_size_gb', label: 'Size at least (GB)', number: true },
     { key: 'max_size_gb', label: 'Size at most (GB)', number: true },
     { key: 'minBitrate', label: 'Bitrate at least (Mbit/s)', number: true, top: true },
@@ -46,6 +47,7 @@
   };
   const chipText = (f, v, ws) => {
     if (f.flag) return v ? f.label : `Not ${f.label.toLowerCase()}`;
+    if (f.key === 'minDemand') return `${v}+ demand ${v === 1 ? 'report' : 'reports'} in 7 days`;
     if (f.number) return `${f.label}: ${v}`;
     if (f.libraries) return `${f.label}: ${v.map(id => (ws.libraries || []).find(l => l.id === id)?.name || id).join(', ')}`;
     if (f.options) return `${f.label}: ${v.map(x => (f.options.find(o => o[0] === x) || [x, x])[1]).join(', ')}`;
@@ -412,11 +414,31 @@
         const host = $('#pr-ed', dlg.el);
         let timer = 0;
         let revision = 0;
+        const effect = () => {
+          const flow = targetFlows(draft.service).find(f => f.id === draft.flow);
+          const target = $('#pr-effect', host);
+          const action = draft.service === OWN ? 'queue' : 'send';
+          const next = draft.when === 'request' ? 'Save, then Run now' : 'Save for new imports';
+          target.textContent = flow ? [(draft.enabled ? fmt.cap(action) : 'Would ' + action) + ' eligible files', flow.label || flow.id,
+            draft.enabled ? next : 'Off · Turn on to run'].join(' · ') : 'Select a flow';
+        };
         const count = () => {
           const current = ++revision;
           clearTimeout(timer);
           const slot = $('#pr-matches', host);
           if (!slot) return;
+          effect();
+          const demand = $('[data-field="minDemand"] input', host);
+          const invalid = !!demand && !demand.validity.valid;
+          // Keep the previous condition until a valid edit or an explicit removal.
+          for (const button of dlg.el.querySelectorAll('[data-save], [data-done], [data-addc], [data-open], [data-drop]')) {
+            button.disabled = invalid && button.dataset.drop !== 'minDemand';
+          }
+          if (demand) demand.setAttribute('aria-invalid', String(invalid));
+          if (invalid) {
+            slot.textContent = 'Enter a whole number from 1 to 4,294,967,295';
+            return;
+          }
           if (!meaningful(draft.conditions)) {
             slot.textContent = 'Add a condition to preview matching files.';
             return;
@@ -442,6 +464,9 @@
         const fieldEditor = f => {
           const v = get(draft.conditions, f);
           if (f.flag) return html`<div class="pr-options"><button type="button" class="mq-chip" data-flagv="true" aria-pressed="${v === true}">${f.label}</button><button type="button" class="mq-chip" data-flagv="false" aria-pressed="${v === false}">Not ${f.label.toLowerCase()}</button></div>`;
+          if (f.key === 'minDemand') return html`<input class="mq-input" type="number" min="1" max="4294967295" step="1" required data-num value="${v ?? ''}" aria-label="${f.label}" aria-describedby="pr-demand-help">
+            <small id="pr-demand-help">Reports per title in the last 7 days</small>
+            <button type="button" class="mq-btn mq-btn--sm" data-drop="minDemand">Remove demand condition</button>`;
           if (f.number) return html`<input class="mq-input" type="number" min="0" step="0.1" data-num value="${v ?? ''}" aria-label="${f.label}">`;
           if (f.words) return html`<input class="mq-input" data-words value="${(v || []).join(', ')}" aria-label="${f.label}" placeholder="Comma separated">`;
           const options = f.libraries ? (ws.libraries || []).map(l => [l.id, l.name]) : f.options;
@@ -459,23 +484,31 @@
             <div><b>Conditions</b><div class="pr-chips">${chips.map(([f, v]) => html`<span class="pr-chip"><button type="button" class="mq-link" data-open="${f.key}">${chipText(f, v, ws)}</button><button type="button" data-drop="${f.key}" aria-label="Remove condition">${icon('x', 'mq-icon--sm')}</button></span>`)}${preserved(draft.conditions)}
               <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-addc>${icon('plus', 'mq-icon--sm')}Add condition</button></div></div>
             ${editing ? html`<div class="pr-field" data-field="${editing.key}"><b>${editing.label}</b>${fieldEditor(editing)}<div class="mq-row"><button type="button" class="mq-btn mq-btn--sm" data-done>Done</button></div></div>` : ''}
-            <section aria-label="Rule preview"><b>Rule preview</b><div id="pr-matches"></div></section>`);
+            <section aria-label="Rule preview"><b>Rule preview</b><div id="pr-effect"></div><div id="pr-matches" aria-live="polite"></div></section>`);
           if (!svcFlows.length && draft.service) draft.flow = '';
           count();
         };
         dlg.el.addEventListener('input', e => {
           if (e.target.matches('[data-name]')) draft.name = e.target.value;
           const f = editing; if (!f) return;
-          if (e.target.matches('[data-num]')) { const n = parseFloat(e.target.value); draft.conditions = put(draft.conditions, f, Number.isFinite(n) ? n : null); count(); }
+          if (e.target.matches('[data-num]')) {
+            const n = e.target.valueAsNumber;
+            if (f.key !== 'minDemand' || e.target.validity.valid) {
+              draft.conditions = put(draft.conditions, f, Number.isFinite(n) ? n : null);
+            }
+            count();
+          }
           if (e.target.matches('[data-words]')) { draft.conditions = put(draft.conditions, f, e.target.value.split(',').map(s => s.trim()).filter(Boolean)); count(); }
         });
         dlg.el.addEventListener('change', e => {
           if (e.target.matches('[data-when]')) draft.when = e.target.value;
           if (e.target.matches('[data-on]')) draft.enabled = e.target.checked;
           if (e.target.matches('[data-flow]')) { const [s, f] = e.target.value.split('|'); draft.service = s; draft.flow = f; }
+          effect();
         });
         dlg.el.addEventListener('click', async e => {
           const t = e.target.closest('button'); if (!t) return;
+          if (t.disabled) return;
           if (t.hasAttribute('data-retry-preview')) { count(); return; }
           if (t.hasAttribute('data-addc')) {
             MQ.menu(t, FIELDS.filter(f => get(draft.conditions, f) == null).map(f => ({ label: f.label, onClick: () => { editing = f; paint(); } })));
