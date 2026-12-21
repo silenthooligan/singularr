@@ -113,6 +113,7 @@ const FFPROBE: &str = "/usr/local/bin/ffprobe";
 const NAME: &str = "Film (2001) [Bluray-1080p][DTS 5.1][x264]-GRP.mkv";
 
 const SECOND_MOVIES: &str = "http://192.0.2.75:7878";
+const SECOND_SHOWS: &str = "http://192.0.2.76:8989";
 const RADARR: &str = "http://10.0.0.61:7878";
 const SONARR: &str = "http://10.0.0.61:8989";
 /// The movie and the series as the fake managers number them.
@@ -433,7 +434,10 @@ impl FakeTdarr {
 #[async_trait::async_trait]
 impl Transport for FakeTdarr {
     async fn send(&self, url: reqwest::Url, req: &OutRequest) -> Result<OutResponse, String> {
-        if url.origin().ascii_serialization() == SECOND_MOVIES {
+        if matches!(
+            url.origin().ascii_serialization().as_str(),
+            SECOND_MOVIES | SECOND_SHOWS
+        ) {
             return self.other_arr.send(&url, req);
         }
         if matches!(url.port(), Some(7878 | 8989)) {
@@ -580,7 +584,7 @@ impl Place {
         let mut libraries = vec![top.join("media/movies"), top.join("media/shows")];
         let mut staging = vec![top.join("media/hush/queue")];
         // The recording mount is beside the flows folder. The second
-        // manager's movie and its queue get a distinct filesystem on Linux.
+        // manager's movies, series and queue get a distinct filesystem on Linux.
         let second = (!matches!(storage, Storage::Primary)).then(|| {
             let dir = if cfg!(target_os = "linux") && matches!(storage, Storage::SecondManager) {
                 Path::new("/dev/shm").join(top.file_name().unwrap())
@@ -595,10 +599,11 @@ impl Place {
             }
             create.create(&dir).unwrap();
             let root = SecondaryStorage(dir);
-            for child in ["movies", "queue"] {
+            for child in ["movies", "shows", "queue"] {
                 std::fs::create_dir(root.0.join(child)).unwrap();
             }
             libraries.push(root.0.join("movies"));
+            libraries.push(root.0.join("shows"));
             staging.push(root.0.join("queue"));
             root
         });
@@ -827,6 +832,21 @@ fn state_for_sources(
         arr.library = arr.id.clone();
         arr.url = Some(other.into());
         config.arrs.push(arr);
+        let mut shows = config.integration("sonarr").unwrap().clone();
+        shows.id = "sonarr-other".into();
+        shows.name = "Other shows".into();
+        shows.url = Some(SECOND_SHOWS.into());
+        config.integrations.push(shows);
+        let mut arr = config
+            .arrs
+            .iter()
+            .find(|a| a.id == "sonarr")
+            .unwrap()
+            .clone();
+        arr.id = "sonarr-other".into();
+        arr.library = arr.id.clone();
+        arr.url = Some(SECOND_SHOWS.into());
+        config.arrs.push(arr);
     }
     config.movie_folders.roots.extend(movies);
     config.videos.root = Path::new(flows)
@@ -845,6 +865,13 @@ fn state_for_sources(
     });
     let mut allow = Allowlist::with_metadata_providers();
     if second {
+        allow
+            .allow_integration(
+                "sonarr-other",
+                SECOND_SHOWS,
+                singularr::engines::arr::calls(singularr::core::config::ArrKind::Sonarr),
+            )
+            .unwrap();
         allow
             .allow_integration(
                 "radarr-other",
@@ -2735,20 +2762,104 @@ async fn key_with(st: &AppState, name: &str, grants: Vec<singularr::core::model:
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_second_manager_reads_back_the_processed_movie() {
-    let Some(r) = ruled_sources("second_readback", true).await else {
+    second_readback(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_second_manager_reads_back_the_processed_episode() {
+    second_readback(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn second_series(r: &Ruled) -> (String, String, Vec<u8>) {
+    let first = r.place.at("media/shows/Show (2020)");
+    let second = r.place.at("other/shows/Show (2020)");
+    for folder in [&first, &second] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let original = format!("{first}/{SHOW}");
+    let selected = format!("{second}/{SHOW}");
+    std::fs::copy(r.place.source(), &original).unwrap();
+    assert!(make_movie_with_picture(
+        &selected,
+        "testsrc2=size=384x216:rate=25:duration=1"
+    ));
+    let pool = &r.t.pool;
+    show_catalog(pool, &first).await;
+    sqlx::query("INSERT INTO libraries(id,name) VALUES ('sonarr-other','Other shows')")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,path)
+        SELECT 'sonarr-other',engine_title_id,title_id,'sonarr-other',$1 FROM title_engines WHERE engine='sonarr'")
+        .bind(&second).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,
+                    relative_path,release_name,name_source,parsed,held,size_bytes,season_number,episode_numbers)
+        SELECT title_id,'sonarr-other','sonarr-other',engine_title_id,engine_file_id,relative_path,
+        release_name,name_source,parsed,held,$1,season_number,episode_numbers FROM copies WHERE engine='sonarr'")
+        .bind(std::fs::metadata(&selected).unwrap().len() as i64).execute(pool).await.unwrap();
+    for (arr, path, episode) in [
+        (&r.fake.arr, &original, 1797),
+        (&r.fake.other_arr, &selected, 2797),
+    ] {
+        let size = std::fs::metadata(path).unwrap().len();
+        arr.files.lock().unwrap().insert(SERIES,vec![json!({"id":501,"path":path,"size":size,
+            "releaseGroup":"GRP","customFormatScore":100,"quality":{"quality":{"id":4,"name":"HDTV-1080p"}}})]);
+        *arr.episodes.lock().unwrap() = vec![
+            json!({"id":episode,"seriesId":SERIES,"seasonNumber":2,"episodeNumber":1,"episodeFileId":501}),
+            json!({"id":episode+1,"seriesId":SERIES,"seasonNumber":2,"episodeNumber":2,"episodeFileId":502}),
+        ];
+    }
+    let bytes = std::fs::read(&original).unwrap();
+    (selected, original, bytes)
+}
+
+#[cfg(target_os = "linux")]
+async fn second_readback(series: bool) {
+    let name = if series {
+        "second_episode"
+    } else {
+        "second_readback"
+    };
+    let Some(r) = ruled_sources(name, true).await else {
         return;
     };
     let pool = &r.t.pool;
     let first = std::fs::read(r.place.source()).unwrap();
-    let other = r.second_copy().await;
-    let copy = r.copy_at(&other).await;
-    sqlx::raw_sql(
-        "UPDATE title_engines SET engine='radarr-other' WHERE engine_title_id=124;
+    let (other, untouched, original) = if series {
+        second_series(&r).await
+    } else {
+        let other = r.second_copy().await;
+        sqlx::raw_sql(
+            "UPDATE title_engines SET engine='radarr-other' WHERE engine_title_id=124;
          UPDATE copies SET engine='radarr-other' WHERE engine_file_id=457;",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        (other, r.place.source(), first.clone())
+    };
+    let copy = r.copy_at(&other).await;
+    let (manager, title, file, key, number, command) = if series {
+        (
+            "sonarr-other",
+            "show-1396",
+            SHOW,
+            SERIES,
+            501,
+            json!({"name":"RescanSeries","seriesId":SERIES}),
+        )
+    } else {
+        (
+            "radarr-other",
+            "movie-603",
+            NAME,
+            124,
+            457,
+            json!({"name":"RescanMovie","movieId":124}),
+        )
+    };
     let dir = r.place.at("flows");
     let flow = FLOW
         .replace("convert-hevc", "convert-av1")
@@ -2767,7 +2878,24 @@ async fn the_second_manager_reads_back_the_processed_movie() {
     )
     .await;
     assert!(status.is_success(), "{applied}");
-    let ask = json!({"title":"movie-603","file":NAME,"copyId":copy,"flow":"convert-av1","service":"tdarr"});
+    let ask =
+        json!({"title":title,"file":file,"copyId":copy,"flow":"convert-av1","service":"tdarr"});
+    if series {
+        let (status, plan) = call(
+            &r.app,
+            "POST",
+            "/api/v1/processing/plans",
+            Some(ask.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(plan["title"]["manager"]["integration"], manager, "{plan}");
+        assert_eq!(
+            plan["title"]["manager"]["episode_ids"],
+            json!([2797]),
+            "{plan}"
+        );
+    }
     let (status, started) = call(&r.app, "POST", "/api/v1/processing/runs", Some(ask)).await;
     assert_eq!(status, StatusCode::CREATED, "{started}");
     let id = started["run"]["id"].as_str().unwrap();
@@ -2878,7 +3006,7 @@ async fn the_second_manager_reads_back_the_processed_movie() {
             pool,
             &r.st.journal,
             ACTOR,
-            "radarr-other",
+            manager,
             &[("import-file".to_string(), Access::Act)],
         )
         .await
@@ -2889,15 +3017,19 @@ async fn the_second_manager_reads_back_the_processed_movie() {
         .act_id
         .unwrap_or_else(|| panic!("{} {:?}", placing.state, placing.detail));
     let scan = rescan_for(&r.st, &deps, act, false).await;
-    assert_eq!(scan.integration, "radarr-other");
-    assert_eq!(scan.request["title"], 124);
+    assert_eq!(scan.integration, manager);
+    if series {
+        let writer = outbox::act(pool, act).await.unwrap().unwrap();
+        assert_eq!(writer.request["file"]["episodeIds"], json!([2797]));
+    }
+    assert_eq!(scan.request["title"], key);
     let destination = Path::new(scan.request["writer"]["destination"].as_str().unwrap());
     assert_eq!(destination.parent(), Path::new(&other).parent());
     assert_eq!(std::fs::metadata(destination).unwrap().dev(), selected);
     assert_eq!(std::fs::read(destination).unwrap(), bytes);
     assert_eq!(
         r.fake.other_arr.posts.lock().unwrap().as_slice(),
-        &[json!({"name":"RescanMovie","movieId":124})]
+        &[command]
     );
     r.st.outbox().confirm(scan.id, 1, 1).await.unwrap();
     assert_eq!(
@@ -2914,8 +3046,8 @@ async fn the_second_manager_reads_back_the_processed_movie() {
         .unwrap()
         .get_mut(&command)
         .unwrap()["status"] = json!("completed");
-    let old = r.fake.other_arr.files.lock().unwrap()[&124][0].clone();
-    assert_eq!(old["id"], 457);
+    let old = r.fake.other_arr.files.lock().unwrap()[&key][0].clone();
+    assert_eq!(old["id"], number);
     assert_eq!(old["path"], destination.to_str().unwrap());
     assert_ne!(old["size"], bytes.len() as u64);
     r.st.outbox().confirm(scan.id, 1, 2).await.unwrap();
@@ -2932,7 +3064,30 @@ async fn the_second_manager_reads_back_the_processed_movie() {
             .is_none()
     );
     r.fake.other_arr.finish_scan(&scan);
-    r.st.outbox().confirm(scan.id, 1, 3).await.unwrap();
+    if series {
+        // Correct file, bytes and episode number, but the first manager's
+        // episode id. Only the selected manager's own mapping can close it.
+        r.fake.other_arr.episodes.lock().unwrap()[0]["id"] = json!(1797);
+        r.st.outbox().confirm(scan.id, 1, 3).await.unwrap();
+        assert_eq!(
+            outbox::act(pool, scan.id).await.unwrap().unwrap().state,
+            "sent"
+        );
+        runs::pass(&deps, &tdarr).await.unwrap();
+        let held = store::one(pool, id).await.unwrap().unwrap();
+        assert!(held.finished_at.is_none());
+        assert_eq!(held.act_id, Some(scan.id));
+        r.fake.other_arr.episodes.lock().unwrap()[0]["id"] = json!(2797);
+        let mapping = r.fake.other_arr.episodes.lock().unwrap();
+        assert_eq!(mapping[0]["id"], 2797);
+        assert_eq!(mapping[0]["episodeFileId"], 990 + SERIES);
+        assert_eq!(r.fake.arr.episodes.lock().unwrap()[0]["episodeFileId"], 501);
+        assert_eq!(mapping[1]["episodeFileId"], 502);
+    }
+    r.st.outbox()
+        .confirm(scan.id, 1, if series { 4 } else { 3 })
+        .await
+        .unwrap();
     wait_act(pool, scan.id, "confirmed").await;
     runs::pass(&deps, &tdarr).await.unwrap();
     let closed = wait_for(pool, id, "imported").await;
@@ -2960,6 +3115,7 @@ async fn the_second_manager_reads_back_the_processed_movie() {
     assert!(r.fake.arr.puts.lock().unwrap().is_empty());
     assert!(r.fake.other_arr.puts.lock().unwrap().is_empty());
     assert_eq!(std::fs::read(r.place.source()).unwrap(), first);
+    assert_eq!(std::fs::read(&untouched).unwrap(), original);
     assert_eq!(std::fs::read(destination).unwrap(), bytes);
     assert!(std::fs::read_dir(r.place.queue()).unwrap().next().is_none());
     r.done().await;
