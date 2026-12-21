@@ -11,7 +11,7 @@
 //! catalog's copies. Every route needs a caller with `read`.
 
 mod native_history;
-mod title_art;
+pub(super) mod title_art;
 
 use super::pages::labels;
 use super::processing::{FileMarks, title_processing};

@@ -183,6 +183,43 @@ async fn title_artwork_belongs_to_the_current_record_and_owner() {
         call(&restart, "GET", &show, owner, None).await.0,
         StatusCode::OK
     );
+    // The movie index caches the base page across callers. Only the
+    // owner's returned rows can refer to the local title image.
+    sqlx::raw_sql("INSERT INTO movie_browse_titles(title_id,sort_title,sort_key,item,facets,search_text)
+        VALUES (819,'dock',NULL,'{\"title\":\"Dock\",\"id\":\"movie-819\",\"poster\":\"/dock.png\",\"state\":\"available\",\"files\":1,\"size\":10}', '{}','dock');
+        UPDATE movie_browse_state SET ready=true, generation=generation+1;
+        INSERT INTO titles(ext_key,kind,title,sort_title,tmdb_id,poster_url)
+          VALUES ('pier','show','Pier','pier',819,'/dock.png');")
+        .execute(&t.pool).await.unwrap();
+    let movies = "/api/v1/library/movies/browse";
+    let shows = "/api/v1/library/shows/browse";
+    for (uri, local) in [(movies, poster), (shows, show.as_str())] {
+        let mut previous = None;
+        for (auth, owned) in [
+            (reader, false),
+            (owner, true),
+            (reader, false),
+            (owner, true),
+        ] {
+            let (status, _, page) = call(&restart, "GET", uri, auth, None).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let rows = table_rows(&page);
+            assert_eq!(rows.len(), 1, "{page}");
+            let row = &rows[0];
+            if owned {
+                assert_eq!(row["poster"], local, "{row:?}");
+                assert_eq!(row["posterHash"], expected);
+            } else {
+                assert_eq!(row["poster"], "/dock.png");
+                assert!(row.get("posterHash").is_none());
+            }
+            assert!(row["selectionId"].is_string());
+            if let Some(first) = previous.as_ref() {
+                assert_eq!(first, &row["selectionId"]);
+            }
+            previous = Some(row["selectionId"].clone());
+        }
+    }
     let mut translated = raw.clone();
     translated["poster_path"] = json!("/spanish.png");
     store::put(&t.pool, &localized(&path, "es-ES"), Some(&translated))
@@ -195,6 +232,10 @@ async fn title_artwork_belongs_to_the_current_record_and_owner() {
         assert_eq!(status, StatusCode::OK, "{saved}");
         let (_, _, local) = call(&restart, "GET", title, owner, None).await;
         if language == "es-ES" {
+            let (_, _, movies_page) = call(&restart, "GET", movies, owner, None).await;
+            let rows = table_rows(&movies_page);
+            assert_eq!(rows[0]["poster"], "/dock.png");
+            assert!(rows[0].get("posterHash").is_none());
             assert_ne!(local["poster"], poster);
             assert!(local.get("posterHash").is_none());
             assert_eq!(
@@ -207,6 +248,42 @@ async fn title_artwork_belongs_to_the_current_record_and_owner() {
         }
         assert_eq!(local["backdropHash"], wide);
     }
+    // A retained reference whose bytes were evicted must not cause a
+    // provider request from a browse page.
+    let gone = sqlx::query("UPDATE artwork_references SET artwork=repeat('0',64) WHERE source=$1")
+        .bind(poster.rsplit('/').next().unwrap())
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(gone.rows_affected(), 1);
+    for uri in [movies, shows] {
+        let (status, _, page) = call(&restart, "GET", uri, owner, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = table_rows(&page);
+        assert_eq!(rows[0]["poster"], "/dock.png");
+        assert!(rows[0].get("posterHash").is_none());
+        for (header, value) in [owner[0], reader[0]] {
+            let res = restart
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header, value)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                res.headers()
+                    .get("cache-control")
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store")
+            );
+        }
+    }
+    assert!(offline.urls_seen().is_empty());
     raw["poster_path"] = json!("/boat.png");
     store::put(&t.pool, &path, Some(&raw)).await.unwrap();
     assert_eq!(

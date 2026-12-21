@@ -5,6 +5,9 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use std::path::Path;
 
+mod browse;
+pub(in crate::api) use browse::posters;
+
 fn missing() -> AppError {
     AppError::not_found("No current image for this title.")
 }
@@ -21,20 +24,23 @@ async fn record(state: &AppState, kind: TitleKind, tmdb: i64) -> AppResult<Value
         .await?
         .and_then(|row| row.body)
         .ok_or_else(missing)?;
+    if state.metadata.locale.get().language != locale.language || !matches_title(&raw, kind, tmdb) {
+        return Err(missing());
+    }
+    Ok(raw)
+}
+
+fn matches_title(raw: &Value, kind: TitleKind, tmdb: i64) -> bool {
     let (name, media) = match kind {
         TitleKind::Movie => ("title", "movie"),
         TitleKind::Show => ("name", "tv"),
     };
-    if state.metadata.locale.get().language != locale.language
-        || raw["id"].as_i64() != Some(tmdb)
-        || raw[name].as_str().is_none_or(|s| s.trim().is_empty())
-        || raw
+    tmdb > 0
+        && raw["id"].as_i64() == Some(tmdb)
+        && raw[name].as_str().is_some_and(|s| !s.trim().is_empty())
+        && raw
             .get("media_type")
-            .is_some_and(|value| value.as_str() != Some(media))
-    {
-        return Err(missing());
-    }
-    Ok(raw)
+            .is_none_or(|value| value.as_str() == Some(media))
 }
 
 fn reference(raw: &Value, role: &str) -> Option<Reference> {

@@ -2,12 +2,58 @@
 // that a caller may see it. Always resolve the title before using it.
 use super::{Budget, Picture, Size, read, source::Reference};
 use sqlx::PgPool;
+use std::collections::HashMap;
 use std::path::Path;
 
 pub(crate) const LIMIT: Budget = Budget {
     entries: 1024,
     bytes: 256 * 1024 * 1024,
 };
+
+static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Verify one requested page without retaining the image bodies. Use the same
+/// rendition as the title route, and share its limit on concurrent disk reads.
+pub(crate) async fn placeholders(
+    pool: &PgPool,
+    data: &Path,
+    revisions: &[String],
+) -> HashMap<String, String> {
+    if revisions.is_empty() || revisions.len() > 250 {
+        return HashMap::new();
+    }
+    let Ok(links) = sqlx::query_as::<_, (String, String)>(
+        "SELECT source, artwork FROM artwork_references WHERE source = ANY($1)",
+    )
+    .bind(revisions)
+    .fetch_all(pool)
+    .await
+    else {
+        return HashMap::new();
+    };
+    if links.is_empty() {
+        return HashMap::new();
+    }
+    let Ok(permit) = READERS.acquire().await else {
+        return HashMap::new();
+    };
+    let data = data.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        links
+            .into_iter()
+            .filter_map(|(revision, id)| {
+                let picture = read(&data, &id, Size::Detail).ok()?;
+                Some((
+                    revision,
+                    singularr_platform::smtp::base64(&picture.artwork.thumbhash),
+                ))
+            })
+            .collect::<HashMap<_, _>>()
+    })
+    .await
+    .unwrap_or_default()
+}
 
 impl Reference {
     pub(crate) fn revision(&self) -> String {
@@ -22,7 +68,6 @@ impl Reference {
         .fetch_optional(pool)
         .await
         .ok()??;
-        static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
         let permit = READERS.acquire().await.ok()?;
         let data = data.to_owned();
         tokio::task::spawn_blocking(move || {

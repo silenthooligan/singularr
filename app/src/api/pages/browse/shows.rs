@@ -61,9 +61,9 @@ const SORTS: [&str; 16] = [
 #[derive(Default, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::api::pages) struct ShowBrowse {
-    columns: Vec<String>,
+    pub(in crate::api::pages) columns: Vec<String>,
     #[schema(value_type = Vec<Vec<Object>>)]
-    rows: Vec<Vec<Value>>,
+    pub(in crate::api::pages) rows: Vec<Vec<Value>>,
     words: BTreeMap<String, Vec<String>>,
     total: usize,
     library_total: usize,

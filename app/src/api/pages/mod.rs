@@ -138,9 +138,20 @@ async fn library_movies(
     responses((status = 200, body = browse::MovieBrowse), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn browse_movies(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiQuery(query): ApiQuery<browse::BrowseQuery>,
-) -> ApiResult<browse::MovieBrowse> {
-    Ok(Json(browse::answer(&state, query).await?))
+) -> Result<impl IntoResponse, AppError> {
+    // Only decorate the returned page. The cached base page is shared.
+    let mut page = browse::answer(&state, query).await?;
+    super::metadata::title_art::posters(
+        &state,
+        &caller,
+        TitleKind::Movie,
+        &mut page.columns,
+        &mut page.rows,
+    )
+    .await;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)))
 }
 
 /// One page of the show library with counts for the entire chosen library.
@@ -149,9 +160,19 @@ async fn browse_movies(
     responses((status = 200, body = browse::shows::ShowBrowse), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn browse_shows(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiQuery(query): ApiQuery<browse::BrowseQuery>,
-) -> ApiResult<browse::shows::ShowBrowse> {
-    Ok(Json(browse::shows::answer(&state, query).await?))
+) -> Result<impl IntoResponse, AppError> {
+    let mut page = browse::shows::answer(&state, query).await?;
+    super::metadata::title_art::posters(
+        &state,
+        &caller,
+        TitleKind::Show,
+        &mut page.columns,
+        &mut page.rows,
+    )
+    .await;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)))
 }
 
 /// Resolve section membership and Native choices on every scoped request, including ID reads.
