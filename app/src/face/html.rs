@@ -970,6 +970,19 @@ fn request_status(r: &FaceMyRequest) -> String {
             }
             .to_string()
         }
+        ("intent", "connected_queued") => "Waiting to send".to_string(),
+        ("intent", "connected_checking") => "Waiting for confirmation".to_string(),
+        ("intent", "connected_not_sent") => "Request did not go through".to_string(),
+        ("intent", "connected_split") => "Decisions by season".to_string(),
+        ("intent", "connected_pending") => "Awaiting approval".to_string(),
+        ("intent", "connected_approved") => "Approved".to_string(),
+        ("intent", "connected_declined") => "Declined".to_string(),
+        ("intent", "connected_failed") => "Failed".to_string(),
+        ("intent", "connected_processing") => "Downloading".to_string(),
+        ("intent", "connected_available") => "Available".to_string(),
+        ("intent", "connected_removed") => "Removed".to_string(),
+        ("intent", "connected_completed") => "Completed".to_string(),
+        ("intent", status) if status.starts_with("connected_") => "Awaiting an update".to_string(),
         ("intent", "new") => "Requested, checking".to_string(),
         ("intent", "shadow") => match r.gate.as_deref() {
             Some("decline") => "Recorded · Outside request rules".to_string(),
@@ -1050,7 +1063,7 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
                 esc(&seasons),
                 quality,
                 r.asked_at.format("%-d %b %Y"),
-                esc(&r.status),
+                esc(r.status.strip_prefix("connected_").unwrap_or(&r.status)),
                 esc(&request_status(r))
             ));
         }
@@ -1525,6 +1538,58 @@ mod tests {
         item.gate_reason = Some("Not this one".into());
         let page = my_requests(&shell, std::slice::from_ref(&item), None);
         assert!(page.contains("Declined") && page.contains("Not this one"));
+    }
+
+    #[test]
+    fn my_requests_explains_waiting_and_confirmed_site_decisions() {
+        let viewer = person(false);
+        let shell = Shell {
+            person: &viewer,
+            owner_url: None,
+            poster_sources: None,
+            here: Here::MyRequests,
+        };
+        let mut item = FaceMyRequest {
+            needs_identity: false,
+            source: "intent".into(),
+            id: 11,
+            kind: "show".into(),
+            tmdb_id: Some(44),
+            seasons: vec![1, 2],
+            episode_number: None,
+            title: Some("Example & Co".into()),
+            year: Some(2024),
+            asked_at: Utc::now(),
+            status: String::new(),
+            gate: Some("approve".into()),
+            gate_reason: None,
+            poster_path: None,
+            is_4k: false,
+            native: false,
+        };
+        for (status, label) in [
+            ("queued", "Waiting to send"),
+            ("checking", "Waiting for confirmation"),
+            ("not_sent", "Request did not go through"),
+            ("pending", "Awaiting approval"),
+            ("approved", "Approved"),
+            ("declined", "Declined"),
+            ("processing", "Downloading"),
+            ("failed", "Failed"),
+            ("removed", "Removed"),
+            ("completed", "Completed"),
+            ("available", "Available"),
+            ("other", "Awaiting an update"),
+        ] {
+            item.status = format!("connected_{status}");
+            assert_eq!(request_status(&item), label);
+        }
+        item.status = "connected_split".into();
+        item.gate_reason = Some("Season 1 approved / Season 2 declined".into());
+        let page = my_requests(&shell, std::slice::from_ref(&item), None);
+        assert!(page.contains("Decisions by season"));
+        assert!(page.contains("Season 1 approved / Season 2 declined"));
+        assert!(page.contains("Example &amp; Co") && !page.contains("connected_"));
     }
 
     #[test]

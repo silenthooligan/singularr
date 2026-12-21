@@ -499,6 +499,11 @@ async fn check_delay_rollback(name: &str, held: bool) {
     }
     // This fixture starts on the full application schema. Undo the
     // newer, unrelated fields before exercising the 0102 rollback.
+    sqlx::raw_sql(include_str!("../../rollback/0107_viewer_receipts.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(!applied(pool, 107).await);
     sqlx::raw_sql(include_str!("../../rollback/0106_request_admission.sql"))
         .execute(pool)
         .await

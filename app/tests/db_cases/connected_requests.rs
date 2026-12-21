@@ -115,6 +115,10 @@ async fn a_lost_reply_survives_a_restart_with_a_single_post() {
     assert_eq!(receipt(&t.pool, id).await["connected"]["state"], "pending");
     assert_eq!(writes(&out), 0);
     let mut conn = t.pool.acquire().await.unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0107_viewer_receipts.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     let err = sqlx::raw_sql(include_str!("../../rollback/0106_request_admission.sql"))
         .execute(&mut *conn)
         .await
@@ -675,4 +679,232 @@ async fn a_missing_requester_id_preserves_the_season_limit_at_intake_and_dispatc
     assert_eq!(state_of(&t.pool, act).await, "failed");
     assert_eq!(writes(&out), 0);
     drop_role(t, &role, face).await;
+}
+
+async fn viewer_page(face: &PgPool, cookie: &str) -> String {
+    use singularr::face::html::{self, Here, Shell};
+    use singularr::requests::store::{face_my_requests, face_session};
+    let person = face_session(face, cookie).await.unwrap().unwrap();
+    let mine = face_my_requests(face, cookie).await.unwrap();
+    html::my_requests(
+        &Shell {
+            person: &person,
+            owner_url: None,
+            here: Here::MyRequests,
+            poster_sources: None,
+        },
+        &mine,
+        None,
+    )
+}
+
+#[tokio::test]
+async fn my_requests_joins_only_the_matching_receipt_and_shows_individual_decisions() {
+    let Some(t) = TestDb::new("site_receipts").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let other = sign_viewer(&face, 1_000_009).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, queue) = create(&st);
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let id = ask_show(&face, &cookie, &[1, 2], None).await;
+    delivery
+        .process(&st.journal, &request_rules())
+        .await
+        .unwrap();
+    let act = act_for(&t.pool, id).await;
+    assert!(
+        viewer_page(&face, &cookie)
+            .await
+            .contains("Waiting to send")
+    );
+    out.answer(Method::Post, POST, 201, r#"{"id":119}"#);
+    queue.send(act).await.unwrap();
+    let waiting = viewer_page(&face, &cookie).await;
+    assert!(waiting.contains("Waiting for confirmation"));
+    assert!(!waiting.contains("Decisions by season"));
+    out.answer(Method::Get, ONE, 200, &show(119).to_string());
+    queue.confirm(act, 1, 1).await.unwrap();
+    let details = "Season 1 approved / Season 2 declined";
+    let confirmed = viewer_page(&face, &cookie).await;
+    assert!(confirmed.contains("Decisions by season") && confirmed.contains(details));
+    assert!(!confirmed.contains("_delivery") && !confirmed.contains("requestedBy"));
+    let theirs = viewer_page(&face, &other).await;
+    assert!(!theirs.contains(details) && !theirs.contains("Example series"));
+
+    // A title alone, or even the same number on another season set, is insufficient.
+    sqlx::query(
+        "INSERT INTO requests (site,seerr_id,kind,tmdb_id,is_4k,request_status,
+                    media_status,status,requested_by,requested_by_id,requested_at,seasons)
+                 VALUES ('plex',119,'show',1402,false,'approved','processing','processing',
+                    'Viewer',7,now(),'{1}')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let count = async || {
+        singularr::requests::store::face_my_requests(&face, &cookie)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.tmdb_id == Some(1402))
+            .count()
+    };
+    assert_eq!(count().await, 2);
+    sqlx::query("UPDATE requests SET seasons='{2,1}' WHERE seerr_id=119")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count().await, 1);
+    let decision_row = |page: &str, label: &str| {
+        page.split("</li>")
+            .any(|row| row.contains(details) && row.contains(label))
+    };
+    let active = viewer_page(&face, &cookie).await;
+    assert!(decision_row(&active, "Downloading"));
+    for (media, status, label) in [
+        ("available", "available", "Available"),
+        ("deleted", "removed", "Removed"),
+    ] {
+        sqlx::query("UPDATE requests SET request_status='completed',media_status=$1,status=$2 WHERE seerr_id=119")
+            .bind(media).bind(status).execute(&t.pool).await.unwrap();
+        let synced = viewer_page(&face, &cookie).await;
+        assert!(decision_row(&synced, label));
+    }
+    sqlx::query("UPDATE requests SET is_4k=true WHERE seerr_id=119")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count().await, 2);
+    sqlx::query("UPDATE requests SET is_4k=false,seerr_id=120 WHERE seerr_id=119")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count().await, 2);
+    sqlx::query("UPDATE requests SET seerr_id=119 WHERE seerr_id=120")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE requests SET request_status='declined',status='declined' WHERE seerr_id=119",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let changed = viewer_page(&face, &cookie).await;
+    assert!(changed.contains("Declined") && !changed.contains(details));
+    sqlx::query("UPDATE requests SET requested_by_id=9 WHERE seerr_id=119")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(viewer_page(&face, &cookie).await.contains(details));
+    let theirs = viewer_page(&face, &other).await;
+    assert!(!theirs.contains(details));
+    // A second sign-in after relinking still owns the original local
+    // receipt, but cannot inherit decisions from the previous account.
+    sqlx::query("UPDATE seerr_users SET seerr_user_id=77 WHERE seerr_user_id=7")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let new = sign_viewer(&face, 1_000_007).await.unwrap();
+    let remapped = viewer_page(&face, &new).await;
+    assert!(remapped.contains("Example series") && !remapped.contains(details));
+    sqlx::raw_sql(
+        "UPDATE requests SET requested_by_id=7 WHERE seerr_id=119;
+        INSERT INTO seerr_users(site,seerr_user_id,display_name,plex_id,user_type,is_owner)
+        VALUES ('plex',7,'New Viewer',1000012,1,false)",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let reused = sign_viewer(&face, 1_000_012).await.unwrap();
+    let theirs = singularr::requests::store::face_my_requests(&face, &reused)
+        .await
+        .unwrap();
+    assert!(!theirs.iter().any(|r| r.tmdb_id == Some(1402)));
+    assert_eq!(writes(&out), 1);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn a_sync_while_waiting_does_not_confirm_or_transfer_the_request() {
+    use singularr::requests::store::face_my_requests;
+    for (tag, known) in [("receipt_waiting", true), ("receipt_interrupted", false)] {
+        let Some(t) = TestDb::new(tag).await else {
+            return;
+        };
+        face_data(&t.pool).await;
+        let (role, face) = face_role(&t).await;
+        let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+        let out = Recorded::new();
+        let st = client(&t, &out);
+        access(&t, &st).await;
+        let (delivery, queue) = create(&st);
+        out.answer(Method::Get, RECENT, 200, &page(&[]));
+        let id = ask_show(&face, &cookie, &[1, 2], None).await;
+        delivery
+            .process(&st.journal, &request_rules())
+            .await
+            .unwrap();
+        let act = act_for(&t.pool, id).await;
+        if known {
+            out.answer(Method::Post, POST, 201, r#"{"id":119}"#);
+        } else {
+            out.fail_once(Method::Post, POST, "interrupted");
+        }
+        queue.send(act).await.unwrap();
+        sqlx::query(
+            "INSERT INTO requests (site,seerr_id,kind,tmdb_id,is_4k,request_status,
+                    media_status,status,requested_by,requested_by_id,requested_at,seasons)
+                 VALUES ('plex',119,'show',1402,false,'approved','processing','processing',
+                    'Viewer',7,now(),'{1,2}')",
+        )
+        .execute(&t.pool)
+        .await
+        .unwrap();
+        let mine = face_my_requests(&face, &cookie).await.unwrap();
+        let mut matching = mine.iter().filter(|r| r.tmdb_id == Some(1402));
+        let item = matching.next().unwrap();
+        assert_eq!(item.id, id);
+        assert_eq!(item.status, "connected_checking");
+        assert!(matching.next().is_none());
+        if !known {
+            // A season in common does not make this the same request.
+            // The identical selection on a later day stays separate too.
+            sqlx::query(
+                "INSERT INTO requests (site,seerr_id,kind,tmdb_id,is_4k,request_status,
+                    media_status,status,requested_by,requested_by_id,requested_at,seasons)
+                 VALUES ('plex',120,'show',1402,false,'approved','processing','processing',
+                    'Viewer',7,now(),'{2,3}'),
+                    ('plex',121,'show',1402,false,'pending','pending','pending',
+                    'Viewer',7,now()+interval '1 day','{1,2}')",
+            )
+            .execute(&t.pool)
+            .await
+            .unwrap();
+            let rows = face_my_requests(&face, &cookie).await.unwrap();
+            let other: Vec<_> = rows
+                .iter()
+                .filter(|r| r.source == "seerr" && r.tmdb_id == Some(1402))
+                .map(|r| r.seasons.clone())
+                .collect();
+            assert_eq!(other, vec![vec![1, 2], vec![2, 3]]);
+        }
+        sqlx::query("UPDATE seerr_users SET plex_id=1000012 WHERE seerr_user_id=7")
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        let new = sign_viewer(&face, 1_000_012).await.unwrap();
+        let theirs = face_my_requests(&face, &new).await.unwrap();
+        assert!(!theirs.iter().any(|r| r.tmdb_id == Some(1402)));
+        queue.confirm(act, 1, 1).await.unwrap();
+        assert_ne!(state_of(&t.pool, act).await, "confirmed");
+        assert_eq!(writes(&out), 1);
+        drop_role(t, &role, face).await;
+    }
 }
