@@ -16,6 +16,15 @@ async fn artwork_rollback_preserves_links_if_a_later_migration_is_installed() {
     .execute(&mut *conn)
     .await
     .unwrap();
+    let err = sqlx::raw_sql(include_str!("../../rollback/0111_webhook_replays.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    assert!(
+        err.to_string()
+            .contains("Another migration was applied after 0111")
+    );
     let err = sqlx::raw_sql(include_str!(
         "../../rollback/0110_movie_rule_observations.sql"
     ))
@@ -405,6 +414,10 @@ async fn title_artwork_belongs_to_the_current_record_and_owner() {
     );
     // A custom viewer role retains its original SELECT and no access to the table.
     let mut conn = t.pool.acquire().await.unwrap();
+    sqlx::raw_sql(super::support::BACK_TO_0110)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!(
         "../../rollback/0110_movie_rule_observations.sql"
     ))

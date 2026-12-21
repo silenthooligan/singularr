@@ -8228,6 +8228,79 @@
         }
       }
     },
+    "/api/v1/notifications/deliveries/{id}/replay": {
+      "post": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Queue one additional attempt for a completed signed webhook. Use the replay\nconfirmation from the delivery log. A stale or repeated confirmation cannot send twice.",
+        "description": "**Grant:** the owner's alone. Replay preserves the signed delivery ID.",
+        "operationId": "replay",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The original delivery ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplayDelivery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Queued for the original subscription"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/notifications/test": {
       "post": {
         "tags": [
@@ -22987,6 +23060,17 @@
             ],
             "format": "date-time",
             "description": "When the next attempt is made, while it waits."
+          },
+          "replay": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReplayDelivery",
+                "description": "Owner confirmation for one replay of this signed delivery. Absent when unavailable."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "state": {
             "type": "string",
@@ -38753,6 +38837,32 @@
             ]
           }
         }
+      },
+      "ReplayDelivery": {
+        "type": "object",
+        "description": "The exact completed delivery the owner saw. Preserve large identifiers as strings.",
+        "required": [
+          "deliveryId",
+          "channelId",
+          "eventId",
+          "attempts"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "channelId": {
+            "type": "string"
+          },
+          "deliveryId": {
+            "type": "string"
+          },
+          "eventId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "ReportTextView": {
         "allOf": [

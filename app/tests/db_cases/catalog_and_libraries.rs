@@ -2882,6 +2882,7 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
         pool,
         Journal::new(),
         &[
+            ("SINGULARR_SYNC_JITTER_SECS", "0"),
             ("RADARR_API_KEY", "test-key"),
             ("RADARR_4K_API_KEY", "test-key"),
             ("SEERR_API_KEY", "test-key"),
@@ -2952,7 +2953,35 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
             row["previews"].as_i64().unwrap(),
         )
     };
-    let (jobs, sync) = start_sync_jobs(&st).await;
+    // Reconciliation brings these schedules forward on every boot. Pause
+    // them before workers start so only due_check initiates an inventory,
+    // even with zero jitter. Keep the real jobs, leases and finish hooks.
+    async fn start_checks(st: &AppState) -> (Jobs, SyncHandle) {
+        let schedules = runtime_jobs::schedules(&st.config, &st.settings, Some(&st.engines));
+        singularr_platform::runtime::store::reconcile(&st.pool, &schedules)
+            .await
+            .unwrap();
+        let keys = [
+            "radarr:titles",
+            "radarr-4k:titles",
+            "seerr:requests",
+            "alternate:requests",
+        ];
+        sqlx::query("UPDATE job_schedules SET enabled=false WHERE key=ANY($1)")
+            .bind(&keys[..])
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        let started = start_sync_jobs(st).await;
+        sqlx::query("UPDATE job_schedules SET enabled=true, next_run_at=now()+interval '1 day' WHERE key=ANY($1)")
+            .bind(&keys[..])
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        started
+    }
+
+    let (jobs, sync) = start_checks(&st).await;
     record_seerr(&recorded, &json!({"results":[{"id":101}]}), 100);
     due_check(pool, "seerr:requests").await;
     assert!(
@@ -3119,6 +3148,10 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
     jobs.stop().await;
     sync.stop();
     let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(super::support::BACK_TO_0110)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     let err = sqlx::raw_sql(include_str!(
         "../../rollback/0110_movie_rule_observations.sql"
     ))
@@ -3140,7 +3173,7 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
     .execute(pool)
     .await
     .unwrap();
-    let (jobs, sync) = start_sync_jobs(&st).await;
+    let (jobs, sync) = start_checks(&st).await;
     for count in [0, 1] {
         due_check(pool, "radarr:titles").await;
         due_check(pool, "seerr:requests").await;
@@ -3194,6 +3227,7 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
         pool,
         Journal::new(),
         &[
+            ("SINGULARR_SYNC_JITTER_SECS", "0"),
             ("RADARR_API_KEY", "test-key"),
             ("RADARR_4K_API_KEY", "test-key"),
             ("ALTERNATE_API_KEY", "test-key"),
@@ -3201,12 +3235,12 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
         &Outbound::with_transport(allow, recorded.clone()),
         Some(&other),
     );
-    let (jobs, sync) = start_sync_jobs(&peer).await;
+    let (jobs, sync) = start_checks(&peer).await;
     due_check(pool, "alternate:requests").await;
     jobs.stop().await;
     sync.stop();
     assert_eq!(stats(&read().await, "approval4k"), (0, 0));
-    let (jobs, sync) = start_sync_jobs(&st).await;
+    let (jobs, sync) = start_checks(&st).await;
     for count in [0, 1] {
         due_check(pool, "seerr:requests").await;
         let returned = read().await;

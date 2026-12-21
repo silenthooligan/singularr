@@ -12,7 +12,9 @@ use singularr::core::config::Config;
 use singularr::core::journal::{Journal, event};
 use singularr::core::model::Event;
 use singularr::core::outbound::recorded::Recorded;
-use singularr::core::outbound::{Allowlist, Body, Method, Outbound};
+use singularr::core::outbound::{
+    Allowlist, Body, Method, OutRequest, OutResponse, Outbound, Transport,
+};
 use singularr::core::smtp::recorded::Recorded as Mails;
 use singularr::core::{db, store as core_store};
 use singularr::engines::service::EngineSet;
@@ -1019,6 +1021,400 @@ fn holds_no_secret(what: &str, text: &str) {
     for secret in SECRETS {
         assert!(!text.contains(secret), "{what} holds {secret}: {text}");
     }
+}
+
+/// An idempotent receiver commits before losing the first three replies.
+#[derive(Default)]
+struct TestInbox {
+    requests: usize,
+    effects: BTreeMap<String, Value>,
+}
+
+#[derive(Default)]
+struct LostReplies(Mutex<TestInbox>);
+
+#[async_trait::async_trait]
+impl Transport for LostReplies {
+    fn sleeps(&self) -> bool {
+        false
+    }
+
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+        Recorded::new().resolve(host, port).await
+    }
+
+    async fn send(&self, _: reqwest::Url, _: &OutRequest) -> Result<OutResponse, String> {
+        panic!("expected a pinned notification")
+    }
+
+    async fn send_pinned(
+        &self,
+        url: reqwest::Url,
+        request: &OutRequest,
+        _: usize,
+        addrs: &[std::net::SocketAddr],
+    ) -> Result<OutResponse, String> {
+        assert_eq!(url.as_str(), HOOK);
+        assert_eq!(request.method, Method::Post);
+        assert!(!addrs.is_empty());
+        let header = |name: &str| {
+            request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .unwrap()
+                .1
+                .as_str()
+        };
+        let id = header("Singularr-Delivery");
+        let singularr::core::outbound::Body::Json(body) = &request.body else {
+            panic!("expected signed JSON");
+        };
+        assert_eq!(
+            header("Singularr-Signature"),
+            singularr::notify::message::webhook_signature(
+                SIGNING,
+                id,
+                header("Singularr-Timestamp").parse().unwrap(),
+                body.as_bytes()
+            )
+        );
+        let doc: Value = serde_json::from_str(body).unwrap();
+        assert!(doc.get("manualReplay").is_none() && doc.get("signedRevision").is_none());
+        let mut inbox = self.0.lock().unwrap();
+        inbox.requests += 1;
+        let event = inbox
+            .effects
+            .entry(id.to_owned())
+            .or_insert_with(|| doc["eventId"].clone());
+        assert_eq!(*event, doc["eventId"]);
+        if inbox.requests <= 3 {
+            return Err("lost response after acceptance".into());
+        }
+        Ok(OutResponse {
+            status: 200,
+            headers: vec![],
+            body: b"duplicate acknowledged".to_vec(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn only_the_owner_replays_the_original_signed_delivery_once() {
+    let Some(t) = TestDb::new("notify_replay").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let receiver = Arc::new(LostReplies::default());
+    let out = Outbound::with_transport(Allowlist::default(), receiver.clone());
+    let st = app_state(&t.pool, journal.clone(), &out, Mails::new());
+    let app = routes::router(st.clone());
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    use singularr::core::model::{Area, Grant, NewApiKey, SINGULARR};
+    let admin = singularr::core::auth::Caller::Owner {
+        email: "owner@example.com".into(),
+    };
+    let notifier = singularr::core::auth::create_key(
+        &t.pool,
+        &journal,
+        &admin,
+        &NewApiKey {
+            name: "notifier".into(),
+            grants: vec![Grant::only(
+                Area::Settings,
+                &[(SINGULARR, &["notifications"])],
+            )],
+        },
+        &singularr::api::gates::grantable(&st),
+    )
+    .await
+    .unwrap();
+    let token = format!("Bearer {}", notifier.secret);
+    let read = [("authorization", token.as_str())];
+    let n = &st.notify;
+    let channel = n
+        .create(
+            &input(json!({
+                "type":"webhook", "name":"Request events", "events":["file.upgraded"],
+                "settings":{"url":HOOK,"signingSecret":SIGNING}
+            })),
+            OWNER,
+        )
+        .await
+        .unwrap();
+    append(
+        &t.pool,
+        &journal,
+        "copy_replaced",
+        ("copy", "2"),
+        json!({"title_id":7,"kind":"show","score_delta":80}),
+    )
+    .await;
+    assert_eq!(n.dispatch(&Plain).await.unwrap(), 1);
+    let start = Utc::now();
+    for seconds in [0, 31, 160] {
+        assert_eq!(n.send_due(start + Span::seconds(seconds)).await.unwrap(), 1);
+    }
+    assert_eq!(receiver.0.lock().unwrap().requests, 3);
+    assert_eq!(receiver.0.lock().unwrap().effects.len(), 1);
+    let path = "/api/v1/notifications/deliveries";
+    let (status, log) = call(&app, "GET", path, &owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let first = &log["deliveries"][0];
+    assert_eq!(first["state"], "failed");
+    let replay = first["replay"].clone();
+    assert_eq!(replay["attempts"], 3);
+    assert_eq!(replay["eventId"], first["journalEvent"]);
+    assert_eq!(replay["channelId"], channel.id.to_string());
+    assert_eq!(replay["deliveryId"], first["id"].to_string());
+    let post = format!("{path}/{}/replay", first["id"]);
+    let (_, redacted) = call(&app, "GET", path, &read, None).await;
+    assert!(redacted["deliveries"][0].get("replay").is_none());
+    assert_eq!(
+        call(&app, "POST", &post, &read, Some(replay.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    singularr::core::auth::revoke_key(&t.pool, &journal, &admin, notifier.key.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&app, "POST", &post, &read, Some(replay.clone()))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut changed = replay.clone();
+    changed["eventId"] = json!("e-0");
+    assert_eq!(
+        call(&app, "POST", &post, &owner, Some(changed)).await.0,
+        StatusCode::CONFLICT
+    );
+    let send = || call(&app, "POST", &post, &owner, Some(replay.clone()));
+    let (one, two) = tokio::join!(send(), send());
+    let mut codes = [one.0.as_u16(), two.0.as_u16()];
+    codes.sort();
+    assert_eq!(codes, [202, 409]);
+    let (status, page) = call(
+        &app,
+        "GET",
+        "/api/v1/journal?kind=notification.delivery_requeued",
+        &owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["events"].as_array().unwrap().len(), 1);
+    assert_eq!(page["events"][0]["subject"]["label"], "Request events");
+    assert_eq!(page["events"][0]["kind"], "notification.delivery_requeued");
+    let peer = Notifier::new(t.pool.clone(), journal.clone(), out.clone(), Mails::new());
+    peer.load().await.unwrap();
+    let now = Utc::now();
+    let (a, b) = tokio::join!(n.send_due(now), peer.send_due(now));
+    assert_eq!(a.unwrap() + b.unwrap(), 1);
+    assert_eq!(send().await.0, StatusCode::CONFLICT);
+    assert_eq!(n.send_due(now + Span::hours(1)).await.unwrap(), 0);
+    {
+        let inbox = receiver.0.lock().unwrap();
+        assert_eq!(inbox.requests, 4);
+        assert_eq!(inbox.effects.len(), 1);
+        assert_eq!(inbox.effects.values().next().unwrap(), &replay["eventId"]);
+    }
+    let deliveries = of(n, channel.id).await;
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].attempts, 4);
+    assert_eq!(deliveries[0].state, "sent");
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn replay_cannot_outlive_a_subscription_or_restart_a_retry_cycle() {
+    use singularr::notify::service::ReplayDelivery;
+    let Some(t) = TestDb::new("notify_replay_expiry").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let out = way_out(recorded.clone());
+    let n = Notifier::new(t.pool.clone(), journal.clone(), out, Mails::new());
+    let channel = n
+        .create(
+            &input(json!({
+                "type":"webhook", "name":"Site", "events":["file.upgraded"],
+                "settings":{"url":HOOK,"signingSecret":SIGNING}
+            })),
+            OWNER,
+        )
+        .await
+        .unwrap();
+    for id in 1..=6 {
+        append(
+            &t.pool,
+            &journal,
+            "copy_replaced",
+            ("copy", &id.to_string()),
+            json!({"title_id":id,"kind":"show","score_delta":80}),
+        )
+        .await;
+    }
+    assert_eq!(n.dispatch(&Plain).await.unwrap(), 6);
+    let deliveries = of(&n, channel.id).await;
+    let ticket = |index: usize| {
+        let d = &deliveries[index];
+        ReplayDelivery {
+            delivery_id: d.id.to_string(),
+            channel_id: d.channel_id.to_string(),
+            event_id: format!("e-{}", d.event_id.unwrap()),
+            attempts: 1,
+        }
+    };
+    let replay = |index: usize| {
+        let expected = ticket(index);
+        let n = &n;
+        let id = deliveries[index].id;
+        async move { n.replay(id, &expected, OWNER).await.unwrap() }
+    };
+    assert!(!replay(0).await, "waiting for its first attempt");
+    sqlx::query("UPDATE notification_deliveries SET state='sent', attempts=1, finished_at=now() WHERE channel_id=$1")
+        .bind(channel.id).execute(&t.pool).await.unwrap();
+
+    // A pre-upgrade event and a saved test cannot become replayable.
+    sqlx::query("UPDATE notification_deliveries SET notice=notice - 'signedRevision' WHERE id=$1")
+        .bind(deliveries[0].id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE notification_deliveries SET test=true WHERE id=$1")
+        .bind(deliveries[1].id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(!replay(0).await);
+    assert!(!replay(1).await);
+
+    // An outstanding replay must never be converted to an ordinary delivery.
+    let refuses_rollback = || async {
+        let mut conn = t.pool.acquire().await.unwrap();
+        let err = sqlx::raw_sql(include_str!("../rollback/0111_webhook_replays.sql"))
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+        assert!(
+            err.to_string()
+                .contains("A manual delivery is queued or in progress"),
+            "{err}"
+        );
+    };
+
+    // An expired lease on a manual attempt is terminal, even before attempt three.
+    assert!(
+        !n.replay(deliveries[2].id, &ticket(2), "key:4:worker")
+            .await
+            .unwrap()
+    );
+    assert!(replay(2).await);
+    refuses_rollback().await;
+    let id = deliveries[2].id;
+    // Older workers only select/claim pending and recover sending. A rollback
+    // must leave the replay for a worker which checks its subscription.
+    assert_eq!(of(&n, channel.id).await[2].state, "pending");
+    let now = Utc::now() + Span::seconds(1);
+    let legacy_due: i64 = sqlx::query_scalar("SELECT count(*) FROM notification_deliveries WHERE id=$1 AND state='pending' AND next_at <= $2")
+        .bind(id).bind(now).fetch_one(&t.pool).await.unwrap();
+    assert_eq!(legacy_due, 0);
+    assert!(
+        store::next_due(&t.pool)
+            .await
+            .unwrap()
+            .is_some_and(|at| at <= now)
+    );
+    assert_eq!(store::claim(&t.pool, id, 1, now).await.unwrap(), Some(2));
+    sqlx::query(
+        "UPDATE notification_deliveries SET next_at=now()-interval '5 minutes' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(of(&n, channel.id).await[2].state, "sending");
+    refuses_rollback().await;
+    let legacy_recovery = sqlx::query("UPDATE notification_deliveries SET state='pending'
+        WHERE id=$1 AND state='sending' AND next_at + make_interval(secs => $2::int) <= clock_timestamp()")
+        .bind(id).bind(120_i32).execute(&t.pool).await.unwrap();
+    assert_eq!(legacy_recovery.rows_affected(), 0);
+    assert_eq!(store::reset_stranded(&t.pool, 3).await.unwrap(), 1);
+    assert!(
+        !store::finish(
+            &t.pool,
+            id,
+            2,
+            &store::Ended {
+                state: store::SENT,
+                next_at: None,
+                at: now,
+                status: Some(200),
+                detail: None,
+            }
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(of(&n, channel.id).await[2].state, "failed");
+
+    // A failed manual attempt cannot replenish automatic retries.
+    recorded.answer(Method::Post, HOOK, 500, "busy");
+    assert!(replay(3).await);
+    let now = Utc::now();
+    assert_eq!(n.send_due(now).await.unwrap(), 1);
+    assert_eq!(n.send_due(now + Span::hours(1)).await.unwrap(), 0);
+    let failed = &of(&n, channel.id).await[3];
+    assert_eq!(failed.attempts, 2);
+    assert_eq!(failed.state, "failed");
+
+    // The saved subscription changed after enqueue. No replay reaches that address.
+    assert!(replay(4).await);
+    n.change(channel.id,&patch(json!({"settings":{"url":"https://other.example.org/events","signingSecret":"a-different-test-signing-key-value"}})),OWNER)
+        .await.unwrap();
+    assert!(!replay(5).await);
+    assert_eq!(n.send_due(now + Span::hours(2)).await.unwrap(), 1);
+    assert_eq!(of(&n, channel.id).await[4].state, "failed");
+    assert_eq!(recorded.calls_sent().len(), 1);
+    // A disabled channel cancels queued work without deleting a prior delivery.
+    append(
+        &t.pool,
+        &journal,
+        "copy_replaced",
+        ("copy", "8"),
+        json!({"title_id":8,"kind":"show","score_delta":80}),
+    )
+    .await;
+    assert_eq!(n.dispatch(&Plain).await.unwrap(), 1);
+    let fresh = of(&n, channel.id).await.pop().unwrap();
+    sqlx::query("UPDATE notification_deliveries SET state='sent', attempts=1, finished_at=now() WHERE id=$1")
+        .bind(fresh.id).execute(&t.pool).await.unwrap();
+    let confirmation = ReplayDelivery {
+        delivery_id: fresh.id.to_string(),
+        channel_id: channel.id.to_string(),
+        event_id: format!("e-{}", fresh.event_id.unwrap()),
+        attempts: 1,
+    };
+    assert!(n.replay(fresh.id, &confirmation, OWNER).await.unwrap());
+    n.change(channel.id, &patch(json!({"enabled":false})), OWNER)
+        .await
+        .unwrap();
+    let canceled = of(&n, channel.id).await.pop().unwrap();
+    assert_eq!(canceled.id, fresh.id);
+    assert_eq!(canceled.state, "failed");
+    assert!(canceled.finished_at.is_some());
+    assert!(!n.replay(fresh.id, &confirmation, OWNER).await.unwrap());
+    assert_eq!(n.send_due(now + Span::hours(3)).await.unwrap(), 0);
+    assert_eq!(recorded.calls_sent().len(), 1);
+    assert!(!replay(5).await);
+    n.remove(channel.id, OWNER).await.unwrap();
+    assert!(!replay(5).await);
+    t.drop_db().await;
 }
 
 #[tokio::test]

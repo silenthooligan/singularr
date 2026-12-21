@@ -26,4 +26,16 @@ Configure a separate signing secret on the channel and receiver. A bearer token 
 
 ## Retries
 
-A failed delivery can be tried twice more. The first retry becomes due after 30 seconds and the next after two minutes. A refused destination stops delivery. A lost acknowledgement can cause another attempt even when the receiver already accepted the message. Deduplicate before starting work and keep any external action idempotent.
+Automatic delivery can try twice more after a failure. The first retry becomes due after 30 seconds and the next after two minutes. A refused destination stops delivery. A lost acknowledgement can cause another attempt even when the receiver already accepted the message. Deduplicate before starting work and keep any external action idempotent.
+
+## Replay a delivery
+
+After an outage, check whether the receiver already accepted the event. In Settings, open Notifications and find the delivery. Choose Replay, check the receiver and delivery ID, then choose Queue replay. Refresh the delivery log to check the result. A queued replay has not yet reached the receiver.
+
+Only the owner can request a replay. It is available once after delivery succeeds or the automatic attempts end. The original webhook must still be enabled, signed and unchanged. A different destination, an edited subscription, a test, an unsigned message or an old delivery without subscription information cannot be replayed. Changing the subscription before the worker picks up a queued replay prevents the attempt.
+
+For the API, get the delivery from `GET /api/v1/notifications/deliveries`. When a `replay` object is present, post that object unchanged to `/api/v1/notifications/deliveries/{id}/replay`. Use the exact string in `replay.deliveryId` for `{id}`. A 202 response means queued. On a 409, refresh the log. If a restore is on hold, review the restore before resuming.
+
+Replay keeps the delivery ID and event ID and signs the new attempt. It does not start a new series of retries. When two workers overlap, only one can claim the attempt. If that worker loses its connection or stops before recording the reply, the receiver might still have accepted the request. Use the same deduplication record as for automatic retries.
+
+Only workers with replay support can pick up a manual attempt. If the service rolls back while a replay is queued, it waits for a compatible worker. A replay already in progress at rollback ends in failure if its claim expires. Check the receiver before taking further action. Before a database rollback, let queued and active replays settle on the current version. The rollback stops if either state remains.

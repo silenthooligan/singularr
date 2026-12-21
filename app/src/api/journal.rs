@@ -324,6 +324,10 @@ pub const KINDS: &[(&str, &str)] = &[
     ("notification_channel_changed", "notification.changed"),
     ("notification_channel_removed", "notification.removed"),
     ("notification_channel_tested", "notification.tested"),
+    (
+        "notification_delivery_requeued",
+        "notification.delivery_requeued",
+    ),
     ("processing_worker_changed", "processing.worker"),
     ("processing_protection_set", "processing.protected"),
     ("processing_protection_cleared", "processing.unprotected"),
@@ -1188,6 +1192,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
             }
         }
         "notification_channel_removed" => "Deleted".to_string(),
+        "notification_delivery_requeued" => "Queued a webhook replay".to_string(),
         "notification_channel_tested" => {
             let kind = text(b, "type")
                 .and_then(crate::notify::model::ChannelType::parse)

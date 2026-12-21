@@ -152,6 +152,79 @@ fn on() -> bool {
     true
 }
 
+/// The exact completed delivery the owner saw. Preserve large identifiers as strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplayDelivery {
+    pub delivery_id: String,
+    pub channel_id: String,
+    pub event_id: String,
+    pub attempts: i32,
+}
+
+fn signed_webhook(channel: &ChannelRow) -> bool {
+    channel.enabled
+        && ChannelType::parse(&channel.kind) == Some(ChannelType::Webhook)
+        && channel
+            .secrets
+            .get("signingSecret")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+}
+
+fn queued_notice(channel: &ChannelRow, notice: &Notice) -> Value {
+    let mut value = serde_json::to_value(notice).unwrap_or(Value::Null);
+    // Private queue metadata. The sender only serializes the typed notice.
+    if signed_webhook(channel)
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert(
+            "signedRevision".into(),
+            json!(channel.updated_at.timestamp_micros()),
+        );
+    }
+    value
+}
+
+fn still_subscribed(channel: &ChannelRow, delivery: &DeliveryRow, notice: &Notice) -> bool {
+    signed_webhook(channel)
+        && channel.id == delivery.channel_id
+        && delivery
+            .notice
+            .get("signedRevision")
+            .and_then(Value::as_i64)
+            == Some(channel.updated_at.timestamp_micros())
+        && !delivery.test
+        && !notice.test
+        && notice.seq.is_some_and(|seq| seq > 0)
+        && notice.seq == delivery.event_id
+        && notice.event == delivery.event
+        && model::wants(&channel.events, &channel.kinds, notice)
+}
+
+impl ReplayDelivery {
+    pub(crate) fn offered(channel: &ChannelRow, delivery: &DeliveryRow) -> Option<Self> {
+        if !matches!(delivery.state.as_str(), store::SENT | store::FAILED)
+            || delivery.finished_at.is_none()
+            || !(1..=ATTEMPTS).contains(&delivery.attempts)
+            || delivery.notice.get("manualReplay").is_some()
+            || !signed_webhook(channel)
+        {
+            return None;
+        }
+        let notice = serde_json::from_value(delivery.notice.clone()).ok()?;
+        if !still_subscribed(channel, delivery, &notice) {
+            return None;
+        }
+        Some(Self {
+            delivery_id: delivery.id.to_string(),
+            channel_id: delivery.channel_id.to_string(),
+            event_id: format!("e-{}", delivery.event_id?),
+            attempts: delivery.attempts,
+        })
+    }
+}
+
 /// A channel to add (`POST /api/v1/notifications/channels`). It holds secrets, so it has no
 /// `Debug`.
 #[derive(Clone, Deserialize, utoipa::ToSchema)]
@@ -769,6 +842,45 @@ impl Notifier {
         store::deliveries(&self.pool, channel, before, limit).await
     }
 
+    /// Queue at most one manual attempt for the original signed subscription.
+    /// An old confirmation loses to a newer attempt, a change or a second click.
+    pub async fn replay(
+        &self,
+        id: i64,
+        expected: &ReplayDelivery,
+        by: &str,
+    ) -> Result<bool, ChangeError> {
+        if Scope::of(by) != Scope::Owner {
+            return Ok(false);
+        }
+        self.not_held().await?;
+        let mut tx = self.journal.begin(&self.pool).await?;
+        let Some((channel, delivery)) = store::for_replay(tx.conn(), id).await? else {
+            return Ok(false);
+        };
+        if ReplayDelivery::offered(&channel, &delivery).as_ref() != Some(expected)
+            || !store::requeue(tx.conn(), id, delivery.attempts).await?
+        {
+            return Ok(false);
+        }
+        tx.append_one(event(
+            "notification_delivery_requeued",
+            "notification_channel",
+            channel.id,
+            by,
+            json!({
+                "name": channel.name,
+                "delivery_id": expected.delivery_id,
+                "event_id": expected.event_id,
+                "previous_attempts": delivery.attempts,
+                "previous_state": delivery.state,
+            }),
+        ))
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Add a channel. It is told about what happens from now on.
     pub async fn create(&self, input: &ChannelInput, by: &str) -> Result<ChannelRow, ChangeError> {
         let v = self
@@ -1250,7 +1362,7 @@ impl Notifier {
                             channel_id: c.id,
                             event_id: Some(e.id),
                             event: notice.event.clone(),
-                            notice: serde_json::to_value(notice).unwrap_or(Value::Null),
+                            notice: queued_notice(c, notice),
                         });
                     }
                 }
@@ -1369,13 +1481,27 @@ impl Notifier {
                 continue;
             };
             made += 1;
-            let channel = channels.get(&d.channel_id);
+            // A delivery can be listed before the owner changes the subscription.
+            // Check the current row after claiming the attempt.
+            let manual = d.notice.get("manualReplay").is_some();
+            let current;
+            let channel = if manual {
+                current = store::channel(&self.pool, d.channel_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                current.as_ref()
+            } else {
+                channels.get(&d.channel_id)
+            };
             let notice: Option<Notice> = serde_json::from_value(d.notice.clone()).ok();
             let kind = channel.and_then(|c| ChannelType::parse(&c.kind));
             // The destination was asked and gave no answer: the rest waits for the next round.
             let mut unanswered = false;
             let attempt = match (channel, kind, notice) {
                 (Some(c), _, _) if !c.enabled => Attempt::failed("Disabled"),
+                (Some(c), _, Some(ref notice)) if manual && !still_subscribed(c, d, notice) => {
+                    Attempt::failed("The webhook subscription changed")
+                }
                 (Some(c), Some(kind), Some(notice)) => {
                     let scope = Scope::of(&c.destination_by);
                     let attempt = self
@@ -1405,7 +1531,11 @@ impl Notifier {
                     status: attempt.status,
                     detail: Some(attempt.detail).filter(|d| !d.is_empty()),
                 }
-            } else if number < ATTEMPTS && channel.is_some_and(|c| c.enabled) && !attempt.refused {
+            } else if !manual
+                && number < ATTEMPTS
+                && channel.is_some_and(|c| c.enabled)
+                && !attempt.refused
+            {
                 let index = usize::try_from(number - 1)
                     .unwrap_or(0)
                     .min(RETRY_AFTER.len() - 1);

@@ -37,11 +37,15 @@
     try {
       data = await load();
     } catch (e) {
+      const restore = document.activeElement === $('[data-nt-log]', slot);
       slot.innerHTML = String(MQ.callout("Couldn't load Notifications", '', 'bad', html`<button type="button" class="mq-btn mq-btn--sm" data-nt-retry data-tip="${String(e.message || e)}">${icon('refresh', 'mq-icon--sm')}Retry</button>`));
       $('[data-nt-retry]', slot).addEventListener('click', () => panel(slot));
+      if (restore) $('[data-nt-retry]', slot).focus();
       return open;
     }
+    const restore = document.activeElement === $('[data-nt-log]', slot);
     draw(slot);
+    if (restore) $('[data-nt-log]', slot).focus({ preventScroll: true });
     return open;
   }
 
@@ -66,13 +70,90 @@
     return html`<span class="mq-cell-two"><span data-tip="${fmt.datetime(d.finishedAt || d.at)}">${fmt.rel(d.finishedAt || d.at)}</span><small>${d.label}</small></span>`;
   };
 
-  const logColumns = withChannel => [
+  const replayLogs = new WeakMap();
+  const queueing = new Set();
+  const logColumns = (withChannel, rows) => [
     { key: 'at', label: 'Time', type: 'rel', width: '96px', m: 'side' },
     ...(withChannel ? [{ key: 'channelName', label: 'Channel', m: 'hide', width: '18%' }] : []),
     { key: 'headline', label: 'Message', m: 'main' },
     { key: 'state', label: 'Result', width: '116px', m: 'hide', value: d => d.state, render: resultOf },
     { key: 'detail', label: 'Answer', m: 'sub', cls: 'c-dim', render: d => d.detail || '' },
+    ...(rows.some(d => d.replay) ? [{
+      key: 'replay', label: 'Replay', width: '94px', sort: false,
+      render: d => d.replay ? html`<button type="button" class="mq-btn mq-btn--sm" data-nt-replay="${d.replay.deliveryId}" aria-label="Replay ${d.headline}" data-tip="Replay once using the saved signing secret and original delivery ID">Replay</button>` : '',
+    }] : []),
   ];
+
+  function replayButtons(root, rows, table) {
+    root.tabIndex = -1;
+    root.setAttribute('role', 'region');
+    root.setAttribute('aria-label', 'Delivery log');
+    replayLogs.set(root, { rows, table });
+    const byId = new Map(rows.filter(d => d.replay).map(d => [d.replay.deliveryId, d]));
+    root.addEventListener('click', e => {
+      const trigger = e.target.closest('[data-nt-replay]');
+      if (!trigger || trigger.disabled) return;
+      const row = byId.get(trigger.dataset.ntReplay);
+      if (!row?.replay || queueing.has(row.replay.deliveryId)) return;
+      const ticket = row.replay;
+      let dismissed = false;
+      const dlg = MQ.dialog({
+        title: 'Replay this webhook?',
+        onClose: () => {
+          dismissed = true;
+          // A retired ticket has no opener. Keep keyboard navigation in this
+          // log, including after sorting or a panel refresh.
+          if (trigger.disabled || !trigger.isConnected) {
+            const drawer = root.closest('[role="dialog"]');
+            queueMicrotask(() => {
+              const log = drawer ? root : host && $('[data-nt-log]', host);
+              if (log?.isConnected && !log.closest('[inert]') &&
+                  (document.activeElement === document.body || document.activeElement === drawer)) {
+                log.focus({ preventScroll: true });
+              }
+            });
+          }
+        },
+        body: html`<p>Send “${row.headline}” to ${row.channelName} one more time using the saved subscription.</p>
+          <p>The receiver may already have processed it. It should ignore duplicates with delivery ID ${ticket.deliveryId}.</p>
+          <p class="st-err" data-nt-err="replay" role="alert"></p>`,
+        foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-nt-confirm-replay>Queue replay</button>`,
+      });
+      const confirm = $('[data-nt-confirm-replay]', dlg.el);
+      confirm.addEventListener('click', async () => {
+        if (confirm.disabled || trigger.disabled || !row.replay || queueing.has(ticket.deliveryId)) return;
+        queueing.add(ticket.deliveryId);
+        confirm.disabled = true;
+        trigger.disabled = true;
+        const result = await MQ.send('POST', `/notifications/deliveries/${encodeURIComponent(ticket.deliveryId)}/replay`, ticket);
+        queueing.delete(ticket.deliveryId);
+        const queued = result.status === 202;
+        if (queued || result.status === 409) {
+          // Sorting rebuilds the actions from the rows. Retire the ticket in
+          // every open log without replacing a form that may have unsaved edits.
+          for (const el of $$('[data-nt-log], [data-nt-mine]')) {
+            const log = replayLogs.get(el);
+            const match = log?.rows.find(d => d.replay?.deliveryId === ticket.deliveryId);
+            if (!match) continue;
+            delete match.replay;
+            if (queued) Object.assign(match, { state: 'pending', detail: null, finishedAt: null, nextAt: null, status: null });
+            log.table.update(log.rows);
+          }
+        }
+        if (!queued) {
+          const message = result.ok ? 'No confirmation received. Refresh the delivery log.' : problem(result);
+          if (dismissed || !dlg.el.isConnected) MQ.toast(html`Replay unconfirmed. ${message}`, 'bad');
+          else $('[data-nt-err="replay"]', dlg.el).textContent = message;
+          if (result.status !== 409) confirm.disabled = trigger.disabled = false;
+          else await refresh();
+          return;
+        }
+        if (!dismissed) dlg.close();
+        MQ.toast('Replay queued', 'ok');
+        await refresh();
+      });
+    });
+  }
 
   function draw(slot) {
     const channels = data.channels || [];
@@ -88,11 +169,12 @@
       ],
       onRow: c => open(c.id),
     });
-    MQ.table($('[data-nt-log]', slot), {
+    const log = MQ.table($('[data-nt-log]', slot), {
       id: 'nt-log', rows: data.deliveries || [], toolbar: 'mini', title: 'Deliveries', pageSize: 0, sticky: false, api: 'GET /api/v1/notifications/deliveries',
       empty: { title: 'No deliveries', icon: 'clock' },
-      columns: logColumns(true),
+      columns: logColumns(true, data.deliveries || []),
     });
+    replayButtons($('[data-nt-log]', slot), data.deliveries || [], log);
   }
 
   async function refresh() {
@@ -366,11 +448,12 @@
     const ctl = f.wire(dr.el);
     wireActions(dr.el, f, ctl, type, channel, () => dr.close());
     const rows = MQ.live ? (await MQ.api(`/notifications/deliveries?channel=${encodeURIComponent(channel.id)}&limit=20`))?.deliveries || [] : [];
-    MQ.table($('[data-nt-mine]', dr.el), {
+    const log = MQ.table($('[data-nt-mine]', dr.el), {
       id: 'nt-mine', rows, toolbar: false, pageSize: 0, sticky: false,
       empty: { title: 'No deliveries', icon: 'clock' },
-      columns: logColumns(false),
+      columns: logColumns(false, rows),
     });
+    replayButtons($('[data-nt-mine]', dr.el), rows, log);
   }
 
   async function toggle(channel, close) {

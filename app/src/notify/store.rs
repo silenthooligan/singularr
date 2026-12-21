@@ -163,6 +163,54 @@ pub async fn channel(pool: &PgPool, id: i64) -> Result<Option<ChannelRow>, sqlx:
     .await
 }
 
+/// Lock the subscription before the delivery, in the same order as a channel change.
+/// A replay cannot race an edit or a different attempt at replaying this delivery.
+pub(super) async fn for_replay(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Option<(ChannelRow, DeliveryRow)>, sqlx::Error> {
+    let Some(channel) = sqlx::query_as::<_, ChannelRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {CHANNEL} FROM notification_channels
+         WHERE id = (SELECT channel_id FROM notification_deliveries WHERE id = $1)
+         FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let delivery = sqlx::query_as::<_, DeliveryRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {DELIVERY} FROM notification_deliveries WHERE id = $1 AND channel_id = $2 FOR UPDATE"
+    )))
+    .bind(id)
+    .bind(channel.id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(delivery.map(|d| (channel, d)))
+}
+
+/// Leave the attempt counter intact. The next claim is a new owner of the same delivery.
+pub(super) async fn requeue(
+    conn: &mut PgConnection,
+    id: i64,
+    attempts: i32,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query(
+        "UPDATE notification_deliveries
+         SET state = 'replay_pending', next_at = clock_timestamp(), finished_at = NULL,
+             status = NULL, detail = NULL,
+             notice = jsonb_set(notice, '{manualReplay}', 'true'::jsonb)
+         WHERE id = $1 AND attempts = $2 AND state IN ('sent', 'failed')
+           AND NOT test AND event_id IS NOT NULL AND NOT (notice ? 'manualReplay')",
+    )
+    .bind(id)
+    .bind(attempts)
+    .execute(conn)
+    .await
+    .map(|r| r.rows_affected() == 1)
+}
+
 /// The dispatcher went through the journal up to `event` for these channels.
 pub async fn advance(conn: &mut PgConnection, ids: &[i64], event: i64) -> Result<(), sqlx::Error> {
     if ids.is_empty() {
@@ -210,7 +258,9 @@ pub struct DeliveryRow {
     pub test: bool,
 }
 
-const DELIVERY: &str = "id, channel_id, event_id, event, notice, state, attempts, next_at,
+const DELIVERY: &str = "id, channel_id, event_id, event, notice,
+    CASE state WHEN 'replay_pending' THEN 'pending' WHEN 'replay_sending' THEN 'sending'
+               ELSE state END AS state, attempts, next_at,
     created_at, finished_at, status, detail, test";
 
 /// A message to send.
@@ -290,7 +340,7 @@ pub async fn due(
         "SELECT {DELIVERY} FROM (
              SELECT *, row_number() OVER (PARTITION BY channel_id ORDER BY next_at, id) AS place
              FROM notification_deliveries
-             WHERE state = 'pending' AND next_at <= $1
+             WHERE state IN ('pending', 'replay_pending') AND next_at <= $1
          ) due
          WHERE place <= $3
          ORDER BY next_at, id LIMIT $2"
@@ -305,7 +355,7 @@ pub async fn due(
 /// When the next waiting delivery is due.
 pub async fn next_due(pool: &PgPool) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
     sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-        "SELECT min(next_at) FROM notification_deliveries WHERE state = 'pending'",
+        "SELECT min(next_at) FROM notification_deliveries WHERE state IN ('pending', 'replay_pending')",
     )
     .fetch_one(pool)
     .await
@@ -320,7 +370,7 @@ pub async fn postpone(
 ) -> Result<u64, sqlx::Error> {
     sqlx::query(
         "UPDATE notification_deliveries SET next_at = $2
-         WHERE channel_id = $1 AND state = 'pending' AND next_at < $2",
+         WHERE channel_id = $1 AND state IN ('pending', 'replay_pending') AND next_at < $2",
     )
     .bind(channel_id)
     .bind(until)
@@ -341,11 +391,12 @@ pub async fn claim(
     sqlx::query_scalar::<_, i32>(
         "WITH waiting AS MATERIALIZED (
              SELECT id FROM notification_deliveries
-             WHERE id = $1 AND state = 'pending' AND attempts = $2 AND next_at <= $3
+             WHERE id = $1 AND state IN ('pending', 'replay_pending') AND attempts = $2 AND next_at <= $3
              FOR UPDATE
          )
          UPDATE notification_deliveries AS d
-         SET state = 'sending', attempts = attempts + 1, next_at = clock_timestamp(),
+         SET state = CASE WHEN d.state = 'replay_pending' THEN 'replay_sending' ELSE 'sending' END,
+             attempts = attempts + 1, next_at = clock_timestamp(),
              status = NULL, detail = NULL
          FROM waiting WHERE d.id = waiting.id
          RETURNING d.attempts",
@@ -379,7 +430,8 @@ pub async fn finish(
     sqlx::query(
         "WITH owned AS MATERIALIZED (
              SELECT id, next_at FROM notification_deliveries
-             WHERE id = $1 AND state = 'sending' AND attempts = $7
+             WHERE id = $1 AND attempts = $7
+               AND (state = 'sending' OR (state = 'replay_sending' AND $2 IN ('failed', 'sent')))
              FOR UPDATE
          )
          UPDATE notification_deliveries AS d
@@ -404,15 +456,15 @@ pub async fn finish(
     .map(|result| result.rows_affected() == 1)
 }
 
-/// Requeue expired attempts. A saved test or final attempt ends in failure.
+/// Requeue expired attempts. A replay, saved test or final attempt ends in failure.
 pub async fn reset_stranded(pool: &PgPool, attempts: i32) -> Result<u64, sqlx::Error> {
     sqlx::query(
         "UPDATE notification_deliveries
-         SET state = CASE WHEN attempts >= $1 OR test THEN 'failed' ELSE 'pending' END,
-             finished_at = CASE WHEN attempts >= $1 OR test THEN now() END,
+         SET state = CASE WHEN attempts >= $1 OR test OR state = 'replay_sending' THEN 'failed' ELSE 'pending' END,
+             finished_at = CASE WHEN attempts >= $1 OR test OR state = 'replay_sending' THEN now() END,
              next_at = now(),
              status = NULL, detail = 'Interrupted'
-         WHERE state = 'sending' AND next_at + make_interval(secs => $2::int) <= clock_timestamp()",
+         WHERE state IN ('sending', 'replay_sending') AND next_at + make_interval(secs => $2::int) <= clock_timestamp()",
     )
     .bind(attempts)
     .bind(ATTEMPT_SECONDS)
@@ -421,8 +473,17 @@ pub async fn reset_stranded(pool: &PgPool, attempts: i32) -> Result<u64, sqlx::E
     .map(|r| r.rows_affected())
 }
 
-/// Drop what waits for a channel: it was disabled.
+/// Drop waiting messages when a channel is disabled. Keep the history of any
+/// completed delivery whose additional attempt is canceled.
 pub async fn drop_waiting(conn: &mut PgConnection, channel_id: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "UPDATE notification_deliveries SET state='failed', finished_at=clock_timestamp(),
+            detail='Replay canceled when the channel was disabled'
+         WHERE channel_id = $1 AND state = 'replay_pending'",
+    )
+    .bind(channel_id)
+    .execute(&mut *conn)
+    .await?;
     sqlx::query("DELETE FROM notification_deliveries WHERE channel_id = $1 AND state = 'pending'")
         .bind(channel_id)
         .execute(conn)

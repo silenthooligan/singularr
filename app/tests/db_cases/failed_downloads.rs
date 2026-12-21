@@ -499,6 +499,10 @@ async fn check_delay_rollback(name: &str, held: bool) {
     }
     // This fixture starts on the full application schema. Undo the
     // newer, unrelated fields before exercising the 0102 rollback.
+    sqlx::raw_sql(super::support::BACK_TO_0110)
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!(
         "../../rollback/0110_movie_rule_observations.sql"
     ))

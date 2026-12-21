@@ -556,6 +556,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/journal/{id}/movie-recycle-bin"),
     ("get", "/requests/viewers"),
     ("put", "/requests/viewers/{plex_account_id}"),
+    ("post", "/notifications/deliveries/{id}/replay"),
     ("post", "/requests/removals"),
     ("get", "/requests/intents/{id}/episode"),
     ("post", "/requests/intents/{id}/episode/approve"),
@@ -828,6 +829,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner may read recording media details.".to_owned())
             });
         }
+        if path == "/notifications/deliveries/{id}/replay" {
+            return replay_owner(caller);
+        }
         return caller.owner_only(if path.starts_with("/requests/intents/{id}/episode") {
             "Episode request fulfillment"
         } else if path.starts_with("/requests/intents/{id}/") {
@@ -902,6 +906,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path.starts_with("/requests/viewers") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages access to the viewer portal."
             .into();
+    }
+    if path == "/notifications/deliveries/{id}/replay" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Replay preserves the signed delivery ID.".into();
     }
     if path == "/requests/removals" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. A removed account's portal sessions end with it."
@@ -1036,6 +1043,12 @@ pub fn annotate(doc: &mut utoipa::openapi::OpenApi) {
             );
         }
     }
+}
+
+pub(super) fn replay_owner(caller: &Caller) -> Result<(), AppError> {
+    caller.owner_only("Webhook replays").map_err(|_| {
+        AppError::Forbidden("Only the owner can replay a webhook delivery.".to_string())
+    })
 }
 
 #[cfg(test)]

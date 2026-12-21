@@ -142,6 +142,10 @@ async fn a_lost_reply_survives_a_restart_with_a_single_post() {
     assert_eq!(receipt(&t.pool, id).await["connected"]["state"], "pending");
     assert_eq!(writes(&out), 0);
     let mut conn = t.pool.acquire().await.unwrap();
+    sqlx::raw_sql(super::support::BACK_TO_0110)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!(
         "../../rollback/0110_movie_rule_observations.sql"
     ))

@@ -606,6 +606,13 @@ fn every_kind() -> Vec<Event> {
             json!({"channel_id": 3, "name": "Ops", "type": "slack", "enabled": false, "events": [], "kinds": [], "changed": []}),
         ),
         ev(
+            "notification_delivery_requeued",
+            "notification_channel",
+            "3",
+            "user:owner@example.com",
+            json!({"name":"Ops","delivery_id":"7","event_id":"e-12","previous_attempts":3,"previous_state":"failed"}),
+        ),
+        ev(
             "notification_channel_tested",
             "notification_channel",
             "3",
@@ -926,6 +933,10 @@ fn runs_and_channels_read_in_words() {
         "Changed: disabled and url"
     );
     assert_eq!(by("notification_channel_removed").summary, "Deleted");
+    let replay = by("notification_delivery_requeued");
+    assert_eq!(replay.kind, "notification.delivery_requeued");
+    assert_eq!(replay.subject.label, "Ops");
+    assert_eq!(replay.summary, "Queued a webhook replay");
     let tested = by("notification_channel_tested");
     assert_eq!(tested.kind, "notification.tested");
     assert_eq!(tested.summary, "Slack test to hooks.slack.com failed");
