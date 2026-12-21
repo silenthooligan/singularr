@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/singularr-connector-downloads", "crates/singularr-connector-metadata", "crates/singularr-connector-processing", "crates/singularr-connector-znab", "crates/singularr-connector-prowlarr", "crates/singularr-connector-requests", "crates/singularr-connector-tautulli", "crates/singularr-core", "crates/singularr-sdk", "crates/singularr-platform", "crates/singularr-api", "crates/singularr-ui", "app"]
+members = ["crates/singularr-connector-downloads", "crates/singularr-connector-metadata", "crates/singularr-connector-processing", "crates/singularr-connector-znab", "crates/singularr-connector-prowlarr", "crates/singularr-connector-requests", "crates/singularr-connector-servers", "crates/singularr-connector-tautulli", "crates/singularr-core", "crates/singularr-sdk", "crates/singularr-platform", "crates/singularr-api", "crates/singularr-ui", "app"]
 
 [workspace.package]
 version = "0.3.2-dev.1"
@@ -20,6 +20,7 @@ singularr-connector-metadata = { path = "crates/singularr-connector-metadata" }
 singularr-connector-processing = { path = "crates/singularr-connector-processing" }
 singularr-connector-prowlarr = { path = "crates/singularr-connector-prowlarr" }
 singularr-connector-requests = { path = "crates/singularr-connector-requests" }
+singularr-connector-servers = { path = "crates/singularr-connector-servers" }
 singularr-connector-tautulli = { path = "crates/singularr-connector-tautulli" }
 singularr-core = { path = "crates/singularr-core" }
 singularr-sdk = { path = "crates/singularr-sdk" }

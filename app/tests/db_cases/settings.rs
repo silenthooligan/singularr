@@ -1214,7 +1214,7 @@ async fn configuring_seerr_on_a_native_installation_keeps_the_path_and_every_tit
         );
     }
     let server: Arc<dyn singularr::engines::MediaServer> = Arc::new(
-        singularr::engines::plex::Plex::new(
+        singularr::engines::plex::connect(
             &singularr::core::config::MediaServerConfig {
                 id: "plex".to_string(),
                 kind: singularr::core::config::MediaServerKind::Plex,

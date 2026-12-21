@@ -9,7 +9,6 @@ use super::{EngineSet, Journal, Method, PLEX, PassOk, Recorded, deps_on, fixture
 use serde_json::{Value, json};
 use singularr::core::config::{MediaServerConfig, MediaServerKind};
 use singularr::engines::MediaServer;
-use singularr::engines::plex::Plex;
 use singularr::policy::ActivePolicy;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -27,7 +26,7 @@ pub(super) fn plex_server(recorded: &Arc<Recorded>) -> Arc<dyn MediaServer> {
 
 pub(super) fn plex_through(outbound: super::Outbound) -> Arc<dyn MediaServer> {
     Arc::new(
-        Plex::new(
+        singularr::engines::plex::connect(
             &MediaServerConfig {
                 id: "plex".to_string(),
                 kind: MediaServerKind::Plex,

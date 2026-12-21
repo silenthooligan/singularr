@@ -3178,6 +3178,7 @@ dependencies = [
  "singularr-connector-processing",
  "singularr-connector-prowlarr",
  "singularr-connector-requests",
+ "singularr-connector-servers",
  "singularr-connector-tautulli",
  "singularr-connector-znab",
  "singularr-core",
@@ -3262,6 +3263,18 @@ dependencies = [
  "singularr-sdk",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "singularr-connector-servers"
+version = "0.3.2-dev.1"
+dependencies = [
+ "chrono",
+ "image",
+ "serde_json",
+ "singularr-sdk",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -28,6 +28,7 @@ singularr-connector-processing = { workspace = true, optional = true }
 singularr-connector-znab = { workspace = true, optional = true }
 singularr-connector-prowlarr = { workspace = true, optional = true }
 singularr-connector-requests = { workspace = true, optional = true }
+singularr-connector-servers = { workspace = true, optional = true }
 singularr-connector-tautulli = { workspace = true, optional = true }
 # The Leptos interface the server renders, behind its flag (`client`, SINGULARR_LEPTOS_SHELL).
 singularr-ui = { workspace = true, optional = true }
@@ -102,6 +103,7 @@ ssr = [
     "dep:singularr-connector-prowlarr",
     "dep:singularr-connector-znab",
     "dep:singularr-connector-requests",
+    "dep:singularr-connector-servers",
     "dep:singularr-connector-tautulli",
     "dep:axum",
     "dep:tower",
@@ -139,4 +141,4 @@ ssr = [
 bridge-parity = ["ssr"]
 
 # An alternative build can register additional adapters behind the same media-server port.
-alternate-media-servers = ["ssr"]
+alternate-media-servers = ["ssr", "singularr-connector-servers/alternate-media-servers"]

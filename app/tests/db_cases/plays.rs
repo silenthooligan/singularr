@@ -88,7 +88,7 @@ async fn the_plex_server_gives_libraries_ratings_plays_music_and_sessions() {
     let deps = deps(&t.pool, &journal, engines, &policy);
     titles_pass(&deps, &engine, true).await.unwrap();
     let server: Arc<dyn singularr::engines::MediaServer> = Arc::new(
-        singularr::engines::plex::Plex::new(
+        singularr::engines::plex::connect(
             &singularr::core::config::MediaServerConfig {
                 id: "plex".to_string(),
                 kind: singularr::core::config::MediaServerKind::Plex,

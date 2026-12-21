@@ -71,7 +71,7 @@ pub(super) fn record_plex(recorded: &Recorded, shows: &str) {
 
 pub(super) fn plex(recorded: &Arc<Recorded>) -> Arc<dyn MediaServer> {
     Arc::new(
-        singularr::engines::plex::Plex::new(
+        singularr::engines::plex::connect(
             &singularr::core::config::MediaServerConfig {
                 id: "plex".to_string(),
                 kind: singularr::core::config::MediaServerKind::Plex,

@@ -1790,7 +1790,7 @@ mod tests {
             "Radarr"
         );
         // The item's link comes from its server's adapter: Plex's web app, by machine id.
-        let plex = crate::engines::plex::Plex::new(
+        let plex = crate::engines::plex::connect(
             &crate::core::config::MediaServerConfig {
                 id: "plex".into(),
                 kind: crate::core::config::MediaServerKind::Plex,

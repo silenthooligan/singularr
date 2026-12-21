@@ -20,7 +20,7 @@
 //! one of its locations, else nothing is sent.
 
 use super::*;
-use crate::engines::access::Action;
+use singularr_sdk::manifest::Action;
 use std::collections::HashSet;
 
 /// The one act of the adapter: a section's refresh of one folder.
@@ -351,13 +351,7 @@ impl Plex {
             ),
             None => format!("/library/sections/{section}/refresh"),
         };
-        let url = format!("{}{path}", self.base);
-        let res = self
-            .out
-            .send(self.request(&path))
-            .await
-            .map_err(|e| NotScanned::Failed(e.into()))?;
-        expect_ok(&url, &res).map_err(|e| NotScanned::Failed(e.into()))
+        self.out.scan(&path).await.map_err(NotScanned::Failed)
     }
 }
 

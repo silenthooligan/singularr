@@ -5,7 +5,7 @@ use super::access::{AccessBook, AccessState};
 use super::arr::{self, ArrClient, Radarr, Sonarr};
 use super::clients;
 #[cfg(feature = "alternate-media-servers")]
-use super::jellyfin::{self, Dialect, Jellyfin};
+use super::jellyfin::{self, Dialect};
 use super::model::{EngineStatus, IntegrationView, ShadowParseRequest, ShadowParseResponse};
 use super::plex::{self, Plex};
 use super::seerr;
@@ -28,6 +28,7 @@ use crate::guides::source as guides;
 use crate::policy::{ActivePolicy, first_lane_of_arr};
 use crate::releases::service::{differences, reading_of};
 use serde_json::json;
+use singularr_connector_servers as servers;
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -158,43 +159,55 @@ impl Drop for SearchHold<'_> {
     }
 }
 
-/// The calls a media server is sent, and the address they are below: the API's root.
-fn media_server_calls(m: &MediaServerConfig, url: &str) -> (String, Calls) {
-    match m.kind {
-        MediaServerKind::Plex => (url.to_string(), plex::calls()),
+/// Each server's registration supplies its root, allowed calls and constructor.
+fn media_registration(kind: MediaServerKind) -> &'static servers::Registration {
+    match kind {
+        MediaServerKind::Plex => &servers::PLEX,
         #[cfg(feature = "alternate-media-servers")]
-        MediaServerKind::Jellyfin => (
-            jellyfin::api_root(url, Dialect::Jellyfin),
-            jellyfin::calls(Dialect::Jellyfin),
-        ),
+        MediaServerKind::Jellyfin => &servers::JELLYFIN,
         #[cfg(feature = "alternate-media-servers")]
-        MediaServerKind::Emby => (
-            jellyfin::api_root(url, Dialect::Emby),
-            jellyfin::calls(Dialect::Emby),
-        ),
+        MediaServerKind::Emby => &servers::EMBY,
     }
 }
 
-/// The adapter of a media server, when it has an address and a secret.
+fn media_server_calls(m: &MediaServerConfig, url: &str) -> (String, Calls) {
+    let registration = media_registration(m.kind);
+    ((registration.root)(url), (registration.calls)())
+}
+
+struct ConfiguredServer<'a>(&'a MediaServerConfig, &'a Outbound);
+
+impl servers::Endpoints for ConfiguredServer<'_> {
+    fn plex(&self) -> Option<Arc<dyn servers::PlexEndpoint>> {
+        Some(Arc::new(plex::Configured::new(self.0, self.1.clone())?))
+    }
+    #[cfg(feature = "alternate-media-servers")]
+    fn alternate(&self, dialect: Dialect) -> Option<Arc<dyn servers::Endpoint>> {
+        Some(Arc::new(jellyfin::Configured::new(
+            self.0,
+            dialect,
+            self.1.clone(),
+        )?))
+    }
+}
+
 fn media_server(
     m: &MediaServerConfig,
     config: &Config,
     out: &Outbound,
     plexes: &mut Vec<Arc<Plex>>,
 ) -> Option<Arc<dyn MediaServer>> {
-    match m.kind {
-        MediaServerKind::Plex => Plex::new(m, out.clone()).map(|p| {
-            let p = Arc::new(p.with_web(&config.plex_web_url));
-            plexes.push(p.clone());
-            p as Arc<dyn MediaServer>
-        }),
-        #[cfg(feature = "alternate-media-servers")]
-        MediaServerKind::Jellyfin => Jellyfin::new(m, Dialect::Jellyfin, out.clone())
-            .map(|j| Arc::new(j) as Arc<dyn MediaServer>),
-        #[cfg(feature = "alternate-media-servers")]
-        MediaServerKind::Emby => Jellyfin::new(m, Dialect::Emby, out.clone())
-            .map(|e| Arc::new(e) as Arc<dyn MediaServer>),
+    let web = if m.kind == MediaServerKind::Plex {
+        config.plex_web_url.as_str()
+    } else {
+        m.web_url.as_deref().or(m.url.as_deref())?
+    };
+    let server =
+        (media_registration(m.kind).connect)(m.id.clone(), web, &ConfiguredServer(m, out))?;
+    if let Some(plex) = server.plex() {
+        plexes.push(plex);
     }
+    Some(server.reader())
 }
 
 /// The outbound allowlist for a configuration: the metadata providers, plus the origin of
@@ -855,6 +868,42 @@ mod tests {
     use super::*;
     use crate::core::outbound::{Access, Body, Method};
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn server_credentials_are_scoped_to_the_registered_server() {
+        use crate::core::outbound::{Allowlist, recorded::Recorded};
+        let settings = config();
+        for kind in [
+            MediaServerKind::Plex,
+            #[cfg(feature = "alternate-media-servers")]
+            MediaServerKind::Jellyfin,
+            #[cfg(feature = "alternate-media-servers")]
+            MediaServerKind::Emby,
+        ] {
+            let base = "http://192.0.2.111:8080/media";
+            let config = MediaServerConfig {
+                id: "selected".into(),
+                kind,
+                url: Some(base.into()),
+                secret: Some("fixture".into()),
+                web_url: None,
+            };
+            let recorded = Recorded::new();
+            let mut rules = Allowlist::default();
+            let (root, calls) = media_server_calls(&config, base);
+            rules.allow_integration("other", &root, calls).unwrap();
+            let out = Outbound::with_transport(rules, recorded.clone());
+            let mut plexes = Vec::new();
+            let server = media_server(&config, &settings, &out, &mut plexes).unwrap();
+            assert!(server.identity().await.is_err());
+            assert!(recorded.calls_sent().is_empty(), "{}", server.kind());
+            let missing = MediaServerConfig {
+                secret: None,
+                ..config
+            };
+            assert!(media_server(&missing, &settings, &out, &mut plexes).is_none());
+        }
+    }
 
     fn config() -> Config {
         Config::from(&BTreeMap::from([

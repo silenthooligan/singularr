@@ -267,7 +267,8 @@ fn media_servers_of_every_type_come_from_their_addresses_and_keys() {
     );
     assert_eq!(c.media_servers[2].web_url, None);
     assert!(
-        c.warnings.iter().any(|w| w.starts_with("EMBY_WEB_URL=")),
+        c.warnings.iter().any(|w| w
+            == "EMBY_WEB_URL is not an http:// or https:// address; item links open at EMBY_URL"),
         "{:?}",
         c.warnings
     );

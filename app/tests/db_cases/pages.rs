@@ -210,7 +210,7 @@ async fn the_pages_answer_in_the_shapes_of_their_samples() {
     let policy = Arc::new(ActivePolicy::builtin());
     let deps = deps(&t.pool, &journal, engines.clone(), &policy);
     let server: Arc<dyn singularr::engines::MediaServer> = Arc::new(
-        singularr::engines::plex::Plex::new(
+        singularr::engines::plex::connect(
             &singularr::core::config::MediaServerConfig {
                 id: "plex".to_string(),
                 kind: singularr::core::config::MediaServerKind::Plex,

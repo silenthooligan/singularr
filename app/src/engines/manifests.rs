@@ -17,12 +17,8 @@ const fn words(key: &'static str, one: &'static str, many: &'static str) -> Coun
 }
 
 const TITLES: CountWords = words("titles", "title", "titles");
-const ITEMS: CountWords = words("items", "item", "items");
-const ALBUMS: CountWords = words("albums", "album", "albums");
-const TRACKS: CountWords = words("tracks", "track", "tracks");
 const QUEUE: CountWords = words("queue", "in queue", "in queue");
 const GRABS: CountWords = words("grabs_known", "grab", "grabs");
-const PLAYS: CountWords = words("plays", "play", "plays");
 
 const fn pass(field: &'static str, label: &'static str, setting: &'static str) -> PassSpec {
     PassSpec {
@@ -48,90 +44,17 @@ const fn secret(
 }
 
 const API_KEY: SecretSpec = secret("apiKey", "API key", "API_KEY", false);
-const SERVER_READS_PLEX: &[&str] = &[
-    "Libraries and folders",
-    "Movies and shows with ratings, plays and editions",
-    "Artists, albums and tracks",
-    "Now playing",
-    "Artwork",
-];
-#[cfg(feature = "alternate-media-servers")]
-const SERVER_READS: &[&str] = &[
-    "Libraries and folders",
-    "Movies and shows with ratings and plays",
-    "Artists, albums and tracks",
-    "Now playing",
-    "Users",
-    "Artwork",
-];
-const SERVER_PASSES: &[PassSpec] = &[pass("syncEvery", "Sync interval", "jobs.server")];
-const SERVER_COUNTS: &[CountWords] = &[ITEMS, ALBUMS, TRACKS, PLAYS];
-/// A media server's artwork is read through Singularr: a page of posters asks for many at once.
-const SERVER_HTTP: HttpProfile = HttpProfile {
-    in_flight: 16,
-    ..HttpProfile::DEFAULT
-};
 const MANAGER_PASSES: &[PassSpec] = &[
     pass("syncEvery", "Sync interval", "jobs.titles"),
     pass("queueEvery", "Queue sync interval", "jobs.queue"),
     pass("historyEvery", "Grab history sync interval", "jobs.history"),
 ];
 const MANAGER_COUNTS: &[CountWords] = &[TITLES, QUEUE, GRABS];
-pub const PLEX: Manifest = Manifest {
-    type_id: "plex",
-    name: "Plex",
-    label: "Plex Media Server",
-    kinds: &[Kind::MediaServer, Kind::Player],
-    group: Group::Server,
-    role: "media server",
-    description: "Libraries, ratings, plays, editions, music and sessions",
-    reads: SERVER_READS_PLEX,
-    env_prefixes: &["PLEX"],
-    secret: secret("token", "Token", "TOKEN", false),
-    takes_user: false,
-    web_url: false,
-    default_address: "http://plex:32400",
-    max_instances: Some(1),
-    actions: super::plex::ACTIONS,
-    passes: SERVER_PASSES,
-    counts: SERVER_COUNTS,
-    maturity: Maturity::Stable,
-    http: SERVER_HTTP,
-};
-
+pub const PLEX: Manifest = *singularr_connector_servers::PLEX.manifest;
 #[cfg(feature = "alternate-media-servers")]
-pub const JELLYFIN: Manifest = Manifest {
-    type_id: "jellyfin",
-    name: "Jellyfin",
-    label: "Jellyfin",
-    kinds: &[Kind::MediaServer, Kind::Player],
-    group: Group::Server,
-    role: "media server",
-    description: "Libraries, ratings, plays, music and sessions",
-    reads: SERVER_READS,
-    env_prefixes: &["JELLYFIN"],
-    secret: API_KEY,
-    takes_user: false,
-    web_url: true,
-    default_address: "http://jellyfin:8096",
-    max_instances: Some(1),
-    actions: &[],
-    passes: SERVER_PASSES,
-    counts: SERVER_COUNTS,
-    maturity: Maturity::Stable,
-    http: SERVER_HTTP,
-};
-
+pub const JELLYFIN: Manifest = *singularr_connector_servers::JELLYFIN.manifest;
 #[cfg(feature = "alternate-media-servers")]
-pub const EMBY: Manifest = Manifest {
-    type_id: "emby",
-    name: "Emby",
-    label: "Emby",
-    env_prefixes: &["EMBY"],
-    default_address: "http://emby:8096",
-    maturity: Maturity::Untested,
-    ..JELLYFIN
-};
+pub const EMBY: Manifest = *singularr_connector_servers::EMBY.manifest;
 
 pub const RADARR: Manifest = Manifest {
     type_id: "radarr",
@@ -360,7 +283,7 @@ pub(crate) mod tests {
             "Sync interval",
             "jobs.plays.historyEvery",
         )],
-        counts: &[PLAYS],
+        counts: &[words("plays", "play", "plays")],
         maturity: Maturity::Untested,
         http: HttpProfile::DEFAULT,
     };
