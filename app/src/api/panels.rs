@@ -188,8 +188,9 @@ pub struct IntegrationDetail {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IntegrationPatch {
-    /// Every action at once. `read`: Singularr reads it and changes nothing in it. `act`: it may
-    /// also do every action the integration's `actions` list.
+    /// Use `read` to revoke all actions. Use `act` to allow actions except
+    /// `request`, `import-edit`, `delete-file` and `mark-failed`, which keep
+    /// their current permissions. Only the owner can enable them by name.
     #[serde(default)]
     #[schema(value_type = Option<AccessWord>)]
     pub access: Option<String>,

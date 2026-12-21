@@ -4248,7 +4248,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Say what Singularr may do with an integration: every action at once (`{\"access\": \"act\"}`)\nor action by action (`{\"actions\": {\"grab\": \"act\"}}`). It is in force at once, without a\nrestart. Each action that changes is an `integration_access_changed` event.\n400 for a type Singularr has no action for, or an action the type does not have. 403 for a key\nthat would switch the placement worker's `place` on: writing into a library is the owner's\nalone. 409 when the environment or the instance file fixes the access, naming the variable or\nthe file.",
+        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests and import rules.\nThese require an explicit entry in `actions` for `request`, `import-edit`, `delete-file` and `mark-failed`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
         "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: access`.",
         "operationId": "integration_patch",
         "parameters": [
@@ -4301,7 +4301,7 @@
             }
           },
           "403": {
-            "description": "A key whose `settings` grant does not cover Singularr's `access`, or a key that would switch the placement worker's `place` on",
+            "description": "A key whose `settings` grant does not cover Singularr's `access`, or a key that would enable an owner-only action",
             "content": {
               "application/json": {
                 "schema": {
@@ -28726,7 +28726,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/AccessWord",
-                "description": "Every action at once. `read`: Singularr reads it and changes nothing in it. `act`: it may\nalso do every action the integration's `actions` list."
+                "description": "Use `read` to revoke all actions. Use `act` to allow actions except\n`request`, `import-edit`, `delete-file` and `mark-failed`, which keep\ntheir current permissions. Only the owner can enable them by name."
               },
               {
                 "type": "null"

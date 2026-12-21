@@ -291,11 +291,20 @@ impl Access {
 #[derive(Debug, Clone, Default)]
 pub struct AccessSwitch(Arc<RwLock<Acting>>);
 
-/// The actions that act: every one, or these alone.
+/// The blanket grant or a list of individual actions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Acting {
     all: bool,
     actions: std::collections::BTreeSet<String>,
+}
+
+/// Reserved for Seerr submissions and Radarr import rules. A blanket
+/// write grant can predate these actions. Each needs an explicit choice.
+pub fn requires_named_grant(action: &str) -> bool {
+    matches!(
+        action,
+        "request" | "import-edit" | "delete-file" | "mark-failed"
+    )
 }
 
 impl AccessSwitch {
@@ -317,7 +326,7 @@ impl AccessSwitch {
         }
     }
 
-    /// Every action at once: `act` lets every act pass, `read` none.
+    /// A blanket grant never enables an action that requires a name.
     pub fn set(&self, access: Access) {
         let mut a = self.acting_mut();
         a.all = access == Access::Act;
@@ -334,7 +343,7 @@ impl AccessSwitch {
     /// Whether the act `action` passes.
     pub fn allows(&self, action: &str) -> bool {
         let a = self.acting();
-        a.all || a.actions.contains(action)
+        (a.all && !requires_named_grant(action)) || a.actions.contains(action)
     }
 }
 
@@ -344,8 +353,8 @@ impl PartialEq for AccessSwitch {
     }
 }
 
-/// What the environment or the instance file says an integration may do: read, act on every
-/// action, or act on these actions alone.
+/// What an integration may do under fixed configuration. A blanket grant
+/// skips the actions that require explicit permission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Grant {
     Read,
@@ -379,7 +388,7 @@ impl Grant {
     /// The access of one action under this grant.
     pub fn of(&self, action: &str) -> Access {
         match self {
-            Grant::Act => Access::Act,
+            Grant::Act if !requires_named_grant(action) => Access::Act,
             Grant::Actions(ids) if ids.iter().any(|id| id == action) => Access::Act,
             _ => Access::Read,
         }

@@ -620,17 +620,16 @@ async fn integration_detail(
     })
 }
 
-/// Say what Singularr may do with an integration: every action at once (`{"access": "act"}`)
-/// or action by action (`{"actions": {"grab": "act"}}`). It is in force at once, without a
-/// restart. Each action that changes is an `integration_access_changed` event.
-/// 400 for a type Singularr has no action for, or an action the type does not have. 403 for a key
-/// that would switch the placement worker's `place` on: writing into a library is the owner's
-/// alone. 409 when the environment or the instance file fixes the access, naming the variable or
-/// the file.
+/// Choose the actions Singularr may take on this integration.
+/// Only an owner may enable `place` or the actions reserved for requests and import rules.
+/// These require an explicit entry in `actions` for `request`, `import-edit`, `delete-file` and `mark-failed`.
+/// A blanket `act` leaves them unchanged. A blanket `read` revokes every action.
+/// Changes take effect immediately and each creates an `integration_access_changed` event.
+/// Unknown actions return 400. Fixed configuration returns 409 with its source.
 #[utoipa::path(patch, path = "/api/v1/integrations/{id}", tag = "system", request_body = IntegrationPatch,
     params(("id" = String, Path, description = "The integration's id")),
     responses((status = 200, body = IntegrationDetail), (status = 400, body = ProblemDoc),
-        (status = 403, description = "A key whose `settings` grant does not cover Singularr's `access`, or a key that would switch the placement worker's `place` on", body = ProblemDoc),
+        (status = 403, description = "A key whose `settings` grant does not cover Singularr's `access`, or a key that would enable an owner-only action", body = ProblemDoc),
         (status = 404, body = ProblemDoc), (status = 409, description = "The environment or the instance file fixes it", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn integration_patch(
     State(state): State<AppState>,
@@ -655,7 +654,7 @@ async fn integration_patch(
         ),
         _ => {
             return Err(AppError::bad_request(
-                "Send `access` for every action, or `actions` for some.",
+                "Send either `access` for the integration or `actions` for individual permissions.",
             ));
         }
     };
@@ -674,8 +673,17 @@ async fn integration_patch(
             None => missing(),
         });
     }
-    // Writing into a library is the owner's to switch on: a key may keep `place` read-only. The
-    // platform's owner check, as the import's reopening asks it (`api::imports`).
+    if let Asked::Each(each) = &asked
+        && each.iter().any(|(action, access)| {
+            *access == Access::Act && crate::engines::access::requires_named_grant(action)
+        })
+        && caller.owner_only("Request and import actions").is_err()
+    {
+        return Err(AppError::Forbidden(
+            "Only the owner may enable request and import actions.".to_owned(),
+        ));
+    }
+    // A key can still turn off placement.
     let place_on = match &asked {
         Asked::All(access) => *access == Access::Act,
         Asked::Each(each) => each.iter().any(|(action, access)| {
@@ -714,7 +722,7 @@ async fn integration_patch(
     Ok(Json(integration_detail(&state, &caller, &id).await?).into_response())
 }
 
-/// What a change of access asks for: every action at once, or these.
+/// Apply the integration policy or name individual actions.
 enum Asked {
     All(Access),
     Each(Vec<(String, Access)>),
