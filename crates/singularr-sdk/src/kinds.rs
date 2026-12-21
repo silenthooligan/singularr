@@ -1779,6 +1779,16 @@ pub trait RequestSite: Send + Sync {
     fn site(&self) -> &str;
     async fn status(&self) -> Result<EngineInfo, EngineError>;
     async fn count(&self) -> Result<SiteRequestCount, EngineError>;
+    /// The configured submission endpoint, without its raw address.
+    fn request_endpoint(&self) -> Option<String> {
+        None
+    }
+
+    /// Require direct evidence from this endpoint before relying on a local mapping.
+    async fn requester_matches(&self, _user: i64, _plex: i64) -> bool {
+        false
+    }
+
     /// Capture the requester's latest receipt before a submission.
     async fn request_view(
         &self,

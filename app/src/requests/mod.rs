@@ -10,6 +10,8 @@ pub mod model;
 pub mod rules;
 
 #[cfg(feature = "ssr")]
+pub mod connected;
+#[cfg(feature = "ssr")]
 pub mod discover;
 #[cfg(feature = "ssr")]
 pub mod fulfillment;

@@ -2,7 +2,7 @@ use super::*;
 use singularr::face::session::{new_token, token_sha256};
 use singularr::requests::store as rs;
 
-async fn sign_viewer(face: &PgPool, id: i64) -> Result<String, sqlx::Error> {
+pub(super) async fn sign_viewer(face: &PgPool, id: i64) -> Result<String, sqlx::Error> {
     let token = new_token();
     rs::insert_session(
         face,
@@ -14,7 +14,12 @@ async fn sign_viewer(face: &PgPool, id: i64) -> Result<String, sqlx::Error> {
     Ok(token)
 }
 
-async fn ask_show(face: &PgPool, cookie: &str, seasons: &[i32], episode: Option<i32>) -> i64 {
+pub(super) async fn ask_show(
+    face: &PgPool,
+    cookie: &str,
+    seasons: &[i32],
+    episode: Option<i32>,
+) -> i64 {
     rs::insert_intent(
         face,
         cookie,

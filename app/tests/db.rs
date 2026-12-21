@@ -84,6 +84,8 @@ mod failed_downloads;
 #[path = "db_cases/failed_downloads_down.rs"]
 mod failed_downloads_down;
 
+#[path = "db_cases/connected_requests.rs"]
+mod connected_requests;
 #[path = "db_cases/import_receipts_down.rs"]
 mod import_receipts_down;
 #[path = "db_cases/library_configuration.rs"]

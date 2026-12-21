@@ -552,6 +552,14 @@ fn native_ratings(kind: TitleKind, answer: &serde_json::Value) -> Vec<RatingSour
 
 #[async_trait]
 impl RequestSite for Seerr {
+    fn request_endpoint(&self) -> Option<String> {
+        Some(self.endpoint())
+    }
+
+    async fn requester_matches(&self, user: i64, plex: i64) -> bool {
+        self.same_account(user, plex).await
+    }
+
     async fn request_view(
         &self,
         request: &super::SiteSubmission,

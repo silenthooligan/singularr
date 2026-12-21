@@ -66,8 +66,46 @@ impl Recent {
 }
 
 impl Seerr {
-    fn endpoint(&self) -> String {
+    pub(in crate::engines::seerr) fn endpoint(&self) -> String {
         hex::encode(Sha256::digest(self.url("/request").as_bytes()))
+    }
+
+    pub(in crate::engines::seerr) async fn same_account(&self, user: i64, plex: i64) -> bool {
+        #[derive(Deserialize)]
+        struct Account {
+            id: i64,
+            #[serde(rename = "plexId")]
+            plex: Value,
+            #[serde(flatten)]
+            _extra: Extra,
+        }
+
+        if !valid_id(user) || plex <= 0 {
+            return false;
+        }
+        let path = format!("/user/{user}");
+        let Ok((_, host, Class::Read)) =
+            self.out
+                .allowlist()
+                .classify(Method::Get, &self.url(&path), &Body::None)
+        else {
+            return false;
+        };
+        if host.label != self.id {
+            return false;
+        }
+        let Ok(res) = self.fetch(&path).await else {
+            return false;
+        };
+        if res.status != 200 || res.body.len() > 1024 * 1024 {
+            return false;
+        }
+        let Ok(account) = serde_json::from_slice::<Account>(&res.body) else {
+            return false;
+        };
+        account.id == user
+            && (account.plex.as_i64() == Some(plex)
+                || account.plex.as_str() == Some(plex.to_string().as_str()))
     }
 
     async fn recent_for(&self, user: i64) -> Result<Recent, EngineError> {

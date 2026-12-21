@@ -1,0 +1,678 @@
+use super::*;
+use crate::viewer_access::{ask_show, sign_viewer};
+use serde_json::{Value, json};
+use singularr::core::outbox::{self, Outbox};
+use singularr::requests::{connected::Delivery, intents};
+
+const RECENT: &str = "/request?take=2&skip=0&sort=added&filter=all&requestedBy=7";
+const ONE: &str = "/api/v1/request/119";
+const POST: &str = "/api/v1/request";
+
+fn page(items: &[Value]) -> String {
+    json!({"pageInfo":{"page":1,"pageSize":2,"pages":items.len().div_ceil(2),"results":items.len()},"results":items}).to_string()
+}
+
+fn client(t: &TestDb, out: &Arc<Recorded>) -> AppState {
+    out.answer(
+        Method::Get,
+        "/api/v1/user/7",
+        200,
+        r#"{"id":7,"plexId":1000007}"#,
+    );
+    let mut allow = Allowlist::with_metadata_providers();
+    allow
+        .allow_integration("seerr", SEERR, singularr::engines::seerr::calls())
+        .unwrap();
+    state_over(
+        &t.pool,
+        Journal::new(),
+        &[("SEERR_API_KEY", "test-key")],
+        &Outbound::with_transport(allow, out.clone()),
+    )
+}
+
+async fn access(t: &TestDb, st: &AppState) {
+    sqlx::query(
+        "INSERT INTO integration_access(integration,action,access,saved_by)
+                 VALUES ('seerr','request','act','user:owner@example.com')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    st.engines.access.load(&t.pool).await.unwrap();
+    assert!(st.engines.access.allows("seerr", "request"));
+}
+
+fn writes(out: &Recorded) -> usize {
+    out.calls_sent()
+        .iter()
+        .filter(|c| c.method != Method::Get)
+        .count()
+}
+
+fn create(st: &AppState) -> (Delivery, Outbox) {
+    let delivery = Delivery::new(&st.pool, &st.engines, true);
+    let outbox = delivery.outbox(&st.journal);
+    (delivery, outbox)
+}
+
+async fn act_for(pool: &PgPool, id: i64) -> i64 {
+    sqlx::query_scalar("SELECT id FROM acts WHERE kind='request-site' AND subject_id=$1")
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn state_of(pool: &PgPool, id: i64) -> String {
+    outbox::act(pool, id).await.unwrap().unwrap().state
+}
+
+async fn receipt(pool: &PgPool, id: i64) -> Value {
+    let page = intents::list(pool, Some("shadow"), None, None)
+        .await
+        .unwrap();
+    let row = page.items.iter().find(|r| r.id == id).unwrap();
+    let value = row.outcome.clone().unwrap();
+    assert!(value.get("_delivery").is_none());
+    value
+}
+
+fn show(number: i64) -> Value {
+    json!({"id":number,"createdAt":chrono::Utc::now(),"type":"tv","is4k":false,
+        "requestedBy":{"id":7},"media":{"tmdbId":1402,"mediaType":"tv"},"status":2,
+        "seasons":[{"seasonNumber":2,"status":3},{"seasonNumber":1,"status":2}]})
+}
+
+#[tokio::test]
+async fn a_lost_reply_survives_a_restart_with_a_single_post() {
+    let Some(t) = TestDb::new("connected_restart").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, queue) = create(&st);
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let id = ask_show(&face, &cookie, &[1, 2], None).await;
+    for expected in [1, 0] {
+        assert_eq!(
+            delivery
+                .process(&st.journal, &request_rules())
+                .await
+                .unwrap()
+                .recorded,
+            expected
+        );
+    }
+    let act = act_for(&t.pool, id).await;
+    let queued = outbox::act(&t.pool, act).await.unwrap().unwrap();
+    assert_eq!(queued.request, json!({"intent":id}));
+    assert_eq!(queued.state, "pending");
+    assert_eq!(receipt(&t.pool, id).await["connected"]["state"], "pending");
+    assert_eq!(writes(&out), 0);
+    let mut conn = t.pool.acquire().await.unwrap();
+    let err = sqlx::raw_sql(include_str!("../../rollback/0106_request_admission.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    assert!(err.to_string().contains("Cannot discard admission history"));
+    out.fail_once(Method::Post, POST, "interrupted");
+    queue.send(act).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "unknown");
+    assert_eq!(writes(&out), 1);
+    let restarted = client(&t, &out);
+    restarted.engines.access.load(&t.pool).await.unwrap();
+    let (_, queue) = create(&restarted);
+    queue.send(act).await.unwrap();
+    queue.confirm(act, 1, 1).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "unknown");
+    let row = show(119);
+    out.answer(Method::Get, RECENT, 200, &page(&[show(120), row.clone()]));
+    queue.confirm(act, 1, 2).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "unknown");
+    out.answer(Method::Get, RECENT, 200, &page(std::slice::from_ref(&row)));
+    out.answer(Method::Get, ONE, 200, &row.to_string());
+    queue.confirm(act, 1, 3).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "confirmed");
+    let final_result = receipt(&t.pool, id).await;
+    assert_eq!(
+        final_result["connected"]["receipt"]["seasons"],
+        json!({"1":2,"2":3})
+    );
+    assert_eq!(final_result["connected"]["receipt"]["number"], 119);
+    assert_eq!(writes(&out), 1);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn a_known_number_needs_an_exact_receipt_and_never_falls_back_to_another_number() {
+    let Some(t) = TestDb::new("connected_number").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, queue) = create(&st);
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let id = ask_show(&face, &cookie, &[1, 2], None).await;
+    delivery
+        .process(&st.journal, &request_rules())
+        .await
+        .unwrap();
+    let act = act_for(&t.pool, id).await;
+    out.answer(Method::Post, POST, 201, r#"{"id":119}"#);
+    queue.send(act).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "sent");
+    let mut wrong = show(119);
+    wrong["requestedBy"]["id"] = json!(9);
+    out.answer(Method::Get, ONE, 200, &wrong.to_string());
+    out.answer(Method::Get, RECENT, 200, &page(&[show(120)]));
+    queue.confirm(act, 1, 1).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "sent");
+    assert_eq!(receipt(&t.pool, id).await["sent"], false);
+    out.answer(Method::Get, ONE, 200, &show(119).to_string());
+    queue.confirm(act, 1, 2).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "confirmed");
+    assert_eq!(receipt(&t.pool, id).await["sent"], true);
+    assert_eq!(
+        out.calls_sent()
+            .iter()
+            .filter(|r| r.url.ends_with(RECENT))
+            .count(),
+        1
+    );
+    assert_eq!(writes(&out), 1);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn one_episode_trimmed_requests_and_old_shadow_rows_stay_unsent() {
+    let Some(t) = TestDb::new("connected_shadow").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    let (delivery, _) = create(&st);
+    ask_show(&face, &cookie, &[1], None).await;
+    delivery
+        .process(&st.journal, &request_rules())
+        .await
+        .unwrap();
+    assert!(out.calls_sent().is_empty());
+    access(&t, &st).await;
+    ask_show(&face, &cookie, &[2], Some(3)).await;
+    let trimmed = ask_show(&face, &cookie, &[1, 2, 3], None).await;
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let mut rules = request_rules();
+    rules.season_gate = true;
+    rules.max_seasons = 1;
+    delivery.process(&st.journal, &rules).await.unwrap();
+    assert_eq!(receipt(&t.pool, trimmed).await["gate"]["result"], "trim");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM acts WHERE kind='request-site'")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(writes(&out), 0);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn pending_work_loses_access_on_a_revoke_or_mapping_change() {
+    for (tag, statement) in [
+        (
+            "connected_revoke",
+            "UPDATE integration_access SET access='read' WHERE integration='seerr' AND action='request'",
+        ),
+        (
+            "connected_restored",
+            "INSERT INTO request_viewer_grants(plex_account_id,display_name,allowed,generation)
+             VALUES(1000007,'Allowed Again',true,1)",
+        ),
+        (
+            "connected_changed",
+            "UPDATE seerr_users SET seerr_user_id=77 WHERE seerr_user_id=7",
+        ),
+        (
+            "connected_ambiguous",
+            "INSERT INTO seerr_users(site,seerr_user_id,display_name,plex_id,user_type,is_owner) VALUES ('plex',77,'Other Account',1000007,1,false)",
+        ),
+        (
+            "connected_declined",
+            "UPDATE request_intents SET owner_declined=true",
+        ),
+        (
+            "connected_scope",
+            "UPDATE request_intents SET seasons=ARRAY[1,2]",
+        ),
+    ] {
+        let Some(t) = TestDb::new(tag).await else {
+            return;
+        };
+        face_data(&t.pool).await;
+        let (role, face) = face_role(&t).await;
+        let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+        let out = Recorded::new();
+        let st = client(&t, &out);
+        access(&t, &st).await;
+        let (delivery, queue) = create(&st);
+        out.answer(Method::Get, RECENT, 200, &page(&[]));
+        let id = ask_show(&face, &cookie, &[1], None).await;
+        delivery
+            .process(&st.journal, &request_rules())
+            .await
+            .unwrap();
+        let act = act_for(&t.pool, id).await;
+        sqlx::query(statement).execute(&t.pool).await.unwrap();
+        queue.send(act).await.unwrap();
+        assert_eq!(state_of(&t.pool, act).await, "failed");
+        assert_eq!(writes(&out), 0);
+        drop_role(t, &role, face).await;
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_movie_waits_for_the_first_receipt_even_before_sync() {
+    let Some(t) = TestDb::new("connected_repeat").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, queue) = create(&st);
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    out.answer(Method::Post, POST, 201, r#"{"id":119}"#);
+    out.answer(
+        Method::Get,
+        ONE,
+        200,
+        &json!({"id":119,"type":"movie","is4k":false,
+        "requestedBy":{"id":7},"media":{"tmdbId":603,"mediaType":"movie"},"status":1})
+        .to_string(),
+    );
+    let movie = singularr::requests::store::IntentWrite {
+        kind: "movie",
+        tmdb_id: 603,
+        seasons: &[],
+        episode_number: None,
+        episode_tmdb_id: None,
+        episode_tvdb_id: None,
+        title: Some("Example movie"),
+        year: None,
+    };
+    for step in 0..3 {
+        singularr::requests::store::insert_intent(&face, &cookie, &movie)
+            .await
+            .unwrap();
+        delivery
+            .process(&st.journal, &request_rules())
+            .await
+            .unwrap();
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM acts WHERE kind='request-site'")
+            .fetch_all(&t.pool)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        if step == 1 {
+            queue.send(ids[0]).await.unwrap();
+            queue.confirm(ids[0], 1, 1).await.unwrap();
+            assert_eq!(state_of(&t.pool, ids[0]).await, "confirmed");
+        }
+    }
+    sqlx::query(
+        "INSERT INTO requests (site,seerr_id,kind,tmdb_id,is_4k,request_status,
+        media_status,status,requested_by,requested_by_id,requested_at,seasons)
+        VALUES ('plex',119,'movie',603,false,'completed','deleted','removed',
+            'Viewer',7,now(),'{}')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    singularr::requests::store::insert_intent(&face, &cookie, &movie)
+        .await
+        .unwrap();
+    delivery
+        .process(&st.journal, &request_rules())
+        .await
+        .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM acts WHERE kind='request-site'")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(writes(&out), 1);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn a_fresh_sign_in_never_authorizes_a_request_from_before_readmission() {
+    use singularr::requests::store::set_portal_viewer;
+    let Some(t) = TestDb::new("connected_readmission").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let old = ask_show(&face, &cookie, &[1], None).await;
+    for allowed in [false, true] {
+        set_portal_viewer(&t.pool, 1_000_007, "Viewer", allowed)
+            .await
+            .unwrap();
+    }
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, _) = create(&st);
+    delivery
+        .process(&st.journal, &request_rules())
+        .await
+        .unwrap();
+    assert!(receipt(&t.pool, old).await.get("connected").is_none());
+    assert!(out.calls_sent().is_empty());
+    let fresh = sign_viewer(&face, 1_000_007).await.unwrap();
+    let new = ask_show(&face, &fresh, &[1], None).await;
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    delivery
+        .process(&st.journal, &request_rules())
+        .await
+        .unwrap();
+    assert_eq!(receipt(&t.pool, new).await["connected"]["state"], "pending");
+    assert_eq!(writes(&out), 0);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn a_new_season_counts_an_unsynced_confirmation_and_a_late_site_update() {
+    let Some(t) = TestDb::new("connected_limit").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, queue) = create(&st);
+    let mut rules = request_rules();
+    rules.season_gate = true;
+    rules.max_seasons = 1;
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let first = ask_show(&face, &cookie, &[1], None).await;
+    delivery.process(&st.journal, &rules).await.unwrap();
+    let act = act_for(&t.pool, first).await;
+    let mut row = show(119);
+    row["seasons"] = json!([{"seasonNumber":1,"status":2}]);
+    out.answer(Method::Post, POST, 201, r#"{"id":119}"#);
+    out.answer(Method::Get, ONE, 200, &row.to_string());
+    queue.send(act).await.unwrap();
+    queue.confirm(act, 1, 1).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "confirmed");
+
+    out.answer(Method::Get, RECENT, 200, &page(&[row]));
+    let over = ask_show(&face, &cookie, &[2], None).await;
+    delivery.process(&st.journal, &rules).await.unwrap();
+    assert!(receipt(&t.pool, over).await.get("connected").is_none());
+    sqlx::query(
+        "INSERT INTO requests (site,seerr_id,kind,tmdb_id,is_4k,request_status,
+                    media_status,status,requested_by,requested_by_id,requested_at,seasons)
+                 VALUES ('plex',119,'show',1402,false,'declined','unknown','declined',
+                    'Viewer',7,now(),'{1}')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE requests SET request_status='approved',seasons='{}' WHERE seerr_id=119")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let partial = ask_show(&face, &cookie, &[2], None).await;
+    delivery.process(&st.journal, &rules).await.unwrap();
+    assert!(receipt(&t.pool, partial).await.get("connected").is_none());
+    sqlx::query("UPDATE requests SET request_status='declined',seasons='{1}' WHERE seerr_id=119")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let next = ask_show(&face, &cookie, &[2], None).await;
+    delivery.process(&st.journal, &rules).await.unwrap();
+    let second = act_for(&t.pool, next).await;
+    sqlx::query("UPDATE requests SET request_status='pending' WHERE seerr_id=119")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    queue.send(second).await.unwrap();
+    assert_eq!(state_of(&t.pool, second).await, "failed");
+    sqlx::query(
+        "UPDATE requests SET request_status='completed',media_status='deleted',
+                     status='removed' WHERE seerr_id=119",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let retry = ask_show(&face, &cookie, &[1], None).await;
+    delivery.process(&st.journal, &rules).await.unwrap();
+    let outcome = receipt(&t.pool, retry).await;
+    assert_eq!(outcome["gate"]["held"], json!([]));
+    assert_eq!(outcome["connected"]["state"], "pending");
+    assert_eq!(writes(&out), 1);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn a_removed_link_and_a_replacement_site_cannot_reuse_an_earlier_request() {
+    for (tag, replaced) in [("connected_relinked", false), ("connected_replaced", true)] {
+        let Some(t) = TestDb::new(tag).await else {
+            return;
+        };
+        face_data(&t.pool).await;
+        let (role, face) = face_role(&t).await;
+        let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+        let out = Recorded::new();
+        let st = client(&t, &out);
+        access(&t, &st).await;
+        let (delivery, queue) = create(&st);
+        out.answer(Method::Get, RECENT, 200, &page(&[]));
+        let id = ask_show(&face, &cookie, &[1], None).await;
+        delivery
+            .process(&st.journal, &request_rules())
+            .await
+            .unwrap();
+        let act = act_for(&t.pool, id).await;
+        if replaced {
+            out.answer(
+                Method::Get,
+                "/api/v1/user/7",
+                200,
+                r#"{"id":7,"plexId":"1000009"}"#,
+            );
+        } else {
+            sqlx::raw_sql(
+                "DELETE FROM seerr_users WHERE seerr_user_id=7;
+                INSERT INTO seerr_users(site,seerr_user_id,display_name,plex_id,user_type,is_owner)
+                VALUES ('plex',7,'Viewer',1000007,1,false)",
+            )
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        }
+        queue.send(act).await.unwrap();
+        assert_eq!(state_of(&t.pool, act).await, "failed");
+        assert_eq!(writes(&out), 0);
+        drop_role(t, &role, face).await;
+    }
+}
+
+#[tokio::test]
+async fn a_mixed_receipt_reserves_the_approved_season_only() {
+    for (tag, overall, sync) in [
+        ("connected_mixed_yes", 2, false),
+        ("connected_mixed_no", 3, false),
+        ("connected_synced_yes", 2, true),
+        ("connected_synced_no", 3, true),
+    ] {
+        let Some(t) = TestDb::new(tag).await else {
+            return;
+        };
+        face_data(&t.pool).await;
+        let (role, face) = face_role(&t).await;
+        let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+        let out = Recorded::new();
+        let st = client(&t, &out);
+        access(&t, &st).await;
+        let (delivery, queue) = create(&st);
+        let mut rules = request_rules();
+        rules.season_gate = true;
+        rules.max_seasons = 2;
+        out.answer(Method::Get, RECENT, 200, &page(&[]));
+        let first = ask_show(&face, &cookie, &[1, 2], None).await;
+        delivery.process(&st.journal, &rules).await.unwrap();
+        let act = act_for(&t.pool, first).await;
+        let mut row = show(119);
+        row["status"] = json!(overall);
+        out.answer(Method::Post, POST, 201, r#"{"id":119}"#);
+        out.answer(Method::Get, ONE, 200, &row.to_string());
+        queue.send(act).await.unwrap();
+        queue.confirm(act, 1, 1).await.unwrap();
+        assert_eq!(state_of(&t.pool, act).await, "confirmed");
+        out.answer(Method::Get, RECENT, 200, &page(&[row]));
+        if sync {
+            sqlx::query(
+                "INSERT INTO requests (site,seerr_id,kind,tmdb_id,is_4k,request_status,
+                 media_status,status,requested_by,requested_by_id,requested_at,seasons)
+                 VALUES ('plex',119,'show',1402,false,$1,'processing',$1,
+                    'Viewer',7,now()-interval '1 minute','{1,2}')",
+            )
+            .bind(if overall == 2 { "approved" } else { "declined" })
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        }
+        for (scope, allowed) in [(&[1][..], false), (&[2, 3][..], false), (&[2][..], true)] {
+            let next = ask_show(&face, &cookie, scope, None).await;
+            delivery.process(&st.journal, &rules).await.unwrap();
+            let outcome = receipt(&t.pool, next).await;
+            assert_eq!(outcome["gate"]["held"], json!([1]));
+            assert_eq!(outcome.get("connected").is_some(), allowed);
+            if allowed {
+                let act = act_for(&t.pool, next).await;
+                out.answer(Method::Post, POST, 201, r#"{"id":120}"#);
+                queue.send(act).await.unwrap();
+                assert_eq!(state_of(&t.pool, act).await, "sent");
+            }
+        }
+        assert_eq!(writes(&out), 2);
+        drop_role(t, &role, face).await;
+    }
+}
+
+#[tokio::test]
+async fn inverted_ids_respect_intake_order_and_sending_can_only_recover_by_read() {
+    let Some(t) = TestDb::new("connected_order").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, _) = create(&st);
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let later = ask_show(&face, &cookie, &[2], None).await;
+    let first = ask_show(&face, &cookie, &[1], None).await;
+    sqlx::query(
+        "UPDATE request_intents SET created_at=created_at-interval '2 seconds' WHERE id=$1",
+    )
+    .bind(first)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    delivery
+        .process(&st.journal, &request_rules())
+        .await
+        .unwrap();
+    let act = act_for(&t.pool, first).await;
+    assert!(receipt(&t.pool, later).await.get("connected").is_none());
+    sqlx::query("UPDATE acts SET state='sending',attempts=1,sent_at=now() WHERE id=$1")
+        .bind(act)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let restarted = client(&t, &out);
+    restarted.engines.access.load(&t.pool).await.unwrap();
+    let (_, queue) = create(&restarted);
+    queue.send(act).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "unknown");
+    let mut row = show(119);
+    row["seasons"] = json!([{"seasonNumber":1,"status":2}]);
+    out.answer(Method::Get, RECENT, 200, &page(std::slice::from_ref(&row)));
+    out.answer(Method::Get, ONE, 200, &row.to_string());
+    queue.confirm(act, 1, 1).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "confirmed");
+    assert_eq!(writes(&out), 0);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn a_missing_requester_id_preserves_the_season_limit_at_intake_and_dispatch() {
+    let Some(t) = TestDb::new("connected_nameless").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, queue) = create(&st);
+    let mut rules = request_rules();
+    rules.season_gate = true;
+    rules.max_seasons = 1;
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    sqlx::query(
+        "INSERT INTO requests (site,seerr_id,kind,tmdb_id,is_4k,request_status,
+        media_status,status,requested_by,requested_by_id,requested_at,seasons)
+        VALUES ('plex',119,'show',1402,false,'approved','processing','processing',
+            'BRIGHT friend',NULL,now()-interval '1 day','{1}')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let over = ask_show(&face, &cookie, &[2], None).await;
+    delivery.process(&st.journal, &rules).await.unwrap();
+    let outcome = receipt(&t.pool, over).await;
+    assert_eq!(outcome["gate"]["held"], json!([1]));
+    assert!(outcome.get("connected").is_none());
+    // A different numeric identity takes precedence over a matching name.
+    sqlx::query("UPDATE requests SET requested_by_id=9 WHERE seerr_id=119")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let next = ask_show(&face, &cookie, &[2], None).await;
+    delivery.process(&st.journal, &rules).await.unwrap();
+    let act = act_for(&t.pool, next).await;
+    sqlx::query("UPDATE requests SET requested_by_id=NULL WHERE seerr_id=119")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    queue.send(act).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "failed");
+    assert_eq!(writes(&out), 0);
+    drop_role(t, &role, face).await;
+}

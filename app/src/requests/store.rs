@@ -548,6 +548,20 @@ pub async fn write_seerr_users(
     let (mut written, mut skipped) = (0, 0);
     for u in users {
         let mut point = conn.begin().await?;
+        // The removal trigger locks the previous viewer. A new or
+        // reassigned account must also wait for that viewer's submission.
+        if site == "plex"
+            && let Some(viewer) = u.plex_id.filter(|id| *id > 0)
+        {
+            sqlx::query(
+                "SELECT lock_request_viewer($1) WHERE NOT EXISTS
+                 (SELECT FROM seerr_users WHERE site='plex' AND plex_id=$1 AND seerr_user_id=$2)",
+            )
+            .bind(viewer)
+            .bind(u.seerr_user_id)
+            .execute(&mut *point)
+            .await?;
+        }
         let upsert = sqlx::query(
             "INSERT INTO seerr_users (site, seerr_user_id, display_name, plex_id, plex_username,
                                       user_type, is_owner, synced_at)
@@ -764,7 +778,9 @@ pub async fn write_face_settings(
 }
 
 const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind,
-        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, outcome, (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state,
+        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at,
+        CASE WHEN jsonb_typeof(outcome) = 'object' THEN outcome - '_delivery' ELSE outcome END AS outcome,
+        (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state,
         (SELECT m.status FROM native_request_states m WHERE m.id=request_intents.id) AS native_state,
         (SELECT m.reason FROM native_request_states m WHERE m.id=request_intents.id) AS native_reason,
         (SELECT m.seasons FROM native_request_states m WHERE m.id=request_intents.id) AS native_seasons
@@ -796,16 +812,20 @@ pub async fn new_intents(pool: &PgPool, limit: i64) -> Result<Vec<RequestIntent>
 
 /// The intents not picked up yet after `after`, oldest first: each id with its viewer's Plex
 /// account. Each is read on its own ([`intent`]), so one that cannot be read stops no other.
-pub async fn new_intent_ids(
+pub(super) async fn new_intent_ids(
     pool: &PgPool,
-    after: i64,
+    after: Option<(DateTime<Utc>, i64)>,
     limit: i64,
-) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+) -> Result<Vec<(i64, i64, DateTime<Utc>)>, sqlx::Error> {
+    // Sequence values are allocated before the viewer lock, so an
+    // earlier receipt can have a higher id. Use the trigger's ordering.
     sqlx::query_as(
-        "SELECT id, plex_account_id FROM request_intents WHERE state = 'new' AND id > $1
-         ORDER BY id LIMIT $2",
+        "SELECT id, plex_account_id, created_at FROM request_intents
+         WHERE state='new' AND ($1::timestamptz IS NULL OR (created_at,id)>($1,$2))
+         ORDER BY created_at,id LIMIT $3",
     )
-    .bind(after)
+    .bind(after.map(|p| p.0))
+    .bind(after.map(|p| p.1))
     .bind(limit)
     .fetch_all(pool)
     .await
