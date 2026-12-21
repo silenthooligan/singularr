@@ -61,6 +61,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod recording;
+pub(crate) use recording::{is_recording, recording_action, recording_allowed};
+
 /// The kind of integration these acts are for: the managers'.
 pub const KIND: &str = "manager";
 /// The actions this delivery sends.
@@ -1182,6 +1185,9 @@ async fn hand_back(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
             .any(|s| s.kind == singularr_core::flow::StepKind::Place)
     {
         return fail(deps, run, &p.hb, CONFIRM, "A previous processing node handled placement. Inspect the retained files and review a new plan.").await;
+    }
+    if p.frame.get("recording").is_some() {
+        return Box::pin(recording::place(deps, run, &mut p)).await;
     }
     to_manager(deps, run, &mut p).await
 }
@@ -2715,7 +2721,7 @@ async fn read_again(deps: &RunsDeps, run: &Run, act_id: i64) -> Result<bool, Str
     // An earlier hand-back's import is read at every pass, sent or unknown: it is withdrawn at
     // the first pass after the upgrade, not at the end of its reads.
     let earlier = act.action == IMPORT_FILE && act.request.get("phase").is_none();
-    if !ACTIONS.contains(&act.action.as_str())
+    if !(ACTIONS.contains(&act.action.as_str()) || is_recording(&act))
         || !(act.state == outbox::UNKNOWN || (earlier && act.state == outbox::SENT))
         || act.request["run"].as_str() != Some(run.id.as_str())
     {
@@ -2953,6 +2959,11 @@ async fn release_one(
     {
         return Ok(Release::Held(INCOMPLETE.into()));
     }
+    if is_recording(&act) {
+        return Ok(Release::Held(
+            "A recording keeps its original for recovery".into(),
+        ));
+    }
     if placement.mode == singularr_platform::placement::Destination::MoveToFolder {
         return Ok(Release::Held("A folder move keeps its original".into()));
     }
@@ -3100,6 +3111,10 @@ pub fn with(outbox: Outbox, pool: &PgPool, engines: &Arc<EngineSet>, sync: bool)
         engines: engines.clone(),
         sync,
     });
+    use crate::engines::access::{EXPORT_RECORDING, PLACEMENT, REPLACE_RECORDING};
+    let outbox = outbox
+        .deliver(PLACEMENT, EXPORT_RECORDING, delivery.clone())
+        .deliver(PLACEMENT, REPLACE_RECORDING, delivery.clone());
     ACTIONS.iter().fold(outbox, |outbox, action| {
         outbox.deliver(KIND, action, delivery.clone())
     })
@@ -3278,11 +3293,19 @@ impl HandbackActs {
         {
             tokio::task::spawn_blocking(move || {
                 use singularr_platform::placement::socket as writer;
-                if submit {
-                    writer::submit(&socket, &intent).map(Some)
+                let found = if submit {
+                    Some(writer::submit(&socket, &intent)?)
                 } else {
-                    writer::receipt(&socket, &intent)
+                    writer::receipt(&socket, &intent)?
+                };
+                if let Some(receipt) = &found
+                    && (receipt.id != intent.id
+                        || receipt.path != intent.destination
+                        || receipt.output != intent.output)
+                {
+                    return Err(Error::other("Waiting for a matching placement receipt"));
                 }
+                Ok(found)
             })
             .await
             .map_err(Error::other)?
@@ -3669,7 +3692,8 @@ impl Deliver for HandbackActs {
     }
 
     fn held(&self, act: &Act) -> Option<Held> {
-        if !self.engines.access.allows(&act.integration, &act.action) {
+        // A recording checks the latest saved permission under the delivery lock.
+        if !is_recording(act) && !self.engines.access.allows(&act.integration, &act.action) {
             return Some(Held::new("Read-only", ACCESS));
         }
         (!self.sync).then(|| Held::new(SYNC_IS_OFF, NO_SYNC))
@@ -3678,11 +3702,11 @@ impl Deliver for HandbackActs {
     /// A hand-back import is settled by its reads alone: the file's size and fingerprint on the
     /// title, or a command that ended. A person's word settles neither way.
     fn accepts_manual_confirmation(&self, act: &Act) -> bool {
-        act.action != IMPORT_FILE
+        act.action != IMPORT_FILE && !is_recording(act)
     }
 
     fn accepts_manual_failure(&self, act: &Act) -> bool {
-        act.action != IMPORT_FILE
+        act.action != IMPORT_FILE && !is_recording(act)
     }
 
     /// A profile change waits for its own reads before a person settles it.
@@ -3691,6 +3715,9 @@ impl Deliver for HandbackActs {
     }
 
     async fn send(&self, act: &Act) -> Delivered {
+        if is_recording(act) {
+            return self.send_recording(act).await;
+        }
         let Some(engine) = self.engines.arr(&act.integration).cloned() else {
             return no("Not configured", UNAVAILABLE);
         };
@@ -3770,9 +3797,6 @@ impl Deliver for HandbackActs {
     }
 
     async fn confirm(&self, act: &Act) -> Result<Confirmation, String> {
-        let Some(engine) = self.engines.arr(&act.integration).cloned() else {
-            return Err(format!("{} is not configured", act.integration));
-        };
         if act.request["phase"] == "place"
             && !act.result.as_ref().is_some_and(|r| r["sent"] == false)
         {
@@ -3785,6 +3809,9 @@ impl Deliver for HandbackActs {
                 Ok(None) | Err(_) => Ok(Confirmation::NotYet),
             };
         }
+        let Some(engine) = self.engines.arr(&act.integration).cloned() else {
+            return Err(format!("{} is not configured", act.integration));
+        };
         if act.action == EDIT {
             self.changed_movie(&engine, act).await
         } else {
@@ -3807,16 +3834,20 @@ impl Deliver for HandbackActs {
                 out.insert(key.to_string(), v.clone());
             }
         }
-        if let Some(n) = r["name"].as_str() {
-            out.insert("file".to_string(), json!(n));
+        if !is_recording(act) {
+            if let Some(n) = r["name"].as_str() {
+                out.insert("file".to_string(), json!(n));
+            }
+            out.insert("manager".to_string(), json!(act.integration));
         }
-        out.insert("manager".to_string(), json!(act.integration));
         out.insert("label".to_string(), json!(label(act)));
         out
     }
 
     fn not_done(&self, act: &Act) -> String {
-        if act.action == EDIT {
+        if is_recording(act) {
+            "Not placed"
+        } else if act.action == EDIT {
             "Not changed"
         } else {
             "Not imported"
@@ -3831,6 +3862,13 @@ impl Deliver for HandbackActs {
 
 /// What an act does, as a label: `Import of <name>`, `Profile change to HD-1080p`.
 pub fn label(act: &Act) -> String {
+    if is_recording(act) {
+        return if act.action == crate::engines::access::EXPORT_RECORDING {
+            "Recording export".to_owned()
+        } else {
+            "Recording replacement".to_owned()
+        };
+    }
     let r = &act.request;
     if act.action == EDIT {
         format!(
@@ -3898,6 +3936,14 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
                 && let Some(bytes) = writer["expected"]["bytes"].as_u64()
             {
                 hb.retained = Some(json!({"bytes": bytes}));
+            }
+            if is_recording(act) {
+                let receipt = &found["writer"];
+                hb.placed = Some(
+                    json!({"path":receipt["path"],"size":receipt["output"]["bytes"],"by":"placement-worker","name":act.request["name"]}),
+                );
+                store::set_handback(tx.conn(), id, &hb.value()).await?;
+                return close_in(tx, &run, PLACED, &hb, plan.as_ref()).await;
             }
             store::set_handback(tx.conn(), id, &hb.value()).await?;
             store::note_run(

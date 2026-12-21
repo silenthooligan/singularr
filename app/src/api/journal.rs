@@ -625,7 +625,7 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
             text(b, "action").unwrap_or("An act").to_string(),
         ),
         // A run no title holds, named by its file.
-        "processing_run" => make(
+        "processing_run" | "recording_run" => make(
             "run",
             e.subject_id.clone(),
             text(b, "file").unwrap_or("A run").to_string(),

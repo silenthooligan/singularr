@@ -227,15 +227,17 @@ impl ActView {
 /// for that failed after its dialog closed is `bad` for seven days: it failed after the route's
 /// wait. An act of an apply that sent nothing because another act of it failed is not one: the
 /// apply's failure says it.
-pub async fn attention(state: &AppState) -> AppResult<Vec<Attention>> {
+pub async fn attention(state: &AppState, caller: &Caller) -> AppResult<Vec<Attention>> {
     let since = Utc::now() - chrono::Duration::days(LOOK_DAYS);
     let acts =
         outbox::store::to_look_at(&state.pool, super::processing::SEND_WAIT, since, LOOK_MAX)
             .await?;
     let outbox = state.outbox();
+    let recordings = caller.owner_only("Recording alerts").is_ok();
     Ok(acts
         .iter()
         .filter(|a| a.error_class.as_deref() != Some(crate::processing::controller_acts::STOPPED))
+        .filter(|a| recordings || a.subject_type.as_deref() != Some("recording_run"))
         .map(|a| {
             let name = state
                 .config
@@ -304,6 +306,22 @@ async fn found(state: &AppState, id: i64) -> AppResult<Act> {
 
 /// The owner restriction follows a trial through the worker's outbox too.
 async fn trial_access(state: &AppState, caller: &Caller, act: &Act) -> AppResult<()> {
+    if act.subject_type.as_deref() == Some("recording_run") {
+        return caller.owner_only("Managing a recording run");
+    }
+    if let Some(id) = act.request["run"].as_str()
+        && (crate::processing::handback::is_recording(act)
+            || crate::processing::store::papers(&state.pool, id)
+                .await?
+                .and_then(|p| p.plan)
+                .is_some_and(|plan| {
+                    plan[crate::processing::runs::FRAME]
+                        .get("recording")
+                        .is_some()
+                }))
+    {
+        caller.owner_only("Managing a recording run")?;
+    }
     if act.kind == crate::processing::controller_acts::KIND
         && let Some(id) = act.request["run"].as_str()
         && (act.request["trial"] == true

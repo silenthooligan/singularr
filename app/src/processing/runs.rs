@@ -310,7 +310,7 @@ pub fn fingerprint(path: &Path, size: u64) -> std::io::Result<String> {
     fingerprint_file(&std::fs::File::open(path)?, size)
 }
 
-fn fingerprint_file(mut file: &std::fs::File, size: u64) -> std::io::Result<String> {
+pub(crate) fn fingerprint_file(mut file: &std::fs::File, size: u64) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     let before = file.metadata()?;
     if !before.is_file() || before.len() != size {
@@ -674,6 +674,16 @@ pub async fn queue_in(
     a: &Ask<'_>,
     content: Option<singularr_platform::placement::Content>,
 ) -> Result<Started, sqlx::Error> {
+    queue_source(tx, pool, a, content, None).await
+}
+
+pub(crate) async fn queue_source(
+    tx: &mut JournalTx,
+    pool: &PgPool,
+    a: &Ask<'_>,
+    content: Option<singularr_platform::placement::Content>,
+    recording: Option<(&crate::homemovies::facts::Recording, i64)>,
+) -> Result<Started, sqlx::Error> {
     if a.trial.is_some()
         && (a.class != HAND
             || !a.plan.native
@@ -712,6 +722,15 @@ pub async fn queue_in(
         .await?
     {
         plan[FRAME]["protection_title"] = json!(title);
+    }
+    if let Some((recording, apply)) = recording {
+        if !store::same_worker_apply(tx.conn(), a.flow_key, a.flow_version, a.service, apply)
+            .await?
+        {
+            return Ok(Started::GraphChanged);
+        }
+        plan[FRAME]["recording"] = json!(recording);
+        plan[FRAME]["recording_apply"] = json!(apply);
     }
     if let Some(source) = a.trial {
         plan[FRAME]["trial_source"] = json!(source);
@@ -799,6 +818,17 @@ pub fn placement_plan_issue(plan: &Plan) -> Option<&'static str> {
 
 /// A journal event of a run: on its title when it has one, else on the run.
 pub fn run_event(kind: &str, run: &Run, actor: &str, extra: Value) -> NewEvent {
+    if run.recording {
+        return event(
+            kind,
+            "recording_run",
+            &run.id,
+            actor,
+            json!({
+                "run":run.id,"service":run.integration,"state":run.state,"recording":true
+            }),
+        );
+    }
     let mut body = json!({
         "run": run.id,
         "service": run.integration,
@@ -937,7 +967,7 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
         let Some(run) = open.iter().find(|r| &r.id == id && r.state == QUEUED) else {
             continue;
         };
-        match stage(deps, run, &roots).await {
+        match Box::pin(stage(deps, run, &roots)).await {
             Ok(true) => done.staged += 1,
             Ok(false) => {}
             Err(e) => tracing::warn!(run = %id, error = %e, "a run could not be staged"),
@@ -969,7 +999,7 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
         if held_for_flow(&run) && !admitted.contains(&run.id) {
             continue;
         }
-        match hand_over(deps, &run).await {
+        match Box::pin(hand_over(deps, &run)).await {
             Ok(true) => done.handed += 1,
             Ok(false) => {}
             Err(e) => tracing::warn!(run = %run.id, error = %e, "a run was not handed to Tdarr"),
@@ -1010,7 +1040,8 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
         }
     }
     // The runs Tdarr finished: their output handed back (part P5).
-    done.moved += super::handback::pass(deps, processor.id()).await?;
+    // Keep the nested verification and placement futures off the runner's stack.
+    done.moved += Box::pin(super::handback::pass(deps, processor.id())).await?;
     done.cleared = sweep(deps).await.map_err(db)?;
     // The originals the placement worker keeps, released once the owner's retention passed.
     if let Err(e) = super::handback::release_retained(deps).await {
@@ -1136,6 +1167,28 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         .await?;
         return Ok(false);
     }
+    if frame.get("recording").is_some()
+        && (deps
+            .engines
+            .access
+            .refresh_actions(&deps.pool, &run.integration)
+            .await
+            .is_err()
+            || !deps
+                .engines
+                .access
+                .allows(&run.integration, super::controller_acts::ENQUEUE)
+            || !super::handback::recording_allowed(&deps.pool, &deps.engines, run, &frame, &plan)
+                .await)
+    {
+        fail_stage(
+            deps,
+            run,
+            "Check the recording and its placement permission again.",
+        )
+        .await?;
+        return Ok(false);
+    }
     if !run.trial
         && plan.output.to != singularr_core::flow::To::CheckOnly
         && let Some(manager) = frame["manager"]["integration"].as_str()
@@ -1252,7 +1305,26 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         }
         Err(_) => None,
     };
+    // A cancellation can close a recording while the flow or permission
+    // checks wait. Serialize filesystem creation with cleanup, including
+    // when this future is dropped and the blocking copy finishes later.
+    let staging = if run.recording {
+        let mut tx = deps.pool.begin().await.map_err(db)?;
+        let current = store::run_for_update(&mut tx, &run.id).await.map_err(db)?;
+        if !current.is_some_and(|r| {
+            r.state == STAGED
+                && r.cancel_asked_at.is_none()
+                && r.folder_removed_at.is_none()
+                && r.act_id.is_none()
+        }) {
+            return Ok(false);
+        }
+        Some(tx)
+    } else {
+        None
+    };
     let wrote = tokio::task::spawn_blocking(move || {
+        let _staging = staging;
         write_run_folder(&top, &dir, &link, &src, &doc, expected.as_ref())
     })
     .await
@@ -1420,6 +1492,15 @@ pub async fn hand_over(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
         .as_ref()
         .and_then(|p| p.run_json.as_ref())
         .is_some_and(|j| j.get("schema").is_some());
+    // A peer can restore access to a staged recording. Retry the same
+    // handoff without requiring another approval just to refresh this cache.
+    if run.recording {
+        deps.engines
+            .access
+            .refresh_actions(&deps.pool, &run.integration)
+            .await
+            .map_err(db)?;
+    }
     // Do the worker read outside the transaction. Delivery checks again before sending.
     if written
         && deps.engines.access.allows(&run.integration, ENQUEUE)
@@ -1515,6 +1596,22 @@ pub async fn hand_over(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
     } else {
         run
     };
+    // The owner can cancel during the worker read. Attach no action to a
+    // recording that closed, moved on or already has another send.
+    if run.recording
+        && !store::run_for_update(tx.conn(), &run.id)
+            .await
+            .map_err(db)?
+            .is_some_and(|r| {
+                r.state == STAGED
+                    && r.act_id.is_none()
+                    && r.cancel_asked_at.is_none()
+                    && r.queue_path == run.queue_path
+                    && r.library == run.library
+            })
+    {
+        return Ok(false);
+    }
     let handed = enqueue_in(&deps.engines, &deps.outbox(), &mut tx, run, library, path)
         .await
         .map_err(db)?;
@@ -1558,6 +1655,11 @@ async fn enqueue_in(
     } else {
         controller_acts::new::enqueue(&run.integration, library, path, Some(&run.id), actor)
     };
+    if run.recording {
+        act.subject = Some(("recording_run".into(), run.id.clone()));
+        act.request["recording"] = json!(true);
+        act.request["file"] = Value::Null;
+    }
     if run.trial {
         act.request["trial"] = json!(true);
     }
@@ -1841,13 +1943,18 @@ pub async fn close(deps: &RunsDeps, run: &Run) -> Result<(), String> {
         && deps.engines.access.allows(&run.integration, RECORD_REMOVE)
         && let (Some(library), Some(path)) = (run.library.as_deref(), run.queue_path.as_deref())
     {
-        let act = controller_acts::new::record_remove(
+        let mut act = controller_acts::new::record_remove(
             &run.integration,
             library,
             path,
             Some(&run.id),
             "sync",
         );
+        if run.recording {
+            act.subject = Some(("recording_run".into(), run.id.clone()));
+            act.request["recording"] = json!(true);
+            act.request["file"] = Value::Null;
+        }
         match deps.outbox().enqueue(&mut tx, act).await {
             Ok(enqueued) => {
                 store::set_run_act(tx.conn(), &run.id, Some(enqueued.act().id))
@@ -2092,9 +2199,10 @@ pub async fn cancel(
             .filter(|a| outbox::HOLDING.contains(&a.state.as_str()))
     {
         let cancel_pending_import = a.state == outbox::PENDING
-            && a.kind == super::handback::KIND
-            && a.action == crate::engines::arr::IMPORT_FILE
-            && a.request["phase"] != "rescan";
+            && (super::handback::is_recording(&a)
+                || (a.kind == super::handback::KIND
+                    && a.action == crate::engines::arr::IMPORT_FILE
+                    && a.request["phase"] != "rescan"));
         if cancel_pending_import {
             let need = crate::core::model::Need::act(
                 crate::core::model::Area::Processing,
@@ -2132,20 +2240,25 @@ pub async fn cancel(
     };
     let mut on = worker_on(&workers, &path, footprint.as_deref()).cloned();
     let mut tx = deps.journal.begin(&deps.pool).await?;
-    if run.trial {
-        // A trial may already have left the worker by the time the status read returns.
-        let current = store::run_for_update(tx.conn(), id)
-            .await?
-            .filter(|r| r.trial && r.is_open())
-            .ok_or_else(|| Refused::NotNow("The trial has already closed".into()))?;
-        if current.state == super::model::VERIFYING {
-            on = None;
-        } else if current.state != run.state || current.act_id != run.act_id {
-            return Err(Refused::NotNow("The run moved on".into()).into());
-        }
+    // A placement can attach while the worker status is being read. Never
+    // close over an unseen action or lose the receipt for an actual write.
+    let current = store::run_for_update(tx.conn(), id)
+        .await?
+        .filter(Run::is_open)
+        .ok_or_else(|| Refused::NotNow("The run has already closed".into()))?;
+    if run.trial && current.trial && current.state == super::model::VERIFYING {
+        on = None;
+    } else if current.state != run.state || current.act_id != run.act_id {
+        return Err(Refused::NotNow("The run moved on".into()).into());
     }
     store::cancel_asked(tx.conn(), id).await?;
     if let Some(w) = on {
+        if current.recording {
+            deps.engines
+                .access
+                .refresh_locked(tx.conn(), &run.integration)
+                .await?;
+        }
         if !deps
             .engines
             .access
@@ -2156,16 +2269,33 @@ pub async fn cancel(
         let (Some(node), Some(worker)) = (w.node_id.as_deref(), w.id.as_deref()) else {
             return Err(Refused::NotNow("The worker names no node".to_string()).into());
         };
+        let job = if current.recording {
+            Some(
+                worker_acts::job_of(&w)
+                    .filter(|j| !j.trim().is_empty())
+                    .ok_or_else(|| {
+                        Refused::NotNow("The worker did not identify its current job.".into())
+                    })?,
+            )
+        } else {
+            None
+        };
         let mut act = worker_acts::Change::cancel(
             &run.integration,
             node,
             w.node.as_deref(),
             worker,
-            None,
+            job.as_deref(),
             w.file.as_deref(),
         )
         .act(&run.integration, &run.integration, actor);
         act.key = format!("cancel:{id}:{}", uuid::Uuid::new_v4());
+        if run.recording {
+            act.request["run"] = json!(id);
+            act.subject = Some(("recording_run".into(), run.id.clone()));
+            act.request["recording"] = json!(true);
+            act.request["file"] = Value::Null;
+        }
         if run.trial {
             act.request["run"] = json!(id);
             act.request["trial"] = json!(true);

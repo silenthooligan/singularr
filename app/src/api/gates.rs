@@ -544,6 +544,7 @@ pub const PLAIN: &[(&str, &str)] = &[
 /// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
 pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/home-movies/{id}/facts"),
+    ("post", "/home-movies/{id}/process"),
     (
         "get",
         "/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}",
@@ -809,6 +810,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner may read this title image.".to_owned())
             });
         }
+        if path == "/home-movies/{id}/process" {
+            return caller.owner_only("Processing a recording");
+        }
         if path == "/home-movies/{id}/facts" {
             return caller.owner_only("Recording media details").map_err(|_| {
                 AppError::Forbidden("Only the owner may read recording media details.".to_owned())
@@ -915,6 +919,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner's alone. Only the owner may read this title image."
             .to_owned();
     }
+    if path == "/home-movies/{id}/process" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** only the owner may process a recording.".to_string();
+    }
     if path == "/home-movies/{id}/facts" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Only the owner may read recording media details."
             .to_string();
@@ -929,8 +936,19 @@ pub fn grant_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner's alone. A key never makes, widens or revokes a key."
             .to_string();
     }
+    if method == "get"
+        && matches!(
+            path,
+            "/processing" | "/processing/runs" | "/processing/queue"
+        )
+    {
+        return "**Grant:** recording runs are visible only to the owner.".to_string();
+    }
+    if method == "get" && path == "/processing/runs/{id}/reports/{report}" {
+        return "**Grant:** only the owner may read recording reports.".to_string();
+    }
     if method == "get" && path == "/processing/runs/{id}" {
-        return "**Grant:** only the owner may read trial details. Every key may read other runs."
+        return "**Grant:** only the owner may read trial or recording details. Every key may read other runs."
             .into();
     }
     let Some(g) = gate_for(method, path) else {
@@ -939,7 +957,7 @@ pub fn grant_line(method: &str, path: &str) -> String {
     let area = g.areas[0].as_str();
     match g.does {
         Does::Read if g.areas == ACTS => "**Grant:** the act's area: `acquire` for a manager's \
-            search, grab, import or removal, else `processing`; whole or narrowed. Only the owner may read a trial act."
+            search, grab, import or removal, else `processing`; whole or narrowed. Only the owner may read a trial or recording act."
             .to_string(),
         Does::Read => format!("**Grant:** `{area}`, whole or narrowed."),
         Does::Change("runs") if path == "/processing/rules/{id}/log/{entry}/retry" => {
@@ -947,7 +965,7 @@ pub fn grant_line(method: &str, path: &str) -> String {
         }
         Does::Change("runs") if path.starts_with("/processing/runs/{id}/") => {
             format!(
-                "**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: runs`. Only the owner may change a trial."
+                "**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: runs`. Only the owner may change a trial or recording run."
             )
         }
         Does::Change(change) => {
@@ -955,7 +973,7 @@ pub fn grant_line(method: &str, path: &str) -> String {
         }
         Does::Act([]) => "**Grant:** the act's area (`acquire` for a manager's search, grab, \
             import or removal, else `processing`), or that area narrowed to the act's own \
-            integration and action. Only the owner may settle a trial act."
+            integration and action. Only the owner may settle a trial or recording act."
             .to_string(),
         Does::Act(actions) => {
             let listed: Vec<String> = actions.iter().map(|a| format!("`{a}`")).collect();

@@ -365,6 +365,8 @@ async fn installed(state: &AppState) -> AppResult<Installed> {
     })
 }
 
+pub(super) mod recording;
+
 /// Test a current recording against the selected applied worker without
 /// creating a run. Return only a public reason, never a mount or worker path.
 async fn recording_placement(
@@ -373,23 +375,27 @@ async fn recording_placement(
     saved: &flows::InForce,
     facts: &Facts,
     path: &str,
-) -> AppResult<&'static str> {
+) -> AppResult<Result<recording::ReadyRecording, &'static str>> {
     let flow = &saved.flow;
+    // A manager resolves name templates. A recording may only use its own name.
+    if flow.output.name.is_some() {
+        return Ok(Err("naming_unsupported"));
+    }
     let Ok(mut plan) = flow_run::plan(flow, facts, &Chosen::default()) else {
-        return Ok("flow_refused");
+        return Ok(Err("flow_refused"));
     };
     if runs::placement_plan_issue(&plan).is_some() {
-        return Ok("flow_needs_update");
+        return Ok(Err("flow_needs_update"));
     }
     if saved.version.is_none() {
-        return Ok("not_recorded");
+        return Ok(Err("not_recorded"));
     }
     let Some(applied) = store::last_apply(&state.pool, &flow.key).await? else {
-        return Ok("not_applied");
+        return Ok(Err("not_applied"));
     };
     let service = &applied.integration;
     if state.engines.processor(service).is_none() {
-        return Ok("no_worker");
+        return Ok(Err("no_worker"));
     }
     let at = standing(state, service, flow, path, current).await?;
     if at
@@ -400,30 +406,30 @@ async fn recording_placement(
         flow_run::hold_native(&mut plan, facts);
     }
     if plan.outcome != flow_run::RUN {
-        return Ok("flow_refused");
+        return Ok(Err("flow_refused"));
     }
     if let Some((code, _)) = unready(&plan, saved.version, &at, true) {
-        return Ok(code);
+        return Ok(Err(code));
     }
     let Some(root) = at.root else {
-        return Ok("no_root");
+        return Ok(Err("no_root"));
     };
     // A destination preview must not ask unrelated bridges about a recording.
     if !store::open_of_any_source(&state.pool, path)
         .await?
         .is_empty()
     {
-        return Ok("already_staged");
+        return Ok(Err("already_staged"));
     }
     if state.engines.placement_socket.is_none() {
-        return Ok("placement_worker");
+        return Ok(Err("placement_worker"));
     }
     let folder = plan.output.folder.as_deref();
     if let Some(folder) = folder
         && (Path::new(path).parent() == Some(Path::new(folder))
             || folder.split('/').any(|part| matches!(part, "." | "..")))
     {
-        return Ok("destination_conflict");
+        return Ok(Err("destination_conflict"));
     }
     #[cfg(target_os = "linux")]
     match check_placement_paths(state, path, &root, folder).await {
@@ -431,33 +437,38 @@ async fn recording_placement(
             // The flow, worker or queue may have changed during the path check.
             let latest = installed(state).await?;
             let Some(now) = latest.flows.iter().find(|entry| entry.flow.key == flow.key) else {
-                return Ok("flow_changed");
+                return Ok(Err("flow_changed"));
             };
             if latest.source_unread || now.version != saved.version {
-                return Ok("flow_changed");
+                return Ok(Err("flow_changed"));
             }
             let after = standing(state, service, &now.flow, path, &latest).await?;
             if after.apply.as_ref().map(|a| a.id) != Some(applied.id)
                 || after.root.as_ref() != Some(&root)
                 || unready(&plan, now.version, &after, true).is_some()
             {
-                return Ok("flow_changed");
+                return Ok(Err("flow_changed"));
             }
             if !store::open_of_any_source(&state.pool, path)
                 .await?
                 .is_empty()
             {
-                return Ok("already_staged");
+                return Ok(Err("already_staged"));
             }
-            Ok("paths_checked")
+            Ok(Ok(recording::ReadyRecording {
+                plan,
+                root,
+                worker: service.clone(),
+                apply: applied.id,
+            }))
         }
-        Err((_, StatusCode::SERVICE_UNAVAILABLE, _)) => Ok("placement_worker"),
-        Err(_) => Ok("paths_unavailable"),
+        Err((_, StatusCode::SERVICE_UNAVAILABLE, _)) => Ok(Err("placement_worker")),
+        Err(_) => Ok(Err("paths_unavailable")),
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = root;
-        Ok("placement_worker")
+        Ok(Err("placement_worker"))
     }
 }
 
@@ -466,7 +477,7 @@ async fn recording_placement(
 pub(super) async fn recording_flows(
     state: &AppState,
     facts: &Facts,
-    check: Option<(&str, &str)>,
+    check: Option<(&str, &str, i64, &crate::homemovies::facts::CheckedSource)>,
 ) -> Option<Vec<crate::homemovies::facts::RecordingFlow>> {
     let current = installed(state).await.ok()?;
     if current.source_unread {
@@ -494,8 +505,9 @@ pub(super) async fn recording_flows(
                 Err(_) => "invalid",
             }
         };
+        let mut confirmation = None;
         let placement = match check {
-            Some((key, path))
+            Some((key, path, id, source))
                 if key == flow.key
                     && outcome == "match"
                     && matches!(
@@ -504,9 +516,14 @@ pub(super) async fn recording_flows(
                     ) =>
             {
                 Some(
-                    recording_placement(state, &current, saved, facts, path)
-                        .await
-                        .unwrap_or("unavailable"),
+                    match recording_placement(state, &current, saved, facts, path).await {
+                        Ok(Ok(ready)) => {
+                            confirmation = ready.confirmation(state, saved, source, id).await;
+                            "paths_checked"
+                        }
+                        Ok(Err(code)) => code,
+                        Err(_) => "unavailable",
+                    },
                 )
             }
             _ => None,
@@ -515,6 +532,7 @@ pub(super) async fn recording_flows(
             key: flow.key.clone(),
             name: flow.name.clone(),
             version: saved.version,
+            confirmation,
             placement,
             output: output.id(),
             recycles,
@@ -1926,9 +1944,12 @@ pub struct RetainedView {
     pub keep: u64,
 }
 
-async fn queue(state: &AppState) -> AppResult<QueueView> {
+async fn queue(state: &AppState, caller: &Caller) -> AppResult<QueueView> {
     let q = QueueSettings::of(&state.settings);
-    let open = store::controller_open(&state.pool).await?;
+    let mut open = store::controller_open(&state.pool).await?;
+    if matches!(caller, Caller::Key { .. }) {
+        open.retain(|r| !r.recording);
+    }
     let workers = match controller_worker(state, None) {
         Ok(p) if state.config.sync.enabled => p.status().await.ok().map(|s| {
             s.nodes
@@ -2006,8 +2027,11 @@ async fn queue(state: &AppState) -> AppResult<QueueView> {
 /// The queue by class: each class's limit and pause, its runs in Tdarr and the ones that wait.
 #[utoipa::path(get, path = "/api/v1/processing/queue", tag = "processing",
     responses((status = 200, body = QueueView), (status = 401, body = ProblemDoc)))]
-async fn processing_queue(State(state): State<AppState>) -> ApiResult<QueueView> {
-    Ok(Json(queue(&state).await?))
+async fn processing_queue(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<QueueView> {
+    Ok(Json(queue(&state, &caller).await?))
 }
 
 /// `PATCH /api/v1/processing/queue`: the limits and the pauses to change.
@@ -2088,7 +2112,7 @@ async fn processing_queue_patch(
         .patch(&state.pool, &state.journal, &caller, &patch)
         .await
     {
-        Ok(_) => Ok(Json(queue(&state).await?).into_response()),
+        Ok(_) => Ok(Json(queue(&state, &caller).await?).into_response()),
         Err(crate::settings::PatchError::Forbidden(why)) => Err(AppError::Forbidden(why)),
         Err(crate::settings::PatchError::Refused(errors)) => Err(AppError::bad_request(
             errors
@@ -2147,6 +2171,9 @@ async fn processing_retry(
     if run.trial {
         trial_access(&caller)?;
     }
+    if run.recording {
+        caller.owner_only("Managing a recording run")?;
+    }
     if matches!(&caller, Caller::Key { .. }) {
         if !run
             .failure
@@ -2197,6 +2224,9 @@ async fn processing_cancel(
         .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
     if run.trial {
         trial_access(&caller)?;
+    }
+    if run.recording {
+        caller.owner_only("Managing a recording run")?;
     }
     caller.may(Need::act(
         Area::Processing,

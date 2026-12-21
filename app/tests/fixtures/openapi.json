@@ -922,7 +922,7 @@
           "acts"
         ],
         "summary": "One act as it stands: what was asked, of which integration, its state, what the service\nanswered and what a read found.",
-        "description": "**Grant:** the act's area: `acquire` for a manager's search, grab, import or removal, else `processing`; whole or narrowed. Only the owner may read a trial act.",
+        "description": "**Grant:** the act's area: `acquire` for a manager's search, grab, import or removal, else `processing`; whole or narrowed. Only the owner may read a trial or recording act.",
         "operationId": "acts_one",
         "parameters": [
           {
@@ -982,7 +982,7 @@
           "acts"
         ],
         "summary": "Cancel a pending act before a worker takes it. Nothing is sent.",
-        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial act.",
+        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial or recording act.",
         "operationId": "acts_cancel",
         "parameters": [
           {
@@ -1052,7 +1052,7 @@
           "acts"
         ],
         "summary": "Settle an unknown act as done: the owner's word that the service took it. It is confirmed by\nhand (class `done_by_hand`) and its key is free. What a confirmation records is recorded: a\nrule's claim is sent, a grab is journaled.",
-        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial act.",
+        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial or recording act.",
         "operationId": "acts_done",
         "parameters": [
           {
@@ -1122,7 +1122,7 @@
           "acts"
         ],
         "summary": "Settle an unknown act as not sent: the owner's word that the service did not take it. It\nfails. Its file is free for the rules and for a new send.",
-        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial act.",
+        "description": "**Grant:** the act's area (`acquire` for a manager's search, grab, import or removal, else `processing`), or that area narrowed to the act's own integration and action. Only the owner may settle a trial or recording act.",
         "operationId": "acts_not_sent",
         "parameters": [
           {
@@ -3015,6 +3015,85 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/VideoFacts"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/home-movies/{id}/process": {
+      "post": {
+        "tags": [
+          "home_movies"
+        ],
+        "summary": "Start one owner-approved recording. The saved flow supplies the worker and destination.",
+        "description": "**Grant:** only the owner may process a recording.",
+        "operationId": "process_recording",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Recording id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControllerRunView"
                 }
               }
             }
@@ -8691,7 +8770,7 @@
           "processing"
         ],
         "summary": "Processing on one page: each service and how it is, what the workers are on now, the runs\nin numbers, the flows with what they saved and how long they take, every open run and the\nruns that closed last. A service that does not answer is `bad` with why; the runs are\nanswered from what is stored either way.",
-        "description": "**Grant:** none. The owner and every key may call it.",
+        "description": "**Grant:** recording runs are visible only to the owner.",
         "operationId": "processing_page",
         "responses": {
           "200": {
@@ -9916,7 +9995,7 @@
           "processing"
         ],
         "summary": "The queue by class: each class's limit and pause, its runs in Tdarr and the ones that wait.",
-        "description": "**Grant:** none. The owner and every key may call it.",
+        "description": "**Grant:** recording runs are visible only to the owner.",
         "operationId": "processing_queue",
         "responses": {
           "200": {
@@ -10539,7 +10618,7 @@
           "processing"
         ],
         "summary": "The runs, newest first, filtered and paged. `total` counts every run that matches.",
-        "description": "**Grant:** none. The owner and every key may call it.",
+        "description": "**Grant:** recording runs are visible only to the owner.",
         "operationId": "processing_runs",
         "parameters": [
           {
@@ -10776,7 +10855,7 @@
           "processing"
         ],
         "summary": "One run, with the job exactly as its service gave it (`raw`).",
-        "description": "**Grant:** only the owner may read trial details. Every key may read other runs.",
+        "description": "**Grant:** only the owner may read trial or recording details. Every key may read other runs.",
         "operationId": "processing_run",
         "parameters": [
           {
@@ -10809,7 +10888,7 @@
             }
           },
           "403": {
-            "description": "Only the owner can review a trial",
+            "description": "Only the owner can review a trial or recording",
             "content": {
               "application/json": {
                 "schema": {
@@ -10836,7 +10915,7 @@
           "processing"
         ],
         "summary": "Cancel an open run, a run handing back included. An act of the run on its way settles first,\nand the run closes canceled then. A worker on it: Tdarr's `cancel` act, and the run closes\ncanceled once the worker left it. Else canceled and closed now.",
-        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial.",
+        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial or recording run.",
         "operationId": "processing_cancel",
         "parameters": [
           {
@@ -10916,7 +10995,7 @@
           "processing"
         ],
         "summary": "One report the worker keeps of a job it ran on a run's file, with its text, as the run's\n`reports` lists it. Asked of the worker now.",
-        "description": "**Grant:** none. The owner and every key may call it.",
+        "description": "**Grant:** only the owner may read recording reports.",
         "operationId": "processing_report",
         "parameters": [
           {
@@ -10957,6 +11036,15 @@
               }
             }
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "404": {
             "content": {
               "application/json": {
@@ -10985,7 +11073,7 @@
           "processing"
         ],
         "summary": "A retry checks the title's current protection even when the earlier run predates it.\nA trial can only retry a failed verification, using the retained output.\nFor a normal worker failure the run is queued again in its class, and once the queue admits it Tdarr's\nrecord of its file is removed and the run handed over again (the toolkit skips the steps done).",
-        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial.",
+        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial or recording run.",
         "operationId": "processing_retry",
         "parameters": [
           {
@@ -37896,6 +37984,13 @@
           "outcome"
         ],
         "properties": {
+          "confirmation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Present only after the owner checked one current, permitted output."
+          },
           "key": {
             "type": "string"
           },
@@ -37927,6 +38022,23 @@
             "description": "Version of the flow evaluated for this preview."
           }
         }
+      },
+      "RecordingRequest": {
+        "type": "object",
+        "required": [
+          "flow",
+          "confirmation"
+        ],
+        "properties": {
+          "confirmation": {
+            "type": "string",
+            "description": "The confirmation from the most recent destination check for this flow."
+          },
+          "flow": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
       },
       "RecoveryCodes": {
         "type": "object",
@@ -45557,6 +45669,8 @@
       "VideoFacts": {
         "type": "object",
         "required": [
+          "file",
+          "revision",
           "audioTracks",
           "subtitleTracks"
         ],
@@ -45578,6 +45692,10 @@
             ],
             "format": "double"
           },
+          "file": {
+            "type": "string",
+            "description": "Filename only, without the library root."
+          },
           "flows": {
             "type": [
               "array",
@@ -45595,6 +45713,10 @@
             ],
             "format": "int32",
             "minimum": 0
+          },
+          "revision": {
+            "type": "string",
+            "description": "Opaque identity of the checked index entry and opened file."
           },
           "subtitleTracks": {
             "type": "integer",

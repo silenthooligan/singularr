@@ -147,7 +147,7 @@ async fn added(state: &AppState) -> AppResult<Added> {
     })
 }
 
-pub async fn home(state: &AppState) -> AppResult<Home> {
+pub async fn home(state: &AppState, caller: &crate::core::auth::Caller) -> AppResult<Home> {
     let pool = &state.pool;
     let today = Utc::now().date_naive();
     let movies = catalog::kind_totals(pool, TitleKind::Movie).await?;
@@ -184,7 +184,7 @@ pub async fn home(state: &AppState) -> AppResult<Home> {
         &queue,
         &integrations,
         &workspace::down_since(state).await?,
-        workspace::more_attention(state).await?,
+        workspace::more_attention(state, caller).await?,
     );
     let stuck = bell.iter().filter(|a| a.kind == "queue").count();
     stats.push(Stat {

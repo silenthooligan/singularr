@@ -130,6 +130,7 @@ struct FakeTdarr {
     nodes: Mutex<Value>,
     /// The nodes cannot be read: the connection is refused.
     nodes_down: Mutex<bool>,
+    queue_rows: Mutex<Vec<Value>>,
     reports: Mutex<Value>,
     /// Tdarr answers a scan request but writes the file's record later, as the test says.
     late: Mutex<bool>,
@@ -527,7 +528,10 @@ impl Transport for FakeTdarr {
             }
             "/api/v2/list-footprintId-reports" => ok(self.reports.lock().unwrap().to_string()),
             "/api/v2/cancel-worker-item" => ok("\"OK\""),
-            "/api/v2/client/status-tables" => ok(json!({"array": [], "totalCount": 0}).to_string()),
+            "/api/v2/client/status-tables" => {
+                let rows = self.queue_rows.lock().unwrap();
+                ok(json!({"array": *rows, "totalCount": rows.len()}).to_string())
+            }
             _ => Err(format!("no answer for POST {path}")),
         }
     }
@@ -2731,6 +2735,777 @@ folder = "{export}/missing""#
     t.drop_db().await;
 }
 
+#[cfg(target_os = "linux")]
+async fn encode_av1_for_run(
+    pool: &sqlx::PgPool,
+    id: &str,
+    folder: &str,
+    path: &str,
+    other: &str,
+) -> Vec<u8> {
+    let work = Path::new(folder).join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let output = work.join("Film (2001).mkv");
+    let encoded = std::process::Command::new(FFMPEG)
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-i",
+            path,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-c:v",
+            "libaom-av1",
+            "-crf",
+            "23",
+            "-b:v",
+            "0",
+            "-cpu-used",
+            "8",
+            "-threads",
+            "2",
+            "-c:a",
+            "libopus",
+        ])
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(encoded.success());
+    let check = std::process::Command::new(FFPROBE)
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(check.status.success());
+    let probe: Value = serde_json::from_slice(&check.stdout).unwrap();
+    let tracks = &probe["streams"];
+    assert_eq!(tracks[0]["codec_name"], "av1");
+    assert_eq!(tracks[0]["width"], 384);
+    assert_eq!(tracks[1]["codec_name"], "opus");
+    let bytes = std::fs::read(&output).unwrap();
+    assert_ne!(bytes, std::fs::read(other).unwrap());
+    for step in store::steps_of(pool, id).await.unwrap() {
+        evidence(folder, step.index as usize, &step.kind, true);
+    }
+    let streams:Vec<Value> = tracks.as_array().unwrap().iter().map(|s|json!({
+        "index":s["index"],"type":s["codec_type"],"codec":s["codec_name"],"width":s["width"],
+        "height":s["height"],"pix_fmt":s["pix_fmt"],"channels":s["channels"],"language":s["tags"]["language"]
+    })).collect();
+    std::fs::write(
+        Path::new(folder).join("result.json"),
+        json!({"ok":true,"not_needed":false,"reason":null,
+        "output":{"path":output,"size":bytes.len(),"streams":streams},
+        "toolkit":"test","node":"Test node","ended":chrono::Utc::now()})
+        .to_string(),
+    )
+    .unwrap();
+    bytes
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn recording_runs_export_and_replace_only_with_current_owner_approval() {
+    use chrono::{DateTime, SubsecRound, Utc};
+    async fn blocked_by(pool: &sqlx::PgPool, blocker: i32) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+                          AND $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(blocker)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected a blocked transaction");
+    }
+    let Some(t) = TestDb::new("recording_runs").await else {
+        return;
+    };
+    let place = Place::with_storage("recording_runs", Storage::RecordingFolder);
+    let library = place.at("other/movies");
+    let source = place.at("other/movies/Visit.mkv");
+    if !make_movie_with_picture(&source, "testsrc2=size=384x216:rate=25:duration=1") {
+        t.drop_db().await;
+        return;
+    }
+    let original = std::fs::read(&source).unwrap();
+    write_flows(&place);
+    let other_queue = place.at("other/queue");
+    let cache = place.at("other/cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let controller = place.at("flows/_controller.toml");
+    let base = std::fs::read_to_string(&controller).unwrap();
+    std::fs::write(
+        &controller,
+        format!(
+            r#"{base}
+[[root]]
+id = "second"
+path = "{other_queue}"
+cache = "{cache}"
+"#
+        ),
+    )
+    .unwrap();
+    let export = place.at("other/movies/export");
+    std::fs::create_dir_all(&export).unwrap();
+    let flows = place.at("flows");
+    let library_id: String = sqlx::query_scalar(
+        "INSERT INTO defined_libraries (creation_key,definition) VALUES ('test:video:trip',$1) RETURNING id")
+        .bind(json!({"kind":"video","choices":{"displayName":"Trips","mode":"catalog","manager":null,"profile":null,"visible":true},
+             "destinations":[{"root":library,"relative":""}]}))
+        .fetch_one(&t.pool).await.unwrap();
+    let meta = std::fs::metadata(&source).unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO home_movies (library_id,root,path,size_bytes,modified_at,read_title)
+        VALUES ($1,$2,'Visit.mkv',$3,$4,'Visit') RETURNING id",
+    )
+    .bind(&library_id)
+    .bind(&library)
+    .bind(meta.len() as i64)
+    .bind(DateTime::<Utc>::from(meta.modified().unwrap()).trunc_subsecs(6))
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let fake = Arc::new(FakeTdarr::default());
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &flows);
+    let app = routes::router(st.clone());
+    st.engines
+        .access
+        .set(&st.pool, &journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let mut acts = acts_runtime(&st);
+
+    let pool = &t.pool;
+    let target = format!("/api/v1/home-movies/{id}/process");
+    let query = format!("/api/v1/home-movies/{id}/facts?checkFlow=convert-av1");
+    let deps = deps_of(&st, &place);
+    let tdarr = st.engines.processor("tdarr").unwrap().clone();
+    let token = key_with(
+        &st,
+        "processing",
+        vec![singularr::core::model::Grant::whole(
+            singularr::core::model::Area::Processing,
+        )],
+    )
+    .await;
+    let (before, _) = FLOW.split_once("[output]").unwrap();
+    let base = before
+        .replace("convert-hevc", "convert-av1")
+        .replace("HEVC", "AV1")
+        .replace("H265", "Av1")
+        .replace("hevc", "av1");
+    let file = place.at("flows/convert-av1.toml");
+    let apply = "/api/v1/processing/flows/convert-av1/apply";
+    let mut previous = None;
+    for (action, dest) in [
+        (
+            "export-recording",
+            format!("to = \"folder\"\nfolder = \"{export}\""),
+        ),
+        ("replace-recording", "to = \"in_place\"".to_owned()),
+    ] {
+        let permission = async |level| {
+            st.engines
+                .access
+                .set_actions(
+                    pool,
+                    &journal,
+                    ACTOR,
+                    "placement",
+                    &[(action.to_string(), level)],
+                )
+                .await
+                .unwrap();
+        };
+        std::fs::write(&file, format!("{base}[output]\n{dest}\n")).unwrap();
+        flows::record_pinned(pool, &journal, &flows::read_folder(&flows))
+            .await
+            .unwrap();
+        let (status, res) = call(&app, "POST", apply, Some(json!({}))).await;
+        assert!(status.is_success(), "{res}");
+        let choice = |data: Value| {
+            data["flows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["key"] == "convert-av1")
+                .unwrap()["confirmation"]
+                .clone()
+        };
+        let (status, view) = call(&app, "GET", &query, None).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert!(choice(view).is_null());
+        permission(Access::Act).await;
+        if let Some(old) = previous.take() {
+            assert_eq!(
+                call(&app, "POST", &target, Some(old)).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let (_, view) = call(&app, "GET", &query, None).await;
+        let confirmation = choice(view.clone());
+        assert!(confirmation.is_string(), "{view}");
+        let stale = json!({"flow":"convert-av1","confirmation":confirmation});
+        // A new directory entry with the same name, size and timestamp cannot
+        // reuse a destination check for the previous file.
+        let fresh = Path::new(&source).with_extension("new");
+        std::fs::write(&fresh, &original).unwrap();
+        std::fs::File::open(&fresh)
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
+        std::fs::rename(fresh, &source).unwrap();
+        assert_eq!(
+            call(&app, "POST", &target, Some(stale)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (_, view) = call(&app, "GET", &query, None).await;
+        let confirmation = choice(view.clone());
+        assert!(confirmation.is_string(), "{view}");
+        let ask = json!({"flow":"convert-av1","confirmation":confirmation});
+        assert_eq!(
+            call_as(
+                &app,
+                ("authorization", &token),
+                "POST",
+                &target,
+                Some(ask.clone())
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        permission(Access::Read).await;
+        assert_eq!(
+            call(&app, "POST", &target, Some(ask.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        permission(Access::Act).await;
+        let bad = json!({"flow":"convert-av1","confirmation":"old"});
+        assert_eq!(
+            call(&app, "POST", &target, Some(bad)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let canceled = queued["id"].as_str().unwrap();
+        let detail = format!("/api/v1/processing/runs/{canceled}");
+        for url in [&detail, &format!("{detail}/reports/example")] {
+            assert_eq!(
+                call_as(&app, ("authorization", &token), "GET", url, None)
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        for url in [
+            "/api/v1/processing/runs",
+            "/api/v1/processing",
+            "/api/v1/processing/queue",
+        ] {
+            let (status, summary) =
+                call_as(&app, ("authorization", &token), "GET", url, None).await;
+            assert_eq!(status, StatusCode::OK, "{url}");
+            assert!(!summary.to_string().contains(canceled), "{url}");
+            assert!(!summary.to_string().contains("Visit.mkv"), "{url}");
+        }
+        let stop = format!("/api/v1/processing/runs/{canceled}/cancel");
+        assert_eq!(
+            call_as(&app, ("authorization", &token), "POST", &stop, None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        // Hold the flow check after admission. A cancellation which finds no
+        // folder must not be followed by a late copy into that folder.
+        let queued = store::one(pool, canceled).await.unwrap().unwrap();
+        let roots = flows::read_folder(&flows).controller.unwrap().roots;
+        let mut flow_lock = pool.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *flow_lock)
+            .await
+            .unwrap();
+        store::lock_flow(&mut flow_lock, "convert-av1")
+            .await
+            .unwrap();
+        let stop_staging = async {
+            blocked_by(pool, blocker).await;
+            cancel_run(&app, canceled).await;
+            flow_lock.commit().await.unwrap();
+        };
+        let (result, ()) =
+            tokio::join!(Box::pin(runs::stage(&deps, &queued, &roots)), stop_staging);
+        assert!(!result.unwrap());
+        wait_for(pool, canceled, "cancelled").await;
+        assert!(
+            !Path::new(queued.queue_path.as_deref().unwrap()).exists(),
+            "copy after cancellation"
+        );
+        let peer = state(pool, journal.clone(), &fake, &flows);
+        let enqueue = async |level| {
+            peer.engines
+                .access
+                .set(pool, &journal, ACTOR, "tdarr", level)
+                .await
+                .unwrap();
+        };
+        let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        enqueue(Access::Read).await;
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let revoked = wait_for(pool, queued["id"].as_str().unwrap(), "failed").await;
+        assert!(!Path::new(revoked.queue_path.as_deref().unwrap()).exists());
+        assert!(choice(call(&app, "GET", &query, None).await.1).is_null());
+        assert_eq!(
+            call(&app, "POST", &target, Some(ask.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        enqueue(Access::Act).await;
+        // A different replica can revoke enqueue after staging, while its
+        // action sits in the outbox. The last check belongs at dispatch.
+        acts.stop().await;
+        let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let stopped = queued["id"].as_str().unwrap();
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let staged = wait_for(pool, stopped, "staged").await;
+        let scans = fake.paths("scan");
+        Box::pin(runs::cancel(&deps, &tdarr, stopped, ACTOR))
+            .await
+            .unwrap();
+        st.outbox().send(staged.act_id.unwrap()).await.unwrap();
+        wait_for(pool, stopped, "cancelled").await;
+        assert!(!Box::pin(runs::hand_over(&deps, &staged)).await.unwrap());
+        assert_eq!(fake.paths("scan"), scans);
+        let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let late = queued["id"].as_str().unwrap();
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let staged = wait_for(pool, late, "staged").await;
+        let send = staged.act_id.unwrap();
+        let scans = fake.paths("scan");
+        enqueue(Access::Read).await;
+        st.outbox().send(send).await.unwrap();
+        let stopped = wait_act(pool, send, "failed").await;
+        assert_eq!(stopped.error_class.as_deref(), Some(outbox::ACCESS));
+        assert_eq!(fake.paths("scan"), scans);
+        let delivery = state(pool, journal.clone(), &fake, &flows);
+        delivery
+            .engines
+            .access
+            .refresh_actions(pool, "tdarr")
+            .await
+            .unwrap();
+        enqueue(Access::Act).await;
+        runs::pass(&deps, &tdarr).await.unwrap();
+        let resumed = store::one(pool, late)
+            .await
+            .unwrap()
+            .unwrap()
+            .act_id
+            .expect("staged run resumes after peer regrant");
+        delivery.outbox().send(resumed).await.unwrap();
+        assert_eq!(fake.paths("scan").len(), scans.len() + 1);
+        delivery.outbox().confirm(resumed, 1, 1).await.unwrap();
+        let waiting = wait_for(pool, late, "waiting").await;
+        // The worker can reuse the same cache path while the permission
+        // lock is held. Its new job must never receive the old cancellation.
+        let path = waiting.queue_path.unwrap();
+        fake.record(
+            &path,
+            "singularr-convert-av1-second",
+            "Processing",
+            Some("before"),
+        );
+        let copy = format!("{cache}/work/reused.mkv");
+        fake.worker(Some((&copy, "before")));
+        cancel_run(&app, late).await;
+        let cancel: i64 =
+            sqlx::query_scalar("SELECT id FROM acts WHERE request->>'run'=$1 AND action='cancel'")
+                .bind(late)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let mut grant = pool.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *grant)
+            .await
+            .unwrap();
+        singularr_platform::integrations::lock_access(&mut grant, "tdarr", true)
+            .await
+            .unwrap();
+        let next_job = async {
+            blocked_by(pool, blocker).await;
+            fake.worker(Some((&copy, "after")));
+            grant.commit().await.unwrap();
+        };
+        let delivery = st.outbox();
+        let (sent, ()) = tokio::join!(Box::pin(delivery.send(cancel)), next_job);
+        assert_eq!(sent.unwrap(), "Failed: Worker moved on");
+        let rejected = wait_act(pool, cancel, "failed").await;
+        assert_eq!(rejected.request["job"], "before");
+        assert!(
+            !fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(p, _)| p.ends_with("/cancel-worker-item"))
+        );
+        fake.worker(None);
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        wait_for(pool, late, "cancelled").await;
+        acts = acts_runtime(&st);
+        let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let held = queued["id"].as_str().unwrap();
+        permission(Access::Read).await;
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let failed = wait_for(pool, held, "failed").await;
+        assert_eq!(failed.failure.as_deref(), Some("stage"));
+        for url in [
+            "/api/v1/home",
+            "/api/v1/workspace",
+            "/api/v1/events",
+            "/api/v1/journal",
+        ] {
+            let (status, view) = call_as(&app, ("authorization", &token), "GET", url, None).await;
+            assert_eq!(status, StatusCode::OK, "{url}");
+            let shown = view.to_string();
+            assert!(
+                !shown.contains(held) && !shown.contains("Visit.mkv"),
+                "{url}"
+            );
+        }
+        let events = call(&app, "GET", "/api/v1/events", None)
+            .await
+            .1
+            .to_string();
+        assert!(events.contains(held));
+        let retry = format!("/api/v1/processing/runs/{held}/retry");
+        assert_eq!(
+            call_as(&app, ("authorization", &token), "POST", &retry, None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        permission(Access::Act).await;
+        if action == "replace-recording" {
+            let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+            let blocked = queued["id"].as_str().unwrap();
+            Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+            let staged = wait_for(pool, blocked, "waiting").await;
+            let path = staged.queue_path.unwrap();
+            encode_av1_for_run(pool, blocked, &staged.run_folder.unwrap(), &path, &source).await;
+            fake.record(
+                &path,
+                "singularr-convert-av1-second",
+                "Not required",
+                Some(blocked),
+            );
+            fake.worker(None);
+            permission(Access::Read).await;
+            Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+            let refused = wait_for(pool, blocked, "refused").await;
+            assert!(refused.act_id.is_none());
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            permission(Access::Act).await;
+        }
+        if action == "export-recording" {
+            // Hold the index row through the last delivery check. Swap the
+            // original while the writer is waiting for that lock.
+            let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+            let blocked = queued["id"].as_str().unwrap();
+            Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+            let staged = wait_for(pool, blocked, "waiting").await;
+            let path = staged.queue_path.unwrap();
+            encode_av1_for_run(pool, blocked, &staged.run_folder.unwrap(), &path, &source).await;
+            fake.record(
+                &path,
+                "singularr-convert-av1-second",
+                "Not required",
+                Some(blocked),
+            );
+            fake.worker(None);
+            acts.stop().await;
+            Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+            let placing = store::one(pool, blocked)
+                .await
+                .unwrap()
+                .unwrap()
+                .act_id
+                .unwrap();
+            let mut lock = pool.begin().await.unwrap();
+            let blocker: i32 = sqlx::query_scalar(
+                "SELECT pg_backend_pid() FROM home_movies WHERE id=$1 FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+            let swap = async {
+                blocked_by(pool, blocker).await;
+                let fresh = Path::new(&source).with_extension("swapped");
+                std::fs::write(&fresh, &original).unwrap();
+                std::fs::File::open(&fresh)
+                    .unwrap()
+                    .set_modified(meta.modified().unwrap())
+                    .unwrap();
+                std::fs::rename(fresh, &source).unwrap();
+                lock.commit().await.unwrap();
+            };
+            let sender = st.outbox();
+            let (result, ()) = tokio::join!(Box::pin(sender.send(placing)), swap);
+            result.unwrap();
+            wait_act(pool, placing, "failed").await;
+            assert!(!Path::new(&export).join("Visit.mkv").exists());
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            acts = acts_runtime(&st);
+        }
+        let (_, view) = call(&app, "GET", &query, None).await;
+        let ask = json!({"flow":"convert-av1","confirmation":choice(view)});
+        // Identical content under a new inode also invalidates an accepted run.
+        let (status, queued) = call(&app, "POST", &target, Some(ask)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let fresh = Path::new(&source).with_extension("fresh");
+        std::fs::write(&fresh, &original).unwrap();
+        std::fs::File::open(&fresh)
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
+        std::fs::rename(fresh, &source).unwrap();
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let replaced = wait_for(pool, queued["id"].as_str().unwrap(), "failed").await;
+        assert!(!Path::new(replaced.queue_path.as_deref().unwrap()).exists());
+        let (_, view) = call(&app, "GET", &query, None).await;
+        let ask = json!({"flow":"convert-av1","confirmation":choice(view)});
+        let (status, started) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        assert_eq!(
+            call(&app, "POST", &target, Some(ask.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        previous = Some(ask);
+        let run = started["id"].as_str().unwrap();
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let staged = wait_for(pool, run, "waiting").await;
+        let folder = staged.run_folder.unwrap();
+        let path = staged.queue_path.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        // The worker can report the file without a linked controller run.
+        let cached = format!(
+            "{cache}/working/{}",
+            Path::new(&path).file_name().unwrap().to_str().unwrap()
+        );
+        fake.worker(Some((&cached, run)));
+        *fake.queue_rows.lock().unwrap() =
+            vec![json!({"_id":path}), json!({"_id":"/queue/other.mkv"})];
+        let worker = "/api/v1/processing/workers/tdarr";
+        let (status, own) = call(&app, "GET", worker, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(own["nodes"].to_string().contains(&cached));
+        assert!(own["queue"].to_string().contains(&path));
+        for url in [worker, "/api/v1/processing"] {
+            let (status, view) = call_as(&app, ("authorization", &token), "GET", url, None).await;
+            assert_eq!(status, StatusCode::OK, "{url}");
+            let shown = view.to_string();
+            assert!(shown.contains("other.mkv"), "{url}");
+            assert!(
+                !shown.contains(run) && !shown.contains("Visit.mkv"),
+                "{url}"
+            );
+        }
+        for (url, body) in [
+            (format!("{worker}/nodes/n1/workers/w1/cancel"), None),
+            (format!("{worker}/requeue"), Some(json!({"run":run}))),
+            (format!("{worker}/requeue"), Some(json!({"path":path}))),
+        ] {
+            assert_eq!(
+                call_as(&app, ("authorization", &token), "POST", &url, body)
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN,
+                "{url}"
+            );
+        }
+        fake.record(&path, "singularr-convert-av1-second", "Queued", Some(run));
+        let converted = format!("{cache}/working/changed.mp4");
+        fake.worker(Some((&converted, run)));
+        let report = call_as(&app, ("authorization", &token), "GET", worker, None)
+            .await
+            .1
+            .to_string();
+        assert!(
+            !report.contains(run) && !report.contains(&converted),
+            "changed worker path"
+        );
+        assert_eq!(
+            call_as(
+                &app,
+                ("authorization", &token),
+                "POST",
+                &format!("{worker}/nodes/n1/workers/w1/cancel"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        fake.worker(None);
+        fake.queue_rows.lock().unwrap().clear();
+        let doc: Value =
+            serde_json::from_slice(&std::fs::read(Path::new(&folder).join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(doc["output"]["to"], "manager");
+        assert!(doc["output"]["folder"].is_null());
+        let bytes = encode_av1_for_run(pool, run, &folder, &path, &source).await;
+        fake.record(
+            &path,
+            "singularr-convert-av1-second",
+            "Not required",
+            Some(run),
+        );
+        fake.worker(None);
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let placing = store::one(pool, run).await.unwrap().unwrap();
+        let act = placing
+            .act_id
+            .unwrap_or_else(|| panic!("{} {:?}", placing.state, placing.detail));
+        let pending = wait_act(pool, act, "sent").await;
+        assert_eq!(pending.integration, "placement");
+        assert_eq!(pending.action, action);
+        // Exhaust the receipt reads with an unavailable socket. The next
+        // controller pass must settle this same action without another send.
+        let socket = place.at("ipc/writer.sock");
+        let offline = place.at("ipc/offline.sock");
+        std::fs::rename(&socket, &offline).unwrap();
+        st.outbox()
+            .confirm(act, pending.attempts, outbox::READS)
+            .await
+            .unwrap();
+        wait_act(pool, act, "unknown").await;
+        // Recreate the interval between the first cancellation read and its
+        // lock. A receipt is outstanding while the action attaches.
+        let mut conn = pool.acquire().await.unwrap();
+        store::set_run_act(&mut conn, run, None).await.unwrap();
+        drop(conn);
+        let mut attach = pool.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *attach)
+            .await
+            .unwrap();
+        store::set_run_act(&mut attach, run, Some(act))
+            .await
+            .unwrap();
+        let finish = async {
+            blocked_by(pool, blocker).await;
+            attach.commit().await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(Box::pin(runs::cancel(&deps, &tdarr, run, ACTOR)), finish);
+        assert!(matches!(
+            answer,
+            Err(runs::RetryError::Refused(runs::Refused::NotNow(_)))
+        ));
+        assert_eq!(
+            store::one(pool, run).await.unwrap().unwrap().act_id,
+            Some(act)
+        );
+        std::fs::rename(offline, socket).unwrap();
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        assert_eq!(
+            outbox::act(pool, act).await.unwrap().unwrap().state,
+            "confirmed"
+        );
+        wait_act(pool, act, "confirmed").await;
+        wait_for(pool, run, "placed").await;
+        // The worker and the cached overview may still show the last job.
+        fake.worker(Some((&cached, run)));
+        for url in [worker, "/api/v1/processing"] {
+            let (status, view) = call_as(&app, ("authorization", &token), "GET", url, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                !view.to_string().contains(&cached),
+                "closed recording in {url}"
+            );
+        }
+        fake.worker(None);
+        let hb = store::papers(pool, run)
+            .await
+            .unwrap()
+            .unwrap()
+            .handback
+            .unwrap();
+        if action == "export-recording" {
+            assert_eq!(
+                std::fs::read(Path::new(&export).join("Visit.mkv")).unwrap(),
+                bytes
+            );
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            assert!(hb["retained"].is_null());
+        } else {
+            assert_eq!(std::fs::read(&source).unwrap(), bytes);
+            assert_eq!(hb["retained"]["bytes"], original.len() as u64);
+            let backup = Path::new(&library)
+                .join(".singularr-recovery")
+                .join(pending.request["writer"]["id"].as_str().unwrap())
+                .join("original");
+            assert_eq!(std::fs::read(&backup).unwrap(), original);
+            st.settings.remember(
+                singularr_platform::settings::INSTANCE,
+                singularr::processing::handback::KEEP_ORIGINALS,
+                json!(86_400),
+            );
+            sqlx::query(
+                "UPDATE processing_runs SET finished_at = now() - interval '2 days' WHERE id=$1",
+            )
+            .bind(run)
+            .execute(pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                singularr::processing::handback::release_retained(&deps)
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(std::fs::read(backup).unwrap(), original);
+        }
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM acts WHERE request->>'run'=$1 AND integration='placement'"
+            )
+            .bind(run)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(fake.arr.posts.lock().unwrap().is_empty());
+    }
+    acts.stop().await;
+    t.drop_db().await;
+}
+
 fn rule_body(name: &str, enabled: bool, when: &str, libraries: &[&str]) -> Value {
     json!({"name": name, "enabled": enabled, "when": when,
            "conditions": {"file": {"video_codec": ["H264"]}, "libraries": libraries},
@@ -2921,66 +3696,7 @@ async fn second_readback(series: bool) {
     assert_eq!(device(&path), selected);
     assert!(r.fake.arr.posts.lock().unwrap().is_empty());
     assert!(r.fake.other_arr.posts.lock().unwrap().is_empty());
-    let work = Path::new(&folder).join("work");
-    std::fs::create_dir_all(&work).unwrap();
-    let output = work.join("Film (2001).mkv");
-    let encoded = std::process::Command::new(FFMPEG)
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-y",
-            "-i",
-            &path,
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0",
-            "-c:v",
-            "libaom-av1",
-            "-crf",
-            "23",
-            "-b:v",
-            "0",
-            "-cpu-used",
-            "8",
-            "-threads",
-            "2",
-            "-c:a",
-            "libopus",
-        ])
-        .arg(&output)
-        .status()
-        .unwrap();
-    assert!(encoded.success());
-    let check = std::process::Command::new(FFPROBE)
-        .args(["-v", "error", "-show_streams", "-of", "json"])
-        .arg(&output)
-        .output()
-        .unwrap();
-    assert!(check.status.success());
-    let probe: Value = serde_json::from_slice(&check.stdout).unwrap();
-    let tracks = &probe["streams"];
-    assert_eq!(tracks[0]["codec_name"], "av1");
-    assert_eq!(tracks[0]["width"], 384);
-    assert_eq!(tracks[1]["codec_name"], "opus");
-    let bytes = std::fs::read(&output).unwrap();
-    assert_ne!(bytes, std::fs::read(&other).unwrap());
-    for step in store::steps_of(pool, id).await.unwrap() {
-        evidence(&folder, step.index as usize, &step.kind, true);
-    }
-    let streams:Vec<Value> = tracks.as_array().unwrap().iter().map(|s|json!({
-        "index":s["index"],"type":s["codec_type"],"codec":s["codec_name"],"width":s["width"],
-        "height":s["height"],"pix_fmt":s["pix_fmt"],"channels":s["channels"],"language":s["tags"]["language"]
-    })).collect();
-    std::fs::write(
-        Path::new(&folder).join("result.json"),
-        json!({"ok":true,"not_needed":false,"reason":null,
-        "output":{"path":output,"size":bytes.len(),"streams":streams},
-        "toolkit":"test","node":"Test node","ended":chrono::Utc::now()})
-        .to_string(),
-    )
-    .unwrap();
+    let bytes = encode_av1_for_run(pool, id, &folder, &path, &other).await;
     r.fake.record(
         &path,
         "singularr-convert-av1-second",

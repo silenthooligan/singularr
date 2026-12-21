@@ -808,12 +808,62 @@ fn flow_view(f: FlowSummary) -> FlowView {
     }
 }
 
-async fn page(state: &AppState) -> AppResult<ProcessingPage> {
+impl WorkerQueueView {
+    pub(super) fn hide_recordings(&mut self, private: &store::RecordingFiles, service: &str) {
+        let before = self.files.len();
+        self.files
+            .retain(|f| !private.private(service, Some(&f.path)));
+        self.total = (self.total - (before - self.files.len()) as i64).max(0);
+    }
+}
+
+async fn page(state: &AppState, caller: &Caller) -> AppResult<ProcessingPage> {
     let pool = &state.pool;
     let live = live(state).await;
     let reading = reading(state, &live);
-    let open = store::open(pool).await?;
-    let recent = store::recent_closed(pool, RECENT).await?;
+    let mut open = store::open(pool).await?;
+    let mut recent = store::recent_closed(pool, RECENT).await?;
+    let hide = matches!(caller, Caller::Key { .. });
+    let mut services = services(state, &live).await?;
+    let private = if hide {
+        let paths = services
+            .iter()
+            .filter_map(|s| s.queue.as_ref())
+            .flat_map(|q| q.files.iter().map(|f| f.path.as_str()))
+            .chain(live.workers.iter().filter_map(|w| w.worker.file.as_deref()))
+            .collect();
+        let snapshot = services
+            .iter()
+            .filter_map(|s| s.queue.as_ref().map(|q| q.read_at))
+            .chain(live.at)
+            .min();
+        let private = store::recording_files(pool, paths, snapshot).await?;
+        for service in &mut services {
+            if let Some(q) = &mut service.queue {
+                q.hide_recordings(&private, &service.id);
+            }
+        }
+        private
+    } else {
+        store::RecordingFiles::default()
+    };
+    let workers = live
+        .workers
+        .iter()
+        .filter(|w| {
+            !hide
+                || (!private.private_worker(&w.service, &w.worker, &live.files)
+                    && !run_of(w, &open, &live.files).is_some_and(|r| r.recording))
+        })
+        .map(|w| WorkerView {
+            worker: run_worker(w),
+            run: run_of(w, &open, &live.files).map(|r| r.id.clone()),
+        })
+        .collect();
+    if hide {
+        open.retain(|r| !r.recording);
+        recent.retain(|r| !r.recording);
+    }
     let stored = store::counts(pool).await?;
     let (integrations, modes, flows) = processing::flow_groups(&state.engines);
     let stats = store::flow_stats(pool, &integrations, &modes, &flows).await?;
@@ -826,15 +876,8 @@ async fn page(state: &AppState) -> AppResult<ProcessingPage> {
     let verifying = open.iter().filter(|r| r.state == VERIFYING).count() as i64;
     let stuck = open.iter().filter(|r| reading.is_stuck(r)).count() as i64;
     Ok(ProcessingPage {
-        services: services(state, &live).await?,
-        workers: live
-            .workers
-            .iter()
-            .map(|w| WorkerView {
-                worker: run_worker(w),
-                run: run_of(w, &open, &live.files).map(|r| r.id.clone()),
-            })
-            .collect(),
+        services,
+        workers,
         counts: CountsView {
             open: open.len() as i64,
             working,
@@ -896,7 +939,7 @@ pub(super) async fn title_ids(state: &AppState, id: &str) -> AppResult<Vec<i64>>
         .collect())
 }
 
-async fn list(state: &AppState, q: &RunsQuery) -> AppResult<RunList> {
+async fn list(state: &AppState, caller: &Caller, q: &RunsQuery) -> AppResult<RunList> {
     let limit = number(&q.limit, "limit", LIMIT_DEFAULT)?.clamp(1, LIMIT_MAX);
     let offset = number(&q.offset, "offset", 0)?.max(0);
     let service = word(&q.service);
@@ -909,6 +952,7 @@ async fn list(state: &AppState, q: &RunsQuery) -> AppResult<RunList> {
         })?),
     };
     let filter = RunFilter {
+        hide_recordings: matches!(caller, Caller::Key { .. }),
         flows: word(&q.flow).map(|f| flow_modes(&state.engines, service.as_deref(), &f)),
         integration: service,
         titles: match word(&q.title) {
@@ -957,6 +1001,9 @@ async fn list(state: &AppState, q: &RunsQuery) -> AppResult<RunList> {
 async fn one(state: &AppState, caller: &Caller, id: &str) -> AppResult<RunDetail> {
     let missing = || AppError::not_found(format!("There is no run `{id}`."));
     let run = store::one(&state.pool, id).await?.ok_or_else(missing)?;
+    if run.recording {
+        caller.owner_only("Reading a recording run")?;
+    }
     if run.trial {
         super::processing_runs::trial_access(caller)?;
     }
@@ -995,10 +1042,18 @@ async fn one(state: &AppState, caller: &Caller, id: &str) -> AppResult<RunDetail
 
 /// One report of a run's file, with its text: asked of the worker now, and only for a report
 /// it lists for that file.
-async fn report_text(state: &AppState, id: &str, report: &str) -> AppResult<ReportTextView> {
+async fn report_text(
+    state: &AppState,
+    caller: &Caller,
+    id: &str,
+    report: &str,
+) -> AppResult<ReportTextView> {
     let run = store::one(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
+    if run.recording {
+        caller.owner_only("Reading a recording report")?;
+    }
     if run.trial {
         return Err(AppError::not_found(
             "A trial uses its saved verification evidence.",
@@ -2123,7 +2178,7 @@ fn alert(
 
 /// The runs that need attention now: every stuck run, and the runs that failed or were
 /// refused in the last [`ALERT_DAYS`] days. None without a processing integration.
-pub(super) async fn alerts(state: &AppState) -> AppResult<Vec<RunAlert>> {
+pub(super) async fn alerts(state: &AppState, caller: &Caller) -> AppResult<Vec<RunAlert>> {
     if state.config.processors.is_empty() {
         return Ok(Vec::new());
     }
@@ -2155,11 +2210,13 @@ pub(super) async fn alerts(state: &AppState) -> AppResult<Vec<RunAlert>> {
         ALERT_MAX,
     )
     .await?;
+    let recordings = caller.owner_only("Recording alerts").is_ok();
     let listed: Vec<(&Run, bool)> = old
         .iter()
         .filter(|r| reading.is_stuck(r))
         .map(|r| (r, true))
         .chain(closed.iter().map(|r| (r, false)))
+        .filter(|(r, _)| recordings || !r.recording)
         .collect();
     let runs: Vec<&Run> = listed.iter().map(|(r, _)| *r).collect();
     let titles = Titles::of(state, &runs).await?;
@@ -2180,8 +2237,11 @@ pub(super) async fn alerts(state: &AppState) -> AppResult<Vec<RunAlert>> {
 /// answered from what is stored either way.
 #[utoipa::path(get, path = "/api/v1/processing", tag = "processing",
     responses((status = 200, body = ProcessingPage), (status = 401, body = ProblemDoc)))]
-async fn processing_page(State(state): State<AppState>) -> ApiResult<ProcessingPage> {
-    Ok(Json(page(&state).await?))
+async fn processing_page(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<ProcessingPage> {
+    Ok(Json(page(&state, &caller).await?))
 }
 
 /// The runs, newest first, filtered and paged. `total` counts every run that matches.
@@ -2189,15 +2249,16 @@ async fn processing_page(State(state): State<AppState>) -> ApiResult<ProcessingP
     responses((status = 200, body = RunList), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn processing_runs(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<RunsQuery>,
 ) -> ApiResult<RunList> {
-    Ok(Json(list(&state, &q).await?))
+    Ok(Json(list(&state, &caller, &q).await?))
 }
 
 /// One run, with the job exactly as its service gave it (`raw`).
 #[utoipa::path(get, path = "/api/v1/processing/runs/{id}", tag = "processing",
     params(("id" = String, Path, description = "The run's id: the integration id, a colon, and the service's id of the job")),
-    responses((status = 200, body = RunDetail), (status = 403, description = "Only the owner can review a trial", body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, body = RunDetail), (status = 403, description = "Only the owner can review a trial or recording", body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn processing_run(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -2213,13 +2274,14 @@ async fn processing_run(
         ("id" = String, Path, description = "The run's id"),
         ("report" = String, Path, description = "The report's id, as the run's `reports` lists it")
     ),
-    responses((status = 200, body = ReportTextView), (status = 404, body = ProblemDoc),
+    responses((status = 200, body = ReportTextView), (status=403,body=ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 502, description = "The worker did not answer", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn processing_report(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath((id, report)): ApiPath<(String, String)>,
 ) -> ApiResult<ReportTextView> {
-    Ok(Json(report_text(&state, &id, &report).await?))
+    Ok(Json(report_text(&state, &caller, &id, &report).await?))
 }
 
 /// What handing one file of a title to a service would do, flow by flow, before anything is

@@ -227,7 +227,10 @@ async fn video_facts(
     details.flows = super::processing_runs::recording_flows(
         &state,
         &input,
-        q.check_flow.as_deref().zip(path.to_str()),
+        q.check_flow
+            .as_deref()
+            .zip(path.to_str())
+            .map(|(key, path)| (key, path, id, &source)),
     )
     .await;
     if q.check_flow.is_some() {
@@ -321,6 +324,10 @@ pub fn router() -> Router<AppState> {
         .route("/home-movies/scan", post(home_movies_scan))
         .route("/home-movies/{id}", get(home_movie).patch(home_movie_patch))
         .route("/home-movies/{id}/facts", get(video_facts))
+        .route(
+            "/home-movies/{id}/process",
+            post(super::processing_runs::recording::process_recording),
+        )
         .route("/summary", get(summary))
 }
 
@@ -329,6 +336,7 @@ pub fn router() -> Router<AppState> {
     paths(
         request_intents, request_one, music_artists, music_albums, music_cover, music_scan,
         home_movies_list, home_movies_inbox, home_movie, video_facts,
+        super::processing_runs::recording::process_recording,
         home_movie_patch, home_movies_scan, summary
     ),
     tags(
@@ -364,6 +372,7 @@ mod tests {
             ("/api/v1/home-movies/inbox", "get"),
             ("/api/v1/home-movies/{id}", "get"),
             ("/api/v1/home-movies/{id}/facts", "get"),
+            ("/api/v1/home-movies/{id}/process", "post"),
             ("/api/v1/home-movies/{id}", "patch"),
             ("/api/v1/home-movies/scan", "post"),
             ("/api/v1/summary", "get"),

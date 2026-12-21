@@ -976,7 +976,11 @@ impl Deliver for ControllerActs {
     }
 
     fn held(&self, act: &Act) -> Option<Held> {
-        if !self.engines.access.allows(&act.integration, &act.action) {
+        // Recording actions refresh the saved grant under lock at dispatch.
+        if (act.subject_type.as_deref() != Some("recording_run")
+            || act.request["recording"] != true)
+            && !self.engines.access.allows(&act.integration, &act.action)
+        {
             return Some(Held::new("Read-only", ACCESS));
         }
         (!self.sync).then(|| Held::new(SYNC_IS_OFF, NO_SYNC))
@@ -1024,6 +1028,37 @@ impl Deliver for ControllerActs {
             WorkerAct::FlowWrite { insert: true, .. }
                 | WorkerAct::LibraryWrite { insert: true, .. }
         );
+        if act.request["recording"] == true {
+            let Ok(mut tx) = self.pool.begin().await else {
+                return no("Access unavailable", ACCESS);
+            };
+            if act.action == ENQUEUE || act.request["then"] == "enqueue" {
+                let Some(id) = text(act, "run") else {
+                    return no("Missing run", REFUSED);
+                };
+                if !matches!(store::run_for_update(&mut tx,id).await,Ok(Some(r))
+                    if r.recording && r.state==super::model::STAGED && r.act_id==Some(act.id)
+                        && r.cancel_asked_at.is_none() && r.queue_path.as_deref()==text(act,"path"))
+                {
+                    return no("Recording no longer waiting", REFUSED);
+                }
+            }
+            let access = &self.engines.access;
+            if access
+                .refresh_locked(&mut tx, &act.integration)
+                .await
+                .is_err()
+                || !access.allows(&act.integration, &act.action)
+            {
+                return no("Read-only", ACCESS);
+            }
+            let result = self.call(processor, &call).await;
+            drop(tx);
+            return match result {
+                Err(stop) => stop,
+                Ok(()) => Delivered::Answered(json!({"sent":true,"insert":insert})),
+            };
+        }
         if let Err(stop) = self.call(processor, &call).await {
             return stop;
         }

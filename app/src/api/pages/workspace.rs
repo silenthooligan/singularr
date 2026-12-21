@@ -148,8 +148,8 @@ pub fn profiles(policy: &Policy, config: &Config) -> Vec<Profile> {
 
 /// The processing runs that need attention, as items of the list: runs that are stuck (`warn`)
 /// and runs that failed or were refused in the last days (`bad`).
-pub async fn run_attention(state: &AppState) -> AppResult<Vec<Attention>> {
-    Ok(crate::api::processing::alerts(state)
+pub async fn run_attention(state: &AppState, caller: &Caller) -> AppResult<Vec<Attention>> {
+    Ok(crate::api::processing::alerts(state, caller)
         .await?
         .into_iter()
         .map(|r| Attention {
@@ -169,9 +169,9 @@ pub async fn run_attention(state: &AppState) -> AppResult<Vec<Attention>> {
 /// What else needs the owner's look: the processing runs of [`run_attention`], the acts of
 /// [`crate::api::acts::attention`], the flows of [`crate::api::processing_flows::attention`]
 /// and the request site's removals on hold ([`crate::api::portal_viewers::attention`]).
-pub async fn more_attention(state: &AppState) -> AppResult<Vec<Attention>> {
-    let mut out = run_attention(state).await?;
-    out.extend(crate::api::acts::attention(state).await?);
+pub async fn more_attention(state: &AppState, caller: &Caller) -> AppResult<Vec<Attention>> {
+    let mut out = run_attention(state, caller).await?;
+    out.extend(crate::api::acts::attention(state, caller).await?);
     out.extend(crate::api::processing_flows::attention(state).await?);
     out.extend(crate::api::portal_viewers::attention(state).await?);
     Ok(out)
@@ -282,7 +282,7 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
         &queue,
         &integrations,
         &down_since(state).await?,
-        more_attention(state).await?,
+        more_attention(state, caller).await?,
     );
     // Names and addresses are settings: the value in force may come from the environment, the
     // instance file, or what was saved in the interface.

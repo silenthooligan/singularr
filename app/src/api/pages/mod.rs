@@ -338,7 +338,7 @@ async fn calendar_route(
 #[utoipa::path(get, path = "/api/v1/home", tag = "pages",
     responses((status = 200, body = Home), (status = 401, body = ProblemDoc)))]
 async fn home_route(State(state): State<AppState>, caller: Caller) -> ApiResult<Home> {
-    let mut home = home::home(&state).await?;
+    let mut home = home::home(&state, &caller).await?;
     if !caller.allows(Need::read(Area::Stats)) {
         for playing in &mut home.now_playing {
             playing.user = None;

@@ -55,6 +55,7 @@ fn is_arr(kind: &str) -> bool {
 /// Every engine this run talks to.
 pub struct EngineSet {
     pub placement_socket: Option<std::path::PathBuf>,
+    pub(crate) recording_mounts: crate::homemovies::facts::Mounts,
     pub arrs: Vec<Arc<dyn LibraryEngine>>,
     /// Every download client that is configured, torrents and usenet alike.
     pub download_clients: Vec<Arc<dyn DownloadClient>>,
@@ -410,6 +411,7 @@ impl EngineSet {
             .with_processors(processors);
         // The reserved id can also belong to a configured integration. Only
         // the actual worker may keep its permissions or receive placements.
+        set.recording_mounts = config.into();
         set.placement_socket = super::access::placement(config)
             .and(config.placement_socket.as_ref())
             .map(std::path::PathBuf::from);
@@ -448,6 +450,7 @@ impl EngineSet {
             searches: Searches::default(),
             geoip: GeoIp::default(),
             placement_socket: None,
+            recording_mounts: Default::default(),
         }
     }
 

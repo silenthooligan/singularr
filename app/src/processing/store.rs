@@ -20,7 +20,8 @@ const SELECT: &str = "SELECT r.id, r.integration, r.job_id, r.flow, r.trigger_te
         r.first_seen_at, r.last_seen_at, r.controller, r.trial, r.flow_key, r.flow_name, r.flow_version, r.class,
         r.run_folder, r.root, r.library, r.requested_by, r.handed_at, r.seen_in_tdarr_at,
         r.failed_step, r.failure, r.act_id, r.cancel_asked_at, r.folder_removed_at,
-        r.record_removed_at, r.record_first
+        r.record_removed_at, r.record_first,
+        r.plan #> '{frame,recording}' IS NOT NULL AS recording
      FROM processing_runs r";
 
 fn open_states() -> Vec<String> {
@@ -149,6 +150,9 @@ fn like(word: &str) -> String {
 
 fn filters(qb: &mut QueryBuilder<Postgres>, f: &RunFilter, moment: &Moment) {
     qb.push(" WHERE true");
+    if f.hide_recordings {
+        qb.push(" AND r.plan #> '{frame,recording}' IS NULL");
+    }
     match &f.state {
         None => {}
         Some(StateFilter::Open) => {
@@ -253,6 +257,90 @@ pub async fn list(
         .push_bind(offset);
     let rows = list.build_query_as::<Run>().fetch_all(pool).await?;
     Ok((rows, total))
+}
+
+/// Keep the worker's projections of the queue private too. A worker can
+/// report a path before a pass has linked it to a run or after it closes.
+#[derive(Default)]
+pub struct RecordingFiles {
+    paths: std::collections::HashSet<String>,
+    // Tdarr can give the working copy in its cache. Its basename is
+    // sufficient to hide a possible match, never to authorize a change.
+    recent: std::collections::HashMap<String, Vec<String>>,
+}
+impl RecordingFiles {
+    pub fn private(&self, service: &str, path: Option<&str>) -> bool {
+        let recent = self.recent.get(service);
+        match path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) if std::path::Path::new(p).is_absolute() => {
+                self.paths.contains(p)
+                    || recent.is_some_and(|paths| {
+                        paths
+                            .iter()
+                            .any(|q| super::model::file_name(q) == super::model::file_name(p))
+                    })
+            }
+            _ => recent.is_some(),
+        }
+    }
+
+    /// A cache path and container can both change. Unless the worker's
+    /// records distinguish these jobs, the key cannot see a busy worker.
+    pub fn private_worker(
+        &self,
+        service: &str,
+        worker: &crate::engines::ProcessorWorker,
+        files: &[super::model::LiveFile],
+    ) -> bool {
+        if self.private(service, worker.file.as_deref()) {
+            return true;
+        }
+        self.recent.get(service).is_some_and(|paths| {
+            paths.iter().any(|q| {
+                let known = files
+                    .iter()
+                    .find(|f| f.service == service && f.path == *q)
+                    .and_then(|f| f.file.as_ref())
+                    .and_then(|f| f.footprint.as_deref());
+                !matches!((known,worker.footprint.as_deref()),(Some(a),Some(b)) if a!=b)
+            })
+        })
+    }
+    pub fn recent(&self, service: &str) -> &[String] {
+        self.recent
+            .get(service)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+pub async fn recording_files(
+    pool: &PgPool,
+    paths: Vec<&str>,
+    snapshot: Option<DateTime<Utc>>,
+) -> Result<RecordingFiles, sqlx::Error> {
+    let mut files = RecordingFiles::default();
+    // Include every run that could be in the oldest supplied snapshot.
+    // Allow a minute for a final delayed worker report and clock skew.
+    for (service,path,recent) in sqlx::query_as::<_,(String,String,bool)>(
+        "SELECT integration,queue_path,recent FROM (
+           SELECT integration,queue_path,state=ANY($1) OR finished_at IS NULL OR
+              finished_at >= LEAST(now(),$3::timestamptz) - interval '1 minute' AS recent
+           FROM processing_runs WHERE queue_path IS NOT NULL AND plan #> '{frame,recording}' IS NOT NULL
+         ) recordings WHERE recent OR queue_path=ANY($2)",
+    )
+    .bind(open_states())
+    .bind(paths.into_iter().map(str::trim).collect::<Vec<_>>())
+    .bind(snapshot)
+    .fetch_all(pool)
+    .await?
+    {
+        if recent{
+            files.recent.entry(service).or_default().push(path.clone());
+        }
+        files.paths.insert(path);
+    }
+    Ok(files)
 }
 
 /// Every open run, oldest first.

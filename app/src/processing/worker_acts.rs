@@ -287,6 +287,36 @@ pub fn job_of(w: &ProcessorWorker) -> Option<String> {
         .or_else(|| w.footprint.clone())
 }
 
+/// A worker may be on a cache file with a new name. Only distinct
+/// footprints allow a direct cancellation when a recording could be busy.
+pub async fn private_cancel(
+    pool: &sqlx::PgPool,
+    processor: &dyn Processor,
+    on: &ProcessorWorker,
+) -> bool {
+    let id = processor.id();
+    let path = on.file.as_deref();
+    let Ok(files) = super::store::recording_files(pool, path.into_iter().collect(), None).await
+    else {
+        return true;
+    };
+    if files.private(id, path) {
+        return true;
+    }
+    for q in files.recent(id) {
+        let Some(footprint) = on.footprint.as_deref() else {
+            return true;
+        };
+        let Ok(crate::engines::FileAnswer::Known(record)) = processor.file(q).await else {
+            return true;
+        };
+        if record.footprint.as_deref().is_none_or(|f| f == footprint) {
+            return true;
+        }
+    }
+    false
+}
+
 fn text<'a>(act: &'a Act, key: &str) -> Option<&'a str> {
     act.request.get(key).and_then(Value::as_str)
 }
@@ -427,14 +457,19 @@ pub fn steps_of(act: &Act) -> i64 {
 
 /// The worker's changes: the delivery of its seven actions.
 pub struct WorkerActs {
+    pool: sqlx::PgPool,
     engines: Arc<EngineSet>,
     /// The integrations' sync runs (`SINGULARR_SYNC_ENABLED`). Off, no change goes out.
     sync: bool,
 }
 
 impl WorkerActs {
-    pub fn new(engines: Arc<EngineSet>, sync: bool) -> WorkerActs {
-        WorkerActs { engines, sync }
+    pub fn new(pool: &sqlx::PgPool, engines: Arc<EngineSet>, sync: bool) -> WorkerActs {
+        WorkerActs {
+            pool: pool.clone(),
+            engines,
+            sync,
+        }
     }
 
     fn worker(&self, act: &Act) -> Option<&Arc<dyn Processor>> {
@@ -445,8 +480,8 @@ impl WorkerActs {
 }
 
 /// This outbox with the worker's changes. `sync` says whether the integrations' sync runs.
-pub fn with(outbox: Outbox, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
-    let delivery: Arc<dyn Deliver> = Arc::new(WorkerActs::new(engines.clone(), sync));
+pub fn with(outbox: Outbox, pool: &sqlx::PgPool, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
+    let delivery: Arc<dyn Deliver> = Arc::new(WorkerActs::new(pool, engines.clone(), sync));
     ACTIONS.iter().fold(outbox, |outbox, action| {
         outbox.deliver(KIND, action, delivery.clone())
     })
@@ -459,7 +494,11 @@ impl Deliver for WorkerActs {
     }
 
     fn held(&self, act: &Act) -> Option<Held> {
-        if !self.engines.access.allows(&act.integration, &act.action) {
+        // Recording actions refresh the saved grant under lock at dispatch.
+        if (act.subject_type.as_deref() != Some("recording_run")
+            || act.request["recording"] != true)
+            && !self.engines.access.allows(&act.integration, &act.action)
+        {
             return Some(Held::new("Read-only", ACCESS));
         }
         (!self.sync).then(|| Held::new(SYNC_IS_OFF, NO_SYNC))
@@ -486,7 +525,13 @@ impl Deliver for WorkerActs {
             };
         }
         // A cancel goes out only while the worker is on the job the route saw.
-        if act.action == CANCEL {
+        let recording = act.subject_type.as_deref() == Some("recording_run");
+        let denied = || Delivered::No {
+            error: "Read-only".into(),
+            class: ACCESS.into(),
+            result: None,
+        };
+        let expected = if act.action == CANCEL {
             let busy = match processor.workers().await {
                 Ok(busy) => busy,
                 Err(e) => {
@@ -497,20 +542,40 @@ impl Deliver for WorkerActs {
                     };
                 }
             };
-            let still = busy.iter().any(|w| {
+            let Some(current) = busy.iter().find(|w| {
                 w.id.as_deref() == text(act, "worker")
                     && w.node_id.as_deref() == text(act, "node")
                     && match text(act, "job") {
                         Some(job) => job_of(w).as_deref() == Some(job),
                         None => w.file.as_deref() == text(act, "path"),
                     }
-            });
-            if !still {
+            }) else {
                 return Delivered::No {
                     error: "Worker moved on".to_string(),
                     class: MOVED_ON.to_string(),
                     result: None,
                 };
+            };
+            if !recording && private_cancel(&self.pool, processor.as_ref(), current).await {
+                return denied();
+            }
+            Some((
+                job_of(current),
+                current.footprint.clone(),
+                current.file.clone(),
+            ))
+        } else {
+            None
+        };
+        if !recording && act.action == REQUEUE {
+            let path = text(act, "path");
+            let Ok(private) =
+                super::store::recording_files(&self.pool, path.into_iter().collect(), None).await
+            else {
+                return denied();
+            };
+            if private.private(&act.integration, path) {
+                return denied();
             }
         }
         let calls = match calls_of(processor, act).await {
@@ -541,6 +606,42 @@ impl Deliver for WorkerActs {
             class: class.to_string(),
             result: (done > 0 || start.is_some()).then(|| took(done)),
         };
+        let _grant = if recording {
+            let Ok(mut tx) = self.pool.begin().await else {
+                return denied();
+            };
+            let access = &self.engines.access;
+            if access
+                .refresh_locked(&mut tx, &act.integration)
+                .await
+                .is_err()
+                || !access.allows(&act.integration, &act.action)
+            {
+                return denied();
+            }
+            Some(tx)
+        } else {
+            None
+        };
+        // Tdarr takes only node and worker IDs. A private file lookup or
+        // grant lock can wait long enough for the worker to take a new job.
+        if let Some((job, footprint, file)) = expected {
+            let busy = match processor.workers().await {
+                Ok(workers) => workers,
+                Err(e) => return no(&e.to_string(), UNREACHABLE, 0),
+            };
+            if (job.is_none() && file.is_none())
+                || !busy.iter().any(|w| {
+                    w.id.as_deref() == text(act, "worker")
+                        && w.node_id.as_deref() == text(act, "node")
+                        && job_of(w) == job
+                        && w.footprint == footprint
+                        && w.file == file
+                })
+            {
+                return no("Worker moved on", MOVED_ON, 0);
+            }
+        }
         for call in &calls {
             match processor.act(call).await {
                 Ok(Acted::Done) => done += 1,
@@ -721,10 +822,18 @@ impl Deliver for WorkerActs {
                 }
             }
         }
+        let (subject, id) = if act.subject_type.as_deref() == Some("recording_run") {
+            (
+                "recording_run",
+                act.subject_id.as_deref().unwrap_or_default(),
+            )
+        } else {
+            ("engine", act.integration.as_str())
+        };
         tx.append_one(event(
             "processing_worker_changed",
-            "engine",
-            &act.integration,
+            subject,
+            id,
             &act.actor,
             body,
         ))

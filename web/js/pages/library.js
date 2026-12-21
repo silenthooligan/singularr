@@ -55,7 +55,7 @@
     if (!flows.length) return html`<p class="muted mt-3">No matching flows</p>`;
     const output = flow => {
       if (flow.output === 'manager') return 'No manager for this recording';
-      if (flow.output === 'in_place') return 'Replace in place and recycle original';
+      if (flow.output === 'in_place') return 'Replace in place and keep original for recovery';
       if (flow.output === 'folder') return flow.recycles ? 'Move to folder and recycle original' : 'Copy to folder';
       return flow.output === 'check_only' ? 'Check only' : 'Unknown destination';
     };
@@ -72,7 +72,7 @@
         ${flows.map(flow => html`<div class="mq-list-row">
           <div><b>${flow.name}</b><small>${output(flow)}</small>
             ${flow.outcome === 'match' && ['folder', 'in_place'].includes(flow.output) && flow.key ? html`
-              <div class="lv-destination"><button type="button" class="mq-btn mq-btn--sm" data-placement="${flow.key}" data-output="${flow.output}" data-version="${flow.version ?? ''}" data-recycles="${!!flow.recycles}">Check destination</button><small role="status"></small></div>` : ''}
+              <div class="lv-destination"><button type="button" class="mq-btn mq-btn--sm" data-placement="${flow.key}" data-output="${flow.output}" data-version="${flow.version ?? ''}" data-recycles="${String(!!flow.recycles)}">Check destination</button><small role="status"></small></div>` : ''}
           </div>
           <span class="muted">${verdict(flow)}</span>
         </div>`)}
@@ -116,7 +116,61 @@
       onClose: () => { controller.abort(); if (MQ.hash.get('rec') === r.id) MQ.hash.set({ rec: null }); MQ.table.unmark(); },
     });
     const read = $('[data-read-details]', d.el);
+    let starting = false;
+    let revision = null;
+    const offerRun = (button, status, match) => {
+      const replace = match.output === 'in_place';
+      if (match.placement !== 'paths_checked') return;
+      if (!replace && (match.output !== 'folder' || match.recycles !== false)) {
+        status.textContent = 'Paths checked. Folder moves are preview only.';
+        return;
+      }
+      if (!match.confirmation) {
+        status.textContent = 'Paths checked. Run unavailable. Review the flow and worker permissions.';
+        return;
+      }
+      status.textContent = 'Paths checked';
+      const verb = replace ? 'Replace recording' : 'Export copy';
+      const start = MQ.el(html`<button type="button" class="mq-btn mq-btn--sm mq-btn--primary" data-start-recording>${verb}</button>`);
+      status.after(start);
+      const current = () => start.isConnected && !controller.signal.aborted
+        && MQ.hash.get('rec') === r.id && MQ.caller?.kind === 'owner' && !starting;
+      start.addEventListener('click', () => {
+        if (!current()) return;
+        const confirm = MQ.dialog({
+          title: verb + '?',
+          body: html`${MQ.kv([['Recording', r.title], ['File', r.file], ['Flow', match.name]])}
+            <p>${replace ? 'The original stays in recovery.' : 'The original stays in its folder.'}</p>`,
+          foot: html`<button type="button" class="mq-btn" data-close autofocus>Cancel</button>
+            <button type="button" class="mq-btn mq-btn--primary" data-confirm-recording>${verb}</button>`,
+          onClose: () => controller.signal.removeEventListener('abort', confirm.close),
+        });
+        controller.signal.addEventListener('abort', confirm.close);
+        $('[data-confirm-recording]', confirm.el).addEventListener('click', async () => {
+          if (!confirm.el.isConnected) return;
+          confirm.close();
+          if (!current()) return;
+          starting = true;
+          button.focus();
+          for (const other of d.el.querySelectorAll('[data-start-recording]')) other.remove();
+          status.textContent = 'Checking recording…';
+          const result = await MQ.send('POST', '/home-movies/' + encodeURIComponent(r.tape) + '/process',
+            { flow: match.key, confirmation: match.confirmation }, controller.signal);
+          starting = false;
+          if (controller.signal.aborted || !button.isConnected || MQ.hash.get('rec') !== r.id) return;
+          if (result.ok && result.data?.id) {
+            status.textContent = 'Queued';
+            status.append(' ', MQ.el(html`<a class="mq-btn mq-btn--sm mq-btn--ghost" href="${MQ.to('activity', null, { tab: 'processing' })}">View runs</a>`));
+          } else {
+            status.textContent = [400, 403, 404].includes(result.status)
+              ? 'Recording unavailable or changed. Check the destination again.'
+              : 'Run unconfirmed. Check Activity before retrying.';
+          }
+        }, { once: true });
+      });
+    };
     const clearDetails = code => {
+      revision = null;
       $('[data-recording-flows]', d.el).replaceChildren();
       $('[data-recording-details]', d.el).innerHTML = String(details(r));
       $('[data-read-status]', d.el).textContent = code === 404 ? 'Recording changed or unavailable. Scan the library again.'
@@ -124,7 +178,8 @@
     };
     $('[data-recording-flows]', d.el)?.addEventListener('click', async event => {
       const button = event.target.closest('[data-placement]');
-      if (!button || button.hasAttribute('aria-disabled')) return;
+      if (starting || !button || button.hasAttribute('aria-disabled')) return;
+      button.parentElement.querySelector('[data-start-recording]')?.remove();
       button.setAttribute('aria-disabled', 'true');
       const key = button.dataset.placement;
       const status = button.nextElementSibling;
@@ -141,6 +196,12 @@
         } else {
           status.textContent = 'Could not check the destination. Try again.';
         }
+        return;
+      }
+      if (!revision || revision !== result.data?.revision || result.data?.file !== r.file) {
+        clearDetails(404);
+        $('[data-read-status]', d.el).textContent = 'Recording changed. Reload the library and review the file.';
+        read?.focus();
         return;
       }
       const flows = result.data?.flows;
@@ -161,12 +222,14 @@
         not_recorded: 'Save the flow first.',
         flow_changed: 'The flow changed. Read media details again.',
         flow_refused: 'The worker cannot use this flow.',
+        naming_unsupported: 'Use a flow without a naming template.',
         destination_conflict: 'Choose a separate output folder.',
         paths_unavailable: 'Check the library mounts, queue and destination folder.',
       })[match.placement] || 'Could not check this flow. Try again.';
+      if (!starting) offerRun(button, status, match);
     });
     read?.addEventListener('click', async () => {
-      if (read.hasAttribute('aria-disabled')) return;
+      if (starting || read.hasAttribute('aria-disabled')) return;
       read.setAttribute('aria-disabled', 'true');
       const status = $('[data-read-status]', d.el);
       const preview = $('[data-recording-flows]', d.el);
@@ -176,6 +239,12 @@
       if (controller.signal.aborted || !read.isConnected || MQ.hash.get('rec') !== r.id) return;
       read.removeAttribute('aria-disabled');
       if (result.ok && result.data) {
+        if (!result.data.revision || result.data.file !== r.file) {
+          clearDetails(404);
+          status.textContent = 'Recording changed. Reload the library and review the file.';
+          return;
+        }
+        revision = result.data.revision;
         $('[data-recording-details]', d.el).innerHTML = String(details(r, result.data));
         preview.innerHTML = String(flowPreview(result.data.flows));
         status.textContent = 'Media details updated.';
