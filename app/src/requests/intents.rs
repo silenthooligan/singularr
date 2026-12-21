@@ -3,9 +3,9 @@
 //! The face only inserts an intent. This process picks it up (woken by `NOTIFY
 //! request_intents`, and by a poll every 15 seconds in case a notice was missed), applies the
 //! request rules (the season gate, the owner exemption by Seerr user id) and records what it
-//! would send to Seerr, on the requester's behalf (Seerr's `userId`). R1 is shadow: the
-//! intent's state becomes `shadow` with the outcome, and nothing reaches Seerr. HD only: what
-//! would be sent always says `is4k: false`.
+//! would send to Seerr on the requester's behalf. The scheduled job may attach
+//! a delivery to the recorded outcome for an authorized HD movie or whole
+//! seasons. Explicit previews and existing recorded outcomes stay previews.
 //!
 //! The portal's login cannot hold the worker: each intent is handled in a transaction whose lock
 //! waits are bounded ([`VIEWER_WAIT`]), so a portal transaction that holds a viewer stalls only
@@ -265,7 +265,12 @@ async fn process_prepared(
     // Another row could have committed since the page read. Leave
     // both fresh for the next pass instead of consuming an earlier
     // request without preparing it or giving a later one its slot.
-    if single && pending.len() > 1 {
+    // An immediate owner decision has no delivery preparation for earlier
+    // Connected seasons. Leave those rows to the scheduled worker in order.
+    let earlier_connected = pending
+        .iter()
+        .any(|r| r.id != intent.id && r.seerr_user_id.is_some() && r.episode_number.is_none());
+    if (single && pending.len() > 1) || earlier_connected {
         return Ok(0);
     }
     let stored = if prepared.is_none()
@@ -309,12 +314,8 @@ async fn process_prepared(
         if auto {
             outcome["auto_approve"] = Value::Bool(true);
         }
-        if record_outcome(&mut tx, &queued, outcome).await? {
-            if let Some(ready) = prepared
-                && queued.id == intent.id
-            {
-                ready.enqueue(&mut tx, journal).await?;
-            }
+        let ready = prepared.filter(|_| queued.id == intent.id);
+        if record_outcome(&mut tx, &queued, outcome, ready, journal).await? {
             handled += 1;
             if auto {
                 sqlx::query("SELECT pg_notify($1, $2)")
@@ -333,8 +334,14 @@ async fn record_outcome(
     tx: &mut JournalTx,
     intent: &RequestIntent,
     outcome: Value,
+    ready: Option<&super::connected::Prepared<'_>>,
+    journal: &Journal,
 ) -> Result<bool, sqlx::Error> {
     if store::finish_intent(tx.conn(), intent.id, "shadow", &outcome).await? {
+        let queued = match ready {
+            Some(ready) => ready.enqueue(tx, journal).await?,
+            None => false,
+        };
         tx.append_one(event(
             "request_intent_shadowed",
             "request_intent",
@@ -352,6 +359,7 @@ async fn record_outcome(
                 "gate": outcome["gate"]["result"],
                 "would_send": outcome["would_send"],
                 "hold": outcome["hold"],
+                "queued": queued,
             }),
         ))
         .await?;
@@ -366,10 +374,10 @@ pub const JOB: &str = "singularr:intents";
 /// The kind of the intents' job: its handler.
 pub const KIND: &str = "requests.intents";
 
-/// `requests.intents`: the new intents, handled ([`process_new`]). It runs every 15 s. A notice
+/// The intake job checks fresh requests every 15 seconds. A notice
 /// from the portal asks for a run at once ([`spawn_trigger`]).
 pub struct IntentsJob {
-    pub pool: PgPool,
+    pub delivery: super::connected::Delivery,
     pub journal: Journal,
     pub rules: Rules,
 }
@@ -381,13 +389,10 @@ impl crate::core::runtime::Handler for IntentsJob {
         cx: crate::core::runtime::Cx,
     ) -> Result<crate::core::runtime::Done, crate::core::runtime::Failed> {
         let journal = self.journal.fenced(std::sync::Arc::new(cx.lease));
-        match process(&self.pool, &journal, &self.rules).await {
+        match self.delivery.process(&journal, &self.rules).await {
             Ok(handled) => {
                 if handled.recorded > 0 {
-                    tracing::info!(
-                        intents = handled.recorded,
-                        "request intents recorded in shadow"
-                    );
+                    tracing::info!(intents = handled.recorded, "request intents recorded");
                 }
                 Ok(crate::core::runtime::Done::from(handled.line()))
             }

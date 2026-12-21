@@ -521,8 +521,8 @@ pub fn search(
     page(shell, "Search", &main)
 }
 
-/// The plain statement on every request: this is a test run.
-pub const REQUEST_GUIDANCE: &str = r#"<p class="rq-note">Single episodes go to the owner for review. Movie and season requests are recorded for reference.</p>"#;
+/// Explain when the viewer's selection may go to the request service.
+pub const REQUEST_GUIDANCE: &str = r#"<p class="rq-note">Single episodes go to the owner for review. If the owner enables delivery, movie and season requests can go to the request service in your name.</p>"#;
 
 /// One season on a show's page, with its state.
 pub struct SeasonRow<'a> {

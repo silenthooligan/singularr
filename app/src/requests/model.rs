@@ -258,7 +258,7 @@ pub struct DiscoverResponse {
 // Singularr Requests (the public face) -----------------------------------------------------------
 
 /// A request asked for on Singularr Requests: an intent, and what the full process made of it.
-/// In R1 (shadow) nothing is sent: `outcome.would_send` is what would go to Seerr.
+/// A recorded preview alone does not establish delivery. See `outcome.connected` for a handoff.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema, sqlx::FromRow))]
 pub struct RequestIntent {
@@ -290,7 +290,7 @@ pub struct RequestIntent {
     pub state: String,
     pub processed_at: Option<DateTime<Utc>>,
     /// The season gate's outcome (`gate`), what would be sent (`would_send`, absent when the
-    /// gate declines everything) and `sent`, false in R1; `auto_approve` when its viewer was set to
+    /// gate declines everything) and `sent`, true only after confirmation. `auto_approve` when its viewer was set to
     /// automatic approval as it was read (a Native request, approved by the fulfillment).
     #[cfg_attr(feature = "ssr", schema(value_type = Option<Object>))]
     pub outcome: Option<serde_json::Value>,

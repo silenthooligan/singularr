@@ -276,6 +276,45 @@ impl AccessBook {
         self.of(id).allows(action)
     }
 
+    /// Refresh one explicitly named action before a worker sends on another
+    /// replica's behalf. Ignore legacy blanket rows and retain fixed policy.
+    /// The dispatch guard still checks the original grant under its own lock.
+    pub async fn refresh_named(
+        &self,
+        pool: &PgPool,
+        id: &str,
+        action: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let Some(entry) = self.entry(id) else {
+            return Ok(false);
+        };
+        if !requires_named_grant(action) || !entry.actions.iter().any(|a| a.id == action) {
+            return Ok(false);
+        }
+        if entry.fixed.is_some() {
+            return Ok(self.allows(id, action));
+        }
+        let mut tx = pool.begin().await?;
+        store::lock_access(&mut tx, id, false).await?;
+        let permission = store::integration_access(&mut tx, id)
+            .await?
+            .into_iter()
+            .find(|(name, _)| name == action)
+            .and_then(|(_, value)| Access::parse(&value));
+        {
+            let mut saved = self.saved.write().unwrap_or_else(PoisonError::into_inner);
+            let mine = saved.entry(id.to_string()).or_default();
+            if let Some(access) = permission {
+                mine.insert(action.to_owned(), access);
+            } else {
+                mine.remove(action);
+            }
+            entry.switch.set_actions(entry.acting(mine));
+        }
+        tx.commit().await?;
+        Ok(permission == Some(Access::Act))
+    }
+
     /// The integrations Singularr may act on, as (id, name), in the configuration's order.
     pub fn acting(&self) -> Vec<(String, String)> {
         self.entries

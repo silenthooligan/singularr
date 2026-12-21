@@ -270,11 +270,31 @@ impl TestDb {
     }
 }
 
+// Test roles are cluster-wide. Parallel tests can observe the same clock
+// tick in one process, so use a counter for each process and a random suffix
+// to separate independent test binaries. Keep names short for PostgreSQL.
 fn uuid_like() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{:x}", nanos ^ ((std::process::id() as u128) << 64))
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static RUN: OnceLock<u64> = OnceLock::new();
+    let run = RUN.get_or_init(|| uuid::Uuid::new_v4().as_u64_pair().1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{n:04x}{run:016x}")
+}
+
+#[test]
+fn disposable_names_are_distinct_across_parallel_workers() {
+    let mut names = std::collections::HashSet::new();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| (0..1024).map(|_| uuid_like()).collect::<Vec<_>>()))
+            .collect();
+        for worker in workers {
+            for name in worker.join().unwrap() {
+                assert!(names.insert(name));
+            }
+        }
+    });
+    assert_eq!(names.len(), 8192);
 }

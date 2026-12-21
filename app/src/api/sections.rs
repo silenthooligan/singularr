@@ -35,8 +35,8 @@ type ApiResult<T> = Result<Json<T>, AppError>;
 // `GET /api/v1/requests` is the Requests page's list, in `api::pages`.
 
 /// The requests asked for on Singularr Requests (intents), newest first, each with what the full
-/// process made of it. R1 is shadow: `outcome.would_send` is what would go to Seerr, and
-/// nothing did.
+/// process made of it. The preview in `outcome.would_send` is distinct from delivery.
+/// `outcome.connected` tracks an authorized handoff and `sent` requires confirmation.
 #[utoipa::path(get, path = "/api/v1/requests/intents", tag = "requests", params(IntentQuery),
     responses((status = 200, body = Page<RequestIntent>), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn request_intents(
@@ -56,6 +56,15 @@ async fn request_intents(
     // needs those reasons on the workspace list.
     if caller.owner_only("Reading request reasons").is_err() {
         for item in &mut page.items {
+            // A synced site row is visible to a reader. The local receipt, service
+            // number and individual decisions belong to the owner and the viewer.
+            if item
+                .outcome
+                .as_ref()
+                .is_some_and(|o| o.get("connected").is_some())
+            {
+                item.outcome = None;
+            }
             // A portal request without a decision row can lose its
             // Native status when the last matching library is archived.
             if item.native_state.is_none() && item.seerr_user_id.is_some() {

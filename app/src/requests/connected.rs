@@ -1,5 +1,5 @@
-//! Outbox delivery for a new, exact Connected request. The ordinary
-//! intake remains in shadow until the two receipt views are ready.
+//! The scheduled worker can queue a fresh Connected request with a named
+//! owner grant. A preview is never a source of work for the outbox.
 use super::{intents, model::RequestIntent, store};
 use crate::core::journal::{Journal, JournalTx};
 use crate::core::outbox::{self, Act, EnqueueError, Enqueued, NewAct, Outbox};
@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 mod delivery;
 
-const KIND: &str = "request-site";
+pub(crate) const KIND: &str = "request-site";
 const ACTION: &str = "request";
 const ACTOR: &str = "requests:connected";
 
@@ -95,12 +95,12 @@ impl Delivery {
         }
     }
 
-    pub fn outbox(&self, journal: &Journal) -> Outbox {
-        Outbox::new(self.pool.clone(), journal.clone()).deliver(
-            KIND,
-            ACTION,
-            Arc::new(self.clone()),
-        )
+    pub(crate) fn register(&self, acts: Outbox) -> Outbox {
+        acts.deliver(KIND, ACTION, Arc::new(self.clone()))
+    }
+
+    fn outbox(&self, journal: &Journal) -> Outbox {
+        self.register(Outbox::new(self.pool.clone(), journal.clone()))
     }
 
     pub async fn process(
@@ -108,7 +108,10 @@ impl Delivery {
         journal: &Journal,
         rules: &super::rules::Rules,
     ) -> Result<intents::Handled, sqlx::Error> {
-        intents::process_with(&self.pool, journal, rules, Some(self)).await
+        // A peer may have enabled requests since this worker started.
+        // Each new intent checks the committed grant in its own snapshot.
+        let enabled = self.sync && self.selected("plex").is_some();
+        intents::process_with(&self.pool, journal, rules, enabled.then_some(self)).await
     }
 
     fn selected(&self, site: &str) -> Option<&Arc<dyn RequestSite>> {
@@ -132,17 +135,29 @@ impl Delivery {
         &self,
         conn: &mut PgConnection,
         integration: &str,
+        intent: i64,
     ) -> Result<bool, sqlx::Error> {
-        if !self.sync || !self.engines.access.allows(integration, ACTION) {
+        let access = self.engines.access.of(integration);
+        if !self.sync || (!access.editable() && !access.allows(ACTION)) {
             return Ok(false);
         }
-        if self.engines.access.of(integration).fixed() {
-            return Ok(true);
-        }
+        // A fixed policy can mask a saved grant. Require the same active run
+        // in both modes, plus the original saved grant when access is editable.
+        // The final send check holds the run row through dispatch.
         sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM integration_access
-             WHERE integration = $1 AND action = 'request' AND access = 'act')",
+            "SELECT EXISTS (
+                 SELECT FROM request_intents i JOIN request_worker w
+                     ON w.run_id=i.request_grants->>'run'
+                 WHERE i.id=$1 AND w.run_id=$2 AND ($3 OR EXISTS (
+                     SELECT FROM integration_access a
+                     WHERE a.integration=$4 AND a.action='request' AND a.access='act'
+                       AND i.request_grants->'saved'->a.integration = to_jsonb(extract(epoch FROM a.saved_at))
+                 )) FOR SHARE OF w
+             )",
         )
+        .bind(intent)
+        .bind(self.engines.request_run.get())
+        .bind(access.fixed())
         .bind(integration)
         .fetch_one(conn)
         .await
@@ -158,16 +173,12 @@ impl Delivery {
         let Some(service) = self.selected(&intent.site) else {
             return Ok(None);
         };
-        if intent.state != "new"
-            || !recent(intent.asked_at)
-            || !self.sync
-            || !self.engines.access.allows(service.id(), ACTION)
-        {
+        if intent.state != "new" || !recent(intent.asked_at) || !self.sync {
             return Ok(None);
         }
         let account = {
             let mut conn = self.pool.acquire().await?;
-            if !self.allowed(&mut conn, service.id()).await? {
+            if !self.allowed(&mut conn, service.id(), intent.id).await? {
                 return Ok(None);
             }
             viewer(&mut conn, intent.id, request.user_id).await?
@@ -290,28 +301,31 @@ impl Prepared<'_> {
         &self,
         tx: &mut JournalTx,
         journal: &Journal,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<bool, sqlx::Error> {
         let Some(intent) = store::intent_on(tx.conn(), self.id).await? else {
-            return Ok(());
+            return Ok(false);
         };
         let before = &self.before;
         let integration = &before.integration;
         if !complete(&intent, before) || !recent(before.observed_at) || !recent(intent.asked_at) {
-            return Ok(());
+            return Ok(false);
         }
         // Intake already holds the viewer lock. Check for a change
         // since the account read, including a revoke followed by a grant.
         crate::engines::store::lock_access(tx.conn(), integration, false).await?;
-        if !self.delivery.allowed(tx.conn(), integration).await?
+        if !self
+            .delivery
+            .allowed(tx.conn(), integration, intent.id)
+            .await?
             || viewer(tx.conn(), intent.id, before.request.user_id)
                 .await?
                 .is_none()
         {
-            return Ok(());
+            return Ok(false);
         }
 
         if !available(tx.conn(), intent.id).await? {
-            return Ok(());
+            return Ok(false);
         }
 
         // One show for this account at a time, even for overlapping
@@ -337,7 +351,7 @@ impl Prepared<'_> {
         };
         let id = match self.delivery.outbox(journal).enqueue(tx, new).await {
             Ok(Enqueued::New(act)) => act.id,
-            Ok(Enqueued::Open(_)) => return Ok(()),
+            Ok(Enqueued::Open(_)) => return Ok(false),
             Ok(Enqueued::Same(_)) | Err(EnqueueError::Mismatch(_)) => {
                 return Err(sqlx::Error::Protocol(
                     "Connected request key already used".into(),
@@ -362,6 +376,6 @@ impl Prepared<'_> {
                 "Could not attach the connected request".into(),
             ));
         }
-        Ok(())
+        Ok(true)
     }
 }

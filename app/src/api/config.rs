@@ -195,6 +195,12 @@ fn conflict(why: &str) -> Response {
 /// Every integration's panel, the configured ones in the configuration's order, then the
 /// metadata providers.
 async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>> {
+    crate::engines::service::refresh_request_access(
+        &state.pool,
+        &state.config,
+        &state.engines.access,
+    )
+    .await?;
     let rows = engine_store::list(&state.pool).await?;
     // An integration's jobs: its schedules in the job runtime, by id.
     let mut ids: std::collections::BTreeMap<String, Vec<String>> = Default::default();

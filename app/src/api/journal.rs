@@ -1386,8 +1386,13 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ => "",
             };
             let what = asked_for(b).map(|w| format!(", {w}")).unwrap_or_default();
+            let status = if flag(b, "queued") {
+                "Queued for delivery"
+            } else {
+                "Recorded, not sent"
+            };
             format!(
-                "Recorded, not sent: {} on {}{what}{gate}",
+                "{status}: {} on {}{what}{gate}",
                 text(b, "requested_by").unwrap_or("someone"),
                 names.portal
             )

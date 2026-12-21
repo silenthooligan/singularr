@@ -101,7 +101,7 @@ impl Authority<'_> {
             || !available(&mut tx, id).await?
             || !self
                 .delivery
-                .allowed(&mut tx, &self.act.integration)
+                .allowed(&mut tx, &self.act.integration, id)
                 .await?
             || self.delivery.attached(&mut tx, self.act).await?.as_ref() != Some(self.before)
             || !recent(self.before.observed_at)
@@ -168,22 +168,30 @@ impl Deliver for Delivery {
     }
 
     fn held(&self, act: &Act) -> Option<Held> {
-        (!self.sync
-            || subject(act).is_none()
-            || !self.engines.access.allows(&act.integration, ACTION))
-        .then(|| Held::new("Request access is off", ACCESS))
+        let access = self.engines.access.of(&act.integration);
+        (!self.sync || subject(act).is_none() || (!access.editable() && !access.allows(ACTION)))
+            .then(|| Held::new("Request access is off", ACCESS))
     }
 
     async fn send(&self, act: &Act) -> Delivered {
+        if self.held(act).is_some()
+            || act.state != outbox::SENDING
+            || act.attempts != 1
+            || !self
+                .engines
+                .access
+                .refresh_named(&self.pool, &act.integration, ACTION)
+                .await
+                .unwrap_or(false)
+        {
+            return refused();
+        }
         let Some(before) = self.load(act).await else {
             return refused();
         };
         let Some(site) = self.bound(&before) else {
             return refused();
         };
-        if self.held(act).is_some() || act.state != outbox::SENDING || act.attempts != 1 {
-            return refused();
-        }
         let guard = Authority {
             delivery: self,
             act,

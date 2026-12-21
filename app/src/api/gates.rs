@@ -704,6 +704,12 @@ pub fn grantable(state: &AppState) -> Vec<GrantableArea> {
                 let actions: Vec<GrantableAction> = access
                     .actions
                     .iter()
+                    // The scheduled job acts on the viewer's behalf. A key
+                    // cannot submit or settle requests by managing this action.
+                    .filter(|a| {
+                        !(i.kind == crate::core::config::IntegrationType::Seerr
+                            && a.id == "request")
+                    })
                     .filter(|a| area_of_action(state, &i.id, a.id) == *area)
                     .map(|a| GrantableAction {
                         id: a.id.to_string(),

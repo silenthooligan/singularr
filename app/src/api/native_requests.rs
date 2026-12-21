@@ -512,6 +512,10 @@ async fn approve(
     let Some(mut intent) = native::intent(&s.pool, id).await? else {
         return Ok(refused(&Refusal::NotFound));
     };
+    // This route must not finish intake on a request for the Connected worker.
+    if intent.seerr_user_id.is_some() {
+        return Ok(refused(&Refusal::NotNative));
+    }
     let edition = if let Some(key) = query.edition {
         if intent.kind != "movie" {
             return Err(AppError::bad_request("Only a movie can have an edition."));

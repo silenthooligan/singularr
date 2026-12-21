@@ -76,6 +76,8 @@ pub struct EngineSet {
     pub slots: Vec<EngineSlot>,
     /// What Singularr may do with each integration: read it, or read it and act on it.
     pub access: AccessBook,
+    /// Matching owner replicas share the generation in force for new requests.
+    pub(crate) request_run: std::sync::OnceLock<String>,
     /// The titles a manager searches for now.
     pub searches: Searches,
     /// The location database the statistics place addresses with: the plays' loop of locations
@@ -441,6 +443,7 @@ impl EngineSet {
             sealer: Default::default(),
             slots,
             access: AccessBook::default(),
+            request_run: std::sync::OnceLock::new(),
             searches: Searches::default(),
             geoip: GeoIp::default(),
             placement_socket: None,
@@ -707,6 +710,20 @@ pub fn processing_role(kind: IntegrationType) -> Option<&'static str> {
     }
 }
 
+/// The owner may grant or revoke on any replica. Refresh the named permission
+/// before drawing the workspace or the integration controls, including the
+/// action switch, its source and the workspace's read-only indicator.
+pub(crate) async fn refresh_request_access(
+    pool: &PgPool,
+    config: &Config,
+    access: &AccessBook,
+) -> Result<(), sqlx::Error> {
+    for site in &config.seerr {
+        access.refresh_named(pool, &site.id, "request").await?;
+    }
+    Ok(())
+}
+
 /// Every integration of the configuration with its health and what Singularr may do with it:
 /// what the workspace record lists.
 pub async fn integrations(
@@ -714,6 +731,7 @@ pub async fn integrations(
     config: &Config,
     access: &AccessBook,
 ) -> AppResult<Vec<IntegrationView>> {
+    refresh_request_access(pool, config, access).await?;
     let rows = store::list(pool).await?;
     Ok(config
         .integrations

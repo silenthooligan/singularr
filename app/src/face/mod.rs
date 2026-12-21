@@ -10,7 +10,7 @@
 //!
 //! People sign in with Plex (`plex`) using an account admitted by the owner or through Seerr. A request
 //! is an intent: a row in `request_intents`, which the full process picks up
-//! (`requests::intents`). In R1 nothing reaches Seerr.
+//! (`requests::intents`). Only the full process can send an authorized request to Seerr.
 //!
 //! The pages are plain HTML drawn on the server (`html`), with no script, so the content
 //! security policy forbids every script.

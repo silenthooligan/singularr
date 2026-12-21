@@ -13,6 +13,10 @@ fn page(items: &[Value]) -> String {
 }
 
 fn client(t: &TestDb, out: &Arc<Recorded>) -> AppState {
+    configured_client(t, out, None)
+}
+
+fn configured_client(t: &TestDb, out: &Arc<Recorded>, fixed: Option<&str>) -> AppState {
     out.answer(
         Method::Get,
         "/api/v1/user/7",
@@ -23,12 +27,34 @@ fn client(t: &TestDb, out: &Arc<Recorded>) -> AppState {
     allow
         .allow_integration("seerr", SEERR, singularr::engines::seerr::calls())
         .unwrap();
+    let mut config = vec![("SEERR_API_KEY", "test-key")];
+    if let Some(mode) = fixed {
+        config.push(("SEERR_ACCESS", mode));
+    }
     state_over(
         &t.pool,
         Journal::new(),
-        &[("SEERR_API_KEY", "test-key")],
+        &config,
         &Outbound::with_transport(allow, out.clone()),
     )
+}
+
+async fn owner_lease(t: &TestDb) -> singularr::lifecycle::plex_runtime::Lease {
+    use sqlx::ConnectOptions;
+    let url = t.pool.connect_options().to_url_lossy();
+    let config = Config::from(&BTreeMap::from([("DATABASE_URL", url.as_str())])).unwrap();
+    singularr::lifecycle::plex_runtime::Lease::acquire(&config, 0)
+        .await
+        .unwrap()
+}
+
+async fn begin_run(t: &TestDb, st: &AppState) -> singularr::lifecycle::plex_runtime::Lease {
+    let mut lease = owner_lease(t).await;
+    lease
+        .start_requests(&st.engines, true, &st.config.request_rules)
+        .await
+        .unwrap();
+    lease
 }
 
 async fn access(t: &TestDb, st: &AppState) {
@@ -40,6 +66,7 @@ async fn access(t: &TestDb, st: &AppState) {
     .await
     .unwrap();
     st.engines.access.load(&t.pool).await.unwrap();
+    drop(begin_run(t, st).await);
     assert!(st.engines.access.allows("seerr", "request"));
 }
 
@@ -52,7 +79,7 @@ fn writes(out: &Recorded) -> usize {
 
 fn create(st: &AppState) -> (Delivery, Outbox) {
     let delivery = Delivery::new(&st.pool, &st.engines, true);
-    let outbox = delivery.outbox(&st.journal);
+    let outbox = singularr::lifecycle::jobs::outbox(&st.pool, &st.journal, &st.engines, true);
     (delivery, outbox)
 }
 
@@ -115,23 +142,23 @@ async fn a_lost_reply_survives_a_restart_with_a_single_post() {
     assert_eq!(receipt(&t.pool, id).await["connected"]["state"], "pending");
     assert_eq!(writes(&out), 0);
     let mut conn = t.pool.acquire().await.unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0107_viewer_receipts.sql"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    let err = sqlx::raw_sql(include_str!("../../rollback/0106_request_admission.sql"))
+    let err = sqlx::raw_sql(include_str!("../../rollback/0108_request_grants.sql"))
         .execute(&mut *conn)
         .await
         .unwrap_err();
     sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
     drop(conn);
-    assert!(err.to_string().contains("Cannot discard admission history"));
+    assert!(
+        err.to_string()
+            .contains("Settle outstanding connected requests")
+    );
     out.fail_once(Method::Post, POST, "interrupted");
     queue.send(act).await.unwrap();
     assert_eq!(state_of(&t.pool, act).await, "unknown");
     assert_eq!(writes(&out), 1);
     let restarted = client(&t, &out);
     restarted.engines.access.load(&t.pool).await.unwrap();
+    drop(begin_run(&t, &restarted).await);
     let (_, queue) = create(&restarted);
     queue.send(act).await.unwrap();
     queue.confirm(act, 1, 1).await.unwrap();
@@ -150,6 +177,22 @@ async fn a_lost_reply_survives_a_restart_with_a_single_post() {
         json!({"1":2,"2":3})
     );
     assert_eq!(final_result["connected"]["receipt"]["number"], 119);
+    let mut conn = t.pool.acquire().await.unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0108_request_grants.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0107_viewer_receipts.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let err = sqlx::raw_sql(include_str!("../../rollback/0106_request_admission.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    assert!(err.to_string().contains("Cannot discard admission history"));
     assert_eq!(writes(&out), 1);
     drop_role(t, &role, face).await;
 }
@@ -239,8 +282,16 @@ async fn one_episode_trimmed_requests_and_old_shadow_rows_stay_unsent() {
 async fn pending_work_loses_access_on_a_revoke_or_mapping_change() {
     for (tag, statement) in [
         (
+            "connected_superseded",
+            "UPDATE request_worker SET run_id='another-owner-run'",
+        ),
+        (
             "connected_revoke",
             "UPDATE integration_access SET access='read' WHERE integration='seerr' AND action='request'",
+        ),
+        (
+            "connected_regranted",
+            "UPDATE integration_access SET saved_at=clock_timestamp() WHERE integration='seerr' AND action='request'",
         ),
         (
             "connected_restored",
@@ -600,10 +651,13 @@ async fn inverted_ids_respect_intake_order_and_sending_can_only_recover_by_read(
     out.answer(Method::Get, RECENT, 200, &page(&[]));
     let later = ask_show(&face, &cookie, &[2], None).await;
     let first = ask_show(&face, &cookie, &[1], None).await;
+    // Swap the two real request times. Both requests follow the saved grant.
     sqlx::query(
-        "UPDATE request_intents SET created_at=created_at-interval '2 seconds' WHERE id=$1",
+        "UPDATE request_intents i SET created_at=j.created_at FROM request_intents j
+         WHERE (i.id=$1 AND j.id=$2) OR (i.id=$2 AND j.id=$1)",
     )
     .bind(first)
+    .bind(later)
     .execute(&t.pool)
     .await
     .unwrap();
@@ -620,6 +674,7 @@ async fn inverted_ids_respect_intake_order_and_sending_can_only_recover_by_read(
         .unwrap();
     let restarted = client(&t, &out);
     restarted.engines.access.load(&t.pool).await.unwrap();
+    drop(begin_run(&t, &restarted).await);
     let (_, queue) = create(&restarted);
     queue.send(act).await.unwrap();
     assert_eq!(state_of(&t.pool, act).await, "unknown");
@@ -1140,5 +1195,572 @@ async fn activity_pages_connected_movies_without_losing_the_show_filter() {
     assert!(ids.contains(&json!(format!("connected-{show}"))));
     assert!(ids.contains(&last["id"]));
     assert_eq!(writes(&out), 0);
+    drop_role(t, &role, face).await;
+}
+
+async fn run_intake(t: &TestDb) {
+    let run = runtime::run_and_wait(&t.pool, intents::JOB, json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(run.ok(), "{run:?}");
+}
+
+async fn queued_event(t: &TestDb, id: i64) -> bool {
+    sqlx::query_scalar(
+        "SELECT (body->>'queued')::boolean FROM events WHERE kind='request_intent_shadowed'
+            AND body->>'intent_id'=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&t.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn scheduled_intake_and_shared_workers_confirm_once_for_both_desktops() {
+    let Some(t) = TestDb::new("request_job").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    out.answer(Method::Post, POST, 201, r#"{"id":119}"#);
+    out.answer(Method::Get, ONE, 200, &show(119).to_string());
+    let id = ask_show(&face, &cookie, &[1, 2], None).await;
+    let (jobs, sync) = start_sync_jobs(&st).await;
+    run_intake(&t).await;
+    let act = act_for(&t.pool, id).await;
+    assert!(queued_event(&t, id).await);
+    for _ in 0..200 {
+        if state_of(&t.pool, act).await == "confirmed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    run_intake(&t).await;
+    jobs.stop().await;
+    sync.stop();
+    assert_eq!(state_of(&t.pool, act).await, "confirmed");
+    assert_eq!(writes(&out), 1);
+    assert_eq!(receipt(&t.pool, id).await["sent"], true);
+    let detail = "Season 1 approved / Season 2 declined";
+    let viewer = viewer_page(&face, &cookie).await;
+    assert!(viewer.contains(detail));
+    assert!(!viewer.contains("nothing is sent"));
+    let owner = get_ok(
+        &routes::router(st),
+        &format!("/api/v1/requests?view=window&movie_size=0&show_size=0&focus=connected-{id}"),
+    )
+    .await;
+    assert_eq!(owner["requests"][0]["note"], "Decisions by season");
+    assert_eq!(owner["requests"][0]["rules"][0]["detail"], detail);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn the_worker_keeps_previews_when_sync_or_a_prior_grant_is_missing() {
+    for mode in ["default", "sync_off", "late_grant"] {
+        let Some(t) = TestDb::new(&format!("preview_{mode}")).await else {
+            return;
+        };
+        face_data(&t.pool).await;
+        let (role, face) = face_role(&t).await;
+        let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+        let out = Recorded::new();
+        let st = client(&t, &out);
+        out.answer(Method::Get, RECENT, 200, &page(&[]));
+        if mode == "sync_off" {
+            access(&t, &st).await;
+        }
+        let id = ask_show(&face, &cookie, &[1], None).await;
+        if mode == "late_grant" {
+            access(&t, &st).await;
+        }
+        let (jobs, sync) = if mode == "sync_off" {
+            (start_jobs(&st).await, None)
+        } else {
+            let (jobs, sync) = start_sync_jobs(&st).await;
+            (jobs, Some(sync))
+        };
+        run_intake(&t).await;
+        assert!(!queued_event(&t, id).await);
+        if mode == "default" {
+            access(&t, &st).await;
+        }
+        run_intake(&t).await;
+        jobs.stop().await;
+        if let Some(sync) = sync {
+            sync.stop();
+        }
+        let outcome = receipt(&t.pool, id).await;
+        assert_eq!(outcome["sent"], false);
+        assert!(outcome.get("connected").is_none());
+        let acts: i64 = sqlx::query_scalar("SELECT count(*) FROM acts WHERE kind='request-site'")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+        assert_eq!(acts, 0, "{mode}");
+        assert_eq!(writes(&out), 0);
+        drop_role(t, &role, face).await;
+    }
+}
+
+#[tokio::test]
+async fn a_grant_in_progress_and_a_later_fixed_grant_cannot_admit_an_old_request() {
+    for fixed in [false, true] {
+        let Some(t) = TestDb::new(if fixed { "grant_boot" } else { "grant_commit" }).await else {
+            return;
+        };
+        face_data(&t.pool).await;
+        let (role, face) = face_role(&t).await;
+        let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+        let out = Recorded::new();
+        out.answer(Method::Get, RECENT, 200, &page(&[]));
+        let st = configured_client(&t, &out, fixed.then_some("request"));
+        if !fixed {
+            drop(begin_run(&t, &st).await);
+        }
+        let mut grant = t.pool.begin().await.unwrap();
+        if !fixed {
+            sqlx::query(
+                "INSERT INTO integration_access(integration,action,access,saved_by)
+                 VALUES ('seerr','request','act','owner')",
+            )
+            .execute(&mut *grant)
+            .await
+            .unwrap();
+        }
+        let old = ask_show(&face, &cookie, &[1], None).await;
+        grant.commit().await.unwrap();
+        st.engines.access.load(&t.pool).await.unwrap();
+        if fixed {
+            drop(begin_run(&t, &st).await);
+        }
+        assert!(st.engines.access.allows("seerr", "request"));
+        assert_eq!(st.engines.access.of("seerr").fixed(), fixed);
+        let (delivery, _) = create(&st);
+        delivery
+            .process(&st.journal, &request_rules())
+            .await
+            .unwrap();
+        assert!(!queued_event(&t, old).await);
+        assert!(out.calls_sent().is_empty());
+        let new = ask_show(&face, &cookie, &[2], None).await;
+        delivery
+            .process(&st.journal, &request_rules())
+            .await
+            .unwrap();
+        assert!(queued_event(&t, new).await);
+        assert_eq!(writes(&out), 0);
+        drop_role(t, &role, face).await;
+    }
+}
+
+#[tokio::test]
+async fn only_the_owner_can_inspect_or_settle_the_handoff() {
+    let Some(t) = TestDb::new("private_handoff").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, queue) = create(&st);
+    let (key, _) = granted(&st, "Request privacy", vec![Grant::whole(Area::All)]).await;
+    let app = routes::router(st.clone());
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let id = ask_show(&face, &cookie, &[1, 2], None).await;
+    delivery
+        .process(&st.journal, &request_rules())
+        .await
+        .unwrap();
+    let act = act_for(&t.pool, id).await;
+    let grants = get_ok(&app, "/api/v1/keys/grants").await;
+    for area in grants["areas"].as_array().unwrap() {
+        assert!(
+            !area["integrations"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|i| {
+                    i["id"] == "seerr"
+                        && i["actions"]
+                            .as_array()
+                            .is_some_and(|actions| actions.iter().any(|a| a["id"] == "request"))
+                }))
+        );
+    }
+    let path = format!("/api/v1/acts/{act}");
+    let auth = [("authorization", key.as_str())];
+    for method in ["cancel", "done", "not-sent"] {
+        let (status, _, _) = call(&app, "POST", &format!("{path}/{method}"), &auth, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    out.answer(Method::Post, POST, 201, r#"{"id":119}"#);
+    out.answer(Method::Get, ONE, 200, &show(119).to_string());
+    queue.send(act).await.unwrap();
+    queue.confirm(act, 1, 1).await.unwrap();
+    assert_eq!(get_ok(&app, &path).await["state"], "confirmed");
+    assert_eq!(
+        call(&app, "GET", &path, &auth, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let list = "/api/v1/requests/intents";
+    let owner = get_ok(&app, list).await;
+    assert_eq!(
+        owner["items"][0]["outcome"]["connected"]["receipt"]["number"],
+        119
+    );
+    let (status, _, answer) = call(&app, "GET", list, &auth, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["items"][0]["id"], id);
+    assert!(answer["items"][0]["outcome"].is_null());
+    assert_eq!(writes(&out), 1);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn an_episode_decision_cannot_consume_an_earlier_connected_season() {
+    let Some(t) = TestDb::new("episode_order").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let app = routes::router(st.clone());
+    let first = ask_show(&face, &cookie, &[1], None).await;
+    let episode = ask_show(&face, &cookie, &[2], Some(3)).await;
+    let path = format!("/api/v1/requests/intents/{episode}/episode/approve");
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let (status, _, body) = call(&app, "POST", &path, &owner, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "singularr.busy", "{body}");
+    assert_eq!(
+        intents::list(&t.pool, Some("new"), None, None)
+            .await
+            .unwrap()
+            .total,
+        2
+    );
+    let (delivery, _) = create(&st);
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    for _ in 0..2 {
+        delivery
+            .process(&st.journal, &request_rules())
+            .await
+            .unwrap();
+    }
+    assert!(queued_event(&t, first).await);
+    assert!(!queued_event(&t, episode).await);
+    assert_eq!(
+        call(&app, "POST", &path, &owner, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(writes(&out), 0);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn a_restart_without_sync_holds_even_a_prepared_request() {
+    let Some(t) = TestDb::new("no_request_sync").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, _) = create(&st);
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let id = ask_show(&face, &cookie, &[1], None).await;
+    delivery
+        .process(&st.journal, &request_rules())
+        .await
+        .unwrap();
+    let act = act_for(&t.pool, id).await;
+    let jobs = start_jobs(&st).await;
+    acts_rest(&t.pool).await;
+    jobs.stop().await;
+    assert_eq!(state_of(&t.pool, act).await, "failed");
+    assert_eq!(writes(&out), 0);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn removing_a_read_override_cannot_enable_an_older_request() {
+    for mode in ["read", "act"] {
+        let Some(t) = TestDb::new(&format!("overridden_{mode}")).await else {
+            return;
+        };
+        face_data(&t.pool).await;
+        let (role, face) = face_role(&t).await;
+        let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+        let out = Recorded::new();
+        out.answer(Method::Get, RECENT, 200, &page(&[]));
+        let limited = configured_client(&t, &out, Some(mode));
+        sqlx::query(
+            "INSERT INTO integration_access(integration,action,access,saved_by)
+             VALUES ('seerr','request','act','owner')",
+        )
+        .execute(&t.pool)
+        .await
+        .unwrap();
+        limited.engines.access.load(&t.pool).await.unwrap();
+        drop(begin_run(&t, &limited).await);
+        assert!(limited.engines.access.of("seerr").fixed());
+        assert!(!limited.engines.access.allows("seerr", "request"));
+        let old = ask_show(&face, &cookie, &[1], None).await;
+        let resumed = client(&t, &out);
+        resumed.engines.access.load(&t.pool).await.unwrap();
+        drop(begin_run(&t, &resumed).await);
+        assert!(resumed.engines.access.allows("seerr", "request"));
+        let (delivery, _) = create(&resumed);
+        delivery
+            .process(&resumed.journal, &request_rules())
+            .await
+            .unwrap();
+        assert!(!queued_event(&t, old).await);
+        assert!(out.calls_sent().is_empty());
+        let new = ask_show(&face, &cookie, &[2], None).await;
+        delivery
+            .process(&resumed.journal, &request_rules())
+            .await
+            .unwrap();
+        assert!(queued_event(&t, new).await);
+        assert_eq!(writes(&out), 0);
+        drop_role(t, &role, face).await;
+    }
+}
+
+#[tokio::test]
+async fn refusing_native_approval_preserves_connected_intake() {
+    let Some(t) = TestDb::new("wrong_approval").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let app = routes::router(st.clone());
+    let season = ask_show(&face, &cookie, &[1], None).await;
+    let movie = singularr::requests::store::IntentWrite {
+        kind: "movie",
+        tmdb_id: 603,
+        seasons: &[],
+        episode_number: None,
+        episode_tmdb_id: None,
+        episode_tvdb_id: None,
+        title: Some("Example movie"),
+        year: None,
+    };
+    singularr::requests::store::insert_intent(&face, &cookie, &movie)
+        .await
+        .unwrap();
+    let rows = intents::list(&t.pool, Some("new"), None, None)
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row.id == season));
+    for row in &rows {
+        let path = format!("/api/v1/requests/intents/{}/approve", row.id);
+        let owner = [("x-auth-request-email", "owner@example.com")];
+        assert_eq!(
+            call(&app, "POST", &path, &owner, None).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    assert_eq!(
+        intents::list(&t.pool, Some("new"), None, None)
+            .await
+            .unwrap()
+            .total,
+        2
+    );
+    let (delivery, _) = create(&st);
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    for _ in 0..2 {
+        delivery
+            .process(&st.journal, &request_rules())
+            .await
+            .unwrap();
+    }
+    for row in rows {
+        assert!(queued_event(&t, row.id).await);
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM acts WHERE kind='request-site'")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(writes(&out), 0);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn matching_owners_share_request_intake_and_dispatch() {
+    let Some(t) = TestDb::new("request_replicas").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let first = client(&t, &out);
+    first.engines.access.load(&t.pool).await.unwrap();
+    let first_lease = begin_run(&t, &first).await;
+    let other = client(&t, &out);
+    other.engines.access.load(&t.pool).await.unwrap();
+    let second_lease = begin_run(&t, &other).await;
+    let owner = client(&t, &out);
+    owner.engines.access.load(&t.pool).await.unwrap();
+    let owner_lease_active = begin_run(&t, &owner).await;
+    owner
+        .engines
+        .access
+        .set_actions(
+            &t.pool,
+            &owner.journal,
+            "owner",
+            "seerr",
+            &[(
+                "request".to_string(),
+                singularr::core::outbound::Access::Act,
+            )],
+        )
+        .await
+        .unwrap();
+    assert!(owner.engines.access.allows("seerr", "request"));
+    assert!(!first.engines.access.allows("seerr", "request"));
+    assert!(!other.engines.access.allows("seerr", "request"));
+    let limited = configured_client(&t, &out, Some("read"));
+    limited.engines.access.load(&t.pool).await.unwrap();
+    let mut conflict = owner_lease(&t).await;
+    assert!(
+        conflict
+            .start_requests(&limited.engines, true, &limited.config.request_rules)
+            .await
+            .is_err()
+    );
+    drop(conflict);
+    for field in ["owner", "limit", "gate", "sync"] {
+        let mut rules = first.config.request_rules.clone();
+        match field {
+            "owner" => rules.owners.push(7),
+            "limit" => rules.max_seasons += 1,
+            "gate" => rules.season_gate = !rules.season_gate,
+            _ => {}
+        }
+        let peer = client(&t, &out);
+        let mut conflict = owner_lease(&t).await;
+        let error = conflict
+            .start_requests(&peer.engines, field != "sync", &rules)
+            .await
+            .unwrap_err();
+        assert!(error.contains("same request sites"), "{error}");
+    }
+    let (delivery, _) = create(&first);
+    let (_, queue) = create(&other);
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    out.answer(Method::Post, POST, 201, r#"{"id":119}"#);
+    out.answer(Method::Get, ONE, 200, &show(119).to_string());
+    let id = ask_show(&face, &cookie, &[1, 2], None).await;
+    delivery
+        .process(&first.journal, &request_rules())
+        .await
+        .unwrap();
+    assert!(queued_event(&t, id).await);
+    let act = act_for(&t.pool, id).await;
+    queue.send(act).await.unwrap();
+    queue.confirm(act, 1, 1).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "confirmed");
+    assert_eq!(writes(&out), 1);
+    drop(owner_lease_active);
+    drop(second_lease);
+    drop(first_lease);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn owner_reads_and_revokes_request_access_on_another_replica() {
+    let Some(t) = TestDb::new("request_settings").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let first = client(&t, &out);
+    let other = client(&t, &out);
+    let sender = client(&t, &out);
+    let mut leases = Vec::new();
+    for st in [&first, &other, &sender] {
+        st.engines.access.load(&t.pool).await.unwrap();
+        leases.push(begin_run(&t, st).await);
+    }
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let path = "/api/v1/integrations/seerr";
+    let a = routes::router(first.clone());
+    let b = routes::router(other.clone());
+    let grant = r#"{"actions":{"request":"act"}}"#;
+    assert_eq!(
+        call(&a, "PATCH", path, &owner, Some(grant)).await.0,
+        StatusCode::OK
+    );
+    let list = get_ok(&b, "/api/v1/integrations").await;
+    let panel = list["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "seerr")
+        .unwrap();
+    assert_eq!(panel["actions"][0]["access"], "act");
+    let detail = get_ok(&b, path).await;
+    assert_eq!(detail["actions"][0]["access"], "act");
+    let field = detail["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["part"] == "access")
+        .unwrap();
+    assert_eq!(field["value"], "act");
+    let workspace = get_ok(&routes::router(sender.clone()), "/api/v1/workspace").await;
+    let summary = workspace["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "seerr")
+        .unwrap();
+    assert_eq!(summary["access"], "act");
+    let id = ask_show(&face, &cookie, &[1], None).await;
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let (delivery, _) = create(&first);
+    delivery
+        .process(&first.journal, &request_rules())
+        .await
+        .unwrap();
+    let act = act_for(&t.pool, id).await;
+    let revoke = r#"{"actions":{"request":"read"}}"#;
+    assert_eq!(
+        call(&b, "PATCH", path, &owner, Some(revoke)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(get_ok(&a, path).await["actions"][0]["access"], "read");
+    let (_, queue) = create(&sender);
+    queue.send(act).await.unwrap();
+    assert_eq!(state_of(&t.pool, act).await, "failed");
+    assert_eq!(writes(&out), 0);
+    drop(leases);
     drop_role(t, &role, face).await;
 }

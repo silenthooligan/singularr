@@ -307,6 +307,11 @@ impl Workflow<'_> {
         if f.version > 0 {
             return Ok(());
         }
+        if f.intent_state == "new" {
+            return Err(AcquireError::Busy(
+                "An earlier request is still being checked. Try again shortly.".into(),
+            ));
+        }
         // A request the owner decided as fulfilled by Singularr (#66) is not imported here too.
         let native: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT FROM native_requests WHERE intent_id = $1)")

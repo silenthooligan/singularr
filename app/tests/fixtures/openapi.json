@@ -13162,7 +13162,7 @@
         "tags": [
           "requests"
         ],
-        "summary": "The requests asked for on Singularr Requests (intents), newest first, each with what the full\nprocess made of it. R1 is shadow: `outcome.would_send` is what would go to Seerr, and\nnothing did.",
+        "summary": "The requests asked for on Singularr Requests (intents), newest first, each with what the full\nprocess made of it. The preview in `outcome.would_send` is distinct from delivery.\n`outcome.connected` tracks an authorized handoff and `sent` requires confirmation.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "request_intents",
         "parameters": [
@@ -33569,7 +33569,7 @@
             "type": "array",
             "items": {
               "type": "object",
-              "description": "A request asked for on Singularr Requests: an intent, and what the full process made of it.\nIn R1 (shadow) nothing is sent: `outcome.would_send` is what would go to Seerr.",
+              "description": "A request asked for on Singularr Requests: an intent, and what the full process made of it.\nA recorded preview alone does not establish delivery. See `outcome.connected` for a handoff.",
               "required": [
                 "id",
                 "site",
@@ -33644,7 +33644,7 @@
                     "object",
                     "null"
                   ],
-                  "description": "The season gate's outcome (`gate`), what would be sent (`would_send`, absent when the\ngate declines everything) and `sent`, false in R1; `auto_approve` when its viewer was set to\nautomatic approval as it was read (a Native request, approved by the fulfillment)."
+                  "description": "The season gate's outcome (`gate`), what would be sent (`would_send`, absent when the\ngate declines everything) and `sent`, true only after confirmation. `auto_approve` when its viewer was set to\nautomatic approval as it was read (a Native request, approved by the fulfillment)."
                 },
                 "processed_at": {
                   "type": [
@@ -38691,7 +38691,7 @@
       },
       "RequestIntent": {
         "type": "object",
-        "description": "A request asked for on Singularr Requests: an intent, and what the full process made of it.\nIn R1 (shadow) nothing is sent: `outcome.would_send` is what would go to Seerr.",
+        "description": "A request asked for on Singularr Requests: an intent, and what the full process made of it.\nA recorded preview alone does not establish delivery. See `outcome.connected` for a handoff.",
         "required": [
           "id",
           "site",
@@ -38766,7 +38766,7 @@
               "object",
               "null"
             ],
-            "description": "The season gate's outcome (`gate`), what would be sent (`would_send`, absent when the\ngate declines everything) and `sent`, false in R1; `auto_approve` when its viewer was set to\nautomatic approval as it was read (a Native request, approved by the fulfillment)."
+            "description": "The season gate's outcome (`gate`), what would be sent (`would_send`, absent when the\ngate declines everything) and `sent`, true only after confirmation. `auto_approve` when its viewer was set to\nautomatic approval as it was read (a Native request, approved by the fulfillment)."
           },
           "processed_at": {
             "type": [

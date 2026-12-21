@@ -321,6 +321,9 @@ async fn trial_access(state: &AppState, caller: &Caller, act: &Act) -> AppResult
 async fn settled_by(state: &AppState, caller: &Caller, id: i64) -> AppResult<Act> {
     let act = found(state, id).await?;
     trial_access(state, caller, &act).await?;
+    if act.kind == crate::requests::connected::KIND {
+        caller.owner_only("Managing a viewer request")?;
+    }
     if crate::acquire::acts::is_episode_import(&act) {
         caller.owner_only("Managing an episode request's import")?;
     }
@@ -368,6 +371,9 @@ async fn acts_one(
 ) -> AppResult<Json<ActView>> {
     let act = found(&state, id).await?;
     trial_access(&state, &caller, &act).await?;
+    if act.kind == crate::requests::connected::KIND {
+        caller.owner_only("Reading a viewer request")?;
+    }
     if crate::acquire::acts::is_episode_import(&act) {
         caller.owner_only("Reading an episode request's import")?;
     }

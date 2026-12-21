@@ -573,7 +573,7 @@ async fn owner_generation(
     metrics: front::Metrics,
     sign_in: SignIn,
 ) -> Result<Generation, String> {
-    let lease = if trusted {
+    let mut lease = if trusted {
         Some(singularr::lifecycle::plex_runtime::Lease::acquire(&config, revision).await?)
     } else {
         None
@@ -599,6 +599,32 @@ async fn owner_generation(
         .iter()
         .find(|s| s.kind == singularr::core::config::MediaServerKind::Plex)
         .map(|s| s.id.clone());
+    let allow = allowlist(&config).map_err(|e| e.to_string())?;
+    for (origin, rule) in allow.hosts() {
+        tracing::info!(target: "singularr::outbound", origin = %origin, label = %rule.label, read_only = rule.read_only, reads = rule.reads.len(), acts = rule.acts.len(), gets = rule.gets.len(), "outbound allowlist");
+    }
+    let outbound =
+        singularr::engines::connection::outbound(&config, allow).map_err(|e| e.to_string())?;
+    // The Plex server's calls take their permits from a pool of their own.
+    let (outbound, permits) = match (&lease, &plex_id) {
+        (Some(lease), Some(id)) => {
+            let permits = singularr::lifecycle::plex_runtime::permits(&outbound, id, &config)
+                .map_err(|e| e.to_string())?;
+            (
+                lease.authority.guard_with(outbound, id, permits.clone()),
+                Some(permits),
+            )
+        }
+        _ => (outbound, None),
+    };
+    let engines = Arc::new(EngineSet::from_config(&config, &outbound));
+    // Refuse an incompatible replica before it can prune another owner's
+    // requests, saved permissions or accounts. Fixed policy is already known.
+    if let Some(owner) = &mut lease {
+        owner
+            .start_requests(&engines, config.sync.enabled, &config.request_rules)
+            .await?;
+    }
     // General deployment pruning runs once at startup. Saving Plex only refreshes Plex data.
     let pruned = if starting && trusted && !updates.bootstrap.integrations.is_empty() {
         singularr::api::state::prune_unconfigured(&pool, &journal, &config)
@@ -656,25 +682,6 @@ async fn owner_generation(
         .map_err(|e| format!("the saved settings could not be read: {e}"))?;
     tracing::info!(saved, "settings loaded");
 
-    let allow = allowlist(&config).map_err(|e| e.to_string())?;
-    for (origin, rule) in allow.hosts() {
-        tracing::info!(target: "singularr::outbound", origin = %origin, label = %rule.label, read_only = rule.read_only, reads = rule.reads.len(), acts = rule.acts.len(), gets = rule.gets.len(), "outbound allowlist");
-    }
-    let outbound =
-        singularr::engines::connection::outbound(&config, allow).map_err(|e| e.to_string())?;
-    // The Plex server's calls take their permits from a pool of their own.
-    let (outbound, permits) = match (&lease, &plex_id) {
-        (Some(lease), Some(id)) => {
-            let permits = singularr::lifecycle::plex_runtime::permits(&outbound, id, &config)
-                .map_err(|e| e.to_string())?;
-            (
-                lease.authority.guard_with(outbound, id, permits.clone()),
-                Some(permits),
-            )
-        }
-        _ => (outbound, None),
-    };
-    let engines = Arc::new(EngineSet::from_config(&config, &outbound));
     // What Singularr may do with each integration: what the configuration fixes is in force
     // already, what the owner saved in the interface is put in force here.
     engines
@@ -843,17 +850,19 @@ async fn owner_generation(
             settings.clone(),
         )
     });
-    // Singularr Requests: what it states about the rules. The job that records its intents (in R1
-    // as shadow: nothing reaches Seerr) runs whether or not the sync does.
+    // The portal shows these request rules even when sync is off. Intake still
+    // records previews then. Connected delivery requires sync and a named grant.
     let rules = Requests::new(&config.request_rules).rules;
-    singularr::requests::store::write_face_settings(
-        &pool,
-        i32::try_from(rules.max_seasons).unwrap_or(i32::MAX),
-        &rules.gated_sites(),
-        settings.text("general.url").as_deref(),
-    )
-    .await
-    .map_err(|e| format!("the request face's settings could not be written: {e}"))?;
+    if trusted {
+        singularr::requests::store::write_face_settings(
+            &pool,
+            i32::try_from(rules.max_seasons).unwrap_or(i32::MAX),
+            &rules.gated_sites(),
+            settings.text("general.url").as_deref(),
+        )
+        .await
+        .map_err(|e| format!("the request face's settings could not be written: {e}"))?;
+    }
     let music_library = Arc::new(MusicLibrary::new(&config.music.root));
     let home_movies = Arc::new(HomeMovies::new(
         &config.home_movies.root,

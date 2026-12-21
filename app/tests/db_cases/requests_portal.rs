@@ -931,6 +931,7 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
     let (status, _, body) = send("GET", "/movie/603", Some(&session), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("A hacker learns the truth.") && body.contains(">Request this movie<"));
+    assert!(body.contains("in your name") && !body.contains("recorded for reference"));
     assert!(
         body.contains("A Performer")
             && body.contains("Neo")
@@ -963,9 +964,9 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
     assert_eq!(headers["location"], "/requests?asked=1");
     let (status, _, body) = send("GET", "/requests?asked=1", Some(&session), None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("The Matrix") && body.contains("Test run"));
+    assert!(!body.contains("Test run"));
     assert!(
-        body.contains("You requested The Matrix. Test run: nothing is sent."),
+        body.contains("You requested The Matrix. Check the status below."),
         "the confirmation names what was asked for"
     );
     let asked: (i64, String, bool) =

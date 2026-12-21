@@ -999,6 +999,20 @@ fn every_kind_the_server_writes_has_a_line_in_words() {
 }
 
 #[test]
+fn journal_distinguishes_a_new_delivery_from_a_preview() {
+    let mut item = ev(
+        "request_intent_shadowed",
+        "request_intent",
+        "2",
+        "requests:shadow",
+        json!({"requested_by":"Viewer","gate":"approve","seasons":[1]}),
+    );
+    assert!(summary(&item, &names()).starts_with("Recorded, not sent"));
+    item.body["queued"] = json!(true);
+    assert!(summary(&item, &names()).starts_with("Queued for delivery"));
+}
+
+#[test]
 fn lines_name_what_happened() {
     let names = names();
     let by = |kind: &str| {

@@ -103,9 +103,7 @@
         const base = portalPage(MQ.workspace?.portal?.url, path);
         if (!base) return { note: 'Set a valid Requests portal address in Settings → Portal to continue.' };
         const signIn = 'If prompted to sign in with Plex, return here and open the link again.';
-        const note = show
-          ? `Review ${subject} in HD and confirm in the new tab. ${signIn}`
-          : `Review ${subject} in HD in a new tab. Confirm there to record your request. Automatic fulfillment is planned. ${signIn}`;
+        const note = `Review ${subject} in HD and confirm in the new tab. ${signIn}`;
         return { url: base + anchor, note };
       }
       /* The send button names the action and its scope. */
@@ -124,7 +122,7 @@
       const body = () => html`
         ${targets.length > 1 ? html`<div class="mq-row mb-3"><span class="mq-label">Quality</span><span id="rq-target"></span></div>` : ''}
         ${opts.note ? html`<div class="mb-3">${opts.note}</div>` : ''}
-        ${!show ? html`<div class="mq-list-row" style="grid-template-columns:auto minmax(0,1fr);border:1px solid var(--line);border-radius:6px">${MQ.art(rec.poster, 'w92', rec.title, 'mq-thumb')}<div><b>${rec.title} ${rec.year ? html`<span class="muted" style="font-weight:400">${rec.year}</span>` : ''}</b><small>${[rec.certification, fmt.dur(rec.runtime), (rec.genres || []).slice(0, 3).join(', ')].filter(Boolean).join(' · ')}</small></div></div>
+        ${!show ? html`<div class="mq-list-row" style="grid-template-columns:auto minmax(0,1fr);border:1px solid var(--line);border-radius:6px">${MQ.art(rec.poster, 'w92', '', 'mq-thumb', rec.posterHash)}<div><b>${rec.title} ${rec.year ? html`<span class="muted" style="font-weight:400">${rec.year}</span>` : ''}</b><small>${[rec.certification, fmt.dur(rec.runtime), (rec.genres || []).slice(0, 3).join(', ')].filter(Boolean).join(' · ')}</small></div></div>
           ${rec.library?.state === 'available' ? html`<p class="muted mt-3">In the library${target === '4K' ? '. Adds a 4K file' : ''}</p>` : ''}`
         : blind ? html`<div class="mq-rq-seasons">${[['all', 'All seasons', 'Includes new episodes'], ['first', 'First season', ''], ['latest', 'Latest season', 'Includes new episodes']].map(([k, t, d]) => html`<label class="mq-season mq-rq-choice"><input type="radio" name="rq-blind" value="${k}"${raw(blindPick === k ? ' checked' : '')}><span><b>${t}</b>${d ? html`<small>${d}</small>` : ''}</span></label>`)}</div>`
         : html`

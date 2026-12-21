@@ -517,3 +517,43 @@ pub async fn plex_unlock_exclusive(conn: &mut PgConnection) -> Result<(), sqlx::
         .await?;
     Ok(())
 }
+
+/// The first active owner starts a fresh generation. Transfer the exclusive
+/// transaction lock to a shared session lock before commit. A second owner
+/// holds the same shared lock before reading the committed policy, so the
+/// generation lasts until the final matching replica releases its lease.
+pub(super) async fn request_run(
+    session: &mut PgConnection,
+    policy: &serde_json::Value,
+) -> Result<Option<String>, sqlx::Error> {
+    use sqlx::Connection;
+    const REQUEST_LOCK: i64 = 0x5350470052455153;
+    let mut tx = session.begin().await?;
+    let first: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(REQUEST_LOCK)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_lock_shared($1)")
+        .bind(REQUEST_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let run = if first {
+        let run = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO request_worker (run_id, policy) VALUES ($1,$2)
+             ON CONFLICT (singleton) DO UPDATE SET run_id=EXCLUDED.run_id, policy=EXCLUDED.policy",
+        )
+        .bind(&run)
+        .bind(policy)
+        .execute(&mut *tx)
+        .await?;
+        Some(run)
+    } else {
+        sqlx::query_scalar("SELECT run_id FROM request_worker WHERE policy=$1")
+            .bind(policy)
+            .fetch_optional(&mut *tx)
+            .await?
+    };
+    tx.commit().await?;
+    Ok(run)
+}

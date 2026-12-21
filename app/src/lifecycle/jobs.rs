@@ -70,6 +70,16 @@ pub const WORKERS: [(&str, usize); 6] = [
 /// each is held back: it fails before anything is sent. A rule's claim is settled then. The
 /// placement also holds by its own switch: its socket and `place`.
 pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: bool) -> Outbox {
+    runtime_outbox(pool, journal, engines, sync, sync)
+}
+
+fn runtime_outbox(
+    pool: &PgPool,
+    journal: &Journal,
+    engines: &Arc<EngineSet>,
+    sync: bool,
+    request_sync: bool,
+) -> Outbox {
     let acts = crate::processing::sends::with(
         Outbox::new(pool.clone(), journal.clone()),
         pool,
@@ -77,6 +87,8 @@ pub fn outbox(pool: &PgPool, journal: &Journal, engines: &Arc<EngineSet>, sync: 
         engines,
         sync,
     );
+    let acts =
+        crate::requests::connected::Delivery::new(pool, engines, request_sync).register(acts);
     let acts = crate::acquire::acts::with(acts, pool, engines, sync);
     let acts = crate::acquire::grabs::with(acts, pool, engines, sync);
     let acts = crate::processing::worker_acts::with(acts, engines, sync);
@@ -820,11 +832,16 @@ pub async fn start_with(
     if let Some(g) = &deps.guides {
         runtime = runtime.handle(guides::KIND, Arc::new(guides::GuidesJob(g.clone())));
     }
+    let request_sync = config.sync.enabled && deps.sync.is_some();
     runtime = runtime
         .handle(
             intents::KIND,
             Arc::new(intents::IntentsJob {
-                pool: deps.pool.clone(),
+                delivery: crate::requests::connected::Delivery::new(
+                    &deps.pool,
+                    &deps.engines,
+                    request_sync,
+                ),
                 journal: deps.journal.clone(),
                 rules: deps.intents.clone(),
             }),
@@ -838,11 +855,12 @@ pub async fn start_with(
     // The acts of the outbox, whatever this start runs. Without the sync its sends are held back:
     // each fails before anything is sent. An act of an action no process delivers fails the same
     // way.
-    let acts = Arc::new(outbox(
+    let acts = Arc::new(runtime_outbox(
         &deps.pool,
         &deps.journal,
         &deps.engines,
         config.sync.enabled,
+        request_sync,
     ));
     runtime = runtime
         .handle(outbox::SEND_KIND, Arc::new(outbox::SendJob(acts.clone())))
