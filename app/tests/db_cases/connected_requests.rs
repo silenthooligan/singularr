@@ -908,3 +908,140 @@ async fn a_sync_while_waiting_does_not_confirm_or_transfer_the_request() {
         drop_role(t, &role, face).await;
     }
 }
+
+#[tokio::test]
+async fn owner_inbox_shows_one_exact_request_with_no_private_delivery_evidence() {
+    let Some(t) = TestDb::new("owner_receipt").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, queue) = create(&st);
+    let app = routes::router(st.clone());
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let id = ask_show(&face, &cookie, &[1, 2], None).await;
+    delivery
+        .process(&st.journal, &request_rules())
+        .await
+        .unwrap();
+    let act = act_for(&t.pool, id).await;
+    let path =
+        "/api/v1/requests?view=window&q=Example%20series&person=u-7&movie_size=0&show_size=1";
+    let local = format!("connected-{id}");
+    let before = get_ok(&app, path).await;
+    assert_eq!(before["window"]["order"], json!([local]));
+    assert_eq!(before["requests"][0]["by"]["name"], "Bright Friend");
+    assert_eq!(before["requests"][0]["note"], "Waiting to send");
+    assert_eq!(before["requests"][0]["what"]["seasons"], json!([1, 2]));
+    let people = "/api/v1/requests?view=people&person=u-7";
+    assert_eq!(get_ok(&app, people).await["people"][0]["requests"], 2);
+    assert_eq!(before["window"]["episodes"], json!([]));
+    assert!(!before.to_string().contains("_delivery"));
+    let key = singularr::core::auth::mint_key();
+    sqlx::query(
+        "INSERT INTO api_keys (name,prefix,sha256,scopes,created_by)
+        VALUES ('Viewer read',$1,$2,ARRAY['read'],'test')",
+    )
+    .bind(key.prefix)
+    .bind(key.sha256)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let bearer = format!("Bearer {}", key.secret);
+    let (status, _, read) = call(&app, "GET", path, &[("Authorization", &bearer)], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read["window"]["order"], json!([]));
+    assert_eq!(read["requests"], json!([]));
+    let auth = [("Authorization", bearer.as_str())];
+    let (_, _, directory) = call(&app, "GET", people, &auth, None).await;
+    assert_eq!(directory["people"][0]["requests"], 1);
+    let focus_path = "/api/v1/requests?view=window&person=u-7&movie_size=0&show_size=0";
+    let (denied, _, _) = call(
+        &app,
+        "GET",
+        &format!("{focus_path}&focus={local}"),
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(denied, StatusCode::BAD_REQUEST);
+    out.answer(Method::Post, POST, 201, r#"{"id":119}"#);
+    queue.send(act).await.unwrap();
+    sqlx::query(
+        "INSERT INTO requests (site,seerr_id,kind,tmdb_id,is_4k,request_status,
+                    media_status,status,requested_by,requested_by_id,requested_at,seasons)
+                 VALUES ('plex',119,'show',1402,false,'approved','processing','processing',
+                    'Bright Friend',7,now(),'{2,1}')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let list = "/api/v1/requests?view=window&person=u-7&movie_size=0";
+    let pending = get_ok(&app, list).await;
+    assert_eq!(pending["window"]["order"].as_array().unwrap().len(), 2);
+    let checking = get_ok(&app, &format!("{path}&status=waiting")).await;
+    assert_eq!(checking["requests"][0]["note"], "Waiting for confirmation");
+    assert_eq!(get_ok(&app, people).await["people"][0]["requests"], 2);
+    let synced: i64 = sqlx::query_scalar("SELECT id FROM requests WHERE seerr_id=119")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    for alias in [local.clone(), format!("r-{synced}")] {
+        let focused = get_ok(&app, &format!("{focus_path}&focus={alias}")).await;
+        assert_eq!(focused["window"]["order"], json!([]));
+        assert_eq!(focused["window"]["counts"], pending["window"]["counts"]);
+        assert_eq!(focused["requests"], checking["requests"]);
+        let visible = get_ok(&app, &format!("{path}&focus={alias}")).await;
+        assert_eq!(visible["window"]["order"], json!([local]));
+        assert_eq!(visible["requests"], checking["requests"]);
+    }
+    let (_, _, read) = call(
+        &app,
+        "GET",
+        &format!("{focus_path}&focus=r-{synced}"),
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(read["requests"][0]["id"], format!("r-{synced}"));
+    assert!(!read.to_string().contains("Waiting for confirmation"));
+    out.answer(Method::Get, ONE, 200, &show(119).to_string());
+    queue.confirm(act, 1, 1).await.unwrap();
+    let current = get_ok(&app, &format!("{path}&status=moving")).await;
+    let show = &current["requests"][0];
+    assert_eq!(show["id"], local);
+    assert_eq!(show["note"], "Downloading");
+    assert_eq!(
+        show["rules"][0]["detail"],
+        "Season 1 approved / Season 2 declined"
+    );
+    assert_eq!(
+        get_ok(&app, &format!("{path}&status=waiting")).await["window"]["order"],
+        json!([])
+    );
+    sqlx::query("UPDATE requests SET request_status='unknown',status='unknown' WHERE seerr_id=119")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let unknown = get_ok(&app, path).await;
+    assert_eq!(unknown["requests"][0]["note"], "Awaiting an update");
+    assert_eq!(unknown["requests"][0]["status"], "attention");
+    assert_eq!(unknown["requests"][0]["rules"], json!([]));
+    sqlx::query("UPDATE requests SET seasons='{1}' WHERE seerr_id=119")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        get_ok(&app, list).await["window"]["order"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(writes(&out), 1);
+    drop_role(t, &role, face).await;
+}

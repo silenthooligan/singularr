@@ -11,6 +11,8 @@
 
   /* ------------------------------------------------------------ vocabulary */
   const WAIT = ['requested', 'pending'];
+  const isReceipt = r => /^connected-[1-9]\d*$/.test(r?.id || '');
+  const receiptLabel = r => r.note || 'Awaiting an update';
   const MOVING = ['approved', 'missing', 'searching', 'downloading', 'importing', 'awaitingPlex', 'processing', 'attention', 'failed'];
   const DONE = ['available', 'partial'];
   const ORDER = ['requested', 'pending', 'attention', 'failed', 'missing', 'approved', 'searching', 'downloading', 'importing', 'awaitingPlex', 'processing', 'partial', 'available', 'declined'];
@@ -261,6 +263,7 @@
   const where = (r, steps) => { const st = settled(r); return html`<span class="rq-where">${steps ? (st === 'declined' ? html`<span class="rq-nosteps"></span>` : MQ.steps(st, true)) : ''}${MQ.stateDot(st, st === r.status ? statusLabel(r) : MQ.state(st).label)}</span>`; };
   const queueOf = r => (r.queue || []).map(id => queueById.get(id)).filter(Boolean);
   function fileCell(r) {
+    if (isReceipt(r)) return '';
     const q = queueOf(r)[0];
     if (q) return html`<span class="mq-cell-two rq-file">${MQ.quality(q)}<small class="mono" data-tip="${q.release || ''}">${q.release || ''}</small></span>`;
     const f = r.file || files.get(r.title.id);
@@ -278,6 +281,7 @@
     return html`<span class="mq-cell-two rq-what"><b>${a.text}</b>${count ? html`<small>${count}</small>` : ''}</span>`;
   }
   function progressCell(r) {
+    if (isReceipt(r)) return '';
     if (r.intentId) return r.status === 'available' ? html`<span>Verified in Plex</span>` : html`<span class="faint">Unverified</span>`;
     if (r.nativeId) return r.status === 'available' ? html`<span>In Plex</span>` : '';
     if (r.status === 'declined') return '';
@@ -296,13 +300,15 @@
       : MQ.act('Decline', { icon: 'x', needs: 'requests' });
     return html`<span class="rq-acts">${approve}${decline}</span>`;
   }
-  const rowEnd = r => r.nativeId ? html`<button type="button" class="mq-btn mq-btn--sm" data-native-open="${r.id}" aria-label="Manage ${r.title.title}">Manage</button>` : r.intentId ? html`<button type="button" class="mq-btn mq-btn--sm" data-episode-open="${r.id}" aria-label="Manage ${r.title.title} ${r.code}">Manage</button>` : (isWait(r) ? decide(r) : html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-more aria-label="More actions">${icon('more')}</button>`);
+  const rowEnd = r => isReceipt(r) ? html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-receipt="${r.id}" aria-label="Details for ${r.title.title}">Details</button>` : r.nativeId ? html`<button type="button" class="mq-btn mq-btn--sm" data-native-open="${r.id}" aria-label="Manage ${r.title.title}">Manage</button>` : r.intentId ? html`<button type="button" class="mq-btn mq-btn--sm" data-episode-open="${r.id}" aria-label="Manage ${r.title.title} ${r.code}">Manage</button>` : (isWait(r) ? decide(r) : html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-more aria-label="More actions">${icon('more')}</button>`);
 
   /* --------------------------------------------------------------- columns */
   function columns(kind) {
     const titleSub = r => (r.note && ['attention', 'failed', 'requested'].includes(r.status) ? { note: r.note, noteTone: r.status === 'requested' ? 'warn' : '' } : {});
     const cols = [
-      { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, width: kind === 'show' ? '25%' : '28%', value: r => r.title.title, render: r => r.nativeId
+      { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, width: kind === 'show' ? '25%' : '28%', value: r => r.title.title, render: r => isReceipt(r)
+        ? html`<span class="mq-cell-two"><a href="${MQ.to('requests', null, {kind, id:r.id})}" data-receipt="${r.id}">${r.title.title}</a><small>Viewer request</small></span>`
+        : r.nativeId
         ? html`<span class="mq-cell-two"><a href="${MQ.link(r.title.id)}" data-native-open="${r.id}">${r.title.title}</a><small>${[r.reason, r.trimmed].filter(Boolean).join(' · ') || 'Viewer request' + (r.code ? ' · ' + r.code : '')}</small></span>`
         : r.intentId
         ? html`<span class="mq-cell-two"><a href="${MQ.to('requests', null, {kind:'show', id:r.id})}" data-episode-open="${r.id}">${r.title.title}</a><small>Viewer request · ${r.code}</small></span>`
@@ -311,7 +317,7 @@
       { key: 'by', label: 'Requested by', cls: 'hide-md', value: r => r.by?.name || '', render: r => who(r.by) },
       { key: 'at', label: 'Date', type: 'rel', cls: 'c-dim' },
       { key: 'target', label: 'Target', align: 'center', width: '64px', value: r => r.intentId ? '' : r.target || 'HD', render: r => r.intentId ? html`<span class="faint">—</span>` : target(r) },
-      { key: 'status', label: 'Status', live: true, value: r => r.nativeId ? MQ.nativeRequests.label(r.status) : r.intentId ? MQ.episodes.label(r.status) : MQ.state(settled(r)).label, sortValue: r => ORDER.indexOf(settled(r)), render: r => r.nativeId ? MQ.nativeRequests.badge(r.status) : r.intentId ? MQ.episodes.badge(r.status) : where(r, kind === 'movie') },
+      { key: 'status', label: 'Status', live: true, value: r => isReceipt(r) ? receiptLabel(r) : r.nativeId ? MQ.nativeRequests.label(r.status) : r.intentId ? MQ.episodes.label(r.status) : MQ.state(settled(r)).label, sortValue: r => ORDER.indexOf(settled(r)), render: r => isReceipt(r) ? MQ.stateDot(r.status, receiptLabel(r)) : r.nativeId ? MQ.nativeRequests.badge(r.status) : r.intentId ? MQ.episodes.badge(r.status) : where(r, kind === 'movie') },
       kind === 'movie' && { key: 'file', label: 'Release or file', live: true, cls: 'hide-lg', sort: false, render: fileCell },
       kind === 'show' && { key: 'progress', label: 'In the library', type: 'progress', width: '160px', live: true, m: 'sub', value: r => { const p = episodeProgress(r); return p && p.asked ? p.have / p.asked : null; }, render: progressCell, tip: 'Episodes available of requested' },
       { key: 'actions', label: '', sort: false, always: true, td: 'c-actions', m: 'hide', render: rowEnd },
@@ -381,7 +387,32 @@
     return html`<ol class="mq-timeline">${events.map(e => html`<li><time>${fmt.datetime(e.at)}</time><div data-tone="${TONE[e.stage] || 'mute'}"><b>${e.title}</b><p>${e.detail}</p></div></li>`)}
       ${now ? html`<li><time>Now</time><div data-tone="${TONE[r.status] || 'mute'}"><b>${statusLabel(r)}</b></div></li>` : ''}</ol>`;
   }
+  function openReceipt(r, id = r.id) {
+    openId = id;
+    const show = kindOf(r) === 'show';
+    const t = r.title;
+    const scope = show ? askedWords(r.what).text : 'Movie';
+    const decisions = r.rules?.[0]?.detail;
+    const heading = r.note || 'Awaiting an update';
+    return MQ.drawer({
+      title: html`<a href="${MQ.link(t.id)}">${t.title}</a>${t.year ? html` <span class="muted">(${t.year})</span>` : ''}`,
+      label: t.title, sub: 'Viewer request',
+      body: html`
+        <h4>Status</h4>${MQ.stateDot(r.status, heading)}
+        <h4>Request</h4><p>${scope} · ${r.target || 'HD'}</p>
+        ${decisions ? html`<h4>Season decisions</h4><p>${decisions}</p>` : ''}
+        <h4>Requested by</h4>${who(r.by)}
+        ${r.at ? html`<p class="muted">${fmt.rel(r.at)}</p>` : ''}`,
+      foot: html`<span class="mq-spacer"></span><a class="mq-btn mq-btn--ghost" href="${MQ.link(t.id)}">Open title${icon('right', 'mq-icon--sm')}</a>`,
+      onClose: () => {
+        if (openId === id) { openId = null; if (MQ.hash.get('id') === id) MQ.hash.set({ id: null }); }
+        MQ.table.unmark();
+      },
+    });
+  }
+
   function openRequest(r) {
+    if (isReceipt(r)) return openReceipt(r);
     openId = r.id;
     const t = r.title;
     const show = kindOf(r) === 'show';
@@ -568,6 +599,7 @@
 
     view.onclick = e => {
       if (e.target.closest("[data-retry-window]")) { scheduleWindow(view, true); return; }
+      const receipt = e.target.closest('[data-receipt]'); if (receipt) { e.preventDefault(); MQ.hash.set({ id: receipt.dataset.receipt }); return; }
       const native = e.target.closest('[data-episode-open]'); if (native) { e.preventDefault(); MQ.hash.set({ id: native.dataset.episodeOpen }); return; }
       const fulfilled = e.target.closest('[data-native-open]'); if (fulfilled) { e.preventDefault(); openNative(fulfilled.dataset.nativeOpen); return; }
       const v = e.target.closest('[data-rqview]');
@@ -597,7 +629,7 @@
     const list = (kind, label) => {
       const of = mine.filter(r => kindOf(r) === kind);
       if (!of.length) return '';
-      return html`<h4>${label} (${fmt.num(personWindow ? countWindow(kind, "all", "matched", personWindow) : of.length)})</h4><div class="mq-panel"><div class="mq-list">${of.slice(0, 6).map(r => html`<a class="mq-list-row" href="#" data-open-req="${r.id}" style="grid-template-columns:auto minmax(0,1fr) auto">${MQ.art(r.title.poster, 'w92', '', 'mq-thumb')}<div><b>${r.title.title}</b><small>${MQ.join([kind === 'show' ? askedWords(r.what).text : '', r.at ? fmt.rel(r.at) : ''], ' · ')}</small></div>${MQ.stateDot(r.status)}</a>`)}</div></div>`;
+      return html`<h4>${label} (${fmt.num(personWindow ? countWindow(kind, "all", "matched", personWindow) : of.length)})</h4><div class="mq-panel"><div class="mq-list">${of.slice(0, 6).map(r => html`<a class="mq-list-row" href="#" data-open-req="${r.id}" style="grid-template-columns:auto minmax(0,1fr) auto">${MQ.art(r.title.poster, 'w92', '', 'mq-thumb')}<div><b>${r.title.title}</b><small>${MQ.join([kind === 'show' ? askedWords(r.what).text : '', r.at ? fmt.rel(r.at) : ''], ' · ')}</small></div>${isReceipt(r) ? MQ.stateDot(r.status, receiptLabel(r)) : MQ.stateDot(r.status)}</a>`)}</div></div>`;
     };
     const history = () => mine.length ? html`${list('movie', 'Movie requests')}${list('show', 'Show requests')}` : html`<h4>Requests</h4><p class="muted">No requests</p>`;
     const drawer = MQ.drawer({
@@ -669,13 +701,15 @@
       });
       return;
     }
-    if (!r && data.window && /^r-[1-9]\d*$/.test(id)) {
+    if (!r && data.window && /^(?:r|connected)-[1-9]\d*$/.test(id)) {
       if (focusLoading === id) return;
       focusLoading = id;
       MQ.api('/requests?' + new URLSearchParams({view:'window',movie_size:0,show_size:0,focus:id})).then(answer => {
         if (focusLoading !== id || MQ.hash.get('id') !== id) return;
-        const item = answer?.requests?.find(x => x.id === id);
-        if (item) { loadQueueDetails([item]); openRequest(item); }
+        // A focus-only window resolves a synced link to its single read-only receipt.
+        const item = answer?.requests?.length === 1 ? answer.requests[0] : null;
+        if (isReceipt(item) && (item.id === id || id.startsWith('r-'))) openReceipt(item, id);
+        else if (item?.id === id) { loadQueueDetails([item]); openRequest(item); }
         else MQ.toast(answer?.window ? 'Request no longer available' : 'Could not load request');
       }).finally(() => { if (focusLoading === id) focusLoading = null; });
       return;

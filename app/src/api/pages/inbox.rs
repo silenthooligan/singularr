@@ -1,5 +1,6 @@
 //! A bounded window over the request history. Signed keys distinguish synced
-//! requests from owner-visible episode intents inside SQL only.
+//! requests from owner-visible portal intents inside SQL only.
+mod connected;
 use super::model::{InboxCount, InboxEpisode, InboxWindow, RequestsPage};
 use super::requests;
 use crate::api::state::AppState;
@@ -29,7 +30,7 @@ pub(super) struct InboxQuery {
     /// Column and direction, for example title:asc or at:desc.
     movie_sort: Option<String>,
     show_sort: Option<String>,
-    /// Include one synced request by its r-ID, even if it lies outside the window.
+    /// Include a synced r-ID or an owner-visible connected-ID outside the window.
     focus: Option<String>,
 }
 
@@ -94,10 +95,20 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
         return Err(AppError::bad_request("Invalid inbox filter or page size"));
     }
     let person = q.person.as_deref().map(|s| number(s, "u-")).transpose()?;
-    let focus = q.focus.as_deref().map(|s| number(s, "r-")).transpose()?;
+    let (focus, receipt_focus) = match q.focus.as_deref() {
+        Some(id) if owner && id.starts_with("connected-") => {
+            (None, Some(number(id, "connected-")?))
+        }
+        Some(id) => (Some(number(id, "r-")?), None),
+        None => (None, None),
+    };
     let (movies, _) = sorting(q.movie_sort.as_deref(), "movie")?;
     let (shows, seasons) = sorting(q.show_sort.as_deref(), "show")?;
     let sql = include_str!("../../requests/inbox.sql")
+        .replace(
+            "/*CONNECTED*/",
+            include_str!("../../requests/connected/inbox.sql"),
+        )
         .replace("/*MOVIE_SORT*/", &movies)
         .replace("/*SHOW_SORT*/", &shows)
         .replace("/*SEASON_SORT*/", if seasons { "true" } else { "false" });
@@ -115,7 +126,14 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
             downloading.push(m.title_id);
         }
     }
-    type Group = (String, String, i64, i64, Vec<i64>);
+    type Group = (
+        String,
+        String,
+        i64,
+        i64,
+        Vec<i64>,
+        sqlx::types::Json<Vec<connected::Receipt>>,
+    );
     let groups = sqlx::query_as::<_, Group>(sqlx::AssertSqlSafe(sql))
         .bind(owner)
         .bind(stuck)
@@ -128,12 +146,19 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
         .bind(i64::from(q.movie_page.unwrap_or(1)))
         .bind(i32::from(show_size))
         .bind(i64::from(q.show_page.unwrap_or(1)))
+        .bind(receipt_focus)
+        .bind(focus)
         .fetch_all(&state.pool)
         .await?;
     let mut counts = Vec::new();
     let mut keys = Vec::new();
-    for (kind, bucket, overall, matched, ids) in groups {
-        if bucket == "page" {
+    let mut receipts = std::collections::BTreeMap::new();
+    let mut focused_receipt = false;
+    for (kind, bucket, overall, matched, ids, items) in groups {
+        receipts.extend(items.0.into_iter().map(|r| (r.id, r)));
+        if bucket == "focus" {
+            focused_receipt = true;
+        } else if bucket == "page" {
             keys.extend(ids);
         } else {
             counts.push(InboxCount {
@@ -146,11 +171,16 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
     }
     let mut synced: Vec<_> = keys.iter().copied().filter(|id| *id > 0).collect();
     if let Some(id) = focus
+        && !focused_receipt
         && !synced.contains(&id)
     {
         synced.push(id);
     }
-    let episodes: Vec<_> = keys.iter().filter(|id| **id < 0).map(|id| -id).collect();
+    let episodes: Vec<_> = keys
+        .iter()
+        .filter(|id| **id < 0 && !receipts.contains_key(&-**id))
+        .map(|id| -id)
+        .collect();
     let episodes = if episodes.is_empty() {
         Vec::new()
     } else {
@@ -170,11 +200,16 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
         .map(|id| {
             if id > 0 {
                 format!("r-{id}")
+            } else if receipts.contains_key(&-id) {
+                format!("connected-{}", -id)
             } else {
                 format!("episode-{}", -id)
             }
         })
         .collect();
+    answer
+        .requests
+        .extend(receipts.into_values().map(connected::Receipt::item));
     answer.window = Some(InboxWindow {
         counts,
         order,

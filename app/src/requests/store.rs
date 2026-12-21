@@ -300,28 +300,32 @@ pub async fn directory(
     episodes_visible: bool,
     person: Option<i64>,
 ) -> Result<Vec<(i64, String, bool, i64)>, sqlx::Error> {
-    sqlx::query_as(
-        "WITH recent AS (
-             SELECT requested_by_id, requested_by, requested_at, id FROM requests
+    sqlx::query_as(concat!(
+        include_str!("connected/inbox.sql"),
+        ", recent AS (
+             SELECT requested_by_id, requested_by, requested_at, r.id FROM requests r
+             WHERE NOT EXISTS (SELECT FROM connected c WHERE c.synced_id=r.id)
+             UNION ALL
+             SELECT person_id,person,at,-id FROM connected
              UNION ALL
              SELECT i.seerr_user_id,i.display_name,i.created_at,-i.id FROM request_intents i
              JOIN episode_fulfillment_facts f ON f.id=i.id
-             WHERE $2 AND i.tmdb_id>0 AND i.episode_number>0 AND i.seasons[1]>=0
+             WHERE $1 AND i.tmdb_id>0 AND i.episode_number>0 AND i.seasons[1]>=0
          ), counts AS (
              SELECT requested_by_id AS id, count(*) AS total,
                     (array_agg(requested_by ORDER BY requested_at DESC, id DESC))[1] AS name
              FROM recent WHERE requested_by_id IS NOT NULL
                AND ($3::bigint IS NULL OR requested_by_id=$3) GROUP BY requested_by_id
          ), accounts AS (
-             SELECT seerr_user_id, display_name, is_owner FROM seerr_users WHERE site=$1
+             SELECT seerr_user_id, display_name, is_owner FROM seerr_users WHERE site=$2
                AND ($3::bigint IS NULL OR seerr_user_id=$3)
          )
          SELECT COALESCE(a.seerr_user_id,c.id), COALESCE(a.display_name,c.name),
                 COALESCE(a.is_owner,false), COALESCE(c.total,0)
          FROM accounts a FULL JOIN counts c ON a.seerr_user_id=c.id
          ORDER BY COALESCE(c.total,0) DESC, lower(COALESCE(a.display_name,c.name)), COALESCE(a.seerr_user_id,c.id)"
-    )
-    .bind(site).bind(episodes_visible).bind(person).fetch_all(pool).await
+    ))
+    .bind(episodes_visible).bind(site).bind(person).fetch_all(pool).await
 }
 
 /// The accounts of a request site, by name.

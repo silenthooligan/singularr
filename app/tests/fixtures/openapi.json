@@ -13110,7 +13110,7 @@
           {
             "name": "focus",
             "in": "query",
-            "description": "Include one synced request by its r-ID, even if it lies outside the window.",
+            "description": "Include a synced r-ID or an owner-visible connected-ID outside the window.",
             "required": false,
             "schema": {
               "type": "string"

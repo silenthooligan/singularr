@@ -1,10 +1,10 @@
 -- Keep the ranking projection narrow. Only the IDs in the two requested windows
 -- go on to artwork, provider ratings, season rules and download enrichment.
-WITH source AS NOT MATERIALIZED (
+/*CONNECTED*/, source AS NOT MATERIALIZED (
     SELECT r.id, r.kind, coalesce(m.title,t.title,'Unknown title') AS title,
            coalesce(m.year,t.year) AS year, r.requested_by AS person, r.requested_by_id AS person_id,
            r.requested_at AS at, CASE WHEN r.is_4k THEN '4K' ELSE 'HD' END AS target,
-           r.title_id, r.seasons, NULL::integer AS episode,
+           r.title_id, r.seasons, NULL::integer AS episode,NULL::text AS receipt_label,
            CASE WHEN r.request_status = 'pending' THEN 'requested'
                 WHEN r.request_status = 'declined' THEN 'declined'
                 WHEN r.request_status = 'failed' THEN 'failed'
@@ -19,9 +19,13 @@ WITH source AS NOT MATERIALIZED (
       FROM requests r
       LEFT JOIN request_media m ON m.kind=r.kind AND m.tmdb_id=r.tmdb_id
       LEFT JOIN titles t ON t.id=r.title_id
+     WHERE NOT EXISTS (SELECT FROM connected c WHERE c.synced_id=r.id)
+    UNION ALL
+    SELECT -c.id,c.kind,c.title,c.year,c.person,c.person_id,c.at,'HD',NULL,c.seasons,NULL,
+           concat_ws(' ',c.label,c.detail),c.status FROM connected c
     UNION ALL
     SELECT -i.id,'show',coalesce(i.title,'Show ' || i.tmdb_id),i.year,i.display_name,i.seerr_user_id,
-           i.created_at,NULL,NULL,i.seasons,i.episode_number,f.state
+           i.created_at,NULL,NULL,i.seasons,i.episode_number,NULL,f.state
       FROM request_intents i JOIN episode_fulfillment_facts f ON f.id=i.id
      WHERE $1 AND i.tmdb_id>0 AND i.episode_number>0 AND i.seasons[1]>=0
 ), indexed AS NOT MATERIALIZED (
@@ -31,7 +35,7 @@ WITH source AS NOT MATERIALIZED (
                 WHEN status='declined' THEN 'declined' ELSE 'moving' END AS bucket,
            ($5::bigint IS NULL OR person_id=$5) AND (cardinality($6::text[]) = 0 OR NOT EXISTS (
                SELECT FROM unnest($6::text[]) word WHERE strpos(lower(concat_ws(' ',
-                   title,year,person,kind,target,status,
+                   title,year,person,kind,target,status,receipt_label,
                    CASE WHEN status IN ('requested','pending') THEN 'pending awaiting approval'
                         WHEN status='awaitingPlex' THEN 'awaiting Plex'
                         WHEN status='attention' THEN 'needs attention'
@@ -49,7 +53,7 @@ WITH source AS NOT MATERIALIZED (
       CROSS JOIN LATERAL (SELECT coalesce(sum(c.matched),0)::bigint AS total FROM counts c
                           WHERE c.kind=p.kind AND ($7='all' OR c.bucket=$7)) n
      WHERE p.size>0 AND n.total>0
-)
+), result AS (
 SELECT kind,bucket,overall,matched,'{}'::bigint[] AS ids FROM counts
 UNION ALL
 SELECT p.kind,'page',0,0,CASE p.kind WHEN 'movie' THEN ARRAY(
@@ -68,3 +72,11 @@ SELECT p.kind,'page',0,0,CASE p.kind WHEN 'movie' THEN ARRAY(
      ORDER BY /*SHOW_SORT*/, abs(i.id) DESC,i.id DESC
      LIMIT p.size OFFSET p.skip
 ) END FROM pages p
+UNION ALL
+SELECT kind,'focus',0,0,ARRAY[-id] FROM connected
+WHERE id=$12 OR synced_id=$13
+)
+SELECT result.*, (
+    SELECT coalesce(jsonb_agg(to_jsonb(c)-'synced_id'),'[]'::jsonb)
+    FROM connected c WHERE -c.id=ANY(result.ids)
+) FROM result
