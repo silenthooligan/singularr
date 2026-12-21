@@ -45,6 +45,8 @@ pub mod nzbget;
 #[cfg(feature = "ssr")]
 pub mod plex;
 #[cfg(feature = "ssr")]
+pub(crate) mod processors;
+#[cfg(feature = "ssr")]
 pub mod qbit;
 #[cfg(feature = "ssr")]
 pub mod sabnzbd;
@@ -68,10 +70,8 @@ pub mod transmission;
 #[cfg(feature = "ssr")]
 pub use singularr_sdk::kinds::*;
 
-/// The name Singularr gives a service for itself when it hands a file over, so the
-/// service's own record of the job says who asked.
 #[cfg(feature = "ssr")]
-pub const SENDER: &str = "singularr";
+pub use singularr_connector_processing::SENDER;
 
 /// The names this product sent under before, which a service's records still hold.
 #[cfg(feature = "ssr")]

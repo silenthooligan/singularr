@@ -3173,6 +3173,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "singularr-api",
+ "singularr-connector-processing",
  "singularr-connector-prowlarr",
  "singularr-connector-tautulli",
  "singularr-connector-znab",
@@ -3202,6 +3203,17 @@ dependencies = [
  "serde",
  "serde_json",
  "utoipa",
+]
+
+[[package]]
+name = "singularr-connector-processing"
+version = "0.3.2-dev.1"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "singularr-core",
+ "singularr-sdk",
+ "tokio",
 ]
 
 [[package]]

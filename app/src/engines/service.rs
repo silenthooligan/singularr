@@ -4,7 +4,6 @@
 use super::access::{AccessBook, AccessState};
 use super::arr::{self, ArrClient, Radarr, Sonarr};
 use super::clients;
-use super::hush::{self, Hush};
 #[cfg(feature = "alternate-media-servers")]
 use super::jellyfin::{self, Dialect, Jellyfin};
 use super::model::{EngineStatus, IntegrationView, ShadowParseRequest, ShadowParseResponse};
@@ -12,14 +11,12 @@ use super::plex::{self, Plex};
 use super::seerr::{self, Seerr};
 use super::store;
 use super::tautulli::{self, Tautulli};
-use super::tdarr::{self, Tdarr};
 use super::{
     DownloadClient, FoundRelease, LibraryEngine, MediaServer, PlayHistory, Processor, RequestSite,
 };
 use crate::catalog::model::ArrReading;
 use crate::core::config::{
     ArrKind, Config, Integration, IntegrationType, MediaServerConfig, MediaServerKind,
-    ProcessorKind,
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::geoip::{self, GeoIp};
@@ -248,10 +245,7 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
     }
     for p in &config.processors {
         if let Some(url) = &p.url {
-            let calls = match p.kind {
-                ProcessorKind::Tdarr => tdarr::calls(),
-                ProcessorKind::Hush => hush::calls(),
-            };
+            let calls = (super::processors::registration(p.kind).calls)();
             allow.allow_integration(&p.id, url, calls)?;
         }
     }
@@ -352,14 +346,7 @@ impl EngineSet {
         }
         let mut processors: Vec<Arc<dyn Processor>> = Vec::new();
         for p in &config.processors {
-            let adapter: Option<Arc<dyn Processor>> = match p.kind {
-                ProcessorKind::Tdarr => {
-                    Tdarr::new(p, out.clone()).map(|t| Arc::new(t) as Arc<dyn Processor>)
-                }
-                ProcessorKind::Hush => {
-                    Hush::new(p, out.clone()).map(|h| Arc::new(h) as Arc<dyn Processor>)
-                }
-            };
+            let adapter = super::processors::connect(p, out);
             slots.push(EngineSlot {
                 id: p.id.clone(),
                 kind: p.kind.as_str().to_string(),

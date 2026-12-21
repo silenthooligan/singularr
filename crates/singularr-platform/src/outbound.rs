@@ -1016,14 +1016,33 @@ impl Outbound {
         }
     }
 
-    /// A call checked (as the target under `key`, when one is named), or refused: a refusal is
-    /// logged and counted.
+    /// Check the destination before an adapter supplies a credential. An integration
+    /// name can also be the label of a host service. That service accepts unrestricted
+    /// calls, so it cannot supply the authority for an integration read or action.
+    /// Sending still checks the request again, including its current grant.
+    pub fn admit_integration(
+        &self,
+        req: &OutRequest,
+        integration: &str,
+    ) -> Result<(), OutboundError> {
+        let selected = self.admit(req, None)?;
+        if selected.target || selected.class == Class::Own || selected.label != integration {
+            let error = OutboundError::AuthorityUnavailable;
+            Self::refused(req.method, &error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn refused(method: Method, error: &OutboundError) {
+        tracing::warn!(target: "singularr::outbound", method = method.as_str(), error = %error, "refused");
+        metrics::counter!("singularr_outbound_refused_total").increment(1);
+    }
+
+    /// Check the call against a named target when supplied. Count each refusal once.
     fn admit(&self, req: &OutRequest, key: Option<&str>) -> Result<Checked, OutboundError> {
         self.check_under(req.method, &req.url, &req.body, key)
-            .inspect_err(|e| {
-            tracing::warn!(target: "singularr::outbound", method = req.method.as_str(), error = %e, "refused");
-            metrics::counter!("singularr_outbound_refused_total").increment(1);
-        })
+            .inspect_err(|e| Self::refused(req.method, e))
     }
 
     /// Send a checked call, then log and count what came back.

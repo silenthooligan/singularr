@@ -26,10 +26,6 @@ const TORRENTS: CountWords = words("torrents", "torrent", "torrents");
 const DOWNLOADS: CountWords = words("downloads", "download", "downloads");
 const REQUESTS: CountWords = words("requests", "request", "requests");
 const PENDING: CountWords = words("pending_on_site", "pending", "pending");
-const RUNS: CountWords = words("runs", "run", "runs");
-const RUNS_OPEN: CountWords = words("runs_open", "open", "open");
-const NODES: CountWords = words("nodes", "node", "nodes");
-const BUSY: CountWords = words("workers_busy", "busy", "busy");
 const PLAYS: CountWords = words("plays", "play", "plays");
 
 const fn pass(field: &'static str, label: &'static str, setting: &'static str) -> PassSpec {
@@ -95,13 +91,6 @@ const TORRENT_READS: &[&str] = &[
     "Category and tracker",
 ];
 const DOWNLOAD_PASSES: &[PassSpec] = &[pass("syncEvery", "Sync interval", "jobs.downloads")];
-const PROCESSING_PASSES: &[PassSpec] = &[pass(
-    "syncEvery",
-    "Sync interval",
-    "jobs.processing.syncEvery",
-)];
-const PROCESSING_COUNTS: &[CountWords] = &[RUNS, RUNS_OPEN, NODES, BUSY];
-
 pub const PLEX: Manifest = Manifest {
     type_id: "plex",
     name: "Plex",
@@ -298,60 +287,8 @@ pub const NZBGET: Manifest = Manifest {
 
 pub use singularr_connector_prowlarr::MANIFEST as PROWLARR;
 
-/// Tdarr can run without a key.
-pub const TDARR: Manifest = Manifest {
-    type_id: "tdarr",
-    name: "Tdarr",
-    label: "Tdarr",
-    kinds: &[Kind::Processor],
-    group: Group::Processing,
-    role: "processing",
-    description: "Worker nodes, queues, active workers, libraries and flows",
-    reads: &[
-        "Version",
-        "Nodes, worker limits and queue lengths",
-        "Active workers",
-        "Libraries and flows",
-        "Statistics",
-        "File status of open runs",
-    ],
-    env_prefixes: &["TDARR"],
-    secret: secret("apiKey", "API key", "API_KEY", true),
-    takes_user: false,
-    // Its own screen, where a flow's Open in Tdarr goes, when it is not at the address Singularr
-    // reads it at (the server port, 8266).
-    web_url: true,
-    default_address: "http://tdarr:8265",
-    max_instances: None,
-    actions: super::tdarr::ACTIONS,
-    passes: PROCESSING_PASSES,
-    counts: PROCESSING_COUNTS,
-    maturity: Maturity::Stable,
-    http: HttpProfile::DEFAULT,
-};
-
-/// The HUSH bridge: it stages files for a worker and imports what the worker made. It has no
-/// port of its own to name. It needs a key only when it is set up to ask for one.
-pub const HUSH: Manifest = Manifest {
-    type_id: "hush",
-    name: "HUSH",
-    label: "HUSH",
-    description: "Processing runs, their results and imports",
-    reads: &[
-        "Runs: flow, trigger, state, source, output and result",
-        "Run events",
-        "Ledger and watcher status",
-        "Flow options for a file",
-    ],
-    env_prefixes: &["HUSH"],
-    secret: SecretSpec {
-        help: Some("Needed only when the service requires a key"),
-        ..secret("apiKey", "API key", "API_KEY", true)
-    },
-    default_address: "http://hush",
-    actions: super::hush::ACTIONS,
-    ..TDARR
-};
+pub const TDARR: Manifest = *singularr_connector_processing::WORKER.manifest;
+pub const HUSH: Manifest = *singularr_connector_processing::BRIDGE.manifest;
 
 /// `PLEXSEERR` is the older name of `SEERR` and keeps working.
 pub const SEERR: Manifest = Manifest {
