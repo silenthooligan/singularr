@@ -1,4 +1,4 @@
-use singularr_connector_tautulli::{MANIFEST, PAGE_MAX, Tautulli, calls};
+use singularr_connector_tautulli::{Endpoint, PAGE_MAX, REGISTRATION};
 use singularr_sdk::NaiveDate;
 use singularr_sdk::async_trait;
 use singularr_sdk::error::OutboundError;
@@ -11,6 +11,12 @@ type Query = Vec<(String, String)>;
 struct Reply {
     body: &'static str,
     queries: Mutex<Vec<Query>>,
+}
+
+impl Endpoint for Reply {
+    fn scrubbed(&self, text: &str) -> String {
+        text.to_owned()
+    }
 }
 
 #[async_trait]
@@ -35,20 +41,17 @@ fn adapter(body: &'static str) -> (Box<dyn PlayHistory>, Arc<Reply>) {
         body,
         queries: Mutex::default(),
     });
-    let adapter = Tautulli::new(
-        "family-history".into(),
-        "fixture key".into(),
-        endpoint.clone(),
-    );
+    let adapter = (REGISTRATION.connect)("family-history".into(), endpoint.clone());
     (Box::new(adapter), endpoint)
 }
 
 #[test]
 fn manifest_and_read_commands_conform_to_the_sdk() {
-    singularr_sdk::testkit::check_manifest(&MANIFEST).unwrap();
-    check_calls(&calls()).unwrap();
-    assert_eq!(MANIFEST.type_id, "tautulli");
-    assert!(MANIFEST.actions.is_empty());
+    let m = REGISTRATION.manifest;
+    singularr_sdk::testkit::check_manifest(m).unwrap();
+    check_calls(&(REGISTRATION.calls)()).unwrap();
+    assert_eq!(m.type_id, "tautulli");
+    assert!(m.actions.is_empty());
 }
 
 #[tokio::test]
@@ -66,7 +69,6 @@ async fn paging_uses_source_rows_and_passes_filters_as_data() {
     assert_eq!(
         calls[0],
         [
-            ("apikey".into(), "fixture key".into()),
             ("cmd".into(), "get_history".into()),
             ("grouping".into(), "0".into()),
             ("start".into(), "3".into()),

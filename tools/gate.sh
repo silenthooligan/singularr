@@ -247,7 +247,7 @@ connector_dependencies() {
     return 1
   fi
 }
-for connector in processing requests metadata downloads servers managers notifications; do
+for connector in znab prowlarr tautulli processing requests metadata downloads servers managers notifications; do
   step other "$connector connector dependency check" connector_dependencies "$connector"
 done
 for connector in znab prowlarr tautulli processing requests metadata downloads servers managers notifications; do

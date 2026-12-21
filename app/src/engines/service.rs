@@ -237,7 +237,11 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
         .filter(|i| i.kind == IntegrationType::Prowlarr && i.configured())
     {
         if let Some(url) = &i.url {
-            allow.allow_integration(&i.id, url, singularr_connector_prowlarr::calls())?;
+            allow.allow_integration(
+                &i.id,
+                url,
+                (singularr_connector_prowlarr::REGISTRATION.calls)(),
+            )?;
         }
     }
     for site in config.seerr.iter().filter(|s| s.configured()) {
@@ -254,7 +258,11 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
     if let Some(t) = config.tautulli.as_ref().filter(|t| t.configured())
         && let Some(url) = &t.url
     {
-        allow.allow_integration(&t.id, url, tautulli::calls())?;
+        allow.allow_integration(
+            &t.id,
+            url,
+            (singularr_connector_tautulli::REGISTRATION.calls)(),
+        )?;
     }
     for p in &config.processors {
         if let Some(url) = &p.url {
@@ -389,17 +397,11 @@ impl EngineSet {
                 configured,
             });
             if let (Some(base), Some(key)) = (&i.url, &i.secret) {
-                use singularr_connector_prowlarr::{INDEXERS, PROFILES, Prowlarr, STATUS};
-                let endpoint = |path: &str| {
-                    out.api_key_endpoint(format!("{}{path}", base.trim_end_matches('/')), key)
-                };
-                indexers.push(Arc::new(Prowlarr::new(
-                    i.id.clone(),
-                    endpoint(INDEXERS),
-                    endpoint(PROFILES),
-                    endpoint(STATUS),
-                    endpoint(singularr_connector_prowlarr::SEARCH),
-                )));
+                let source = singularr_connector_prowlarr::REGISTRATION
+                    .connect(i.id.clone(), |path| {
+                        out.api_key_endpoint(&i.id, base, path, key)
+                    });
+                indexers.push(Arc::new(source));
             }
         }
         let mut set = EngineSet::new(arrs, download_clients, slots)
@@ -898,6 +900,94 @@ mod tests {
                 ..config
             };
             assert!(media_server(&missing, &settings, &out, &mut plexes).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn history_and_indexer_credentials_stay_at_the_configured_base() {
+        use crate::core::outbound::{Allowlist, recorded::Recorded};
+        let history = "http://192.0.2.101:8181/history";
+        let search = "http://192.0.2.102:9696/search";
+        let config = Config::from(&BTreeMap::from([
+            (
+                "DATABASE_URL",
+                "postgres://singularr:x@127.0.0.1:1/singularr",
+            ),
+            ("TAUTULLI_URL", history),
+            ("TAUTULLI_API_KEY", "fixture"),
+            ("PROWLARR_URL", search),
+            ("PROWLARR_API_KEY", "fixture"),
+        ]))
+        .unwrap();
+        for same_label in [false, true] {
+            let mut allow = Allowlist::default();
+            for (id, url) in [("tautulli", history), ("prowlarr", search)] {
+                allow
+                    .allow_integration(
+                        if same_label { id } else { "other" },
+                        &format!("{url}/api"),
+                        Default::default(),
+                    )
+                    .unwrap();
+            }
+            let recorded = Recorded::new();
+            let out = Outbound::with_transport(allow, recorded.clone());
+            let engines = EngineSet::from_config(&config, &out);
+            assert!(
+                engines
+                    .play_history
+                    .as_ref()
+                    .unwrap()
+                    .status()
+                    .await
+                    .is_err()
+            );
+            assert!(engines.indexers[0].inventory().await.is_err());
+            assert!(
+                recorded.calls_sent().is_empty(),
+                "A credential was sent to another registration"
+            );
+        }
+        let recorded = Recorded::new();
+        recorded.answer(
+            Method::Get,
+            "/history/api/v2",
+            200,
+            r#"{"response":{"result":"success","data":{"tautulli_version":"v3"}}}"#,
+        );
+        recorded.answer(Method::Get, "/search/api/v1/", 200, "[]");
+        let out = Outbound::with_transport(allowlist(&config).unwrap(), recorded.clone());
+        let engines = EngineSet::from_config(&config, &out);
+        assert_eq!(
+            engines
+                .play_history
+                .as_ref()
+                .unwrap()
+                .status()
+                .await
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("v3")
+        );
+        engines.indexers[0].inventory().await.unwrap();
+        let sent = recorded.calls_sent();
+        assert_eq!(sent.len(), 4);
+        assert!(
+            sent[0]
+                .url
+                .starts_with(&format!("{history}/api/v2?apikey=fixture&cmd="))
+        );
+        for req in &sent[1..] {
+            assert!(
+                req.url.starts_with(&format!("{search}/api/v1/")) && !req.url.contains("fixture")
+            );
+            assert!(
+                req.headers
+                    .iter()
+                    .any(|(name, value)| name.eq_ignore_ascii_case("X-Api-Key")
+                        && value == "fixture")
+            );
         }
     }
 

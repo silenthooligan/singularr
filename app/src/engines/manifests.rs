@@ -26,14 +26,14 @@ pub const DELUGE: Manifest = *singularr_connector_downloads::DELUGE.manifest;
 pub const SABNZBD: Manifest = *singularr_connector_downloads::SABNZBD.manifest;
 pub const NZBGET: Manifest = *singularr_connector_downloads::NZBGET.manifest;
 
-pub use singularr_connector_prowlarr::MANIFEST as PROWLARR;
+pub const PROWLARR: Manifest = *singularr_connector_prowlarr::REGISTRATION.manifest;
 
 pub const TDARR: Manifest = *singularr_connector_processing::WORKER.manifest;
 pub const HUSH: Manifest = *singularr_connector_processing::BRIDGE.manifest;
 
 pub const SEERR: Manifest = *singularr_connector_requests::REGISTRATION.manifest;
 
-pub use singularr_connector_tautulli::MANIFEST as TAUTULLI;
+pub const TAUTULLI: Manifest = *singularr_connector_tautulli::REGISTRATION.manifest;
 
 /// Every type, in the order Settings lists them: the order of `IntegrationType::ALL`.
 pub static ALL: &[&Manifest] = &[

@@ -400,7 +400,7 @@ impl Sources {
             .allow_integration(
                 &id,
                 &url.origin().ascii_serialization(),
-                singularr_connector_znab::calls(url.path()),
+                (singularr_connector_znab::REGISTRATION.calls)(url.path()),
             )
             .map_err(error)?;
         let timeout = r
@@ -412,7 +412,7 @@ impl Sources {
             .and_then(|o| o.with_direct_resolver(&id, timeout, super::connection::SavedEndpointDns))
             .map_err(error)?;
         let source: Arc<dyn IndexerSource> = Arc::new(
-            singularr_connector_znab::Feed::new(
+            (singularr_connector_znab::REGISTRATION.connect)(
                 id,
                 r.name.clone(),
                 r.protocol == "torznab",

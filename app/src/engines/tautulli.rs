@@ -1,24 +1,72 @@
 //! Connect the application's Tautulli settings to its native playback-history adapter.
 use crate::core::config::TautulliConfig;
-use crate::core::outbound::Outbound;
+use crate::core::outbound::{
+    Class, OutRequest, OutResponse, Outbound, OutboundError, encode_component, expect_ok,
+};
 pub use singularr_connector_tautulli::{
     API_PATH, Command, KIND, PAGE_MAX, calls, decision_word, history_page, history_play, users,
 };
+use singularr_connector_tautulli::{Endpoint, REGISTRATION};
+use singularr_sdk::http::QueryEndpoint;
 use singularr_sdk::kinds::{EngineError, EngineInfo, HistoryPage, HistoryUser, PlayHistory};
 use singularr_sdk::{NaiveDate, async_trait};
+use std::sync::Arc;
 
+struct HistoryReader {
+    id: String,
+    base: String,
+    key: String,
+    outbound: Outbound,
+}
+
+impl Endpoint for HistoryReader {
+    fn scrubbed(&self, text: &str) -> String {
+        if self.key.is_empty() {
+            return text.to_owned();
+        }
+        text.replace(&encode_component(&self.key), "***")
+            .replace(&self.key, "***")
+    }
+}
+
+#[async_trait]
+impl QueryEndpoint for HistoryReader {
+    async fn get(&self, params: &[(&str, String)]) -> Result<OutResponse, OutboundError> {
+        let mut query = String::new();
+        for (k, v) in params {
+            if k.eq_ignore_ascii_case("apikey") {
+                return Err(OutboundError::AuthorityUnavailable);
+            }
+            query.push('&');
+            query.push_str(&encode_component(k));
+            query.push('=');
+            query.push_str(&encode_component(v));
+        }
+        let path = format!("{}{API_PATH}", self.base);
+        let unkeyed = OutRequest::get(format!("{path}?apikey={query}"));
+        self.outbound
+            .admit_integration(&unkeyed, &self.id, &self.base, Some(Class::Read))?;
+        let url = format!("{path}?apikey={}{query}", encode_component(&self.key));
+        let mut res = self.outbound.send(OutRequest::get(&url)).await?;
+        expect_ok(&url, &res)?;
+        res.headers.clear();
+        Ok(res)
+    }
+}
 /// The application's configured adapter. Protocol handling belongs to the connector crate.
 pub struct Tautulli(singularr_connector_tautulli::Tautulli);
 
 impl Tautulli {
     pub fn new(config: &TautulliConfig, outbound: Outbound) -> Option<Self> {
-        let url = config.url.as_ref()?.trim_end_matches('/');
-        let key = config.api_key.clone()?;
-        let endpoint = outbound.query_endpoint(format!("{url}{API_PATH}"));
-        Some(Self(singularr_connector_tautulli::Tautulli::new(
+        let endpoint = HistoryReader {
+            id: config.id.clone(),
+            base: config.url.as_ref()?.trim_end_matches('/').to_owned(),
+            key: config.api_key.clone()?,
+            outbound,
+        };
+        Some(Self((REGISTRATION.connect)(
             config.id.clone(),
-            key,
-            endpoint,
+            Arc::new(endpoint),
         )))
     }
 
@@ -81,6 +129,23 @@ mod tests {
             Outbound::with_transport(allow, recorded),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn history_reader_refuses_an_adapter_supplied_key() {
+        let recorded = Recorded::new();
+        let reader = HistoryReader {
+            id: "tautulli".into(),
+            base: BASE.into(),
+            key: KEY.into(),
+            outbound: Outbound::with_transport(allowlist(), recorded.clone()),
+        };
+        let params = [("cmd", "get_history".into()), ("ApiKey", "adapter".into())];
+        assert!(matches!(
+            reader.get(&params).await,
+            Err(OutboundError::AuthorityUnavailable)
+        ));
+        assert!(recorded.calls_sent().is_empty());
     }
 
     #[tokio::test]

@@ -17,6 +17,16 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+pub struct Registration {
+    pub calls: fn(&str) -> Calls,
+    pub connect: fn(String, String, bool, Arc<dyn QueryEndpoint>) -> Feed,
+}
+
+pub const REGISTRATION: Registration = Registration {
+    calls,
+    connect: Feed::new,
+};
+
 pub fn calls(path: &str) -> Calls {
     Calls::default()
         .get_only(path, "t", &["caps"], &["apikey"])

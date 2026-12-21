@@ -285,7 +285,11 @@ pub fn basic_auth(user: &str, password: &str) -> String {
 pub use singularr_sdk::http::encode_component;
 
 enum BoundKey {
-    Header(String),
+    Header {
+        id: String,
+        base: String,
+        key: String,
+    },
     Query(Option<String>),
 }
 
@@ -313,6 +317,9 @@ impl BoundQuery {
     ) -> Result<OutResponse, OutboundError> {
         let mut url = self.endpoint.clone();
         for (index, (key, value)) in params.iter().enumerate() {
+            if self.api_key.is_some() && key.eq_ignore_ascii_case("apikey") {
+                return Err(OutboundError::AuthorityUnavailable);
+            }
             url.push(if index == 0 { '?' } else { '&' });
             url.push_str(&encode_component(key));
             url.push('=');
@@ -330,10 +337,15 @@ impl BoundQuery {
                 .send_with_retries(request, 4 * 1024 * 1024, false, None)
                 .await;
         }
-        let reply = if let Some(BoundKey::Header(key)) = &self.api_key {
+        let reply = if let Some(BoundKey::Header { id, base, key }) = &self.api_key {
             self.outbound
+                .admit_integration(&request, id, base, Some(Class::Read))?;
+            let mut response = self
+                .outbound
                 .send_limited(request.header("X-Api-Key", key), 8 * 1024 * 1024)
-                .await?
+                .await?;
+            response.headers.clear();
+            response
         } else if matches!(self.api_key, Some(BoundKey::Query(_))) {
             self.outbound.send_limited(request, 4 * 1024 * 1024).await?
         } else {
@@ -626,12 +638,18 @@ impl Outbound {
     /// A fixed, allowlisted read endpoint with a host-owned API key sent in a header.
     pub fn api_key_endpoint(
         &self,
-        endpoint: String,
+        id: &str,
+        base: &str,
+        path: &str,
         key: &str,
     ) -> Arc<dyn singularr_sdk::http::QueryEndpoint> {
         Arc::new(BoundQuery {
-            endpoint,
-            api_key: Some(BoundKey::Header(key.to_owned())),
+            endpoint: format!("{}{path}", base.trim_end_matches('/')),
+            api_key: Some(BoundKey::Header {
+                id: id.to_string(),
+                base: base.to_string(),
+                key: key.to_owned(),
+            }),
             outbound: self.clone(),
         })
     }
@@ -1210,6 +1228,33 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering::SeqCst;
+
+    #[tokio::test]
+    async fn registered_indexers_cannot_supply_their_own_credentials() {
+        let mut allow = Allowlist::default();
+        let base = "https://feeds.invalid";
+        allow
+            .allow_integration("indexer", base, Calls::default().get("/api"))
+            .unwrap();
+        let recorded = Recorded::new();
+        let out = Outbound::with_transport(allow, recorded.clone());
+        for reader in [
+            out.api_key_endpoint("indexer", base, "/api", "host"),
+            out.feed_endpoint(format!("{base}/api"), Some("host".into())),
+            out.feed_endpoint(format!("{base}/api"), None),
+        ] {
+            let params = [("ApiKey", "adapter".to_string())];
+            assert!(matches!(
+                reader.get(&params).await,
+                Err(OutboundError::AuthorityUnavailable)
+            ));
+            assert!(matches!(
+                reader.once(&params).await,
+                Err(OutboundError::AuthorityUnavailable)
+            ));
+        }
+        assert!(recorded.calls_sent().is_empty());
+    }
 
     #[tokio::test]
     async fn only_the_selected_integration_uses_the_direct_resolver() {
