@@ -377,3 +377,313 @@ async fn interrupted_answers_do_not_trigger_a_second_submission() {
         1
     );
 }
+
+const LIST: &str = "/request?take=2&skip=0&sort=added&filter=all&requestedBy=11";
+const ONE: &str = "/request/17";
+
+fn recent(rows: &[Value], total: u32) -> String {
+    json!({
+        "results": rows,
+        "pageInfo": {"results":total,"page":1,"pageSize":2,"pages":total.div_ceil(2)}
+    })
+    .to_string()
+}
+
+fn dated(mut row: Value, id: i64, at: chrono::DateTime<chrono::Utc>) -> Value {
+    row["id"] = json!(id);
+    row["createdAt"] = json!(at);
+    row
+}
+
+#[tokio::test]
+async fn lost_receipt_survives_a_restart_without_a_second_post() {
+    use chrono::{Duration, Utc};
+    for (request, mut item) in [
+        (submission(SiteScope::Movie), movie()),
+        (submission(SiteScope::Seasons(vec![1, 3])), show()),
+    ] {
+        let (client, out, allow) = site();
+        let grant = allow.switch("seerr").unwrap();
+        grant.set_actions(["request"]);
+        let prior = dated(movie(), 13, Utc::now() - Duration::hours(1));
+        out.answer(
+            Method::Get,
+            LIST,
+            200,
+            &recent(std::slice::from_ref(&prior), 1),
+        );
+        let before = client.request_view(&request).await.unwrap();
+        let stored = serde_json::to_string(&before).unwrap();
+        assert!(!stored.contains(BASE) && !stored.contains("test-key"));
+        let started = Utc::now();
+        out.fail_once(Method::Post, PATH, "interrupted");
+        assert!(
+            client
+                .submit_request(&request, &Authority(true))
+                .await
+                .is_err()
+        );
+        let loaded = serde_json::from_str(&stored).unwrap();
+        if item["type"] == "tv" {
+            item["seasons"][0]["status"] = json!(3);
+            item["seasons"][1]["status"] = json!(2);
+        }
+        let exact = dated(item, 17, Utc::now());
+        out.answer(Method::Get, LIST, 200, &recent(&[exact.clone(), prior], 2));
+        out.answer(Method::Get, ONE, 200, &exact.to_string());
+        grant.set(Access::Read);
+        for _ in 0..2 {
+            let (number, receipt) = client
+                .recover_request(&request, &loaded, started)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(number, 17);
+            if exact["type"] == "tv" {
+                assert_eq!(receipt.season_statuses.get(&3), Some(&Some(3)));
+                assert_eq!(receipt.season_statuses.get(&1), Some(&Some(2)));
+            }
+        }
+        let sent = out.calls_sent();
+        assert_eq!(sent.iter().filter(|c| c.method != Method::Get).count(), 1);
+        assert_eq!(sent.iter().filter(|c| c.url.ends_with(ONE)).count(), 2);
+        assert_eq!(sent.iter().filter(|c| c.url.ends_with(LIST)).count(), 5);
+    }
+}
+
+#[tokio::test]
+async fn concurrent_or_older_receipts_cannot_be_adopted() {
+    use chrono::{Duration, Utc};
+    let (client, out, _) = site();
+    let request = submission(SiteScope::Seasons(vec![1, 3]));
+    let old_date = Utc::now() - Duration::days(1);
+    let prior = dated(show(), 12, old_date);
+    let original = recent(std::slice::from_ref(&prior), 1);
+    out.answer(Method::Get, LIST, 200, &original);
+    let before = client.request_view(&request).await.unwrap();
+    let start = Utc::now();
+    let exact = dated(show(), 17, Utc::now());
+    let single = recent(&[exact.clone(), prior.clone()], 2);
+    let two = recent(&[dated(show(), 18, Utc::now()), exact.clone()], 3);
+    out.answer(Method::Get, ONE, 200, &exact.to_string());
+    for value in [
+        original,
+        two.clone(),
+        recent(&[dated(show(), 17, old_date), prior.clone()], 2),
+        recent(
+            &[dated(show(), 17, Utc::now()), dated(show(), 11, old_date)],
+            2,
+        ),
+        recent(
+            &[
+                exact.clone(),
+                dated(show(), 12, old_date - Duration::seconds(1)),
+            ],
+            2,
+        ),
+        recent(std::slice::from_ref(&exact), 1),
+    ] {
+        out.answer_once(Method::Get, LIST, 200, &value, &[]);
+        assert!(
+            client
+                .recover_request(&request, &before, start)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    out.answer_once(Method::Get, LIST, 200, &single, &[]);
+    out.answer_once(Method::Get, LIST, 200, &two, &[]);
+    assert!(
+        client
+            .recover_request(&request, &before, start)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for (pointer, value) in [
+        ("/media/tmdbId", json!(88)),
+        ("/seasons/0/seasonNumber", json!(2)),
+        ("/is4k", json!(true)),
+        ("/requestedBy/id", json!(55)),
+        ("/createdAt", json!(old_date)),
+    ] {
+        let mut wrong = exact.clone();
+        *wrong.pointer_mut(pointer).unwrap() = value;
+        out.answer_once(Method::Get, LIST, 200, &single, &[]);
+        out.answer_once(Method::Get, ONE, 200, &wrong.to_string(), &[]);
+        assert!(
+            client
+                .recover_request(&request, &before, start)
+                .await
+                .is_err()
+        );
+        out.answer_once(
+            Method::Get,
+            LIST,
+            200,
+            &recent(&[wrong, prior.clone()], 2),
+            &[],
+        );
+        assert!(
+            client
+                .recover_request(&request, &before, start)
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+        );
+    }
+    assert!(out.calls_sent().iter().all(|c| c.method == Method::Get));
+}
+
+#[tokio::test]
+async fn bad_or_unrelated_request_pages_are_never_used() {
+    use chrono::{Duration, Utc};
+    let (mut client, out, mut allow) = site();
+    let request = submission(SiteScope::Movie);
+    let at = Utc::now() - Duration::hours(1);
+    let first = dated(movie(), 13, at);
+    let second = dated(movie(), 12, at);
+    let good = recent(&[first.clone(), second.clone()], 4);
+    for (pointer, replacement) in [
+        ("/pageInfo/pages", json!(4)),
+        ("/pageInfo/page", json!(2)),
+        ("/pageInfo/pageSize", json!(4)),
+        ("/pageInfo/results", json!(0)),
+        ("/results/0/requestedBy/id", json!(22)),
+        ("/results/0/id", json!(12)),
+        ("/results/1/id", json!(14)),
+        ("/results/0/createdAt", json!("bad")),
+        ("/results/1/createdAt", json!(Utc::now())),
+    ] {
+        let mut page: Value = serde_json::from_str(&good).unwrap();
+        *page.pointer_mut(pointer).unwrap() = replacement;
+        out.answer_once(Method::Get, LIST, 200, &page.to_string(), &[]);
+        assert!(client.request_view(&request).await.is_err(), "{pointer}");
+    }
+    for broken in [
+        recent(&[first], 4),
+        good.replace(r#""page":1"#, r#""page":1,"page":1"#),
+    ] {
+        out.answer_once(Method::Get, LIST, 200, &broken, &[]);
+        assert!(client.request_view(&request).await.is_err());
+    }
+    out.answer(Method::Get, LIST, 200, &recent(&[], 0));
+    let before = client.request_view(&request).await.unwrap();
+    let started = Utc::now();
+    let exact = dated(movie(), 17, Utc::now());
+    out.answer(
+        Method::Get,
+        LIST,
+        200,
+        &recent(std::slice::from_ref(&exact), 1),
+    );
+    out.answer(Method::Get, ONE, 200, &exact.to_string());
+    assert!(
+        client
+            .recover_request(&request, &before, started)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let n = out.calls_sent().len();
+    let mut stale = before.clone();
+    stale.observed_at = started - Duration::minutes(6);
+    assert!(
+        client
+            .recover_request(&request, &stale, started)
+            .await
+            .is_err()
+    );
+    for wrong in [
+        SiteSubmission {
+            user_id: 12,
+            ..request.clone()
+        },
+        SiteSubmission {
+            tmdb_id: 55,
+            ..request.clone()
+        },
+        submission(SiteScope::Seasons(vec![1])),
+    ] {
+        assert!(
+            client
+                .recover_request(&wrong, &before, started)
+                .await
+                .is_err()
+        );
+    }
+    let mut broken = before.clone();
+    broken.integration = "other".into();
+    assert!(
+        client
+            .recover_request(&request, &broken, started)
+            .await
+            .is_err()
+    );
+    let mut other = before.clone();
+    other.site = "other".into();
+    assert!(
+        client
+            .recover_request(&request, &other, started)
+            .await
+            .is_err()
+    );
+    let mut moved = before.clone();
+    moved.endpoint = "other".into();
+    assert!(
+        client
+            .recover_request(&request, &moved, started)
+            .await
+            .is_err()
+    );
+    assert!(client.recover_request(&request, &before, at).await.is_err());
+    allow
+        .allow_integration("other", &format!("{BASE}{PATH}"), Calls::default())
+        .unwrap();
+    client.out = Outbound::with_transport(allow, out.clone());
+    assert!(client.request_view(&request).await.is_err());
+    assert!(
+        client
+            .recover_request(&request, &before, started)
+            .await
+            .is_err()
+    );
+    assert_eq!(out.calls_sent().len(), n);
+    assert!(out.calls_sent().iter().all(|c| c.method == Method::Get));
+}
+
+#[tokio::test]
+async fn a_later_decision_cannot_confirm_an_earlier_approval() {
+    use chrono::Utc;
+    let (client, out, _) = site();
+    let request = submission(SiteScope::Seasons(vec![1, 3]));
+    out.answer(Method::Get, LIST, 200, &recent(&[], 0));
+    let before = client.request_view(&request).await.unwrap();
+    let started = Utc::now();
+    let mut earlier = dated(show(), 17, Utc::now());
+    earlier["seasons"][0]["status"] = json!(2);
+    out.answer(Method::Get, ONE, 200, &earlier.to_string());
+    for pointer in ["/status", "/seasons/0/status"] {
+        let mut changed = earlier.clone();
+        *changed.pointer_mut(pointer).unwrap() = json!(3);
+        for row in [&earlier, &changed] {
+            out.answer_once(
+                Method::Get,
+                LIST,
+                200,
+                &recent(std::slice::from_ref(row), 1),
+                &[],
+            );
+        }
+        assert!(
+            client
+                .recover_request(&request, &before, started)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(out.calls_sent().iter().all(|c| c.method == Method::Get));
+}

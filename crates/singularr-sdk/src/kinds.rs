@@ -1727,18 +1727,33 @@ pub trait PlayHistory: Send + Sync {
 
 /// A standard request for one movie or a set of whole seasons.
 /// A single episode cannot be converted to a season here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SiteScope {
     Movie,
     Seasons(Vec<i32>),
 }
 
 /// The mapped account and exact title a request belongs to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SiteSubmission {
     pub user_id: i64,
     pub tmdb_id: i64,
     pub scope: SiteScope,
+}
+
+/// The newest receipt, if any, for the selected account before a submit.
+/// Store with the original intent before sending. Contains no account details
+/// beyond the numeric requester already required for that submission.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteRequestView {
+    pub integration: String,
+    pub site: String,
+    pub endpoint: String,
+    pub request: SiteSubmission,
+    pub total: u32,
+    pub newest: Option<(i64, DateTime<Utc>)>,
+    pub observed_at: DateTime<Utc>,
 }
 
 /// The verified request status and any distinct decisions for its seasons.
@@ -1759,6 +1774,31 @@ pub trait RequestSite: Send + Sync {
     fn site(&self) -> &str;
     async fn status(&self) -> Result<EngineInfo, EngineError>;
     async fn count(&self) -> Result<SiteRequestCount, EngineError>;
+    /// Capture the requester's latest receipt before a submission.
+    async fn request_view(
+        &self,
+        _request: &SiteSubmission,
+    ) -> Result<SiteRequestView, EngineError> {
+        Err(EngineError::NotSent {
+            engine: self.id().to_string(),
+            message: "This site cannot check earlier requests.".into(),
+        })
+    }
+
+    /// Recover an exact new request without submitting. This establishes
+    /// that the request exists, not which client created it.
+    async fn recover_request(
+        &self,
+        _request: &SiteSubmission,
+        _before: &SiteRequestView,
+        _started: DateTime<Utc>,
+    ) -> Result<Option<(i64, SiteReceipt)>, EngineError> {
+        Err(EngineError::NotSent {
+            engine: self.id().to_string(),
+            message: "This site cannot check interrupted requests.".into(),
+        })
+    }
+
     /// Send at most once. A receipt number alone does not confirm the request.
     async fn submit_request(
         &self,

@@ -552,6 +552,22 @@ fn native_ratings(kind: TitleKind, answer: &serde_json::Value) -> Vec<RatingSour
 
 #[async_trait]
 impl RequestSite for Seerr {
+    async fn request_view(
+        &self,
+        request: &super::SiteSubmission,
+    ) -> Result<super::SiteRequestView, EngineError> {
+        self.before_submission(request).await
+    }
+
+    async fn recover_request(
+        &self,
+        request: &super::SiteSubmission,
+        before: &super::SiteRequestView,
+        started: DateTime<Utc>,
+    ) -> Result<Option<(i64, super::SiteReceipt)>, EngineError> {
+        self.after_interruption(request, before, started).await
+    }
+
     async fn submit_request(
         &self,
         request: &super::SiteSubmission,

@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod recovery;
 #[cfg(test)]
 mod tests;
 
@@ -88,6 +89,7 @@ struct Season {
 #[serde(rename_all = "camelCase")]
 struct Receipt {
     id: i64,
+    created_at: Option<chrono::DateTime<chrono::Utc>>,
     status: i32,
     #[serde(rename = "type")]
     kind: String,
@@ -181,6 +183,15 @@ impl Seerr {
         id: i64,
         request: &SiteSubmission,
     ) -> Result<SiteReceipt, EngineError> {
+        self.verify_created(id, request, None).await
+    }
+
+    async fn verify_created(
+        &self,
+        id: i64,
+        request: &SiteSubmission,
+        created: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<SiteReceipt, EngineError> {
         if !valid_id(id) || payload(request).is_none() {
             return Err(self.unverified());
         }
@@ -198,7 +209,7 @@ impl Seerr {
             return Err(self.unverified());
         }
         let receipt: Receipt = serde_json::from_slice(&res.body).map_err(|_| self.unverified())?;
-        if !receipt.matches(id, request) {
+        if !receipt.matches(id, request) || (created.is_some() && receipt.created_at != created) {
             return Err(self.unverified());
         }
         Ok(SiteReceipt {
