@@ -981,6 +981,34 @@ async fn owner_inbox_shows_one_exact_request_with_no_private_delivery_evidence()
     .await
     .unwrap();
     let list = "/api/v1/requests?view=window&person=u-7&movie_size=0";
+    let activity = "/api/v1/requests?view=window&connected=true";
+    let only = get_ok(&app, activity).await;
+    assert_eq!(only["window"]["order"], json!([local]));
+    assert_eq!(only["window"]["counts"].as_array().unwrap().len(), 1);
+    assert_eq!(only["window"]["counts"][0]["overall"], 1);
+    assert_eq!(only["window"]["counts"][0]["kind"], "show");
+    let movies = get_ok(&app, &format!("{activity}&show_size=0")).await;
+    assert_eq!(movies["requests"], json!([]));
+    assert_eq!(movies["window"]["order"], json!([]));
+    assert_eq!(
+        get_ok(&app, &format!("{activity}&q=Bright%20season&show_size=1")).await["window"]["order"],
+        json!([local])
+    );
+    assert_eq!(
+        get_ok(&app, &format!("{activity}&q=unrelated")).await["requests"],
+        json!([])
+    );
+    let (restricted, _, _) = call(&app, "GET", activity, &auth, None).await;
+    assert_eq!(restricted, StatusCode::BAD_REQUEST);
+    let (invalid, _, _) = call(
+        &app,
+        "GET",
+        &format!("{activity}&focus=r-1"),
+        &[("x-auth-request-email", "owner@example.com")],
+        None,
+    )
+    .await;
+    assert_eq!(invalid, StatusCode::BAD_REQUEST);
     let pending = get_ok(&app, list).await;
     assert_eq!(pending["window"]["order"].as_array().unwrap().len(), 2);
     let checking = get_ok(&app, &format!("{path}&status=waiting")).await;
@@ -1043,5 +1071,74 @@ async fn owner_inbox_shows_one_exact_request_with_no_private_delivery_evidence()
         3
     );
     assert_eq!(writes(&out), 1);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn activity_pages_connected_movies_without_losing_the_show_filter() {
+    let Some(t) = TestDb::new("receipt_pages").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    access(&t, &st).await;
+    let (delivery, _) = create(&st);
+    out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let show = ask_show(&face, &cookie, &[1, 2], None).await;
+    for n in 1..=6 {
+        let title = format!("Example movie {n}");
+        let movie = singularr::requests::store::IntentWrite {
+            kind: "movie",
+            tmdb_id: 700 + n,
+            seasons: &[],
+            episode_number: None,
+            episode_tmdb_id: None,
+            episode_tvdb_id: None,
+            title: Some(&title),
+            year: None,
+        };
+        singularr::requests::store::insert_intent(&face, &cookie, &movie)
+            .await
+            .unwrap();
+    }
+    delivery
+        .process(&st.journal, &request_rules())
+        .await
+        .unwrap();
+    let app = routes::router(st);
+    let path = "/api/v1/requests?view=window&connected=true&movie_size=5&movie_sort=title:asc";
+    let first = get_ok(&app, &format!("{path}&show_size=0")).await;
+    assert_eq!(first["requests"].as_array().unwrap().len(), 5);
+    let counts = first["window"]["counts"].as_array().unwrap();
+    assert_eq!(counts.len(), 2);
+    assert!(
+        counts
+            .iter()
+            .any(|c| c["kind"] == "movie" && c["matched"] == 6)
+    );
+    assert!(
+        counts
+            .iter()
+            .any(|c| c["kind"] == "show" && c["matched"] == 1)
+    );
+    let second = get_ok(&app, &format!("{path}&show_size=0&movie_page=2")).await;
+    let last = &second["requests"][0];
+    assert_eq!(last["title"]["title"], "Example movie 6");
+    assert_eq!(second["window"]["order"], json!([last["id"]]));
+    assert!(
+        !first["window"]["order"]
+            .as_array()
+            .unwrap()
+            .contains(&last["id"])
+    );
+    let both = get_ok(&app, &format!("{path}&show_size=5&movie_page=2")).await;
+    let ids = both["window"]["order"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&json!(format!("connected-{show}"))));
+    assert!(ids.contains(&last["id"]));
+    assert_eq!(writes(&out), 0);
     drop_role(t, &role, face).await;
 }

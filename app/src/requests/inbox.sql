@@ -19,7 +19,7 @@
       FROM requests r
       LEFT JOIN request_media m ON m.kind=r.kind AND m.tmdb_id=r.tmdb_id
       LEFT JOIN titles t ON t.id=r.title_id
-     WHERE NOT EXISTS (SELECT FROM connected c WHERE c.synced_id=r.id)
+     WHERE NOT $14 AND NOT EXISTS (SELECT FROM connected c WHERE c.synced_id=r.id)
     UNION ALL
     SELECT -c.id,c.kind,c.title,c.year,c.person,c.person_id,c.at,'HD',NULL,c.seasons,NULL,
            concat_ws(' ',c.label,c.detail),c.status FROM connected c
@@ -27,7 +27,7 @@
     SELECT -i.id,'show',coalesce(i.title,'Show ' || i.tmdb_id),i.year,i.display_name,i.seerr_user_id,
            i.created_at,NULL,NULL,i.seasons,i.episode_number,NULL,f.state
       FROM request_intents i JOIN episode_fulfillment_facts f ON f.id=i.id
-     WHERE $1 AND i.tmdb_id>0 AND i.episode_number>0 AND i.seasons[1]>=0
+     WHERE $1 AND NOT $14 AND i.tmdb_id>0 AND i.episode_number>0 AND i.seasons[1]>=0
 ), indexed AS NOT MATERIALIZED (
     SELECT s.*,
            CASE WHEN status IN ('requested','pending') THEN 'waiting'

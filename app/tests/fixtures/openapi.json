@@ -13115,6 +13115,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "connected",
+            "in": "query",
+            "description": "Limit the owner's window to Connected requests. Cannot be combined with focus.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {

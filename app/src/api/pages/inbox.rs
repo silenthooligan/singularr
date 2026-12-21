@@ -32,6 +32,8 @@ pub(super) struct InboxQuery {
     show_sort: Option<String>,
     /// Include a synced r-ID or an owner-visible connected-ID outside the window.
     focus: Option<String>,
+    /// Limit the owner's window to Connected requests. Cannot be combined with focus.
+    connected: Option<bool>,
 }
 
 fn sorting(raw: Option<&str>, kind: &str) -> AppResult<(String, bool)> {
@@ -94,6 +96,10 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
     {
         return Err(AppError::bad_request("Invalid inbox filter or page size"));
     }
+    let connected_only = q.connected.unwrap_or(false);
+    if connected_only && (!owner || q.focus.is_some()) {
+        return Err(AppError::bad_request("Invalid Connected request filter"));
+    }
     let person = q.person.as_deref().map(|s| number(s, "u-")).transpose()?;
     let (focus, receipt_focus) = match q.focus.as_deref() {
         Some(id) if owner && id.starts_with("connected-") => {
@@ -148,6 +154,7 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
         .bind(i64::from(q.show_page.unwrap_or(1)))
         .bind(receipt_focus)
         .bind(focus)
+        .bind(connected_only)
         .fetch_all(&state.pool)
         .await?;
     let mut counts = Vec::new();
