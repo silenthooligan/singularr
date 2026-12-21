@@ -25,6 +25,7 @@ singularr-platform = { workspace = true, optional = true }
 singularr-connector-downloads = { workspace = true, optional = true }
 singularr-connector-managers = { workspace = true, optional = true }
 singularr-connector-metadata = { workspace = true, optional = true }
+singularr-connector-notifications = { workspace = true, optional = true, features = ["openapi"] }
 singularr-connector-processing = { workspace = true, optional = true }
 singularr-connector-znab = { workspace = true, optional = true }
 singularr-connector-prowlarr = { workspace = true, optional = true }
@@ -101,6 +102,7 @@ ssr = [
     "dep:singularr-connector-downloads",
     "dep:singularr-connector-managers",
     "dep:singularr-connector-metadata",
+    "dep:singularr-connector-notifications",
     "dep:singularr-connector-processing",
     "dep:singularr-connector-prowlarr",
     "dep:singularr-connector-znab",

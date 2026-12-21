@@ -3176,6 +3176,7 @@ dependencies = [
  "singularr-connector-downloads",
  "singularr-connector-managers",
  "singularr-connector-metadata",
+ "singularr-connector-notifications",
  "singularr-connector-processing",
  "singularr-connector-prowlarr",
  "singularr-connector-requests",
@@ -3241,6 +3242,17 @@ dependencies = [
  "serde_json",
  "singularr-sdk",
  "tokio",
+]
+
+[[package]]
+name = "singularr-connector-notifications"
+version = "0.3.2-dev.1"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "url",
+ "utoipa",
 ]
 
 [[package]]
