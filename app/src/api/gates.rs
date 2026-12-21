@@ -550,6 +550,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
         "/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}",
     ),
     ("get", "/processing/rules/movie-observations"),
+    ("get", "/processing/rules/movie-review"),
     ("get", "/journal/{id}/movie-duration"),
     ("get", "/journal/{id}/movie-history"),
     ("get", "/journal/{id}/movie-recycle-bin"),
@@ -791,7 +792,10 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         return Ok(());
     }
     if OWNER_ONLY.contains(&(method, path)) {
-        if path == "/processing/rules/movie-observations" {
+        if matches!(
+            path,
+            "/processing/rules/movie-observations" | "/processing/rules/movie-review"
+        ) {
             return caller.owner_only("Movie import checks").map_err(|_| {
                 AppError::Forbidden("Only the owner can review movie import checks.".into())
             });
@@ -907,7 +911,11 @@ pub fn grant_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner's alone. The owner manages Plex connection credentials."
             .to_owned();
     }
-    if path == "/processing/rules/movie-observations" && OWNER_ONLY.contains(&(method, path)) {
+    if matches!(
+        path,
+        "/processing/rules/movie-observations" | "/processing/rules/movie-review"
+    ) && OWNER_ONLY.contains(&(method, path))
+    {
         return "**Grant:** the owner's alone. Only the owner can review movie import checks."
             .to_string();
     }

@@ -28,11 +28,25 @@
     overflow-wrap: anywhere;
   }
   #more-imports :is(.mq-import-history, [data-import-observations]) a { text-decoration: underline; text-underline-offset: 3px; }
-  #more-imports [data-import-observations] table { table-layout: fixed; }
-  #more-imports [data-import-observations] thead th:first-child { width: 26%; }
-  #more-imports [data-import-observations] thead th:nth-child(2) { width: 10%; }
-  #more-imports [data-import-observations] thead th:nth-child(3) { width: 12%; }
-  #more-imports [data-import-observations] thead th:last-child { width: 15%; }
+  #more-imports .mq-import-heading,
+  #more-imports .mq-import-stamp,
+  #more-imports .mq-import-notices { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; }
+  #more-imports .mq-import-heading { margin-block: 16px 6px; }
+  #more-imports .mq-import-heading button { margin-inline-start: auto; }
+  #more-imports .mq-import-stamp { color: var(--text-2); font-size: var(--fs-sm); margin-block-start: 8px; }
+  #more-imports .mq-import-notices { font-size: var(--fs-sm); font-weight: 500; }
+  #more-imports .mq-import-notices .mq-state { white-space: normal; }
+  #more-imports th .mq-import-notices { margin-block-start: 4px; }
+  #more-imports [data-import-observations] table { table-layout: fixed; font-variant-numeric: tabular-nums; }
+  #more-imports [data-import-observations] thead th { font-weight: 550; color: var(--text-2); }
+  #more-imports [data-import-observations] tbody th { font-weight: 600; }
+  #more-imports .mq-import-counts thead th:first-child { width: 22%; }
+  #more-imports .mq-import-counts thead th:nth-child(2) { width: 8%; }
+  #more-imports .mq-import-counts thead th:nth-child(3) { width: 10%; }
+  #more-imports .mq-import-counts thead th:nth-child(6) { width: 12%; }
+  #more-imports .mq-import-counts thead th:last-child { width: 13%; }
+  #more-imports .mq-import-inactive thead th:first-child { width: 22%; }
+  #more-imports .mq-import-counts + .mq-import-inactive { margin-block-start: 12px; }
   #more-imports [data-import-observations] small { display: block; font-weight: 400; color: var(--text-2); }
   #more-imports [data-import-observations]:empty { display: none; }
   #more-imports .mq-panel-head { justify-content: space-between; }

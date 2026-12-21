@@ -2775,6 +2775,67 @@ async fn due_check(pool: &sqlx::PgPool, key: &str) {
 }
 
 #[tokio::test]
+async fn movie_check_review_distinguishes_missing_sources_from_disabled_choices() {
+    use serde_json::json;
+    use singularr::catalog::movie_imports::{APPROVAL, RUNTIME};
+    let Some(t) = TestDb::new("movie_review").await else {
+        return;
+    };
+    let route = "/api/v1/processing/rules/movie-review";
+    let app = routes::router(state_with(&t.pool, Journal::new(), &[]));
+    let none = get_ok(&app, route).await;
+    assert_eq!(none["checks"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        none["checks"][0]["notices"],
+        json!(["off", "missingRadarr"])
+    );
+    assert_eq!(
+        none["checks"][3]["notices"],
+        json!(["off", "missingRadarr", "missingSeerr"])
+    );
+    assert!(none["checks"][0]["observation"].is_null());
+    let movies = routes::router(state_with(
+        &t.pool,
+        Journal::new(),
+        &[("RADARR_API_KEY", "test-key")],
+    ));
+    let first = get_ok(&movies, route).await;
+    assert!(first["asOf"].is_string());
+    assert_eq!(first["checks"][0]["notices"], json!(["off"]));
+    assert_eq!(
+        first["checks"][3]["notices"],
+        json!(["off", "missingSeerr"])
+    );
+    save_preview_value(&t.pool, RUNTIME, json!(true)).await;
+    save_preview_value(
+        &t.pool,
+        APPROVAL,
+        json!([{"manager":"absent","profile":"Cinema","root":"/hidden"}]),
+    )
+    .await;
+    let active = get_ok(&movies, route).await;
+    assert_eq!(
+        active["checks"][0]["notices"],
+        json!(["movieScheduleMissing", "movieInventory"])
+    );
+    assert_eq!(
+        active["checks"][3]["notices"],
+        json!(["invalidSettings", "missingSeerr"])
+    );
+    for secret in ["test-key", "/hidden", "absent", "Cinema", RADARR] {
+        assert!(!active.to_string().contains(secret));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM movie_rule_observations")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choices() {
     use serde_json::{Value, json};
     use singularr::catalog::movie_imports::{APPROVAL, GROUPS, MINIMUM, RUNTIME};
@@ -2838,6 +2899,21 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
         StatusCode::FORBIDDEN
     );
     assert_eq!(read().await, json!([]));
+    let review_path = "/api/v1/processing/rules/movie-review";
+    assert_eq!(
+        call(&app, "GET", review_path, headers, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let review = || async { get_ok(&app, review_path).await };
+    let check = |doc: &Value, manager: &str, rule: &str| {
+        doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["rule"] == rule && row["observation"]["manager"] == manager)
+            .unwrap()
+            .clone()
+    };
     save_preview_value(
         pool,
         singularr::catalog::movie_imports::PROFILES,
@@ -2924,8 +3000,77 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
     let quiet = read().await;
     assert_eq!(stats(&quiet, "runtime"), (1, 0));
     assert_eq!(stats(&quiet, "approval4k"), (0, 0));
+    let healthy = review().await;
+    assert_eq!(healthy["checks"].as_array().unwrap().len(), 7);
+    assert_eq!(check(&healthy, "radarr", "runtime")["notices"], json!([]));
+    assert_eq!(
+        check(&healthy, "radarr", "runtime")["observation"]["passes"],
+        1
+    );
+    assert_eq!(
+        check(&healthy, "radarr", "approval4k")["notices"],
+        json!([])
+    );
+    sqlx::raw_sql(
+        "UPDATE job_schedules SET enabled=false WHERE key='radarr:titles';
+         UPDATE job_schedules SET failures=1, last_error='private message' WHERE key='seerr:requests'",
+    ).execute(pool).await.unwrap();
+    let paused = review().await;
+    assert_eq!(
+        check(&paused, "radarr", "runtime")["notices"],
+        json!(["movieSchedulePaused"])
+    );
+    assert_eq!(
+        check(&paused, "radarr", "runtime")["observation"]["passes"],
+        1
+    );
+    assert_eq!(check(&paused, "radarr-4k", "runtime")["notices"], json!([]));
+    assert_eq!(
+        check(&paused, "radarr", "approval4k")["notices"],
+        json!(["movieSchedulePaused", "requestReadFailed"])
+    );
+    assert!(!paused.to_string().contains("private message"));
+    assert!(!paused.to_string().contains("/films"));
+    sqlx::raw_sql(
+        "UPDATE job_schedules SET enabled=true WHERE key='radarr:titles';
+         UPDATE job_schedules SET failures=0,last_error=NULL WHERE key='seerr:requests'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
     due_check(pool, "radarr-4k:titles").await;
     assert_eq!(second_reads(&read().await), 3);
+    // The job succeeds despite an unreadable row. Explain the missing
+    // first read even when both baseline inventories are already present.
+    record_seerr(&recorded, &json!({"results":[{"id":101}]}), 100);
+    due_check(pool, "seerr:requests").await;
+    let incomplete = review().await;
+    assert_eq!(
+        check(&incomplete, "radarr", "approval4k")["notices"],
+        json!(["requestReadIncomplete"])
+    );
+    assert_eq!(stats(&read().await, "approval4k"), (0, 0));
+    assert_eq!(
+        check(&incomplete, "radarr", "runtime")["notices"],
+        json!([])
+    );
+    // Existing installations may have only the old counts. A partial
+    // page can also lack both counts and set only the new flag.
+    for counts in [
+        json!({"unreadable":1}),
+        json!({"removals_on_hold":1}),
+        json!({"incomplete_request_reads":1}),
+    ] {
+        sqlx::query("UPDATE engine_state SET counts=$1 WHERE engine='seerr'")
+            .bind(counts)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            check(&review().await, "radarr", "approval4k")["notices"],
+            json!(["requestReadIncomplete"])
+        );
+    }
     movies(true);
     requests(2);
     due_check(pool, "radarr:titles").await;
@@ -2934,11 +3079,19 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
     assert_eq!(stats(&changed, "runtime"), (2, 1), "{changed}");
     assert_eq!(stats(&changed, "tags"), (2, 1));
     assert_eq!(stats(&changed, "approval4k"), (1, 1), "{changed}");
+    assert_eq!(
+        check(&review().await, "radarr", "approval4k")["notices"],
+        json!([])
+    );
     assert_eq!(stats(&changed, "folder"), (2, 1));
     assert_eq!(second_reads(&changed), 3);
     record_seerr(&recorded, &json!({"results":[{"id":101}]}), 100);
     due_check(pool, "seerr:requests").await;
     assert_eq!(stats(&read().await, "approval4k"), (1, 1));
+    assert_eq!(
+        check(&review().await, "radarr", "approval4k")["notices"],
+        json!(["requestReadIncomplete"])
+    );
     requests(2);
     save_preview_value(pool, MINIMUM, json!(73)).await;
     let reset = read().await;
@@ -2951,6 +3104,10 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
     assert_eq!(stats(&next, "runtime"), (1, 0));
     assert_eq!(stats(&next, "tags"), (3, 1));
     assert_eq!(stats(&next, "approval4k"), (2, 1));
+    assert_eq!(
+        check(&review().await, "radarr", "approval4k")["notices"],
+        json!([])
+    );
     sqlx::query("DELETE FROM settings WHERE scope='instance' AND key=$1")
         .bind(RUNTIME)
         .execute(pool)
@@ -3002,6 +3159,10 @@ async fn movie_checks_count_only_successful_automatic_reads_of_the_current_choic
     .await
     .unwrap();
     let pruned = read().await;
+    assert_eq!(
+        check(&review().await, "radarr", "approval4k")["notices"],
+        json!(["movieInventory", "requestInventory"])
+    );
     assert_eq!(stats(&pruned, "tags"), (0, 0));
     assert_eq!(stats(&pruned, "approval4k"), (0, 0));
     record_seerr(&recorded, &json!({"results":[{"id":101}]}), 100);

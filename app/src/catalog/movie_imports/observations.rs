@@ -279,40 +279,249 @@ struct Recorded {
     previews: i64,
 }
 
+/// Only identifiers and coarse states belong in the review. Never return
+/// a configured path, endpoint, raw setting or scheduler error.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+enum MovieCheckNotice {
+    Off,
+    InvalidSettings,
+    MissingRadarr,
+    MissingSeerr,
+    MovieInventory,
+    RequestInventory,
+    MovieScheduleMissing,
+    RequestScheduleMissing,
+    MovieSchedulePaused,
+    RequestSchedulePaused,
+    MovieReadFailed,
+    RequestReadFailed,
+    RequestReadIncomplete,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+struct MovieCheckRow {
+    rule: String,
+    notices: Vec<MovieCheckNotice>,
+    observation: Option<Observation>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MovieCheckReview {
+    as_of: DateTime<Utc>,
+    checks: Vec<MovieCheckRow>,
+}
+
+/// Project missing choices under the same settings lock as the active rules.
+/// One inactive row per rule, regardless of how many managers are available.
+fn inactive(s: &Settings, active: &[Check]) -> Vec<MovieCheckRow> {
+    use MovieCheckNotice::*;
+    let config = s.config();
+    let movies = config
+        .arrs
+        .iter()
+        .any(|m| m.kind == ArrKind::Radarr && m.configured());
+    let requests = config.seerr.iter().any(|site| site.configured());
+    let empty = |key| s.value(key).as_array().is_some_and(Vec::is_empty);
+    let mut rows = Vec::new();
+    for (rule, off) in [
+        ("runtime", s.value(RUNTIME) == false),
+        ("folder", empty(PROFILES)),
+        ("tags", empty(GROUPS) && empty(EDITIONS)),
+        ("approval4k", empty(APPROVAL)),
+    ] {
+        if active.iter().any(|c| c.rule == rule) {
+            continue;
+        }
+        let mut notices = Vec::new();
+        if off {
+            notices.push(Off);
+        } else if (rule == "approval4k"
+            && movies
+            && approval_target(config, &s.value(APPROVAL)).is_err())
+            || (rule != "approval4k" && configured(s).is_none())
+        {
+            notices.push(InvalidSettings);
+        }
+        if !movies {
+            notices.push(MissingRadarr);
+        }
+        if rule == "approval4k" && !requests {
+            notices.push(MissingSeerr);
+        }
+        rows.push(MovieCheckRow {
+            rule: rule.into(),
+            notices,
+            observation: None,
+        });
+    }
+    rows
+}
+
+#[derive(sqlx::FromRow)]
+struct Schedule {
+    key: String,
+    enabled: bool,
+    failed: bool,
+    incomplete: bool,
+}
+
+type Schedules = BTreeMap<String, Schedule>;
+
+fn notices(c: &Check, generations: &Inventories, schedules: &Schedules) -> Vec<MovieCheckNotice> {
+    use MovieCheckNotice::*;
+    let mut notices = Vec::new();
+    let mut inspect = |key: String, inventory: &str, approval: bool| {
+        match schedules.get(&key) {
+            None => notices.push(if approval {
+                RequestScheduleMissing
+            } else {
+                MovieScheduleMissing
+            }),
+            Some(s) if !s.enabled => notices.push(if approval {
+                RequestSchedulePaused
+            } else {
+                MovieSchedulePaused
+            }),
+            Some(s) if s.failed => notices.push(if approval {
+                RequestReadFailed
+            } else {
+                MovieReadFailed
+            }),
+            Some(s) if approval && s.incomplete => notices.push(RequestReadIncomplete),
+            Some(_) => {}
+        }
+        if !generations.contains_key(inventory) {
+            notices.push(if approval {
+                RequestInventory
+            } else {
+                MovieInventory
+            });
+        }
+    };
+    inspect(format!("{}:titles", c.manager), &c.catalog, false);
+    if let Some(site) = &c.requests {
+        inspect(format!("{}:requests", c.source), site, true);
+    }
+    notices
+}
+
 /// Only show active rules for currently configured integrations. Older
 /// evidence cannot count for a new revision even before its first pass.
 pub(crate) async fn current(
     pool: &PgPool,
     settings: &Settings,
 ) -> Result<Vec<Observation>, sqlx::Error> {
+    Ok(read(pool, settings, false)
+        .await?
+        .checks
+        .into_iter()
+        .filter_map(|row| row.observation)
+        .collect())
+}
+
+pub(crate) async fn review(
+    pool: &PgPool,
+    settings: &Settings,
+) -> Result<MovieCheckReview, sqlx::Error> {
+    read(pool, settings, true).await
+}
+
+async fn read(
+    pool: &PgPool,
+    settings: &Settings,
+    setup: bool,
+) -> Result<MovieCheckReview, sqlx::Error> {
     let before = changes(&mut *pool.acquire().await?).await?;
-    let checks = settings
-        .with_fresh_instance(pool, configured_checks)
+    let (checks, inactive) = settings
+        .with_fresh_instance(pool, |s| {
+            let checks = configured_checks(s);
+            let inactive = if setup {
+                inactive(s, &checks)
+            } else {
+                Vec::new()
+            };
+            (checks, inactive)
+        })
         .await?;
-    let mut conn = pool.acquire().await?;
+    // Each row and the schedule beside it must describe the same instant,
+    // even if a job commits while the owner is reading several managers.
+    let mut conn = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *conn)
+        .await?;
+    let as_of = sqlx::query_scalar::<_, DateTime<Utc>>("SELECT statement_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
     let current = inventories(&mut conn).await?;
+    let mut schedules = Schedules::new();
+    if setup && !checks.is_empty() {
+        let mut keys = Vec::new();
+        for c in &checks {
+            keys.push(format!("{}:titles", c.manager));
+            if c.requests.is_some() {
+                keys.push(format!("{}:requests", c.source));
+            }
+        }
+        // A partial listing can finish successfully. Read only the flag,
+        // falling back to the two counters recorded by older installations.
+        let states = sqlx::query_as::<_, Schedule>(
+            "SELECT j.key,j.enabled,j.failures>0 AS failed,
+                    COALESCE(e.counts->>'incomplete_request_reads'='1',
+                             e.counts @? '$.unreadable ? (@ > 0)' OR
+                             e.counts @? '$.removals_on_hold ? (@ > 0)',false) AS incomplete
+             FROM job_schedules j
+             LEFT JOIN engine_state e ON e.engine=j.integration AND j.kind='requests.pass'
+             WHERE j.key=ANY($1)",
+        )
+        .bind(&keys)
+        .fetch_all(&mut *conn)
+        .await?;
+        schedules.extend(states.into_iter().map(|s| (s.key.clone(), s)));
+    }
     let mut rows = Vec::new();
     for c in checks {
-        let recorded=sqlx::query_as::<_,Recorded>(
+        let recorded = sqlx::query_as::<_, Recorded>(
             "SELECT first_at,last_at,largest_gap_seconds,passes,previews FROM movie_rule_observations
-             WHERE source=$1 AND manager=$2 AND rule=$3 AND revision=$4"
-        ).bind(&c.source).bind(&c.manager).bind(c.rule).bind(c.revision(&before, &current))
-        .fetch_optional(&mut *conn).await?;
-        rows.push(Observation {
-            source: c.source,
-            manager: c.manager,
+             WHERE source=$1 AND manager=$2 AND rule=$3 AND revision=$4",
+        )
+        .bind(&c.source)
+        .bind(&c.manager)
+        .bind(c.rule)
+        .bind(c.revision(&before, &current))
+        .fetch_optional(&mut *conn)
+        .await?;
+        let notices = if setup {
+            notices(&c, &current, &schedules)
+        } else {
+            Vec::new()
+        };
+        rows.push(MovieCheckRow {
             rule: c.rule.into(),
-            first_at: recorded.as_ref().map(|r| r.first_at),
-            last_at: recorded.as_ref().map(|r| r.last_at),
-            largest_gap_seconds: recorded.as_ref().map_or(0, |r| r.largest_gap_seconds),
-            passes: recorded.as_ref().map_or(0, |r| r.passes),
-            previews: recorded.as_ref().map_or(0, |r| r.previews),
+            notices,
+            observation: Some(Observation {
+                source: c.source,
+                manager: c.manager,
+                rule: c.rule.into(),
+                first_at: recorded.as_ref().map(|r| r.first_at),
+                last_at: recorded.as_ref().map(|r| r.last_at),
+                largest_gap_seconds: recorded.as_ref().map_or(0, |r| r.largest_gap_seconds),
+                passes: recorded.as_ref().map_or(0, |r| r.passes),
+                previews: recorded.as_ref().map_or(0, |r| r.previews),
+            }),
         });
     }
+    conn.commit().await?;
+    let mut conn = pool.acquire().await?;
     if before != changes(&mut conn).await? || current != inventories(&mut conn).await? {
         return Err(sqlx::Error::Protocol(
             "Movie import settings or inventories changed during the read".into(),
         ));
     }
-    Ok(rows)
+    rows.extend(inactive);
+    Ok(MovieCheckReview {
+        as_of,
+        checks: rows,
+    })
 }

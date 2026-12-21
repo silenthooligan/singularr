@@ -427,6 +427,9 @@ pub(crate) async fn requests_pass_with_settings(
                 "pending_on_site": count.pending,
                 "unreadable": report.unreadable,
                 "removals_on_hold": report.held,
+                // Include partial pages and stale listings even when no
+                // individual row was unreadable or held for removal.
+                "incomplete_request_reads": u8::from(report.approval_checks.is_none()),
                 "titles_looked_up": lookups,
                 "titles_waiting": unknown,
             }),

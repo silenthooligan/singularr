@@ -10203,6 +10203,45 @@
         }
       }
     },
+    "/api/v1/processing/rules/movie-review": {
+      "get": {
+        "tags": [
+          "processing"
+        ],
+        "summary": "Review all movie import checks, including missing settings, schedules\nand inventories. Reads the local database only. Owner only.",
+        "description": "**Grant:** the owner's alone. Only the owner can review movie import checks.",
+        "operationId": "movie_review",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MovieCheckReview"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/processing/rules/preview": {
       "post": {
         "tags": [
@@ -31289,6 +31328,72 @@
             "propertyNames": {
               "type": "string"
             }
+          }
+        }
+      },
+      "MovieCheckNotice": {
+        "type": "string",
+        "description": "Only identifiers and coarse states belong in the review. Never return\na configured path, endpoint, raw setting or scheduler error.",
+        "enum": [
+          "off",
+          "invalidSettings",
+          "missingRadarr",
+          "missingSeerr",
+          "movieInventory",
+          "requestInventory",
+          "movieScheduleMissing",
+          "requestScheduleMissing",
+          "movieSchedulePaused",
+          "requestSchedulePaused",
+          "movieReadFailed",
+          "requestReadFailed",
+          "requestReadIncomplete"
+        ]
+      },
+      "MovieCheckReview": {
+        "type": "object",
+        "required": [
+          "asOf",
+          "checks"
+        ],
+        "properties": {
+          "asOf": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MovieCheckRow"
+            }
+          }
+        }
+      },
+      "MovieCheckRow": {
+        "type": "object",
+        "required": [
+          "rule",
+          "notices"
+        ],
+        "properties": {
+          "notices": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MovieCheckNotice"
+            }
+          },
+          "observation": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Observation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rule": {
+            "type": "string"
           }
         }
       },

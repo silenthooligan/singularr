@@ -164,37 +164,99 @@
           </table>
         </details>`;
       }
-      async function observations(host) {
+      const checkLabels = {
+        runtime: ['Length', 'Check movie length'], folder: ['Folder', 'Profile folders'],
+        tags: ['Tags', 'Release group tags / Edition tags'], approval4k: ['4K approvals', '4K movie approvals'],
+      };
+      const notices = {
+        off: 'Off', invalidSettings: 'Invalid settings', missingRadarr: 'Radarr not configured',
+        missingSeerr: 'Seerr not configured', movieInventory: 'Waiting for movie inventory',
+        requestInventory: 'Waiting for request inventory', movieScheduleMissing: 'No movie schedule',
+        requestScheduleMissing: 'No request schedule', movieSchedulePaused: 'Movie schedule paused',
+        requestSchedulePaused: 'Request schedule paused', movieReadFailed: 'Movie read failed',
+        requestReadFailed: 'Request read failed', requestReadIncomplete: 'Incomplete request list',
+      };
+      function interval(seconds) {
+        if (!Number.isFinite(seconds) || seconds < 0) return 'Unavailable';
+        if (seconds >= 86400) return `${Math.floor(seconds / 86400)} d ${Math.floor(seconds / 3600) % 24} h`;
+        if (seconds >= 3600) return `${Math.floor(seconds / 3600)} h ${Math.floor(seconds / 60) % 60} min`;
+        if (seconds >= 60) return `${Math.floor(seconds / 60)} min`;
+        return `${Math.floor(seconds)} s`;
+      }
+      function completeCheck(c) {
+        if (!Object.hasOwn(checkLabels, c?.rule) || !Array.isArray(c.notices)) return false;
+        const r = c.observation;
+        if (r === null) return c.notices.length > 0;
+        if (r?.rule !== c.rule || typeof r.source !== 'string' || typeof r.manager !== 'string') return false;
+        if (![r.passes, r.previews, r.largestGapSeconds].every(n => Number.isSafeInteger(n) && n >= 0)) return false;
+        if (!r.passes) return r.firstAt === null && r.lastAt === null && r.previews === 0;
+        return Date.parse(r.lastAt) >= Date.parse(r.firstAt);
+      }
+      function reviewTable({ checks, asOf }) {
+        const inactive = checks.filter(c => !c.observation);
+        const active = checks.filter(c => c.observation);
+        const issues = c => c.notices.map(n => html`<span class="mq-state" data-tone="${n === 'off' ? 'mute' : 'warn'}"><span class="mq-dot"></span>${notices[n] || 'Unavailable'}</span>`);
+        const jobs = checks.some(c => c.notices.some(n =>
+          n.includes('Schedule') || n.endsWith('Failed') || n === 'requestReadIncomplete'));
+        const time = value => html`<time datetime="${value}">${fmt.datetime(value)}</time>`;
+        return html`${active.length ? html`<table aria-label="Automatic movie checks" class="mq-import-counts">
+          <thead><tr><th scope="col">Check and source</th><th scope="col">Reads</th><th scope="col">Previews</th>
+            <th scope="col">First read</th><th scope="col">Latest read</th><th scope="col">Read span</th><th scope="col">Longest gap</th>
+          </tr></thead><tbody>${active.map(c => {
+            const r = c.observation;
+            // Measure only the interval between completed reads. An idle service adds no time.
+            const span = (Date.parse(r.lastAt) - Date.parse(r.firstAt)) / 1000;
+            const age = (Date.parse(asOf) - Date.parse(r.lastAt)) / 1000;
+            return html`<tr>
+              <th scope="row">${checkLabels[c.rule][0]}<small>${r.source}${r.manager !== r.source ? ' to ' + r.manager : ''}</small>
+                ${c.notices.length ? html`<div class="mq-import-notices">${issues(c)}</div>` : ''}</th>
+              <td>${fmt.num(r.passes)}</td><td>${fmt.num(r.previews)}</td>
+              ${r.passes ? html`<td>${time(r.firstAt)}</td><td>${time(r.lastAt)}
+                <small>${age < 0 ? 'Unavailable' : interval(age) + ' ago'}</small></td>
+                ${r.passes > 1 ? html`<td>${interval(span)}</td><td>${interval(r.largestGapSeconds)}</td>`
+                  : html`<td colspan="2">One read</td>`}`
+                : html`<td colspan="4" class="muted">${c.notices.length ? 'No automatic reads' : 'Waiting for first read'}</td>`}
+            </tr>`;
+          })}</tbody></table>` : ''}
+          ${inactive.length ? html`<table aria-label="Inactive movie checks" class="mq-import-inactive">
+            <thead><tr><th scope="col">Check</th><th scope="col">Preview setting</th><th scope="col">Status</th></tr></thead>
+            <tbody>${inactive.map(c => html`<tr><th scope="row">${checkLabels[c.rule][0]}</th>
+              <td>${checkLabels[c.rule][1]}</td><td><div class="mq-import-notices">${issues(c)}</div></td></tr>`)}</tbody></table>` : ''}
+          <div class="mq-import-stamp"><span>As of ${time(asOf)}</span>
+            ${jobs ? html`<a href="${MQ.to('settings', null, { tab: 'jobs' })}">View jobs</a>` : ''}</div>`;
+      }
+      function observations(host) {
         const body = $('[data-import-observations]', host);
         if (!body || MQ.caller?.kind !== 'owner') return;
-        body.textContent = 'Reading automatic checks…';
-        const rows = await MQ.api('/processing/rules/movie-observations').catch(() => null);
-        if (!Array.isArray(rows)) {
-          body.innerHTML = String(html`<p>Could not read automatic checks.</p><button type="button" class="mq-btn" data-read-checks>Try again</button>`);
-          $('[data-read-checks]', body).addEventListener('click', () => observations(host));
-          return;
-        }
-        if (!rows.length) {
-          body.textContent = 'No movie import checks are on for the configured services.';
-          return;
-        }
-        const labels = { runtime: 'Length', tags: 'Tags', folder: 'Folder', approval4k: '4K approvals' };
-        const gap = seconds => seconds >= 86400 ? `${Math.floor(seconds / 86400)} d ${Math.floor(seconds / 3600) % 24} h`
-          : seconds >= 3600 ? `${Math.floor(seconds / 3600)} h ${Math.floor(seconds / 60) % 60} min`
-            : seconds >= 60 ? `${Math.floor(seconds / 60)} min` : `${seconds} s`;
-        body.innerHTML = String(html`<h4>Automatic checks with current settings</h4>
-          <p>Compare a week of checks for each source. Review gaps and previews before deciding what to change. Initial inventories and manual scans do not count.</p>
-          <table aria-label="Automatic movie checks"><thead><tr><th scope="col">Check and source</th>
-            <th scope="col">Reads</th><th scope="col">Previews</th><th scope="col">First read</th>
-            <th scope="col">Latest read</th><th scope="col">Longest gap</th></tr></thead>
-            <tbody>${rows.map(r => html`<tr>
-              <th scope="row">${labels[r.rule] || r.rule}<small>${r.source}${r.manager !== r.source ? ' to ' + r.manager : ''}</small></th>
-              <td>${fmt.num(r.passes)}</td><td>${fmt.num(r.previews)}</td>
-              ${r.passes ? html`<td>${fmt.datetime(r.firstAt)}</td><td>${fmt.datetime(r.lastAt)}</td>
-                <td>${r.passes > 1 ? gap(r.largestGapSeconds) : 'One read'}</td>` :
-                html`<td colspan="3">Waiting for the first automatic check</td>`}
-            </tr>`)}</tbody></table>
-          <p>Each read can produce zero or more previews. The longest gap is between completed reads. Changing a check starts its count over.</p>`);
+        body.innerHTML = String(html`<div class="mq-import-heading"><h4>Automatic checks with current settings</h4>
+          <span class="mq-badge mq-badge--plain">Read-only</span><span class="muted">7-day review</span>
+          <button type="button" class="mq-btn mq-btn--sm" data-read-checks>Refresh</button></div>
+          <div data-check-results aria-live="polite"></div>`);
+        const button = $('[data-read-checks]', body);
+        const results = $('[data-check-results]', body);
+        const read = async () => {
+          if (button.hasAttribute('aria-disabled')) return;
+          button.setAttribute('aria-disabled', 'true');
+          results.textContent = 'Loading checks…';
+          try {
+            const data = await MQ.fetchJson('/processing/rules/movie-review', { cache: 'no-store' });
+            if (!body.isConnected) return;
+            if (!Array.isArray(data?.checks) || !Number.isFinite(Date.parse(data.asOf)) ||
+                !data.checks.every(completeCheck) ||
+                !Object.keys(checkLabels).every(key => data.checks.some(c => c.rule === key))) {
+              throw new Error('Incomplete review');
+            }
+            results.innerHTML = String(reviewTable(data));
+            button.textContent = 'Refresh';
+          } catch {
+            results.textContent = "Couldn't load checks";
+            button.textContent = 'Retry';
+          } finally {
+            button.removeAttribute('aria-disabled');
+          }
+        };
+        button.addEventListener('click', read);
+        read();
       }
       function importsSection(pane) {
         if (!MQ.live || !matchMedia('(min-width: 721px)').matches) return;

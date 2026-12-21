@@ -450,6 +450,19 @@ async fn journaled(
 
 // Handlers ------------------------------------------------------------------------------------
 
+/// Review all movie import checks, including missing settings, schedules
+/// and inventories. Reads the local database only. Owner only.
+#[utoipa::path(get,path="/api/v1/processing/rules/movie-review",tag="processing",
+    responses((status=200,body=crate::catalog::movie_imports::observations::MovieCheckReview),
+    (status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn movie_review(
+    State(state): State<AppState>,
+) -> AppResult<Json<crate::catalog::movie_imports::observations::MovieCheckReview>> {
+    Ok(Json(
+        crate::catalog::movie_imports::observations::review(&state.pool, &state.settings).await?,
+    ))
+}
+
 /// Successful automatic reads and previews for each current movie import
 /// check and source. A quiet read counts only as a read. Owner only.
 #[utoipa::path(get,path="/api/v1/processing/rules/movie-observations",tag="processing",
@@ -889,6 +902,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/processing/rules", get(rules_list).post(rules_add))
         .route("/processing/rules/preview", post(rules_preview))
+        .route("/processing/rules/movie-review", get(movie_review))
         .route(
             "/processing/rules/movie-observations",
             get(movie_observations),
@@ -909,6 +923,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(paths(
     rules_list,
     movie_observations,
+    movie_review,
     rules_one,
     rules_add,
     rules_save,
