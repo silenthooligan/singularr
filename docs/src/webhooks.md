@@ -76,3 +76,43 @@ For the API, send the same conditions to `POST /api/v1/processing/rules/preview`
 ```
 
 Omit `minDemand` to remove the threshold. Zero and null are invalid. A matching file can still be protected, already claimed or waiting for write access. Controller runs wait for worker capacity. Turn the rule on and save it to allow work. For an on-request rule, choose **Run now**. Check the rule log for decisions and Runs for queued work. Turning a rule off prevents new claims. It does not cancel work already queued.
+
+## Turn signed requests into demand reports
+
+The optional Python example counts each new request event for a catalog title once. It runs outside the application. Reporting a request does not approve it, start processing or grant access to files.
+
+1. Create a separate signed webhook for **Request created** in Settings. Use one local database per installation and keep the signing secret separate from the reporting key.
+2. Set `SINGULARR_WEBHOOK_SIGNING_SECRET` for the receiver. Create a protected database directory outside the checkout so only the receiver and worker accounts can read and write it. The database contains private event bodies. Keep it on a local disk shared by both processes.
+3. Run `python examples/webhook_receiver.py --db /var/lib/request-worker/events.sqlite3 --port 8088 --queue-demand` with Python 3.9 or later. Forward HTTPS POST requests for `/singularr` through a reverse proxy to the loopback listener. Set a request timeout and a 1 MiB body limit at the proxy. The listener checks the signature before opening the message.
+4. Give the worker a separate API key with only **Report title demand** in Processing. Set it as `SINGULARR_DEMAND_TOKEN` in the worker environment. Keep the signing secret out of the worker and the reporting key out of the receiver.
+5. Run `python examples/demand_worker.py --db /var/lib/request-worker/events.sqlite3 --origin https://media.example.org --send` on a schedule. Replace the origin with the installation that sent the events. The worker handles one due observation per invocation. Run it often enough to drain the queue within five minutes. Keep the account and origin fixed for the life of the queue.
+
+The receiver without `--queue-demand` only records deliveries. Enabling it does not backfill prior deliveries. Only signed version 1 request creations with a journal event ID, a public movie or show ID and a recent event time can queue a report. The request journal and title card must agree on the media type and TMDB ID. Initial imports, tests, missing IDs and demand notifications are ignored. The receiver saves the observation ID and original time with the delivery. Multiple channels reporting one journal event share one observation.
+
+A request can supply its own public title ID before the title appears in the catalog. The worker can queue that event. If the title is still missing when the API receives it, the API returns 404 and the worker marks the observation as refused. If the title appears before the deadline, follow the retry procedure below using the same observation ID.
+
+### Delivery ownership and recovery
+
+The worker claims a row for 45 seconds. An interrupted attempt becomes eligible again after that lease. A late reply cannot replace a newer result. Requests use a ten-second socket timeout. Set a 30-second process deadline in the scheduler. An interruption during a send can leave the outcome unknown.
+
+The worker retries temporary failures after 15 and 45 seconds. A rate limit pauses new claims for 60 seconds across every worker sharing this queue. Use a single queue per reporting key. Each attempt keeps the original observation ID and timestamp. After three claims or five minutes, check the Journal and receiver before intervening. No redirect or event link is followed. A 401 or 403 stops that observation. Check the reporting key and its grants.
+
+Read counts with `SELECT state, count(*) FROM observations GROUP BY state` in the receiver database. Check refused, unconfirmed and expired reports against the Journal. Stop the schedule to pause sending. Remove `--queue-demand` and restart the listener to stop new observations. To cancel outstanding work, stop the workers, check for a final in-flight report and then run `UPDATE observations SET state='canceled', lease=NULL WHERE state IN ('ready','sending')`. Keep the IDs for deduplication. Revoke the key when retiring the worker.
+
+For a custom script, keep the receiver's signature check, event selection and duplicate handling. Use a separate key restricted to the intended action. Never run commands from a message or use its links as API destinations.
+
+### Retry a refused report
+
+Stop the workers first. Open the receiver database locally and inspect the event with `SELECT event_id, state, attempts, datetime(expires,'unixepoch') AS expires_utc FROM observations WHERE event_id='e-42'`. Replace the example ID in both statements. Confirm the original event and destination. After a 401 or 403, retry only if the worker had a configuration error and the original reporting key is still valid and authorized. Restore that key in the worker environment first.
+
+A revoked key cannot be restored, and a key's grants cannot be edited. If the key was revoked or lacks reporting access, retire its queue. Cancel outstanding work as described above and retain the receiver database for deduplication. Use a new reporting key only for future observations. Never replay the old queue under a different key.
+
+For a retry with the original valid key, run the following statement.
+
+```sql
+UPDATE observations SET state='ready', due=strftime('%s','now')
+WHERE event_id='e-42' AND state='refused' AND attempts<3
+  AND expires>CAST(strftime('%s','now') AS INTEGER);
+```
+
+Check that exactly one row changed, then restart the workers. If no row changed, inspect its state and deadline. Keep the original observation ID, timestamp, attempt count and cooldown. Never reset expired or unconfirmed reports.

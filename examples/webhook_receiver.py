@@ -2,7 +2,8 @@
 """Verify a Singularr webhook and record each delivery once. Requires Python 3.9 or later.
 
 Set SINGULARR_WEBHOOK_SIGNING_SECRET to the signing secret saved in Notifications.
-Run python examples/webhook_receiver.py --db events.sqlite3 --port 8088 and route
+Run python examples/webhook_receiver.py --db /var/lib/request-worker/events.sqlite3 --port 8088
+and route
 HTTPS POST /singularr through a reverse proxy to this local listener.
 """
 import argparse
@@ -33,7 +34,7 @@ def verify(secret, delivery, timestamp, signature, body, now):
     return hmac.compare_digest(signature[3:], expected)
 
 
-def record(database, delivery, event, body):
+def record(database, delivery, event, body, *, report_demand=False):
     # This insert is the example's local action. Additional database work can be done
     # in this transaction when inserted.rowcount is 1.
     with closing(sqlite3.connect(database)) as db, db:
@@ -41,6 +42,9 @@ def record(database, delivery, event, body):
             "INSERT INTO events(delivery, event, body) VALUES (?, ?, ?) "
             "ON CONFLICT(delivery) DO NOTHING", (delivery, event, body)
         )
+        if report_demand and inserted.rowcount == 1 and not delivery.startswith("test-"):
+            from demand_worker import enqueue
+            enqueue(db, json.loads(body), time.time())
         return inserted.rowcount == 1
 
 
@@ -73,7 +77,8 @@ class Receiver(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError, RecursionError):
             return self.reply(400)
         try:
-            record(self.server.database, delivery, envelope["event"], body)
+            record(self.server.database, delivery, envelope["event"], body,
+                   report_demand=getattr(self.server, "report_demand", False))
         except sqlite3.Error:
             return self.reply(503)
         self.reply(204)
@@ -92,13 +97,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", default="events.sqlite3")
     parser.add_argument("--port", type=int, default=8088)
+    parser.add_argument("--queue-demand", action="store_true",
+                        help="Queue new request observations for the separate demand worker.")
     args = parser.parse_args()
     secret = os.environ.get("SINGULARR_WEBHOOK_SIGNING_SECRET", "").encode("utf-8")
     if not 32 <= len(secret) <= 512:
         parser.error("Set SINGULARR_WEBHOOK_SIGNING_SECRET to the configured signing secret.")
     with closing(sqlite3.connect(args.db)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS events(delivery TEXT PRIMARY KEY, event TEXT NOT NULL, body BLOB NOT NULL)")
+        if args.queue_demand:
+            from demand_worker import prepare
+            prepare(db)
     with HTTPServer(("127.0.0.1", args.port), Receiver) as server:
+        server.report_demand = args.queue_demand
         server.secret = secret
         server.database = args.db
         server.serve_forever()
