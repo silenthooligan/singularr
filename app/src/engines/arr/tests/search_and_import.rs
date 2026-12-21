@@ -3,6 +3,37 @@ use super::*;
 
 #[test]
 fn indexer_flag_evidence_respects_the_reporting_manager() {
+    for (app, unknown) in [(App::Radarr, 4096), (App::Sonarr, 512)] {
+        // A bit with no meaning for this manager is not proof of absence.
+        let negated: singularr_core::guide::scoring::GuideMatch = serde_json::from_value(json!({
+            "app":app, "groups":[{"required":true, "tests":[
+                {"test":{"indexer_flag":1},"negate":true}
+            ]}]
+        }))
+        .unwrap();
+        let matches = |raw: Value| {
+            let flags = reported_flags(app, &raw);
+            let ctx = crate::policy::held_context(100, &[], None, &[], None, flags.as_deref());
+            negated.matches(&Default::default(), &ctx)
+        };
+        for raw in [
+            json!(unknown),
+            json!(unknown | 1),
+            json!(u64::MAX),
+            json!(["Freeleech", "other"]),
+        ] {
+            assert_eq!(reported_flags(app, &raw), None, "{app:?} {raw}");
+            assert!(!matches(raw));
+        }
+        assert!(!matches(Value::Null));
+        assert!(!matches(json!(1)));
+        assert!(matches(json!(0)));
+        assert!(matches(json!([])));
+    }
+    assert_eq!(
+        reported_flags(App::Radarr, &json!(512)),
+        Some(vec!["Freeleech25".into()])
+    );
     for (app, bits, named) in [
         (
             App::Radarr,

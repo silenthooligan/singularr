@@ -214,6 +214,93 @@ async fn storage_reads_manager_roots_and_translations_without_treating_missing_f
 }
 
 #[tokio::test]
+async fn radarr_keeps_unrecognized_file_flags_unknown_across_reads() {
+    let (engine, recorded) = radarr();
+    let mut files: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/radarr_moviefile.json"
+    ))
+    .unwrap();
+    // The detailed report for the first file is ambiguous. The movie
+    // summary says zero. The second file has only its summary.
+    files[0]["indexerFlags"] = json!(4097);
+    files[1]["indexerFlags"] = Value::Null;
+    let mut movies: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/radarr_movie.json")).unwrap();
+    movies[1]["movieFile"]["indexerFlags"] = json!(32);
+    recorded.answer(Method::Get, "/api/v3/moviefile", 200, &files.to_string());
+    recorded.answer(Method::Get, "/api/v3/movie", 200, &movies.to_string());
+    let (first, kept) = engine.titles_with(&FormatBook::default()).await.unwrap();
+    let book = FormatBook {
+        files: kept.put,
+        refreshed_at: kept.refreshed_at,
+    };
+    let (again, unchanged) = engine.titles_with(&book).await.unwrap();
+    assert_eq!(unchanged, FormatChanges::default());
+    for rows in [first, again] {
+        assert_eq!(rows[0].files.as_ref().unwrap()[0].indexer_flags, None);
+        assert_eq!(
+            rows[1].files.as_ref().unwrap()[0].indexer_flags,
+            Some(vec!["Internal".to_owned()])
+        );
+    }
+    movies[1]["movieFile"]["indexerFlags"] = json!(0);
+    recorded.answer(Method::Get, "/api/v3/movie", 200, &movies.to_string());
+    let (changed, changes) = engine.titles_with(&book).await.unwrap();
+    assert_eq!(
+        changed[1].files.as_ref().unwrap()[0].indexer_flags,
+        Some(vec![])
+    );
+    assert_eq!(changes.put.len(), 1);
+}
+
+#[tokio::test]
+async fn radarr_cannot_revive_a_file_missing_from_a_refresh() {
+    let (engine, recorded) = radarr();
+    let mut files: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/radarr_moviefile.json"
+    ))
+    .unwrap();
+    let mut movies: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/radarr_movie.json")).unwrap();
+    let mut book = FormatBook::default();
+    // A detail reported Freeleech. Then a change in the summary causes
+    // another lookup, but the manager omits this file. A return to the
+    // first summary must query again, even within the refresh interval.
+    for (summary, detail, expected) in [
+        (32, Some(1), Some(vec!["Freeleech".to_owned()])),
+        (0, None, Some(vec![])),
+        (32, Some(4097), None),
+    ] {
+        movies[0]["movieFile"]["indexerFlags"] = json!(summary);
+        files[0]["indexerFlags"] = json!(detail);
+        recorded.answer(Method::Get, "/api/v3/movie", 200, &movies.to_string());
+        let response = if detail.is_some() {
+            files.to_string()
+        } else {
+            "[]".to_owned()
+        };
+        recorded.answer(Method::Get, "/api/v3/moviefile", 200, &response);
+        let (titles, changes) = engine.titles_with(&book).await.unwrap();
+        book.refreshed_at = changes.refreshed_at.or(book.refreshed_at);
+        book.files.extend(changes.put);
+        for id in changes.gone {
+            book.files.remove(&id);
+        }
+        assert_eq!(titles[0].files.as_ref().unwrap()[0].indexer_flags, expected);
+        assert_eq!(book.files.contains_key(&9001), detail.is_some());
+        assert!(book.files.contains_key(&9002));
+    }
+    assert_eq!(
+        recorded
+            .urls_seen()
+            .iter()
+            .filter(|url| url.contains("/moviefile"))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn radarr_movies_become_titles_with_their_file() {
     let (engine, recorded) = radarr();
     let titles = engine.titles().await.unwrap();

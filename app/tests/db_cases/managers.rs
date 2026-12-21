@@ -221,7 +221,11 @@ async fn the_manager_and_download_passes_run_as_jobs() {
         &fixture("radarr_movie.json"),
         &movie_files.to_string(),
     );
-    record_sonarr(&recorded, &fixture("sonarr_episodefile.json"));
+    let mut episodes: serde_json::Value =
+        serde_json::from_str(&fixture("sonarr_episodefile.json")).unwrap();
+    episodes[0]["indexerFlags"] = serde_json::json!(9);
+    episodes[1]["indexerFlags"] = serde_json::json!(513);
+    record_sonarr(&recorded, &episodes.to_string());
     recorded.answer(
         Method::Get,
         &format!("{SONARR}/api/v3/history"),
@@ -313,6 +317,28 @@ async fn the_manager_and_download_passes_run_as_jobs() {
         book.files[&movie_files[0]["id"].as_i64().unwrap()].indexer_flags,
         row.indexer_flags
     );
+    // The same flag names have a different bitmask on a series. A
+    // partially recognized report must survive persistence as unknown.
+    for (episode, expected) in [
+        (
+            &episodes[0],
+            Some(vec!["Freeleech".to_owned(), "Internal".to_owned()]),
+        ),
+        (&episodes[1], None),
+    ] {
+        let id: i64 = sqlx::query_scalar(
+            "SELECT id FROM copies WHERE engine = 'sonarr' AND engine_file_id = $1",
+        )
+        .bind(episode["id"].as_i64().unwrap())
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        let held = singularr::catalog::store::copy(&t.pool, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.file_facts().indexer_flags, expected);
+    }
     // The claims: Radarr's queue and history, Sonarr's queue.
     let claimed: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT manager, source, count(*) FROM download_claims GROUP BY 1, 2 ORDER BY 1, 2",
@@ -471,6 +497,13 @@ async fn the_manager_and_download_passes_run_as_jobs() {
         serde_json::json!(["radarr:titles", "radarr:queue", "radarr:history"])
     );
     // An existing install may have a recent full-scan marker and only pre-upgrade file facts.
+    // Restore the original explicit zero reports for the legacy refresh.
+    recorded.answer(
+        Method::Get,
+        &format!("{SONARR}/api/v3/episodefile?seriesId=1"),
+        200,
+        &fixture("sonarr_episodefile.json"),
+    );
     sqlx::query(
         "UPDATE copies SET indexer_flags = NULL, facts_hash = 'legacy' WHERE engine = 'sonarr'",
     )

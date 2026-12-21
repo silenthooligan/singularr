@@ -83,7 +83,18 @@ pub(super) fn rejection_words(list: Option<Vec<Value>>) -> Vec<String> {
 pub(super) fn reported_flags(app: App, raw: &Value) -> Option<Vec<String>> {
     let flags = tables::indexer_flags(app);
     let bits = match raw {
-        Value::Number(n) => n.as_u64()?,
+        Value::Number(n) => {
+            let bits = n.as_u64()?;
+            // Match the all-or-unknown treatment of a list containing an
+            // unfamiliar name. Truncating could satisfy a negated rule.
+            let known = flags
+                .iter()
+                .fold(0_u64, |mask, (bit, _)| mask | *bit as u64);
+            if bits & !known != 0 {
+                return None;
+            }
+            bits
+        }
         Value::Array(names) => {
             let mut bits = 0;
             for name in names {

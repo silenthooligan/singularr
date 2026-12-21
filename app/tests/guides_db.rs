@@ -2831,7 +2831,24 @@ async fn selected_formats_preview_apply_and_survive_reopening() {
                 source,
             )
             .unwrap();
-            judge.release(&releases[0]).singularr.score
+            let candidate = &releases[0];
+            let parsed = singularr_core::release::parse(&candidate.name);
+            let ctx = singularr::policy::held_context(
+                0,
+                &[],
+                None,
+                &[],
+                None,
+                candidate.indexer_flags.as_deref(),
+            );
+            let held = singularr_core::policy::evaluate(&policy, judge.lane, &parsed, &ctx);
+            let search = judge.release(candidate).singularr;
+            assert_eq!(
+                search.score, held.score,
+                "{kind} {:?}",
+                candidate.indexer_flags
+            );
+            search.score
         };
         let points: i32 = applied["items"]
             .as_array()
@@ -2842,6 +2859,9 @@ async fn selected_formats_preview_apply_and_survive_reopening() {
         assert!(points > 0);
         assert_eq!(score(flags) - score(Value::Null), points);
         assert_eq!(score(json!(0)), score(Value::Null));
+        let unknown = if source == App::Radarr { 4096 } else { 512 };
+        assert_eq!(score(json!(unknown | 1)), score(Value::Null));
+        assert_eq!(score(json!(["Freeleech", "other"])), score(Value::Null));
     }
 
     let profiles = owner_get(

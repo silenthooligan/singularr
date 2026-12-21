@@ -111,7 +111,14 @@ impl Radarr {
     ) -> Result<FormatChanges, EngineError> {
         let key = |f: &FileFacts| {
             let added = f.date_added.map(|at| at.to_rfc3339()).unwrap_or_default();
-            format!("{}|{}|{added}", f.relative_path, f.size_bytes)
+            // A missing detail can use the movie summary. Revisit that
+            // choice if the summary changes, or the cache predates flag
+            // validation. Known names contain neither '?' nor commas.
+            let flags = f
+                .indexer_flags
+                .as_ref()
+                .map_or_else(|| "?".to_owned(), |names| names.join(","));
+            format!("{}|{}|{added}|flags:{flags}", f.relative_path, f.size_bytes)
         };
         let stale = book.refreshed_at.is_none_or(|at| {
             chrono::Duration::from_std(FORMATS_REFRESH).is_ok_and(|refresh| now - at >= refresh)
@@ -132,6 +139,7 @@ impl Radarr {
             refreshed_at: stale.then_some(now),
             ..FormatChanges::default()
         };
+        let mut retained = HashSet::new();
         for file in titles.iter_mut().flat_map(|t| t.files.iter_mut().flatten()) {
             let told = fetched.get(&file.engine_file_id).map(|raw| KnownFormats {
                 key: key(file),
@@ -141,7 +149,13 @@ impl Radarr {
                     .filter_map(|n| text(n.name.clone()))
                     .collect(),
                 score: raw.custom_format_score,
-                indexer_flags: reported_flags(App::Radarr, &raw.indexer_flags),
+                // A missing report can fall back to the movie summary.
+                // A present but unreadable report must remain unknown.
+                indexer_flags: if raw.indexer_flags.is_null() {
+                    file.indexer_flags.clone()
+                } else {
+                    reported_flags(App::Radarr, &raw.indexer_flags)
+                },
             });
             let entry = match told {
                 Some(told) => {
@@ -153,22 +167,20 @@ impl Radarr {
                 None => known(file).cloned(),
             };
             if let Some(entry) = entry {
+                retained.insert(file.engine_file_id);
                 file.arr_custom_formats = entry.formats;
                 file.arr_score = entry.score;
-                file.indexer_flags = entry.indexer_flags.or_else(|| file.indexer_flags.take());
+                file.indexer_flags = entry.indexer_flags;
             }
         }
-        // The entries of files that are gone go. A stale book keeps what this read was told.
-        let listed: std::collections::HashSet<i64> = titles
-            .iter()
-            .flat_map(|t| t.files.iter().flatten())
-            .map(|f| f.engine_file_id)
-            .collect();
+        // Keep only details that were fetched or still match this file.
+        // If the manager omitted a changed file, its old entry must not
+        // become usable again when the previous summary returns.
         changes.gone = book
             .files
             .keys()
             .copied()
-            .filter(|id| !listed.contains(id) || (stale && !fetched.contains_key(id)))
+            .filter(|id| !retained.contains(id))
             .collect();
         Ok(changes)
     }

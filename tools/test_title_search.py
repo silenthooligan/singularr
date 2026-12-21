@@ -157,10 +157,12 @@ def check_episode_release_decisions(page):
                               "reasons": [explanation], "trace": []}}
     pack = release("Season bundle", "episode_bundle", "Includes other episodes", reason, True)
     exact = release("Single episode", "no_file", "No file held", "Episode match", False)
+    exact["indexerFlags"] = []
+    unknown = {**exact, "name": "Unreported flags", "guid": "missing", "indexerFlags": None}
     grabs = []
     def result(route):
         return route.fulfill(json={"manager": {"name": "Sonarr", "canGrab": True}, "held": [],
-                                   "releases": [pack, exact]})
+                                   "releases": [pack, exact, unknown]})
     def grab(route):
         grabs.append(route.request.post_data_json["guid"])
         return route.fulfill(status=409, json={"detail": "Fixture complete"})
@@ -173,10 +175,16 @@ def check_episode_release_decisions(page):
     bundle = drawer.locator("[data-release-detail='0']")
     bundle.press("Enter")
     detail = page.get_by_role("dialog", name="Release details")
-    expect(detail).to_contain_text("Internal")
+    flags = detail.locator('dt:text-is("Indexer flags") + dd')
+    expect(flags).to_have_text("Internal")
     expect(detail).to_contain_text(reason)
     page.keyboard.press("Escape")
     expect(detail).to_have_count(0)
+    for i, value in [(1, "None"), (2, "Not reported")]:
+        drawer.locator(f"[data-release-detail='{i}']").press("Enter")
+        expect(flags).to_have_text(value)
+        page.keyboard.press("Escape")
+        expect(detail).to_have_count(0)
     drawer.locator("[data-grab='0']").press("Enter")
     confirm = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Grab release", exact=True))
     expect(confirm).to_contain_text(reason)
