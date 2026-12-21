@@ -15,7 +15,7 @@
 //! download from the queue (`DELETE /queue/{id}`), import one processed file (`import-file`: the
 //! manual import of one path with the title's ids, the processing controller's hand-back), and on
 //! Radarr change a movie's profile, folder, tags or monitoring (`edit`: `PUT /movie/{id}` with
-//! `moveFiles`). Never, whatever is asked: shutting down, restarting or restoring the manager,
+//! `moveFiles`). Import rules also require `import-edit`. Never, whatever is asked: shutting down, restarting or restoring the manager,
 //! deleting a movie, a series or a file, editing a series or a file, any setting or profile.
 //!
 //! The `/movie` and `/series` lists also give what a title is (overview, genres, runtime,
@@ -56,6 +56,7 @@ use std::time::Duration;
 mod acts;
 mod client;
 mod facts;
+mod import_edit;
 mod movies;
 mod releases;
 mod series;

@@ -895,6 +895,7 @@ impl Outbound {
                     Sink::Capped(pin),
                     max_body.min(guard.profile.max_body),
                     attempt,
+                    None,
                 )
                 .await;
             drop(permit);
@@ -949,6 +950,7 @@ impl Outbound {
                 Sink::Capped(None),
                 guard.profile.max_body,
                 0,
+                Some(check),
             )
             .await;
         drop(permit);
@@ -978,7 +980,7 @@ impl Outbound {
         let trial = if breaks { guard.admit(req.kind)? } else { None };
         let permit = guard.permits.acquire().await.ok();
         let result = self
-            .dispatch(&req, &checked, Sink::Into(sink), usize::MAX, 0)
+            .dispatch(&req, &checked, Sink::Into(sink), usize::MAX, 0, None)
             .await;
         drop(permit);
         let host = checked.url.host_str().unwrap_or_default();
@@ -1032,6 +1034,7 @@ impl Outbound {
         sink: Sink<'_>,
         max_body: usize,
         attempt: u32,
+        check: Option<&dyn SendCheck>,
     ) -> Result<OutResponse, OutboundError> {
         let host = checked.url.host_str().unwrap_or_default().to_string();
         let path = if checked.target {
@@ -1055,6 +1058,9 @@ impl Outbound {
         // action grant.
         if matches!(checked.class, Class::Act(_)) {
             self.admit(req, None)?;
+        }
+        if check.is_some_and(|caller| !caller.granted_at_dispatch()) {
+            return Err(OutboundError::AuthorityUnavailable);
         }
         let transport = match &self.direct_integration {
             Some((id, direct)) if !checked.target && id == &label => direct,

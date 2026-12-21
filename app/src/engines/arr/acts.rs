@@ -64,6 +64,7 @@ pub(super) const NEVER_SONARR: [&str; 6] = [
 /// The action that imports one processed file into its title, and the one that changes a movie.
 pub const IMPORT_FILE: &str = "import-file";
 pub const EDIT: &str = "edit";
+pub const IMPORT_EDIT: &str = "import-edit";
 
 /// What Singularr can do to Radarr beyond reading it, when the owner allows it. A new action
 /// starts read for an integration whose access was saved per action.
@@ -91,6 +92,10 @@ pub const RADARR_ACTIONS: &[Action] = &[
     Action {
         id: EDIT,
         label: "Change a movie's profile and folder",
+    },
+    Action {
+        id: IMPORT_EDIT,
+        label: "Edit movies from import rules (also requires movie editing)",
     },
 ];
 

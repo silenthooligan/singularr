@@ -342,8 +342,16 @@ impl AccessSwitch {
 
     /// Whether the act `action` passes.
     pub fn allows(&self, action: &str) -> bool {
+        self.allows_all(&[action])
+    }
+
+    /// Require every permission in a single snapshot of this integration.
+    pub fn allows_all(&self, actions: &[&str]) -> bool {
         let a = self.acting();
-        (a.all && !requires_named_grant(action)) || a.actions.contains(action)
+        !actions.is_empty()
+            && actions.iter().all(|&action| {
+                (a.all && !requires_named_grant(action)) || a.actions.contains(action)
+            })
     }
 }
 
@@ -1159,6 +1167,12 @@ impl Calls {
 #[async_trait]
 pub trait SendCheck: Send + Sync {
     async fn allows(&self) -> bool;
+
+    /// Check additional mutable grants after dispatch admission. This
+    /// synchronous check can only deny a previously authorized action.
+    fn granted_at_dispatch(&self) -> bool {
+        true
+    }
 }
 
 /// How an integration is called: the largest answer, the calls at once and per period, the reads

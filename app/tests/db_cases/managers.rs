@@ -860,9 +860,11 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    // Six for Radarr, five for Sonarr, a grab for qBittorrent and a request for Seerr.
+    // Seven for Radarr, five for Sonarr, a grab for qBittorrent and a request for Seerr.
+    assert!(recorded.contains(&("radarr".to_owned(), "import-edit".to_owned())));
+    assert!(!book.allows("radarr", "import-edit"));
     assert!(recorded.contains(&("seerr".to_owned(), "request".to_owned())));
-    assert_eq!(recorded.len(), 13, "{recorded:?}");
+    assert_eq!(recorded.len(), 14, "{recorded:?}");
 
     // The last start knew three of Radarr's four actions and two of Sonarr's.
     sqlx::query(
@@ -919,10 +921,13 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         {"id": "remove", "label": "Remove a download", "access": "read"},
         {"id": "import-file", "label": "Import a processed file", "access": "read"}
     ]);
-    // Radarr's are Sonarr's and the change of a movie.
+    // Import rules need their own permission in addition to the regular edit.
     let mut manager = sonarr_actions.clone();
     manager.as_array_mut().unwrap().push(
         json!({"id": "edit", "label": "Change a movie's profile and folder", "access": "read"}),
+    );
+    manager.as_array_mut().unwrap().push(
+        json!({"id":"import-edit", "label":"Edit movies from import rules (also requires movie editing)", "access":"read"}),
     );
 
     // All integrations, including the request site, start read-only.
@@ -1552,6 +1557,23 @@ async fn a_settings_key_cannot_enable_request_or_import_actions() {
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert!(state.engines.access.allows("radarr", "edit"));
+    assert!(!state.engines.access.allows("radarr", "import-edit"));
+    let owner = &[("x-auth-request-email", "owner@example.com")];
+    for (value, acting) in [("act", true), ("read", false)] {
+        let body = serde_json::json!({"actions":{"import-edit":value}}).to_string();
+        let (status, _, result) = call(
+            &app,
+            "PATCH",
+            "/api/v1/integrations/radarr",
+            owner,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(state.engines.access.allows("radarr", "import-edit"), acting);
+        assert!(state.engines.access.allows("radarr", "edit"));
+        assert!(!state.engines.access.allows("sonarr", "import-edit"));
+    }
     t.drop_db().await;
 }
 

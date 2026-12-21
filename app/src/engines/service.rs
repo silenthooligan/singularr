@@ -1925,7 +1925,7 @@ mod tests {
         for (address, rule) in allow.hosts() {
             rule.check()
                 .unwrap_or_else(|e| panic!("{address} ({}): {e}", rule.label));
-            // Each act names an action its type's manifest lists. Each action listed has an act.
+            // Each call names a listed action. Each permission applies to a call.
             if let Some(kind) = crate::core::config::IntegrationType::parse(&rule.label) {
                 let declared: Vec<&str> = kind.manifest().actions.iter().map(|a| a.id).collect();
                 for act in &rule.acts {
@@ -1937,6 +1937,20 @@ mod tests {
                     );
                 }
                 for id in &declared {
+                    // Import rules require a second permission on the single
+                    // movie edit. Never register two competing forms of it.
+                    if *id == arr::IMPORT_EDIT {
+                        assert_eq!(rule.label, "radarr");
+                        let edits: Vec<_> = rule
+                            .acts
+                            .iter()
+                            .filter(|a| a.method == Method::Put)
+                            .collect();
+                        assert_eq!(edits.len(), 1);
+                        assert_eq!(edits[0].action, arr::EDIT);
+                        assert_eq!(edits[0].path, "/api/v3/movie/{id}");
+                        continue;
+                    }
                     assert!(
                         rule.acts.iter().any(|a| a.action == *id),
                         "{address}: no act of {} is the action `{id}`",

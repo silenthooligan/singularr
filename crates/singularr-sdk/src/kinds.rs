@@ -498,6 +498,33 @@ impl ManagerCommand {
     }
 }
 
+/// The exact settings a rule evaluated. File id zero means no file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportMovie {
+    pub integration: String,
+    pub movie_id: i64,
+    pub tmdb_id: i64,
+    pub file_id: i64,
+    pub relative_path: Option<String>,
+    pub monitored: bool,
+    pub tags: Vec<i64>,
+    pub profile_id: i64,
+    pub root: String,
+    pub path: String,
+}
+
+/// Only additive tag changes and enabling monitoring are offered.
+/// A folder change keeps the name and uses a configured root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportEdit {
+    Monitor,
+    AddTags(Vec<(i64, String)>),
+    Folder {
+        root: String,
+        profile: Option<(i64, String)>,
+    },
+}
+
 /// Storage facts reported by a connector in its own filesystem namespace.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReportedFolder {
@@ -586,6 +613,26 @@ pub trait LibraryEngine: Send + Sync {
     /// The newest `limit` records of the manager's history, every kind of event, newest
     /// first.
     async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError>;
+    /// Acknowledgment alone cannot verify a change. Never repeat a
+    /// submission to recover a lost response. Use import_edit_confirmed.
+    async fn edit_import(
+        &self,
+        _before: &ImportMovie,
+        _edit: &ImportEdit,
+        _check: &dyn SendCheck,
+    ) -> Result<ManagerActed, EngineError> {
+        Ok(ManagerActed::NotOffered)
+    }
+
+    /// Re-read the same movie and compare the entire intended settings.
+    async fn import_edit_confirmed(
+        &self,
+        _before: &ImportMovie,
+        _edit: &ImportEdit,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
     /// Whether the movie manager reports a recycle bin location. A location
     /// is not evidence that a file can be moved there or recovered.
     async fn movie_recycle_bin(&self) -> Result<Option<bool>, EngineError> {

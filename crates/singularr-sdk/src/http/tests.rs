@@ -18,6 +18,23 @@ fn allow() -> Allowlist {
 }
 
 #[test]
+fn a_second_named_permission_is_required_in_the_same_grant() {
+    let switch = AccessSwitch::default();
+    let pair = ["edit", "import-edit"];
+    assert!(!switch.allows_all(&[]));
+    assert!(!switch.allows_all(&pair));
+    switch.set(Access::Act);
+    assert!(switch.allows("edit"));
+    assert!(!switch.allows_all(&pair));
+    switch.set_actions(["import-edit"]);
+    assert!(!switch.allows_all(&pair));
+    switch.set_actions(pair);
+    assert!(switch.allows_all(&pair));
+    switch.set_actions(["edit"]);
+    assert!(!switch.allows_all(&pair));
+}
+
+#[test]
 fn a_get_to_a_listed_engine_passes() {
     let a = allow();
     let (url, rule) = a

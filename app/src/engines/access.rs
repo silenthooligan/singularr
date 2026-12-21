@@ -143,7 +143,15 @@ mod tests {
         assert_eq!(ids(IntegrationType::Plex), ["scan"]);
         assert_eq!(
             ids(IntegrationType::Radarr),
-            ["search", "grab", "import", "remove", "import-file", "edit"]
+            [
+                "search",
+                "grab",
+                "import",
+                "remove",
+                "import-file",
+                "edit",
+                "import-edit"
+            ]
         );
         assert_eq!(
             ids(IntegrationType::Sonarr),

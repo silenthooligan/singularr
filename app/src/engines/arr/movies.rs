@@ -1,6 +1,7 @@
 //! Radarr as a library engine: movies, their files and their custom formats.
 use super::*;
-use singularr_sdk::kinds::ResolvedLabels;
+use crate::core::outbound::SendCheck;
+use singularr_sdk::kinds::{ImportEdit, ImportMovie, ResolvedLabels};
 use std::collections::{BTreeMap, HashSet};
 
 // A null or absent records array is not an empty sample. Reject the
@@ -403,6 +404,23 @@ impl LibraryEngine for Radarr {
 
     async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
         self.client.history_records(limit, "").await
+    }
+
+    async fn edit_import(
+        &self,
+        before: &ImportMovie,
+        edit: &ImportEdit,
+        check: &dyn SendCheck,
+    ) -> Result<ManagerActed, EngineError> {
+        self.submit_edit(before, edit, check).await
+    }
+
+    async fn import_edit_confirmed(
+        &self,
+        before: &ImportMovie,
+        edit: &ImportEdit,
+    ) -> Result<bool, EngineError> {
+        self.verify_edit(before, edit).await
     }
 
     async fn movie_recycle_bin(&self) -> Result<Option<bool>, EngineError> {

@@ -4,6 +4,7 @@ use crate::core::outbound::{Allowlist, Method};
 use std::sync::Arc;
 
 mod act_forms;
+mod import_edit;
 mod search_and_import;
 
 const BASE_RADARR: &str = "http://192.0.2.61:7979";
