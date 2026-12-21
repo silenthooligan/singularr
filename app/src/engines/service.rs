@@ -2,7 +2,7 @@
 //! an arr.
 
 use super::access::{AccessBook, AccessState};
-use super::arr::{self, ArrClient, Radarr, Sonarr};
+use super::arr;
 use super::clients;
 #[cfg(feature = "alternate-media-servers")]
 use super::jellyfin::{self, Dialect};
@@ -223,7 +223,7 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
     let mut allow = Allowlist::with_metadata_providers();
     for a in config.arrs.iter().filter(|a| a.configured()) {
         if let Some(url) = &a.url {
-            allow.allow_integration(&a.id, url, arr::calls(a.kind))?;
+            allow.allow_integration(&a.id, url, (arr::registration(a.kind).calls)())?;
         }
     }
     for c in config.downloads.iter().filter(|c| c.configured()) {
@@ -306,18 +306,14 @@ impl EngineSet {
         let mut arrs: Vec<Arc<dyn LibraryEngine>> = Vec::new();
         let mut slots = Vec::new();
         for arr in &config.arrs {
-            let client = ArrClient::new(arr, out.clone());
+            let client = arr::adapter(arr, out);
             slots.push(EngineSlot {
                 id: arr.id.clone(),
                 kind: arr.kind.as_str().to_string(),
                 library: Some(arr.library.clone()),
                 configured: client.is_some(),
             });
-            if let Some(client) = client {
-                let engine: Arc<dyn LibraryEngine> = match arr.kind {
-                    ArrKind::Radarr => Arc::new(Radarr::new(client)),
-                    ArrKind::Sonarr => Arc::new(Sonarr(client)),
-                };
+            if let Some(engine) = client {
                 arrs.push(engine);
             }
         }

@@ -1,6 +1,15 @@
 use super::*;
 use crate::core::outbound::recorded::Recorded;
 use crate::core::outbound::{Allowlist, Method};
+use chrono::{DateTime, Utc};
+use serde_json::json;
+use singularr_core::guide::App;
+use singularr_sdk::http::Calls;
+use singularr_sdk::kinds::{
+    FormatBook, FormatChanges, ImportFile, ImportMode, ManagerAct, ManagerActed, ManagerEpisode,
+    QueueEntry, ReleaseScope,
+};
+use singularr_sdk::model::{SeasonFacts, TitleAbout, TitleKind};
 use std::sync::Arc;
 
 mod act_forms;
@@ -28,7 +37,7 @@ fn client(
         url: Some(base.to_string()),
         api_key: Some("test-key".to_string()),
     };
-    ArrClient::new(&config, out).unwrap()
+    connect(&config, out).unwrap()
 }
 
 #[tokio::test]
@@ -40,6 +49,53 @@ async fn companion_inventory_is_scoped_to_the_movie_and_reports_support() {
     assert_eq!(files[0].relative_path, "Feature.en.srt");
     assert_eq!(files[0].languages, ["en"]);
     assert!(sonarr().0.companion_files(4).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn only_the_configured_manager_can_receive_its_credential() {
+    for kind in [ArrKind::Radarr, ArrKind::Sonarr] {
+        let (_, base) = base_of(kind);
+        for (label, registered) in [
+            ("other", base.to_owned()),
+            ("selected", format!("{base}/api/v3")),
+        ] {
+            let recorded = Recorded::new();
+            recorded.answer(
+                Method::Get,
+                "/api/v3/system/status",
+                200,
+                r#"{"version":"1.2"}"#,
+            );
+            let mut allow = Allowlist::default();
+            allow
+                .allow_integration("selected", base, calls(kind))
+                .unwrap();
+            allow
+                .allow_integration(label, &registered, calls(kind))
+                .unwrap();
+            let config = ArrConfig {
+                id: "selected".into(),
+                kind,
+                library: "main".into(),
+                url: Some(base.into()),
+                api_key: Some("fixture".into()),
+            };
+            let out = Outbound::with_transport(allow, recorded.clone());
+            let engine = adapter(&config, &out).unwrap();
+            assert!(engine.status().await.is_err());
+            assert!(
+                adapter(
+                    &ArrConfig {
+                        api_key: None,
+                        ..config
+                    },
+                    &out
+                )
+                .is_none()
+            );
+            assert!(recorded.calls_sent().is_empty(), "{}", kind.as_str());
+        }
+    }
 }
 
 fn radarr() -> (Radarr, Arc<Recorded>) {
@@ -147,34 +203,6 @@ fn sonarr() -> (Sonarr, Arc<Recorded>) {
         )),
         recorded,
     )
-}
-
-#[test]
-fn radarr_ratings_keep_native_scales_counts_and_independent_missing_fields() {
-    let ratings: RawMovieRatings = serde_json::from_value(serde_json::json!({
-        "imdb": {"value":0,"votes":2}, "trakt":{"value":8.6,"votes":30},
-        "tmdb":{"value":0,"votes":0}, "metacritic":{"value":83,"votes":0},
-        "rottenTomatoes":{"value":"not a score"}
-    }))
-    .unwrap();
-    let scores = ratings.observations(Some(2), Some("not-a-title"));
-    assert_eq!(scores.len(), 3);
-    assert_eq!(
-        (
-            scores[0].source.as_str(),
-            scores[0].score,
-            scores[0].url.as_ref()
-        ),
-        ("imdb", 0.0, None)
-    );
-    assert_eq!(
-        (scores[1].source.as_str(), scores[1].scale, scores[1].votes),
-        ("trakt", 10, Some(30))
-    );
-    assert_eq!(
-        (scores[2].score, scores[2].scale, scores[2].votes),
-        (83.0, 100, None)
-    );
 }
 
 #[tokio::test]
@@ -714,26 +742,6 @@ async fn a_failing_engine_is_an_error_not_an_empty_list() {
     ));
 }
 
-#[test]
-fn episode_names_and_dates_are_read() {
-    assert_eq!(
-        episode_name(
-            "Shoresy (2022) - S01E03 - Know Your Role [HDTV-1080p][EAC3 5.1][h264]-NTb.mkv"
-        )
-        .as_deref(),
-        Some("Know Your Role")
-    );
-    assert_eq!(
-        episode_name("Show - S01E01 - A - B [WEBDL-1080p]-G.mkv").as_deref(),
-        Some("A - B")
-    );
-    assert_eq!(episode_name("Movie (2000) [Bluray-1080p]-G.mkv"), None);
-    assert!(date(&Some("2026-09-21T20:20:00Z".to_string())).is_some());
-    assert!(date(&Some("0001-01-01T00:00:00Z".to_string())).is_none());
-    assert!(date(&Some("yesterday".to_string())).is_none());
-    assert!(date(&None).is_none());
-}
-
 // Acting -------------------------------------------------------------------------------
 
 use crate::core::outbound::{Access, AccessSwitch, OutboundError};
@@ -749,11 +757,29 @@ fn base_of(kind: ArrKind) -> (&'static str, &'static str) {
 
 /// A manager listed with the calls its adapter declares, and the switch of its access.
 fn acting(kind: ArrKind, recorded: Arc<Recorded>) -> (ArrClient, AccessSwitch) {
+    acting_with(kind, recorded, None, |out, _, _| out)
+}
+
+fn acting_with(
+    kind: ArrKind,
+    recorded: Arc<Recorded>,
+    overlap: Option<&str>,
+    attach: impl FnOnce(Outbound, AccessSwitch, Arc<Recorded>) -> Outbound,
+) -> (ArrClient, AccessSwitch) {
     let (id, base) = base_of(kind);
     let mut allow = Allowlist::with_metadata_providers();
     allow.allow_integration(id, base, calls(kind)).unwrap();
     let switch = allow.switch(id).expect("a manager has acts");
-    let out = Outbound::with_transport(allow, recorded);
+    if let Some(path) = overlap {
+        allow
+            .allow_integration("other", &format!("{base}{path}"), Calls::default())
+            .unwrap();
+    }
+    let out = attach(
+        Outbound::with_transport(allow, recorded.clone()),
+        switch.clone(),
+        recorded,
+    );
     let config = ArrConfig {
         id: id.to_string(),
         kind,
@@ -761,7 +787,7 @@ fn acting(kind: ArrKind, recorded: Arc<Recorded>) -> (ArrClient, AccessSwitch) {
         url: Some(base.to_string()),
         api_key: Some("test-key".to_string()),
     };
-    (ArrClient::new(&config, out).unwrap(), switch)
+    (connect(&config, out).unwrap(), switch)
 }
 
 fn file(kind: ArrKind) -> ImportFile {

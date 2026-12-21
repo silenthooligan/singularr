@@ -97,8 +97,15 @@ fn stage(out: &Recorded, removed: bool, failed: bool) {
 }
 
 fn manager() -> (Radarr, AccessSwitch, Arc<Recorded>) {
+    manager_with(None, |out, _, _| out)
+}
+
+fn manager_with(
+    overlap: Option<&str>,
+    attach: impl FnOnce(Outbound, AccessSwitch, Arc<Recorded>) -> Outbound,
+) -> (Radarr, AccessSwitch, Arc<Recorded>) {
     let out = Recorded::new();
-    let (client, switch) = acting(ArrKind::Radarr, out.clone());
+    let (client, switch) = acting_with(ArrKind::Radarr, out.clone(), overlap, attach);
     switch.set_actions([DELETE_FILE, MARK_FAILED]);
     stage(&out, false, false);
     out.answer(Method::Delete, FILE, 200, "");
@@ -424,12 +431,7 @@ async fn recover_lost_acknowledgments_by_reading_only_new_exact_events() {
 #[tokio::test]
 async fn overlapping_integrations_never_receive_a_key_or_supply_evidence() {
     for route in ["/api/v3/history", MOVIE, "/api/v3/moviefile", BIN] {
-        let (mut engine, _, out) = manager();
-        let mut allow = engine.client.out.allowlist().clone();
-        allow
-            .allow_integration("other", &format!("{BASE_RADARR}{route}"), Calls::default())
-            .unwrap();
-        engine.client.out = Outbound::with_transport(allow, out.clone());
+        let (engine, _, out) = manager_with(Some(route), |out, _, _| out);
         assert!(
             engine
                 .recover_import(&source(), Recycle, &Approved(true))

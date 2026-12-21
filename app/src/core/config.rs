@@ -210,20 +210,7 @@ impl Integration {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArrKind {
-    Radarr,
-    Sonarr,
-}
-
-impl ArrKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ArrKind::Radarr => "radarr",
-            ArrKind::Sonarr => "sonarr",
-        }
-    }
-}
+pub use singularr_connector_managers::ArrKind;
 
 /// One Radarr or Sonarr integration, as the arr adapter takes it. `url` and `api_key` are both
 /// set or the engine is not configured.

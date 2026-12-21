@@ -1,31 +1,8 @@
 //! Import rules share Radarr's single movie edit form. Derive the
 //! change here from a fresh read and check the additional grant at send.
 use super::*;
-use crate::core::outbound::{AccessSwitch, CallKind, SendCheck};
 use singularr_sdk::kinds::{ImportEdit, ImportMovie};
 use std::collections::HashSet;
-
-struct Authority<'a> {
-    access: AccessSwitch,
-    check: &'a dyn SendCheck,
-}
-
-impl Authority<'_> {
-    fn granted(&self) -> bool {
-        self.access.allows_all(&[EDIT, IMPORT_EDIT])
-    }
-}
-
-#[async_trait]
-impl SendCheck for Authority<'_> {
-    async fn allows(&self) -> bool {
-        self.granted() && self.check.allows().await && self.granted()
-    }
-
-    fn granted_at_dispatch(&self) -> bool {
-        self.check.granted_at_dispatch() && self.granted()
-    }
-}
 
 pub(super) fn id(n: i64) -> bool {
     (1..=i64::from(i32::MAX)).contains(&n)
@@ -60,7 +37,7 @@ fn change_tags(
     let mut ids = HashSet::new();
     for (number, label) in add.iter().chain(remove) {
         if !id(*number)
-            || !crate::catalog::manager_rules::valid_tag(label)
+            || !valid_tag(label)
             || !names.insert(label.to_ascii_lowercase())
             || !ids.insert(*number)
         {
@@ -230,16 +207,6 @@ impl Radarr {
         path: &str,
         limit: usize,
     ) -> Result<T, EngineError> {
-        use crate::core::outbound::Class;
-        let url = format!("{}/api/v3{path}", self.client.base);
-        let (_, host, class) =
-            self.client
-                .out
-                .allowlist()
-                .classify(Method::Get, &url, &Body::None)?;
-        if host.label != self.client.engine.id || class != Class::Read {
-            return Err(self.stale());
-        }
         self.client.get_limited(what, path, limit).await
     }
 
@@ -315,14 +282,7 @@ impl Radarr {
         check: &dyn SendCheck,
     ) -> Result<ManagerActed, EngineError> {
         let after = target(before, edit).ok_or_else(|| self.stale())?;
-        let access = self
-            .client
-            .out
-            .allowlist()
-            .switch(&self.client.engine.id)
-            .ok_or_else(|| self.stale())?;
-        let guard = Authority { access, check };
-        if !guard.granted() {
+        if !self.client.out.may_edit_import() {
             return Err(self.stale());
         }
         let Record(mut body) = self
@@ -343,30 +303,12 @@ impl Radarr {
                 body["qualityProfileId"] = json!(after.profile_id);
             }
         }
-        let url = format!(
-            "{}/api/v3/movie/{}?moveFiles={}",
-            self.client.base,
+        let path = format!(
+            "/api/v3/movie/{}?moveFiles={}",
             before.movie_id,
             after.path != before.path
         );
-        let request = OutRequest {
-            method: Method::Put,
-            url: url.clone(),
-            headers: vec![("X-Api-Key".into(), self.client.api_key.clone())],
-            body: Body::Json(body.to_string()),
-            timeout: None,
-            kind: CallKind::Other,
-        };
-        let (_, host, class) =
-            self.client
-                .out
-                .allowlist()
-                .classify(request.method, &url, &request.body)?;
-        if host.label != before.integration || class != crate::core::outbound::Class::Act(EDIT) {
-            return Err(self.stale());
-        }
-        let res = self.client.out.send_checked(request, &guard).await?;
-        expect_ok(&url, &res)?;
+        self.client.out.edit_import(&path, body, check).await?;
         Ok(ManagerActed::Done { command: None })
     }
 

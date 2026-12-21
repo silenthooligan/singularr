@@ -3,7 +3,6 @@
 //! independently checks the manager's evidence before and after each call.
 use super::import_edit::{Record, folder, id};
 use super::*;
-use crate::core::outbound::{CallKind, Class, SendCheck};
 use singularr_sdk::kinds::{ImportEvidence, ImportRecovery, RecoveryReceipt as Event};
 use std::collections::HashSet;
 
@@ -353,17 +352,11 @@ impl Radarr {
         check: &dyn SendCheck,
     ) -> Result<ManagerActed, EngineError> {
         let (action, method, path) = call(source, op);
-        let url = format!("{}/api/v3{path}", self.client.base);
+        let path = format!("/api/v3{path}");
         if !valid(source) || source.before.integration != self.client.engine.id {
             return Err(self.cannot_recover());
         }
-        let (_, host, class) = self
-            .client
-            .out
-            .allowlist()
-            .classify(method, &url, &Body::None)?;
-        if host.label != source.before.integration
-            || class != Class::Act(action)
+        if !self.client.out.may_recover(action, method, &path)
             || !self
                 .permitted_recovery(source, op)
                 .await
@@ -371,17 +364,13 @@ impl Radarr {
         {
             return Err(self.cannot_recover());
         }
-        let req = OutRequest {
-            method,
-            url: url.clone(),
-            headers: vec![("X-Api-Key".into(), self.client.api_key.clone())],
-            body: Body::None,
-            timeout: None,
-            kind: CallKind::Other,
-        };
-        let res = self.client.out.send_checked(req, check).await?;
-        expect_ok(&url, &res)?;
-        if res.status != 200 {
+        if self
+            .client
+            .out
+            .recover(action, method, &path, check)
+            .await?
+            != 200
+        {
             return Err(self.unconfirmed());
         }
         Ok(ManagerActed::Done { command: None })

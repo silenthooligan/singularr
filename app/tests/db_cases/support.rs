@@ -64,7 +64,7 @@ pub(super) fn arr(
         url: Some(url.to_string()),
         api_key: Some("test-key".to_string()),
     };
-    ArrClient::new(&config, out.clone()).unwrap()
+    singularr::engines::arr::connect(&config, out.clone()).unwrap()
 }
 
 /// Record the answers of one Radarr at `base`: the movie list, and the file records with

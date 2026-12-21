@@ -4,8 +4,8 @@ use super::*;
 // Searching, importing and acting ----------------------------------------------------------------
 
 /// The paths below the address for the calls beyond GET, each as `calls` declares it.
-pub(super) const RELEASE_PATH: &str = "/api/v3/release";
-pub(super) const COMMAND_PATH: &str = "/api/v3/command";
+pub const RELEASE_PATH: &str = "/api/v3/release";
+pub const COMMAND_PATH: &str = "/api/v3/command";
 /// One item of the queue, by the manager's number of it.
 pub(super) const QUEUE_ITEM_PATH: &str = "/api/v3/queue/{id}";
 /// One movie's record.
@@ -13,7 +13,7 @@ pub(super) const MOVIE_PATH: &str = "/api/v3/movie/{id}";
 /// The command that imports files as they are, whatever the manager's rules said of them.
 pub(super) const MANUAL_IMPORT: &str = "ManualImport";
 /// The managers' import modes, in their words ([`ImportMode`]).
-pub(super) const MODES: [&str; 3] = ["auto", "move", "copy"];
+pub const MODES: [&str; 3] = ["auto", "move", "copy"];
 pub(super) const FLAGS: &[&str] = &["true", "false"];
 /// The most movies or episodes one search command names.
 pub const SEARCH_MAX: usize = 50;
@@ -28,7 +28,7 @@ pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(120);
 /// (`/config/<part>/<id>`), a quality profile or definition, a custom format, a release or
 /// delay profile. Making a backup and updating the manager are commands, and no command passes
 /// but the searches and the manual import.
-pub(super) const NEVER: [&str; 12] = [
+pub const NEVER: [&str; 12] = [
     "/api/v3/system/shutdown",
     "/api/v3/system/restart",
     "/api/v3/system/backup/",

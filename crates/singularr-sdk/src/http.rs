@@ -1575,6 +1575,16 @@ impl Allowlist {
             .map(|rule| rule.access.clone())
     }
 
+    /// Use the live grants of this exact registration. A label can name
+    /// multiple base paths with independent permissions.
+    pub fn switch_at(&self, label: &str, base: &str) -> Option<AccessSwitch> {
+        let key = rule_key(&Url::parse(base).ok()?)?;
+        self.rules
+            .get(&key)
+            .filter(|rule| rule.label == label && rule.read_only && !rule.acts.is_empty())
+            .map(|rule| rule.access.clone())
+    }
+
     /// May this method go to this URL without a body. See [`Allowlist::check_call`].
     pub fn check(&self, method: Method, url: &str) -> Result<(Url, &HostRule), OutboundError> {
         self.check_call(method, url, &Body::None)

@@ -247,10 +247,10 @@ connector_dependencies() {
     return 1
   fi
 }
-for connector in processing requests metadata downloads servers; do
+for connector in processing requests metadata downloads servers managers; do
   step other "$connector connector dependency check" connector_dependencies "$connector"
 done
-for connector in znab prowlarr tautulli processing requests metadata downloads servers; do
+for connector in znab prowlarr tautulli processing requests metadata downloads servers managers; do
   tests "singularr-connector-$connector alone" -p "singularr-connector-$connector"
 done
 # The default contract above rejects omitted adapters. Exercise the optional

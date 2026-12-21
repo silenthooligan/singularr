@@ -3174,6 +3174,7 @@ dependencies = [
  "sha2 0.11.3",
  "singularr-api",
  "singularr-connector-downloads",
+ "singularr-connector-managers",
  "singularr-connector-metadata",
  "singularr-connector-processing",
  "singularr-connector-prowlarr",
@@ -3216,6 +3217,18 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "singularr-sdk",
+ "tokio",
+]
+
+[[package]]
+name = "singularr-connector-managers"
+version = "0.3.2-dev.1"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "singularr-core",
  "singularr-sdk",
  "tokio",
 ]

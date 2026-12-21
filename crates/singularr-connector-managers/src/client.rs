@@ -12,27 +12,19 @@ pub(super) const FORMATS_REFRESH: Duration = Duration::from_secs(6 * 3600);
 #[derive(Clone)]
 pub struct ArrClient {
     pub(super) engine: EngineRef,
-    pub(super) base: String,
-    pub(super) api_key: String,
-    pub(super) out: Outbound,
+    pub(super) out: Arc<dyn Endpoint>,
 }
 
 impl ArrClient {
-    /// `None` when the engine has no URL or no key.
-    pub fn new(config: &ArrConfig, out: Outbound) -> Option<Self> {
-        Some(ArrClient {
-            engine: EngineRef {
-                id: config.id.to_string(),
-                library: config.library.to_string(),
-                kind: match config.kind {
-                    ArrKind::Radarr => TitleKind::Movie,
-                    ArrKind::Sonarr => TitleKind::Show,
-                },
-            },
-            base: config.url.clone()?,
-            api_key: config.api_key.clone()?,
+    pub fn new(id: String, library: String, kind: ArrKind, out: Arc<dyn Endpoint>) -> Self {
+        let kind = match kind {
+            ArrKind::Radarr => TitleKind::Movie,
+            ArrKind::Sonarr => TitleKind::Show,
+        };
+        Self {
+            engine: EngineRef { id, library, kind },
             out,
-        })
+        }
     }
 
     pub(super) async fn get<T: DeserializeOwned>(
@@ -59,15 +51,10 @@ impl ArrClient {
         path: &str,
         max_bytes: usize,
     ) -> Result<T, EngineError> {
-        let url = format!("{}/api/v3{path}", self.base);
         let res = self
             .out
-            .send(
-                crate::core::outbound::OutRequest::get(&url)
-                    .header("X-Api-Key", self.api_key.clone()),
-            )
+            .read(&format!("/api/v3{path}"), Read::Required)
             .await?;
-        crate::core::outbound::expect_ok(&url, &res)?;
         if res.body.len() > max_bytes {
             return Err(EngineError::Decode {
                 engine: self.engine.id.clone(),
@@ -190,7 +177,7 @@ impl ArrClient {
     }
 
     /// The queue entries of one download, read now.
-    pub(super) async fn queue_entries(
+    pub async fn queue_entries(
         &self,
         unknown_flag: &str,
         download_id: &str,
@@ -214,10 +201,7 @@ impl ArrClient {
     }
 
     /// The interactive search. It asks every indexer, so it has a limit of its own.
-    pub(super) async fn releases(
-        &self,
-        scope: ReleaseScope,
-    ) -> Result<Vec<FoundRelease>, EngineError> {
+    pub async fn releases(&self, scope: ReleaseScope) -> Result<Vec<FoundRelease>, EngineError> {
         let query = match scope {
             ReleaseScope::Movie { movie } => format!("movieId={movie}"),
             ReleaseScope::Episode { episode } => format!("episodeId={episode}"),
@@ -225,16 +209,10 @@ impl ArrClient {
                 format!("seriesId={series}&seasonNumber={season}")
             }
         };
-        let url = format!("{}{RELEASE_PATH}?{query}", self.base);
         let res = self
             .out
-            .send(
-                OutRequest::get(&url)
-                    .header("X-Api-Key", self.api_key.clone())
-                    .timeout(SEARCH_TIMEOUT),
-            )
+            .read(&format!("{RELEASE_PATH}?{query}"), Read::Interactive)
             .await?;
-        expect_ok(&url, &res)?;
         found_releases(
             &res.body,
             match self.arr_kind() {
@@ -250,7 +228,7 @@ impl ArrClient {
     }
 
     /// A series' episodes with their ids: one season's, or all.
-    pub(super) async fn episodes(
+    pub async fn episodes(
         &self,
         series: i64,
         season: Option<i32>,
@@ -278,10 +256,7 @@ impl ArrClient {
     }
 
     /// What a manual import offers for one download, named by its id as the manager wrote it.
-    pub(super) async fn import_offer(
-        &self,
-        download_id: &str,
-    ) -> Result<Vec<ImportFile>, EngineError> {
+    pub async fn import_offer(&self, download_id: &str) -> Result<Vec<ImportFile>, EngineError> {
         self.import_offer_for(download_id, None).await
     }
     pub(super) async fn import_offer_for(
@@ -323,24 +298,15 @@ impl ArrClient {
     /// One act, in the form [`calls`] declares. The manager answers a change it takes with
     /// 2xx, and one it cannot make (a release no longer in its cache, a queue item that is
     /// gone, a body it does not take) with 4xx and its words.
-    pub(super) async fn act(&self, act: &ManagerAct) -> Result<ManagerActed, EngineError> {
+    pub async fn act(&self, act: &ManagerAct) -> Result<ManagerActed, EngineError> {
         let Some((method, path, body)) = act_call(self.arr_kind(), act) else {
             return Ok(ManagerActed::NotOffered);
         };
-        let url = format!("{}{path}", self.base);
-        let req = OutRequest {
-            method,
-            url: url.clone(),
-            headers: vec![("X-Api-Key".to_string(), self.api_key.clone())],
-            body: body.map_or(Body::None, |b| Body::Json(b.to_string())),
-            timeout: None,
-            kind: crate::core::outbound::CallKind::Other,
-        };
-        let res = self.out.send(req).await?;
+        let body = body.map_or(Body::None, |b| Body::Json(b.to_string()));
+        let res = self.out.act(act.word(), method, &path, body).await?;
         if matches!(res.status, 400 | 404 | 409 | 422) {
             return Ok(ManagerActed::Refused(refusal_words(&res)));
         }
-        expect_ok(&url, &res)?;
         // A command answers with itself; a grab with the release; a removal with nothing.
         let command = matches!(
             act,
@@ -361,15 +327,13 @@ impl ArrClient {
 
     /// One command the manager queued, read now. `None` for one it does not know: a 404.
     pub(super) async fn command(&self, id: i64) -> Result<Option<ManagerCommand>, EngineError> {
-        let url = format!("{}{COMMAND_PATH}/{id}", self.base);
         let res = self
             .out
-            .send(OutRequest::get(&url).header("X-Api-Key", self.api_key.clone()))
+            .read(&format!("{COMMAND_PATH}/{id}"), Read::Optional)
             .await?;
         if res.status == 404 {
             return Ok(None);
         }
-        expect_ok(&url, &res)?;
         let raw: RawCommand =
             serde_json::from_slice(&res.body).map_err(|e| EngineError::Decode {
                 engine: self.engine.id.clone(),
@@ -401,15 +365,13 @@ impl ArrClient {
         resource: &'static str,
         id: i64,
     ) -> Result<Option<Value>, EngineError> {
-        let url = format!("{}/api/v3/{resource}/{id}", self.base);
         let res = self
             .out
-            .send(OutRequest::get(&url).header("X-Api-Key", self.api_key.clone()))
+            .read(&format!("/api/v3/{resource}/{id}"), Read::Optional)
             .await?;
         if res.status == 404 {
             return Ok(None);
         }
-        expect_ok(&url, &res)?;
         serde_json::from_slice(&res.body)
             .map(Some)
             .map_err(|e| EngineError::Decode {

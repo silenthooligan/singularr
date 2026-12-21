@@ -80,7 +80,7 @@ pub(super) fn rejection_words(list: Option<Vec<Value>>) -> Vec<String> {
 
 /// Decode the manager's bitmask or list of enum names at the connector boundary.
 /// Keep malformed or unreported evidence unknown, including for negated rules.
-pub(super) fn reported_flags(app: App, raw: &Value) -> Option<Vec<String>> {
+pub fn reported_flags(app: App, raw: &Value) -> Option<Vec<String>> {
     let flags = tables::indexer_flags(app);
     let bits = match raw {
         Value::Number(n) => {

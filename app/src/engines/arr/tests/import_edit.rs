@@ -49,8 +49,15 @@ fn move_to(root: &str) -> ImportEdit {
 }
 
 fn manager() -> (Radarr, AccessSwitch, Arc<Recorded>) {
+    manager_with(None, |out, _, _| out)
+}
+
+fn manager_with(
+    overlap: Option<&str>,
+    attach: impl FnOnce(Outbound, AccessSwitch, Arc<Recorded>) -> Outbound,
+) -> (Radarr, AccessSwitch, Arc<Recorded>) {
     let recorded = Recorded::new();
-    let (client, switch) = acting(ArrKind::Radarr, recorded.clone());
+    let (client, switch) = acting_with(ArrKind::Radarr, recorded.clone(), overlap, attach);
     switch.set_actions([EDIT, IMPORT_EDIT]);
     recorded.answer(
         Method::Get,
@@ -84,6 +91,54 @@ fn puts(recorded: &Recorded) -> Vec<(String, Value)> {
             (r.url.clone(), serde_json::from_str(body).unwrap())
         })
         .collect()
+}
+
+#[tokio::test]
+async fn each_import_grant_must_belong_to_the_selected_manager() {
+    let (engine, selected, out) = manager_with(None, |out, _, recorded| {
+        let mut allow = out.allowlist().clone();
+        allow
+            .allow_integration("radarr", "http://192.0.2.40:7979", calls(ArrKind::Radarr))
+            .unwrap();
+        let other = allow
+            .check(Method::Get, "http://192.0.2.40:7979/api/v3/movie/7")
+            .unwrap()
+            .1
+            .access
+            .clone();
+        other.set_actions([EDIT, IMPORT_EDIT]);
+        Outbound::with_transport(allow, recorded)
+    });
+    selected.set_actions([EDIT]);
+    let result = engine
+        .edit_import(&before(), &ImportEdit::Monitor, &Current(true))
+        .await;
+    assert!(
+        puts(&out).is_empty(),
+        "the selected manager lacks import-edit"
+    );
+    assert!(result.unwrap_err().act_settled_no());
+    assert!(
+        out.calls_sent().is_empty(),
+        "no preflight without both grants"
+    );
+
+    selected.set_actions([EDIT, IMPORT_EDIT]);
+    let result = engine
+        .edit_import(&before(), &ImportEdit::Monitor, &Revoke(selected.clone()))
+        .await;
+    assert!(
+        puts(&out).is_empty(),
+        "the selected manager lost import-edit during the check"
+    );
+    assert!(result.unwrap_err().act_settled_no());
+
+    selected.set_actions([EDIT, IMPORT_EDIT]);
+    engine
+        .edit_import(&before(), &ImportEdit::Monitor, &Current(true))
+        .await
+        .unwrap();
+    assert_eq!(puts(&out).len(), 1);
 }
 
 #[tokio::test]
@@ -379,12 +434,7 @@ async fn another_integration_cannot_supply_edit_evidence() {
         ("/api/v3/rootfolder", move_to("/new")),
         (MOVIE, ImportEdit::Monitor),
     ] {
-        let (mut engine, _, out) = manager();
-        let mut allow = engine.client.out.allowlist().clone();
-        allow
-            .allow_integration("other", &format!("{BASE_RADARR}{path}"), Calls::default())
-            .unwrap();
-        engine.client.out = Outbound::with_transport(allow, out.clone());
+        let (engine, _, out) = manager_with(Some(path), |out, _, _| out);
         assert!(
             engine
                 .edit_import(&before(), &change, &Current(true))
@@ -440,12 +490,9 @@ async fn the_import_grant_must_survive_dispatch_admission() {
             Some(Box::new(()))
         }
     }
-    let (mut engine, switch, out) = manager();
-    engine.client.out = engine
-        .client
-        .out
-        .clone()
-        .with_admission("radarr", Arc::new(DuringPut(switch.clone(), out.clone())));
+    let (engine, switch, out) = manager_with(None, |out, switch, recorded| {
+        out.with_admission("radarr", Arc::new(DuringPut(switch, recorded)))
+    });
     let result = engine
         .edit_import(&before(), &ImportEdit::Monitor, &Current(true))
         .await;

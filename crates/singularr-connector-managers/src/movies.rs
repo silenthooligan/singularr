@@ -1,6 +1,5 @@
 //! Radarr as a library engine: movies, their files and their custom formats.
 use super::*;
-use crate::core::outbound::SendCheck;
 use singularr_sdk::kinds::{
     ImportEdit, ImportEvidence, ImportMovie, ImportRecovery, RecoveryReceipt, ResolvedLabels,
 };

@@ -211,15 +211,7 @@ pub(crate) fn folder_path(path: &str) -> Option<&str> {
     Some(path)
 }
 
-pub(crate) fn valid_tag(label: &str) -> bool {
-    label
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphanumeric)
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
+pub(crate) use singularr_connector_managers::valid_tag;
 
 impl Rules {
     pub(super) fn minimum_minutes(&self) -> u16 {

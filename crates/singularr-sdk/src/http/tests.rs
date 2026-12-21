@@ -35,6 +35,37 @@ fn a_second_named_permission_is_required_in_the_same_grant() {
 }
 
 #[test]
+fn repeated_labels_have_independent_switches_at_their_registered_bases() {
+    let mut allow = Allowlist::default();
+    let films = "https://manager.example.test/films";
+    let second = "https://manager.example.test/films/second";
+    for base in [films, second] {
+        let calls = Calls::default().act_record("delete-file", Method::Delete, "/api/v3/moviefile");
+        allow.allow_integration("films", base, calls).unwrap();
+    }
+    let first = allow.switch_at("films", films).unwrap();
+    let selected = allow.switch_at("films", &format!("{second}/")).unwrap();
+    let pair = ["edit", "import-edit"];
+    first.set_actions(pair);
+    assert!(first.allows_all(&pair));
+    assert!(!selected.allows("edit"));
+    selected.set_actions(pair);
+    let live = allow.switch_at("films", second).unwrap();
+    assert!(live.allows_all(&pair));
+    selected.set_actions(["edit"]);
+    assert!(!live.allows_all(&pair));
+    assert!(first.allows_all(&pair));
+    assert!(allow.switch_at("other", second).is_none());
+    assert!(
+        allow
+            .switch_at("films", &format!("{films}/missing"))
+            .is_none()
+    );
+    allow.allow_service("films", second).unwrap();
+    assert!(allow.switch_at("films", second).is_none());
+}
+
+#[test]
 fn a_get_to_a_listed_engine_passes() {
     let a = allow();
     let (url, rule) = a

@@ -23,6 +23,7 @@ singularr-sdk = { workspace = true, features = ["testkit"] }
 # metrics' names. `core`, `settings` and `engines` re-export its modules.
 singularr-platform = { workspace = true, optional = true }
 singularr-connector-downloads = { workspace = true, optional = true }
+singularr-connector-managers = { workspace = true, optional = true }
 singularr-connector-metadata = { workspace = true, optional = true }
 singularr-connector-processing = { workspace = true, optional = true }
 singularr-connector-znab = { workspace = true, optional = true }
@@ -98,6 +99,7 @@ ssr = [
     "dep:image",
     "dep:singularr-platform",
     "dep:singularr-connector-downloads",
+    "dep:singularr-connector-managers",
     "dep:singularr-connector-metadata",
     "dep:singularr-connector-processing",
     "dep:singularr-connector-prowlarr",
