@@ -237,7 +237,13 @@ pub fn webhook(n: &Notice) -> Value {
         card.poster = card.poster.filter(|p| artwork(p));
         card
     });
+    let event_id = n
+        .seq
+        .filter(|seq| !n.test && *seq > 0)
+        .map(|seq| format!("e-{seq}"));
     json!({
+        "schemaVersion": 1,
+        "eventId": event_id,
         "event": n.event,
         "label": label_of(&n.event),
         "group": group_id(&n.event),

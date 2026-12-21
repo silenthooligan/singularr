@@ -213,6 +213,13 @@ pub struct ChannelRefused {
 #[derive(utoipa::ToSchema)]
 #[allow(dead_code)]
 pub struct WebhookDocument {
+    /// Webhook body format. Version 1 allows additional fields.
+    #[schema(rename = "schemaVersion")]
+    pub schema_version: u32,
+    /// Journal event ID shared by deliveries of this event on the same installation.
+    /// Null for a test or a stored notice with no event sequence.
+    #[schema(rename = "eventId")]
+    pub event_id: Option<String>,
     /// The event: `file.upgraded`, or `test`.
     pub event: String,
     pub label: String,

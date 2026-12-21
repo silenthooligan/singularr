@@ -351,7 +351,7 @@ async fn the_dispatcher_follows_the_journal_once_per_channel_and_event() {
         "Authorization".to_string(),
         "Bearer hook-secret-value".to_string()
     )));
-    fn signed_id(call: &singularr::core::outbound::OutRequest) -> String {
+    fn signed_id(call: &singularr::core::outbound::OutRequest) -> (String, String) {
         let header = |key: &str| {
             call.headers
                 .iter()
@@ -371,7 +371,12 @@ async fn the_dispatcher_follows_the_journal_once_per_channel_and_event() {
         );
         assert!(!body.contains(SIGNING));
         assert!(!call.headers.iter().any(|(_, v)| v.contains(SIGNING)));
-        id.to_string()
+        let doc: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(doc["schemaVersion"], 1);
+        let seq = doc["journal"]["seq"].as_i64().unwrap();
+        let event_id = doc["eventId"].as_str().unwrap();
+        assert_eq!(event_id, format!("e-{seq}"));
+        (id.to_string(), event_id.to_string())
     }
     let first_ids: std::collections::BTreeSet<_> = posted
         .iter()
@@ -379,6 +384,9 @@ async fn the_dispatcher_follows_the_journal_once_per_channel_and_event() {
         .map(signed_id)
         .collect();
     assert_eq!(first_ids.len(), 3);
+    let distinct: std::collections::BTreeSet<_> =
+        first_ids.iter().map(|(delivery, _)| delivery).collect();
+    assert_eq!(distinct.len(), 3);
     let mailed = mails.sent();
     assert_eq!(mailed.len(), 1);
     assert_eq!(mailed[0].1.subject, "Integration offline: radarr");
@@ -623,6 +631,10 @@ async fn a_test_message_is_sent_at_once_and_answered_in_the_destination_s_words(
         let Body::Json(body) = &req.body else {
             panic!("test webhook must send JSON");
         };
+        let preview: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(preview["schemaVersion"], 1);
+        assert_eq!(preview["test"], true);
+        assert_eq!(preview.get("eventId"), Some(&Value::Null));
         assert_eq!(
             head("Singularr-Signature"),
             singularr::notify::message::webhook_signature(

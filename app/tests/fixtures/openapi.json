@@ -46223,6 +46223,7 @@
         "type": "object",
         "description": "The document a webhook receives (`POST`, `application/json`), with the headers\n`Singularr-Event` (the event), `Singularr-Delivery` (the delivery's id) and, when the channel\nhas a bearer token, `Authorization: Bearer <secret>`. A channel with a separate signing secret\nalso sends `Singularr-Timestamp` (Unix seconds) and `Singularr-Signature` (`v1=<hex>`).\nHMAC-SHA256 covers the UTF-8 bytes of `v1.<delivery>.<timestamp>.` followed by the raw\nJSON body. Retries keep their delivery ID. An unsaved signed test uses `test-<uuid>`.",
         "required": [
+          "schemaVersion",
           "event",
           "label",
           "group",
@@ -46240,6 +46241,13 @@
           "event": {
             "type": "string",
             "description": "The event: `file.upgraded`, or `test`."
+          },
+          "eventId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Journal event ID shared by deliveries of this event on the same installation.\nNull for a test or a stored notice with no event sequence."
           },
           "facts": {
             "type": "array",
@@ -46278,6 +46286,12 @@
               "null"
             ],
             "description": "The title's page, when the workspace address is set."
+          },
+          "schemaVersion": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Webhook body format. Version 1 allows additional fields.",
+            "minimum": 0
           },
           "subject": {
             "type": "string",
