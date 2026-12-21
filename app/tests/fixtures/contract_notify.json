@@ -91,6 +91,7 @@
   {"id": "file.added", "group": "library", "label": "File imported"},
   {"id": "file.upgraded", "group": "library", "label": "File upgraded"},
   {"id": "file.removed", "group": "library", "label": "File removed"},
+  {"id": "demand.reported", "group": "processing", "label": "Title demand reported"},
   {"id": "processing.sent", "group": "processing", "label": "Run sent"},
   {"id": "processing.finished", "group": "processing", "label": "Run finished"},
   {"id": "processing.failed", "group": "processing", "label": "Run failed or refused"},

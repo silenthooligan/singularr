@@ -39,3 +39,26 @@ For the API, get the delivery from `GET /api/v1/notifications/deliveries`. When 
 Replay keeps the delivery ID and event ID and signs the new attempt. It does not start a new series of retries. When two workers overlap, only one can claim the attempt. If that worker loses its connection or stops before recording the reply, the receiver might still have accepted the request. Use the same deduplication record as for automatic retries.
 
 Only workers with replay support can pick up a manual attempt. If the service rolls back while a replay is queued, it waits for a compatible worker. A replay already in progress at rollback ends in failure if its claim expires. Check the receiver before taking further action. Before a database rollback, let queued and active replays settle on the current version. The rollback stops if either state remains.
+
+## Report demand for a title
+
+Give a worker its own API key with the Processing grant narrowed to **Report title demand** (`singularr` action `demand`). Treat the key as a secret. Send it as a bearer token over HTTPS. The worker can report one observation at a time for a movie or show already in the catalog. This action grants no permission to change rules or run a processor.
+
+Send a JSON object to `POST /api/v1/processing/demand`. Use the title ID from a title page or a webhook's `title.id`, for example `movie-42` or `show-12`. Create a fresh lowercase UUID v4 for each observation. Set `observedAt` to the time of the observation in RFC 3339 format, with at most millisecond precision. Replace both the example UUID and the example time before sending.
+
+```json
+{
+  "schemaVersion": 1,
+  "deliveryId": "5437ab20-331f-442b-993b-609e9c4816a2",
+  "title": "movie-42",
+  "observedAt": "2026-12-21T15:00:00.000Z"
+}
+```
+
+A 201 response records one observation. If a reply is lost, retry with the same key, delivery ID, title and time. An identical retry returns 200 with `duplicate` set to true. The service accepts observations within five minutes of its clock. Stop retrying when that window ends. A stale report or invalid field returns 400. Check the report and the clocks before submitting a new observation.
+
+On a 401 or 403, check the key and its grants. For a new observation, a 404 means the catalog has no matching title. A timely retry keeps its receipt after a catalog change. Each key can report up to 120 new observations per rolling minute. The owner shares a separate limit across sessions. On a 429, wait one minute and retry within the original five-minute window. A 409 means the delivery ID was used by another caller or for a different report, the title is ambiguous, or a restore is on hold. Read the problem detail before taking further action. Receipts are eligible for cleanup after 31 days. Keep delivery IDs unique across workers and key rotations.
+
+In Settings, open Notifications and choose **Title demand reported** under Processing to receive `demand.reported`. Existing subscriptions keep their selections. The notification has its own signed delivery ID and the journal's event ID. It preserves the title as reported and omits the reporting identity, incoming delivery ID and bearer token. Reporting demand alone starts no processing work.
+
+Before downgrading past migration 0112, remove the demand condition from every remaining rule, including disabled rules, or remove those rules. Stop both services before rollback. The rollback refuses to discard recorded demand or delivery receipts.

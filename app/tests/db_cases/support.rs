@@ -2,7 +2,10 @@
 use super::*;
 
 /// Undo later changes before exercising rollback 0110 and its predecessors.
-pub(super) const BACK_TO_0110: &str = include_str!("../../rollback/0111_webhook_replays.sql");
+pub(super) const BACK_TO_0110: &str = concat!(
+    include_str!("../../rollback/0112_demand_events.sql"),
+    include_str!("../../rollback/0111_webhook_replays.sql")
+);
 
 /// Every area but these, whole: a key that may do everything else.
 pub(super) fn all_but(areas: &[Area]) -> Vec<Grant> {

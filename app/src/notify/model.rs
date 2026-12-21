@@ -440,6 +440,12 @@ pub const EVENTS: &[EventSpec] = &[
     ev("file.added", "library", "File imported", Tone::Ok),
     ev("file.upgraded", "library", "File upgraded", Tone::Ok),
     ev("file.removed", "library", "File removed", Tone::Warn),
+    ev(
+        "demand.reported",
+        "processing",
+        "Title demand reported",
+        Tone::Info,
+    ),
     ev("processing.sent", "processing", "Run sent", Tone::Proc),
     ev(
         "processing.finished",
@@ -543,6 +549,7 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
             "file.upgraded"
         }
         "copy_removed" => "file.removed",
+        "demand_reported" => "demand.reported",
         "processing_sent" => "processing.sent",
         "processing_finished" => "processing.finished",
         "processing_failed" => "processing.failed",

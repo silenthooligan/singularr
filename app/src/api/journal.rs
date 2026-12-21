@@ -354,6 +354,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("owner_recovery_codes_made", "signin.codes"),
     ("key_created", "key.created"),
     ("key_revoked", "key.revoked"),
+    ("demand_reported", "demand.reported"),
     ("request_added", "request.created"),
     ("request_status_changed", "request.approved"),
     ("request_status_changed", "request.processing"),
@@ -521,10 +522,12 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
     };
     match e.subject_type.as_str() {
         "title" | "copy" => {
-            // Protection belongs to the saved kind and TMDB id. An in-place
+            // Protection and demand belong to the saved kind and TMDB id. An in-place
             // correction to a show's catalog mapping cannot move that decision.
             let id = match e.kind.as_str() {
-                "processing_protection_set" | "processing_protection_cleared" => None,
+                "demand_reported"
+                | "processing_protection_set"
+                | "processing_protection_cleared" => None,
                 _ => int(b, "title_id").or_else(|| own_title(e)),
             };
             let (page_id, label) = title_id(id, b, names);
@@ -716,6 +719,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
             .to_string()
     };
     match e.kind.as_str() {
+        "demand_reported" => "Reported demand for this title".to_string(),
         "title_added" if flag(b, "arrived") => format!("Listed by {}", integration("engine")),
         "title_added" if text(b, "source") == Some("monitoring") => {
             format!("Added when monitored in {}", library())

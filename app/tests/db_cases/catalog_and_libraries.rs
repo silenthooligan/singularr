@@ -2759,14 +2759,27 @@ async fn due_check(pool: &sqlx::PgPool, key: &str) {
     singularr_platform::runtime::store::queue_due(pool)
         .await
         .unwrap();
-    let id: i64 = sqlx::query_scalar(
-        "SELECT id FROM jobs WHERE schedule_key=$1 AND id>$2 AND automatic ORDER BY id LIMIT 1",
-    )
-    .bind(key)
-    .bind(prior)
-    .fetch_one(pool)
+    // queue_due uses SKIP LOCKED. The runtime tick may own this schedule
+    // and still be committing the automatic job. Wait for its row without
+    // advancing the schedule again or accepting a previous or manual run.
+    let id: i64 = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(id) = sqlx::query_scalar(
+                "SELECT id FROM jobs WHERE schedule_key=$1 AND id>$2 AND automatic ORDER BY id LIMIT 1",
+            )
+            .bind(key)
+            .bind(prior)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            {
+                return id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("no new automatic job for {key}"));
     let outcome = singularr_platform::runtime::ended(pool, id)
         .await
         .unwrap()

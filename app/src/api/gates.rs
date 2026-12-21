@@ -219,6 +219,12 @@ pub const GATES: &[Gate] = &[
     gate_of("post", "/acts/{id}/cancel", ACTS, Does::Act(&[])),
     gate_of("post", "/acts/{id}/not-sent", ACTS, Does::Act(&[])),
     gate_of("post", "/acts/{id}/done", ACTS, Does::Act(&[])),
+    gate_of(
+        "post",
+        "/processing/demand",
+        PROCESSING,
+        Does::Change("demand"),
+    ),
     // Processing: a send to a bridge (a run of the controller's worker needs `runs`).
     gate_of("post", "/processing/runs", PROCESSING, Does::Act(&["send"])),
     gate_of(
@@ -606,6 +612,7 @@ pub const CHANGES: &[(Area, &str, &str)] = &[
         "monitoring",
         "Choose what Native libraries want, which adds titles to the catalog; removing a library's choices removes the titles only they held",
     ),
+    (Area::Processing, "demand", "Report title demand"),
     (Area::Processing, "flows", "Change processing flows"),
     (Area::Processing, "rules", "Change processing rules"),
     (Area::Processing, "runs", "Start, retry and cancel runs"),

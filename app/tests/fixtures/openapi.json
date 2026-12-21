@@ -8867,6 +8867,106 @@
         }
       }
     },
+    "/api/v1/processing/demand": {
+      "post": {
+        "tags": [
+          "processing"
+        ],
+        "summary": "Report demand for one title. An identical retry returns the original delivery ID.\nReporting an observation starts no processing work.",
+        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: demand`.",
+        "operationId": "receive",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DemandObservation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Already recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DemandReceipt"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DemandReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or stale observation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Title unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Delivery ID already used or title ambiguous or restore on hold",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Reporting limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/processing/flows": {
       "get": {
         "tags": [
@@ -23085,6 +23185,52 @@
             "description": "The destination's status (HTTP), when it answered."
           },
           "test": {
+            "type": "boolean"
+          }
+        }
+      },
+      "DemandObservation": {
+        "type": "object",
+        "required": [
+          "schemaVersion",
+          "deliveryId",
+          "title",
+          "observedAt"
+        ],
+        "properties": {
+          "deliveryId": {
+            "type": "string",
+            "description": "A fresh UUID v4 in lowercase hyphenated form. Reuse it for retries."
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Within five minutes of the server clock, to millisecond precision."
+          },
+          "schemaVersion": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The only accepted version is 1.",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "The title's public catalog identifier, for example movie-42 or show-12."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DemandReceipt": {
+        "type": "object",
+        "required": [
+          "deliveryId",
+          "duplicate"
+        ],
+        "properties": {
+          "deliveryId": {
+            "type": "string"
+          },
+          "duplicate": {
             "type": "boolean"
           }
         }
@@ -46373,7 +46519,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/JournalEvent",
-                "description": "The event as `GET /api/v1/journal` gives it; null for a test."
+                "description": "The journal event, or null for a test. Demand reports use a system actor to keep the reporter private."
               },
               {
                 "type": "null"

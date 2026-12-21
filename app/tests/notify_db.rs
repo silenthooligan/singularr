@@ -1100,6 +1100,292 @@ impl Transport for LostReplies {
 }
 
 #[tokio::test]
+async fn overlapping_demand_reports_make_one_signed_event_and_no_processing_work() {
+    use singularr::core::auth::{self, Caller};
+    use singularr::core::model::{Area, Grant, NewApiKey, SINGULARR};
+    let Some(t) = TestDb::new("demand_reports").await else {
+        return;
+    };
+    let answers = Recorded::new();
+    let out = way_out(answers.clone());
+    let st = app_state(&t.pool, Journal::new(), &out, Mails::new());
+    let app = routes::router(st.clone());
+    let peer = routes::router(app_state(&t.pool, Journal::new(), &out, Mails::new()));
+    let owner = Caller::Owner {
+        email: "owner@example.com".into(),
+    };
+    let title_id: i64 = sqlx::query_scalar(
+        "INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title)
+         VALUES ('test:1','movie',42,'Example','example') RETURNING id",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let event_path = "/api/v1/processing/demand";
+    let delivery = uuid::Uuid::new_v4().to_string();
+    let stamp = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let report =
+        json!({"schemaVersion":1,"deliveryId":delivery,"title":"movie-42","observedAt":stamp});
+    assert_eq!(
+        call(&app, "POST", event_path, &[], Some(report.clone()))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let grants = singularr::api::gates::grantable(&st);
+    let other = auth::create_key(
+        &t.pool,
+        &st.journal,
+        &owner,
+        &NewApiKey {
+            name: "Other action".into(),
+            grants: vec![Grant::only(Area::Processing, &[(SINGULARR, &["rules"])])],
+        },
+        &grants,
+    )
+    .await
+    .unwrap();
+    let other_token = format!("Bearer {}", other.secret);
+    let restricted = [("authorization", other_token.as_str())];
+    assert_eq!(
+        call(&app, "POST", event_path, &restricted, Some(report.clone()))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let key = auth::create_key(
+        &t.pool,
+        &st.journal,
+        &owner,
+        &NewApiKey {
+            name: "Observer".into(),
+            grants: vec![Grant::only(Area::Processing, &[(SINGULARR, &["demand"])])],
+        },
+        &grants,
+    )
+    .await
+    .unwrap();
+    let token = format!("Bearer {}", key.secret);
+    let sender = [("authorization", token.as_str())];
+    let subscriber = auth::create_key(
+        &t.pool,
+        &st.journal,
+        &owner,
+        &NewApiKey {
+            name: "Subscriptions".into(),
+            grants: vec![Grant::only(
+                Area::Settings,
+                &[(SINGULARR, &["notifications"])],
+            )],
+        },
+        &grants,
+    )
+    .await
+    .unwrap();
+    let subscription = format!("Bearer {}", subscriber.secret);
+    let (status, channel) = call(
+        &app,
+        "POST",
+        "/api/v1/notifications/channels",
+        &[("authorization", &subscription)],
+        Some(
+            json!({"type":"webhook","name":"Demand","events":["demand.reported"],"kinds":["movie"],
+            "settings":{"url":HOOK,"signingSecret":SIGNING}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{channel}");
+    let channel_id = channel["id"].as_i64().unwrap();
+    let describe = singularr::api::notifications::Describer::new(
+        t.pool.clone(),
+        &st.config,
+        st.settings.clone(),
+    );
+    let send = |body| call(&app, "POST", event_path, &sender, Some(body));
+    for (key, bad) in [
+        ("schemaVersion", json!(2)),
+        ("deliveryId", json!("abc")),
+        ("title", json!("show-00042")),
+        ("callback", json!("https://example.org")),
+        (
+            "observedAt",
+            json!(
+                (Utc::now() - Span::minutes(7))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            ),
+        ),
+        (
+            "observedAt",
+            json!(
+                (Utc::now() + Span::minutes(7))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            ),
+        ),
+    ] {
+        let mut body = report.clone();
+        body[key] = bad;
+        assert_eq!(send(body).await.0, StatusCode::BAD_REQUEST);
+    }
+    sqlx::query("INSERT INTO workspace_holds (restored_event, backup_taken_at, backup_sha256, backup_folder)
+        VALUES (91,now(),'fixture','test')").execute(&t.pool).await.unwrap();
+    assert_eq!(send(report.clone()).await.0, StatusCode::CONFLICT);
+    sqlx::query(
+        "UPDATE workspace_holds SET resumed_at=now(),resumed_by='fixture' WHERE restored_event=91",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let mut missing = report.clone();
+    missing["title"] = json!("show-42");
+    assert_eq!(send(missing).await.0, StatusCode::NOT_FOUND);
+    let (a, b) = tokio::join!(
+        send(report.clone()),
+        call(&peer, "POST", event_path, &sender, Some(report.clone()))
+    );
+    let mut receipts = [a, b];
+    receipts.sort_by_key(|r| r.0.as_u16());
+    assert_eq!(receipts[0].0, StatusCode::OK);
+    assert_eq!(receipts[0].1["duplicate"], true);
+    assert_eq!(receipts[1].0, StatusCode::CREATED);
+    assert_eq!(receipts[1].1["duplicate"], false);
+    assert_eq!(receipts[1].1["deliveryId"], delivery);
+    let as_owner = [("x-auth-request-email", "owner@example.com")];
+    assert_eq!(
+        call(&peer, "POST", event_path, &as_owner, Some(report.clone()))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    let mut changed = report.clone();
+    changed["observedAt"] =
+        json!((Utc::now() - Span::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    assert_eq!(send(changed).await.0, StatusCode::CONFLICT);
+    // A later catalog correction must not move the receipt, audit event or card.
+    sqlx::query("UPDATE titles SET tmdb_id=43,title='Changed' WHERE id=$1")
+        .bind(title_id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (retry, duplicate) = send(report.clone()).await;
+    assert_eq!(retry, StatusCode::OK, "{duplicate}");
+    assert_eq!(duplicate["duplicate"], true);
+    let (status, page) = call(
+        &app,
+        "GET",
+        "/api/v1/journal?kind=demand.reported",
+        &as_owner,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["kind"], "demand.reported");
+    assert_eq!(events[0]["subject"]["id"], "movie-42");
+    assert_eq!(events[0]["subject"]["label"], "Example");
+    assert_eq!(events[0]["actor"]["id"], key.key.id.to_string());
+    sqlx::query("DELETE FROM titles WHERE id=$1")
+        .bind(title_id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(send(report.clone()).await.0, StatusCode::OK);
+    sqlx::query(
+        "INSERT INTO titles(id,ext_key,kind,tmdb_id,title,sort_title)
+        VALUES ($1,'test:2','movie',43,'Changed','changed')",
+    )
+    .bind(title_id)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title)
+        VALUES ('test:3','movie',42,'New','new')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(send(report.clone()).await.0, StatusCode::OK);
+    // Unique IDs cannot flood the journal indefinitely. Previously accepted
+    // reports still have receipts while the sender's budget is spent.
+    sqlx::query(
+        "INSERT INTO demand_events (delivery_id,sender,title_id,title_key,observed_at)
+        SELECT 'limit-' || n, $1, $2, 'movie-42', now() FROM generate_series(1,119) n",
+    )
+    .bind(key.key.id)
+    .bind(title_id)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let mut excess = report.clone();
+    excess["deliveryId"] = json!(uuid::Uuid::new_v4().to_string());
+    assert_eq!(send(excess).await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(send(report.clone()).await.0, StatusCode::OK);
+    sqlx::query("DELETE FROM demand_events WHERE delivery_id LIKE 'limit-%'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    auth::revoke_key(&t.pool, &st.journal, &owner, key.key.id)
+        .await
+        .unwrap();
+    assert_eq!(send(report.clone()).await.0, StatusCode::UNAUTHORIZED);
+    let mut conn = t.pool.acquire().await.unwrap();
+    let err = sqlx::raw_sql(include_str!("../rollback/0112_demand_events.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    assert!(
+        err.to_string()
+            .contains("Rollback would discard recorded demand or replay receipts"),
+        "{err}"
+    );
+    let observed: Vec<i64> = sqlx::query_scalar("SELECT title_id FROM demand_events")
+        .fetch_all(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(observed, [title_id]);
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM events WHERE kind='demand_reported'")
+        .fetch_all(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(st.notify.dispatch(&describe).await.unwrap(), 1);
+    assert_eq!(st.notify.dispatch(&describe).await.unwrap(), 0);
+    answers.answer(Method::Post, HOOK, 200, "ok");
+    assert_eq!(st.notify.send_due(Utc::now()).await.unwrap(), 1);
+    let sent = answers.calls_sent();
+    assert_eq!(sent.len(), 1);
+    let Body::Json(body) = &sent[0].body else {
+        panic!("expected signed event")
+    };
+    let document: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(document["event"], "demand.reported");
+    assert_eq!(document["schemaVersion"], 1);
+    assert_eq!(document["eventId"], format!("e-{}", ids[0]));
+    assert_eq!(document["title"]["id"], "movie-42");
+    assert_eq!(document["title"]["title"], "Example");
+    assert_eq!(document["journal"]["subject"]["id"], "movie-42");
+    assert_eq!(document["journal"]["actor"]["kind"], "system");
+    assert!(!body.contains("Observer") && !body.contains("key:"));
+    assert!(
+        sent[0]
+            .headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("Singularr-Signature"))
+    );
+    assert!(!body.contains(&key.secret) && !body.contains(&delivery));
+    assert_eq!(of(&st.notify, channel_id).await.len(), 1);
+    let processing: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_runs")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(processing, 0);
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn only_the_owner_replays_the_original_signed_delivery_once() {
     let Some(t) = TestDb::new("notify_replay").await else {
         return;
@@ -1293,6 +1579,35 @@ async fn replay_cannot_outlive_a_subscription_or_restart_a_retry_cycle() {
     assert!(!replay(0).await);
     assert!(!replay(1).await);
 
+    // Older import passes read disabled rules too, but skip removed rules.
+    let threshold_rule: i64 = sqlx::query_scalar(
+        r#"INSERT INTO processing_rules (name, run_on, conditions, service, flow, created_by, updated_by)
+           VALUES ('Demand', 'import', '{"minDemand":2}', 'test', 'test', 'owner', 'owner') RETURNING id"#,
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    {
+        let mut conn = t.pool.acquire().await.unwrap();
+        let err = sqlx::raw_sql(include_str!("../rollback/0112_demand_events.sql"))
+            .execute(&mut *conn)
+            .await
+            .unwrap_err();
+        sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+        assert!(
+            err.to_string()
+                .contains("Rollback would leave a rule requiring demand")
+        );
+    }
+    sqlx::query("UPDATE processing_rules SET removed_at=now() WHERE id=$1")
+        .bind(threshold_rule)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../rollback/0112_demand_events.sql"))
+        .execute(&t.pool)
+        .await
+        .unwrap();
     // An outstanding replay must never be converted to an ordinary delivery.
     let refuses_rollback = || async {
         let mut conn = t.pool.acquire().await.unwrap();

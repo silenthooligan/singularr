@@ -439,6 +439,20 @@ pub async fn api_key(pool: &PgPool, id: i64) -> Result<Option<ApiKeyRow>, sqlx::
     .await
 }
 
+/// Hold an active key's current grants through a local commit. Revocation
+/// either wins the row first or waits until the caller finishes.
+pub async fn active_key_locked(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Option<ApiKeyRow>, sqlx::Error> {
+    sqlx::query_as::<_, ApiKeyRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {KEY_COLUMNS} FROM api_keys WHERE id = $1 AND revoked_at IS NULL FOR SHARE"
+    )))
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+}
+
 /// The key with this prefix, revoked or not. The caller compares the hash.
 pub async fn api_key_by_prefix(
     pool: &PgPool,

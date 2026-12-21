@@ -241,7 +241,7 @@ pub struct WebhookDocument {
     pub facts: Vec<Fact>,
     /// The title's page, when the workspace address is set.
     pub link: Option<String>,
-    /// The event as `GET /api/v1/journal` gives it; null for a test.
+    /// The journal event, or null for a test. Demand reports use a system actor to keep the reporter private.
     pub journal: Option<JournalEvent>,
 }
 
@@ -643,6 +643,10 @@ use super::artwork::provider_url as image;
 
 /// The catalog id of the title an event is about.
 fn title_of(e: &Event) -> Option<i64> {
+    // Demand belongs to the reported public title, even after a catalog correction.
+    if e.kind == "demand_reported" {
+        return None;
+    }
     e.body.get("title_id").and_then(Value::as_i64).or_else(|| {
         (e.subject_type == "title")
             .then(|| e.subject_id.parse().ok())
@@ -713,7 +717,15 @@ impl Describe for Describer {
         Ok(events
             .iter()
             .map(|(e, id)| {
-                let j = journal::journal_event(e, &names);
+                let mut j = journal::journal_event(e, &names);
+                if e.kind == "demand_reported" {
+                    // A delegated destination cannot read other keys or the owner's identity.
+                    j.actor = journal::JournalActor {
+                        kind: "system".into(),
+                        id: "system:demand".into(),
+                        name: "Demand reporting".into(),
+                    };
+                }
                 let text = |key: &str| e.body.get(key).and_then(Value::as_str).map(str::to_string);
                 // A title the catalog does not hold is named as its event names it.
                 let card = title_of(e)

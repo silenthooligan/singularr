@@ -606,6 +606,13 @@ fn every_kind() -> Vec<Event> {
             json!({"channel_id": 3, "name": "Ops", "type": "slack", "enabled": false, "events": [], "kinds": [], "changed": []}),
         ),
         ev(
+            "demand_reported",
+            "title",
+            "7",
+            "key:8:Reporter",
+            json!({"title_id":7,"kind":"show","tmdb_id":42,"title":"Original title","observed_at":"2026-12-20T20:00:00Z"}),
+        ),
+        ev(
             "notification_delivery_requeued",
             "notification_channel",
             "3",
@@ -933,6 +940,10 @@ fn runs_and_channels_read_in_words() {
         "Changed: disabled and url"
     );
     assert_eq!(by("notification_channel_removed").summary, "Deleted");
+    let report = by("demand_reported");
+    assert_eq!(report.kind, "demand.reported");
+    assert_eq!(report.subject.id, "show-42");
+    assert_eq!(report.subject.label, "Original title");
     let replay = by("notification_delivery_requeued");
     assert_eq!(replay.kind, "notification.delivery_requeued");
     assert_eq!(replay.subject.label, "Ops");
