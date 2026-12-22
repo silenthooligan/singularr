@@ -74,6 +74,9 @@
   /* ------------------------------------------------------- needs attention */
   /* Without the server's own list: the queue's items that need attention and, as the server lists them, the
      integrations whose calls fail. One that is not configured asks for nothing here. */
+  const serviceLink = (i, role) => MQ.to('settings', null, matchMedia('(min-width: 901px)').matches
+    ? { tab: 'integrations', service: i.id }
+    : { tab: 'integrations', role, open: i.id });
   function attentionFrom(d, ws) {
     const queue = d.queue.filter(q => q.attention).map(q => ({ kind: 'queue', id: q.id, title: q.title.title, reason: q.attention.reason, since: q.attention.since }));
     const integ = (ws.integrations || []).filter(i => i.state === 'down').map(i => ({ kind: 'integration', id: i.id, title: i.name, reason: i.detail || MQ.state(i.state).label, since: i.lastCheck }));
@@ -103,7 +106,7 @@
       const act = a.kind === 'act';
       const flow = a.kind === 'flow';
       const href = q ? MQ.to('activity', null, { state: 'attention', kind: kindOf(q), q: a.title })
-        : integ ? MQ.to('settings', null, { tab: 'integrations', role: integ.primary, open: integ.id })
+        : integ ? serviceLink(integ, integ.primary)
           : proc ? MQ.to('activity', null, { tab: 'processing', state: a.tone === 'bad' ? 'problem' : 'stuck' })
             : flow ? MQ.to('processing', null, { tab: 'flows', flow: String(a.id).replace(/^flow-/, '') })
               : act && a.page ? MQ.link(a.page)
@@ -333,7 +336,7 @@
            line (Grabs need qBittorrent or SABnzbd). */
         const gap = r.state === 'gap' && i.configured !== false;
         const state = gap ? 'warn' : i.state;
-        rows.push({ service: true, name: i.name || i.type, sub: gap ? r.line || r.word : asks(state) ? i.detail || 'Unverified' : state === 'off' && r.required ? 'Not configured' : state === 'configured' ? 'Configured' : i.role || ONE[r.id] || r.label, state, href: MQ.to('settings', null, { tab: 'integrations', role: r.id, open: i.id }) });
+        rows.push({ service: true, name: i.name || i.type, sub: gap ? r.line || r.word : asks(state) ? i.detail || 'Unverified' : state === 'off' && r.required ? 'Not configured' : state === 'configured' ? 'Configured' : i.role || ONE[r.id] || r.label, state, href: serviceLink(i, r.id) });
       }
       /* The direct indexers have no status of their own (Settings shows none): no dot and no place in the counts,
          unless they are all paused. */
@@ -366,11 +369,15 @@
     const rank = r => (['ok', 'feeds', 'configured'].includes(r.state) ? 1 : r.state === 'off' ? 2 : 0);
     const order = [...rows].sort((a, b) => rank(a) - rank(b));
     const foot = bad ? `${fmt.num(ok)} healthy, ${fmt.num(bad)} ${bad === 1 ? 'needs' : 'need'} attention` : inventory?.unknown.length ? 'Incomplete status' : off ? `${fmt.num(ok)} healthy, ${fmt.num(off)} off` : rows.some(r => r.state === 'configured') ? `${fmt.num(ok)} healthy, ${fmt.num(rows.filter(r => r.state === 'configured').length)} configured` : 'All healthy';
-    const count = roles ? rows.filter(r => r.service).length : rows.length;
+    // Keep optional metadata out of the attention list while accounting for every service in Settings.
+    const desktop = inventory && matchMedia('(min-width: 901px)').matches;
+    const omitted = desktop ? inventory.services.filter(i => i.primary === 'metadata' && i.state === 'off') : [];
+    const count = desktop ? inventory.services.length : roles ? rows.filter(r => r.service).length : rows.length;
+    const optional = omitted.length ? html`<div class="mq-panel-body"><a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations', role: 'metadata' })}">${MQ.plural(omitted.length, 'optional metadata provider')} off</a></div>` : '';
     const dot = r => (r.state === 'feeds' ? html`<span></span>` : html`<span data-tip="${MQ.state(r.state).label}">${MQ.stateDot(r.state, ' ')}</span>`);
     return panel('Integrations', count, headLink(settings, 'Settings'), rows.length ? html`<div class="home-int-list">${order.map(r => html`<a class="home-int-row${asks(r.state) ? ' home-int-row--warn' : ''}" href="${r.href}" data-tip="${r.sub || ''}"><b>${r.name}</b><span class="home-int-role">${r.sub}</span>${dot(r)}</a>`)}</div>
-      <div class="mq-panel-foot">${foot}</div>`
-      : html`<div class="mq-panel-body home-quiet">${icon('plug')}<span>No integrations</span></div>`);
+      ${optional}<div class="mq-panel-foot">${foot}</div>`
+      : optional || html`<div class="mq-panel-body home-quiet">${icon('plug')}<span>No integrations</span></div>`);
   }
 
   /* ------------------------------------------------------- recently added */

@@ -76,6 +76,8 @@ def check(browser, base, width):
             page.screenshot(path=str(dest / f"integrations-{view}-{width}.png"))
     page.route("**/api/v1/**", route_api)
     page.goto(base + "/settings#tab=integrations")
+    if width > 900:
+        page.locator(".sv-views a").press("Enter")
     main = page.locator("[data-role-main]")
     nav = page.get_by_role("navigation", name="Integration roles")
     expect(main.get_by_role("heading", name="Overview")).to_be_visible()

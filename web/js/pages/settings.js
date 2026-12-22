@@ -78,7 +78,10 @@
       root.innerHTML = String(html`<div class="mq-wrap st">
         <div class="st-switch" id="st-switch"></div>
         <div id="st-section"></div></div>`);
-      let ctl = null; let drawn = null; let openers = {}; let plexEditor = null; let renderRole = null;
+      let ctl = null; let drawn = null; let openers = {}; let plexEditor = null; let renderRole = null; let releaseView = null;
+      const testing = new Set();
+      const latestResult = new WeakMap();
+      let detailRead = 0, testResult = null;
       const dirty = () => (ctl?.dirty() || 0) + Number(!!plexEditor?.dirty());
 
       /* ------------------------------------------------------------ section */
@@ -86,6 +89,7 @@
         const id = current();
         const s = sections.find(x => x.id === id);
         if (!s) { $('#st-section', root).innerHTML = String(MQ.empty('No settings', '', 'settings')); return; }
+        releaseView?.(); releaseView = null; testResult = null; detailRead++;
         drawn = id; openers = {}; plexEditor = null; renderRole = null;
         MQ.drawer.current?.close();
         const restoreSwitch = document.activeElement === $('.st-switch-btn', root);
@@ -306,7 +310,7 @@
         const acting = all.filter(x => x.access === 'act').length;
         return !acting ? 'read' : acting === all.length ? 'act' : 'partial';
       };
-      const roleHref = id => '#tab=integrations' + (id ? '&role=' + encodeURIComponent(id) : '');
+      const roleHref = id => '#tab=integrations' + (id ? '&role=' + encodeURIComponent(id) : '&view=roles');
       /* Access of a role or an integration in the glossary's words: Write access while every action acts, Partial
          write access while some do, Read-only while none does. How many act is the tooltip's (accessCell). */
       const actionsOf = list => list.flatMap(i => i.actions || []);
@@ -372,6 +376,15 @@
         /* A role's count; none where what fills it could not be read. */
         const navItem = r => html`<a href="${roleHref(r.id)}" data-role-nav="${r.id}"><span>${r.label}</span><small>${r.state === 'unknown' ? '' : r.count}</small>${r.attention ? html`<span class="st-role-alert" aria-label="Needs attention">!</span>` : ''}</a>`;
         slot.innerHTML = String(html`<div class="st-role-layout"><nav class="st-role-nav" aria-label="Integration roles"><a href="${roleHref('')}" data-role-nav=""><span>Overview</span></a>${roles.map(navItem)}</nav><section class="st-role-main" data-role-main></section></div>`);
+        const onCheck = i => {
+          const source = d.integrations.find(x => x.id === i.id);
+          if (!source || !slot.isConnected) return;
+          Object.assign(source, { state: i.state, detail: i.detail, lastCheck: i.lastCheck });
+          build();
+          repaintNav();
+        };
+        const services = MQ.serviceList(slot, { path, roleHref, runCheck, mono, accessSummary, countsText, onCheck, testing });
+        testResult = services.tested;
         let shown = null;
         const section = $('[data-role-main]', slot);
         const syncJobs = async id => {
@@ -423,11 +436,13 @@
         renderRole = (refresh = false) => {
           const r = roles.find(x => x.id === MQ.stack.role(MQ.hash.get('role'))?.id);
           const id = r?.id || '';
-          if (id === shown && !refresh) return;
-          shown = id;
+          const serviceView = services(roles, !!r || MQ.hash.get('view') === 'roles' || MQ.hash.get('panel') === 'movieImports', refresh);
+          const key = serviceView ? 'services' : id;
+          if (key === shown && !refresh) return;
+          shown = key;
           const body = slot.closest('.st-body');
           if (body) $$(':scope > [data-group]', body).forEach(el => {
-            el.hidden = !!r && !dirty() && !(r.id === 'metadata' && el.dataset.group === 'metadata');
+            el.hidden = (serviceView || !!r) && !dirty() && !(r?.id === 'metadata' && el.dataset.group === 'metadata');
           });
           /* Adding is the page's one primary action, but not where Singularr fills the role, nor where every type
              that would fill it selects the Connected stack (Import on Native). */
@@ -436,6 +451,7 @@
           $$('[data-role-nav]', slot).forEach(a => {
             if (a.dataset.roleNav === id) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
           });
+          if (serviceView) return;
           /* A role Singularr does not fill says here what happens in it (its status and line), as its row does. */
           const lineOf = x => (!x.builtIn && x.line ? html`<p class="st-role-line">${MQ.stack.status(x)}<span>${x.line}</span></p>` : '');
           section.innerHTML = String(html`<div class="mq-section-head"><h2 tabindex="-1">${r?.label || 'Overview'}</h2>${r?.required ? html`<span class="mq-badge mq-badge--line">Required</span>` : ''}</div>
@@ -463,6 +479,7 @@
               feeds = rows;
               build();
               repaintNav();
+              services.gaps(roles);
             });
             if (!r.services.some(i => i.configured !== false)) return;
             const heading = document.createElement('h3'); heading.textContent = 'Indexer managers'; host.before(heading);
@@ -493,6 +510,13 @@
           if (kind && !kind.disabled) integrationForm(d, d.typeMap.get(kind.dataset.type));
         });
         openers.integration = openIntegration;
+        const width = matchMedia('(min-width: 901px)');
+        const update = () => {
+          if (slot.isConnected) renderRole?.();
+          else width.removeEventListener('change', update);
+        };
+        width.addEventListener('change', update);
+        releaseView = () => width.removeEventListener('change', update);
         renderRole();
       };
       PANELS.integrations.place = 'top';
@@ -546,6 +570,8 @@
         return MQ.maybe(`integrations/${id}.json`);
       }
       async function openIntegration(id) {
+        const read = ++detailRead;
+        const linked = MQ.hash.get('open') === id;
         const d = await integrationsData();
         if (d.unavailable) return;
         const base = d.integrations.find(i => i.id === id);
@@ -562,6 +588,7 @@
         const readOnly = i.access ? i.access !== 'act' : (ws.mode || 'observe') === 'observe';
         const writes = i.writes || [];
         const checkAvailability = i.configured === false ? raw(' disabled title="Complete the connection settings first"') : MQ.live ? '' : MQ.off();
+        if (read !== detailRead || drawn !== 'integrations' || (linked && MQ.hash.get('open') !== id)) return;
         const dr = MQ.drawer({
           title: i.name, sub: String(subOf(i)), wide: true, cls: 'st-drawer',
           art: mono(i.typeLabel || i.type, i.group),
@@ -640,11 +667,52 @@
             { key: 'detail', label: 'Response', m: 'main', cls: 'c-dim' },
           ],
         });
+        if (testing.has(i.id)) busyCheck($('[data-test]', dr.el), true);
         $('[data-test]', dr.el).addEventListener('click', e => runCheck(e.currentTarget, i, 'test', dr.el));
         $('[data-sync]', dr.el)?.addEventListener('click', e => runCheck(e.currentTarget, i, 'sync', dr.el));
       }
       /* Test and Sync now: real calls when live; in the demo both buttons are drawn as controls that cannot act. */
-      async function runCheck(btn, i, what, el) {
+      const busyCheck = (btn, busy) => {
+        if (busy && !btn.disabled) {
+          btn.dataset.ready = btn.innerHTML;
+          btn.disabled = true;
+          btn.textContent = 'Testing';
+        } else if (!busy && btn.dataset.ready) {
+          btn.innerHTML = btn.dataset.ready;
+          delete btn.dataset.ready;
+          btn.disabled = false;
+        }
+      };
+      async function runCheck(btn, i, what, el, overview = false) {
+        if (what !== 'test') return performCheck(btn, i, what, el, false);
+        if (!MQ.live || testing.has(i.id)) return;
+        testing.add(i.id);
+        const destination = $('[data-result]', el);
+        const owner = {};
+        latestResult.set(destination, owner);
+        const controls = busy => $$('[data-run-check="test"], [data-test], [data-check]').forEach(b => {
+          if ((b.dataset.service || b.dataset.test || b.dataset.check) === i.id) busyCheck(b, busy);
+        });
+        controls(true);
+        // Only the originating editor may show server details. The overview gets a short outcome.
+        const output = document.createElement('div');
+        output.innerHTML = '<div data-result></div>';
+        let status;
+        try {
+          status = await performCheck(btn.cloneNode(true), i, what, output, overview);
+          if (!overview && destination.isConnected && latestResult.get(destination) === owner) destination.replaceChildren(...output.firstChild.childNodes);
+        } finally {
+          testing.delete(i.id);
+          controls(false);
+          if (status) {
+            const rawData = await cache.get('integrations.json');
+            const item = rawData?.integrations?.find(x => x.id === i.id);
+            if (item) Object.assign(item, { state: status, lastCheck: new Date().toISOString(), detail: '' });
+          }
+          testResult?.(i.id, status);
+        }
+      }
+      async function performCheck(btn, i, what, el, overview) {
         const out = $('[data-result]', el);
         if (!MQ.live) return;
         const label = btn.innerHTML; btn.disabled = true; btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}${what === 'test' ? 'Testing' : 'Starting'}`);
@@ -654,8 +722,8 @@
             if (view?.integrationId === i.id) {
               const result = view.configured ? await MQ.plexConnection.verify(view) : { message: 'Configure Plex before testing this connection.' };
               btn.disabled = false; btn.innerHTML = label;
-              out.innerHTML = String(MQ.callout(result.ok === true ? 'Connection verified' : result.ok === false ? 'Connection test failed' : 'Verification unavailable', result.message, result.ok === true ? 'ok' : 'warn'));
-              return;
+              out.innerHTML = String(MQ.callout(result.ok === true ? 'Connection verified' : result.ok === false ? 'Connection test failed' : 'Verification unavailable', overview ? '' : result.message, result.ok === true ? 'ok' : 'warn'));
+              return result.ok === true ? 'ok' : result.ok === false ? 'down' : null;
             }
           } catch {
             btn.disabled = false; btn.innerHTML = label;
@@ -667,8 +735,9 @@
         const at = fmt.time(new Date());
         if (what === 'test') {
           const ok = r.ok && r.data?.ok === true;
-          out.innerHTML = String(MQ.callout(ok ? `Test passed at ${at}` : `Test failed at ${at}`, ok ? MQ.join([r.data?.ms != null ? `${fmt.num(r.data.ms)} ms` : '', r.data?.version ? `Version ${r.data.version}` : '', r.data?.detail], ' · ') : r.data?.detail || r.data?.title || '', ok ? 'ok' : 'bad'));
+          out.innerHTML = String(MQ.callout(ok ? `Test passed at ${at}` : `Test failed at ${at}`, overview ? '' : ok ? MQ.join([r.data?.ms != null ? `${fmt.num(r.data.ms)} ms` : '', r.data?.version ? `Version ${r.data.version}` : '', r.data?.detail], ' · ') : r.data?.detail || r.data?.title || '', ok ? 'ok' : 'bad'));
           const cell = $(`[data-state-of="${CSS.escape(i.id)}"]`); if (cell && r.ok) cell.innerHTML = String(MQ.stateDot(ok ? 'ok' : 'down'));
+          return r.ok && typeof r.data?.ok === 'boolean' ? (ok ? 'ok' : 'down') : null;
         } else {
           out.innerHTML = String(MQ.callout(r.ok ? `Sync started at ${at}` : "Couldn't start sync", r.ok ? '' : r.data?.detail || r.data?.title || '', r.ok ? 'ok' : 'bad'));
         }
@@ -1477,7 +1546,7 @@
           }).catch(() => MQ.toast('Could not load connection instructions', 'warn'));
           return;
         }
-        const id = MQ.hash.get('open'); if (!id || MQ.drawer.current) return;
+        const id = MQ.hash.get('open'); if (!id) { detailRead++; return; } if (MQ.drawer.current) return;
         const fn = openers.integration || openers.library || openers.person || openers.channel;
         if (fn) fn(id);
       }
