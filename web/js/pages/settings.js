@@ -468,7 +468,7 @@
           const panel = MQ.hash.get('panel');
           const mode = !desktop || r ? 'roles' : MQ.integrationDestination({ view: MQ.hash.get('view'), panel });
           services(roles, mode, refresh);
-          const key = mode === 'roles' ? id : mode === 'config' ? 'config:' + (panel || '') : mode;
+          const key = mode === 'roles' ? id : mode === 'config' ? 'config:' + (panel || '') : mode === 'paths' ? 'paths:' + (MQ.hash.get('check') || '') : mode;
           if (key === shown && !refresh) return;
           shown = key;
           const body = slot.closest('.st-body');
@@ -487,8 +487,12 @@
               target.focus({ preventScroll: true });
               target.scrollIntoView({ block: 'start' });
             }
-          } else if (mode === 'paths') extra.innerHTML = String(MQ.pathGuide(path, roles, sections, roleHref, accessSummary));
-          else extra.replaceChildren();
+          } else if (mode === 'paths') {
+            extra.innerHTML = String(MQ.pathGuide(path, roles, sections, roleHref, accessSummary));
+            const check = $('[data-library-check]', extra);
+            if (MQ.live) MQ.libraryCheck(check, { inventory, d, roles, feeds, ws, roleHref });
+            else check.remove();
+          } else extra.replaceChildren();
           /* Adding is the page's one primary action, but not where Singularr fills the role, nor where every type
              that would fill it selects the Connected stack (Import on Native). */
           const add = body?.querySelector('[data-add-integration]');
@@ -1260,7 +1264,8 @@
               ${l.manager && !l.ownerDefined ? html`<h4>${intName(l.manager)} root folders</h4>${roots.length ? paths(roots) : html`<div class="st-paths">No folders reported</div>`}
               <p class="st-fine">${l.management === 'connected' ? 'Manager selected in Singularr' : 'Manager matched by discovery'}</p>` : ''}
               ${(l.scanFolders || []).length ? html`<h4>Folders scanned for untracked files</h4>${paths(l.scanFolders)}<p class="st-fine">${sourceOf(scanMount)}</p>` : ''}
-              <h4>Details</h4>${MQ.facts(facts, 'mq-facts--wide')}`,
+              <h4>Details</h4>${MQ.facts(facts, 'mq-facts--wide')}
+              ${MQ.live && matchMedia('(min-width: 901px)').matches && ['movie', 'show'].includes(l.kind) ? html`<a class="mq-link" href="#tab=integrations&view=paths&check=${encodeURIComponent(l.id)}">Check library</a>` : ''}`,
             foot: html`${MQ.live && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--primary" data-edit-library>${l.configured ? 'Edit configuration' : 'Configure library'}</button>` : ''}<a class="mq-btn" href="${MQ.to(page[0], page[1])}">${icon(l.kind, 'mq-icon--sm')}Open ${l.name}</a>${l.ownerDefined && l.canConfigure ? html`<button type="button" class="mq-btn mq-btn--ghost" data-archive-library>Archive library</button>` : ''}${l.profile ? html`<a class="mq-btn" href="${MQ.to('rules', null, { tab: 'profiles', profile: l.profile })}">${icon('rules', 'mq-icon--sm')}Quality profile</a>` : ''}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
             onClose: () => { MQ.table.unmark(); if (MQ.hash.get('open')) MQ.hash.set({ open: null }); },
           });

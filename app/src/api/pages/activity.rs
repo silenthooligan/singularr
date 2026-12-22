@@ -324,6 +324,9 @@ async fn grab_rows(
         };
         out.push(Queued {
             row: QueueRow {
+                manager_id: None,
+                client_id: g.client.clone(),
+                native_library_id: Some(g.library_id.clone()),
                 id: format!("g-{}", g.act_id),
                 kind: g.kind.clone(),
                 title: grab_card(&cards, g),
@@ -448,7 +451,16 @@ async fn queue_rows(
         let key = (g.client.clone(), g.download_id.clone().unwrap_or_default());
         grabbed.entry(key).or_insert(g);
     }
-    let grab_of = |d: &Download| grabbed.get(&(d.client.clone(), d.hash.clone()));
+    // Match import's instance check. A torrent removed and added again has the same
+    // hash, but the new download cannot inherit the earlier grab's destination.
+    let grab_of = |d: &Download| {
+        grabbed
+            .get(&(d.client.clone(), d.hash.clone()))
+            .filter(|g| {
+                g.protocol == d.protocol
+                    && (g.protocol == "usenet" || g.download_added_at == d.added_at)
+            })
+    };
     // Recorded failures stay in history after a download resumes.
     let acts: Vec<i64> = grabbed.values().map(|g| g.act_id).collect();
     let failures: HashMap<i64, crate::acquire::failed::Failure> =
@@ -682,6 +694,13 @@ async fn queue_rows(
         let progress = (d.progress * 1000.0).round() / 10.0;
         out.push(Queued {
             row: QueueRow {
+                manager_id: d.owner.clone(),
+                client_id: d.client.clone(),
+                native_library_id: grab
+                    .filter(|g| {
+                        d.owner.is_none() && d.title_id.is_none_or(|id| g.title_id == Some(id))
+                    })
+                    .map(|g| g.library_id.clone()),
                 id: format!("q-{}", d.hash.to_ascii_lowercase()),
                 kind,
                 title,

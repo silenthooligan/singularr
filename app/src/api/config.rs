@@ -956,6 +956,15 @@ async fn libraries(
             _ => (record.titles, None, None, None),
         };
         libraries.push(super::panels::LibraryPanel {
+            source_library: record.section_library,
+            manager_library: c.manager.as_deref().and_then(|manager| {
+                rows.iter()
+                    .find(|l| {
+                        l.section_key.is_none()
+                            && l.integration.as_deref().unwrap_or(&l.id) == manager
+                    })
+                    .map(|l| l.id.clone())
+            }),
             whole_section_scan: can_create
                 && c.mode == crate::catalog::configuration::Mode::Native
                 && matches!(d.kind.as_str(), "movie" | "show")

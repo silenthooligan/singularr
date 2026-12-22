@@ -640,7 +640,9 @@
       "points": 100,
       "why": "A copy from a Blu-ray disc beats a stream from the same tier of group."
      }
-    ]
+    ],
+    "clientId": "qbittorrent",
+    "managerId": "radarr"
    },
    {
     "added": "2026-11-21T16:24:00Z",
@@ -715,7 +717,9 @@
       "points": 100,
       "why": "Apple TV+ has the highest 1080p bitrate of the services measured, about 10.5 Mbps."
      }
-    ]
+    ],
+    "clientId": "qbittorrent",
+    "managerId": "sonarr"
    },
    {
     "added": "2026-11-22T15:28:00Z",
@@ -778,7 +782,9 @@
       "points": 50,
       "why": "Surround audio beats stereo. The points stay well under the gaps between tiers."
      }
-    ]
+    ],
+    "clientId": "qbittorrent",
+    "managerId": "sonarr"
    },
    {
     "added": "2026-11-23T12:52:00Z",
@@ -868,7 +874,9 @@
        "x265 (HD)"
       ]
      }
-    }
+    },
+    "clientId": "qbittorrent",
+    "managerId": "radarr"
    }
   ],
   "history": [

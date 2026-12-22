@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.3.4-dev.1"
+    "version": "0.3.5-dev.1"
   },
   "paths": {
     "/api/v1/account": {
@@ -30693,6 +30693,13 @@
             ],
             "description": "The integration that manages it (a Radarr or Sonarr), when one does."
           },
+          "managerLibrary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The library id of the assigned manager in the catalog."
+          },
           "name": {
             "type": "string"
           },
@@ -30770,6 +30777,13 @@
             ],
             "format": "int64",
             "description": "Bytes of its files."
+          },
+          "sourceLibrary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The catalog's underlying server section, independent of an owner's display name."
           },
           "titles": {
             "type": [
@@ -37944,6 +37958,7 @@
         "type": "object",
         "description": "One download the server tracks.",
         "required": [
+          "clientId",
           "id",
           "kind",
           "title",
@@ -37979,6 +37994,9 @@
               "null"
             ],
             "description": "The download client's name."
+          },
+          "clientId": {
+            "type": "string"
           },
           "codec": {
             "type": [
@@ -38066,6 +38084,20 @@
               "null"
             ],
             "description": "The manager that owns the download."
+          },
+          "managerId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Integration ids for joining a queue row without comparing service display names."
+          },
+          "nativeLibraryId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Destination of a Native grab, absent for downloads owned by a manager."
           },
           "pack": {
             "oneOf": [
@@ -44971,6 +45003,13 @@
                 "items": {
                   "$ref": "#/components/schemas/Season"
                 }
+              },
+              "server_libraries": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Sections where the media server listed the title. No claim about specific episodes."
               },
               "status": {
                 "type": [

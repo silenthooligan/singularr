@@ -92,6 +92,14 @@ pub enum QueueRemoval {
 /// One download the server tracks.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct QueueRow {
+    /// Integration ids for joining a queue row without comparing service display names.
+    #[serde(rename = "managerId", skip_serializing_if = "Option::is_none")]
+    pub manager_id: Option<String>,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    /// Destination of a Native grab, absent for downloads owned by a manager.
+    #[serde(rename = "nativeLibraryId", skip_serializing_if = "Option::is_none")]
+    pub native_library_id: Option<String>,
     /// Opaque identity of this client's copy. Pass to DELETE to guard against ID reuse.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,

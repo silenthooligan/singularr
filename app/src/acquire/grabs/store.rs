@@ -413,12 +413,13 @@ pub struct GrabRow {
     pub mark: String,
     pub download_id: Option<String>,
     pub listed_at: Option<DateTime<Utc>>,
+    pub download_added_at: Option<DateTime<Utc>>,
 }
 
 const ROW: &str = "SELECT g.act_id, a.state, a.error, a.error_class, a.settled_at, g.created_at,
         g.library_id, g.library_revision, g.library_name, g.kind, g.tmdb_id, g.title_id, g.title, g.year, g.season,
         g.episodes, g.edition, g.profile, g.request_id, g.indexer, g.release, g.size_bytes,
-        g.protocol, g.info_hash, g.client, g.category, g.mark, g.download_id, g.listed_at
+        g.protocol, g.info_hash, g.client, g.category, g.mark, g.download_id, g.listed_at, g.download_added_at
     FROM native_grabs g JOIN acts a ON a.id = g.act_id";
 
 pub async fn one(pool: &PgPool, act: i64) -> Result<Option<GrabRow>, sqlx::Error> {

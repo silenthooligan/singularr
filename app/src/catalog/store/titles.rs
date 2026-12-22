@@ -16,6 +16,11 @@ pub(super) fn title_filters(
             .push_bind(library.to_string())
             .push(") OR EXISTS (SELECT 1 FROM defined_plex_titles linked WHERE linked.title_id=t.id AND linked.id=")
             .push_bind(library.to_string())
+            .push(") OR EXISTS (SELECT 1 FROM native_monitoring m
+                    JOIN defined_libraries d ON d.id = m.library_id AND NOT d.archived
+                    AND d.definition->'choices'->>'mode' = 'native' AND d.definition->>'kind' = t.kind
+                    WHERE m.kind = t.kind AND m.tmdb_id = t.tmdb_id AND m.library_id = ")
+            .push_bind(library.to_string())
             .push(") OR EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id = t.id AND te.library_id = ")
             .push_bind(library.to_string())
             .push("))");
@@ -470,6 +475,7 @@ pub async fn title_lanes(
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct TitleRow {
+    pub server_libraries: Vec<String>,
     #[sqlx(json)]
     pub native_holdings: Vec<super::model::NativeHolding>,
     pub id: i64,
@@ -492,6 +498,8 @@ pub async fn title(pool: &PgPool, id: i64) -> Result<Option<TitleRow>, sqlx::Err
                 overview, genres, runtime_minutes, certification, studio, network, collection,
                 collection_tmdb_id, original_title, rating, imdb_rating, fanart_url, banner_url,
                 first_aired, next_airing, in_cinemas, digital_release,
+                ARRAY(SELECT DISTINCT library_id FROM title_server WHERE title_id = titles.id
+                      AND library_id IS NOT NULL ORDER BY library_id) AS server_libraries,
                 COALESCE((SELECT jsonb_agg(to_jsonb(h) ORDER BY h.library, h.library_id, h.edition)
                     FROM (SELECT DISTINCT l.id AS library_id, l.name AS library, ts.edition
                           FROM title_server ts JOIN libraries l ON l.id = ts.library_id

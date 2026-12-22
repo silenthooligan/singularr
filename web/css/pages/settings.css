@@ -308,6 +308,24 @@
     .sv-guide th { font-weight: 600; }
     .sv-guide tr > :first-child { width: 15%; }
     .sv-guide tr > :last-child { width: 23%; }
+    .sv-library-check { display: grid; gap: 14px; padding: 16px; min-width: 0; }
+    .sv-library-check > :empty { display: none; }
+    .lc-head, .lc-summary, .lc-choose { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+    .lc-head h3 { font-size: var(--fs-lg); }
+    .lc-head span, .lc-summary span, .lc-choose > span { color: var(--text-2); }
+    .lc-pick { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 14px; align-items: end; }
+    .lc-choose { align-items: end; }
+    .lc-choose > span { align-self: end; padding-bottom: 7px; }
+    .sv-library-check label { display: grid; gap: 6px; min-width: 0; flex: 1 1 15rem; font-weight: 600; }
+    .sv-library-check .mq-input { width: 100%; min-width: 0; font-weight: 400; text-overflow: ellipsis; }
+    .lc-summary { padding: 12px; background: var(--head); border-radius: var(--r); overflow-wrap: anywhere; }
+    .lc-steps [data-step] { display: grid; grid-template-columns: minmax(6rem, .8fr) minmax(7rem, .9fr) minmax(0, 2.3fr) minmax(7rem, 1fr); gap: 12px; padding: 10px 12px; line-height: 1.45; overflow-wrap: anywhere; }
+    .lc-steps [data-step] + [data-step] { border-top: 1px solid var(--line); }
+    .lc-steps [data-step] > :last-child { text-align: end; }
+    .lc-steps [data-step] > :nth-child(3), .lc-steps [data-tone=muted] { color: var(--text-2); }
+    .lc-steps [data-tone=ok] { color: var(--ok); }
+    .lc-steps [data-tone=warn] { color: var(--warn); }
+    .lc-steps [data-tone=bad] { color: var(--bad); }
     .sv-guide thead { background: var(--head); }
     .sv-guide tbody tr { border-top: 1px solid var(--line); }
     .sv-guide td { color: var(--text-2); }

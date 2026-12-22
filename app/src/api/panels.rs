@@ -394,6 +394,12 @@ pub fn placement_panel(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryPanel {
+    /// The catalog's underlying server section, independent of an owner's display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_library: Option<String>,
+    /// The library id of the assigned manager in the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_library: Option<String>,
     /// An editable Native library has a destination without a Plex scan folder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub whole_section_scan: bool,
@@ -517,6 +523,8 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
         let manager = l.integration.clone().unwrap_or_else(|| l.id.clone());
         let profiles = profiles_of(facts.policy, &manager);
         LibraryPanel {
+            source_library: section.map(|s| s.id.clone()),
+            manager_library: Some(l.id.clone()),
             whole_section_scan: false,
             owner_defined: false,
             can_configure: false,
@@ -566,6 +574,8 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
                     .then_some(facts.albums)
                     .flatten();
                 out.push(LibraryPanel {
+                    source_library: Some(s.id.clone()),
+                    manager_library: None,
                     whole_section_scan: false,
                     owner_defined: false,
                     can_configure: false,
