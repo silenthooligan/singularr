@@ -18,11 +18,18 @@
   .st-inline-icon { display: inline-block; vertical-align: -3px; margin-inline-end: 6px; color: var(--text-2); }
 
   /* The section switch, where the sidebar shows no sub-pages. */
-  .st-switch { display: none; margin-block-end: var(--s4); }
+  .st-switch { margin-block-end: var(--s4); }
   .st-switch-btn { inline-size: 100%; justify-content: flex-start; block-size: 40px; font-size: var(--fs-base); }
   .st-switch-btn > span { flex: 1; text-align: start; }
   .st-switch-btn small { color: var(--text-3); font-weight: 500; font-size: var(--fs-sm); }
-  @media (max-width: 1100px) { .st-switch { display: block; } }
+  .st-switch { display: block; }
+  .st-switch-desktop { display: none; }
+  @media (min-width: 1101px) {
+    .st-switch { margin-block-end: 6px; }
+    .st-switch-btn { inline-size: auto; block-size: 32px; padding-inline: 10px; gap: 8px; color: var(--text-2); font-size: var(--fs-md); }
+    .st-switch-desktop { display: inline; }
+    .st-switch-name, .st-switch-btn small, .st-body > .mq-crumbs { display: none; }
+  }
 
   /* ------------------------------------------------------------ appearance: the color scheme (Dark, Light, System) */
   .st-themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 280px)); gap: var(--s4); }

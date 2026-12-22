@@ -1130,23 +1130,26 @@
   ];
   const libPage = l => ({ movie: ['movies'], show: ['shows'], music: ['music'] }[l.kind] || ['library', { id: l.id }]);
   const libKey = l => ({ movie: 'movies', show: 'shows', music: 'music' }[l.kind] || 'library:' + l.id);
-  function navTree(ws) {
+  function navTree(ws, desktop = true) {
     const c = ws.counts || {};
     const sub = (label, hash) => ({ label, hash: hash || {} });
+    const libraries = (ws.libraries || []).filter(l => !l.sidebarHidden);
+    const mediaViews = [sub('Wanted', { view: 'missing' }), sub('Cutoff unmet', { view: 'below' })];
     const kinds = [sub('Movies', { kind: 'movie' }), sub('Shows', { kind: 'show' })];
     return [
       { id: 'home', label: 'Home', icon: 'home', page: 'index' },
       { id: 'discover', label: 'Discover', icon: 'discover', page: 'discover', children: kinds },
-      { group: 'Library' },
-      ...(ws.libraries || []).filter(l => !l.sidebarHidden).map(l => {
+      ...(libraries.length ? [{ group: 'Library' }] : []),
+      ...libraries.map(l => {
         /* With several libraries of one kind each entry names its library; the first stands for the kind's page as it is. */
         const twins = (ws.libraries || []).filter(x => x.kind === l.kind);
         const scoped = (twins.length > 1 || l.ownerDefined) && ['movie', 'show'].includes(l.kind);
-        return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l };
+        return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l,
+          children: desktop && ['movie', 'show'].includes(l.kind) ? mediaViews : [] };
       }),
       { group: 'Manage' },
       { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...kinds, sub('People', { tab: 'people' })] },
-      { id: 'activity', label: 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: kinds },
+      { id: 'activity', label: 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [sub('Queue', { tab: 'queue' }), sub('History', { tab: 'history' }), ...kinds] : kinds },
       ...((ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',
         children: [sub('Runs'), sub('Flows', { tab: 'flows' }), sub('Worker', { tab: 'worker' }), sub('Libraries', { tab: 'libraries' }), sub('Rules', { tab: 'rules' })] }] : []),
       { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
@@ -1174,21 +1177,33 @@
     return html`<span class="mq-dot" data-tone="${bad || roles || unknown || !list.length ? 'warn' : 'ok'}"></span><b>${ws.server?.name || 'Services'}</b><span>${words}</span>`;
   }
   MQ.servicesLine = (ws, inventory) => { const line = $('.mq-server'); if (line) line.innerHTML = String(servicesLine(ws, inventory)); };
-  function sidebar(ws, current) {
+  /* Always show the exact destination ahead of partial matches and their shortcuts. */
+  function rankedPages(matches, query) {
+    const q = query.trim().toLowerCase();
+    const rank = p => p.label.toLowerCase() === q ? 0 : p.child ? 2 : 1;
+    return matches.sort((a, b) => rank(a) - rank(b));
+  }
+  const wideRail = typeof matchMedia === 'function' ? matchMedia('(min-width: 1101px)') : null;
+  function navRows(ws, current) {
     const row = it => {
       if (it.group) return html`<div class="mq-nav-label">${it.group}</div>`;
       const chosen = MQ.param('library');
       const cur = it.id === current && (!it.library || (chosen ? chosen === it.library : it.first)); const kids = it.children || [];
-      const open = kids.length && (stored('mq:nav:' + it.id) === '1' || (cur && stored('mq:nav:' + it.id) !== '0'));
-      return html`<div class="mq-nav-group" data-nav="${it.id}${it.library ? ':' + it.library : ''}"${raw(open ? ' data-open="1"' : '')}>
+      const key = it.id + (it.library ? ':' + it.library : '');
+      const saved = stored('mq:nav:' + key);
+      const open = kids.length && (saved === '1' || (cur && saved !== '0'));
+      return html`<div class="mq-nav-group" data-nav="${key}"${raw(open ? ' data-open="1"' : '')}>
         <div class="mq-nav-row"><a class="mq-nav-item${kids.length ? ' mq-nav-item--parent' : ''}" href="${MQ.to(it.page, it.query)}"${raw(cur ? ' aria-current="page"' : '')} data-tip-rail="${it.label}">${icon(it.icon)}<span>${it.label}</span>${it.count ? html`<span class="mq-nav-count"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}>${fmtNum(it.count)}</span>` : ''}</a>
-        ${kids.length ? html`<button type="button" class="mq-nav-caret" data-nav-toggle="${it.id}" aria-label="${it.label} pages" aria-expanded="${open ? 'true' : 'false'}">${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
+        ${kids.length ? html`<button type="button" class="mq-nav-caret" data-nav-toggle="${key}" aria-label="${it.label} pages" aria-expanded="${open ? 'true' : 'false'}">${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
         ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => html`<a class="mq-nav-subitem" href="${MQ.to(k.page || it.page, it.query, k.hash)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`)}</div>` : ''}</div>`;
     };
+    return navTree(ws, wideRail?.matches).map(row);
+  }
+  function sidebar(ws, current) {
     const portal = MQ.live ? ws.portal?.url : MQ.root + 'portal/index.html';
     return html`<aside class="mq-side" aria-label="Sections">
       <a class="mq-brand" href="${MQ.to('index')}">${MQ.mark('horizon')}<span>${ws.name || 'Singularr'}</span></a>
-      <nav class="mq-nav">${navTree(ws).map(row)}</nav>
+      <nav class="mq-nav" aria-label="Workspace">${navRows(ws, current)}</nav>
       <div class="mq-side-foot">
         <a class="mq-server" href="${MQ.to('settings', null, { tab: 'integrations' })}">${servicesLine(ws)}</a>
         <div class="mq-side-tools">${portal ? html`<a class="mq-btn mq-btn--ghost mq-btn--sm" href="${portal}">${icon('external', 'mq-icon--sm')}${ws.portal?.name || 'Requests'} portal</a>` : html`<span></span>`}
@@ -1201,11 +1216,14 @@
     $$('.mq-nav-group').forEach(g => {
       const subs = $$('.mq-nav-subitem', g); if (!subs.length) return;
       const keys = new Set(subs.flatMap(a => Object.keys(JSON.parse(a.dataset.hash))));
+      const library = $('.mq-nav-item', g);
+      const active = !['movies', 'shows'].includes(here) || library.hasAttribute('aria-current');
+      const state = here === 'activity' && !h.tab && !h.kind ? { ...h, tab: 'queue' } : h;
       let best = null; let most = -1;
       for (const a of subs) {
-        if (a.dataset.page !== here) continue;
+        if (a.dataset.page !== here || !active) continue;
         const want = Object.entries(JSON.parse(a.dataset.hash));
-        const ok = want.length ? want.every(([k, v]) => h[k] === v) : ![...keys].some(k => h[k]);
+        const ok = want.length ? want.every(([k, v]) => state[k] === v) : ![...keys].some(k => h[k]);
         if (ok && want.length > most) { best = a; most = want.length; }
       }
       subs.forEach(a => (a === best ? a.setAttribute('aria-current', 'true') : a.removeAttribute('aria-current')));
@@ -1228,7 +1246,7 @@
     const t = (page, label, ic, key) => html`<a href="${MQ.to(page)}"${raw(key === current ? ' aria-current="page"' : '')}>${icon(ic)}${label}</a>`;
     return html`<nav class="mq-tabbar" aria-label="Sections">${t('index', 'Home', 'home', 'home')}${t('discover', 'Discover', 'discover', 'discover')}${t('movies', 'Library', 'movie', 'movies')}${t('requests', 'Requests', 'requests', 'requests')}${t('activity', 'Activity', 'activity', 'activity')}</nav>`;
   }
-  function wireShell(ws) {
+  function wireShell(ws, current) {
     const app = $('.mq-app');
     if (stored('mq:rail') === '1') app.dataset.rail = '1';
     $('[data-rail-toggle]')?.addEventListener('click', () => { const on = app.dataset.rail === '1'; on ? delete app.dataset.rail : (app.dataset.rail = '1'); store('mq:rail', on ? '0' : '1'); });
@@ -1239,7 +1257,23 @@
       open ? (g.dataset.open = '1') : delete g.dataset.open;
       b.setAttribute('aria-expanded', String(open)); store('mq:nav:' + b.dataset.navToggle, open ? '1' : '0');
     });
+    /* At a zoom boundary the compact rail loses child links. Keep focus on their library. */
+    wideRail?.addEventListener('change', () => {
+      const nav = $('.mq-nav');
+      const focused = doc.activeElement;
+      const previous = focused?.closest('.mq-nav-group');
+      nav.innerHTML = String(html`${navRows(ws, current)}`);
+      paintNav();
+      const group = previous && $$('.mq-nav-group', nav).find(g => g.dataset.nav === previous.dataset.nav);
+      if (group) {
+        const same = $$('a,button', group).find(a => a.href === focused.href && a.offsetWidth);
+        (same || $('.mq-nav-item', group)).focus();
+      } else {
+        $('.mq-nav-item[aria-current]', nav)?.scrollIntoView({ block: 'nearest' });
+      }
+    });
     paintNav(); addEventListener('mq:hash', paintNav);
+    if (wideRail?.matches) $('.mq-nav-item[aria-current]')?.scrollIntoView({ block: 'nearest' });
     /* On a phone the sidebar is a sheet over the page. */
     $('[data-nav-open]')?.addEventListener('click', () => { app.dataset.nav = '1'; });
     app.addEventListener('click', e => { if (app.dataset.nav && (e.target === app || e.target.closest('.mq-nav a'))) delete app.dataset.nav; });
@@ -1324,7 +1358,7 @@
     const draw = () => {
       const q = field.value.trim().toLowerCase();
       const groups = q
-        ? [['Titles', titles], ['Go to', pages.filter(p => matches(p.label, q)).slice(0, 8)], ['Actions on this page', actions.filter(a => matches(a.label, q))],
+        ? [['Titles', titles], ['Go to', rankedPages(pages.filter(p => matches(p.label, q)), q).slice(0, 8)], ['Actions on this page', actions.filter(a => matches(a.label, q))],
           ...(MQ.face === 'portal' ? [] : [['Search', [{ kind: 'search', label: `Search for "${field.value.trim()}"`, icon: 'search', href: MQ.to('search', { q: field.value.trim() }) }]]])]
         : [['Recent', recentItems()], ['Actions on this page', actions], ['Go to', pages.filter(p => !p.child)]];
       items = []; let markup = '';
@@ -1401,9 +1435,9 @@
     let rows = null; let hits = []; let at = -1; let seq = 0; let timer;
     const KIND = { library: 'In the library', movie: 'Movies', show: 'Shows', title: 'Movies and shows', person: 'People', collection: 'Collections', album: 'Albums', artist: 'Artists', page: 'Pages' };
     const ORDER = ['library', 'movie', 'show', 'title', 'person', 'collection', 'album', 'artist', 'page'];
-    const pages = navTree(ws).filter(it => !it.group).flatMap(it => [{ label: it.label, href: MQ.to(it.page, it.query), icon: it.icon }, ...(it.children || []).map(k => ({ label: `${it.label}: ${k.label}`, href: MQ.to(k.page || it.page, it.query, k.hash), icon: it.icon }))]);
+    const pages = navTree(ws).filter(it => !it.group).flatMap(it => [{ label: it.label, href: MQ.to(it.page, it.query), icon: it.icon }, ...(it.children || []).map(k => ({ child: true, label: `${it.label}: ${k.label}`, href: MQ.to(k.page || it.page, it.query, k.hash), icon: it.icon }))]);
     const all = () => MQ.to('search', { q: input.value.trim() });
-    paletteSource.pages = () => pages.map(p => ({ kind: 'page', ...p, child: p.label.includes(': ') }));
+    paletteSource.pages = () => pages.map(p => ({ kind: 'page', ...p }));
     /* The palette finds titles, people and collections the way this field does: the server's search, or the sample's index. */
     paletteSource.find = async q => {
       const SUB = { movie: 'Movie', show: 'Show', person: 'Person', collection: 'Collection' };
@@ -1427,7 +1461,7 @@
       pop.hidden = false;
     };
     const words = q => q.toLowerCase().split(/\s+/).filter(Boolean);
-    const pageHits = q => { const w = words(q); return pages.filter(p => w.every(x => p.label.toLowerCase().includes(x))).slice(0, 4).map(p => ({ kind: 'page', ...p })); };
+    const pageHits = q => { const w = words(q); return rankedPages(pages.filter(p => w.every(x => p.label.toLowerCase().includes(x))), q).slice(0, 4).map(p => ({ kind: 'page', ...p })); };
     const WORD = { movie: 'Movie', show: 'Show' };
     const fromServer = async q => {
       const mine = ++seq; const r = await api('/search?q=' + encodeURIComponent(q)); if (mine !== seq) return;
@@ -1778,7 +1812,7 @@
     if (MQ.face === 'workspace') {
       doc.body.innerHTML = String(html`<div class="mq-app">${sidebar(ws, opts.id)}<div class="mq-main">${topbar(ws)}</div></div>${tabbar(opts.id)}`);
       $('.mq-main').append(page);
-      wireShell(ws);
+      wireShell(ws, opts.id);
       if (MQ.live && MQ.caller?.kind === 'owner' && opts.holdBanner !== false) holdBanner(page);
     } else {
       doc.body.append(page);

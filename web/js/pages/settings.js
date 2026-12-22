@@ -88,7 +88,9 @@
         if (!s) { $('#st-section', root).innerHTML = String(MQ.empty('No settings', '', 'settings')); return; }
         drawn = id; openers = {}; plexEditor = null; renderRole = null;
         MQ.drawer.current?.close();
-        $('#st-switch', root).innerHTML = String(html`<button type="button" class="mq-btn st-switch-btn" aria-haspopup="menu">${icon(iconOf(s.id), 'mq-icon--sm')}<span>${s.label}</span><small>${sections.findIndex(x => x.id === s.id) + 1} of ${sections.length}</small>${icon('down', 'mq-icon--sm')}</button>`);
+        const restoreSwitch = document.activeElement === $('.st-switch-btn', root);
+        $('#st-switch', root).innerHTML = String(html`<button type="button" class="mq-btn st-switch-btn" aria-haspopup="menu">${icon(iconOf(s.id), 'mq-icon--sm')}<span class="st-switch-name">${s.label}</span><span class="st-switch-desktop">Settings</span><small>${sections.findIndex(x => x.id === s.id) + 1} of ${sections.length}</small>${icon('down', 'mq-icon--sm')}</button>`);
+        if (restoreSwitch) $('.st-switch-btn', root).focus({ preventScroll: true });
         const host = MQ.el('<div class="st-body"></div>');
         const groups = s.groups || [];
         const panels = s.panels || [];
@@ -1481,7 +1483,23 @@
       }
       root.addEventListener('click', e => {
         const sw = e.target.closest('.st-switch-btn');
-        if (sw) { MQ.menu(sw, sections.map(s => ({ label: s.label, icon: iconOf(s.id), href: `#tab=${s.id}`, checked: s.id === drawn }))); return; }
+        if (sw) {
+          const menu = MQ.menu(sw, sections.map(s => ({ label: s.label, icon: iconOf(s.id), href: `#tab=${s.id}`, checked: s.id === drawn })));
+          if (!menu || !matchMedia('(min-width: 1101px)').matches) return;
+          const links = $$('.mq-menu-item', menu.el);
+          const selected = links[sections.findIndex(s => s.id === drawn)];
+          links.forEach(link => link.setAttribute('role', 'menuitem'));
+          selected?.setAttribute('aria-current', 'page');
+          selected?.focus();
+          menu.el.addEventListener('keydown', event => {
+            const index = links.indexOf(event.target);
+            const to = { Home: 0, End: links.length - 1, ArrowUp: index - 1, ArrowDown: index + 1 }[event.key];
+            if (to == null) return;
+            event.preventDefault();
+            links[(to + links.length) % links.length].focus();
+          });
+          return;
+        }
         const add = e.target.closest('[data-add-integration]'); if (add) { addIntegration(add.dataset.addIntegration || null); return; }
         if (e.target.closest('[data-add-channel]')) { MQ.notify.add(); return; }
         if (e.target.closest('[data-export]')) { exportConfig(); return; }
