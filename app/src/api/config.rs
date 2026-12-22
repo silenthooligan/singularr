@@ -1353,9 +1353,82 @@ async fn system_report(state: &AppState, include_backup: bool) -> AppResult<Syst
     })
 }
 
+// Resolve only known service fields from the already loaded configuration. Never interpret
+// input as a variable name, follow a path or include an installation or session key.
+fn service_credential<'a>(config: &'a crate::core::config::Config, field: &str) -> Option<&'a str> {
+    match field {
+        "integrations.tmdbToken" => config.tmdb_token.as_deref(),
+        "integrations.tvdbKey" => config.tvdb_key.as_deref(),
+        "integrations.tmdb.token" if config.integration("tmdb").is_none() => {
+            config.tmdb_token.as_deref()
+        }
+        "integrations.tvdb.key" if config.integration("tvdb").is_none() => {
+            config.tvdb_key.as_deref()
+        }
+        _ => {
+            let (id, key) = field.strip_prefix("integrations.")?.split_once('.')?;
+            let service = config.integration(id)?;
+            if !matches!(key, "apiKey" | "token")
+                || key != panels::secret_key(service.kind)
+                || service.source == "saved"
+                || service.secret_var.starts_with("SINGULARR_")
+                || service.secret_var == "DATABASE_URL"
+            {
+                return None;
+            }
+            service.secret.as_deref()
+        }
+    }
+}
+
+/// Read one configured service API key or token on an explicit owner request.
+/// The request is a single settings field key. Normal settings and service reads stay redacted.
+#[utoipa::path(post, path = "/api/v1/settings/credential", tag = "settings",
+    request_body(content = String, content_type = "application/json"),
+    responses((status = 200, body = String, content_type = "application/json"),
+              (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc)))]
+async fn credential(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    headers: axum::http::HeaderMap,
+    Json(field): Json<String>,
+) -> AppResult<Response> {
+    credential_response(&state.config, &caller, &headers, &field)
+}
+
+fn credential_response(
+    config: &crate::core::config::Config,
+    caller: &Caller,
+    headers: &axum::http::HeaderMap,
+    field: &str,
+) -> AppResult<Response> {
+    caller.owner_only("Reading a service credential")?;
+    if !headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site == "same-origin")
+    {
+        return Err(AppError::Forbidden(
+            "Open the workspace to view a service key.".into(),
+        ));
+    }
+    let value = service_credential(config, field)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::not_found("Service credential unavailable."))?;
+    Ok((
+        [
+            ("cache-control", "private, no-store"),
+            ("x-content-type-options", "nosniff"),
+            ("cross-origin-resource-policy", "same-origin"),
+        ],
+        Json(value),
+    )
+        .into_response())
+}
+
 /// The configuration routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/settings/credential", post(credential))
         .merge(administration::router())
         .merge(integrations::router())
         .route(
@@ -1389,6 +1462,7 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(paths(
+    credential,
     libraries,
     super::defined_libraries::create_library,
     super::defined_libraries::read_defined_library,
@@ -1412,6 +1486,81 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_service_credential_requires_the_owner_and_a_same_origin_request() {
+        use super::{Caller, credential_response, service_credential};
+        use crate::core::config::Config;
+        use crate::core::model::{Area, Grant};
+        use axum::http::HeaderMap;
+        use std::collections::BTreeMap;
+
+        let env = BTreeMap::from([
+            ("DATABASE_URL", "postgres://user:example@localhost/test"),
+            ("SINGULARR_OWNER_EMAILS", "owner@example.org"),
+            ("SINGULARR_TMDB_TOKEN", "sample-movies"),
+            ("SINGULARR_TVDB_KEY", "sample-episodes"),
+            ("RADARR_URL", "http://radarr:7878"),
+            ("RADARR_API_KEY", "sample-manager"),
+            ("SINGULARR_METRICS_TOKEN", "private-example"),
+        ]);
+        let config = Config::from(&env).unwrap();
+        let owner = Caller::Owner {
+            email: "owner@example.org".into(),
+        };
+        let key = Caller::Key {
+            id: 1,
+            name: "test".into(),
+            grants: vec![Grant::whole(Area::All)],
+        };
+        let mut headers = HeaderMap::new();
+        let field = "integrations.tmdbToken";
+        assert!(credential_response(&config, &owner, &headers, field).is_err());
+        headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(credential_response(&config, &owner, &headers, field).is_err());
+        headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert!(credential_response(&config, &key, &headers, field).is_err());
+        for bad in [
+            "SINGULARR_TMDB_TOKEN",
+            "people.metricsToken",
+            "system.connectionKey",
+            "DATABASE_URL",
+            "integrations.radarr.token",
+            "integrations.absent.apiKey",
+            "integrations.radarr.apiKey.extra",
+        ] {
+            assert!(service_credential(&config, bad).is_none());
+        }
+        for (field, expected) in [
+            (field, "sample-movies"),
+            ("integrations.tmdb.token", "sample-movies"),
+            ("integrations.tvdbKey", "sample-episodes"),
+            ("integrations.tvdb.key", "sample-episodes"),
+            ("integrations.radarr.apiKey", "sample-manager"),
+        ] {
+            let response = credential_response(&config, &owner, &headers, field).unwrap();
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+            let body = axum::body::to_bytes(response.into_body(), 512)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<String>(&body).unwrap(), expected);
+        }
+
+        // The inventory gives a configured connection precedence over a provider alias.
+        let mut config = config;
+        let mut custom = config.integration("radarr").unwrap().clone();
+        custom.id = "tmdb".into();
+        custom.kind = crate::core::config::IntegrationType::Plex;
+        config.integrations.push(custom);
+        let read = |c: &Config| service_credential(c, "integrations.tmdb.token").map(str::to_owned);
+        assert_eq!(read(&config).as_deref(), Some("sample-manager"));
+        assert_eq!(service_credential(&config, field), Some("sample-movies"));
+        let custom = config.integrations.last_mut().unwrap();
+        custom.secret_var = "SINGULARR_METRICS_TOKEN".into();
+        assert!(read(&config).is_none());
+        config.integrations.last_mut().unwrap().id = "tvdb".into();
+        assert!(service_credential(&config, "integrations.tvdb.key").is_none());
+    }
+
     /// The Test of an integration asks the main kind of its type, as its manifest states it: a
     /// new type needs no other edit. A type that is listed and not read is not asked.
     #[test]

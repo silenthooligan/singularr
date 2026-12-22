@@ -57,6 +57,9 @@
   .st-ro .mq-tag { block-size: 22px; }
   .st-set { display: inline-flex; align-items: center; gap: 6px; }
   .st-set .mq-icon { color: var(--text-3); }
+  .st-credential { display: flex; width: 100%; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .st-credential code { flex: 1 1 110px; min-width: 0; user-select: all; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .st-credential[aria-busy] { cursor: progress; opacity: .72; }
 
   /* Controls. */
   .st-num { display: inline-flex; align-items: center; gap: 10px; }

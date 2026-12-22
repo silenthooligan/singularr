@@ -501,6 +501,10 @@
           const lineOf = x => (!x.builtIn && x.line ? html`<p class="st-role-line">${MQ.stack.status(x)}<span>${x.line}</span></p>` : '');
           section.innerHTML = String(html`<div class="mq-section-head"><h2 tabindex="-1">${r?.label || 'Overview'}</h2>${r?.required ? html`<span class="mq-badge mq-badge--line">Required</span>` : ''}</div>
             <p class="mq-section-note">${r ? r.note : `Management path: ${path === 'native' ? 'Singularr Native' : 'Connected stack'}`}</p>${r ? lineOf(r) : ''}<div data-result aria-live="polite"></div>
+            ${desktop && id === 'processing' ? html`<div class="mq-row">
+              ${MQ.permits('processing') ? html`<a class="mq-btn" href="${MQ.to('processing')}">Open Processing</a>` : ''}
+              ${integrationGroups().some(g => g.id === 'processing') ? html`<a class="mq-btn" href="${configHref('processing')}">Processing settings</a>` : ''}
+            </div>` : ''}
             ${r?.builtIn ? selfBlock(r) : ''}<div data-role-table></div>${r ? addBlock(r) : ''}`);
           const host = $('[data-role-table]', section);
           if (!r) {

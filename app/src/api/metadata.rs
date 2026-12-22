@@ -37,13 +37,13 @@ use crate::metadata::record::{
 };
 use crate::metadata::records::{ListKey, RECORD_TTL, collection_path, collection_record, title_id};
 use crate::metadata::store as metadata_store;
+use crate::policy::ActivePolicy;
 use crate::requests::store as requests_store;
 use axum::extract::State;
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::Value;
-use singularr_core::Policy;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use utoipa::OpenApi;
@@ -429,10 +429,24 @@ pub(super) fn copy_lines(c: &CopyView) -> Option<i32> {
     c.held.resolution.and_then(|r| lines(r.label()))
 }
 
+// Assessor::stamp starts with the policy hash. A profile edit can keep the lane ID
+// while changing both its points and cutoffs before background reassessment finishes.
+fn assessed_lane<'a>(
+    policy: &'a ActivePolicy,
+    stamp: &str,
+    id: &str,
+) -> Option<&'a singularr_core::Lane> {
+    let (hash, _) = stamp.split_once(':')?;
+    if hash != policy.hash.get(..16)? {
+        return None;
+    }
+    policy.policy.lane(id)
+}
+
 /// One file in the shape of the title record's `library.editions[].files[]`.
 fn library_file(
     c: &CopyView,
-    policy: &Policy,
+    policy: &ActivePolicy,
     detail: &TitleDetail,
     libs: &Libraries,
     server: Option<&TitleServerRow>,
@@ -461,6 +475,11 @@ fn library_file(
         .find(|e| e.engine == c.engine && e.library == c.library)
         .or_else(|| detail.engines.iter().find(|e| e.library == c.library));
     let (_, library) = libs.place(&c.library, engine.and_then(|e| e.path.as_deref()), server);
+    let lane = c
+        .verdict
+        .as_ref()
+        .and_then(|v| assessed_lane(policy, &c.assessed_with, &v.lane));
+    let verdict = c.verdict.as_ref().filter(|_| lane.is_some());
     LibraryFile {
         copy_id: Some(c.id),
         manager: Some(c.engine.clone()),
@@ -503,16 +522,18 @@ fn library_file(
         file_name: file_name(&c.relative_path),
         scene_name: c.scene_name.clone(),
         added: c.date_added,
-        score: c.verdict.as_ref().map(|v| v.verdict.score),
+        score: verdict.map(|v| v.verdict.score),
+        score_pending: c.verdict.is_some() && verdict.is_none(),
+        scoring_profile_id: lane.map(|l| l.id.clone()),
+        scoring_profile: lane.map(|l| l.label.clone()),
+        min_score: lane.map(|l| l.min_score),
+        cutoff_score: lane.map(|l| l.cutoff_score).filter(|s| *s != i32::MAX),
+        cutoff_quality: lane.and_then(|l| l.cutoff_quality.clone()),
+        upgrade_step: lane.map(|l| l.upgrade_step),
         formats: c.arr.custom_formats.clone(),
-        cutoff_met: c.verdict.as_ref().is_some_and(|v| {
-            policy
-                .lane(&v.lane)
-                .is_some_and(|l| v.verdict.score >= l.cutoff_score)
-        }),
-        trace: c
-            .verdict
-            .as_ref()
+        cutoff_met: verdict
+            .is_some_and(|v| lane.is_some_and(|l| v.verdict.score >= l.cutoff_score)),
+        trace: verdict
             .map(|v| {
                 v.verdict
                     .trace
@@ -595,7 +616,7 @@ fn held_state(detail: &TitleDetail, card_state: Option<&str>) -> String {
 fn library_facts(
     detail: &TitleDetail,
     state: &str,
-    policy: &Policy,
+    policy: &ActivePolicy,
     libs: &Libraries,
     server: &[TitleServerRow],
     engines: &crate::engines::service::EngineSet,
@@ -671,6 +692,13 @@ fn library_facts(
                                 scene_name: None,
                                 added: None,
                                 score: None,
+                                score_pending: false,
+                                scoring_profile_id: None,
+                                scoring_profile: None,
+                                min_score: None,
+                                cutoff_score: None,
+                                cutoff_quality: None,
+                                upgrade_step: None,
                                 formats: Vec::new(),
                                 cutoff_met: false,
                                 trace: Vec::new(),
@@ -1064,7 +1092,7 @@ async fn title_record(
         let mut library = library_facts(
             &detail,
             &word,
-            &state.policy.current().policy,
+            &state.policy.current(),
             &libs,
             &server,
             &state.engines,
@@ -1224,9 +1252,10 @@ async fn season_record(
             }
         }
         let marks = FileMarks::of(&state, id).await?;
+        let policy = state.policy.current();
         for ep in s.episodes.iter_mut() {
             if let Some(c) = by_episode.get(&ep.number) {
-                let file = library_file(c, &state.policy.current().policy, &detail, &libs, None);
+                let file = library_file(c, &policy, &detail, &libs, None);
                 let processing = marks.of_file(&file.file_name);
                 // A file can arrive before the air day ends. Keep the server's
                 // search decision alongside the file and count it as held below.
@@ -1245,6 +1274,15 @@ async fn season_record(
                     size: file.size,
                     group: file.group,
                     score: file.score,
+                    score_pending: file.score_pending,
+                    profile: file.profile,
+                    scoring_profile_id: file.scoring_profile_id,
+                    scoring_profile: file.scoring_profile,
+                    min_score: file.min_score,
+                    cutoff_score: file.cutoff_score,
+                    cutoff_quality: file.cutoff_quality,
+                    upgrade_step: file.upgrade_step,
+                    trace: file.trace,
                     added: file.added,
                     file_name: file.file_name,
                     file_path: file.file_path,
@@ -1692,6 +1730,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_stored_verdict_needs_the_same_policy_even_when_the_lane_id_is_unchanged() {
+        let mut policy = ActivePolicy::builtin();
+        let stamp = format!("{}:editions:build", &policy.hash[..16]);
+        let id = "movies-hd";
+        assert!(assessed_lane(&policy, &stamp, id).is_some());
+        policy.hash = "changed-profile-hash".into();
+        assert!(assessed_lane(&policy, &stamp, id).is_none());
+        assert!(assessed_lane(&policy, "", id).is_none());
     }
 
     #[test]

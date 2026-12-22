@@ -698,8 +698,29 @@
   const fileSize = bytes => fmt.size(bytes).replace(/([KMGT])B$/, '$1iB');
   const qualityName = f => [resolutionWord(f), f.source].filter(Boolean).join(' ') || fmt.quality(f.quality);
   const soundLanguages = f => fmt.langs(f.media?.languages?.length ? f.media.languages : f.audioLangs, 99);
-  const points = score => score == null ? '' : `${score > 0 ? '+' : ''}${fmt.num(score)} points`;
-  const qualityTarget = f => f.cutoffMet == null || f.score == null ? '' : f.cutoffMet ? 'Target met' : 'Can be upgraded';
+  const signed = n => (n > 0 ? '+' : '') + fmt.num(n);
+  const scoreStatus = f => {
+    if (f.score == null) return '';
+    if (f.cutoffScore == null) return f.scoringProfileId ? 'No score cutoff' : 'Cutoff unknown';
+    return f.score >= f.cutoffScore ? 'Score cutoff met' : `${fmt.num(f.cutoffScore - f.score)} to cutoff`;
+  };
+  function scoreDetails(f) {
+    if (f.scorePending) return html`<h4>Score pending</h4><p>The rules changed. Check back after Singularr scores this file again.</p>`;
+    if (f.score == null) return html`<h4>Unscored</h4><p>No Singularr score is available for this file.</p>`;
+    const met = f.cutoffScore != null && f.score >= f.cutoffScore;
+    const target = Math.min(2147483647, f.score + f.upgradeStep);
+    const profile = f.scoringProfile || f.scoringProfileId;
+    return html`<h4>Singularr file score <span class="mq-file-score">${signed(f.score)}</span></h4>
+      ${MQ.kv([['Scoring profile', profile], ['Minimum score', f.minScore == null ? '' : fmt.num(f.minScore)],
+        ['Score cutoff', f.cutoffScore == null ? scoreStatus(f) : `${fmt.num(f.cutoffScore)} · ${scoreStatus(f)}`],
+        ['Quality cutoff', f.cutoffQuality],
+        ['Same quality rank', met ? 'Score cutoff met. No further score upgrades.' : f.upgradeStep == null ? 'Upgrade step unavailable'
+          : `Gain at least ${MQ.plural(f.upgradeStep, 'point')} (${signed(f.score)} to ${signed(target)}).`]])}
+      <p class="mq-section-note">A candidate must pass the profile’s minimum and other rules. A higher quality rank can still win until both cutoffs are met.</p>
+      <a class="mq-link" href="${MQ.to('rules', null, {tab:'scoring', scoring:f.scoringProfileId || null, held:f.score})}">How scoring works</a>
+      ${f.trace?.length ? html`<h4>Score breakdown</h4>${MQ.trace(f.trace, f.score)}` : ''}
+    `;
+  }
   const twoLines = (main, sub) => html`<span class="mq-copy-value"><b>${main || '—'}</b>${sub ? html`<small>${sub}</small>` : ''}</span>`;
 
   // Let adjacent release tags wrap intact. The text stays identical when selected or copied.
@@ -709,13 +730,12 @@
     const info = (title, facts) => facts.some(([, value]) => value != null && value !== '')
       ? html`<h4>${title}</h4>${MQ.kv(facts)}` : '';
     return html`<div class="mq-copy-details">
+      ${scoreDetails(f)}
       ${info('Playback', [['Quality', qualityName(f)], ['Video', video(f)], ['Audio', audio(f)],
         ['Audio languages', soundLanguages(f)], ['Subtitle tracks', fmt.langs(f.subs, 99)],
         ['Size', fileSize(f.size)], ['Runtime', typeof f.runtime === 'number' ? fmt.dur(f.runtime) : f.runtime],
         ['Frame rate', f.fps ? `${f.fps} fps` : ''], ['Average bitrate', megabits(f) ? `${megabits(f).toFixed(1)} Mbps` : '']])}
-      ${info('Quality profile', [['Profile', f.profile], ['Quality target', qualityTarget(f)],
-        ['File score', points(f.score)], ['Matched formats', f.formats?.length ? f.formats.join(', ') : '']])}
-      ${f.trace?.length ? html`<h4>Score breakdown</h4>${MQ.trace(f.trace, f.score)}` : ''}
+      ${info('Manager', [['Manager profile', f.profile], ['Manager formats', f.formats?.length ? f.formats.join(', ') : '']])}
       ${info('File information', [['File name', f.fileName ? html`<span class="mq-copy-location"><code>${f.fileName}</code>${copyBtn(f.fileName, 'File name', 'Copy file name')}</span>` : ''],
         ['File path', f.filePath ? html`<span class="mq-copy-location"><code>${f.filePath}</code>${copyBtn(f.filePath, 'Path', 'Copy file path')}</span>` : ''],
         ['Library', f.library], ['Release group', f.group], ['Release name', f.sceneName], ['Added', fmt.datetime(f.added)]])}
@@ -888,7 +908,7 @@
         key, label, value, sort: copies.length > 1, ...opts,
         render: f => html`${key !== 'filename' ? html`<span class="mq-mobile-label">${label}</span>` : ''}${render(f)}`,
       });
-      const sortOptions = [['', 'Library order'], ['filename:asc', 'File name A–Z'], ['picture:desc', 'Highest resolution'], ['size:desc', 'Largest file'], ['target:desc', 'Highest score']];
+      const sortOptions = [['', 'Library order'], ['filename:asc', 'File name A to Z'], ['picture:desc', 'Highest resolution'], ['size:desc', 'Largest file'], ['target:desc', 'Highest score'], ['target:asc', 'Lowest score'], ['filename:desc', 'File name Z to A'], ['picture:asc', 'Lowest resolution'], ['size:asc', 'Smallest file'], ['audio:asc', 'Audio A to Z'], ['audio:desc', 'Audio Z to A'], ['formats:asc', 'Formats A to Z'], ['formats:desc', 'Formats Z to A']];
       if (copies.length > 1) {
         table.innerHTML = String(html`<label class="mq-copy-sort">Sort files <select>${sortOptions.map(([key, label]) => html`<option value="${key}">${label}</option>`)}</select></label>`);
         $('select', table).onchange = e => MQ.hash.set({ 'title-copies.sort': e.target.value || null });
@@ -919,15 +939,15 @@
           else details(tr);
         },
         columns: [
-          column('filename', 'File name', f => html`<code class="mq-copy-filename">${f.fileName ? filenameText(f.fileName) : 'Filename unavailable'}</code>
+          column('filename', 'File name', f => html`<span class="mq-copy-name"><code class="mq-copy-filename" title="${f.fileName || ''}">${f.fileName ? filenameText(f.fileName) : 'Filename unavailable'}</code>${f.fileName ? copyBtn(f.fileName, 'File name', 'Copy file name') : ''}</span>
             ${copies.length > 1 || !f.fileName || (f.edition && f.editionKey !== 'theatrical') ? html`<small class="mq-copy-context">${[f.edition, f.isDefault && severalEditions ? 'Default' : '', uniqueLibraries ? f.library : '', f.group].filter(Boolean).join(' · ')}</small>` : ''}`,
             f => f.fileName, { m: 'main', always: true }),
           column('picture', 'Video', f => twoLines(qualityName(f), video(f)), f => f.resolution || 0, { cls: 'mq-copy-video' }),
           column('audio', 'Audio', f => twoLines(audio(f), soundLanguages(f)), f => audio(f), { cls: 'mq-copy-audio' }),
           column('size', 'Size', f => fileSize(f.size) || '—', f => f.size, { type: 'size', cls: 'mq-copy-size' }),
-          column('formats', 'Formats', f => f.formats?.length ? html`<span class="mq-copy-formats">${f.formats.map(name => html`<span>${name}</span>`)}</span>` : '—',
+          column('formats', 'Manager formats', f => f.formats?.length ? html`<span class="mq-copy-formats">${f.formats.map(name => html`<span>${name}</span>`)}</span>` : 'None',
             f => f.formats?.join(', ') || '', { cls: 'mq-formats-col' }),
-          column('target', 'Quality target', f => twoLines(qualityTarget(f) || (f.score == null ? 'Unscored' : 'Unknown'), points(f.score)), f => f.score, { cls: 'mq-target-col' }),
+          column('target', 'File score', f => html`<span class="mq-copy-value">${f.scorePending ? 'Score pending' : f.score == null ? 'Unscored' : html`<b class="mq-file-score">${signed(f.score)}</b><small>${scoreStatus(f)}</small>`}</span>`, f => f.score, { cls: 'mq-target-col' }),
           { key: 'actions', label: '', sort: false, always: true, cls: 'mq-detail-col', render: f => html`<button type="button" class="mq-file-details-btn" data-file-open aria-label="File details for ${f.fileName || f.edition}">Details${icon('right')}</button>` },
         ],
       });
@@ -1035,7 +1055,7 @@
         <td class="c-check"><input type="checkbox" class="mq-check" data-ep aria-label="Select episode ${e.number}"${raw(on ? ' checked' : '')}></td>
         <td class="m-main"><span class="mq-ep"><span><b><button type="button" data-episode-open><span class="mq-episode-number">${fmt.ep(s.number, e.number)}</span> ${e.title || `Episode ${e.number}`}</button></b>
           <small>${[fmt.date(e.airDate, true), e.runtime ? `${e.runtime} min` : ''].filter(Boolean).join(' · ')}</small>
-          ${e.file?.fileName ? html`<small class="mono mq-ep-file">${filenameText(e.file.fileName)}</small>` : ''}</span></span></td>
+          ${e.file?.fileName ? html`<small class="mono mq-ep-file" title="${e.file.fileName}">${filenameText(e.file.fileName)}</small>` : ''}</span></span></td>
         <td class="m-side">${me ? monCell(s, me, { season: s.number, episode: e.number }, `${fmt.ep(s.number, e.number)} monitored`) : st ? MQ.stateDot(st) : ''}${procMark(t, s.number, e.number)}</td>
         <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
         <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>

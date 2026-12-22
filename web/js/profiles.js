@@ -19,6 +19,98 @@
   const off = (label, tip, o = {}) => html`<button type="button" class="mq-btn${o.primary ? ' mq-btn--primary' : ''}${o.sm ? ' mq-btn--sm' : ''}" aria-disabled="true" data-tip="${tip}">${o.icon ? icon(o.icon, 'mq-icon--sm') : ''}${label}</button>`;
   const needs = ctx => (!MQ.live ? 'Not available' : ctx.source?.settingEnv && ctx.source?.kind === 'file' ? `Fixed by ${ctx.source.settingEnv}` : 'Needs import');
 
+  /* A score-only example. The server's release preview also checks eligibility,
+     quality, evidence and the held file before giving an upgrade decision. */
+  const sample = {
+    name: 'Worked example', compiled: { minScore: 0, upgradeStep: 25, cutoff: 200, cutoffQuality: 'Bluray-1080p',
+      ladder: [['Bluray-1080p'], ['WEBDL-1080p', 'WEBRip-1080p']],
+      points: [{ label: 'Preferred release group', points: 100 }, { label: 'Surround audio', points: 15 }] },
+  };
+  function scoring(view, ctx) {
+    const all = ctx.profiles.profiles || [];
+    const requested = MQ.hash.get('scoring');
+    const linked = all.find(p => p.id === requested);
+    view.innerHTML = String(html`<div class="rl-guide">
+      <div class="rl-toolbar"><label for="score-profile">Quality profile</label>
+        <select class="mq-select" id="score-profile"><option value="">Worked example</option>
+          ${all.map(p => html`<option value="${p.id}">${p.name} · ${KIND[p.target?.kind] || 'Movies'}</option>`)}</select>
+        <span data-open-profile></span></div>
+      ${requested && !linked ? html`<p class="mq-section-note">This file’s profile is unavailable here. Choose a profile to explore or use the example.</p>` : ''}
+      <div data-score-body></div>
+      <section class="rl-map">
+        <div><h3><a class="mq-link" href="#tab=profiles">Quality profiles</a></h3><p>Set accepted qualities and their order. Prefer adds points, Avoid subtracts them and Block can rule out a release. Allow is neutral.</p></div>
+        <div><h3><a class="mq-link" href="#tab=guides&amp;kind=custom_format">Custom formats</a></h3><p>A rule matches a feature like surround audio. Add guide formats to a profile or reuse them in Advanced rules. The profile assigns their points.</p></div>
+        <div><h3><a class="mq-link" href="#tab=lists">Lists</a></h3><p>Group release teams or streaming services once. Rank a list in each profile to give matches weight. Editing members affects every profile using it.</p></div>
+      </section>
+      <p class="mq-section-note">In Connected, Radarr and Sonarr report their own format labels. A profile mapping selects Singularr’s local rules by name. Change manager cutoffs in that app under Settings → Profiles. In Native, Singularr uses its own rules for release decisions.</p>
+    </div>`);
+    const picker = $('#score-profile', view);
+    picker.value = linked?.id || '';
+    const body = $('[data-score-body]', view);
+    const action = $('[data-open-profile]', view);
+    let version = 0;
+    const show = async () => {
+      const read = ++version;
+      const id = picker.value;
+      action.innerHTML = id ? String(html`<a class="mq-btn" href="${MQ.to('rules', null, {profile:id})}">Compare releases ${icon('right', 'mq-icon--sm')}</a>`) : '';
+      body.textContent = 'Loading profile…';
+      const p = !id ? sample : MQ.live ? await MQ.api('/profiles/' + encodeURIComponent(id)) : all.find(x => x.id === id);
+      if (read !== version) return;
+      const c = p?.compiled;
+      if (!c || (id && p.id !== id)) { body.textContent = 'Scoring settings unavailable. Choose the worked example to try the calculation.'; return; }
+      const held = MQ.hash.get('held');
+      const fromFile = id && id === requested && held != null && /^-?\d+$/.test(held) && Number(held) >= -2147483648 && Number(held) <= 2147483647;
+      const current = fromFile ? Number(held) : 115;
+      const target = score => Math.min(2147483647, score + c.upgradeStep);
+      const points = c.points || [];
+      const row = x => html`<li><span>${x.label}</span><b class="num">${x.points > 0 ? '+' : ''}${fmt.num(x.points)}</b></li>`;
+      body.innerHTML = String(html`<section class="mq-panel rl-math">
+        <div><h2>Would the score improve enough?</h2>
+          <p>${fromFile ? 'Starting with your file’s score.' : 'Try example scores.'} Assume both releases have the same quality rank and pass the other rules.</p>
+          <div class="rl-try">
+            <label>Current file<input class="mq-input" data-score-held type="number" min="-2147483648" max="2147483647" required value="${current}"></label>
+            <label>Candidate<input class="mq-input" data-score-new type="number" min="-2147483648" max="2147483647" required value="${Math.max(c.minScore, target(current))}"></label>
+            <output aria-live="polite"></output>
+          </div>
+          <dl class="rl-thresholds">
+            <div><dt>Minimum score</dt><dd>${fmt.num(c.minScore)}</dd><dd>Lowest eligible score</dd></div>
+            <div><dt>Upgrade step</dt><dd>${fmt.num(c.upgradeStep)}</dd><dd>Gain needed at the same rank</dd></div>
+            <div><dt>Score cutoff</dt><dd>${c.cutoff == null ? 'None' : fmt.num(c.cutoff)}</dd><dd>Stops same-rank upgrades</dd></div>
+          </dl>
+        </div>
+        <aside><h3>Quality comes first</h3>
+          <ol>${(c.ladder || []).map(step => html`<li>${step.join(' / ')}</li>`)}</ol>
+          <p>Higher ranks win over more points. A lower rank loses. ${c.cutoffQuality && c.cutoff != null ? `Further quality upgrades stop at ${c.cutoffQuality} or better with a score of at least ${fmt.num(c.cutoff)}.` : 'Reaching a score cutoff alone still allows a higher rank.'}</p>
+        </aside></section>
+        <section class="mq-panel rl-weights"><h3>${id ? 'Points for matching rules' : 'How the example gets +115'}</h3>
+          <p>${id ? 'Only rules that match contribute. Open Compare releases and paste two release names to see which rules actually score.' : 'Both rules match this example file. Add their points together to get its current score.'}</p>
+          <ul>${points.slice(0,6).map(row)}</ul>
+          ${points.length > 6 ? html`<details><summary>Show ${fmt.num(points.length-6)} more rules</summary><ul>${points.slice(6).map(row)}</ul></details>` : ''}
+          ${!points.length ? 'No weighted rules in this profile.' : ''}
+        </section>`);
+      const a = $('[data-score-held]', body);
+      const b = $('[data-score-new]', body);
+      const out = $('output', body);
+      const calculate = () => {
+        if (!a.validity.valid || !b.validity.valid) { out.textContent = 'Enter two whole numbers.'; return; }
+        const file = a.valueAsNumber;
+        const candidate = b.valueAsNumber;
+        const next = target(file);
+        const gain = candidate - file;
+        const stop = c.cutoff != null && file >= c.cutoff;
+        const result = stop ? 'File meets the score cutoff' : candidate < c.minScore ? 'Below the minimum' :
+          candidate < next ? 'Below the upgrade step' : 'Passes the score check';
+        const reason = stop ? 'The same rank cannot upgrade.' :
+          `Needs ${fmt.num(Math.max(c.minScore, next))}. ${gain < 0 ? 'Loss' : 'Gain'} of ${MQ.plural(Math.abs(gain), 'point')}.`;
+        out.innerHTML = String(html`<b>${result}</b><span>${reason}</span>`);
+      };
+      a.oninput = b.oninput = calculate;
+      calculate();
+    };
+    picker.onchange = show;
+    show();
+  }
+
   /* ============================================================ the cards */
   function cards(view, ctx) {
     const all = ctx.profiles.profiles || [];
@@ -30,7 +122,7 @@
       const ps = all.filter(p => (p.target?.kind || 'movie') === kind);
       return ps.length ? html`<section class="rl-block"><h2 class="rl-block-title">${KIND[kind]}</h2><div class="rl-cards">${ps.map(card)}</div></section>` : '';
     };
-    view.innerHTML = String(html`<div class="rl-toolbar"><span class="mq-spacer"></span>${ctx.editable ? html`<a class="mq-btn" href="#tab=guides&amp;kind=quality_profile">Add from TRaSH Guides</a>` : ''}${ctx.editable
+    view.innerHTML = String(html`<div class="rl-toolbar">${matchMedia('(min-width: 901px)').matches ? html`<a class="mq-btn" href="#tab=scoring">Try a score comparison ${icon('right', 'mq-icon--sm')}</a>` : ''}<span class="mq-spacer"></span>${ctx.editable ? html`<a class="mq-btn" href="#tab=guides&amp;kind=quality_profile">Add from TRaSH Guides</a>` : ''}${ctx.editable
       ? html`<button type="button" class="mq-btn mq-btn--primary" data-new>${icon('plus', 'mq-icon--sm')}New profile</button>`
       : off('New profile', needs(ctx), { icon: 'plus', primary: true })}</div>
       ${(MQ.workspace?.integrations || []).some(i => ['radarr', 'sonarr'].includes(i.type) && i.configured !== false) ? html`<p class="mq-section-note" data-profile-owner>Saved in Singularr for release scoring. A manager profile mapping matches by name. Edit the original quality and cutoff in the manager under Settings → Profiles. <a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations' })}">Check manager access</a></p>` : ''}
@@ -413,7 +505,7 @@
         <span class="rl-ranked-n num">${x.accepted ? i + 1 : ''}</span>
         <div class="rl-ranked-main"><span class="muted">${x.from === 'given' ? `Pasted release ${x.input}` : r.data.sample ? 'Sample file' : 'Current file'}</span>
           <span class="rl-ranked-name mono">${x.file || x.name}</span>
-          <div class="rl-reasons">${(x.reasons || []).map(y => html`<span class="rl-reason" data-stance="${y.stance}" data-tip="${y.points > 0 ? '+' : ''}${y.points}">${y.text}</span>`)}</div></div>
+          <div class="rl-reasons">${(x.reasons || []).map(y => html`<span class="rl-reason" data-stance="${y.stance}">${y.text} <b>${y.points > 0 ? '+' : ''}${fmt.num(y.points)}</b></span>`)}</div></div>
         <span class="rl-ranked-score num">${x.accepted ? fmt.num(x.score) : html`<span class="rl-why">${x.why || ''}</span>`}</span></li>`)}`);
       if (!(r.data.ranking || []).length) list.innerHTML = String(MQ.empty('No releases', '', 'wand'));
     }
@@ -620,7 +712,7 @@
     preview();
   }
   MQ.profiles = {
-    reviewGuides,
+    reviewGuides, scoring,
     /** Draws the cards, or the editor of the profile the address names (#profile=<id>). */
     async draw(view, ctx) {
       const id = MQ.hash.get('profile');
@@ -629,6 +721,7 @@
       /* The numbers on request: the profile's own record carries what it compiles to. */
       let full = p;
       if (MQ.live) { const one = await MQ.api(`/profiles/${encodeURIComponent(id)}`); if (one) full = one; }
+      if (!view.isConnected || MQ.hash.get('profile') !== id) return;
       open = editor(view, ctx, full);
     },
     /** True while an editor holds changes not saved. */

@@ -92,14 +92,16 @@ def check(browser, base, width):
         "library": {"state": "available", "library": "Cinema", "profile": "Archive", "monitored": True,
                     "manager": "movies", "editions": [{"key": "regular", "label": "Theatrical", "default": True, "files": [
                         {"fileName": "Last.Crossing.2026.1080p.mkv", "size": 5001000000, "resolution": 1080,
-                         "codec": "H.264", "audio": "AAC", "group": "Test", "score": 1800, "cutoffMet": True}]},
+                         "codec": "H.264", "audio": "AAC", "group": "Test", "score": 115, "cutoffMet": True, "cutoffScore": 100, "upgradeStep": 10}]},
                         {"key": "long", "label": "Extended", "files": [
                             {"fileName": "Last.Crossing.Extended.2160p.mkv", "size": 9000000000,
                              "resolution": 2160, "source": "BluRay", "codec": "HEVC", "audio": "AC3",
                              "media": {"video": "HEVC", "audio": "AC3", "channels": "5.1", "languages": ["eng"]},
                              "filePath": "/archive/Extended/Last.Crossing.Extended.2160p.mkv",
                              "subs": ["eng", "eng", "spa"], "group": "Tigole", "formats": ["Special Edition"],
-                             "trace": [{"label": "Edition", "points": 200}], "score": 200, "cutoffMet": False}]}]},
+                             "trace": [{"label": "Edition", "points": 200}], "score": 200, "cutoffMet": False,
+                             "scoringProfile": "Cinema HD", "scoringProfileId": "cinema", "minScore": 50,
+                             "cutoffScore": 500, "upgradeStep": 25, "cutoffQuality": "BluRay-2160p"}]}]},
     }
     companion_reads = []
     pending_companions = []
@@ -170,10 +172,17 @@ def check(browser, base, width):
     check_file_alignment(page.get_by_role("table", name="Movie files"))
     expect(files.first).to_contain_text("Extended")
     expect(files.first).to_contain_text("AC3 5.1")
-    expect(files.first).to_contain_text("Can be upgraded")
+    expect(files.first.locator(".mq-file-score")).to_have_text("+200")
+    expect(files.first).to_contain_text("300 to cutoff")
+    expect(files.last).to_contain_text("Score cutoff met")
+    if width >= 901:
+        for row in files.all():
+            name = row.locator(".mq-copy-filename").bounding_box()
+            for key in ("picture", "audio", "size", "formats"):
+                assert row.locator(f'td[data-k="{key}"]').bounding_box()["y"] > name["y"] + name["height"]
     expect(files.first.locator(".mq-copy-filename")).to_have_text("Last.Crossing.Extended.2160p.mkv")
     expect(files.first.get_by_text("Special Edition", exact=True)).to_be_visible()
-    expect(files.first.get_by_role("button")).to_have_count(1)
+    expect(files.first.get_by_role("button")).to_have_count(2 if width >= 901 else 1)
     expect(page.locator("#sec-library details")).to_have_count(0)
     expect(page.locator(".mq-asset-record")).to_contain_text("$102,369,567.00")
     expect(page.locator(".mq-asset-record")).to_contain_text("Japan")
@@ -181,7 +190,10 @@ def check(browser, base, width):
     files.first.get_by_role("button", name="File details for Last.Crossing.Extended.2160p.mkv").press("Enter")
     drawer = page.get_by_role("dialog")
     expect(drawer).to_contain_text("Last.Crossing.Extended.2160p.mkv")
-    expect(drawer).to_contain_text("Can be upgraded")
+    expect(drawer).to_contain_text("Cinema HD")
+    expect(drawer).to_contain_text("500 · 300 to cutoff")
+    expect(drawer).to_contain_text("Gain at least 25 points (+200 to +225)")
+    expect(drawer.get_by_role("link", name="How scoring works")).to_have_attribute("href", "/rules#tab=scoring&scoring=cinema&held=200")
     expect(drawer).to_contain_text("English, Spanish")
     expect(drawer.get_by_role("button", name="Copy file path")).to_have_attribute("data-copy", "/archive/Extended/Last.Crossing.Extended.2160p.mkv")
     expect(drawer.get_by_role("heading", name="Library details")).to_be_visible()
@@ -213,7 +225,13 @@ def check(browser, base, width):
     check_file_alignment(page.get_by_role("table", name="Movie files"))
     record["library"]["editions"].append(second_edition)
     assert filename.text_content() == long_name
-    assert filename.evaluate("el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1")
+    if width >= 901:
+        expect(filename).to_have_attribute("title", long_name)
+        expect(files.first.get_by_role("button", name="Copy file name")).to_have_attribute("data-copy", long_name)
+        assert filename.evaluate("el => el.scrollHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    else:
+        assert filename.evaluate("el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1")
     if width == 2011:
         assert filename.bounding_box()["width"] > page.locator("[data-copies] table").bounding_box()["width"] * .45
     expect(page.locator(".mq-release-date img[alt=Digital]")).to_be_visible()
@@ -227,6 +245,10 @@ def check(browser, base, width):
     page.reload()
     expect(page.locator("#files")).to_contain_text("Unscored")
     expect(page.locator(".mq-copy-missing")).to_contain_text("Director's cut")
+    record["library"]["editions"][1]["files"][0].update(scorePending=True)
+    page.reload()
+    expect(page.locator("#files")).to_contain_text("Score pending")
+    episode["file"].update(scorePending=False, score=200, fileName=long_name)
     page.goto(f"{base}/title?id=show-42#at=library")
     season_open = page.get_by_role("button", name="Season 1", exact=True)
     if season_open.get_attribute("aria-expanded") == "false":
@@ -239,7 +261,11 @@ def check(browser, base, width):
     row.locator("[data-episode-open]").press("Enter")
     expect(drawer.get_by_role("heading", name="Playback")).to_be_visible()
     expect(drawer).to_contain_text("English, Spanish")
-    expect(drawer.get_by_text("File score", exact=True)).to_have_count(0)
+    expect(drawer).to_contain_text("Gain at least 25 points (+200 to +225)")
+    expect(drawer.locator(".mq-trace")).to_contain_text("Edition")
+    expect(drawer.get_by_role("link", name="How scoring works")).to_have_attribute("href", "/rules#tab=scoring&scoring=cinema&held=200")
+    if width >= 901:
+        assert row.locator(".mq-ep-file").evaluate("el => el.scrollHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1")
     page.keyboard.press("Escape")
     expect(drawer).to_have_count(0)
     page.locator('tr[data-e="2"] [data-episode-open]').click()

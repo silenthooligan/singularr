@@ -341,12 +341,15 @@
       /* ============================================================ tabs */
       const DRAW = {
         profiles: () => MQ.profiles.draw(view, ctx),
+        scoring: () => MQ.profiles.scoring(view, ctx),
         lists: () => MQ.lists.draw(view, ctx),
         naming: () => MQ.naming.draw(view, ctx),
         guides: () => MQ.guides.draw(view, ctx),
         more: drawMore,
       };
+      let shownProfile = null;
       const show = tab => {
+        if (tab === 'profiles') shownProfile = MQ.hash.get('profile') || null;
         MQ.drawer.current?.close();
         /* Each draw of a tab gets a view of its own and wires it itself. The view of the draw before leaves the
            page with everything on it: an answer that comes late is written to a view nobody sees. */
@@ -358,16 +361,16 @@
       };
       const tabs = MQ.tabs.mount($('#tabs', root), [
         { id: 'profiles', label: 'Quality profiles', count: (ctx.profiles.profiles || []).length },
+        ...(matchMedia('(min-width: 901px)').matches ? [{ id: 'scoring', label: 'How scoring works' }] : []),
         { id: 'lists', label: 'Lists', count: (ctx.lists.lists || []).length },
         { id: 'naming', label: 'Naming' },
         { id: 'guides', label: 'Guides' },
         { id: 'more', label: 'More' },
       ], show);
       /* Opening or closing a profile is a change of the address within the tab. */
-      let shownProfile = MQ.hash.get('profile') || null;
       addEventListener('mq:hash', () => {
         const p = MQ.hash.get('profile') || null;
-        if (p !== shownProfile && tabs.current() === 'profiles') { shownProfile = p; show('profiles'); }
+        if (p !== shownProfile && tabs.current() === 'profiles') show('profiles');
       });
       addEventListener('beforeunload', e => { if (MQ.profiles.dirty()) { e.preventDefault(); e.returnValue = ''; } });
     },

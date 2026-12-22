@@ -70,7 +70,7 @@ pub struct FieldView {
     /// `list`, `timezone`, `language` or `rows` (a list of objects, one value per column).
     #[serde(rename = "type")]
     pub kind: String,
-    /// The value in force. Left out for a secret, which never leaves the server.
+    /// The value in force. Secret fields only report whether a value is set.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub value: Option<Value>,

@@ -369,6 +369,9 @@ pub struct FolderScanStatus {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct CopyView {
     pub id: i64,
+    /// Internal assessment stamp for joining a stored verdict to its policy.
+    #[serde(skip)]
+    pub assessed_with: String,
     pub title_id: i64,
     pub title: String,
     /// `movie` or `show`.

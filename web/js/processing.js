@@ -66,9 +66,10 @@
   /* The last summary read, for words that need a service's name without waiting. */
   let known = {};
   /** The processing summary: services, workers, counts, flows, open and recent runs. null when the installation has no processing service (or its server does not read one yet). */
-  const summary = () => (cached ||= (MQ.live
-    ? MQ.api('/processing').then(j => (j && Array.isArray(j.services) && j.services.length ? j : null))
-    : MQ.maybe('processing.json')).then(j => { known = j || {}; return j; }).catch(() => null));
+  const summary = (includeEmpty = false) => (cached ||= (MQ.live
+    ? MQ.api('/processing').then(j => (Array.isArray(j?.services) ? j : null))
+    : MQ.maybe('processing.json')).then(j => { known = j || {}; return j; }).catch(() => null))
+    .then(j => (includeEmpty || !MQ.live || j?.services.length ? j : null));
   /** Runs, newest first. query: {state, flow, title, limit}. */
   async function runs(query = {}) {
     if (MQ.live) {

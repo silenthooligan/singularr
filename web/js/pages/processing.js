@@ -96,11 +96,24 @@
   MQ.page({
     id: 'processing', title: 'Processing',
     async render(root, ws) {
-      const summary = (await P().summary()) || { services: [], flows: [], open: [], recent: [], counts: {} };
+      const result = await P().summary(true);
+      const summary = result || { services: [], flows: [], open: [], recent: [], counts: {} };
       const workers = (summary.services || []).filter(s => s.role === 'worker');
+      const desktop = matchMedia('(min-width: 901px)').matches;
+      const setup = desktop && MQ.permits('settings') ? html`<a class="mq-btn" href="${MQ.to('settings', null, { tab:'integrations', role:'processing' })}">${icon('plug', 'mq-icon--sm')}Tdarr setup</a>` : '';
       root.innerHTML = String(html`<div class="mq-wrap">
         <header class="mq-head"><h1>Processing<span class="mq-head-meta">${MQ.join((summary.services || []).map(s => s.name), ', ')}</span></h1>
-          <div class="mq-head-actions"><a class="mq-btn mq-btn--ghost" href="${MQ.to('activity', null, { tab: 'processing' })}">${icon('activity', 'mq-icon--sm')}All runs</a></div></header>
+          <div class="mq-head-actions">${setup}${!MQ.live || summary.services?.length ? html`<a class="mq-btn mq-btn--ghost" href="${MQ.to('activity', null, { tab: 'processing' })}">${icon('activity', 'mq-icon--sm')}All runs</a>` : ''}</div></header>
+        ${desktop && !workers.length ? html`<section class="pr-card pr-start">
+          <header><b>Process files with Tdarr</b><span>${result ? 'No connected worker' : 'Processing status unavailable'}</span></header>
+          <div><p>${setup ? 'Open Tdarr setup to add a connection or check an existing one.' : 'Ask the owner to check the integration.'}</p>
+          <nav aria-label="Processing setup">
+            <a href="#tab=worker"><b>1. Worker</b><small>Check the connection</small></a>
+            <a href="#tab=libraries"><b>2. Libraries</b><small>Match file paths</small></a>
+            <a href="#tab=flows"><b>3. Flows</b><small>Choose what to change</small></a>
+            <a href="#tab=rules"><b>4. Rules</b><small>Automate after import</small></a>
+          </nav></div>
+        </section>` : ''}
         <div id="tabs"></div><div id="view"></div></div>`);
       const view = $('#view', root);
       const workerOf = id => workers.find(w => w.id === id) || workers[0];
@@ -110,6 +123,10 @@
 
       /* ---------------------------------------------------------- runs */
       function runs() {
+        if (desktop && !summary.services?.length && !summary.open?.length && !summary.recent?.length) {
+          view.innerHTML = String(MQ.empty(result ? 'No runs yet' : 'Runs unavailable', result ? 'Runs appear here when a worker processes a file.' : 'Check the connection and reload Processing.', 'refresh'));
+          return;
+        }
         const rows = [...(summary.open || []), ...(summary.recent || [])].map(P().normalize);
         view.innerHTML = String(html`<div class="mq-proc-services">${(summary.services || []).map(s => html`<span>${MQ.stateDot(s.state === 'ok' ? 'available' : s.state === 'warn' ? 'requested' : 'failed', s.name)}<span>${MQ.join([s.version, s.detail], ' · ')}</span></span>`)}</div><div id="pr-queue"></div><div id="runs"></div>`);
         queue($('#pr-queue', view));

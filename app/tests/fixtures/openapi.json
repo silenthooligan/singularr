@@ -14844,6 +14844,55 @@
         }
       }
     },
+    "/api/v1/settings/credential": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Read one configured service API key or token on an explicit owner request.\nThe request is a single settings field key. Normal settings and service reads stay redacted.",
+        "description": "**Grant:** the owner's same-origin browser session only.",
+        "operationId": "credential",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/setup": {
       "get": {
         "tags": [
@@ -24294,6 +24343,19 @@
           "cutoffMet": {
             "type": "boolean"
           },
+          "cutoffQuality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cutoffScore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
           "fileName": {
             "type": "string"
           },
@@ -24332,6 +24394,13 @@
             "$ref": "#/components/schemas/FileMedia",
             "description": "What the file is, one name per fact, as on a movie's file."
           },
+          "minScore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
           "processing": {
             "oneOf": [
               {
@@ -24341,6 +24410,12 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
             ]
           },
           "quality": {
@@ -24364,6 +24439,21 @@
             ],
             "format": "int32"
           },
+          "scorePending": {
+            "type": "boolean"
+          },
+          "scoringProfile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scoringProfileId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "size": {
             "type": "integer",
             "format": "int64"
@@ -24379,6 +24469,19 @@
             "items": {
               "type": "string"
             }
+          },
+          "trace": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TraceLine"
+            }
+          },
+          "upgradeStep": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },
@@ -25051,7 +25154,7 @@
               "object",
               "null"
             ],
-            "description": "The value in force. Left out for a secret, which never leaves the server."
+            "description": "The value in force. Secret fields only report whether a value is set."
           },
           "withheld": {
             "type": "boolean",
@@ -30071,6 +30174,19 @@
           "cutoffMet": {
             "type": "boolean"
           },
+          "cutoffQuality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cutoffScore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
           "fileName": {
             "type": "string"
           },
@@ -30119,6 +30235,13 @@
           "media": {
             "$ref": "#/components/schemas/FileMedia",
             "description": "What the file is, one name per fact."
+          },
+          "minScore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           },
           "processing": {
             "oneOf": [
@@ -30172,6 +30295,22 @@
             ],
             "format": "int32"
           },
+          "scorePending": {
+            "type": "boolean"
+          },
+          "scoringProfile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scoringProfileId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The local profile behind this verdict, separate from the manager profile."
+          },
           "size": {
             "type": "integer",
             "format": "int64"
@@ -30193,6 +30332,13 @@
             "items": {
               "$ref": "#/components/schemas/TraceLine"
             }
+          },
+          "upgradeStep": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },

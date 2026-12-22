@@ -3,7 +3,7 @@
 
    A field is the settings contract's: {key, label, type, value, default, source, env, file, editable,
    restart, scope, help, options, columns, min, max, step, unit, placeholder, pattern}. A secret has
-   `set` instead of a value; its value is never sent to the browser. A `rows` field holds a list of
+   `set` instead of a value. Service keys require a separate owner action. A `rows` field holds a list of
    objects, one value per column ({key, label, type}), `max` rows at most.
 
    Saving: live, PATCH /api/v1/settings {values} (200 {saved, restart}, 422 {errors}). In the demo the
@@ -14,6 +14,73 @@
 (() => {
   'use strict';
   const { html, raw, icon, fmt, $, $$ } = MQ;
+
+  // A single owner action reads one service token. Never put it in the settings model,
+  // form values, attributes or browser storage. Masked copies bypass the DOM.
+  const desktopKeys = matchMedia('(min-width: 901px)');
+  const serviceKey = f => desktopKeys.matches && MQ.live && MQ.face === 'workspace' && MQ.caller?.kind === 'owner'
+    && !MQ.sampled.has('settings.json') && f.set && !f.withheld && f.source !== 'saved'
+    && (/^integrations\.(?:tmdbToken|tvdbKey)$/.test(f.key)
+      || (f.key === 'integrations.tmdb.token' && f.env === 'SINGULARR_TMDB_TOKEN')
+      || (f.key === 'integrations.tvdb.key' && (!f.env || f.env === 'SINGULARR_TVDB_KEY'))
+      || (/^integrations\.[a-z0-9-]+\.(?:apiKey|token)$/.test(f.key) && !/^(SINGULARR_|DATABASE_URL$)/.test(f.env || '')));
+  const mask = '••••••••••••';
+  let conceal;
+  desktopKeys.addEventListener('change', () => conceal?.());
+  function credentialControls(f) {
+    return html`<span class="st-credential">
+      <code data-secret-value>${mask}</code>
+      <button type="button" class="mq-btn mq-btn--sm" data-credential="show" aria-label="Show ${f.label}">Show</button>
+      <button type="button" class="mq-btn mq-btn--sm" data-credential="copy" aria-label="Copy ${f.label}">${icon('copy', 'mq-icon--sm')}Copy</button>
+    </span>`;
+  }
+  async function credentialAction(button, f) {
+    const box = button.closest('.st-credential');
+    const output = $('[data-secret-value]', box);
+    const show = $('[data-credential="show"]', box);
+    const copy = button.dataset.credential === 'copy';
+    if (!serviceKey(f) || !box.getClientRects().length || document.hidden || box.hasAttribute('aria-busy')) return;
+    if (show.getAttribute('aria-pressed') === 'true') {
+      if (!copy) { conceal?.(); return; }
+      await copyCredential(output.textContent);
+      return;
+    }
+    conceal?.();
+    const request = new AbortController();
+    const clear = () => {
+      request.abort();
+      clearTimeout(timeout);
+      output.textContent = mask;
+      show.textContent = 'Show';
+      show.setAttribute('aria-label', 'Show ' + f.label);
+      show.removeAttribute('aria-pressed');
+      box.removeAttribute('aria-busy');
+      if (conceal === clear) conceal = null;
+    };
+    conceal = clear;
+    const timeout = setTimeout(clear, 30000);
+    box.setAttribute('aria-busy', 'true');
+    const r = await MQ.send('POST', '/settings/credential', f.key, request.signal, {
+      cache: 'no-store', redirect: 'error', mode: 'same-origin',
+    });
+    if (request.signal.aborted) return;
+    box.removeAttribute('aria-busy');
+    if (!serviceKey(f) || !box.isConnected || !box.getClientRects().length || document.hidden) { clear(); return; }
+    if (!r.ok || typeof r.data !== 'string' || !r.data) {
+      clear(); MQ.toast('Could not read this service key. Check owner access and the connection.', 'warn'); return;
+    }
+    if (copy) { clear(); await copyCredential(r.data); return; }
+    output.textContent = r.data;
+    show.textContent = 'Hide';
+    show.setAttribute('aria-label', 'Hide ' + f.label);
+    show.setAttribute('aria-pressed', 'true');
+  }
+  async function copyCredential(value) {
+    try { await navigator.clipboard.writeText(value); MQ.toast('Service key copied', 'ok'); }
+    catch { MQ.toast('Clipboard unavailable. Use Show to select the value.', 'warn'); }
+  }
+  for (const event of ['blur', 'pagehide', 'mq:hash']) addEventListener(event, () => conceal?.());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) conceal?.(); });
 
   /* ------------------------------------------------------------ durations */
   const UNITS = [['d', 86400, 'days'], ['h', 3600, 'hours'], ['min', 60, 'minutes'], ['s', 1, 'seconds']];
@@ -150,7 +217,7 @@
       draw: (f, v, id, off) => html`<span class="st-secret"><input class="mq-input mono" id="${id}" type="password" value="" autocomplete="new-password" spellcheck="false" placeholder="${f.set ? 'Set, type to replace' : f.placeholder || 'Not set'}"${dis(off)}><button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-reveal aria-label="Show value" data-tip="Show value"${dis(off)}>${icon('eye', 'mq-icon--sm')}</button></span>`,
       read: row => $('input', row).value,
       blank: () => '',
-      show: f => (f.set ? html`<span class="st-set">${icon('lock', 'mq-icon--sm')}Set</span>` : html`<span class="faint">Not set</span>`),
+      show: f => serviceKey(f) ? credentialControls(f) : (f.set ? html`<span class="st-set">${icon('lock', 'mq-icon--sm')}Set</span>` : html`<span class="faint">Not set</span>`),
     },
     number: {
       draw: (f, v, id, off) => html`<span class="st-num"><input class="mq-input num" id="${id}" type="number" inputmode="decimal" value="${v ?? ''}"${raw(f.min != null ? ` min="${f.min}"` : '')}${raw(f.max != null ? ` max="${f.max}"` : '')} step="${f.step ?? 1}"${attrs(f)}${dis(off)}>${f.unit ? html`<span class="st-unit">${f.unit}</span>` : ''}</span>`,
@@ -350,6 +417,12 @@
     });
     host.addEventListener('click', async e => {
       const t = e.target;
+      const credential = t.closest('[data-credential]');
+      if (credential) {
+        const field = credential.closest('.st-row')?._f;
+        if (e.isTrusted && field?.type === 'secret') await credentialAction(credential, field);
+        return;
+      }
       const drop = t.closest('[data-drop]');
       if (drop && drop.closest('[data-list]')) { const list = drop.closest('[data-list]'); drop.closest('[data-item]').remove(); changed({ target: list }); return; }
       const addRow = t.closest('[data-addrow]');

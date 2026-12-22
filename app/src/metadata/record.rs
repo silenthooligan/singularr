@@ -317,6 +317,15 @@ pub struct LibraryFile {
     pub scene_name: Option<String>,
     pub added: Option<DateTime<Utc>>,
     pub score: Option<i32>,
+    #[serde(default)]
+    pub score_pending: bool,
+    /// The local profile behind this verdict, separate from the manager profile.
+    pub scoring_profile_id: Option<String>,
+    pub scoring_profile: Option<String>,
+    pub min_score: Option<i32>,
+    pub cutoff_score: Option<i32>,
+    pub cutoff_quality: Option<String>,
+    pub upgrade_step: Option<i32>,
     pub formats: Vec<String>,
     pub cutoff_met: bool,
     pub trace: Vec<TraceLine>,
@@ -734,6 +743,17 @@ pub struct EpisodeFile {
     pub size: i64,
     pub group: Option<String>,
     pub score: Option<i32>,
+    #[serde(default)]
+    pub score_pending: bool,
+    pub profile: Option<String>,
+    pub scoring_profile_id: Option<String>,
+    pub scoring_profile: Option<String>,
+    pub min_score: Option<i32>,
+    pub cutoff_score: Option<i32>,
+    pub cutoff_quality: Option<String>,
+    pub upgrade_step: Option<i32>,
+    #[serde(default)]
+    pub trace: Vec<TraceLine>,
     pub added: Option<DateTime<Utc>>,
     /// Path in this copy's own library, including the season folder when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]

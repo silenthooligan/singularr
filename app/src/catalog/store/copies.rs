@@ -176,6 +176,7 @@ impl CopyRow {
         .collect();
         CopyView {
             id: self.id,
+            assessed_with: self.assessed_with,
             title_id: self.title_id,
             title: self.title,
             kind: self.kind,

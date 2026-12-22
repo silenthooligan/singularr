@@ -16,6 +16,36 @@
   .is-dragged { opacity: 0.45; }
   .is-over { outline: 2px dashed var(--accent); outline-offset: 2px; }
 
+  .rl-guide { max-width: 86rem; margin-inline: auto; }
+  .rl-guide .rl-toolbar { flex-wrap: wrap; }
+  .rl-guide select { width: min(24rem, 50%); }
+  .rl-guide h2 { font-size: var(--fs-lg); margin: 0; }
+  .rl-guide h3 { font-size: var(--fs-md); margin: 0; }
+  .rl-guide p { margin: 6px 0; color: var(--text-2); line-height: 1.5; font-size: var(--fs-sm); }
+  .rl-math { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+  .rl-math > *, .rl-weights { min-width: 0; padding: 18px 20px; overflow-wrap: anywhere; }
+  .rl-math aside { background: color-mix(in srgb, var(--accent) 6%, var(--panel)); }
+  .rl-math ol { list-style: decimal; padding-inline-start: 1.5rem; line-height: 1.6; font-size: var(--fs-sm); max-height: 9rem; overflow: auto; }
+  .rl-math li::marker { color: var(--accent-2); font-weight: 650; }
+  .rl-try { display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 12px; align-items: center; margin-block: 16px; }
+  .rl-try label, .rl-try output { display: grid; min-width: 0; font-size: var(--fs-sm); gap: 5px; }
+  .rl-try input { width: 100%; min-width: 0; font-size: var(--fs-lg); font-variant-numeric: tabular-nums; }
+  .rl-try output b { color: var(--accent-2); font-size: var(--fs-md); }
+  .rl-thresholds, .rl-map, .rl-weights ul { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s4); }
+  .rl-thresholds { margin: 0; padding-top: 14px; border-top: 1px solid var(--line); font-size: var(--fs-sm); }
+  .rl-thresholds dd { margin: 0; color: var(--text-2); font-size: var(--fs-xs); }
+  .rl-thresholds dt + dd { font-size: 1.3rem; font-weight: 600; color: var(--text); margin-block: 3px; }
+  .rl-weights { margin-block: var(--s4); }
+  .rl-weights ul { list-style: none; padding: 0; margin: 12px 0 0; gap: 6px 16px; }
+  .rl-weights li { display: flex; gap: 10px; justify-content: space-between; background: var(--head); padding: 7px 10px; font-size: var(--fs-sm); border-radius: var(--r-sm); }
+  .rl-weights summary { margin-top: 10px; cursor: pointer; color: var(--accent-2); }
+  .rl-map > div { padding: 6px 14px; border-inline-start: 2px solid var(--line); }
+  .rl-guide > .mq-section-note { margin-top: 16px; }
+  @media (max-width: 1150px) {
+    .rl-math { grid-template-columns: 1fr; }
+    .rl-weights ul { grid-template-columns: 1fr 1fr; }
+  }
+
   /* quality profile cards */
   .rl-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: var(--s4); }
   .rl-card { cursor: pointer; display: flex; flex-direction: column; }
