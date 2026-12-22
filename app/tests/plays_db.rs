@@ -498,6 +498,82 @@ async fn live_sessions_distinguish_empty_partial_and_recovered_servers() {
 }
 
 #[tokio::test]
+async fn live_session_posters_are_private_and_do_not_follow_connection_replacement() {
+    let Some(t) = TestDb::new("live_poster").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let make = |endpoint: &str| {
+        recorded.answer(
+            Method::Get,
+            &format!("{endpoint}/status/sessions"),
+            200,
+            &session("playing", 12),
+        );
+        app_with_servers(&t.pool, &journal, &recorded, Some(endpoint)).0
+    };
+    let png = include_bytes!("fixtures/native_poster.png");
+    recorded.answer_bytes_with(
+        Method::Get,
+        "/photo/:/transcode",
+        200,
+        png,
+        &[("content-type", "image/png")],
+    );
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/status/sessions"),
+        200,
+        r#"{"MediaContainer":{"size":0}}"#,
+    );
+    let path = "/api/v1/server/sessions";
+    let app = make("http://10.0.0.31:32400");
+    let reading = owner_get(&app, path).await;
+    let row = &reading["sessions"][0];
+    assert_eq!(row["server"], "east");
+    assert_eq!(row["offsetMs"], 12000);
+    assert_eq!(row["durationMs"], 7480000);
+    let poster = row["poster"].as_str().unwrap();
+    assert!(poster.starts_with("/api/v1/server/sessions/"));
+    assert_eq!(get(&app, poster, &[]).await.0, StatusCode::UNAUTHORIZED);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(poster)
+                .header(OWNER.0, OWNER.1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(
+        response.headers()["content-security-policy"],
+        "default-src 'none'"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), png.len())
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), png);
+
+    let replica = make("http://10.0.0.31:32400");
+    assert_eq!(get(&replica, poster, &[OWNER]).await.0, StatusCode::OK);
+    let replaced = make("http://10.0.0.32:32400");
+    let now = owner_get(&replaced, path).await;
+    let current = now["sessions"][0]["poster"].as_str().unwrap();
+    assert_ne!(current, poster);
+    assert_eq!(
+        get(&replaced, poster, &[OWNER]).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(get(&replaced, current, &[OWNER]).await.0, StatusCode::OK);
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn live_sessions_share_delivery_but_only_the_owner_sees_a_retained_network() {
     let Some(t) = TestDb::new("plays_session_privacy").await else {
         return;
@@ -619,6 +695,11 @@ async fn who_watches_now_needs_the_stats_grant() {
     );
 
     let mine = owner_get(&app, sessions).await;
+    let poster = mine["sessions"][0]["poster"].as_str().unwrap();
+    assert_eq!(
+        get(&app, poster, &[(h, v.as_str())]).await.0,
+        StatusCode::FORBIDDEN
+    );
     assert!(mine["sessions"][0]["person"].is_string(), "{mine}");
     let my_home = owner_get(&app, "/api/v1/home").await;
     assert!(

@@ -52,7 +52,7 @@
   /* An act that outlasts the route's wait: followed until it rests, then answered as the route would. The reads end
      with `el`, what shows the act: a drawer, the page's view. */
   async function rested(r, el) {
-    const unclear = { ok:false, data:{ detail:"Couldn't confirm the request. Check Activity." } };
+    const unclear = { ok:false, data:{ detail:"Couldn't confirm the request. Check " + MQ.downloadsLabel() + "." } };
     if (r.status !== 202) {
       if (!r.ok) return r;
       const receipts = r.data?.sent ?? [r.data];
@@ -358,7 +358,7 @@
   const SHARED_ROWS = 10;
 
   MQ.page({
-    id: 'activity', title: 'Activity',
+    id: 'activity', title: MQ.downloadsLabel(),
     async render(root) {
       /* The page does not wait for its records. Live, each tab reads its own part of the activity record (queue,
          history, wanted): the shown tab's first, the others after it, so a slow or failed part stays inside its tab
@@ -377,7 +377,7 @@
         return MQ.join([queueRead ? `${moving} active` : '', queueRead && attention ? `${attention} need attention` : '', queueRead && speed ? fmt.speed(speed) : '', proc?.counts?.open ? `${proc.counts.open} processing` : ''], ', ');
       };
       root.innerHTML = String(html`<div class="mq-wrap">
-        <header class="mq-head"><h1>Activity<span class="mq-head-meta">${headMeta()}</span></h1>
+        <header class="mq-head"><h1>${MQ.downloadsLabel()}<span class="mq-head-meta">${headMeta()}</span></h1>
           <div class="mq-head-actions"><button class="mq-btn mq-btn--ghost" data-jump-requests hidden>Viewer requests</button>${MQ.act('Search missing', { icon: 'search', needs: 'manager' })}${MQ.act('Pause all', { icon: 'pause', ghost: true, needs: 'downloads' })}</div></header>
         <div class="mq-kindbar" id="kind"></div>
         <div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title, release, indexer" aria-label="Filter"></div></div>
@@ -798,7 +798,7 @@
       const wsc = MQ.workspace?.counts || {};
       tabsCtl = MQ.tabs.mount($('#tabs', root), [
         { id: 'queue', label: 'Queue', count: live ? wsc.queue ?? null : data.queue.filter(q => !done(q)).length, tone: (live ? wsc.attention : data.queue.some(q => q.attention)) ? 'bad' : '' },
-        { id: 'history', label: 'History' },
+        { id: 'history', label: matchMedia('(min-width: 901px)').matches ? 'Download history' : 'History' },
         { id: 'wanted', label: 'Wanted', count: live ? null : data.wanted.filter(w => !notOut(w)).length },
         MQ.storageCheck.available() && { id: 'storage', label: 'Storage' },
         proc && { id: 'processing', label: 'Processing', count: proc.counts?.open || 0, tone: proc.counts?.stuck ? 'warn' : '' },

@@ -27,7 +27,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use utoipa::{IntoParams, OpenApi, ToSchema};
@@ -65,6 +67,13 @@ pub struct Session {
     pub season: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub episode: Option<i32>,
+    /// Artwork through this workspace. No player URL or access token is sent to the client.
+    pub poster: Option<String>,
+    pub year: Option<i32>,
+    #[serde(rename = "offsetMs")]
+    pub offset_ms: Option<i64>,
+    #[serde(rename = "durationMs")]
+    pub duration_ms: Option<i64>,
     /// Who is watching, by their name on the media server.
     pub person: Option<String>,
     pub player: Option<String>,
@@ -557,6 +566,107 @@ where
     Ok(answers)
 }
 
+/// Matching owner replicas can serve the same reference. Bind it to the effective
+/// endpoint, credential and applied revision without sending those values to the browser.
+/// Only the stats grant admits a request, even with a valid reference.
+fn art_mac(
+    server: &crate::core::config::MediaServerConfig,
+    revision: i64,
+    item: &str,
+    expires: i64,
+) -> Option<Hmac<Sha256>> {
+    let secret = server.secret.as_deref().filter(|s| !s.is_empty())?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).ok()?;
+    mac.update(b"singularr/session-poster/v1\0");
+    mac.update(&revision.to_be_bytes());
+    mac.update(&expires.to_be_bytes());
+    let endpoint = server.endpoint()?;
+    for part in [
+        server.kind.as_str(),
+        &server.id,
+        endpoint.trim_end_matches('/'),
+        item,
+    ] {
+        mac.update(part.as_bytes());
+        mac.update(&[0]);
+    }
+    Some(mac)
+}
+
+fn session_art(state: &AppState, server: &str, item: &str) -> Option<String> {
+    let config = state.config.media_servers.iter().find(|s| s.id == server)?;
+    let expires = Utc::now().timestamp() + 90;
+    let mac = art_mac(config, state.applied_revision(), item, expires)?;
+    let tag = hex::encode(mac.finalize().into_bytes());
+    Some(format!(
+        "/api/v1/server/sessions/{server}.{item}.{expires}.{tag}/poster"
+    ))
+}
+
+fn poster_item<'a>(
+    servers: &[crate::core::config::MediaServerConfig],
+    revision: i64,
+    id: &'a str,
+    now: i64,
+) -> Option<(&'a str, &'a str)> {
+    if id.len() > 180 {
+        return None;
+    }
+    let mut parts = id.split('.');
+    let server = parts.next()?;
+    let item = parts.next()?;
+    let expires = parts.next()?.parse::<i64>().ok()?;
+    let tag = hex::decode(parts.next()?).ok()?;
+    if parts.next().is_some() || expires <= now || expires > now + 100 {
+        return None;
+    }
+    let config = servers.iter().find(|s| s.id == server)?;
+    art_mac(config, revision, item, expires)?
+        .verify_slice(&tag)
+        .ok()?;
+    Some((server, item))
+}
+
+/// A short-lived reference issued by the current session list. No arbitrary server or item.
+#[utoipa::path(get, path = "/api/v1/server/sessions/{id}/poster", tag = "server",
+    params(("id" = String, Path, description = "Artwork reference from a live session")),
+    responses((status = 200, description = "Verified artwork", content(("image/jpeg"), ("image/png"), ("image/webp"))),
+        (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
+        (status = 502, body = ProblemDoc), (status = 503, description = "The media server is changing")))]
+async fn session_poster(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Response, AppError> {
+    let missing = || AppError::not_found("Playback artwork is unavailable.");
+    let current = || {
+        poster_item(
+            &state.config.media_servers,
+            state.applied_revision(),
+            &id,
+            Utc::now().timestamp(),
+        )
+    };
+    let (name, key) = current().ok_or_else(missing)?;
+    let server = state.engines.media_server_of(name).ok_or_else(missing)?;
+    server.item_thumb(key).ok_or_else(missing)?;
+    let image = server
+        .poster(key, 342)
+        .await
+        .map_err(|_| AppError::Upstream("Unreadable playback artwork.".into()))?
+        .ok_or_else(missing)?;
+    current().ok_or_else(missing)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, image.content_type.as_str()),
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+        ],
+        image.bytes,
+    )
+        .into_response())
+}
+
 /// What is playing on the media servers: title, person, progress, how each stream is delivered
 /// (direct play, direct stream or transcode, with the file's and the stream's resolution and
 /// bitrate) and the bandwidth it takes. Returns 502 when all servers fail.
@@ -590,23 +700,36 @@ async fn sessions(State(state): State<AppState>, caller: Caller) -> ApiResult<Se
             available: result.is_ok(),
         });
         if let Ok(rows) = result {
-            sessions.extend(rows.into_iter().map(|s| Session {
-                server: server.id().to_string(),
-                delivery: session_delivery(&s.delivery, &s.decision),
-                bandwidth: s.bandwidth,
-                network: network(s.local, show_network),
-                platform: s.platform,
-                product: s.product,
-                kind: s.kind,
-                title: s.title,
-                show: s.show,
-                season: s.season,
-                episode: s.episode,
-                person: s.person,
-                player: s.player,
-                state: s.state,
-                progress: s.progress,
-                decision: s.decision,
+            sessions.extend(rows.into_iter().map(|s| {
+                Session {
+                    server: server.id().to_string(),
+                    poster: match s.kind.as_str() {
+                        "episode" => s.show_key.as_deref(),
+                        "track" => s.album_key.as_deref(),
+                        _ => None,
+                    }
+                    .or(s.rating_key.as_deref())
+                    .filter(|key| server.item_thumb(key).is_some())
+                    .and_then(|key| session_art(&state, server.id(), key)),
+                    year: s.year,
+                    offset_ms: s.offset_ms.filter(|v| *v >= 0),
+                    duration_ms: s.duration_ms.filter(|v| *v > 0),
+                    delivery: session_delivery(&s.delivery, &s.decision),
+                    bandwidth: s.bandwidth,
+                    network: network(s.local, show_network),
+                    platform: s.platform,
+                    product: s.product,
+                    kind: s.kind,
+                    title: s.title,
+                    show: s.show,
+                    season: s.season,
+                    episode: s.episode,
+                    person: s.person,
+                    player: s.player,
+                    state: s.state,
+                    progress: s.progress,
+                    decision: s.decision,
+                }
             }));
         }
     }
@@ -1106,6 +1229,7 @@ async fn video_still(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/server/sessions", get(sessions))
+        .route("/server/sessions/{id}/poster", get(session_poster))
         .route("/music", get(music))
         .route("/music/albums/{id}", get(album))
         .route("/music/artists/{id}", get(artist))
@@ -1120,7 +1244,7 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(sessions, music, album, artist, artist_photo, videos, video_still, super::artwork::poster),
+    paths(sessions, session_poster, music, album, artist, artist_photo, videos, video_still, super::artwork::poster),
     components(schemas(AlbumDetail, ArtistDetail)),
     tags((name = "server", description = "The media servers: what is playing, their music, their plain video libraries, their images"))
 )]
@@ -1133,6 +1257,27 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_art_rejects_expired_changed_and_retired_sources() {
+        use crate::core::config::{MediaServerConfig, MediaServerKind};
+        let mut servers = [MediaServerConfig {
+            id: "east".into(),
+            kind: MediaServerKind::Plex,
+            url: Some("https://example.com".into()),
+            secret: Some("fixture".into()),
+            web_url: None,
+        }];
+        let mac = art_mac(&servers[0], 3, "42", 190).unwrap();
+        let tag = hex::encode(mac.finalize().into_bytes());
+        let id = format!("east.42.190.{tag}");
+        assert_eq!(poster_item(&servers, 3, &id, 100), Some(("east", "42")));
+        assert!(poster_item(&servers, 3, &id, 190).is_none());
+        assert!(poster_item(&servers, 4, &id, 100).is_none());
+        assert!(poster_item(&servers, 3, &format!("east.43.190.{tag}"), 100).is_none());
+        servers[0].secret = Some("replacement".into());
+        assert!(poster_item(&servers, 3, &id, 100).is_none());
+    }
 
     #[tokio::test]
     async fn a_stalled_server_does_not_hide_another_servers_session_reading() {

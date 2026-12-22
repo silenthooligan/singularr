@@ -282,6 +282,9 @@ pub struct FileMedia {
     /// The audio tracks' languages as the manager names them, each once.
     #[serde(default)]
     pub languages: Vec<String>,
+    /// Absent when only a language summary or no stream listing was provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_tracks: Option<Vec<singularr_sdk::kinds::SubtitleTrack>>,
 }
 
 /// One file of a movie in the library.

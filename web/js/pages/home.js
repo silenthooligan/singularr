@@ -115,7 +115,7 @@
       return { ...a, reason: fmt.attention(a), q, integ, proc, unconfirmed: act && !!a.act && a.tone === 'warn', href, fix: q?.attention?.fix || integ?.roles?.map(id => MQ.stack.role(id).label).join(', ') || integ?.detail || '' };
     }).sort((a, b) => new Date(b.since) - new Date(a.since));
     const rows = [...roleAttention(d.inventory?.gaps || [], d.types), ...listed];
-    host.innerHTML = String(panel('Needs attention', rows.length, headLink(MQ.to('activity', null, { state: 'attention' }), 'Open Activity'), html`<div data-t></div>`, 'home-tablepanel'));
+    host.innerHTML = String(panel('Needs attention', rows.length, headLink(MQ.to('activity', null, { state: 'attention' }), 'Open ' + MQ.downloadsLabel()), html`<div data-t></div>`, 'home-tablepanel'));
     const what = r => {
       if (r.q) return MQ.titleCell(r.q.title, r.q.episode ? epText(r.q.episode) : r.q.pack ? `Season ${r.q.pack.season}` : r.q.edition && r.q.edition !== 'Theatrical' ? r.q.edition : 'Movie', { href: r.href });
       const role = r.kind === 'role';
@@ -223,12 +223,12 @@
     const total = d.queueKnown || d.home.queue ? KINDS.reduce((n, [k]) => n + (count(k) || 0), 0) : d.ws.counts?.queue || 0;
     if (!d.queueKnown && !d.home.queue) {
       /* The queue is not read yet: the workspace's count, said once. */
-      host.innerHTML = String(panel('Queue', total || null, headLink(MQ.to('activity'), 'Open Activity'), html`<div class="mq-panel-body home-quiet">${icon('activity')}<span>${total ? `${fmt.num(total)} active` : "Couldn't load queue"}</span></div>`));
+      host.innerHTML = String(panel('Queue', total || null, headLink(MQ.to('activity'), 'Open ' + MQ.downloadsLabel()), html`<div class="mq-panel-body home-quiet">${icon('activity')}<span>${total ? `${fmt.num(total)} active` : "Couldn't load queue"}</span></div>`));
       return;
     }
     const second = q => (q.episode ? epText(q.episode) : q.pack ? `Season ${q.pack.season}` : MQ.join([q.edition && q.edition !== 'Theatrical' ? q.edition : '', [q.resolution >= 2160 ? '4K' : q.resolution ? q.resolution + 'p' : '', q.source].filter(Boolean).join(' ')], ' · '));
     kindBlocks(host, {
-      title: 'Queue', count: total, meta: speed ? fmt.speed(speed) : '', href: MQ.to('activity'), more: 'Open Activity',
+      title: 'Queue', count: total, meta: speed ? fmt.speed(speed) : '', href: MQ.to('activity'), more: 'Open ' + MQ.downloadsLabel(),
       blocks: KINDS.map(([k, label]) => {
         const all = of(k);
         const n = count(k);
@@ -236,7 +236,7 @@
         return {
           id: 'queue-' + k, kind: k, label, rows: all.sort((a, b) => new Date(b.added) - new Date(a.added)).slice(0, 5),
           meta: MQ.join([n ? `${fmt.num(n)} active` : '', bad ? `${fmt.num(bad)} ${bad === 1 ? 'needs' : 'need'} attention` : ''], ' · '),
-          href: MQ.to('activity', null, { kind: k }), more: n > 5 ? `All ${fmt.num(n)} in Activity` : 'Open in Activity',
+          href: MQ.to('activity', null, { kind: k }), more: n > 5 ? `All ${fmt.num(n)} in ${MQ.downloadsLabel()}` : 'Open in ' + MQ.downloadsLabel(),
           rowHref: q => MQ.to('activity', null, { kind: k, q: q.title.title }),
           columns: [
             { key: 'title', label: k === 'movie' ? 'Movie' : 'Show', always: true, sort: false, width: '46%', render: q => MQ.titleCell(q.title, second(q), q.attention ? { note: q.attention.reason } : {}) },
@@ -256,10 +256,27 @@
     return (r?.sessions || []).map((s, i) => ({
       id: 's-live-' + i, player: s.player || '', progress: s.progress ?? 0, paused: s.state === 'paused',
       stream: s.decision ? fmt.cap(s.decision) : '', user: s.person ? { name: s.person } : null,
-      title: { title: s.kind === 'episode' ? s.show || s.title : s.title, kind: s.kind === 'episode' ? 'show' : s.kind },
+      title: { poster: MQ.sessionPoster(s.poster), year: s.year, title: s.kind === 'episode' ? s.show || s.title : s.title, kind: s.kind === 'episode' ? 'show' : s.kind },
       episode: s.kind === 'episode' && s.season != null ? { season: s.season, number: s.episode, title: s.title } : null,
       track: s.kind === 'track',
     }));
+  }
+  /* A cached Home card may provide a title link. Only the live list decides who is
+     watching and what is playing. Avoid inferring a match between lookalike sessions. */
+  function liveRows(reading, cards) {
+    const rows = fromSessions(reading);
+    const same = (a, b) => a.title?.title && a.title.title === b.title?.title && a.title.kind === b.title.kind
+      && (a.player || '') === (b.player || '') && a.user?.name === b.user?.name
+      && a.episode?.season === b.episode?.season && a.episode?.number === b.episode?.number
+      // An episode's year may be much later than the series premiere.
+      && (a.title.kind !== 'movie' || !a.title.year || !b.title.year || a.title.year === b.title.year);
+    for (const row of rows) {
+      const matches = cards.filter(card => same(row, card));
+      if (matches.length !== 1 || rows.some(other => other !== row && same(row, other))) continue;
+      const title = matches[0].title;
+      row.title = { ...title, ...row.title, poster: row.title.poster || title.poster, year: row.title.year || title.year };
+    }
+    return rows;
   }
   function playingPanel(list, sampled) {
     const row = s => {
@@ -274,7 +291,7 @@
           <span class="home-play-meta">${MQ.join([personLink(s.user), s.player], dot)}</span>
           ${s.stream ? html`<span class="home-play-stream${transcode ? ' tone-warn' : ''}">${s.stream}</span>` : ''}</div></div>`;
     };
-    return panel('Playing now', list.length, sampled && list.length ? sampleMark('Sample sessions') : '',
+    return panel('Playing now', list.length, sampled && list.length ? sampleMark('Sample sessions') : MQ.live && matchMedia('(min-width: 901px)').matches ? headLink(MQ.to('stats'), 'Playback') : '',
       list.length ? html`<div class="home-play">${list.map(row)}</div>` : html`<div class="mq-panel-body home-quiet">${icon('play')}<span>Nothing playing</span></div>`, 'home-playing');
   }
 
@@ -424,13 +441,8 @@
       };
       /* Playing now: the server's sessions when live, the sample's in the demo. */
       const live = !!sessions && Array.isArray(sessions.sessions);
-      /* The home record's sessions carry each title's card, so a row links to its title and shows its poster; the
-         sessions route adds what moves (paused, how far). Without the home record the sessions stand alone. */
-      const carded = real && Array.isArray(home.nowPlaying) ? home.nowPlaying.map(n => {
-        const s = live ? sessions.sessions.find(x => x.player === n.player && [x.title, x.show].includes(n.title?.title)) : null;
-        return s ? { ...n, paused: s.state === 'paused', progress: s.progress ?? n.progress } : n;
-      }) : null;
-      const playing = carded && (!live || carded.length >= sessions.sessions.length) ? carded : live ? fromSessions(sessions) : MQ.live ? [] : home.nowPlaying || [];
+      const cards = Array.isArray(home.nowPlaying) ? home.nowPlaying : [];
+      const playing = live ? liveRows(sessions, cards) : cards;
       const statList = (real && Array.isArray(home.stats) ? home.stats : statsFromWorkspace(ws)).map(s => (s.id === 'playing' && live ? { ...s, value: playing.length, detail: '' } : s));
       const plex = MQ.mediaServer(ws.integrations);
       const version = String(ws.server?.version || plex?.version || '').split('-')[0];

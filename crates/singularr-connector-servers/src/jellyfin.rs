@@ -725,6 +725,7 @@ pub fn session(v: &Value) -> Option<ServerSession> {
         decision: overall(&[video, audio]).to_string(),
         rating_key: Some(item_id.clone()),
         show_key: episode.then(|| text(item, "SeriesId")).flatten(),
+        album_key: text(item, "AlbumId"),
         session_id: Some(format!("{session}-{item_id}")),
         account_id: text(v, "UserId").as_deref().and_then(account_number),
         library_key: None,
@@ -1034,6 +1035,18 @@ impl MediaServer for Jellyfin {
             .iter()
             .filter_map(video)
             .collect())
+    }
+
+    async fn poster(
+        &self,
+        rating_key: &str,
+        size: u32,
+    ) -> Result<Option<ServerImage>, EngineError> {
+        let Some(thumb) = self.item_thumb(rating_key) else {
+            return Ok(None);
+        };
+        let path = format!("{thumb}?{}", self.dialect.image_size(size.clamp(64, 1200)));
+        crate::plex::verified_poster(&self.id, self.out.as_ref(), &path).await
     }
 
     async fn photo(&self, thumb: &str, size: u32) -> Result<ServerImage, EngineError> {

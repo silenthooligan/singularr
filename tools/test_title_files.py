@@ -170,6 +170,10 @@ def check(browser, base, width):
         page.get_by_label("Sort files").select_option("size:desc")
         expect(files.first.get_by_role("cell", name="Audio AC3 5.1 English")).to_be_visible()
     check_file_alignment(page.get_by_role("table", name="Movie files"))
+    if width >= 901:
+        expect(files.first.locator(".mq-copy-subs")).to_contain_text("English, Spanish")
+        expect(files.first.locator(".mq-copy-subs")).to_contain_text("Origin unknown")
+        expect(files.last.locator(".mq-copy-subs")).to_contain_text("Not reported")
     expect(files.first).to_contain_text("Extended")
     expect(files.first).to_contain_text("AC3 5.1")
     expect(files.first.locator(".mq-file-score")).to_have_text("+200")
@@ -178,7 +182,7 @@ def check(browser, base, width):
     if width >= 901:
         for row in files.all():
             name = row.locator(".mq-copy-filename").bounding_box()
-            for key in ("picture", "audio", "size", "formats"):
+            for key in ("picture", "audio", "subtitles", "size", "formats"):
                 assert row.locator(f'td[data-k="{key}"]').bounding_box()["y"] > name["y"] + name["height"]
     expect(files.first.locator(".mq-copy-filename")).to_have_text("Last.Crossing.Extended.2160p.mkv")
     expect(files.first.get_by_text("Special Edition", exact=True)).to_be_visible()
@@ -209,12 +213,15 @@ def check(browser, base, width):
     assert len(companion_reads) == 1
     page.get_by_role("button", name="Retry", exact=True).click()
     expect(page.locator(".mq-companion-list")).to_contain_text("Subs/Feature.en.srt")
+    expect(page.get_by_role("heading", name="Separate subtitle files · 1")).to_be_visible()
     expect(page.locator(".mq-companion-list")).to_contain_text("English")
     assert len(companion_reads) == 2
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     long_name = "Last Crossing (2026) {imdb-tt1234567} {edition-Theatrical} [WEBDL-1080p][AAC 5.1][x265]-Example.mkv"
     record["library"]["editions"][0]["files"][0]["fileName"] = long_name
     record["library"]["editions"][0]["files"][0]["formats"] = ["5.1 Surround", "Bluray", "QxR", "x265 (HD)"]
+    tracks = [dict(language="eng", codec="srt", external=False), dict(language="spa", codec="ass", external=True, forced=True)]
+    record["library"]["editions"][0]["files"][0]["media"] = dict(subtitleTracks=tracks)
     second_edition = record["library"]["editions"].pop()
     record["dates"] = {"release": "2026-10-16", "digital": "2026-12-01"}
     record["studios"] = [{"name":"Studio West"}]
@@ -227,6 +234,7 @@ def check(browser, base, width):
     assert filename.text_content() == long_name
     if width >= 901:
         expect(filename).to_have_attribute("title", long_name)
+        expect(files.first.locator(".mq-copy-subs")).to_contain_text("Embedded · Separate file")
         expect(files.first.get_by_role("button", name="Copy file name")).to_have_attribute("data-copy", long_name)
         assert filename.evaluate("el => el.scrollHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -236,6 +244,24 @@ def check(browser, base, width):
         assert filename.bounding_box()["width"] > page.locator("[data-copies] table").bounding_box()["width"] * .45
     expect(page.locator(".mq-release-date img[alt=Digital]")).to_be_visible()
     expect(page.locator(".mq-release-date img[alt=Theatrical]")).to_have_count(0)
+    if width >= 901:
+        record["library"]["editions"][0]["files"][0].update(scoringProfile="Cinema HD", scoringProfileId="cinema")
+        manager = record["library"].pop("manager")
+        record["library"]["nativeHoldings"] = [{"library": "Cinema"}]
+        page.reload()
+        native = files.filter(has_text=long_name)
+        expect(native).to_contain_text("Scoring profile")
+        expect(native).to_contain_text("Cinema HD")
+        expect(native).not_to_contain_text("Manager formats")
+        expect(native.locator(".mq-copy-subs")).to_contain_text("English, Spanish")
+        expect(native.locator(".mq-copy-subs")).to_contain_text("Embedded · Separate file")
+        expect(page.locator("[data-companions]")).to_have_count(0)
+        native.get_by_role("button", name="File details for " + long_name).click()
+        expect(drawer).to_contain_text("English · SRT")
+        expect(drawer).to_contain_text("Spanish · ASS · Forced")
+        page.keyboard.press("Escape")
+        record["library"].pop("nativeHoldings")
+        record["library"]["manager"] = manager
     record["dates"] = {"release": "2026-10-16"}
     page.reload()
     expect(page.locator(".media-fact").filter(has_text="Release date")).to_contain_text("2026")
@@ -249,6 +275,7 @@ def check(browser, base, width):
     page.reload()
     expect(page.locator("#files")).to_contain_text("Score pending")
     episode["file"].update(scorePending=False, score=200, fileName=long_name)
+    episode["file"]["media"]["subtitleTracks"] = tracks
     page.goto(f"{base}/title?id=show-42#at=library")
     season_open = page.get_by_role("button", name="Season 1", exact=True)
     if season_open.get_attribute("aria-expanded") == "false":
@@ -258,9 +285,12 @@ def check(browser, base, width):
     expect(row.locator(".mq-ep-file")).to_be_visible()
     expect(row.locator(".mq-ep-file")).to_have_text(episode["file"]["fileName"])
     expect(row.locator(".mq-episode-video")).to_be_visible()
+    if width >= 901:
+        expect(row.locator(".mq-ep-subs")).to_contain_text("English, Spanish")
     row.locator("[data-episode-open]").press("Enter")
     expect(drawer.get_by_role("heading", name="Playback")).to_be_visible()
-    expect(drawer).to_contain_text("English, Spanish")
+    expect(drawer).to_contain_text("English · SRT")
+    expect(drawer).to_contain_text("Spanish · ASS · Forced")
     expect(drawer).to_contain_text("Gain at least 25 points (+200 to +225)")
     expect(drawer.locator(".mq-trace")).to_contain_text("Edition")
     expect(drawer.get_by_role("link", name="How scoring works")).to_have_attribute("href", "/rules#tab=scoring&scoring=cinema&held=200")
@@ -270,6 +300,15 @@ def check(browser, base, width):
     expect(drawer).to_have_count(0)
     page.locator('tr[data-e="2"] [data-episode-open]').click()
     expect(drawer.get_by_role("button", name="Request episode")).to_be_visible()
+    if width >= 901:
+        show["library"].pop("manager")
+        show["library"]["nativeHoldings"] = [{"library": "Series"}]
+        page.reload()
+        if season_open.get_attribute("aria-expanded") == "false":
+            season_open.click()
+        expect(row.locator(".mq-ep-subs")).to_contain_text("Embedded · Separate file")
+        row.locator("[data-episode-open]").press("Enter")
+        expect(drawer).to_contain_text("Spanish · ASS · Forced")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert not errors, errors
     page.close()

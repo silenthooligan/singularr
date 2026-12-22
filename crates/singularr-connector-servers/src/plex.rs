@@ -19,13 +19,13 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use singularr_sdk::async_trait;
 use singularr_sdk::http::{Calls, encode_component};
-use singularr_sdk::kinds::EpisodeInventory;
 use singularr_sdk::kinds::{
     Delivery, EngineError, EpisodeIdentity, ItemLink, ItemMedia, MediaServer, ServerAccount,
     ServerAlbum, ServerArtist, ServerDevice, ServerFile, ServerIdentity, ServerImage, ServerItem,
     ServerPlay, ServerPlayPage, ServerSection, ServerSession, ServerTrack, ServerVideo,
     height_word,
 };
+use singularr_sdk::kinds::{EpisodeInventory, SubtitleTrack};
 use std::sync::Arc;
 
 /// The kind of engine the Plex server is, in the engine list.
@@ -121,6 +121,40 @@ pub fn raster_poster_type(declared: Option<&str>, bytes: &[u8]) -> Option<&'stat
     reader.limits(limits);
     reader.decode().ok()?;
     Some(mime)
+}
+
+/// Share the raster and resource limits across media server dialects.
+pub(crate) async fn verified_poster(
+    id: &str,
+    endpoint: &dyn crate::Endpoint,
+    path: &str,
+) -> Result<Option<ServerImage>, EngineError> {
+    // Limit both the compressed response and concurrent decoder working sets. Keeping
+    // the permit inside the blocking task also counts work after client cancellation.
+    static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+    let invalid = || EngineError::Decode {
+        engine: id.to_string(),
+        what: "poster",
+        message: "The server returned an unsupported image.".into(),
+    };
+    let permit = PERMITS.acquire().await.map_err(|_| invalid())?;
+    let res = endpoint.read(path, Read::Poster).await?;
+    if matches!(res.status, 401 | 403 | 404 | 410) {
+        return Ok(None);
+    }
+    let claimed = res.header("content-type").map(str::to_string);
+    let image = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let content_type = raster_poster_type(claimed.as_deref(), &res.body)?;
+        Some(ServerImage {
+            content_type: content_type.into(),
+            bytes: res.body,
+        })
+    })
+    .await
+    .map_err(|_| invalid())?
+    .ok_or_else(invalid)?;
+    Ok(Some(image))
 }
 
 /// Items asked for per page, and the most pages read of one section: of its movies, shows or
@@ -390,6 +424,33 @@ pub fn item(v: &Value) -> Option<ServerItem> {
     })
 }
 
+fn subtitle_tracks(part: &Value) -> Option<Vec<SubtitleTrack>> {
+    let streams = part.get("Stream")?.as_array()?;
+    if streams.is_empty() || streams.iter().any(|s| int(s, "streamType").is_none()) {
+        return None;
+    }
+    Some(
+        streams
+            .iter()
+            .filter(|s| int(s, "streamType") == Some(3))
+            .map(|s| SubtitleTrack {
+                language: text(s, "language").or_else(|| text(s, "languageCode")),
+                codec: text(s, "codec"),
+                external: flag(s, "external").or_else(|| {
+                    if text(s, "key").is_some_and(|key| key.starts_with("/library/streams/")) {
+                        Some(true)
+                    } else if int(s, "index").is_some_and(|n| n >= 0) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }),
+                forced: flag(s, "forced"),
+            })
+            .collect(),
+    )
+}
+
 /// The languages of a part's streams of one type (2 audio, 3 subtitle), each once, where the
 /// listing gives its streams.
 fn stream_languages(part: &Value, stream_type: i64) -> Vec<String> {
@@ -457,6 +518,7 @@ pub fn files(
                 frame_rate: text(media, "videoFrameRate"),
                 audio_languages: stream_languages(part, 2),
                 subtitle_languages: stream_languages(part, 3),
+                subtitle_tracks: subtitle_tracks(part),
                 edition: text(v, "editionTitle"),
                 added: unix(v, "addedAt"),
             });
@@ -811,6 +873,7 @@ pub fn session(v: &Value) -> Option<ServerSession> {
         decision: decision(v),
         rating_key: text(v, "ratingKey"),
         show_key: text(v, "grandparentRatingKey"),
+        album_key: text(v, "parentRatingKey"),
         session_id: text(place, "id").or_else(|| text(v, "sessionKey").map(|k| format!("key-{k}"))),
         account_id: int(user, "id"),
         library_key: text(v, "librarySectionID"),
@@ -1284,35 +1347,7 @@ impl MediaServer for Plex {
         let Some(thumb) = self.item_thumb(rating_key) else {
             return Ok(None);
         };
-        // Limit both the compressed response and concurrent decoder working sets. Keeping
-        // the permit inside the blocking task also counts work after client cancellation.
-        static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
-        let invalid = || EngineError::Decode {
-            engine: self.id.clone(),
-            what: "poster",
-            message: "The server returned an unsupported image.".into(),
-        };
-        let permit = PERMITS.acquire().await.map_err(|_| invalid())?;
-        let res = self
-            .out
-            .read(&Self::photo_path(&thumb, size), Read::Poster)
-            .await?;
-        if matches!(res.status, 401 | 403 | 404 | 410) {
-            return Ok(None);
-        }
-        let claimed = res.header("content-type").map(str::to_string);
-        let image = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let content_type = raster_poster_type(claimed.as_deref(), &res.body)?;
-            Some(ServerImage {
-                content_type: content_type.into(),
-                bytes: res.body,
-            })
-        })
-        .await
-        .map_err(|_| invalid())?
-        .ok_or_else(invalid)?;
-        Ok(Some(image))
+        verified_poster(&self.id, self.out.as_ref(), &Self::photo_path(&thumb, size)).await
     }
 
     async fn photo(&self, thumb: &str, size: u32) -> Result<ServerImage, EngineError> {
@@ -1331,5 +1366,34 @@ impl MediaServer for Plex {
             content_type,
             bytes: res.body.to_vec(),
         })
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::subtitle_tracks;
+    use serde_json::json;
+
+    #[test]
+    fn subtitle_origin_requires_stream_evidence() {
+        assert!(subtitle_tracks(&json!({})).is_none());
+        assert!(subtitle_tracks(&json!({"Stream":[]})).is_none());
+        assert_eq!(
+            subtitle_tracks(&json!({"Stream":[{"streamType":2}]})),
+            Some(vec![])
+        );
+        let part = json!({"Stream":[
+            {"streamType":1},
+            {"streamType":3,"language":"French","codec":"srt","index":2},
+            {"streamType":3,"languageCode":"eng","forced":1,"key":"/library/streams/7"},
+            {"streamType":3,"codec":"pgs"}
+        ]});
+        let tracks = subtitle_tracks(&part).unwrap();
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].external, Some(false));
+        assert_eq!(tracks[1].external, Some(true));
+        assert_eq!(tracks[1].forced, Some(true));
+        assert_eq!(tracks[2].external, None);
+        assert!(!serde_json::to_string(&tracks).unwrap().contains("/library"));
     }
 }

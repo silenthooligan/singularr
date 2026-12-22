@@ -428,6 +428,7 @@
     const [w, h] = kind === 'requests' ? [1232, 178] : [165, 104];
     return html`<img class="mq-mark mq-mark--${kind} mq-mark--dark" src="${MQ.root}brand/${kind}-dark.svg" alt="${alt}" width="${w}" height="${h}"><img class="mq-mark mq-mark--${kind} mq-mark--light" src="${MQ.root}brand/${kind}-light.svg" alt="${alt}" width="${w}" height="${h}">`;
   };
+  MQ.sessionPoster = path => typeof path === 'string' && /^\/api\/v1\/server\/sessions\/[a-z0-9-]{1,32}\.[A-Za-z0-9-]{1,64}\.\d{10}\.[a-f0-9]{64}\/poster$/.test(path) ? path : '';
   MQ.img = (path, size = 'w342') => {
     if (!path) return '';
     if (/^\/api\/v1\/library\/posters\/(movie|show)\/[1-9][0-9]*$/.test(path)) {
@@ -1148,13 +1149,17 @@
       if (kind === 'music') return [sub('Albums'), sub('Artists', { tab: 'artists' })];
       return [sub('Timeline'), sub('Table', { tab: 'table' })];
     };
-    const activity = [sub('Queue', { tab: 'queue' }), sub('History', { tab: 'history' }), sub('Wanted', { tab: 'wanted' })];
+    const activity = [sub('Queue', { tab: 'queue' }), sub(desktop ? 'Download history' : 'History', { tab: 'history' }), sub('Wanted', { tab: 'wanted' })];
     if (desktop && MQ.permits('library')) activity.push(sub('Storage', { tab: 'storage' }));
+    const watching = [
+      { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
+      { id: 'stats', label: desktop ? 'Playback' : 'Statistics', icon: 'play', page: 'stats', children: [...(MQ.live ? [sub('Now playing'), sub('Overview', { tab: 'overview' })] : [sub('Overview')]), sub(desktop ? 'Watch history' : 'History', { tab: 'history' }), sub('Users', { tab: 'users' }), sub('Libraries', { tab: 'libraries' }), sub('Players', { tab: 'players' }), sub('Graphs', { tab: 'graphs' })] },
+    ];
     const settings = desktop && settingsSections ? settingsSections : MQ.SETTINGS;
     return [
       { id: 'home', label: 'Home', icon: 'home', page: 'index' },
       { id: 'discover', label: 'Discover', icon: 'discover', page: 'discover', children: kinds },
-      ...(libraries.length ? [{ group: 'Library' }] : []),
+      ...(libraries.length ? [{ group: 'Library' }] : desktop ? [{ group: 'Media' }] : []),
       ...libraries.map(l => {
         /* With several libraries of one kind each entry names its library; the first stands for the kind's page as it is. */
         const twins = (ws.libraries || []).filter(x => x.kind === l.kind);
@@ -1162,15 +1167,16 @@
         return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l,
           children: views(l.kind) };
       }),
-      { group: 'Manage' },
+      ...(desktop ? watching : []),
+      { group: desktop ? 'Acquire' : 'Manage' },
       { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...kinds, sub('People', { tab: 'people' }), ...(desktop && MQ.live && MQ.caller?.kind === 'owner' ? [sub('Viewer access', { tab: 'viewers' })] : [])] },
-      { id: 'activity', label: 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [...activity, ...kinds] : kinds },
+      { id: 'activity', label: desktop ? 'Downloads' : 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [...activity, ...kinds] : kinds },
+      ...(desktop ? [{ group: 'Automate' }] : []),
       ...((desktop && (!MQ.live || MQ.permits('processing'))) || (ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',
         children: [sub('Runs'), sub('Flows', { tab: 'flows' }), sub('Worker', { tab: 'worker' }), sub('Libraries', { tab: 'libraries' }), sub('Rules', { tab: 'rules' }),
           ...(desktop && MQ.permits('settings') ? [{label:'Tdarr setup', page:'settings', hash:{tab:'integrations', role:'processing'}}] : [])] }] : []),
-      { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
-      { id: 'stats', label: 'Statistics', icon: 'play', page: 'stats', children: [...(MQ.live ? [sub('Now playing'), sub('Overview', { tab: 'overview' })] : [sub('Overview')]), sub('History', { tab: 'history' }), sub('Users', { tab: 'users' }), sub('Libraries', { tab: 'libraries' }), sub('Players', { tab: 'players' }), sub('Graphs', { tab: 'graphs' })] },
-      { group: 'Automate' },
+      ...(!desktop ? watching : []),
+      ...(!desktop ? [{ group: 'Automate' }] : []),
       { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), ...(desktop ? [sub('How scoring works', { tab: 'scoring' })] : []), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('Guides', { tab: 'guides' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
       { group: 'System' },
       { id: 'journal', label: 'Journal', icon: 'journal', page: 'journal' },
@@ -1211,6 +1217,7 @@
     if (panel === 'movieImports') return 'config';
     return ['config', 'paths', 'roles'].includes(view) ? view : 'services';
   };
+  MQ.downloadsLabel = () => desktopNav?.matches ? 'Downloads' : 'Activity';
   function integrationLinks(parent, main) {
     const entry = (label, view) => html`<a class="mq-nav-nested" href="${childHref(parent, { hash: { tab: 'integrations', view } })}" data-destination="${view}">${label}</a>`;
     const branch = (name, link, children) => html`<div class="mq-nav-branch">
@@ -1266,6 +1273,7 @@
       const library = $('.mq-nav-item', g);
       const active = !['movies', 'shows', 'library'].includes(here) || library.hasAttribute('aria-current');
       const state = { ...h };
+      if (here === 'stats' && MQ.live && h.tab === 'now') delete state.tab;
       if (here === 'activity' && !h.tab && !h.kind) state.tab = 'queue';
       if (here === 'settings' && desktopNav?.matches && !subs.some(a => JSON.parse(a.dataset.hash).tab === h.tab)) {
         state.tab = JSON.parse(subs[0].dataset.hash).tab;
@@ -1274,7 +1282,7 @@
       for (const a of subs) {
         if (a.dataset.page !== here || !active) continue;
         const want = Object.entries(JSON.parse(a.dataset.hash));
-        const ok = want.length ? want.every(([k, v]) => state[k] === v) : ![...keys].some(k => h[k]);
+        const ok = want.length ? want.every(([k, v]) => state[k] === v) : ![...keys].some(k => state[k]);
         if (ok && want.length > most) { best = a; most = want.length; }
       }
       const branch = $('.mq-nav-branch', g);
@@ -1458,8 +1466,8 @@
       const item = x => html`<a class="mq-menu-item" href="${x.href || (x.page ? MQ.link(x.page) : all)}" style="align-items:flex-start;flex:1"><span class="mq-dot" data-tone="${x.tone || 'bad'}" style="margin-top:6px"></span><span style="display:grid;white-space:normal"><b style="font-weight:550">${x.title}</b><span class="muted" style="font-size:12px">${fmt.attention(x)}</span></span></a>`;
       const row = x => (x.kind === 'removals' ? html`<div style="display:flex;align-items:flex-start">${item({ ...x, href: MQ.to('requests') })}<button type="button" class="mq-btn mq-btn--sm" data-removals style="margin:6px 8px 0 0">Remove</button></div>`
         : x.kind === 'act' && x.act && x.tone === 'warn' ? html`<div style="display:flex;align-items:flex-start">${item(x)}<button type="button" class="mq-btn mq-btn--sm" data-done="${x.act}" style="margin:6px 4px 0 0">Mark done</button><button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}" style="margin:6px 8px 0 0">Mark not sent</button></div>` : item(x));
-      const m = MQ.menu(a, list.length ? html`<div class="mq-menu-label">Needs attention</div>${list.slice(0, 8).map(row)}<div class="mq-menu-sep"></div><a class="mq-menu-item" href="${all}">Open Activity</a>`
-        : html`<div class="mq-search-empty">${ws.counts?.attention ? html`<a class="mq-link" href="${all}">${MQ.plural(ws.counts.attention, 'item')} in Activity</a>` : 'Nothing needs attention'}</div>`, { align: 'end', wide: true });
+      const m = MQ.menu(a, list.length ? html`<div class="mq-menu-label">Needs attention</div>${list.slice(0, 8).map(row)}<div class="mq-menu-sep"></div><a class="mq-menu-item" href="${all}">Open ${MQ.downloadsLabel()}</a>`
+        : html`<div class="mq-search-empty">${ws.counts?.attention ? html`<a class="mq-link" href="${all}">${MQ.plural(ws.counts.attention, 'item')} in ${MQ.downloadsLabel()}</a>` : 'Nothing needs attention'}</div>`, { align: 'end', wide: true });
       m?.el.addEventListener('click', ev => {
         if (ev.target.closest('[data-removals]')) { m.close(); MQ.applyRemovals(list.find(x => x.kind === 'removals'), () => location.reload()); return; }
         const d = ev.target.closest('[data-done]'); if (d) { m.close(); MQ.markDone(d.dataset.done, () => location.reload()); return; }

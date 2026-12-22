@@ -13,6 +13,50 @@
 
   .st [data-reading] { color: var(--text-2); font-size: var(--fs-sm); margin-inline-end: 8px; }
   .st-notice { margin-block-end: 12px; }
+  @media (min-width: 901px) {
+    .st-current-counts.mq-stats { margin-bottom: 16px; background: var(--line); }
+    .st-current-counts .mq-stat { grid-template-columns: 1fr auto; grid-template-rows: auto auto; gap: 0 10px; padding: 10px 14px; }
+    .st-current-counts .mq-stat-label { color: var(--text); font-weight: 600; }
+    .st-current-counts .mq-stat-value { grid-area: 1 / 2 / 3 / 3; }
+    .st-current-counts .mq-stat-sub { grid-area: 2 / 1; font-size: var(--fs-xs); }
+  }
+  .st-sessions { container-type: inline-size; display: grid; align-items: start; grid-template-columns: repeat(auto-fit, minmax(min(100%, 27rem), 1fr)); gap: 16px; }
+  .st-session { overflow-wrap: anywhere; min-width: 0; background: var(--page); border-radius: var(--r-lg); border: 1px solid var(--line); overflow: hidden; }
+  .st-session-main { display: grid; grid-template-columns: clamp(108px, 9vw, 142px) minmax(0, 1fr); gap: 18px; padding: 16px; }
+  .st-cover { aspect-ratio: 2/3; border-radius: var(--r); overflow: hidden; align-self: start; background: var(--raised); }
+  .st-cover--album { aspect-ratio: 1; }
+  .st-cover > * { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .st-cover .mq-noart { display: grid; place-items: center; font-size: 1.7rem; color: var(--text-2); background: var(--raised); }
+  .st-playing { display: flex; flex-direction: column; justify-content: space-between; gap: 12px; }
+  .st-playing h3 { color: var(--text); font-size: 1.23rem; font-weight: 650; line-height: 1.25; margin: 0; }
+  .st-playing-head, .st-delivery, .st-position > div { display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; font-size: var(--fs-sm); color: var(--text-2); }
+  .st-playing-state { display: inline-flex; gap: 7px; align-items: center; font-weight: 600; color: var(--text); }
+  .st-playing-state::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); }
+  .st-playing-state[data-state="playing"]::before { background: var(--ok); }
+  .st-playing-state:is([data-state="paused"], [data-state="buffering"])::before { background: var(--warn); }
+  .st-viewer { display: flex; align-items: center; gap: 10px; }
+  .st-viewer .mq-avatar { flex: none; width: 32px; height: 32px; }
+  .st-viewer strong { font-weight: 600; }
+  .st-viewer small, .st-episode { display: block; color: var(--text-2); margin-top: 3px; font-size: var(--fs-sm); }
+  .st-position { font-variant-numeric: tabular-nums; }
+  .st-position progress { display: block; width: 100%; height: 7px; accent-color: var(--accent); margin-bottom: 5px; }
+  .st-position b { color: var(--text); }
+  .st-delivery { padding: 10px 16px; background: var(--head); border-top: 1px solid var(--line); }
+  .st-stream-facts { display: grid; margin: 0; font-size: var(--fs-sm); }
+  .st-stream-facts > div { display: grid; grid-template-columns: 5rem minmax(0,1fr); align-items: baseline; padding: 5px 16px; }
+  .st-stream-facts > div:first-child { padding-top: 12px; }
+  .st-stream-facts > div:last-child { padding-bottom: 12px; }
+  .st-stream-facts dt { color: var(--text-2); }
+  .st-stream-facts dd { margin: 0; }
+  @container (min-width: 52rem) {
+    .st-session:only-child { max-width: 44rem; }
+    .st-session:only-child:has(.st-stream-facts dt) {
+      display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); grid-template-rows: auto 1fr; max-width: none;
+    }
+    .st-session:only-child:has(.st-stream-facts dt) .st-session-main { grid-row: 1 / 3; border-inline-end: 1px solid var(--line); }
+    .st-session:only-child:has(.st-stream-facts dt) .st-delivery { border-top: 0; }
+    .st-session:only-child .st-stream-facts { align-content: start; }
+  }
   .st-current-table { table-layout: fixed; width: 100%; text-align: start; border-spacing: 0; font-size: var(--fs-md); }
   .st-current-table th, .st-current-table td { padding: 12px 10px; overflow-wrap: anywhere; text-align: start; }
   .st-current-table th { color: var(--text-2); font-size: var(--fs-sm); font-weight: 500; }

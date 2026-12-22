@@ -144,7 +144,7 @@
       ])}`);
     const actions = [];
     if (x.state === 'available') actions.push(MQ.act('Play', { needs: 'server', primary: true, icon: 'play' }));
-    if (['downloading', 'importing', 'searching'].includes(x.state)) actions.push(html`<a class="mq-btn mq-btn--primary" href="${MQ.to('activity', null, { kind: kindOf(x), q: t.title })}">${icon('activity', 'mq-icon--sm')}Open in Activity</a>`);
+    if (['downloading', 'importing', 'searching'].includes(x.state)) actions.push(html`<a class="mq-btn mq-btn--primary" href="${MQ.to('activity', null, { kind: kindOf(x), q: t.title })}">${icon('activity', 'mq-icon--sm')}Open in ${MQ.downloadsLabel()}</a>`);
     if (x.state === 'missing' || (x.state === 'unaired' && aired && x.release !== 'theaters')) actions.push(MQ.act('Search', { needs: 'manager', kind: kindOf(x), primary: true, icon: 'search' }));
     if (x.state === 'unaired' && !aired && inLib) actions.push(html`<button type="button" class="mq-btn" aria-disabled="true" data-tip="${x.kind === 'show' ? 'Searched for when it airs' : 'Searched for on release'}">${icon('search', 'mq-icon--sm')}Search</button>`);
     if (!inLib && !['available', 'downloading', 'importing', 'searching'].includes(x.state)) actions.push(html`<button class="mq-btn${actions.length ? '' : ' mq-btn--primary'}" data-req>${icon('plus', 'mq-icon--sm')}Request${x.kind === 'show' ? ' episode' : ''}</button>`);

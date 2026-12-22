@@ -117,7 +117,7 @@
         show('Unconfirmed', 'warn');
         followGrab(r.data?.act, alive, show);
       } else { row.outcome = null; ctl.patch(row); }
-      MQ.toast(r.data?.detail || r.data?.title || (row.outcome ? "Couldn't confirm the grab. Check Activity." : "Couldn't grab"), row.outcome ? 'warn' : 'bad'); return;
+      MQ.toast(r.data?.detail || r.data?.title || (row.outcome ? "Couldn't confirm the grab. Check " + MQ.downloadsLabel() + "." : "Couldn't grab"), row.outcome ? 'warn' : 'bad'); return;
     }
     if (r.data?.earlier) {
       show('Grabbed', 'ok');
@@ -188,7 +188,7 @@
       r = act ? MQ.actAnswer(act) : { ok:false, status:504 };
     }
     if (r.ok && !MQ.managerReceipt(r.data)) r = { ok:false, status:504 };
-    if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't confirm the search. Check Activity.", 'bad'); return false; }
+    if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't confirm the search. Check " + MQ.downloadsLabel() + ".", 'bad'); return false; }
     const evidence = r.data?.state === 'confirmed' && r.data.act_id ? await MQ.api(`/acts/${encodeURIComponent(r.data.act_id)}`) : null;
     const finished = evidence?.result?.confirmed?.status === 'completed';
     MQ.toast(`${finished ? 'Searched by' : 'Search accepted by'} ${nameOf(r.data?.manager)}`, 'ok');
@@ -250,7 +250,7 @@
     if (r.status === 202) {
       const act = Number.isSafeInteger(r.data?.id) && r.data.id > 0 && await MQ.follow(r.data.id, () => alive());
       if (!alive()) return;
-      r = act ? grabAnswer(act) : { ok: false, status: 504, data: { act: r.data?.id, detail: "Couldn't confirm the grab. Check Activity." } };
+      r = act ? grabAnswer(act) : { ok: false, status: 504, data: { act: r.data?.id, detail: "Couldn't confirm the grab. Check " + MQ.downloadsLabel() + "." } };
     }
     if (!r.ok) {
       /* No clear answer, or a release the client holds already: the grab waits for the owner. */
@@ -507,7 +507,7 @@
   const DONE_STAGES = ['seeding', 'completed', 'failed'];
   function heldDownload(why) {
     const state = DONE_STAGES.includes(why.stage) ? why.stage : null;
-    return html`<span class="mq-native-download"><code>${why.release}</code><a class="mq-link" href="${MQ.to('activity', null, { q: why.release, state })}">Open in Activity</a></span>`;
+    return html`<span class="mq-native-download"><code>${why.release}</code><a class="mq-link" href="${MQ.to('activity', null, { q: why.release, state })}">Open in ${MQ.downloadsLabel()}</a></span>`;
   }
   /* One result: the choice and its reason, then the grab or why nothing was sent; or why it was not searched, with the
      download that holds it. A failed one, and one held by a client that couldn't be read, offers Retry once its run
@@ -575,7 +575,7 @@
       const next = season && run.episodes ? run.episodes[searches.length] : null;
       if (run.state === 'running') status(html`<div class="mq-loading" role="status">${next != null ? `Searching ${fmt.ep(scope.season, next)}` : searching}</div>`);
       else if (run.state === 'failed') status(retry("Couldn't search", run.error));
-      else status(html`${season && run.episodes && !run.episodes.length ? MQ.empty('No wanted episodes', '', 'search') : ''}${searches.some(x => x.grab) ? html`<p><a class="mq-link" href="${MQ.to('activity')}">Open Activity</a></p>` : ''}`);
+      else status(html`${season && run.episodes && !run.episodes.length ? MQ.empty('No wanted episodes', '', 'search') : ''}${searches.some(x => x.grab) ? html`<p><a class="mq-link" href="${MQ.to('activity')}">Open ${MQ.downloadsLabel()}</a></p>` : ''}`);
     }
     async function follow() {
       let misses = 0;

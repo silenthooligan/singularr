@@ -100,6 +100,11 @@ impl AppState {
         self.1.as_ref().map_or(&self.pool, |u| &u.pool)
     }
 
+    /// The shared, applied generation used to qualify short-lived media references.
+    pub(super) fn applied_revision(&self) -> i64 {
+        self.1.as_ref().map_or(0, |u| *u.applied.borrow())
+    }
+
     /// Another owner replica may have just saved a revision and still be draining this one.
     pub async fn plex_is_current(&self) -> AppResult<bool> {
         let Some(updates) = &self.1 else {

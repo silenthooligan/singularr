@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.3.3-dev.1"
+    "version": "0.3.4-dev.1"
   },
   "paths": {
     "/api/v1/account": {
@@ -14748,6 +14748,76 @@
         }
       }
     },
+    "/api/v1/server/sessions/{id}/poster": {
+      "get": {
+        "tags": [
+          "server"
+        ],
+        "summary": "A short-lived reference issued by the current session list. No arbitrary server or item.",
+        "description": "**Grant:** `stats`, whole or narrowed.",
+        "operationId": "session_poster",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Artwork reference from a live session",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified artwork",
+            "content": {
+              "image/jpeg": {},
+              "image/png": {},
+              "image/webp": {}
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The media server is changing"
+          }
+        }
+      }
+    },
     "/api/v1/settings": {
       "get": {
         "tags": [
@@ -25201,6 +25271,16 @@
               "null"
             ],
             "description": "`SDR`, `HDR10`, `HDR10+`, `HLG`, `PQ`, `HDR`, or Dolby Vision with the layer it plays as\nwithout it: `DV`, `DV HDR10`, `DV HDR10+`, `DV HLG`, `DV SDR`."
+          },
+          "subtitleTracks": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/SubtitleTrack"
+            },
+            "description": "Absent when only a language summary or no stream listing was provided."
           },
           "video": {
             "type": [
@@ -42225,6 +42305,13 @@
             "$ref": "#/components/schemas/PlayDelivery",
             "description": "How the video and the audio reach the player, with the file's and the stream's\nresolution and bitrate."
           },
+          "durationMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
           "episode": {
             "type": [
               "integer",
@@ -42242,6 +42329,13 @@
               "null"
             ],
             "description": "`home` or `outside`."
+          },
+          "offsetMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           },
           "person": {
             "type": [
@@ -42261,6 +42355,13 @@
               "string",
               "null"
             ]
+          },
+          "poster": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Artwork through this workspace. No player URL or access token is sent to the client."
           },
           "product": {
             "type": [
@@ -42302,6 +42403,13 @@
           },
           "title": {
             "type": "string"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },
@@ -43672,6 +43780,37 @@
           "unknown",
           "optional"
         ]
+      },
+      "SubtitleTrack": {
+        "type": "object",
+        "description": "Only the subtitle facts needed by the library. Never retain the server's stream URL.",
+        "properties": {
+          "codec": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "external": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "None when the listing cannot distinguish a separate file from an embedded track."
+          },
+          "forced": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "Summary": {
         "type": "object",

@@ -52,8 +52,15 @@ impl Endpoint for Configured {
         } else {
             "image/jpeg,image/png,image/webp"
         };
-        let mut res = self.out.send(req.header("Accept", accept)).await?;
-        expect_ok(&url, &res)?;
+        let req = req.header("Accept", accept);
+        let mut res = if matches!(kind, Read::Poster) {
+            self.out.send_limited(req, 4 * 1024 * 1024).await?
+        } else {
+            self.out.send(req).await?
+        };
+        if !(matches!(kind, Read::Poster) && matches!(res.status, 401 | 403 | 404 | 410)) {
+            expect_ok(&url, &res)?;
+        }
         res.headers
             .retain(|(name, _)| name.eq_ignore_ascii_case("content-type"));
         Ok(res)
@@ -116,6 +123,24 @@ mod tests {
             web_url: None,
         };
         connect(&config, dialect, Outbound::with_transport(allow, recorded)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn playback_posters_use_the_dialect_and_require_a_decodable_image() {
+        for (dialect, base) in [(Dialect::Jellyfin, JELLYFIN), (Dialect::Emby, EMBY)] {
+            let recorded = Recorded::new();
+            let reader = server(dialect, base, recorded.clone());
+            let root = api_root(base, dialect);
+            let path = format!("{root}/Items/42/Images/Primary");
+            let png = include_bytes!("../../tests/fixtures/native_poster.png");
+            let headers = &[("content-type", "image/png")];
+            recorded.answer_bytes_with(Method::Get, &path, 200, png, headers);
+            let result = reader.poster("42", 342).await.unwrap().unwrap();
+            assert_eq!(result.bytes.as_slice(), png);
+            recorded.answer_with(Method::Get, &path, 200, "invalid", headers);
+            assert!(reader.poster("42", 342).await.is_err());
+            assert!(reader.poster("bad/key", 342).await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]

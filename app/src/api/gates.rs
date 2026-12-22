@@ -531,6 +531,7 @@ pub const GATES: &[Gate] = &[
     gate_of("get", "/stats/options", STATS, Does::Read),
     // Who watches what now: a person, a player, a title, live.
     gate_of("get", "/server/sessions", STATS, Does::Read),
+    gate_of("get", "/server/sessions/{id}/poster", STATS, Does::Read),
 ];
 
 /// The routes that read with a POST: every key may call them.
@@ -1207,6 +1208,9 @@ mod tests {
         );
         assert!(decide(&reader, "post", Some("/no-such-route")).is_err());
         assert!(decide(&everything, "post", Some("/no-such-route")).is_err());
+        let poster = Some("/server/sessions/{id}/poster");
+        assert!(decide(&reader, "get", poster).is_err());
+        assert!(decide(&key(vec![Grant::whole(Area::Stats)]), "get", poster).is_ok());
         // No route named: the fallback answers a read; a key's change is refused, the owner's not.
         assert!(decide(&reader, "get", None).is_ok(), "the fallback answers");
         assert!(decide(&everything, "post", None).is_err());

@@ -1025,6 +1025,7 @@ mod tests {
             decision: TRANSCODE.into(),
             rating_key: Some("109882".into()),
             show_key: None,
+            album_key: None,
             session_id: Some(id.into()),
             account_id: Some(1),
             library_key: Some("1".into()),

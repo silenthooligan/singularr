@@ -112,7 +112,7 @@
         <tbody>${jobs.map(step)}</tbody></table></div>
       <div class="sv-next">
         <section><h3>Compare a release</h3><p>Open a movie or episode and search for releases. <a class="mq-link" href="${MQ.to('rules')}">Quality profiles</a> score them here. Saving a rule leaves Radarr and Sonarr profiles unchanged.</p></section>
-        <section><h3>Follow a download</h3><p>Use <a class="mq-link" href="${MQ.to('activity')}">Activity</a> to follow the queue and history. A successful grab still needs an import before the file is available.</p></section>
+        <section><h3>Follow a download</h3><p>Use <a class="mq-link" href="${MQ.to('activity')}">${MQ.downloadsLabel()}</a> to follow the queue and history. A successful grab still needs an import before the file is available.</p></section>
         <section><h3>Check ownership</h3><p>${available('libraries') ? html`<a class="mq-link" href="#tab=libraries">Libraries</a>` : 'Libraries'} can have their own management settings. Check the destination and manager before changing the workspace path.</p></section>
       </div>
     </div>`;

@@ -563,6 +563,9 @@ fn file_media(info: Option<&Value>) -> FileMedia {
         audio: names.audio,
         channels: names.channels,
         languages: facts.languages,
+        subtitle_tracks: info
+            .and_then(|m| m.get("subtitleTracks"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
     }
 }
 
@@ -1596,6 +1599,29 @@ mod tests {
     use super::*;
     use crate::engines::DownloadStatus;
     use chrono::Utc;
+
+    #[test]
+    fn file_subtitle_origins_survive_the_native_catalog() {
+        use crate::catalog::server_files::media_info;
+        use crate::engines::ServerFile;
+        use singularr_sdk::kinds::SubtitleTrack;
+
+        let mut file = ServerFile::default();
+        assert_eq!(file_media(media_info(&file).as_ref()).subtitle_tracks, None);
+        for tracks in [
+            vec![],
+            vec![SubtitleTrack {
+                language: Some("spa".into()),
+                codec: Some("ass".into()),
+                external: Some(true),
+                forced: Some(true),
+            }],
+        ] {
+            file.subtitle_tracks = Some(tracks);
+            let media = file_media(media_info(&file).as_ref());
+            assert_eq!(media.subtitle_tracks, file.subtitle_tracks);
+        }
+    }
 
     #[test]
     fn file_location_uses_its_own_folder_and_preserves_nested_episode_paths() {

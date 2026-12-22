@@ -164,7 +164,7 @@
           } else {
             status.textContent = [400, 403, 404].includes(result.status)
               ? 'Recording unavailable or changed. Check the destination again.'
-              : 'Run unconfirmed. Check Activity before retrying.';
+              : `Run unconfirmed. Check ${MQ.downloadsLabel()} before retrying.`;
           }
         }, { once: true });
       });

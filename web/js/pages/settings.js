@@ -437,7 +437,7 @@
             search: [['Direct indexers', feeds ? html`<a class="mq-link" href="${roleHref('indexers')}">${fmt.num(enabled)} enabled</a>` : ''], ['Indexer managers', r.services.length ? '' : MQ.stack.listWords(d.integrations.filter(i => i.group === 'indexers' && i.configured !== false).map(i => i.name))]],
             import: [['Placement worker', d.placementWorker ? 'Configured' : 'Not configured'], ['Native libraries', nativeLibraries == null ? '' : fmt.num(nativeLibraries)]],
             requests: [['Portal', ws.portal?.url ? html`<a class="mq-link" href="${ws.portal.url}">${addressHost({ address: ws.portal.url }) || ws.portal.url}</a>` : html`<a class="mq-link" href="#tab=portal">Not set</a>`]],
-            playback: [['Media server', server ? server.name : 'Not configured'], ['Plays', html`<a class="mq-link" href="${MQ.to('stats')}">Statistics</a>`]],
+            playback: [['Media server', server ? server.name : 'Not configured'], ['Plays', html`<a class="mq-link" href="${MQ.to('stats')}">${width.matches ? 'Playback' : 'Statistics'}</a>`]],
           }[r.id] || [];
           return pairs.length ? MQ.facts(pairs, 'mq-facts--wide') : '';
         };

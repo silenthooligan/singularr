@@ -446,7 +446,7 @@ async fn admit_plex_view(
     next: axum::middleware::Next,
 ) -> Response {
     let path = req.uri().path();
-    let poster = path.starts_with("/library/posters/");
+    let poster = path.starts_with("/library/posters/") || path.starts_with("/server/sessions/");
     let live_view = matches!(path, "/server/sessions" | "/music" | "/library/videos")
         || path.starts_with("/music/")
         || path.starts_with("/library/videos/")

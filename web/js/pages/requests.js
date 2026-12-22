@@ -424,7 +424,7 @@
     const activityHref = MQ.to('activity', null, { kind: show ? 'show' : 'movie', q: t.title });
     const bad = ['attention', 'failed'].includes(r.status);
     const body = () => html`
-      ${r.note ? html`<div class="mt-3">${MQ.callout(r.status === 'requested' ? 'Limit reached' : bad ? MQ.state(r.status).label : 'Note', r.note, bad ? 'bad' : r.status === 'requested' ? 'warn' : 'info', queue.length && bad ? html`<a class="mq-btn mq-btn--sm" href="${activityHref}">Open in Activity</a>` : '')}</div>` : ''}
+      ${r.note ? html`<div class="mt-3">${MQ.callout(r.status === 'requested' ? 'Limit reached' : bad ? MQ.state(r.status).label : 'Note', r.note, bad ? 'bad' : r.status === 'requested' ? 'warn' : 'info', queue.length && bad ? html`<a class="mq-btn mq-btn--sm" href="${activityHref}">Open in ${MQ.downloadsLabel()}</a>` : '')}</div>` : ''}
       ${r.status === 'declined' && r.decided?.reason ? html`<div class="mt-3">${MQ.callout('Declined', r.decided.reason, 'info')}</div>` : ''}
       <h4>Request</h4>${askedBlock(r)}
       <h4>Requested by</h4>${personBlock(r)}
@@ -436,7 +436,7 @@
       ${queue.length ? html`<h4>Queue</h4><div class="mq-panel"><div class="mq-list">${queue.map(q => html`<a class="mq-list-row rq-qrow" href="${activityHref}"><div><b>${q.episode ? html`<span class="mq-coord">${fmt.ep(q.episode.season, q.episode.number)}</span> <span class="muted" style="font-weight:400">${q.episode.title || ''}</span>` : q.pack ? `Season ${q.pack.season}` : q.edition || 'Movie'}</b><small class="mono">${q.release || ''}</small></div>${MQ.progress(q.progress, TONE[q.attention ? 'attention' : q.stage] || 'info')}${MQ.stateDot(q.attention ? 'attention' : q.stage)}</a>`)}</div></div>` : ''}
       <h4>Timeline</h4>${timeline(r)}`;
     const foot = html`${decide(r, false)}${!isWait(r) ? MQ.act('Edit request', { icon: 'edit', ghost: true, needs: 'requests' }) : ''}${MQ.act('Remove request', { icon: 'trash', ghost: true, needs: 'requests' })}
-      <span class="mq-spacer"></span>${r.queue?.length ? html`<a class="mq-btn mq-btn--ghost" href="${activityHref}">${icon('activity', 'mq-icon--sm')}Activity</a>` : ''}<a class="mq-btn mq-btn--ghost" href="${MQ.link(t.id)}">Open title${icon('right', 'mq-icon--sm')}</a>`;
+      <span class="mq-spacer"></span>${r.queue?.length ? html`<a class="mq-btn mq-btn--ghost" href="${activityHref}">${icon('activity', 'mq-icon--sm')}${MQ.downloadsLabel()}</a>` : ''}<a class="mq-btn mq-btn--ghost" href="${MQ.link(t.id)}">Open title${icon('right', 'mq-icon--sm')}</a>`;
     const d = MQ.drawer({
       title: html`<a href="${MQ.link(t.id)}">${t.title}</a>${t.year ? html` <span class="muted" style="font-weight:400">${t.year}</span>` : ''}`,
       label: t.title, wide: true,
@@ -459,7 +459,7 @@
     MQ.menu(btn, [
       { label: 'Open details', icon: 'panel', onClick: () => MQ.hash.set({ id: r.id }) },
       { label: 'Open title', icon: kindOf(r), href: MQ.link(r.title.id) },
-      r.queue?.length ? { label: 'Open in Activity', icon: 'activity', href: MQ.to('activity', null, { kind: kindOf(r), q: r.title.title }) } : null,
+      r.queue?.length ? { label: 'Open in ' + MQ.downloadsLabel(), icon: 'activity', href: MQ.to('activity', null, { kind: kindOf(r), q: r.title.title }) } : null,
       '-',
       { label: 'Edit request', icon: 'edit', disabled: true, tip: MQ.needTip('requests') },
       ['attention', 'failed'].includes(r.status) ? { label: 'Search again', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', kindOf(r)) } : null,

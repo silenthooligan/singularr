@@ -144,6 +144,10 @@ pub fn media_info(f: &ServerFile) -> Option<Value> {
         "subtitles",
         (!f.subtitle_languages.is_empty()).then(|| Value::from(f.subtitle_languages.join("/"))),
     );
+    put(
+        "subtitleTracks",
+        f.subtitle_tracks.as_ref().map(|tracks| json!(tracks)),
+    );
     (!m.is_empty()).then_some(Value::Object(m))
 }
 

@@ -1278,6 +1278,17 @@ pub struct EpisodeInventory {
     pub readable_shows: std::collections::HashSet<String>,
 }
 
+/// Only the subtitle facts needed by the library. Never retain the server's stream URL.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SubtitleTrack {
+    pub language: Option<String>,
+    pub codec: Option<String>,
+    /// None when the listing cannot distinguish a separate file from an embedded track.
+    pub external: Option<bool>,
+    pub forced: Option<bool>,
+}
+
 /// One file of a movie or of episodes, as a media server's listing names it (Plex's `Part` of a
 /// `Media`): where it is, its size and what the server read of it. A file Plex lists under two
 /// or more episodes is one file holding each of them.
@@ -1310,6 +1321,7 @@ pub struct ServerFile {
     /// The languages of the audio and subtitle streams, where the listing gives them.
     pub audio_languages: Vec<String>,
     pub subtitle_languages: Vec<String>,
+    pub subtitle_tracks: Option<Vec<SubtitleTrack>>,
     /// The edition title of the movie it belongs to (`Director's Cut`).
     pub edition: Option<String>,
     pub added: Option<DateTime<Utc>>,
@@ -1415,6 +1427,8 @@ pub struct ServerSession {
     pub rating_key: Option<String>,
     /// An episode's show, by the server's key of the show.
     pub show_key: Option<String>,
+    /// Album cover for a music session, scoped to this server.
+    pub album_key: Option<String>,
     /// The server's id of the session, unique while it plays.
     pub session_id: Option<String>,
     /// The person's account on the server, by the server's id of it.

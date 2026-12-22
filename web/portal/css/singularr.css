@@ -1322,18 +1322,24 @@
     .mq-copy-table .mq-mobile-label { display: block; margin-block-end: 2px; color: var(--text-2); font-size: var(--fs-xs); font-weight: 600; }
   }
   .mq-copy-name > button { display: none; }
+  @media (max-width: 900px) { .mq-ep .mq-ep-subs, .mq-copy-table .mq-table .mq-file-row .mq-copy-subs { display: none; } }
   @media (min-width: 901px) {
     .mq-copy-sort { display: flex; justify-content: flex-end; }
     .mq-copy-table .mq-table, .mq-copy-table .mq-table tbody { display: block; }
     .mq-copy-table .mq-table thead { display: none; }
+    [data-companions]:not(:empty) { margin-block-start: var(--s4); }
+    [data-companions] h3 { font-size: var(--fs-md); font-weight: 650; margin-block: var(--s4) var(--s1); }
+    [data-companions] .mq-section-note, .mq-copy-details .mq-section-note { margin-block: var(--s2); font-size: var(--fs-sm); line-height: 1.5; }
+    .mq-companion-list { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-lg); }
+    .mq-companion-list li { padding: 6px 12px; }
     .mq-copy-table .mq-table tbody tr.mq-file-row {
-      display: grid; grid-template-columns: minmax(0,1.3fr) minmax(0,1fr) minmax(5rem,.75fr) minmax(0,2fr) clamp(8rem,11vw,10rem) 4.75rem;
+      display: grid; grid-template-columns: minmax(0,1.3fr) minmax(0,1fr) minmax(0,1.4fr) minmax(5rem,.75fr) minmax(0,1.8fr) clamp(8rem,11vw,10rem) 4.75rem;
       gap: 8px 12px; align-items: start; padding: 10px 14px 12px;
     }
     .mq-copy-table .mq-file-row + .mq-file-row { border-block-start: 1px solid var(--line); }
     .mq-copy-table .mq-table .mq-file-row td { display: block; width: auto; min-width: 0; padding: 0; border: 0; }
     .mq-copy-table .mq-table .mq-file-row td[data-k="filename"] {
-      grid-area: 1 / 1 / 2 / 5; padding-bottom: 6px; border-bottom: 1px solid var(--line);
+      grid-area: 1 / 1 / 2 / 6; padding-bottom: 6px; border-bottom: 1px solid var(--line);
     }
     .mq-copy-name { display: flex; align-items: center; gap: 6px; }
     .mq-copy-name > button { display: inline-flex; flex: none; }
@@ -1342,17 +1348,19 @@
     .mq-copy-filename { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; }
     .mq-copy-table td[data-k="picture"] { grid-area: 2 / 1; }
     .mq-copy-table td[data-k="audio"] { grid-area: 2 / 2; }
-    .mq-copy-table td[data-k="size"] { grid-area: 2 / 3; }
-    .mq-copy-table td[data-k="formats"] { grid-area: 2 / 4; }
+    .mq-ep small.mq-ep-subs { max-inline-size: none; color: var(--text-2); white-space: normal; overflow-wrap: anywhere; font-size: var(--fs-xs); }
+    .mq-copy-table td[data-k="subtitles"] { grid-area: 2 / 3; }
+    .mq-copy-table td[data-k="size"] { grid-area: 2 / 4; }
+    .mq-copy-table td[data-k="formats"] { grid-area: 2 / 5; }
     .mq-copy-table .mq-mobile-label { display: block; margin-bottom: 3px; color: var(--text-2); font-size: var(--fs-xs); font-weight: 550; }
     .mq-copy-table .mq-table .mq-file-row td[data-k="target"] {
-      grid-area: 1 / 5 / 3 / 6; display: grid; align-self: stretch; align-content: center; padding: 6px;
+      grid-area: 1 / 6 / 3 / 7; display: grid; align-self: stretch; align-content: center; padding: 6px;
       border-radius: var(--r-sm); background: color-mix(in srgb, var(--accent) 9%, var(--panel));
     }
     .mq-copy-table .mq-copy-value .mq-file-score, .mq-copy-details .mq-file-score {
       color: var(--accent-2); font-variant-numeric: tabular-nums; font-size: 1.5rem; font-weight: 650;
     }
-    .mq-copy-table .mq-table .mq-file-row td[data-k="actions"] { grid-area: 1 / 6 / 3 / 7; align-self: center; }
+    .mq-copy-table .mq-table .mq-file-row td[data-k="actions"] { grid-area: 1 / 7 / 3 / 8; align-self: center; }
   }
   @media (pointer: coarse) { .mq-file-details-btn, .mq-companion-list .mq-btn, [data-retry-files] { min-block-size: 36px; } }
   @media (max-width: 700px) {
