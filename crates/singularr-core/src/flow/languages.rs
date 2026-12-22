@@ -518,7 +518,7 @@ pub const LANGUAGES: [(&str, &str); 506] = [
 
 /// ISO 639-1 primary tags paired with the terminology code in the ISO 639-2 table above.
 /// Verification accepts every pair, independent of the installation's locale choices.
-pub(super) fn terminology(tag: &str) -> Option<&'static str> {
+pub fn terminology(tag: &str) -> Option<&'static str> {
     Some(match tag {
         "aa" => "aar",
         "ab" => "abk",

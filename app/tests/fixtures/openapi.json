@@ -25275,6 +25275,16 @@
             ],
             "description": "`SDR`, `HDR10`, `HDR10+`, `HLG`, `PQ`, `HDR`, or Dolby Vision with the layer it plays as\nwithout it: `DV`, `DV HDR10`, `DV HDR10+`, `DV HLG`, `DV SDR`."
           },
+          "sidecars": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SidecarScan"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "subtitleTracks": {
             "type": [
               "array",
@@ -36017,6 +36027,46 @@
           }
         }
       },
+      "PlacedVideo": {
+        "type": "object",
+        "required": [
+          "fileName",
+          "library",
+          "episodes",
+          "sidecars"
+        ],
+        "properties": {
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "fileName": {
+            "type": "string"
+          },
+          "library": {
+            "type": "string"
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "sidecars": {
+            "$ref": "#/components/schemas/SidecarScan"
+          }
+        }
+      },
       "PlanFacts": {
         "type": "object",
         "description": "What the probe found of the file.",
@@ -42902,6 +42952,47 @@
           }
         }
       },
+      "Sidecar": {
+        "type": "object",
+        "description": "Subtitle facts read from the names beside one verified file, without exposing paths.",
+        "required": [
+          "codec",
+          "forced",
+          "sdh"
+        ],
+        "properties": {
+          "codec": {
+            "type": "string"
+          },
+          "forced": {
+            "type": "boolean"
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sdh": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SidecarScan": {
+        "type": "object",
+        "properties": {
+          "tracks": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/Sidecar"
+            },
+            "description": "None when the directory or identity cannot be verified. Empty means checked."
+          }
+        }
+      },
       "SignInBody": {
         "type": "object",
         "description": "Sign in with the email address and the password, and with the second factor on, a code from\nthe authenticator app or a recovery code.",
@@ -45456,6 +45547,13 @@
               "string",
               "null"
             ]
+          },
+          "placedFiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PlacedVideo"
+            },
+            "description": "Read back after placement, awaiting media server discovery."
           },
           "plays": {
             "oneOf": [

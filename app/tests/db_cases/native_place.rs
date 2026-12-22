@@ -383,6 +383,41 @@ async fn a_movie_and_one_episode_of_a_season_pack_are_copied_into_empty_slots() 
         .await
         .unwrap();
     assert_eq!(states, ["placed", "placed"], "open for the media server");
+    // While the media server has not listed the videos, verify each placement
+    // by the worker receipt and sampled content. Only the test writes captions.
+    let titles: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM titles WHERE tmdb_id IN (4242,4343)")
+            .fetch_one(fx.pool())
+            .await
+            .unwrap();
+    assert_eq!(titles, 0);
+    let app = routes::router(fx.st.clone());
+    let (reader, _) = granted(&fx.st, "Library only", vec![Grant::whole(Area::Library)]).await;
+    for (kind, tmdb, destination) in [("movie", 4242, &files[0].0), ("show", 4343, &files[1].0)] {
+        let path = format!("/api/v1/metadata/titles/{kind}/{tmdb}");
+        let caption = Path::new(destination).with_extension("en.forced.sdh.srt");
+        std::fs::write(&caption, b"fixture").unwrap();
+        let answer = super::get_ok(&app, &path).await;
+        let placed = &answer["placedFiles"];
+        assert_eq!(placed.as_array().map(Vec::len), Some(1), "{answer}");
+        assert_eq!(
+            placed[0]["sidecars"]["tracks"],
+            json!([{"language":"en","codec":"srt","forced":true,"sdh":true}])
+        );
+        let (status, _, body) = call(
+            &app,
+            "GET",
+            &path,
+            &[("authorization", reader.as_str())],
+            None,
+        )
+        .await;
+        assert!(matches!(status, StatusCode::OK | StatusCode::FORBIDDEN));
+        assert!(body["placedFiles"].is_null());
+        std::fs::remove_file(caption).unwrap();
+        let refreshed = super::get_ok(&app, &path).await;
+        assert_eq!(refreshed["placedFiles"][0]["sidecars"]["tracks"], json!([]));
+    }
     let acts = place_acts(&fx).await;
     assert_eq!(acts.len(), 2);
     assert!(

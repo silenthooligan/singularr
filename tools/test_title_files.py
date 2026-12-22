@@ -260,6 +260,58 @@ def check(browser, base, width):
         expect(drawer).to_contain_text("English · SRT")
         expect(drawer).to_contain_text("Spanish · ASS · Forced")
         page.keyboard.press("Escape")
+        media = record["library"]["editions"][0]["files"][0]["media"]
+        media["sidecars"] = dict(tracks=[dict(language="spa", codec="ass", forced=True, sdh=True)])
+        record["placedFiles"] = [dict(library="Cinema", fileName="Next.Extended.mkv",
+                                                 edition="Extended", sidecars=media["sidecars"])]
+        page.reload()
+        pending = page.get_by_role("region", name="Placed files")
+        expect(pending).to_contain_text("Awaiting server confirmation")
+        expect(pending).to_contain_text("Spanish · ASS · Forced · SDH")
+        expect(pending).to_contain_text("Next.Extended.mkv")
+        native.get_by_role("button", name="File details for " + long_name).click()
+        expect(drawer).to_contain_text("English · SRT")
+        expect(drawer.get_by_text("Spanish · ASS · Forced · SDH", exact=True)).to_have_count(1)
+        expect(drawer).to_contain_text("1 matching subtitle file")
+        page.keyboard.press("Escape")
+        held = record.pop("library")
+        page.reload()
+        expect(pending).to_contain_text("Next.Extended.mkv")
+        expect(page.locator(".mq-files-empty")).to_have_count(0)
+        record["library"] = held
+        record.pop("placedFiles")
+        media["sidecars"] = dict(tracks=[dict(language="spa", codec="ass", forced=False, sdh=False)])
+        page.reload()
+        native.get_by_role("button", name="File details for " + long_name).click()
+        expect(drawer).to_contain_text("Reported only")
+        expect(drawer).to_contain_text("Spanish · ASS · Forced")
+        expect(drawer.get_by_text("Spanish · ASS", exact=True)).to_have_count(1)
+        page.keyboard.press("Escape")
+        if width == 1440:
+            ordinary = dict(language="spa", codec="ass", external=True)
+            media["sidecars"]["tracks"].insert(0, dict(language="spa", codec="ass", forced=True, sdh=False))
+            for reported in ([ordinary, tracks[1]], [tracks[1], ordinary]):
+                media["subtitleTracks"] = reported
+                page.reload()
+                native.get_by_role("button", name="File details for " + long_name).click()
+                expect(drawer).to_contain_text("2 matching subtitle files")
+                expect(drawer).not_to_contain_text("Reported only")
+                page.keyboard.press("Escape")
+            media["subtitleTracks"] = tracks
+        media["sidecars"] = dict(tracks=[])
+        page.reload()
+        expect(pending).to_have_count(0)
+        expect(native.locator(".mq-copy-subs")).not_to_contain_text("Spanish")
+        native.get_by_role("button", name="File details for " + long_name).click()
+        expect(drawer).to_contain_text("No matching subtitle files")
+        expect(drawer).to_contain_text("Reported only")
+        page.keyboard.press("Escape")
+        media["sidecars"] = dict(tracks=None)
+        page.reload()
+        native.get_by_role("button", name="File details for " + long_name).click()
+        expect(drawer).to_contain_text("Could not verify files")
+        page.keyboard.press("Escape")
+        media.pop("sidecars")
         record["library"].pop("nativeHoldings")
         record["library"]["manager"] = manager
     record["dates"] = {"release": "2026-10-16"}
@@ -276,6 +328,7 @@ def check(browser, base, width):
     expect(page.locator("#files")).to_contain_text("Score pending")
     episode["file"].update(scorePending=False, score=200, fileName=long_name)
     episode["file"]["media"]["subtitleTracks"] = tracks
+    episode["file"]["media"]["sidecars"] = dict(tracks=[dict(language="spa", codec="ass", forced=True, sdh=True)])
     page.goto(f"{base}/title?id=show-42#at=library")
     season_open = page.get_by_role("button", name="Season 1", exact=True)
     if season_open.get_attribute("aria-expanded") == "false":
@@ -291,6 +344,7 @@ def check(browser, base, width):
     expect(drawer.get_by_role("heading", name="Playback")).to_be_visible()
     expect(drawer).to_contain_text("English · SRT")
     expect(drawer).to_contain_text("Spanish · ASS · Forced")
+    expect(drawer).to_contain_text("Spanish · ASS · Forced · SDH")
     expect(drawer).to_contain_text("Gain at least 25 points (+200 to +225)")
     expect(drawer.locator(".mq-trace")).to_contain_text("Edition")
     expect(drawer.get_by_role("link", name="How scoring works")).to_have_attribute("href", "/rules#tab=scoring&scoring=cinema&held=200")

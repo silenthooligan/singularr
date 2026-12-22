@@ -105,6 +105,21 @@ pub fn stat(root: &Path, relative: &str) -> io::Result<Option<(EntryKind, u64)>>
     }
 }
 
+/// Metadata of the directory opened without following a link, for validating
+/// a bounded listing before reusing it on another file in the same folder.
+pub fn folder_metadata(root: &Path, relative: &str) -> io::Result<std::fs::Metadata> {
+    let parts = parts(relative)?;
+    #[cfg(target_os = "linux")]
+    {
+        File::from(linux::folder(root, &parts)?).metadata()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root, parts);
+        Err(unsupported())
+    }
+}
+
 /// The regular file at `relative` below `root`, opened read-only: every folder of the way and the
 /// file itself with `O_NOFOLLOW`.
 pub fn open(root: &Path, relative: &str) -> io::Result<File> {
@@ -147,7 +162,7 @@ mod linux {
         .union(OFlags::CLOEXEC);
 
     /// The folder at `parts` below `root`, each part opened as a folder without following a link.
-    fn folder(root: &Path, parts: &[&str]) -> io::Result<OwnedFd> {
+    pub(super) fn folder(root: &Path, parts: &[&str]) -> io::Result<OwnedFd> {
         let mut fd = open(root, DIR, Mode::empty())?;
         for part in parts {
             fd = openat(&fd, *part, DIR, Mode::empty())?;

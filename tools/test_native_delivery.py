@@ -80,6 +80,13 @@ def exercise(action, kind=None, identity=None, state=None):
             assert answer["edition"] == "Extended"
         else:
             owner(path, "POST")
+    elif action == "subtitles":
+        placed, = owner(f"/metadata/titles/{kind}/{TITLES[kind]}")["placedFiles"]
+        assert placed["library"] == ("Films" if kind == "movie" else "Series")
+        if kind == "show":
+            assert placed["season"] == 1 and placed["episodes"] == [1]
+        track, = placed["sidecars"]["tracks"]
+        assert track == dict(language="en", codec="srt", forced=True, sdh=True)
     elif action == "match":
         (STATE / "match-edition").touch()
     elif action == "list":
@@ -347,6 +354,18 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
             receipt(kind, identity, "importing")
             assert sql(f"""SELECT count(*) FROM events WHERE kind='request_status_changed'
                            AND body->>'intent_id'='{identity}' AND body->>'to'='available'""") == "0"
+            # Add just the test subtitles to the disposable volume. The workspace
+            # still has a read-only mount and the server has not listed the file.
+            docker("run", "--rm", "--network", "none", "--cap-drop", "ALL", "--user", "12001:12001",
+                   "--read-only", "-v", storage + ":/library", PYTHON, "python", "-c", """
+from pathlib import Path
+import sys
+video, = [p for p in Path("/library", sys.argv[1]).rglob("*.mkv") if p != Path(sys.argv[2])]
+video.with_suffix(".en.forced.sdh.srt").write_text("1\\n00:00:00,000 --> 00:00:01,000\\nFixture\\n")
+video.with_name("Another cut.en.srt").write_text("other")
+""", kind + "s", NEIGHBOR)
+            phase("subtitles", kind)
+            receipt(kind, identity, "importing")
             phase("list", kind)
             if kind == "movie":
                 # Plex can list the exact file under a different cut. Wait for

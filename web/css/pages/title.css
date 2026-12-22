@@ -16,3 +16,10 @@
   .mq-rename tr[data-status="changed"] td:nth-child(2) { color: var(--ok); }
   .mq-dialog:has(.mq-rename) { inline-size: min(1100px, calc(100vw - 48px)); }
 }
+
+@media (min-width: 901px) {
+  .mq-placed-files { display: grid; gap: 10px; padding: 14px 16px; margin-block: 12px; }
+  .mq-placed-files h3 { font-size: var(--fs-sm); color: var(--text-2); margin: 0; }
+  .mq-placed-files > div { display: grid; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
+  .mq-placed-files .mq-copy-filename { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}

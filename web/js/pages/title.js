@@ -747,19 +747,64 @@
   const filenameText = name => MQ.join(name.split(/(?<=[\]}.])/u), raw('<wbr>'));
 
   const subtitleOrigin = track => track.external === true ? 'Separate file' : track.external === false ? 'Embedded' : 'Origin unknown';
+  const trackWords = t => [fmt.lang(t.language) || 'Language unknown', t.codec?.toUpperCase(),
+    t.forced ? 'Forced' : '', t.sdh ? 'SDH' : ''].filter(Boolean).join(' · ');
   function subtitles(f) {
-    const tracks = f.media?.subtitleTracks;
-    if (Array.isArray(tracks) && tracks.length) {
-      const names = tracks.map(t => t.language || 'und');
-      const origin = [...new Set(tracks.map(subtitleOrigin))].join(' · ');
-      return { main: fmt.langs(names), detail: origin, rows: tracks.map(t => [
-        subtitleOrigin(t), [fmt.lang(t.language) || 'Language unknown', t.codec?.toUpperCase(), t.forced ? 'Forced' : ''].filter(Boolean).join(' · '),
-      ]) };
+    const reports = f.media?.subtitleTracks;
+    const scan = f.media?.sidecars;
+    const checked = Array.isArray(scan?.tracks);
+    const tracks = (reports || []).filter(t => !checked || t.external !== true);
+    const local = checked ? scan.tracks.map(t => ({...t, external:true})) : [];
+    const all = [...tracks, ...local];
+    const rows = tracks.map(t => [subtitleOrigin(t), trackWords(t)]);
+    rows.push(...local.map(t => ['Separate file', trackWords(t)]));
+    const summary = !Array.isArray(reports) && fmt.langs(f.subs);
+    if (summary) rows.push(['Origin unknown', fmt.langs(f.subs, 99)]);
+    if (checked && Array.isArray(reports)) {
+      // Keep conflicting service evidence visible without counting a removed
+      // subtitle as present or counting the same language twice.
+      const claimed = (reports || []).filter(t => t.external === true);
+      // A server may omit either flag. Reserve exact reports first, and let a
+      // partial match move to another file when both reports can be verified.
+      const flags = t => Number(t.forced != null) + Number(t.sdh != null);
+      const assigned = [];
+      const pair = (t, seen) => local.some((d, i) => {
+        if (seen.has(i) || fmt.lang(d.language) !== fmt.lang(t.language) ||
+            (d.codec || '').toLowerCase() !== (t.codec || '').toLowerCase() ||
+            (t.forced != null && t.forced !== d.forced) || (t.sdh != null && t.sdh !== d.sdh)) return false;
+        seen.add(i);
+        if (assigned[i] && !pair(assigned[i], seen)) return false;
+        assigned[i] = t;
+        return true;
+      });
+      const unmatched = claimed.sort((a, b) => flags(b) - flags(a)).filter(t => !pair(t, new Set()));
+      if (unmatched.length) rows.push(['Reported only', unmatched.map(trackWords).join(' / ')]);
     }
-    const summary = fmt.langs(f.subs);
-    if (summary) return { main: summary, detail: 'Origin unknown', rows: [['Origin unknown', fmt.langs(f.subs, 99)]] };
-    const main = Array.isArray(tracks) ? 'None listed' : 'Not reported';
-    return { main, detail: '', rows: [['Tracks', main]] };
+    if (scan) rows.push(['Library folder', !checked ? 'Could not verify files' :
+      local.length ? MQ.plural(local.length, 'matching subtitle file') : 'No matching subtitle files']);
+    if (all.length) {
+      const names = [...new Set(all.map(t => t.language || 'und'))];
+      const detail = [...new Set(all.map(subtitleOrigin))].join(' · ');
+      return { main: fmt.langs(names), detail, rows };
+    }
+    if (summary) return {main:summary, detail:'Origin unknown', rows};
+    const main = scan && !checked ? 'Unable to verify' : Array.isArray(reports) ? 'None listed' : 'Not reported';
+    const detail = checked ? 'No separate files' : '';
+    if (!rows.length) rows.push(['Tracks', main]);
+    return {main,detail,rows};
+  }
+  function placedFiles(t) {
+    if (!t.placedFiles?.length || !matchMedia('(min-width: 901px)').matches) return '';
+    return html`<section class="mq-panel mq-placed-files" aria-label="Placed files">
+      <h3>On disk · Awaiting server confirmation</h3>
+      ${t.placedFiles.map(file => {
+        const episodes = file.season == null ? '' : (file.episodes || []).map(n => 'S' + String(file.season).padStart(2,'0') + 'E' + String(n).padStart(2,'0')).join(', ');
+        const tracks = file.sidecars?.tracks;
+        return html`<div><strong>${MQ.join([file.library, file.edition, episodes].filter(Boolean), ' · ')}</strong>
+          <span class="mono mq-copy-filename" title="${file.fileName}">${filenameText(file.fileName)}</span>
+          <span>Separate subtitles · ${tracks?.length ? tracks.map(trackWords).join(' / ') : 'None found'}</span></div>`;
+      })}
+    </section>`;
   }
   const subtitleLine = f => {
     const s = subtitles(f);
@@ -908,7 +953,8 @@
   function filesBand(t) {
     const lib = t.library;
     const rows = fileRows(t);
-    const monitoring = html`${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div><div data-failed-releases></div>` : ''}`;
+    const monitoring = html`${placedFiles(t)}${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div><div data-failed-releases></div>` : ''}`;
+    if (t.placedFiles?.length && !rows.length && matchMedia('(min-width: 901px)').matches) return band('library', 'Files', monitoring);
     if (plexOnly(t) && !rows.some(r => !r.missing)) return band('library', 'Files', html`${monitoring}<p class="mq-file-summary">${plexLibraries(lib)} <span>File details unknown</span></p>`);
     if (!lib || !rows.length) return band('library', 'Files', html`${monitoring}<div class="mq-files-empty">${askBox(t)}</div>`);
     const real = rows.filter(r => !r.missing);
@@ -1039,8 +1085,8 @@
     const summary = plexOnly(t) && !read ? [plexLibraries(lib), 'Episode availability unverified']
       : [read ? plexLibraries(lib) : lib?.library, (tracked || read) && counts.total > 0 ? `${fmt.num(counts.have)} of ${fmt.num(counts.total)} episodes available` : '', lib?.size ? fileSize(lib.size) : ''];
     const opened = (tracked && counts.have > 0) || MQ.hash.get('season') != null || ['episodes', 'files'].includes(MQ.hash.get('tab')) || MQ.hash.get('at') === 'library' || location.hash.includes('ep.f.');
-    return band('library', 'Files', html`${lib ? html`<p class="mq-file-summary">${MQ.join(summary.filter(Boolean), ' · ')}</p>` : html`<div class="mq-files-empty">${askBox(t)}</div>`}
-      ${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div><div data-failed-releases></div>` : ''}
+    return band('library', 'Files', html`${lib ? html`<p class="mq-file-summary">${MQ.join(summary.filter(Boolean), ' · ')}</p>` : t.placedFiles?.length && matchMedia('(min-width: 901px)').matches ? '' : html`<div class="mq-files-empty">${askBox(t)}</div>`}
+      ${placedFiles(t)}${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div><div data-failed-releases></div>` : ''}
       <details class="mq-episode-inventory"${raw(opened ? ' open' : '')}><summary>Browse seasons and episodes${seasons ? html`<span>${MQ.plural(seasons, 'season')}</span>` : ''}</summary>
         <div id="seasons"></div>${folderLine(lib, true)}
         ${tracked ? MQ.kv([['Quality profile', lib.profile], ['Monitored', lib.monitored == null || monitors(t) ? '' : lib.monitored ? 'Yes' : 'No'],

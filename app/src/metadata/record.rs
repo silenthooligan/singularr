@@ -261,12 +261,45 @@ pub struct TraceLine {
     pub why: String,
 }
 
+/// Subtitle facts read from the names beside one verified file, without exposing paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Sidecar {
+    pub language: Option<String>,
+    pub codec: String,
+    pub forced: bool,
+    pub sdh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarScan {
+    /// None when the directory or identity cannot be verified. Empty means checked.
+    pub tracks: Option<Vec<Sidecar>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PlacedVideo {
+    pub file_name: String,
+    pub library: String,
+    pub edition: Option<String>,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    pub sidecars: SidecarScan,
+}
+
 /// What a file is, one name per fact (`singularr_core::media`), from the media info its manager
 /// reports. A fact the manager's probe does not give is null.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct FileMedia {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecars: Option<SidecarScan>,
     /// The main video's codec: `H.264`, `HEVC`, `AV1`, `VC-1`, `MPEG-2`, `MPEG-4 Part 2`, `VP9`,
     /// or the manager's own word for another.
     pub video: Option<String>,
@@ -581,6 +614,9 @@ pub struct SeasonSummary {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TitleRecord {
+    /// Read back after placement, awaiting media server discovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placed_files: Vec<PlacedVideo>,
     /// `movie-<tmdb>` or `show-<tmdb>`.
     pub id: String,
     pub kind: String,

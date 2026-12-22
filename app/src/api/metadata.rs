@@ -11,6 +11,7 @@
 //! catalog's copies. Every route needs a caller with `read`.
 
 mod native_history;
+mod subtitles;
 pub(super) mod title_art;
 
 use super::pages::labels;
@@ -23,7 +24,7 @@ use crate::catalog::store::{self as catalog_store, LibraryName, TitleServerRow};
 use crate::core::auth::Caller;
 use crate::core::config::Config;
 use crate::core::error::{AppError, AppResult};
-use crate::core::model::{Event, EventQuery};
+use crate::core::model::{Area, Event, EventQuery, Need};
 use crate::core::schema::ProblemDoc;
 use crate::engines::MediaServer;
 use crate::lifecycle::model::Download;
@@ -557,6 +558,7 @@ fn file_media(info: Option<&Value>) -> FileMedia {
     let facts = info.map(singularr_core::media::read).unwrap_or_default();
     let names = facts.names();
     FileMedia {
+        sidecars: None,
         video: names.video,
         bit_depth: names.bit_depth,
         range: names.range,
@@ -1071,6 +1073,17 @@ async fn title_record(
     }
     let catalog_id = catalog_title(pool, kind, tmdb, r.tvdb).await?;
     let (native_lines, named) = native_history::native_history(&state, kind, tmdb).await?;
+    if caller.allows(Need::read(Area::Library)) && caller.allows(Need::read(Area::Acquire)) {
+        let roots = &state.config.native_storage;
+        let root = if kind == TitleKind::Movie {
+            roots.movies.as_deref()
+        } else {
+            roots.shows.as_deref()
+        };
+        if let Some(root) = root {
+            r.placed_files = subtitles::placed(pool, root, tmdb, kind.as_str()).await?;
+        }
+    }
     if let Some(id) = catalog_id {
         if kind == TitleKind::Movie {
             crate::catalog::edition_tags::refresh(
@@ -1106,6 +1119,33 @@ async fn title_record(
             let marks = FileMarks::of(&state, id).await?;
             for file in editions.iter_mut().flat_map(|e| e.files.iter_mut()) {
                 file.processing = marks.of_file(&file.file_name);
+            }
+        }
+        if caller.allows(Need::read(Area::Library)) {
+            let roots = &state.config.native_storage;
+            let root = if kind == TitleKind::Movie {
+                roots.movies.as_deref()
+            } else {
+                roots.shows.as_deref()
+            };
+            if let Some(root) = root
+                && let Some(editions) = &mut library.editions
+            {
+                let videos = editions
+                    .iter()
+                    .flat_map(|e| &e.files)
+                    .filter_map(|f| {
+                        Some(subtitles::Video {
+                            path: f.file_path.clone()?,
+                            size: f.size,
+                            print: None,
+                        })
+                    })
+                    .collect();
+                let scans = subtitles::inspect(root, videos).await;
+                for f in editions.iter_mut().flat_map(|e| &mut e.files) {
+                    f.media.sidecars = f.file_path.as_ref().and_then(|p| scans.get(p)).cloned();
+                }
             }
         }
         r.library = Some(library);
@@ -1226,8 +1266,9 @@ async fn title_credits(
     responses((status = 200, body = SeasonRecord), (status = 404, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn season_record(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath((tmdb, n)): ApiPath<(i64, i32)>,
-) -> ApiResult<SeasonRecord> {
+) -> AppResult<impl axum::response::IntoResponse> {
     let mut s = state.metadata.records(&state.pool).season(tmdb, n).await?;
     if let Some(id) = catalog_title(&state.pool, TitleKind::Show, tmdb, None).await? {
         let detail = catalog::title(&state.pool, &state.lane_slots(), id).await?;
@@ -1308,7 +1349,30 @@ async fn season_record(
         s.have = (detail.native_holdings.is_empty() || !detail.engines.is_empty() || have > 0)
             .then_some(have);
     }
-    Ok(Json(s))
+    if let Some(root) = state.config.native_storage.shows.as_deref()
+        && caller.allows(Need::read(Area::Library))
+    {
+        let videos = s
+            .episodes
+            .iter()
+            .filter_map(|e| e.file.as_ref())
+            .filter_map(|f| {
+                Some(subtitles::Video {
+                    path: f.file_path.clone()?,
+                    size: f.size,
+                    print: None,
+                })
+            })
+            .collect();
+        let scans = subtitles::inspect(root, videos).await;
+        for f in s.episodes.iter_mut().filter_map(|e| e.file.as_mut()) {
+            f.media.sidecars = f.file_path.as_ref().and_then(|p| scans.get(p)).cloned();
+        }
+    }
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(s),
+    ))
 }
 
 /// A person and their credits, each a card with its library state, the most popular first.

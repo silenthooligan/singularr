@@ -968,6 +968,7 @@ pub fn title_record(kind: TitleKind, raw: &Value, region: &str) -> TitleRecord {
     crew_list.truncate(CREW_MAX);
     let (watch, watch_services, watch_link) = streaming::availability(raw, region);
     TitleRecord {
+        placed_files: Vec::new(),
         id: title_id(kind, tmdb),
         kind: kind.as_str().to_string(),
         tmdb,
