@@ -78,7 +78,7 @@
     $('[data-confirm-settings]', dlg.el).addEventListener('click', () => { confirmed = true; dlg.close(); });
   });
 
-  MQ.serviceList = (slot, { path, roleHref, runCheck, mono, accessSummary, countsText, onCheck, testing }) => {
+  MQ.serviceList = (slot, { path, roleHref, runCheck, mono, accessSummary, countLabel, onCheck, testing }) => {
     const layout = $('.st-role-layout', slot);
     const pane = MQ.el(html`<div class="sv" hidden>
       <div class="sv-top">
@@ -167,6 +167,7 @@
       panel.hidden = !i;
       if (!i) { panel.replaceChildren(); return; }
       const canTest = MQ.live && i.configured !== false;
+      const counts = Object.entries(i.counts || {});
       const serviceRoles = i.roles.map(key => html`<a class="mq-link" href="${roleHref(key)}">${label(key)}</a>`);
       panel.innerHTML = String(html`<header>
           ${mono(i.typeLabel || i.type, i.group)}
@@ -179,12 +180,14 @@
               ${cause(i) ? html`<p>${cause(i)}</p>` : ''}</div>
             <p data-hint${raw(hint(i) ? '' : ' hidden')}>${hint(i)}</p>
             <dl><dt>Last successful sync</dt><dd>${sync(i)}</dd>
-              <dt>Last check</dt><dd data-checked>${i.lastCheck ? fmt.rel(i.lastCheck) : 'No check yet'}</dd>
-              ${Object.keys(i.counts || {}).length ? html`<dt>Last known</dt><dd>${countsText(i)}</dd>` : ''}</dl>
+              <dt>Last check</dt><dd data-checked>${i.lastCheck ? fmt.rel(i.lastCheck) : 'No check yet'}</dd></dl>
           </section>
           <section><h3>Affected work</h3><div class="sv-roles">${serviceRoles}</div>
             ${i.group === 'managers' ? html`<p>${nameOf(i)} controls upgrades and naming for the ${job(i).toLowerCase()} it manages.</p>` : ''}
           </section>
+          ${counts.length ? html`<section class="sv-counts"><h3>Last known</h3>
+            <dl>${counts.map(([key, value]) => html`<dt>${fmt.cap(countLabel(key))}</dt><dd>${fmt.num(value)}</dd>`)}</dl>
+          </section>` : ''}
           <section><h3>Access in Singularr</h3><p>${accessFor(i)}</p>
             ${i.source === 'environment' || i.source === 'file' ? html`<p>Connection managed in the ${i.source === 'file' ? 'instance file' : 'environment'}.</p>` : ''}
             ${!MQ.live ? html`<p>Tests need a connected workspace.</p>` : ''}

@@ -22,13 +22,8 @@
   .st-switch-btn { inline-size: 100%; justify-content: flex-start; block-size: 40px; font-size: var(--fs-base); }
   .st-switch-btn > span { flex: 1; text-align: start; }
   .st-switch-btn small { color: var(--text-3); font-weight: 500; font-size: var(--fs-sm); }
-  .st-switch { display: block; }
-  .st-switch-desktop { display: none; }
-  @media (min-width: 1101px) {
-    .st-switch { margin-block-end: 6px; }
-    .st-switch-btn { inline-size: auto; block-size: 32px; padding-inline: 10px; gap: 8px; color: var(--text-2); font-size: var(--fs-md); }
-    .st-switch-desktop { display: inline; }
-    .st-switch-name, .st-switch-btn small, .st-body > .mq-crumbs { display: none; }
+  @media (min-width: 901px) {
+    .st-switch, .st-body > .mq-crumbs { display: none; }
   }
 
   /* ------------------------------------------------------------ appearance: the color scheme (Dark, Light, System) */
@@ -326,8 +321,10 @@
     .sv-info p { font-size: var(--fs-md); color: var(--text-2); line-height: 1.5; margin: 0; }
     .sv-health { padding: 10px; background: var(--head); border-radius: 8px; display: grid; gap: 5px; }
     .sv-health[data-tone=bad] { background: color-mix(in srgb, var(--bad) 11%, transparent); }
-    .sv-info dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); gap: 8px; margin: 0; }
-    .sv-info dt { color: var(--text-2); }
+    .sv-info dl { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 8px 12px; margin: 0; }
+    .sv-counts dl { row-gap: 5px; }
+    .sv-counts dd { font-weight: 600; font-variant-numeric: tabular-nums; }
+    .sv-info dt { color: var(--text-2); overflow-wrap: break-word; }
     .sv-info dd { text-align: end; margin: 0; }
     .sv-info h3 { font-size: var(--fs-base); font-weight: 650; }
     .sv-roles { display: flex; flex-wrap: wrap; gap: 6px; }

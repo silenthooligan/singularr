@@ -267,7 +267,6 @@
     .mq-nav-item { block-size: 36px; border-radius: var(--r-lg); }
     .mq-nav-item[aria-current="page"] { background: var(--select); font-weight: 650; }
     .mq-nav-subitem[aria-current="true"] { box-shadow: inset 3px 0 var(--accent); }
-    .mq-nav-group[data-nav="settings"] :is(.mq-nav-caret, .mq-nav-sub) { display: none; }
     .mq-side-foot { flex: none; padding-block-start: 8px; gap: 4px; }
     .mq-server { background: var(--panel); grid-template-columns: auto minmax(0, 1fr); }
     .mq-server:hover { border-color: var(--accent); }
@@ -354,9 +353,21 @@
     .mq-app .mq-nav-item { justify-content: center; padding: 0; }
     .mq-app .mq-brand { justify-content: center; padding: 0; }
     .mq-app .mq-nav { margin-block-start: 8px; }
-    .mq-app .mq-nav-group .mq-nav-caret, .mq-app .mq-nav-group .mq-nav-sub { display: none; }
     .mq-app .mq-nav-item--parent { padding: 0; }
   }
+  @media (max-width: 900px) {
+    .mq-app .mq-nav-group .mq-nav-caret, .mq-app .mq-nav-group .mq-nav-sub { display: none; }
+  }
+  /* Hide inline children only after focus can move to their parent at a zoom boundary. */
+  .mq-side[data-compact] .mq-nav-group .mq-nav-sub { display: none; }
+  /* Keep a separate disclosure beside each icon when the desktop rail is compact. */
+  .mq-app .mq-side[data-compact] { padding-inline: 3px; }
+  .mq-app .mq-side[data-compact] .mq-nav-row .mq-nav-item:not(.mq-nav-item--parent) { padding-inline-end: 23px; }
+  .mq-app .mq-side[data-compact] .mq-nav-group .mq-nav-caret {
+    position: static; display: grid; align-self: center; flex: none; width: 23px; height: 32px; color: var(--text-2);
+  }
+  .mq-side[data-compact] .mq-nav-caret[aria-expanded="false"] .mq-icon { transform: rotate(-90deg); }
+  .mq-side[data-compact] .mq-nav-caret[aria-expanded="true"] .mq-icon { transform: none; }
   @media (max-width: 720px) {
     :root { --gutter: 14px; --top: 52px; --card: 118px; }
     .mq-app { display: block; }

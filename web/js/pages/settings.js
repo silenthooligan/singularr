@@ -1,5 +1,5 @@
-/* Settings. The sidebar carries the sections (#tab=<id>); one section fills the page, and below 1100 px,
-   where the sidebar has no sub-pages, a section switch sits at the top. Sections, groups and fields come
+/* Settings. The desktop sidebar carries the sections (#tab=<id>) inline or beside the compact rail.
+   At smaller widths a section switch sits at the top. Sections, groups and fields come
    from GET /api/v1/settings and are drawn by the kit (settings-kit.js). Collections are panels with routes
    of their own: integrations, libraries, people and roles, channels, jobs and cache, keys with their grants and webhooks,
    services and the about box. A drawer is addressable too: #tab=integrations&open=<id>. */
@@ -60,6 +60,7 @@
       for (const f of allFields()) if (f.source === 'file' && f.key.startsWith('integrations.processing.')) f.fileLabel = 'the flows folder';
       const order = (MQ.SETTINGS || []).map(x => x[0]);
       sections.sort((a, b) => (order.indexOf(a.id) + 1 || 99) - (order.indexOf(b.id) + 1 || 99));
+      MQ.setSettingsSections(sections);
       const iconOf = id => (MQ.SETTINGS || []).find(x => x[0] === id)?.[2] || 'settings';
       const current = () => (sections.some(s => s.id === MQ.hash.get('tab')) ? MQ.hash.get('tab') : sections[0]?.id);
 
@@ -93,7 +94,7 @@
         drawn = id; openers = {}; plexEditor = null; renderRole = null;
         MQ.drawer.current?.close();
         const restoreSwitch = document.activeElement === $('.st-switch-btn', root);
-        $('#st-switch', root).innerHTML = String(html`<button type="button" class="mq-btn st-switch-btn" aria-haspopup="menu">${icon(iconOf(s.id), 'mq-icon--sm')}<span class="st-switch-name">${s.label}</span><span class="st-switch-desktop">Settings</span><small>${sections.findIndex(x => x.id === s.id) + 1} of ${sections.length}</small>${icon('down', 'mq-icon--sm')}</button>`);
+        $('#st-switch', root).innerHTML = String(html`<button type="button" class="mq-btn st-switch-btn" aria-haspopup="menu">${icon(iconOf(s.id), 'mq-icon--sm')}<span>${s.label}</span><small>${sections.findIndex(x => x.id === s.id) + 1} of ${sections.length}</small>${icon('down', 'mq-icon--sm')}</button>`);
         if (restoreSwitch) $('.st-switch-btn', root).focus({ preventScroll: true });
         const host = MQ.el('<div class="st-body"></div>');
         const groups = s.groups || [];
@@ -291,7 +292,8 @@
         return { ...out, unavailable, integrations: list, typeMap: types };
       }
       const subOf = i => MQ.join([i.name === i.typeLabel ? '' : i.typeLabel, i.role], ' · ');
-      const countsText = i => MQ.join(Object.entries(i.counts || {}).map(([k, v]) => `${fmt.num(v)} ${COUNT[k] || humanize(k).toLowerCase()}`), ' · ');
+      const countLabel = k => COUNT[k] || humanize(k).toLowerCase();
+      const countsText = i => MQ.join(Object.entries(i.counts || {}).map(([k, v]) => `${fmt.num(v)} ${countLabel(k)}`), ' · ');
       /* What Singularr may do with an integration: read it, or read and act on it. The server says what acting means
          for the type and where the value comes from; a value fixed outside the interface is shown, not changed. */
       const accessOf = i => {
@@ -392,7 +394,7 @@
           build();
           repaintNav();
         };
-        const services = MQ.serviceList(slot, { path, roleHref, runCheck, mono, accessSummary, countsText, onCheck, testing });
+        const services = MQ.serviceList(slot, { path, roleHref, runCheck, mono, accessSummary, countLabel, onCheck, testing });
         testResult = services.tested;
         let shown = null;
         const section = $('[data-role-main]', slot);
@@ -1607,20 +1609,7 @@
       root.addEventListener('click', e => {
         const sw = e.target.closest('.st-switch-btn');
         if (sw) {
-          const menu = MQ.menu(sw, sections.map(s => ({ label: s.label, icon: iconOf(s.id), href: `#tab=${s.id}`, checked: s.id === drawn })));
-          if (!menu || !matchMedia('(min-width: 1101px)').matches) return;
-          const links = $$('.mq-menu-item', menu.el);
-          const selected = links[sections.findIndex(s => s.id === drawn)];
-          links.forEach(link => link.setAttribute('role', 'menuitem'));
-          selected?.setAttribute('aria-current', 'page');
-          selected?.focus();
-          menu.el.addEventListener('keydown', event => {
-            const index = links.indexOf(event.target);
-            const to = { Home: 0, End: links.length - 1, ArrowUp: index - 1, ArrowDown: index + 1 }[event.key];
-            if (to == null) return;
-            event.preventDefault();
-            links[(to + links.length) % links.length].focus();
-          });
+          MQ.menu(sw, sections.map(s => ({ label: s.label, icon: iconOf(s.id), href: `#tab=${s.id}`, checked: s.id === drawn })));
           return;
         }
         const add = e.target.closest('[data-add-integration]'); if (add) { addIntegration(add.dataset.addIntegration || null); return; }
@@ -1641,6 +1630,7 @@
           if (asking) return;
           if (plexEditor?.pending()) {
             history.replaceState(null, '', location.pathname + location.search + '#tab=' + shownTab);
+            dispatchEvent(new CustomEvent('mq:hash'));
             MQ.toast('Wait for the Plex operation to finish.', 'warn'); return;
           }
           const n = shownTab ? dirty() : 0;

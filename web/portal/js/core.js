@@ -860,7 +860,8 @@
     requestAnimationFrame(() => { opening = false; });
     const scrolled = e => {
       if (inMenuTree(el, e.target)) return;
-      if (opening && anchor.isConnected) {
+      // A fixed sidebar can receive late scroll events from the workspace or a closing dialog.
+      if ((opening || opts.stickyAnchor) && anchor.isConnected) {
         const now = anchor.getBoundingClientRect();
         if (now.top === r.top && now.left === r.left) return;
       }
@@ -1136,6 +1137,15 @@
     const libraries = (ws.libraries || []).filter(l => !l.sidebarHidden);
     const mediaViews = [sub('Wanted', { view: 'missing' }), sub('Cutoff unmet', { view: 'below' })];
     const kinds = [sub('Movies', { kind: 'movie' }), sub('Shows', { kind: 'show' })];
+    const views = kind => {
+      if (!desktop) return [];
+      if (kind === 'movie' || kind === 'show') return mediaViews;
+      if (kind === 'music') return [sub('Albums'), sub('Artists', { tab: 'artists' })];
+      return [sub('Timeline'), sub('Table', { tab: 'table' })];
+    };
+    const activity = [sub('Queue', { tab: 'queue' }), sub('History', { tab: 'history' }), sub('Wanted', { tab: 'wanted' })];
+    if (desktop && MQ.permits('library')) activity.push(sub('Storage', { tab: 'storage' }));
+    const settings = desktop && settingsSections ? settingsSections : MQ.SETTINGS;
     return [
       { id: 'home', label: 'Home', icon: 'home', page: 'index' },
       { id: 'discover', label: 'Discover', icon: 'discover', page: 'discover', children: kinds },
@@ -1145,11 +1155,11 @@
         const twins = (ws.libraries || []).filter(x => x.kind === l.kind);
         const scoped = (twins.length > 1 || l.ownerDefined) && ['movie', 'show'].includes(l.kind);
         return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l,
-          children: desktop && ['movie', 'show'].includes(l.kind) ? mediaViews : [] };
+          children: views(l.kind) };
       }),
       { group: 'Manage' },
-      { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...kinds, sub('People', { tab: 'people' })] },
-      { id: 'activity', label: 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [sub('Queue', { tab: 'queue' }), sub('History', { tab: 'history' }), ...kinds] : kinds },
+      { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...kinds, sub('People', { tab: 'people' }), ...(desktop && MQ.live && MQ.caller?.kind === 'owner' ? [sub('Viewer access', { tab: 'viewers' })] : [])] },
+      { id: 'activity', label: 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [...activity, ...kinds] : kinds },
       ...((ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',
         children: [sub('Runs'), sub('Flows', { tab: 'flows' }), sub('Worker', { tab: 'worker' }), sub('Libraries', { tab: 'libraries' }), sub('Rules', { tab: 'rules' })] }] : []),
       { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
@@ -1158,7 +1168,7 @@
       { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('Guides', { tab: 'guides' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
       { group: 'System' },
       { id: 'journal', label: 'Journal', icon: 'journal', page: 'journal' },
-      { id: 'settings', label: 'Settings', icon: 'settings', page: 'settings', children: MQ.SETTINGS.map(([id, label], n) => sub(label, n ? { tab: id } : {})) },
+      { id: 'settings', label: 'Settings', icon: 'settings', page: 'settings', children: settings.map(([id, label], n) => sub(label, desktop || n ? { tab: id } : {})) },
     ];
   }
   const herePage = () => (location.pathname.split('/').pop() || 'index').replace(/\.html$/, '') || 'index';
@@ -1183,7 +1193,12 @@
     const rank = p => p.label.toLowerCase() === q ? 0 : p.child ? 2 : 1;
     return matches.sort((a, b) => rank(a) - rank(b));
   }
+  let settingsSections;
+  const desktopNav = typeof matchMedia === 'function' ? matchMedia('(min-width: 901px)') : null;
   const wideRail = typeof matchMedia === 'function' ? matchMedia('(min-width: 1101px)') : null;
+  // Stay in the document for sibling sections so Setup's return link and unsaved edits survive.
+  const childHref = (parent, child) => parent.page === 'settings' && herePage() === 'settings' && desktopNav?.matches
+    ? '#' + new URLSearchParams(child.hash) : MQ.to(child.page || parent.page, parent.query, child.hash);
   function navRows(ws, current) {
     const row = it => {
       if (it.group) return html`<div class="mq-nav-label">${it.group}</div>`;
@@ -1191,13 +1206,13 @@
       const cur = it.id === current && (!it.library || (chosen ? chosen === it.library : it.first)); const kids = it.children || [];
       const key = it.id + (it.library ? ':' + it.library : '');
       const saved = stored('mq:nav:' + key);
-      const open = kids.length && (saved === '1' || (cur && saved !== '0'));
+      const open = kids.length && (saved === '1' || (cur && (desktopNav?.matches || saved !== '0')));
       return html`<div class="mq-nav-group" data-nav="${key}"${raw(open ? ' data-open="1"' : '')}>
-        <div class="mq-nav-row"><a class="mq-nav-item${kids.length ? ' mq-nav-item--parent' : ''}" href="${MQ.to(it.page, it.query)}"${raw(cur ? ' aria-current="page"' : '')} data-tip-rail="${it.label}">${icon(it.icon)}<span>${it.label}</span>${it.count ? html`<span class="mq-nav-count"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}>${fmtNum(it.count)}</span>` : ''}</a>
+        <div class="mq-nav-row"><a class="mq-nav-item${kids.length ? ' mq-nav-item--parent' : ''}" href="${MQ.to(it.page, it.query)}"${raw(cur ? ' aria-current="page"' : '')} aria-label="${it.label}" data-tip-rail="${it.label}">${icon(it.icon)}<span>${it.label}</span>${it.count ? html`<span class="mq-nav-count"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}>${fmtNum(it.count)}</span>` : ''}</a>
         ${kids.length ? html`<button type="button" class="mq-nav-caret" data-nav-toggle="${key}" aria-label="${it.label} pages" aria-expanded="${open ? 'true' : 'false'}">${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
-        ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => html`<a class="mq-nav-subitem" href="${MQ.to(k.page || it.page, it.query, k.hash)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`)}</div>` : ''}</div>`;
+        ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => html`<a class="mq-nav-subitem" href="${childHref(it, k)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`)}</div>` : ''}</div>`;
     };
-    return navTree(ws, wideRail?.matches).map(row);
+    return navTree(ws, desktopNav?.matches).map(row);
   }
   function sidebar(ws, current) {
     const portal = MQ.live ? ws.portal?.url : MQ.root + 'portal/index.html';
@@ -1217,8 +1232,12 @@
       const subs = $$('.mq-nav-subitem', g); if (!subs.length) return;
       const keys = new Set(subs.flatMap(a => Object.keys(JSON.parse(a.dataset.hash))));
       const library = $('.mq-nav-item', g);
-      const active = !['movies', 'shows'].includes(here) || library.hasAttribute('aria-current');
-      const state = here === 'activity' && !h.tab && !h.kind ? { ...h, tab: 'queue' } : h;
+      const active = !['movies', 'shows', 'library'].includes(here) || library.hasAttribute('aria-current');
+      const state = { ...h };
+      if (here === 'activity' && !h.tab && !h.kind) state.tab = 'queue';
+      if (here === 'settings' && desktopNav?.matches && !subs.some(a => JSON.parse(a.dataset.hash).tab === h.tab)) {
+        state.tab = JSON.parse(subs[0].dataset.hash).tab;
+      }
       let best = null; let most = -1;
       for (const a of subs) {
         if (a.dataset.page !== here || !active) continue;
@@ -1249,31 +1268,98 @@
   function wireShell(ws, current) {
     const app = $('.mq-app');
     if (stored('mq:rail') === '1') app.dataset.rail = '1';
-    $('[data-rail-toggle]')?.addEventListener('click', () => { const on = app.dataset.rail === '1'; on ? delete app.dataset.rail : (app.dataset.rail = '1'); store('mq:rail', on ? '0' : '1'); });
-    /* Sub-pages: the arrow opens and closes a section without leaving the page; the choice is kept. */
-    $('.mq-nav').addEventListener('click', e => {
+    const nav = $('.mq-nav');
+    const side = $('.mq-side');
+    const toggle = $('[data-rail-toggle]');
+    const compact = () => desktopNav?.matches && (!wideRail?.matches || app.dataset.rail === '1');
+    // Scroll just the navigation list. Leave the workspace and its scroll position alone.
+    const reveal = group => {
+      if (!group || !wideRail?.matches || compact()) return;
+      const box = nav.getBoundingClientRect();
+      const target = group.offsetHeight <= nav.clientHeight ? group : $('.mq-nav-subitem[aria-current]', group) || $('.mq-nav-row', group);
+      const row = target.getBoundingClientRect();
+      if (row.bottom > box.bottom) nav.scrollTop += row.bottom - box.bottom + 3;
+      else if (row.top < box.top) nav.scrollTop -= box.top - row.top + 3;
+    };
+    const paintRail = () => {
+      const small = compact();
+      if (small && nav.contains(doc.activeElement) && doc.activeElement.closest('.mq-nav-sub')) {
+        $('.mq-nav-item', doc.activeElement.closest('.mq-nav-group')).focus();
+      }
+      side.toggleAttribute('data-compact', !!small);
+      const label = app.dataset.rail === '1' ? 'Expand sidebar' : 'Collapse sidebar';
+      toggle?.setAttribute('aria-label', label);
+      if (toggle) toggle.dataset.tip = label;
+      for (const btn of $$('[data-nav-toggle]', nav)) {
+        const group = btn.closest('.mq-nav-group');
+        btn._menu?.();
+        if (small) btn.setAttribute('aria-haspopup', 'menu');
+        else btn.removeAttribute('aria-haspopup');
+        btn.setAttribute('aria-expanded', String(!small && group.dataset.open === '1'));
+      }
+      reveal($('.mq-nav-item[aria-current]', nav)?.closest('.mq-nav-group'));
+    };
+    toggle?.addEventListener('click', () => {
+      const on = app.dataset.rail === '1';
+      on ? delete app.dataset.rail : (app.dataset.rail = '1');
+      store('mq:rail', on ? '0' : '1');
+      paintRail();
+    });
+    // Compact sidebars use the same destinations and selection as the inline list.
+    const openMenu = (button, group) => {
+      const links = $$('.mq-nav-subitem', group);
+      const active = links.findIndex(a => a.hasAttribute('aria-current'));
+      const menu = MQ.menu(button, [{ heading: $('.mq-nav-item span', group).textContent },
+        ...links.map((a, i) => ({ label: a.textContent, href: a.getAttribute('href'), checked: i === active }))], { stickyAnchor: true });
+      if (!menu) return;
+      const items = $$('.mq-menu-item', menu.el);
+      items.forEach(a => a.setAttribute('role', 'menuitem'));
+      items[active]?.setAttribute('aria-current', 'page');
+      menu.el.setAttribute('aria-label', button.getAttribute('aria-label'));
+      menu.el.style.left = side.getBoundingClientRect().right + 5 + 'px';
+      menu.el.style.top = Math.max(8, Math.min(button.getBoundingClientRect().top, innerHeight - menu.el.offsetHeight - 8)) + 'px';
+      (items[active] || items[0]).focus();
+      menu.el.addEventListener('keydown', e => {
+        const index = items.indexOf(e.target);
+        const next = { Home: 0, End: items.length - 1, ArrowUp: index - 1, ArrowDown: index + 1 }[e.key];
+        if (next == null) return;
+        e.preventDefault();
+        items[(next + items.length) % items.length].focus();
+      });
+      menu.el.addEventListener('focusout', e => {
+        if (e.relatedTarget && e.relatedTarget !== button && !menu.el.contains(e.relatedTarget)) menu.close();
+      });
+    };
+    nav.addEventListener('click', e => {
       const b = e.target.closest('[data-nav-toggle]'); if (!b) return;
-      const g = b.closest('.mq-nav-group'); const open = g.dataset.open !== '1';
+      const g = b.closest('.mq-nav-group');
+      if (compact()) { openMenu(b, g); return; }
+      const open = g.dataset.open !== '1';
       open ? (g.dataset.open = '1') : delete g.dataset.open;
       b.setAttribute('aria-expanded', String(open)); store('mq:nav:' + b.dataset.navToggle, open ? '1' : '0');
+      if (open) reveal(g);
     });
-    /* At a zoom boundary the compact rail loses child links. Keep focus on their library. */
-    wideRail?.addEventListener('change', () => {
-      const nav = $('.mq-nav');
+    const rebuild = () => {
       const focused = doc.activeElement;
       const previous = focused?.closest('.mq-nav-group');
+      for (const btn of $$('[data-nav-toggle]', nav)) btn._menu?.();
       nav.innerHTML = String(html`${navRows(ws, current)}`);
       paintNav();
+      paintRail();
       const group = previous && $$('.mq-nav-group', nav).find(g => g.dataset.nav === previous.dataset.nav);
       if (group) {
         const same = $$('a,button', group).find(a => a.href === focused.href && a.offsetWidth);
         (same || $('.mq-nav-item', group)).focus();
-      } else {
-        $('.mq-nav-item[aria-current]', nav)?.scrollIntoView({ block: 'nearest' });
       }
-    });
-    paintNav(); addEventListener('mq:hash', paintNav);
-    if (wideRail?.matches) $('.mq-nav-item[aria-current]')?.scrollIntoView({ block: 'nearest' });
+    };
+    MQ.setSettingsSections = sections => {
+      settingsSections = sections.map(s => [s.id, s.label]);
+      if (desktopNav?.matches) rebuild();
+    };
+    desktopNav?.addEventListener('change', rebuild);
+    wideRail?.addEventListener('change', paintRail);
+    paintNav(); paintRail();
+    addEventListener('mq:hash', paintNav);
     /* On a phone the sidebar is a sheet over the page. */
     $('[data-nav-open]')?.addEventListener('click', () => { app.dataset.nav = '1'; });
     app.addEventListener('click', e => { if (app.dataset.nav && (e.target === app || e.target.closest('.mq-nav a'))) delete app.dataset.nav; });
@@ -1322,8 +1408,10 @@
     } catch { return []; }
   };
   const remember = it => {
-    const keep = { label: it.label, href: it.href, kind: it.kind || '', img: it.img || '', sub: it.sub || '', icon: it.icon || '', year: it.year || '' };
-    try { localStorage.setItem(RECENT, JSON.stringify([keep, ...recentItems().filter(x => x.href !== it.href)].slice(0, 6))); } catch { /* private mode */ }
+    // A same-document Settings link needs a page when opened from Recent on a different screen.
+    const href = it.href.startsWith('#') ? MQ.to(herePage()) + it.href : it.href;
+    const keep = { label: it.label, href, kind: it.kind || '', img: it.img || '', sub: it.sub || '', icon: it.icon || '', year: it.year || '' };
+    try { localStorage.setItem(RECENT, JSON.stringify([keep, ...recentItems().filter(x => x.href !== href)].slice(0, 6))); } catch { /* private mode */ }
   };
   const paletteSource = { pages: () => [], find: async () => [] };
   function pageActions() {
@@ -1435,7 +1523,7 @@
     let rows = null; let hits = []; let at = -1; let seq = 0; let timer;
     const KIND = { library: 'In the library', movie: 'Movies', show: 'Shows', title: 'Movies and shows', person: 'People', collection: 'Collections', album: 'Albums', artist: 'Artists', page: 'Pages' };
     const ORDER = ['library', 'movie', 'show', 'title', 'person', 'collection', 'album', 'artist', 'page'];
-    const pages = navTree(ws).filter(it => !it.group).flatMap(it => [{ label: it.label, href: MQ.to(it.page, it.query), icon: it.icon }, ...(it.children || []).map(k => ({ child: true, label: `${it.label}: ${k.label}`, href: MQ.to(k.page || it.page, it.query, k.hash), icon: it.icon }))]);
+    const pages = navTree(ws).filter(it => !it.group).flatMap(it => [{ label: it.label, href: MQ.to(it.page, it.query), icon: it.icon }, ...(it.children || []).map(k => ({ child: true, label: `${it.label}: ${k.label}`, href: childHref(it, k), icon: it.icon }))]);
     const all = () => MQ.to('search', { q: input.value.trim() });
     paletteSource.pages = () => pages.map(p => ({ kind: 'page', ...p }));
     /* The palette finds titles, people and collections the way this field does: the server's search, or the sample's index. */
