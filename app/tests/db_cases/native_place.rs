@@ -1346,7 +1346,7 @@ async fn recording_outputs_require_separate_owner_permissions() {
     let (status, _, grants) = call(&app, "GET", "/api/v1/keys/grants", OWNER, None).await;
     assert_eq!(status, StatusCode::OK, "{grants}");
     assert!(grants.to_string().contains("\"placement\""));
-    for action in [export, replace] {
+    for action in [export, replace, "replace-import"] {
         assert!(!grants.to_string().contains(action));
         assert!(!book.allows("placement", action));
     }
@@ -1357,7 +1357,7 @@ async fn recording_outputs_require_separate_owner_permissions() {
         .unwrap();
     drop(conn);
     peer.load(fx.pool()).await.unwrap();
-    for action in [export, replace] {
+    for action in [export, replace, "replace-import"] {
         assert!(!peer.allows("placement", action));
     }
     prune_unconfigured(fx.pool(), &fx.st.journal, &fx.st.config)
@@ -1366,7 +1366,7 @@ async fn recording_outputs_require_separate_owner_permissions() {
     let (status, _, detail) = call(&app, "PATCH", path, OWNER, Some(r#"{"access":"act"}"#)).await;
     assert_eq!(status, StatusCode::OK, "{detail}");
     assert!(book.allows("placement", "place"));
-    for action in [export, replace] {
+    for action in [export, replace, "replace-import"] {
         assert!(!book.allows("placement", action));
         assert!(detail.to_string().contains(action), "{detail}");
         let body = json!({"actions":{(action):"act"}}).to_string();
@@ -2151,4 +2151,407 @@ fn the_import_code_writes_no_file() {
         read += 1;
     }
     assert!(read >= 5, "{read} files read");
+}
+
+pub(super) async fn allow_replacement(fx: &Fx, on: bool) {
+    let body = json!({"actions":{"place":"act","replace-import":if on {"act"}else{"read"}}});
+    let (status, _, detail) = call(
+        &routes::router(fx.st.clone()),
+        "PATCH",
+        "/api/v1/integrations/placement",
+        OWNER,
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+}
+
+pub(super) async fn upgrade_request(fx: &Fx, input: Value, expected: StatusCode) -> Value {
+    let (row, files) = only(fx.pool()).await;
+    let path = format!("/api/v1/imports/{}/upgrade", row.id);
+    let body =
+        json!({"ordinal":files.iter().find(|f|f.kind=="video").unwrap().ordinal,"confirm":input});
+    let (status, _, answer) = call(
+        &routes::router(fx.st.clone()),
+        "POST",
+        &path,
+        OWNER,
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, expected, "{answer} {row:?} {files:?}");
+    answer
+}
+
+pub(super) async fn upgrade_act(fx: &Fx) -> i64 {
+    sqlx::query_scalar("SELECT id FROM acts WHERE action='replace-import'")
+        .fetch_one(fx.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn replacement_is_owner_confirmed_and_the_worker_keeps_the_exact_original() {
+    for show in [false, true] {
+        let Some((fx, top, worker)) = with_worker(if show {
+            "upgrade_episode"
+        } else {
+            "upgrade_movie"
+        })
+        .await
+        else {
+            return;
+        };
+        switch_on(&fx).await;
+        let root = if show { &fx.shows } else { &fx.movies };
+        let original = if show {
+            library(&fx, "series", "show", "Series", true).await;
+            video(&fx.downloads.join(SHOW).join(episode_name(2)));
+            grab(&fx, &show_grab("UPGRADE2"), "confirmed", true).await;
+            download(&fx, "UPGRADE2", &fx.content(SHOW), 1.0).await;
+            root.join("Series/Fixture Show (2001) {tvdb-74343}/Season 01/Fixture Show (2001) - S01E02 - 1280x720 - Episode 2 [WEBDL-720p]-OLD.mkv")
+        } else {
+            feature_download(&fx, "films", "UPGRADE1").await;
+            root.join(
+                "Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv",
+            )
+        };
+        video(&original);
+        let old = grow(&original, 320);
+        settle(&fx.deps).await;
+        let (row, files) = only(fx.pool()).await;
+        assert_eq!(
+            row.wait_reason.as_deref(),
+            Some("Upgrade held"),
+            "{row:?} {files:?}"
+        );
+        let downloads = entries(&fx.downloads);
+        upgrade_request(&fx, Value::Null, StatusCode::FORBIDDEN).await;
+        allow_replacement(&fx, true).await;
+        let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::All)]).await;
+        let path = format!("/api/v1/imports/{}/upgrade", row.id);
+        let (status, _, _) = call(
+            &routes::router(fx.st.clone()),
+            "POST",
+            &path,
+            &[("authorization", &token)],
+            Some(r#"{"ordinal":0}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let review = upgrade_request(&fx, Value::Null, StatusCode::OK).await;
+        assert_eq!(review["queued"], false);
+        assert_eq!(review["original"]["path"], original.to_str().unwrap());
+        let mut stale = review.clone();
+        stale["destination"] = json!("another.mkv");
+        upgrade_request(&fx, stale, StatusCode::BAD_REQUEST).await;
+        assert_eq!(std::fs::read(&original).unwrap(), old);
+        assert_eq!(
+            upgrade_request(&fx, review.clone(), StatusCode::OK).await["queued"],
+            true
+        );
+        upgrade_request(&fx, review, StatusCode::BAD_REQUEST).await;
+        let id = upgrade_act(&fx).await;
+        let intent = intent_of(&fx).await;
+        assert_eq!(intent.original, original);
+        fx.deps.outbox.send(id).await.unwrap();
+        assert_eq!(act_state(&fx, id).await.0, "sent");
+        drop(worker);
+        let _again = start(&top.0, &[&fx.movies, &fx.shows], &fx.downloads);
+        let restarted = deps_of(&fx.st);
+        restarted.outbox.confirm(id, 1, 1).await.unwrap();
+        look_now(&fx).await;
+        settle(&restarted).await;
+        let (placed, files) = only(fx.pool()).await;
+        assert_eq!(placed.state, "placed", "{files:?}");
+        let f = files.iter().find(|f| f.state == "placed").unwrap();
+        let receipt = f.receipt.as_ref().unwrap();
+        assert_eq!(receipt["id"], intent.id.to_string());
+        let app = routes::router(fx.st.clone());
+        let path = format!("/api/v1/imports/{}", row.id);
+        let (status, _, item) = call(&app, "GET", &path, OWNER, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(item.to_string().contains(".singularr-recovery"));
+        assert!(item.to_string().contains(&intent.id.to_string()));
+        for endpoint in [&path[..], "/api/v1/events"] {
+            let (status, _, item) =
+                call(&app, "GET", endpoint, &[("authorization", &token)], None).await;
+            assert_eq!(status, StatusCode::OK, "{item}");
+            assert!(!item.to_string().contains(&intent.id.to_string()));
+            assert!(!item.to_string().contains("native_replacement"));
+        }
+        let leaked:i64=sqlx::query_scalar("SELECT count(*) FROM events WHERE body->>'act'=$1 AND subject_type<>'native_replacement'").bind(id.to_string()).fetch_one(fx.pool()).await.unwrap();
+        assert_eq!(leaked, 0);
+        let backup = root
+            .join(".singularr-recovery")
+            .join(intent.id.to_string())
+            .join("original");
+        assert_eq!(std::fs::read(&backup).unwrap(), old);
+        assert_eq!(
+            std::fs::read(&intent.destination).unwrap(),
+            std::fs::read(&intent.staged).unwrap()
+        );
+        assert_eq!(entries(&fx.downloads), downloads);
+        let before = entries(root);
+        let path = format!("/api/v1/imports/{}/retry", row.id);
+        call(&routes::router(fx.st.clone()), "POST", &path, OWNER, None).await;
+        settle(&restarted).await;
+        assert_eq!(act_state(&fx, id).await, ("confirmed".into(), 1));
+        assert_eq!(entries(root), before);
+        fx.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_refuses_ambiguity_and_checks_permissions_and_identity_again_at_send() {
+    for case in [
+        "duplicate",
+        "editions",
+        "incoming_cut",
+        "incoming_id",
+        "changed",
+        "permission",
+        "revision",
+        "source",
+        "protected",
+        "profile",
+        "blocked",
+    ] {
+        let name = format!("upgrade_{case}");
+        let Some((fx, _top, _worker)) = with_worker(&name).await else {
+            return;
+        };
+        allow_replacement(&fx, true).await;
+        feature_download(&fx, "films", "UPGRADEN").await;
+        if matches!(case, "incoming_cut" | "incoming_id") {
+            let dir = fx.downloads.join(FILM);
+            let incoming = if case == "incoming_cut" {
+                "video {edition-Extended}.mkv"
+            } else {
+                "video {tmdb-9999}.mkv"
+            };
+            std::fs::rename(dir.join(format!("{FILM}.mkv")), dir.join(incoming)).unwrap();
+        }
+        let folder = fx.movies.join("Films/Fixture Film (1999) {tmdb-4242}");
+        let original = folder.join(if case == "editions" {
+            "Fixture Film (1999) {edition-Theatrical} {edition-Extended} [WEBDL-720p]-OLD.mkv"
+        } else {
+            "Fixture Film (1999) [WEBDL-720p]-OLD.mkv"
+        });
+        video(&original);
+        grow(&original, 220);
+        if case == "duplicate" {
+            video(&folder.join("Fixture Film (1999) [WEBDL-720p]-COPY.mkv"));
+        }
+        settle(&fx.deps).await;
+        if matches!(case, "editions" | "incoming_cut" | "incoming_id") {
+            upgrade_request(&fx, Value::Null, StatusCode::BAD_REQUEST).await;
+            assert!(original.exists());
+            fx.db.drop_db().await;
+            continue;
+        }
+        if case == "duplicate" {
+            upgrade_request(&fx, Value::Null, StatusCode::BAD_REQUEST).await;
+            assert_eq!(entries(&folder).len(), 2);
+            fx.db.drop_db().await;
+            continue;
+        }
+        let review = upgrade_request(&fx, Value::Null, StatusCode::OK).await;
+        upgrade_request(&fx, review.clone(), StatusCode::OK).await;
+        let id = upgrade_act(&fx).await;
+        match case {
+            "permission" => allow_replacement(&fx, false).await,
+            "protected" => {
+                sqlx::query("INSERT INTO processing_protections (kind,tmdb_id,reason,set_by) VALUES ('movie',4242,'Keep','user:owner')")
+                    .execute(fx.pool()).await.unwrap();
+            }
+            "profile" => {
+                let mut current = (*fx.deps.policy.current()).clone();
+                current.hash = "new policy".into();
+                fx.deps.policy.replace(current);
+            }
+            "changed" => rewrite(&original),
+            "source" => rewrite(Path::new(review["source"].as_str().unwrap())),
+            "revision" => {
+                sqlx::query("UPDATE defined_libraries SET revision=revision+1")
+                    .execute(fx.pool())
+                    .await
+                    .unwrap();
+            }
+            "blocked" => {
+                std::fs::write(review["destination"].as_str().unwrap(), b"another file").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = entries(&folder);
+        fx.deps.outbox.send(id).await.unwrap();
+        look_now(&fx).await;
+        settle(&fx.deps).await;
+        assert_eq!(entries(&folder), before, "{case}");
+        assert_eq!(act_state(&fx, id).await.0, "failed", "{case}");
+        assert_eq!(only(fx.pool()).await.0.state, "failed");
+        assert!(place_acts(&fx).await.is_empty());
+        fx.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_never_takes_a_neighboring_episode_with_it() {
+    let cases = [
+        "S01E01-02",
+        "S01E01-S01E02",
+        "S01E01-S01E03",
+        "S01E01E02",
+        "S01E02-03",
+        "S01E02-S01E03",
+        "S01E02.S02E01",
+        "S02E01-S01E02",
+        "S01E02-S01E03v2",
+        "1x02-1x03v2",
+        "S01E02-03v2",
+        "1x02-03",
+        "S01E02v2-03",
+        "S01E02 & 03",
+    ];
+    for (numbers, second_copy) in cases
+        .into_iter()
+        .map(|n| (n, false))
+        .chain([("S01E01-02", true), ("S01E01-S01E02", true)])
+    {
+        let Some((fx, _top, _worker)) = with_worker("upgrade_episodes").await else {
+            return;
+        };
+        allow_replacement(&fx, true).await;
+        library(&fx, "series", "show", "Series", true).await;
+        video(&fx.downloads.join(SHOW).join(episode_name(2)));
+        grab(&fx, &show_grab("UPGRADE3"), "confirmed", true).await;
+        download(&fx, "UPGRADE3", &fx.content(SHOW), 1.0).await;
+        let season = fx
+            .shows
+            .join("Series/Fixture Show (2001) {tvdb-74343}/Season 01");
+        video(&season.join(format!(
+            "Fixture Show (2001) - {numbers} [WEBDL-720p]-OLD.mkv"
+        )));
+        if second_copy {
+            video(&season.join("Fixture Show (2001) - S01E02 [WEBDL-720p]-OTHER.mkv"));
+        }
+        let before = entries(&season);
+        settle(&fx.deps).await;
+        upgrade_request(&fx, Value::Null, StatusCode::BAD_REQUEST).await;
+        assert_eq!(entries(&season), before);
+        assert!(place_acts(&fx).await.is_empty(), "{numbers}");
+        fx.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_respects_protection_added_while_dispatch_waits_for_the_library() {
+    use singularr::policy::{ActivePolicy, BUILTIN, PolicySource};
+    for tag in [false, true] {
+        let Some((fx, _top, _worker)) = with_worker("upgrade_late_protection").await else {
+            return;
+        };
+        allow_replacement(&fx, true).await;
+        feature_download(&fx, "films", "UPGRADE4").await;
+        if tag {
+            sqlx::raw_sql("INSERT INTO titles(ext_key,kind,title,sort_title,tmdb_id,year) VALUES ('movie:tmdb:4242','movie','Fixture Film','fixture film',4242,1999);
+            INSERT INTO engine_state(engine,kind) VALUES ('plex-a','plex');
+            INSERT INTO libraries(id,name,kind,integration,section_key,machine_id) VALUES ('s1','Cinema','movie','plex-a','1','m1');
+            INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,tags) SELECT 'radarr',44,id,'s1','{}' FROM titles WHERE tmdb_id=4242;")
+            .execute(fx.pool()).await.unwrap();
+            let text = format!(
+                "{BUILTIN}\n[[protections]]\nid = \"keep\"\nlabel = \"Keep this title\"\nwhy = \"Kept as imported.\"\ntags = [\"keep\"]\n"
+            );
+            fx.st
+                .policy
+                .replace(ActivePolicy::from_text(&text, PolicySource::Builtin).unwrap());
+        }
+        let original = fx
+            .movies
+            .join("Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv");
+        video(&original);
+        let old = grow(&original, 544);
+        settle(&fx.deps).await;
+        let review = upgrade_request(&fx, Value::Null, StatusCode::OK).await;
+        upgrade_request(&fx, review, StatusCode::OK).await;
+        let id = upgrade_act(&fx).await;
+        let mut guard = fx.pool().begin().await.unwrap();
+        let locker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM defined_libraries WHERE id='films' FOR UPDATE",
+        )
+        .fetch_one(&mut *guard)
+        .await
+        .unwrap();
+        let outbox = fx.deps.outbox.clone();
+        let send = tokio::spawn(async move { outbox.send(id).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(15),async {
+        loop {
+            let waiting:bool=sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%defined_libraries%FOR SHARE%')")
+                .bind(locker).fetch_one(fx.pool()).await.unwrap();
+            if waiting {break;}
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }).await.expect("dispatch reached the last library check");
+        if tag {
+            sqlx::query("UPDATE title_engines SET tags='{keep}' WHERE engine='radarr'")
+                .execute(fx.pool())
+                .await
+                .unwrap();
+        } else {
+            singularr::processing::protections::set(
+                fx.pool(),
+                &fx.st.journal,
+                "movie",
+                4242,
+                None,
+                "user:owner",
+            )
+            .await
+            .unwrap();
+        }
+        guard.commit().await.unwrap();
+        send.await.unwrap();
+        assert_eq!(act_state(&fx, id).await.0, "failed");
+        assert_eq!(std::fs::read(&original).unwrap(), old);
+        fx.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_honors_unread_protecting_tags_even_if_the_catalog_arrives_late() {
+    let top = Folder::new("upgrade-tag-worker");
+    let socket = socket_in(&top.0).display().to_string();
+    let Some(fx) = fixture_with(
+        "upgrade_late_tag",
+        &[
+            ("SINGULARR_PLACEMENT_SOCKET", &socket),
+            ("HUSH_URL", super::HUSH),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let _worker = start(&top.0, &[&fx.movies, &fx.shows], &fx.downloads);
+    allow_replacement(&fx, true).await;
+    feature_download(&fx, "films", "UPGRADE5").await;
+    let original = fx
+        .movies
+        .join("Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv");
+    video(&original);
+    let old = grow(&original, 310);
+    settle(&fx.deps).await;
+    let (row, _) = only(fx.pool()).await;
+    assert!(row.title_id.is_none());
+    let before = upgrade_request(&fx, Value::Null, StatusCode::OK).await;
+    sqlx::raw_sql("INSERT INTO titles(ext_key,kind,title,sort_title,tmdb_id,year) VALUES ('movie:tmdb:4242','movie','Fixture Film','fixture film',4242,1999);
+        INSERT INTO engine_state(engine,kind) VALUES ('plex-a','plex');
+        INSERT INTO libraries(id,name,kind,integration,section_key,machine_id) VALUES ('s1','Cinema','movie','plex-a','1','m1');
+        INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,tags) SELECT 'radarr',44,id,'s1','{hush-keep}' FROM titles WHERE tmdb_id=4242;")
+        .execute(fx.pool()).await.unwrap();
+    let response = upgrade_request(&fx, Value::Null, StatusCode::BAD_REQUEST).await;
+    assert!(response.to_string().contains("protected"), "{response}");
+    upgrade_request(&fx, before, StatusCode::BAD_REQUEST).await;
+    assert_eq!(std::fs::read(&original).unwrap(), old);
+    fx.db.drop_db().await;
 }

@@ -112,8 +112,13 @@ pub async fn append_events(
 /// The kinds of subject whose events only the owner reads: the keys' (`key_created`,
 /// `key_revoked`) and the owner's sign-in (the account and its codes, the sessions). A key reads
 /// none of them, in the list of events, the journal or the stream (`api::hidden_for`).
-pub const OWNER_ONLY_SUBJECTS: &[&str] =
-    &["key", "owner_account", "owner_session", "recording_run"];
+pub const OWNER_ONLY_SUBJECTS: &[&str] = &[
+    "key",
+    "owner_account",
+    "owner_session",
+    "recording_run",
+    "native_replacement",
+];
 
 /// Project before filtering, counting or ordering, so a search cannot recover an audit
 /// identity that the response would hide.

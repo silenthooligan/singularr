@@ -309,6 +309,7 @@ pub fn requires_named_grant(action: &str) -> bool {
             | "mark-failed"
             | "export-recording"
             | "replace-recording"
+            | "replace-import"
     )
 }
 

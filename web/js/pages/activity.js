@@ -193,6 +193,12 @@
       <div class="mq-file-name">${icon('file', 'mq-icon--sm')}<code>${f.name}</code></div>
       ${facts.length ? html`<dl class="mq-facts-row">${facts.map(x => html`<div class="mq-fact"><dt>${x[0]}</dt><dd><b>${x[1]}</b><small>${x[2]}</small></dd></div>`)}</dl>` : ''}
       ${importLocation(f)}
+      ${f.mode === 'Replace' && MQ.caller?.kind === 'owner' ? html`${path('Previous path', d?.replaced?.path)}
+        <div data-recovery="${f.ordinal}" role="status">Checking recovery details…</div>` : ''}
+      ${MQ.caller?.kind === 'owner' && imp.wait === 'upgrade_held' && f.reason === 'Upgrade held' && matchMedia('(min-width: 901px)').matches
+        ? d?.replaced ? html`${path('Current file', d.replaced.path)}
+          <button type="button" class="mq-btn mq-btn--sm" data-review-upgrade="${f.ordinal}">Review replacement</button>`
+          : html`<p>Keep the current file. Singularr needs one matching movie cut or exact episode to offer replacement.</p>` : ''}
       ${why ? html`<p class="ac-import-why" data-tone="${tone}">${why}</p>` : ''}
     </article>`;
   };
@@ -217,6 +223,56 @@
     .map(a => (a === 'scan'
       ? MQ.actBtn(IMPORT_ACT.scan[0], { icon: IMPORT_ACT.scan[1], primary: true, needs: 'plex', action: 'scan', data: 'data-import-act="scan"' })
       : html`<button type="button" class="mq-btn${a === 'retry' && imp.reason && !imp.expected ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`)));
+  async function reviewUpgrade(q, button, drawer) {
+    if (!actionable(q) || MQ.caller?.kind !== 'owner') return;
+    const ordinal = Number(button.dataset.reviewUpgrade);
+    const url = `/imports/${encodeURIComponent(q.import.id)}/upgrade`;
+    button.disabled = true;
+    const result = await MQ.send('POST', url, {ordinal});
+    button.disabled = false;
+    if (!button.isConnected) return;
+    if (!result.ok) { MQ.toast(result.data?.detail || 'Could not verify the upgrade', 'bad'); return; }
+    const review = result.data;
+    let sending = false;
+    const dialog = MQ.dialog({title:'Review replacement', canClose:() => !sending,
+      body:html`<div class="mq-stack">
+        <h4>${review.title} · ${review.season != null ? episodes(review) : review.edition || 'Movie'}</h4>
+        ${MQ.kv([['Library', q.import.library.name], ['Profile', review.profile], ['Upgrade', review.reason]])}
+        ${path(`Current · ${fmt.size(review.original.size)}`, review.original.path)}
+        ${path(`Incoming · ${fmt.size(review.bytes)}`, review.source)}
+        ${path('After replacement', review.destination)}
+        <p>Singularr verifies the new file and keeps the original in the placement worker’s recovery folder. The receipt includes its recovery ID.</p>
+        <p role="alert"></p></div>`,
+      foot:html`<button class="mq-btn" type="button" data-close>Cancel</button><button class="mq-btn mq-btn--primary" type="button" data-replace>Replace and keep original</button>`});
+    const confirm = dialog.el.querySelector('[data-replace]');
+    confirm.addEventListener('click', async () => {
+      if (!actionable(q) || !button.isConnected) { dialog.close(); return; }
+      sending = true;
+      dialog.el.querySelectorAll('button').forEach(b => { b.disabled = true; });
+      confirm.textContent = 'Verifying files…';
+      const r = await MQ.send('POST', url, {ordinal, confirm:review});
+      if (!r.ok || !r.data?.queued) {
+        const refused = [400, 401, 403, 404, 409].includes(r.status);
+        const latest = await MQ.api(`/imports/${encodeURIComponent(q.import.id)}`);
+        const current = latest?.files?.find(f => f.ordinal === ordinal);
+        const message = refused ? (r.data?.detail || 'Replacement refused.') :
+          'Confirmation was interrupted. The replacement may still be running. Check the import before trying again.';
+        const alert = dialog.el.querySelector('[role="alert"]');
+        alert.textContent = message + (current ? ` Current status · ${current.result || current.reason || latest.status}` : '');
+        if (current?.recoveryFolder) alert.append(document.createTextNode(` · Recovery folder · ${current.recoveryFolder}`));
+        sending = false;
+        confirm.hidden = true;
+        dialog.el.querySelectorAll('[data-close]').forEach(b => { b.disabled = false; });
+        dialog.el.querySelector('footer [data-close]').textContent = 'Close';
+        drawer.close();
+        reread();
+        return;
+      }
+      sending = false;
+      dialog.close(); drawer.close(); reread();
+      MQ.toast('Replacement queued. Check the import for its receipt.', 'ok');
+    });
+  }
   async function importAct(q, act, d) {
     if (!actionable(q)) return;
     const r = await MQ.send('POST', `/imports/${encodeURIComponent(q.import.id)}/${act}`);
@@ -281,7 +337,22 @@
         : html`${q.refusal ? '' : MQ.act(st === 'attention' ? 'Search again' : 'Pause', { icon: st === 'attention' ? 'refresh' : 'pause', primary: st === 'attention', needs: st === 'attention' ? 'manager' : 'downloads', kind })}${queueActs(q)}`,
       onClose: MQ.table.unmark,
     });
+    if (imp && d.el.querySelector('[data-recovery]')) {
+      MQ.api(`/imports/${encodeURIComponent(imp.id)}`).then(item => {
+        if (!d.el.isConnected) return;
+        for (const line of d.el.querySelectorAll('[data-recovery]')) {
+          const f = item?.files?.find(file => file.ordinal === Number(line.dataset.recovery));
+          const folder = f?.recoveryFolder;
+          if (!folder) { line.textContent = 'Recovery details unavailable. Check the placement worker.'; continue; }
+          line.innerHTML = String(html`${path('Recovery ID', folder.split('/').pop())}
+            ${f.receipt ? html`${path('Original kept at', folder + '/original')}${path('Receipt', f.receipt.sha256)}`
+              : html`${path('Recovery folder to check', folder)}<small>Placement unconfirmed. Check the previous path and this folder.</small>`}`);
+        }
+      });
+    }
     d.el.addEventListener('click', e => {
+      const upgrade = e.target.closest('[data-review-upgrade]');
+      if (upgrade) { reviewUpgrade(q, upgrade, d); return; }
       const ia = e.target.closest('[data-import-act]'); if (ia) { importAct(q, ia.dataset.importAct, d); return; }
       if (e.target.closest('[data-storage-size]')) { d.close(); return; }
       if (e.target.closest('[data-qimport]')) { importAnyway(q, d); return; }

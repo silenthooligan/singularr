@@ -149,6 +149,52 @@ async fn record_change(
     Ok(())
 }
 
+// A missing row cannot be locked with FOR SHARE. A title lock covers its
+// first protection as well as subsequent changes.
+async fn lock_title(conn: &mut PgConnection, kind: &str, tmdb: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('singularr.protection'), hashtext($1))")
+        .bind(format!("{kind}:{tmdb}"))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Hold the same title and tag-import locks through a Native replacement.
+/// Read after both waits so a newly committed protection always wins.
+pub(crate) async fn replacement_blocked(
+    conn: &mut PgConnection,
+    kind: &str,
+    tmdb: i64,
+    engines: Option<&EngineSet>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext('singularr.protections.tags'))")
+        .execute(&mut *conn)
+        .await?;
+    lock_title(conn, kind, tmdb).await?;
+    if let Some(active) = sqlx::query_scalar::<_, bool>(
+        "SELECT cleared_at IS NULL FROM processing_protections WHERE kind=$1 AND tmdb_id=$2",
+    )
+    .bind(kind)
+    .bind(tmdb)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        return Ok(active);
+    }
+    let mut pending = engines.map(tags).unwrap_or_default();
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let read = tags_read(conn).await?;
+    pending.retain(|t| !read.contains(t));
+    let titles = sqlx::query_scalar("SELECT id FROM titles WHERE kind=$1 AND tmdb_id=$2")
+        .bind(kind)
+        .bind(tmdb)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(!protected_titles(conn, &titles, &pending).await?.is_empty())
+}
+
 /// Protect a title, or protect it again: who, why and now. A cleared protection holds again.
 pub async fn set(
     pool: &PgPool,
@@ -159,6 +205,7 @@ pub async fn set(
     by: &str,
 ) -> Result<Protection, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
+    lock_title(tx.conn(), kind, tmdb_id).await?;
     let row = sqlx::query_as::<_, Protection>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO processing_protections (kind, tmdb_id, reason, set_by)
          VALUES ($1, $2, $3, $4)
@@ -190,6 +237,7 @@ pub async fn clear(
     by: &str,
 ) -> Result<bool, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
+    lock_title(tx.conn(), kind, tmdb_id).await?;
     read_tags_of(tx.conn(), tags, Some((kind, tmdb_id))).await?;
     let cleared = sqlx::query(
         "UPDATE processing_protections SET cleared_by = $3, cleared_at = now()

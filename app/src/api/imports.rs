@@ -2,9 +2,10 @@
 //! the owner can do with it. Retry, Cancel import and Use current settings are Singularr's own
 //! changes (`acquire`, narrowed to `imports`), taken from the owner's workspace alone when a
 //! browser sends them; a Retry that can lead to a placement needs `placement: place` too. None
-//! of them writes a file or asks a service anything.
+//! of them writes a file or asks a service anything. The separate owner-only upgrade route
+//! previews or queues one verified replacement with a recovery copy.
 
-use super::routes::{ApiPath, ApiQuery};
+use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
@@ -12,6 +13,7 @@ use crate::core::model::{Area, Need, Page, Paging};
 use crate::core::schema::ProblemDoc;
 use crate::engines::access::{PLACE, PLACEMENT};
 use crate::import::model::{ImportQuery, ImportView};
+use crate::import::upgrade::{UpgradeAsk, UpgradeReview};
 use crate::import::{self, Asked, store};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -50,9 +52,23 @@ async fn one(state: &AppState, id: i64) -> AppResult<ImportView> {
         (status = 401, body = ProblemDoc)))]
 async fn import_get(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Json<ImportView>> {
-    Ok(Json(one(&state, id).await?))
+    let mut view = one(&state, id).await?;
+    if caller.owner_only("Native file recovery").is_ok()
+        && view
+            .files
+            .iter()
+            .any(|f| f.mode.as_deref() == Some("Replace"))
+    {
+        for file in store::files(&state.pool, id).await? {
+            if let Some(item) = view.files.iter_mut().find(|i| i.ordinal == file.ordinal) {
+                item.recovery(&file);
+            }
+        }
+    }
+    Ok(Json(view))
 }
 
 /// The answer to an owner's change: the import as it stands, or why it cannot be done.
@@ -182,11 +198,46 @@ async fn import_check(
     answered(&state, asked, id).await
 }
 
+/// Review one held Native upgrade. Send its unchanged review back in confirm to
+/// request placement. An ordinary Retry cannot authorize a replacement.
+#[utoipa::path(post, path = "/api/v1/imports/{id}/upgrade", tag = "acquire",
+    params(("id" = i64, Path, description = "The import's id")), request_body = UpgradeAsk,
+    responses((status = 200, body = UpgradeReview), (status = 404, body = ProblemDoc),
+        (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn import_upgrade(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(ask): ApiJson<UpgradeAsk>,
+) -> AppResult<Json<UpgradeReview>> {
+    caller.owner_only("Native replacements")?;
+    if !state.config.sync.enabled {
+        return Err(AppError::bad_request(
+            "Sync is off. The original stays in place.",
+        ));
+    }
+    let (editions, _) = crate::policy::load_editions(&state.config.editions_path)
+        .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
+    let deps = import::ImportDeps::of(
+        &state.config,
+        state.pool.clone(),
+        state.journal.clone(),
+        state.policy.clone(),
+        std::sync::Arc::new(editions.list),
+        state.metadata.clone(),
+    )
+    .with_media(state.engines.clone());
+    Ok(Json(
+        import::upgrade::review(&deps, id, ask, &caller.actor()).await?,
+    ))
+}
+
 /// The import routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/imports", get(imports_list))
         .route("/imports/{id}", get(import_get))
+        .route("/imports/{id}/upgrade", post(import_upgrade))
         .route("/imports/{id}/retry", post(import_retry))
         .route("/imports/{id}/cancel", post(import_cancel))
         .route("/imports/{id}/use-current", post(import_use_current))
@@ -199,6 +250,7 @@ pub fn router() -> Router<AppState> {
     paths(
         imports_list,
         import_get,
+        import_upgrade,
         import_retry,
         import_cancel,
         import_use_current,
@@ -206,6 +258,8 @@ pub fn router() -> Router<AppState> {
         import_check
     ),
     components(schemas(
+        UpgradeAsk,
+        UpgradeReview,
         ImportView,
         crate::import::model::ImportFileView,
         crate::import::model::ImportReceipt,

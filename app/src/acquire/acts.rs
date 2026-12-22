@@ -681,7 +681,11 @@ pub fn area_of_act(kind: &str, action: &str) -> crate::core::model::Area {
         Area::Library
     } else if (kind == KIND && ACQUIRE_ACTIONS.contains(&action))
         || (kind == super::grabs::KIND && action == super::grabs::GRAB)
-        || (kind == crate::engines::access::PLACEMENT && action == crate::engines::access::PLACE)
+        || (kind == crate::engines::access::PLACEMENT
+            && matches!(
+                action,
+                crate::engines::access::PLACE | crate::engines::access::REPLACE_IMPORT
+            ))
         || (kind == crate::engines::plex::KIND && action == crate::engines::plex::SCAN)
     {
         Area::Acquire

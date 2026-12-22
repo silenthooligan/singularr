@@ -3548,6 +3548,85 @@
         }
       }
     },
+    "/api/v1/imports/{id}/upgrade": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Review one held Native upgrade. Send its unchanged review back in confirm to\nrequest placement. An ordinary Retry cannot authorize a replacement.",
+        "description": "**Grant:** the owner's alone. Confirmation needs both placement actions, place and replace-import.",
+        "operationId": "import_upgrade",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The import's id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpgradeAsk"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpgradeReview"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/imports/{id}/use-current": {
       "post": {
         "tags": [
@@ -4327,7 +4406,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `export-recording` and\n`replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
+        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `export-recording` and\n`replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
         "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: access`.",
         "operationId": "integration_patch",
         "parameters": [
@@ -28376,6 +28455,13 @@
               }
             ]
           },
+          "recoveryFolder": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The owner's recovery journal directory. A placement can be pending\nor refused even when it has a journal ID."
+          },
           "relative": {
             "type": "string",
             "description": "Below the download's content."
@@ -46427,6 +46513,133 @@
           "unlinkPlexSource": {
             "type": "boolean",
             "description": "Explicitly remove the existing source. Omitting plexSource preserves links for older clients."
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpgradeAsk": {
+        "type": "object",
+        "required": [
+          "ordinal"
+        ],
+        "properties": {
+          "confirm": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UpgradeReview",
+                "description": "Omit to preview. Return exactly that preview to approve."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ordinal": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpgradeReview": {
+        "type": "object",
+        "required": [
+          "import",
+          "revision",
+          "ordinal",
+          "library",
+          "libraryRevision",
+          "profile",
+          "policy",
+          "title",
+          "tmdbId",
+          "episodes",
+          "original",
+          "source",
+          "version",
+          "print",
+          "bytes",
+          "destination",
+          "reason",
+          "queued"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "import": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "library": {
+            "type": "string"
+          },
+          "libraryRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "ordinal": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "original": {
+            "$ref": "#/components/schemas/Replaced"
+          },
+          "policy": {
+            "type": "string"
+          },
+          "print": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "queued": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "source": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version": {
+            "type": "string"
           }
         },
         "additionalProperties": false

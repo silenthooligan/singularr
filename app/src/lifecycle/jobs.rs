@@ -855,13 +855,17 @@ pub async fn start_with(
     // The acts of the outbox, whatever this start runs. Without the sync its sends are held back:
     // each fails before anything is sent. An act of an action no process delivers fails the same
     // way.
-    let acts = Arc::new(runtime_outbox(
+    let acts = runtime_outbox(
         &deps.pool,
         &deps.journal,
         &deps.engines,
         config.sync.enabled,
         request_sync,
-    ));
+    );
+    let acts = Arc::new(match &deps.imports {
+        Some(imports) => crate::import::place::with_upgrade(acts, imports, config.sync.enabled),
+        None => acts,
+    });
     runtime = runtime
         .handle(outbox::SEND_KIND, Arc::new(outbox::SendJob(acts.clone())))
         .handle(

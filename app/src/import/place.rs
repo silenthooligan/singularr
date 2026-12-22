@@ -31,7 +31,7 @@ use crate::core::outbox::{
     ACCESS, Act, CANCELLED, CONFIRMED, ConfirmBy, Confirmation, Deliver, Delivered, FAILED, GRANT,
     Held, Hold, NewAct, Outbox, Plan, REFUSED, Resend, UNAVAILABLE, UNKNOWN,
 };
-use crate::engines::access::{AccessBook, PLACE, PLACEMENT};
+use crate::engines::access::{AccessBook, PLACE, PLACEMENT, REPLACE_IMPORT};
 use crate::engines::service::EngineSet;
 use crate::processing::sends::{NO_SYNC, SYNC_IS_OFF};
 use async_trait::async_trait;
@@ -402,6 +402,12 @@ pub(super) async fn named(
     Ok(next.to("placing").detail(detail))
 }
 
+fn replacing(f: &FileRow) -> bool {
+    f.placement
+        .as_ref()
+        .is_some_and(|p| p["expected"].is_object())
+}
+
 /// Why a confirmed placement is not recorded yet.
 enum Back {
     Differs,
@@ -417,7 +423,8 @@ async fn read_back(f: &FileRow, receipt: &Value) -> Result<(), Back> {
         .clone()
         .and_then(|p| serde_json::from_value(p).ok())
         .ok_or(Back::Differs)?;
-    if receipt["path"].as_str() != intent.destination.to_str()
+    if receipt["id"].as_str() != Some(intent.id.to_string().as_str())
+        || receipt["path"].as_str() != intent.destination.to_str()
         || receipt["output"]["sha256"].as_str() != Some(intent.output.sha256.as_str())
         || receipt["output"]["bytes"].as_u64() != Some(intent.output.bytes)
     {
@@ -549,6 +556,12 @@ pub(super) async fn placing(
             None => None,
         };
         let Some(mut act) = act else {
+            if replacing(&next.files[i]) {
+                return Ok(next.closed(
+                    "failed",
+                    "Replacement receipt missing. Check the library before trying again.",
+                ));
+            }
             // An intent without its act: named again, a new act follows.
             next.files[i].state = "named".to_string();
             back = Some(Wait::of("placement_check", "Placement not sent"));
@@ -577,14 +590,19 @@ pub(super) async fn placing(
                         file.state = "placed".to_string();
                         file.receipt = Some(receipt.clone());
                         file.placed_at = Some(chrono::Utc::now());
-                        next.events.push(ev(
+                        let mut event = ev(
                             "file_imported",
                             row,
                             ACTOR,
                             json!({"file": file.name(), "source": file.source,
                                    "destination": file.destination, "receipt": receipt,
-                                   "act": act.id, "mode": "copy"}),
-                        ));
+                                   "act": act.id, "mode": if replacing(file) {"replace"} else {"copy"}}),
+                        );
+                        if replacing(file) {
+                            event.subject_type = "native_replacement".into();
+                            event.subject_id = row.id.to_string();
+                        }
+                        next.events.push(event);
                     }
                     Err(Back::Differs) => next.files[i].reason = Some(DIFFERS.to_string()),
                     Err(Back::Unreadable) => {
@@ -597,6 +615,12 @@ pub(super) async fn placing(
                     .error
                     .clone()
                     .unwrap_or_else(|| "Not placed".to_string());
+                if replacing(&next.files[i]) || act.action == REPLACE_IMPORT {
+                    let why = "Replacement stopped. Check the file and recovery folder before trying again.".to_string();
+                    next.files[i].reason = Some(why.clone());
+                    next.files[i].state = "refused".into();
+                    return Ok(next.closed("failed", &why));
+                }
                 let class = act.error_class.as_deref().unwrap_or_default();
                 let file = &mut next.files[i];
                 if class == SOURCE_CHANGED {
@@ -699,6 +723,7 @@ pub struct Placing {
     book: Book,
     socket: Option<PathBuf>,
     sync: bool,
+    upgrade: Option<Arc<ImportDeps>>,
 }
 
 impl Placing {
@@ -713,6 +738,7 @@ impl Placing {
             book: Book::Own(book),
             socket,
             sync,
+            upgrade: None,
         }
     }
 
@@ -762,9 +788,22 @@ pub fn with(acts: Outbox, pool: &PgPool, engines: &Arc<EngineSet>, sync: bool) -
         pool: pool.clone(),
         book: Book::Engines(engines.clone()),
         socket: engines.placement_socket.clone(),
+        upgrade: None,
         sync,
     };
     acts.deliver(KIND, PLACE, Arc::new(delivery))
+}
+
+/// Only a process with the live decision inputs can deliver a replacement.
+pub fn with_upgrade(acts: Outbox, deps: &ImportDeps, sync: bool) -> Outbox {
+    let mut delivery = Placing::own(
+        deps.pool.clone(),
+        deps.access.clone(),
+        deps.socket.clone(),
+        sync,
+    );
+    delivery.upgrade = Some(Arc::new(deps.clone()));
+    acts.deliver(KIND, REPLACE_IMPORT, Arc::new(delivery))
 }
 
 pub(super) fn own(acts: Outbox, delivery: Placing) -> Outbox {
@@ -785,7 +824,7 @@ impl Deliver for Placing {
         if self.socket.is_none() {
             return Some(Held::new(NO_WORKER, UNAVAILABLE));
         }
-        (!self.allows()).then(|| Held::new(READ_ONLY, ACCESS))
+        (self.upgrade.is_none() && !self.allows()).then(|| Held::new(READ_ONLY, ACCESS))
     }
 
     fn area(&self, _act: &Act) -> Area {
@@ -825,6 +864,19 @@ impl Deliver for Placing {
                 };
             }
         }
+        let _permission = match &self.upgrade {
+            Some(deps) => match super::upgrade::before_send(deps, act, &intent).await {
+                Ok(lock) => Some(lock),
+                Err(crate::core::error::AppError::Db(_)) => {
+                    return no("Cannot verify the placement settings", REFUSED);
+                }
+                Err(e) => return no(&e.to_string(), REFUSED),
+            },
+            None if intent.expected.is_some() || act.action != PLACE => {
+                return no("Replacement requires owner confirmation", REFUSED);
+            }
+            None => None,
+        };
         let placed = call(self.socket.as_deref(), move |s| wire::submit(s, &intent)).await;
         match placed {
             Ok(receipt) => Delivered::Answered(json!({"placement": receipt})),

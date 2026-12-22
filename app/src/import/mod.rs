@@ -38,6 +38,7 @@ pub mod name;
 pub mod place;
 pub mod server;
 pub mod store;
+pub mod upgrade;
 
 use self::decide::{Found, Verdict};
 use self::examine::Exam;
@@ -221,7 +222,7 @@ impl ImportDeps {
                 config.sync.enabled,
             ),
         );
-        ImportDeps {
+        let mut deps = ImportDeps {
             pool,
             journal,
             downloads: config.native_storage.downloads.clone(),
@@ -240,7 +241,9 @@ impl ImportDeps {
             access,
             outbox,
             media: None,
-        }
+        };
+        deps.outbox = place::with_upgrade(deps.outbox.clone(), &deps, config.sync.enabled);
+        deps
     }
 
     /// The same, with the media server's part: the engines' Plex servers.

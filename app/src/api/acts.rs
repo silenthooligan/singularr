@@ -128,7 +128,11 @@ pub async fn attention(state: &AppState, caller: &Caller) -> AppResult<Vec<Atten
     Ok(acts
         .iter()
         .filter(|a| a.error_class.as_deref() != Some(crate::processing::controller_acts::STOPPED))
-        .filter(|a| recordings || a.subject_type.as_deref() != Some("recording_run"))
+        .filter(|a| {
+            recordings
+                || (a.subject_type.as_deref() != Some("recording_run")
+                    && a.action != crate::engines::access::REPLACE_IMPORT)
+        })
         .map(|a| {
             let name = state
                 .config
@@ -247,6 +251,9 @@ impl ActPolicy for AppState {
 
     async fn check_subject(&self, caller: &Caller, act: &Act, change: bool) -> AppResult<Area> {
         trial_access(self, caller, act).await?;
+        if act.action == crate::engines::access::REPLACE_IMPORT {
+            caller.owner_only("Native file replacements")?;
+        }
         if act.kind == crate::requests::connected::KIND {
             caller.owner_only(if change {
                 "Managing a viewer request"
@@ -270,6 +277,13 @@ impl ActPolicy for AppState {
         act: &Act,
         change: Settlement,
     ) -> AppResult<Option<Problem>> {
+        if act.action == crate::engines::access::REPLACE_IMPORT && change != Settlement::Cancel {
+            return Ok(Some(Problem::new(
+                StatusCode::CONFLICT,
+                "singularr.conflict",
+                "A replacement requires the placement worker’s receipt.",
+            )));
+        }
         if (change != Settlement::Cancel || act.request["phase"] == "rescan")
             && let Some(problem) = controller_import_evidence(act)
         {

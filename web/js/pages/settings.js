@@ -731,7 +731,7 @@
         });
         const acc = accessOf(i);
         if (acc) {
-          const needsOwner = id => ['request', 'import-edit', 'delete-file', 'mark-failed', 'export-recording', 'replace-recording', 'place'].includes(id);
+          const needsOwner = id => ['request', 'import-edit', 'delete-file', 'mark-failed', 'export-recording', 'replace-recording', 'replace-import', 'place'].includes(id);
           const ownerOnly = id => MQ.live && needsOwner(id) && MQ.caller?.kind !== 'owner';
           const set = async (action, v) => {
             if (!MQ.live || !local('access') || acc.fixed || (v === 'act' && ownerOnly(action.id))) return false;

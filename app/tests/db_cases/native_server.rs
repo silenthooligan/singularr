@@ -2025,3 +2025,55 @@ async fn a_plex_folder_outside_the_section_s_folders_is_refused_at_save() {
     assert!(problem.to_string().contains("unavailable"), "{problem}");
     fx.db.drop_db().await;
 }
+
+#[tokio::test]
+async fn replacement_waits_for_the_new_file_before_fulfilling_the_request() {
+    use super::native_place::{allow_replacement, upgrade_act, upgrade_request};
+    let Some((fx, _top, _worker, deps)) = with_plex("server_upgrade").await else {
+        return;
+    };
+    allow_replacement(&fx, true).await;
+    library(&fx, "films", "movie", "Films", "1").await;
+    let old = fx
+        .movies
+        .join("Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv");
+    video(&old);
+    let mut bytes = std::fs::read(&old).unwrap();
+    bytes.extend_from_slice(&[0; 512]);
+    std::fs::write(&old, &bytes).unwrap();
+    video(&fx.downloads.join(FILM).join(format!("{FILM}.mkv")));
+    grab(&fx, &film("films", "SERVUP1"), "confirmed", true).await;
+    request(&fx, "SERVUP1", "films", "movie", 4242, None).await;
+    download(&fx, "SERVUP1", &fx.content(FILM), 1.0).await;
+    settle(&fx.deps).await;
+    let review = upgrade_request(&fx, Value::Null, StatusCode::OK).await;
+    upgrade_request(&fx, review, StatusCode::OK).await;
+    let id = upgrade_act(&fx).await;
+    deps.outbox.send(id).await.unwrap();
+    deps.outbox.confirm(id, 1, 1).await.unwrap();
+    settle(&fx.deps).await;
+    assert_eq!(states(&fx).await, ["placed:placed"]);
+    assert_eq!(request_state(&fx).await, "importing");
+    let (_, path, size) = placed_file(&fx).await;
+    sections(&fx);
+    films(
+        &fx,
+        vec![movie(
+            "501",
+            4242,
+            None,
+            old.to_str().unwrap(),
+            bytes.len() as i64,
+        )],
+    );
+    started_ago(&fx, 20).await;
+    import::pass(&deps).await.unwrap();
+    assert_eq!(states(&fx).await, ["placed:placed"]);
+    assert_eq!(request_state(&fx).await, "importing");
+    films(&fx, vec![movie("502", 4242, None, &path, size)]);
+    started_ago(&fx, 120).await;
+    import::pass(&deps).await.unwrap();
+    assert_eq!(states(&fx).await, ["imported:in_server"]);
+    assert_eq!(request_state(&fx).await, "available");
+    fx.db.drop_db().await;
+}

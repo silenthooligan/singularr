@@ -345,6 +345,10 @@ pub struct ImportFileView {
     pub result: Option<String>,
     /// The worker's receipt of the installed file.
     pub receipt: Option<ImportReceipt>,
+    /// The owner's recovery journal directory. A placement can be pending
+    /// or refused even when it has a journal ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_folder: Option<String>,
     pub placed_at: Option<DateTime<Utc>>,
     /// The edition title Plex shows for the file, once Plex lists it.
     pub plex_edition: Option<String>,
@@ -466,6 +470,36 @@ pub fn placing(row: &ImportRow) -> bool {
 }
 
 impl ImportFileView {
+    /// Attach private placement evidence only to the owner's individual read.
+    pub(crate) fn recovery(&mut self, file: &FileRow) {
+        if self.mode.as_deref() != Some("Replace")
+            || self.ordinal != file.ordinal
+            || self.source != file.source
+            || self.destination != file.destination
+            || self.state != file.state
+        {
+            return;
+        }
+        let Some(p) = file
+            .placement
+            .as_ref()
+            .filter(|p| p["expected"].is_object())
+        else {
+            return;
+        };
+        let (Some(id), Some(named)) = (
+            p["id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok()),
+            file.named(),
+        ) else {
+            return;
+        };
+        self.recovery_folder = Some(format!(
+            "{}/.singularr-recovery/{id}",
+            named.root.trim_end_matches('/')
+        ));
+        self.receipt = file.receipt.as_ref().and_then(ImportReceipt::of);
+    }
+
     pub fn of(f: &FileRow) -> ImportFileView {
         let named = f.named();
         ImportFileView {
@@ -489,14 +523,29 @@ impl ImportFileView {
             target: named.map(|n| n.file),
             destination: f.destination.clone(),
             probe: f.probed(),
-            mode: f.placement.as_ref().map(|_| "Copy".to_string()),
+            mode: f.placement.as_ref().map(|p| {
+                if p["expected"].is_object() {
+                    "Replace".to_string()
+                } else {
+                    "Copy".to_string()
+                }
+            }),
             result: match f.state.as_str() {
                 "placing" => Some(f.reason.clone().unwrap_or_else(|| "Placing".to_string())),
                 "placed" => Some("Placed".to_string()),
                 "in_server" => Some(super::server::IN_PLEX.to_string()),
                 _ => None,
             },
-            receipt: f.receipt.as_ref().and_then(ImportReceipt::of),
+            recovery_folder: None,
+            receipt: if f
+                .placement
+                .as_ref()
+                .is_some_and(|p| p["expected"].is_object())
+            {
+                None
+            } else {
+                f.receipt.as_ref().and_then(ImportReceipt::of)
+            },
             placed_at: f.placed_at,
             plex_edition: f.plex_edition.clone(),
             in_server_at: f.in_server_at,

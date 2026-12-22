@@ -190,6 +190,10 @@ fn reads_back(name: &str, file: &FileRow, facts: &Facts, ctx: &Context<'_>) -> R
 
 /// The destination of one file: its folders below a destination's root and its name, checked.
 pub async fn name_file(file: &FileRow, ctx: &Context<'_>) -> Naming {
+    target(file, ctx, None).await
+}
+
+pub(super) async fn target(file: &FileRow, ctx: &Context<'_>, original: Option<&str>) -> Naming {
     let show = ctx.row.show();
     let facts = facts_of(file, ctx);
     let (folder_kind, file_kind) = if show {
@@ -320,6 +324,7 @@ pub async fn name_file(file: &FileRow, ctx: &Context<'_>) -> Naming {
     let (r, b) = (root.clone(), below.clone());
     match blocking(move || tree::stat(Path::new(&r), &b)).await {
         Ok(Ok(None)) => {}
+        Ok(Ok(Some(_))) if original == Some(format!("{root}/{below}").as_str()) => {}
         Ok(Ok(Some(_))) => return Naming::Wait("occupied", OCCUPIED.to_string()),
         _ => return Naming::Wait("folder_unavailable", UNAVAILABLE.to_string()),
     }
