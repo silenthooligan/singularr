@@ -24,7 +24,7 @@
 
   function columns(list, baseline) {
     const manager = list.manager.name;
-    const canGrab = list.manager.canGrab;
+    const canGrab = list.manager.canGrab && MQ.permits('acquire', list.manager.id, 'grab');
     return [
       { key: 'name', label: 'Release', always: true, td: 'c-wrap', m: 'main', render: r => html`<div class="mq-release-name"><span>${r.held ? html`<strong class="mq-release-current">Current file</strong>` : ''}${r.held ? html`<code>${r.name}</code>` : html`<button type="button" class="mq-release-detail" data-release-detail="${r.id}"><code>${r.name}</code></button>`}<small>${[r.singularr.group, r.singularr.edition, episodes(r)].filter(Boolean).join(' · ')}</small><small class="mq-release-mobile">${[r.quality || r.singularr.quality, fmt.size(r.size), r.held ? words(r.manager.formats) : r.indexer, !r.held && signed(delta(r, baseline())) && `Difference ${signed(delta(r, baseline()))}`].filter(Boolean).join(' · ')}</small></span>${copy(r)}</div>` },
       { key: 'quality', label: 'Quality', value: r => r.quality || r.singularr.quality || '', render: r => fmt.quality(r.quality || r.singularr.quality) },
@@ -93,11 +93,14 @@
   async function grab(t, scope, row, list, ctl, alive, again = false) {
     const show = (label, tone) => { row.outcome = { label, tone }; ctl.patch(row); };
     if (row.outcome && !again) return;
+    const allowed = () => list.manager.canGrab === true && MQ.permits('acquire', list.manager.id, 'grab');
+    if (!allowed()) { MQ.toast(`Grabbing is read-only on ${list.manager.name}.`, 'warn'); return; }
     if (!again && scope.episode != null && ['episode_bundle', 'other_episode', 'unconfirmed_episode'].includes(row.singularr.chips?.[0]?.code)) {
       const confirmed = await MQ.ask(`Grab this release for ${fmt.ep(scope.season, scope.episode)}?`,
-        row.singularr.reasons[0], 'Grab release');
+        `${list.manager.name} will grab ${row.name} for ${t.title}. ${row.singularr.reasons[0]}`, 'Grab release');
       if (!confirmed || !alive()) return;
     }
+    if (!allowed()) { MQ.toast('Grab access changed. Search again.', 'warn'); return; }
     show('Waiting for manager', 'info');
     const payload = { guid: row.guid, indexerId: row.indexerId, again };
     if (scope.copyId != null) payload.copyId = scope.copyId;
@@ -155,6 +158,8 @@
       rows = list.releases.map((r, id) => ({ ...r, id }));
       current = list.held[0];
       body.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(rows.length, 'release')}</h3><span class="muted">${[list.manager.name, list.profile?.label, list.searched && fmt.datetime(list.searched)].filter(Boolean).join(' · ')}</span></div>
+        <p class="mq-section-note" data-release-owner>${list.manager.name} decides what it accepts. Singularr scores the releases separately.
+          ${list.manager.canGrab && MQ.permits('acquire', list.manager.id, 'grab') ? `Grab sends this release to ${list.manager.name} for ${t.title}${scope.copyId != null ? ' (copy ' + scope.copyId + ')' : ''}. The manager handles download and import.` : `Grabbing is read-only for this account on ${list.manager.name}.`}</p>
         ${list.held.length > 1 ? html`<label class="mq-release-baseline">Compare with <select class="mq-select" data-baseline>${list.held.map(h => html`<option value="${h.copyId}">${h.file}</option>`)}</select></label>` : current ? '' : html`<p class="muted">No file in the library for this search.</p>`}
         <div data-release-table></div>`);
       ctl = MQ.table($('[data-release-table]', body), {

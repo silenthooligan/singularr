@@ -345,3 +345,14 @@
     .sv-body:has(.sv-inspector:not([hidden])) { grid-template-columns: minmax(0, 1fr) 280px; }
   }
 }
+
+@layer pages {
+  .sv-info .sv-owner { gap: 8px; }
+  .sv-owner h3:not(:first-child) { margin-top: 10px; }
+  .sv-owner ul { display: grid; gap: 7px; list-style: disc; padding-inline-start: 18px; margin: 0; color: var(--text-2); }
+  .sv-owner small { display: block; margin-top: 2px; color: var(--warn); }
+  .sv-owner summary { color: var(--accent-text); cursor: pointer; margin-bottom: 8px; }
+  .sv-review { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); margin-block: 16px; }
+  .sv-review :is(dt,dd) { margin: 0; padding: 10px; border-top: 1px solid var(--line-2); overflow-wrap: anywhere; }
+  .sv-review dd { color: var(--text-2); }
+}

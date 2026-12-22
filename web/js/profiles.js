@@ -33,6 +33,7 @@
     view.innerHTML = String(html`<div class="rl-toolbar"><span class="mq-spacer"></span>${ctx.editable ? html`<a class="mq-btn" href="#tab=guides&amp;kind=quality_profile">Add from TRaSH Guides</a>` : ''}${ctx.editable
       ? html`<button type="button" class="mq-btn mq-btn--primary" data-new>${icon('plus', 'mq-icon--sm')}New profile</button>`
       : off('New profile', needs(ctx), { icon: 'plus', primary: true })}</div>
+      ${(MQ.workspace?.integrations || []).some(i => ['radarr', 'sonarr'].includes(i.type) && i.configured !== false) ? html`<p class="mq-section-note" data-profile-owner>Saved in Singularr for release scoring. A manager profile mapping matches by name. Edit the original quality and cutoff in the manager under Settings → Profiles. <a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations' })}">Check manager access</a></p>` : ''}
       ${all.length ? html`${block('movie')}${block('show')}` : MQ.empty('No quality profiles', '', 'rules')}`);
     view.onclick = e => {
       if (e.target.closest('[data-new]')) { create(ctx); return; }

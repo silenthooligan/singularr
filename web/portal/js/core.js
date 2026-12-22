@@ -1841,6 +1841,27 @@
   MQ.act = (label, o = {}) => html`<button type="button" class="mq-btn${o.primary ? ' mq-btn--primary' : ''}${o.ghost ? ' mq-btn--ghost' : ''}${o.sm ? ' mq-btn--sm' : ''}${o.danger ? ' mq-btn--danger' : ''}${o.iconOnly ? ' mq-btn--icon' : ''}"${MQ.off(o.needs, o.kind, o.action)}${raw(o.iconOnly ? ` aria-label="${esc(label)}"` : '')}>${o.icon ? icon(o.icon, o.sm ? 'mq-icon--sm' : '') : ''}${o.iconOnly ? '' : label}</button>`;
   /** Whether a control may act now: a server is behind the page and the action of the integration it needs has write
       access (needs, kind and action as for MQ.needTip). Without an action: any action of it. */
+  /* The read model shows the current caller's grants. The server checks every send again.
+     Missing actions on a whole area are different from an explicitly empty action map. */
+  MQ.permits = (area, integration, action) => {
+    const caller = MQ.caller;
+    if (!MQ.live || !caller) return false;
+    if (caller.kind === 'owner') return true;
+    if (caller.kind !== 'key' || !Array.isArray(caller.grants)) return false;
+    return caller.grants.some(g => {
+      if (g?.area === 'all') return true;
+      if (g?.area !== area) return false;
+      if (!action || g.actions === undefined) return true;
+      const ids = g.actions?.[integration];
+      return !!integration && Array.isArray(ids) && ids.includes(action);
+    });
+  };
+  MQ.managerAction = (manager, action) => {
+    if (!manager?.id || !['radarr', 'sonarr'].includes(manager.type) || manager.configured === false) return false;
+    const area = ['search', 'grab', 'import', 'remove'].includes(action) ? 'acquire' : 'processing';
+    const enabled = id => manager.actions?.some(a => a.id === id && a.access === 'act') && MQ.permits(area, manager.id, id);
+    return !!enabled(action) && (action !== 'import-edit' || !!enabled('edit'));
+  };
   MQ.mayAct = (needs, kind, action) => {
     if (!MQ.live) return false;
     const types = needs === 'manager' && kind ? [{ movie: 'radarr', show: 'sonarr' }[kind]] : NEED[needs] || [];

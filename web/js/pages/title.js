@@ -115,25 +115,25 @@
     const capable = scope => MQ.live && managerFor(t, scope)
       && !(scope.episode != null && scope.held && !scope.file)
       && (!scope.file || Number.isSafeInteger(scope.file.copyId));
-    const canSearch = scope => capable(scope) && managerFor(t, scope).actions?.some(a => a.id === 'search' && a.access === 'act');
+    const canSearch = scope => capable(scope) && MQ.managerAction(managerFor(t, scope), 'search');
     const ready = scopes.every(canSearch);
     const sameManager = manager && scopes.every(s => managerFor(t, s)?.id === manager.id);
     const who = sameManager ? manager.name : 'Each episode’s manager';
     const profile = first.file?.profile || (sameManager && manager.id === t.library?.manager && t.library?.profile);
     const rules = profile ? `the ${profile} quality profile` : 'its quality profile';
     const automatic = !scopes.every(capable) ? 'Requires a connected manager for this selection.'
-      : !ready ? 'The manager allows read access only.'
+      : !ready ? `Automatic search is read-only for this account on ${who}.`
       : `${who} searches for ${scopes.every(s => s.held) ? 'an upgrade' : scopes.some(s => s.held) || series || (show && first.episode == null) ? 'missing files and upgrades' : 'a first file'} using ${rules}.`;
     const choices = series ? (t.seasons || []).map(seasonScope) : scopes;
     const choose = choices.length > 1 || series;
-    const manual = choices.some(capable);
+    const manual = choices.some(capable) && MQ.permits('acquire');
     return [
       { name: 'Automatic search', detail: automatic, icon: 'search', disabled: !ready, run: () => automaticSearch(t, scopes) },
       { name: 'Interactive search', detail: !choices.length ? 'No seasons are listed for this series.'
-        : !manual ? 'Requires a connected manager for this selection.'
+        : !manual ? (choices.some(capable) ? 'Your account needs search access.' : 'Requires a connected manager for this selection.')
         : series ? 'Pick a season, then compare the releases Sonarr finds.'
         : choose ? 'Pick one of the selected episodes to compare releases.'
-        : 'Compare the manager’s decisions and Singularr scores, then choose a release to grab.', icon: 'table', disabled: !manual, run: () => {
+        : `Compare ${who} decisions and Singularr scores, then choose a release to grab.`, icon: 'table', disabled: !manual, run: () => {
           const open = scope => MQ.releases.open(t, searchParams(scope, true));
           if (!choose) { open(first); return; }
           choiceMenu(anchor, series ? 'Choose a season' : 'Choose an episode', choices.map(s => ({
@@ -431,9 +431,11 @@
     if (action.disabled) return;
     const broad = scopes.length > 1 || (show && scopes[0].episode == null && !scopes[0].file);
     if (auto && broad) {
-      const subject = scopes.length > 1 ? MQ.plural(scopes.length, 'selected episode')
+      const subject = scopes.length > 1 ? `${MQ.plural(scopes.length, 'selected episode')} of ${t.title}`
         : scopes[0].season == null ? `the whole series ${t.title}` : `${t.title}, ${scopes[0].label}`;
-      if (!await MQ.ask('Start automatic search?', `Search ${subject}? ${action.detail}`, 'Start search')) return;
+      const names = [...new Set(scopes.map(s => managerFor(t, s)?.name).filter(Boolean))];
+      if (!await MQ.ask('Start automatic search?', `Search ${subject} through ${names.join(', ')}? ${action.detail} The manager can start downloads under its own rules.`, 'Start search')) return;
+      if (!scopes.every(s => MQ.managerAction(managerFor(t, s), 'search'))) { MQ.toast('Search access changed. Review the manager permissions.', 'warn'); return; }
     }
     return action.run();
   }

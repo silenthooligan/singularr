@@ -10,6 +10,30 @@
   const job = i => ({ radarr: 'Movies', sonarr: 'Shows', qbittorrent: 'Torrents', transmission: 'Torrents', deluge: 'Torrents', sabnzbd: 'Usenet' }[i.type] || fmt.cap(i.role || i.typeLabel || i.type));
   const label = key => MQ.stack.role(key)?.label || key;
   const pathName = path => path === 'native' ? 'Singularr Native' : 'Connected stack';
+  const isManager = i => ['radarr', 'sonarr'].includes(i.type);
+  const actionName = (i, action) => {
+    if (action.id === 'edit' && i.type === 'radarr') return 'Assign an existing profile or change the movie folder during processing';
+    return action.label || action.id;
+  };
+  function ownership(i) {
+    if (!isManager(i)) return '';
+    const actions = i.actions || [];
+    const usable = actions.filter(a => MQ.managerAction(i, a.id));
+    const denied = actions.filter(a => !MQ.managerAction(i, a.id));
+    const movie = i.type === 'radarr';
+    const offered = movie && actions.some(a => a.id === 'edit');
+    return html`<section class="sv-owner">
+      <h3>Saved in Singularr</h3>
+      <p><a class="mq-link" href="${MQ.to('rules')}">Quality profiles</a> score releases here. Saving one leaves the profiles in ${nameOf(i)} unchanged.</p>
+      <h3>Through ${nameOf(i)}</h3>
+      ${usable.length ? html`<ul>${usable.map(a => html`<li>${actionName(i, a)}</li>`)}</ul>` : html`<p>Read-only for this account.</p>`}
+      ${denied.length ? html`<details><summary>Read-only actions (${denied.length})</summary>
+        <ul>${denied.map(a => html`<li>${actionName(i, a)}<small>${i.configured === false ? 'Complete setup first' : a.access !== 'act' ? 'Write access is off' : a.id === 'import-edit' && !MQ.managerAction(i, 'edit') ? 'Also needs movie editing access' : 'Your account lacks this permission'}</small></li>`)}</ul></details>` : ''}
+      <h3>Managed in ${nameOf(i)}</h3>
+      <p>Change quality definitions and cutoffs in Settings → Profiles. Change naming in Settings → Media Management.</p>
+      <p>${offered ? 'Assigning a profile changes one movie. Its profile definition stays the same.' : movie ? 'Assign a profile in the movie editor.' : 'Assign a profile in the series editor. Episode searches use that series profile.'}</p>
+    </section>`;
+  }
   const sync = i => i.lastSync ? html`<time datetime="${i.lastSync}" title="${fmt.datetime(i.lastSync)}">${fmt.rel(i.lastSync)}</time>` : 'No sync yet';
   const state = i => MQ.stateDot(i.state, i.state === 'off' ? 'Not configured' : MQ.state(i.state).label);
   const hint = i => {
@@ -27,6 +51,33 @@
     if (/unauthori[sz]ed|forbidden|credentials|401|403/i.test(i.detail)) return 'Access denied';
     return '';
   };
+  /* Show only the fields in this PATCH. Never repeat a key, an address or a path. */
+  MQ.reviewIntegration = (i, fields, values) => new Promise(resolve => {
+    const changes = fields.filter(f => Object.hasOwn(values, f.key));
+    const description = f => {
+      const value = values[f.key];
+      if (Array.isArray(value)) return value.length ? MQ.plural(value.length, 'rule') : 'Clear rules';
+      if (f.type === 'secret') return value ? 'Replace stored credential' : 'Clear stored credential';
+      if (value === null || value === '') return 'Clear saved value';
+      if (f.type === 'url' || f.type === 'path') return 'Update connection location';
+      if (f.type === 'duration') return `${value} seconds`;
+      if (typeof value === 'boolean') return value ? 'Turn on' : 'Turn off';
+      if (typeof value === 'number') return fmt.num(value);
+      return 'Update saved value';
+    };
+    let confirmed = false;
+    const dlg = MQ.dialog({
+      title: i ? `Save settings for ${nameOf(i)}?` : 'Save movie import checks?',
+      body: html`<p>Saved in Singularr. ${i ? `This changes how Singularr connects to ${nameOf(i)}.` : 'These rules apply to future import checks. Saving sends no command to a manager.'} Media files stay in place.</p>
+        <dl class="sv-review">${changes.map(f => html`<dt>${f.label}</dt><dd>${description(f)}</dd>`)}</dl>
+        ${changes.some(f => f.restart) ? html`<p>Restart Singularr for these changes to take effect.</p>` : ''}`,
+      foot: html`<button type="button" class="mq-btn" data-close>Cancel</button>
+        <button type="button" class="mq-btn mq-btn--primary" data-confirm-settings>Save in Singularr</button>`,
+      onClose: () => resolve(confirmed),
+    });
+    $('[data-confirm-settings]', dlg.el).addEventListener('click', () => { confirmed = true; dlg.close(); });
+  });
+
   MQ.serviceList = (slot, { path, roleHref, runCheck, mono, accessSummary, countsText, onCheck, testing }) => {
     const layout = $('.st-role-layout', slot);
     const pane = MQ.el(html`<div class="sv" hidden>
@@ -70,6 +121,12 @@
       const source = [nameOf(i), job(i), i.typeLabel, i.type, labels[i.group], ...i.roles.map(label)].join(' ').toLowerCase();
       return search.value.trim().toLowerCase().split(/\s+/).every(word => source.includes(word));
     };
+    function accessFor(i) {
+      if (!isManager(i)) return accessSummary([i]);
+      const actions = i.actions || [];
+      const on = actions.filter(a => MQ.managerAction(i, a.id));
+      return on.length ? on.length === actions.length ? 'Write access' : 'Partial write access' : 'Read-only';
+    }
     function drawRows() {
       shown = all.filter(matches);
       const groups = [...new Set(shown.map(i => i.group))];
@@ -91,7 +148,7 @@
             <th scope="row"><button type="button" data-pick="${i.id}" aria-pressed="false">
               ${mono(i.typeLabel || i.type, i.group)}<span><b>${nameOf(i)}</b><small>${job(i)}</small></span></button></th>
             <td data-health>${state(i)}</td>
-            ${access ? html`<td>${accessSummary([i])}</td>` : ''}${time ? html`<td>${sync(i)}</td>` : ''}
+            ${access ? html`<td>${accessFor(i)}</td>` : ''}${time ? html`<td>${sync(i)}</td>` : ''}
           </tr>`)}</tbody>`)}
       </table>`);
     }
@@ -126,12 +183,13 @@
               ${Object.keys(i.counts || {}).length ? html`<dt>Last known</dt><dd>${countsText(i)}</dd>` : ''}</dl>
           </section>
           <section><h3>Affected work</h3><div class="sv-roles">${serviceRoles}</div>
-            ${i.group === 'managers' ? html`<p>${nameOf(i)} controls quality profiles and naming for the ${job(i).toLowerCase()} it manages.</p>` : ''}
+            ${i.group === 'managers' ? html`<p>${nameOf(i)} controls upgrades and naming for the ${job(i).toLowerCase()} it manages.</p>` : ''}
           </section>
-          <section><h3>Access in Singularr</h3><p>${accessSummary([i])}</p>
+          <section><h3>Access in Singularr</h3><p>${accessFor(i)}</p>
             ${i.source === 'environment' || i.source === 'file' ? html`<p>Connection managed in the ${i.source === 'file' ? 'instance file' : 'environment'}.</p>` : ''}
             ${!MQ.live ? html`<p>Tests need a connected workspace.</p>` : ''}
           </section>
+          ${ownership(i)}
           <div data-result role="status">${resultOf(i)}</div>
         </div>
         <footer><button class="mq-btn" data-details>Details</button>

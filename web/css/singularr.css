@@ -1382,6 +1382,9 @@
   .mq-dialog { position: fixed; z-index: 85; inset: 0; margin: auto; block-size: fit-content; max-block-size: 88dvh; inline-size: min(620px, calc(100vw - 24px)); display: flex; flex-direction: column; background: var(--bg); border: 1px solid var(--line-2); border-radius: 8px; box-shadow: var(--shadow); }
   .mq-dialog--wide { inline-size: min(860px, calc(100vw - 24px)); }
   .mq-dialog-head { display: flex; align-items: center; gap: 12px; padding: 14px 18px; border-block-end: 1px solid var(--line); }
+  @media (min-width: 901px) {
+    .mq-dialog-head h2, .mq-dialog-body { overflow-wrap: anywhere; }
+  }
   .mq-dialog-head h2 { flex: 1; font-size: var(--fs-xl); }
   .mq-dialog-body { overflow-y: auto; padding: 16px 18px; }
   .mq-dialog-body h4 { margin: 18px 0 8px; font-size: var(--fs-xs); font-weight: 650; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); }

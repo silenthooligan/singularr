@@ -98,9 +98,11 @@
         const host = MQ.el('<div class="st-body"></div>');
         const groups = s.groups || [];
         const panels = s.panels || [];
-        const locked = sampledSettings;
+        const restricted = s.id === 'integrations' && MQ.live && !MQ.permits('settings', 'singularr', 'settings');
+        const locked = sampledSettings || restricted;
         host.innerHTML = String(html`${MQ.head({ title: s.label, crumbs: [{ label: 'Settings', href: MQ.to('settings') }, { label: s.label }], actions: actionsFor(s) })}
-          ${locked ? MQ.callout('Sample values', 'Settings cannot be saved on this server', 'warn') : ''}
+          ${sampledSettings ? MQ.callout('Sample values', 'Settings cannot be saved on this server', 'warn') : ''}
+          ${restricted && groups.length ? html`<p class="st-fine">Integration settings are read-only for this account. Saving requires settings access.</p>` : ''}
           <div data-panels="top"></div>
           ${s.id === 'appearance' ? schemeChoice() : ''}
           ${groups.map(g => group(g, { locked, userSection: s.id === 'appearance' }))}
@@ -186,7 +188,13 @@
       const pathFacts = () => (MQ.live ? MQ.fetchJson('/integrations').catch(() => null) : MQ.maybe('integrations.json'));
       /* A change of path before it is saved: refused for the Connected stack without a configured manager, as the server
          refuses it, and asked about first. */
-      async function confirmSave(values) {
+      async function confirmSave(values, g) {
+        if (g.id === 'movieImports' && MQ.live && matchMedia('(min-width: 901px)').matches) {
+          const denied = { message: 'Saving requires settings access.' };
+          if (!MQ.permits('settings', 'singularr', 'settings')) return denied;
+          if (!await MQ.reviewIntegration(null, g.fields, values)) return false;
+          return MQ.permits('settings', 'singularr', 'settings') || denied;
+        }
         const to = values[PATH];
         if (to === undefined) return true;
         const d = await pathFacts();
@@ -313,7 +321,8 @@
       const roleHref = id => '#tab=integrations' + (id ? '&role=' + encodeURIComponent(id) : '&view=roles');
       /* Access of a role or an integration in the glossary's words: Write access while every action acts, Partial
          write access while some do, Read-only while none does. How many act is the tooltip's (accessCell). */
-      const actionsOf = list => list.flatMap(i => i.actions || []);
+      const actionsOf = list => list.flatMap(i => (i.actions || []).map(a =>
+        MQ.live && ['radarr', 'sonarr'].includes(i.type) && !MQ.managerAction(i, a.id) ? { ...a, access: 'read' } : a));
       function accessSummary(list) {
         const actions = actionsOf(list);
         const on = actions.filter(a => a.access === 'act').length;
@@ -496,7 +505,7 @@
               { key: 'access', label: 'Access', m: 'sub', value: i => accessSummary([i]), render: i => accessCell([i]) },
               { key: 'lastSync', label: 'Sync', render: i => html`<div class="mq-cell-two"><span>${ago(i.lastSync)}</span><small data-next-sync="${i.id}"></small></div>` },
               { key: 'address', label: 'Host', value: addressHost, cls: 'c-dim' },
-              { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${(['prowlarr', 'placement'].includes(i.type) ? ['test'] : ['test', 'sync']).map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(!MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
+              { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${(['prowlarr', 'placement'].includes(i.type) ? ['test'] : ['test', 'sync']).map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(action === 'sync' && !MQ.permits('library', 'singularr', 'jobs') ? ' disabled title="Sync requires permission to run jobs"' : !MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
             ], onRow: i => openIntegration(i.id), onShow: () => { syncJobs(id); } });
         };
         section.addEventListener('click', e => {
@@ -585,7 +594,14 @@
         MQ.cfg.applyDemo(fields);
         const conn = { id: `int-${id}-connection`, label: 'Connection', help: i.source === 'environment' ? 'Set in the environment' : i.source === 'file' ? 'Set in the instance file' : '', fields: fields.filter(f => (f.part || 'connection') === 'connection') };
         const sched = { id: `int-${id}-schedule`, label: 'Sync schedule', fields: fields.filter(f => f.part === 'schedule') };
-        const readOnly = i.access ? i.access !== 'act' : (ws.mode || 'observe') === 'observe';
+        const desktop = matchMedia('(min-width: 901px)').matches;
+        const local = action => !MQ.live || MQ.permits('settings', 'singularr', action);
+        const editor = desktop && conn.fields.length && sched.fields.length
+          ? [{ ...conn, label: 'Connection and schedule', fields: [...conn.fields, ...sched.fields] }]
+          : [conn, sched].filter(g => g.fields.length);
+        const locked = !local('settings');
+        const canSync = MQ.permits('library', 'singularr', 'jobs');
+        const readOnly = i.actions?.length ? accessSummary([i]) === 'Read-only' : i.access ? i.access !== 'act' : (ws.mode || 'observe') === 'observe';
         const writes = i.writes || [];
         const checkAvailability = i.configured === false ? raw(' disabled title="Complete the connection settings first"') : MQ.live ? '' : MQ.off();
         if (read !== detailRead || drawn !== 'integrations' || (linked && MQ.hash.get('open') !== id)) return;
@@ -597,8 +613,10 @@
             ${i.error ? html`<div>${MQ.callout(i.state === 'down' ? 'Not responding' : 'Responding with errors', i.detail || '', i.state === 'down' ? 'bad' : 'warn')}<details class="mq-why"><summary>Details</summary><code>${i.error}</code></details></div>` : ''}
             ${plexManage ? html`<a class="mq-btn" href="#tab=general&panel=plex" data-pc-manage>Manage Plex connection</a>` : ''}
             ${i.type === 'prowlarr' && MQ.live && i.configured ? html`<section class="st-indexers" aria-label="Prowlarr indexers" data-indexers><header><h4>Indexers</h4><button type="button" class="mq-btn mq-btn--ghost">Refresh indexers</button></header><div data-indexer-list aria-live="polite"></div></section>` : ''}
+            ${!local('access') && i.actions?.length ? html`<p class="st-fine">Your account cannot change action permissions.</p>` : ''}
             ${accessBlock(i)}
-            <div class="st-dgroups">${conn.fields.length ? group(conn, { flush: true }) : ''}${sched.fields.length ? group(sched, { flush: true }) : ''}</div>
+            ${locked && editor.length ? html`<p class="st-fine">Your account can view connection settings. Saving requires settings access.</p>` : ''}
+            <div class="st-dgroups">${editor.map(g => group(g, { flush: true, locked }))}</div>
             ${i.type !== 'placement' && !conn.fields.length && !sched.fields.length ? html`<p class="st-fine mt-3">${MQ.live ? 'No connection fields' : ''}</p>` : ''}
             ${i.type === 'placement' && i.actions?.length ? '' : html`<div class="st-dgrid">
               <div><h4>Reads</h4>${(i.reads || []).length ? html`<ul class="st-ticks">${i.reads.map(r => html`<li>${icon('eye', 'mq-icon--sm')}${r}</li>`)}</ul>` : html`<p class="muted">None</p>`}</div>
@@ -606,7 +624,7 @@
             </div>`}
             <h4>Recent checks</h4><div data-log></div>
             <h4>Details</h4>${MQ.facts([['Type', i.typeLabel], ['ID', html`<code>${i.id}</code>`], ['Version', i.version], ['Items', countsText(i)], ['Last synced', i.lastSync ? ago(i.lastSync) : ''], ['Last checked', i.lastCheck ? ago(i.lastCheck) : ''], ['Latency', i.latencyMs != null ? html`<span class="st-lat">${spark(i.latency)}<span class="num">${fmt.num(i.latencyMs)} ms</span></span>` : '']], 'st-dfacts')}`,
-          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button>${['prowlarr', 'placement'].includes(i.type) ? '' : html`<button type="button" class="mq-btn" data-sync="${i.id}"${checkAvailability}>${icon('refresh', 'mq-icon--sm')}Sync now</button>`}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
+          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button>${['prowlarr', 'placement'].includes(i.type) ? '' : html`<button type="button" class="mq-btn" data-sync="${i.id}"${canSync ? checkAvailability : raw(' disabled title="Sync requires permission to run jobs"')}>${icon('refresh', 'mq-icon--sm')}Sync now</button>`}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
           onClose: () => { MQ.table.unmark(); if (MQ.hash.get('open')) MQ.hash.set({ open: null }); },
         });
         if (MQ.hash.get('open') !== id) MQ.hash.set({ open: id });
@@ -619,39 +637,66 @@
           indexers.querySelector('button').addEventListener('click', refresh);
           refresh();
         }
-        wire(dr.el, [conn, sched], { flush: true });
+        wire(dr.el, editor, {
+          flush: true, locked,
+          confirm: async (values, g) => {
+            if (desktop && MQ.live && !await MQ.reviewIntegration(i, g.fields, values)) return false;
+            if (!dr.el.isConnected) return false;
+            return local('settings') || { message: 'Settings access changed. Reload to review your permissions.' };
+          },
+        });
         const acc = accessOf(i);
         if (acc) {
+          const needsOwner = id => ['request', 'import-edit', 'delete-file', 'mark-failed', 'export-recording', 'replace-recording', 'place'].includes(id);
+          const ownerOnly = id => MQ.live && needsOwner(id) && MQ.caller?.kind !== 'owner';
           const set = async (action, v) => {
-            if (!MQ.live) return;
+            if (!MQ.live || !local('access') || acc.fixed || (v === 'act' && ownerOnly(action.id))) return false;
+            $('[data-access-result]', dr.el).textContent = '';
             const r = await MQ.send('PATCH', '/integrations/' + encodeURIComponent(i.id), { actions: { [action.id]: v } });
-            if (!r.ok) { $('[data-access-result]', dr.el).innerHTML = String(MQ.callout("Couldn't change access", r.data?.detail || r.data?.title || '', 'bad')); return; }
+            if (!r.ok) { $('[data-access-result]', dr.el).innerHTML = String(MQ.callout("Couldn't change access", r.data?.detail || r.data?.title || '', 'bad')); return false; }
             /* The frame's mark and every page's words follow the workspace record: read it again. */
             try { localStorage.removeItem('mq:ws'); } catch { /* private mode */ }
             MQ.toast(v === 'act' ? `${action.label || action.id}: write access` : `${action.label || action.id}: read-only`, 'ok');
             setTimeout(() => location.reload(), 700);
+            return true;
           };
           const lcFirst = t => t.charAt(0).toLowerCase() + t.slice(1);
           acc.actions.forEach(action => {
             const segHost = $(`[data-access-seg="${action.id}"]`, dr.el);
             if (!segHost) return;
-            const value = action.access === 'act' ? 'act' : 'read';
-            let allowed = false;
+            let value = action.access === 'act' ? 'act' : 'read';
+            let busy = false;
+            if (ownerOnly(action.id)) {
+              const note = document.createElement('small');
+              note.className = 'st-fine';
+              note.textContent = 'Only the owner can enable this action.';
+              segHost.previousElementSibling.append(document.createElement('br'), note);
+            }
             const draw = () => {
               segHost.replaceChildren(MQ.seg([{ id: 'read', label: 'Read-only', icon: 'eye' }, { id: 'act', label: 'Write access', icon: 'bolt' }], value, pick, action.label || action.id));
-              if (acc.fixed) $$('button', segHost).forEach(b => { b.disabled = true; });
+              if (busy || acc.fixed || !local('access')) $$('button', segHost).forEach(b => { b.disabled = true; });
+              else if (ownerOnly(action.id)) $('button[data-v="act"]', segHost).disabled = true;
               else if (!MQ.live) $$('button', segHost).forEach(b => { b.setAttribute('aria-disabled', 'true'); b.dataset.tip = MQ.needTip(); });
             };
+            const commit = async v => {
+              busy = true;
+              draw();
+              try { if (await set(action, v)) value = v; }
+              finally { busy = false; draw(); }
+            };
             const pick = v => {
-              if (v === value) return;
-              if (v !== 'act') { set(action, v); return; }
-              allowed = false;
+              // A segmented control selects on click. Keep the last confirmed grant until the server accepts it.
+              draw();
+              if (busy || v === value || !MQ.live || !local('access') || (v === 'act' && ownerOnly(action.id))) return;
+              if (v !== 'act') { commit(v); return; }
               const dlg = MQ.dialog({
-                onClose: () => { if (!allowed) draw(); },
                 title: `Allow Singularr to ${lcFirst(action.label || action.id)} on ${i.name}?`,
+                body: html`<p>Changes this permission in Singularr. Saving it sends no command to ${i.name}.</p>
+                  ${i.type === 'radarr' && ['import-edit', 'edit', 'delete-file', 'mark-failed'].includes(action.id)
+                    ? html`<p>${({ 'delete-file': 'A later import rule can send a movie file to the Radarr recycle bin.', 'mark-failed': 'A later rule can mark a grab as failed in Radarr.', 'import-edit': 'A later import rule can change the movie folder or assigned profile when movie editing is also allowed.', edit: 'A later processing action can change the movie folder or assign an existing Radarr profile.' })[action.id]}</p>` : ''}`,
                 foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-allow>Allow</button>`,
               });
-              $('[data-allow]', dlg.el).addEventListener('click', () => { allowed = true; dlg.close(); set(action, 'act'); });
+              $('[data-allow]', dlg.el).addEventListener('click', () => { dlg.close(); commit('act'); });
             };
             draw();
           });
@@ -684,10 +729,19 @@
         }
       };
       async function runCheck(btn, i, what, el, overview = false) {
-        if (what !== 'test') return performCheck(btn, i, what, el, false);
-        if (!MQ.live || testing.has(i.id)) return;
-        testing.add(i.id);
+        if (!MQ.live || (what === 'test' && testing.has(i.id))) return;
         const destination = $('[data-result]', el);
+        if (what !== 'test') {
+          if (!MQ.permits('library', 'singularr', 'jobs')) { MQ.toast('Sync requires permission to run jobs.', 'warn'); return; }
+          const owner = {};
+          latestResult.set(destination, owner);
+          const output = document.createElement('div');
+          output.innerHTML = '<div data-result></div>';
+          await performCheck(btn, i, what, output, false);
+          if (destination?.isConnected && latestResult.get(destination) === owner) destination.replaceChildren(...output.firstChild.childNodes);
+          return;
+        }
+        testing.add(i.id);
         const owner = {};
         latestResult.set(destination, owner);
         const controls = busy => $$('[data-run-check="test"], [data-test], [data-check]').forEach(b => {
