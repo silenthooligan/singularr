@@ -40,7 +40,7 @@
     if (i.state === 'off') return 'Complete the connection settings to use this service.';
     if (i.state === 'configured') return 'Configured. No check recorded yet.';
     if (i.state === 'down') return 'Check the connection in this service’s settings, then test again.';
-    if (i.attention) return 'Review the most recent check in Details.';
+    if (i.attention) return 'Open Manage to review the most recent check.';
     return '';
   };
   // Never echo a backend URL, token, path or raw exception in the overview.
@@ -78,13 +78,58 @@
     $('[data-confirm-settings]', dlg.el).addEventListener('click', () => { confirmed = true; dlg.close(); });
   });
 
+  // Render the actual path alongside the handoff points, without fetching service secrets or changing a grant.
+  MQ.guideStatus = r => {
+    const current = r.path === 'connected' && r.id === 'downloads' && !r.working.length ? 'No direct client connection'
+      : r.line || MQ.stack.listWords(r.working.map(nameOf)) || (r.builtIn ? 'Singularr' : r.word);
+    return html`${current}${r.attention && r.word && current !== r.word ? html`<small>${r.word}</small>` : ''}`;
+  };
+  MQ.pathGuide = (path, roles, sections, roleHref, accessSummary) => {
+    const native = path === 'native';
+    const available = id => sections.some(s => s.id === id);
+    const managers = MQ.stack.inventory(roles).services.filter(isManager);
+    const roleLink = id => html`<a class="mq-link" href="${roleHref(id)}">${label(id)}</a>`;
+    const jobs = [
+      ['catalog', 'Radarr tracks movies and Sonarr tracks series. Sync brings their titles and files into Singularr.', 'Singularr builds its catalog from the media server. Choose a destination for each library.'],
+      ['search', 'Managers search their indexers and apply their profiles. Singularr can compare releases using local rules.', 'Singularr searches direct indexers or an indexer manager and scores releases locally.'],
+      ['downloads', 'The manager sends an approved grab to its download client.', 'Sending a grab requires a supported download client with write access.'],
+      ['import', 'The manager imports and renames completed downloads. Set naming and upgrade cutoffs there.', 'File placement needs a native library, import support and an authorized placement worker.'],
+    ];
+    const step = ([id, connected, direct]) => {
+      const r = roles.find(x => x.id === id);
+      return html`<tr><th scope="row">${roleLink(id)}</th>
+        <td>${connected}</td><td>${direct}</td>
+        <td data-guide-role="${id}">${MQ.guideStatus(r)}</td></tr>`;
+    };
+    return html`<div class="sv-guide">
+      <div class="mq-section-head"><h2>${native ? 'Using Singularr Native' : 'Using the Connected stack'}</h2>
+        ${available('general') ? html`<a class="mq-link" href="#tab=general">Management settings ${icon('right', 'mq-icon--sm')}</a>` : ''}</div>
+      <p>${native ? 'Check the media server, indexers and download client before searching. Review Import before relying on automatic placement.' :
+        'Keep your Arr apps. Open Manage to test each connection and sync its library. Start read-only and allow individual actions in Access as needed.'}</p>
+      ${managers.length ? html`<div class="sv-steps">${managers.map(i => html`<a class="mq-btn mq-btn--sm" href="#tab=integrations&view=paths&open=${encodeURIComponent(i.id)}">Manage ${nameOf(i)} <small>${accessSummary([i])}</small></a>`)}</div>` :
+        !native ? html`<a class="mq-link" href="${roleHref('catalog')}">Connect a manager</a>` : ''}
+      <div class="mq-panel"><table><thead><tr><th>Role</th><th>Connected stack${!native ? ' · Current' : ''}</th><th>Singularr Native${native ? ' · Current' : ''}</th><th>This workspace</th></tr></thead>
+        <tbody>${jobs.map(step)}</tbody></table></div>
+      <div class="sv-next">
+        <section><h3>Compare a release</h3><p>Open a movie or episode and search for releases. <a class="mq-link" href="${MQ.to('rules')}">Quality profiles</a> score them here. Saving a rule leaves Radarr and Sonarr profiles unchanged.</p></section>
+        <section><h3>Follow a download</h3><p>Use <a class="mq-link" href="${MQ.to('activity')}">Activity</a> to follow the queue and history. A successful grab still needs an import before the file is available.</p></section>
+        <section><h3>Check ownership</h3><p>${available('libraries') ? html`<a class="mq-link" href="#tab=libraries">Libraries</a>` : 'Libraries'} can have their own management settings. Check the destination and manager before changing the workspace path.</p></section>
+      </div>
+    </div>`;
+  };
+
   MQ.serviceList = (slot, { path, roleHref, runCheck, mono, accessSummary, countLabel, onCheck, testing }) => {
     const layout = $('.st-role-layout', slot);
     const pane = MQ.el(html`<div class="sv" hidden>
-      <div class="sv-top">
-        <div class="sv-views"><button type="button" data-filter="all">Services <b></b></button>
+      <div class="sv-top" hidden>
+        <nav class="sv-views" aria-label="Integration views">
+          <a class="sv-back" href="#tab=integrations">Services</a>
+          <button type="button" data-filter="all">Services <b></b></button>
           <button type="button" data-filter="issues">Needs attention <b></b></button>
-          <a href="${roleHref('')}">By role ${icon('right', 'mq-icon--sm')}</a></div>
+          <a data-view="roles" href="${roleHref('')}">All roles</a>
+          <a data-view="config" href="#tab=integrations&view=config">Configuration</a>
+          <a data-view="paths" href="#tab=integrations&view=paths">Connected vs Native</a>
+        </nav>
         <span class="sv-path">${icon('layers', 'mq-icon--sm')}Management path: ${pathName(path)}</span>
       </div>
       <div class="sv-gaps"></div>
@@ -103,15 +148,13 @@
         <aside class="sv-inspector" aria-label="Selected service" hidden></aside>
       </div>
     </div>`);
-    layout.before(pane);
-    const back = MQ.el(html`<a class="mq-link sv-back" href="#tab=integrations">${icon('left', 'mq-icon--sm')} Services</a>`);
-    layout.before(back);
+    const top = $('.sv-top', pane), back = $('.sv-back', top);
+    layout.before(top, pane);
     const rows = $('.sv-rows', pane), panel = $('.sv-inspector', pane), search = $('input[type=search]', pane);
     const fields = $('.sv-options', pane);
     const list = $('.sv-list', pane);
     const current = () => MQ.hash.get('service');
     const results = new Map();
-    let details = null;
     const buttons = () => $$('[data-pick]', rows);
     let inventory, all = [], shown = [], filter = 'all', selected, last, restore = false;
     const checked = name => $('input[name=' + name + ']', fields).checked;
@@ -141,14 +184,15 @@
         return;
       }
       rows.innerHTML = String(html`<table><caption class="sv-caption">Services</caption>
-        <thead><tr><th>Service</th><th>Status</th>${access ? html`<th>Access</th>` : ''}${time ? html`<th>Last sync</th>` : ''}</tr></thead>
+        <thead><tr><th>Service</th><th>Status</th>${access ? html`<th>Access</th>` : ''}${time ? html`<th>Last sync</th>` : ''}<th>Actions</th></tr></thead>
         ${groups.map(group => html`<tbody>
-          <tr class="sv-group"><th scope="rowgroup" colspan="${2 + Number(time) + Number(access)}">${labels[group] || 'Other services'}</th></tr>
+          <tr class="sv-group"><th scope="rowgroup" colspan="${3 + Number(time) + Number(access)}">${labels[group] || 'Other services'}</th></tr>
           ${shown.filter(i => i.group === group).map(i => html`<tr data-instance="${i.id}">
             <th scope="row"><button type="button" data-pick="${i.id}" aria-pressed="false">
               ${mono(i.typeLabel || i.type, i.group)}<span><b>${nameOf(i)}</b><small>${job(i)}</small></span></button></th>
             <td data-health>${state(i)}</td>
             ${access ? html`<td>${accessFor(i)}</td>` : ''}${time ? html`<td>${sync(i)}</td>` : ''}
+            <td><button type="button" class="mq-link" data-manage="${i.id}" aria-label="Manage ${nameOf(i)}">Manage</button></td>
           </tr>`)}</tbody>`)}
       </table>`);
     }
@@ -158,8 +202,9 @@
       return MQ.callout(result.message, '', result.tone);
     }
     function inspect(i, focusPanel = false) {
-      if (details && details !== i?.id && MQ.hash.get('open') === details && !MQ.drawer.current) {
-        details = null;
+      // The address identifies a pending Manage read, including a retry or a restored link.
+      const pending = MQ.hash.get('open');
+      if (pending && pending === current() && pending !== i?.id && !MQ.drawer.current) {
         MQ.hash.set({ open: null });
       }
       selected = i;
@@ -182,7 +227,7 @@
             <dl><dt>Last successful sync</dt><dd>${sync(i)}</dd>
               <dt>Last check</dt><dd data-checked>${i.lastCheck ? fmt.rel(i.lastCheck) : 'No check yet'}</dd></dl>
           </section>
-          <section><h3>Affected work</h3><div class="sv-roles">${serviceRoles}</div>
+          <section><h3>Service roles</h3><div class="sv-roles">${serviceRoles}</div>
             ${i.group === 'managers' ? html`<p>${nameOf(i)} controls upgrades and naming for the ${job(i).toLowerCase()} it manages.</p>` : ''}
           </section>
           ${counts.length ? html`<section class="sv-counts"><h3>Last known</h3>
@@ -195,14 +240,14 @@
           ${ownership(i)}
           <div data-result role="status">${resultOf(i)}</div>
         </div>
-        <footer><button class="mq-btn" data-details>Details</button>
+        <footer><button class="mq-btn" data-details>Manage service</button>
           <button class="mq-btn" data-check="${i.id}"${raw(testing.has(i.id) ? ' disabled data-ready="Test connection"' : canTest ? '' : ' disabled')}>${testing.has(i.id) ? 'Testing' : 'Test connection'}</button></footer>`);
       if (focusPanel) $('h2', panel).focus({ preventScroll: true });
     }
     function totals() {
-      $('[data-filter=all] b', pane).textContent = fmt.num(all.length);
-      $('[data-filter=issues] b', pane).textContent = fmt.num(all.filter(i => i.attention).length);
-      for (const b of $$('[data-filter]', pane)) b.setAttribute('aria-pressed', String(b.dataset.filter === filter));
+      $('[data-filter=all] b', top).textContent = fmt.num(all.length);
+      $('[data-filter=issues] b', top).textContent = fmt.num(all.filter(i => i.attention).length);
+      for (const b of $$('[data-filter]', top)) b.setAttribute('aria-pressed', String(b.dataset.filter === filter));
     }
     function repaint() {
       totals();
@@ -225,12 +270,26 @@
       else if (selected) close();
       e.stopPropagation();
     });
-    pane.addEventListener('click', async e => {
+    top.addEventListener('click', e => {
       const tab = e.target.closest('[data-filter]');
-      if (tab || e.target.closest('[data-clear]')) {
-        filter = tab?.dataset.filter || 'all';
-        if (!tab) { search.value = ''; search.focus(); }
+      if (!tab) return;
+      filter = tab.dataset.filter;
+      repaint();
+    });
+    pane.addEventListener('click', async e => {
+      if (e.target.closest('[data-clear]')) {
+        filter = 'all';
+        search.value = ''; search.focus();
         repaint();
+        return;
+      }
+      const manage = e.target.closest('[data-manage]');
+      if (manage || (selected && e.target.closest('[data-details]'))) {
+        const id = manage ? manage.dataset.manage : selected.id;
+        if (MQ.hash.get('open') === id) return;
+        const hash = new URLSearchParams({ tab: 'integrations', service: id, open: id });
+        rowFor(id)?.focus({ preventScroll: true });
+        location.hash = hash.toString();
         return;
       }
       const row = e.target.closest('[data-instance]');
@@ -249,15 +308,6 @@
       }
       if (e.target.closest('[data-hide]')) { close(); return; }
       if (!selected) return;
-      if (e.target.closest('[data-details]')) {
-        if (MQ.hash.get('open') === selected.id) return;
-        const hash = new URLSearchParams(location.hash.slice(1));
-        hash.set('open', selected.id);
-        details = selected.id;
-        rowFor(details)?.focus({ preventScroll: true });
-        location.hash = hash.toString();
-        return;
-      }
       const check = e.target.closest('[data-check]');
       if (check && !check.disabled) await runCheck(check, selected, 'test', panel, true);
     });
@@ -304,20 +354,23 @@
       if (document.activeElement === document.body && !MQ.drawer.current && !pane.hidden) $('[data-check]', panel).focus({ preventScroll: true });
       if (panel.contains(document.activeElement)) result.scrollIntoView({ block: 'nearest' });
     }
-    function show(roles, byRole, refresh) {
-      if (details && MQ.hash.get('open') !== details) {
-        if (MQ.drawer.current?.el.matches('.st-drawer')) MQ.drawer.current.close();
-        details = null;
-      }
+    function show(roles, mode, refresh) {
       const wide = matchMedia('(min-width: 901px)').matches;
       const selection = JSON.stringify([current(), MQ.hash.get('panel')]);
-      const visible = wide && !byRole;
-      layout.hidden = visible;
+      const visible = wide && mode === 'services';
+      layout.hidden = wide && mode !== 'roles';
       pane.hidden = !visible;
-      back.hidden = !wide || visible;
+      top.hidden = !wide;
+      $('.sv-path', top).hidden = mode === 'roles' && !MQ.hash.get('role');
+      back.hidden = visible;
+      for (const tab of $$('[data-filter]', top)) tab.hidden = !visible;
+      for (const a of $$('[data-view]', top)) {
+        if (a.dataset.view === mode) a.setAttribute('aria-current', 'page');
+        else a.removeAttribute('aria-current');
+      }
       if (!visible) {
         back.href = selected ? '#tab=integrations&service=' + encodeURIComponent(selected.id) : '#tab=integrations';
-        return false;
+        return;
       }
       show.gaps(roles);
       if (!inventory || refresh) {
@@ -333,7 +386,6 @@
       }
       last = selection;
       restore = false;
-      return true;
     }
     show.gaps = roles => {
       const facts = MQ.stack.inventory(roles);

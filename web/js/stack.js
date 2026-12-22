@@ -14,26 +14,26 @@
      fill or extend the role; types narrows them. adds: what adding one of those services changes, who decides and
      who writes files. */
   const ROLES = [
-    { id: 'server', label: 'Media server', note: 'Libraries, sessions and music', groups: ['server'] },
-    { id: 'downloads', label: 'Download clients', note: 'Torrent and Usenet clients for grabs', groups: ['downloads'] },
-    { id: 'indexers', label: 'Indexers', note: 'Newznab and Torznab feeds searched for releases', groups: ['indexers'],
+    { id: 'server', note: 'Libraries, sessions and music', groups: ['server'] },
+    { id: 'downloads', note: 'Torrent and Usenet clients for grabs', groups: ['downloads'] },
+    { id: 'indexers', note: 'Newznab and Torznab feeds searched for releases', groups: ['indexers'],
       adds: 'Indexers kept in an indexer manager' },
-    { id: 'catalog', label: 'Catalog', note: 'Titles, files and editions of each library', groups: ['managers'],
+    { id: 'catalog', note: 'Titles, files and editions of each library', groups: ['managers'],
       adds: 'A manager decides what to grab and upgrade' },
-    { id: 'search', label: 'Search', note: 'Release search and the choice of a release', groups: ['managers'],
+    { id: 'search', note: 'Release search and the choice of a release', groups: ['managers'],
       adds: 'A manager searches its own indexers and grabs' },
-    { id: 'import', label: 'Import', note: 'Completed downloads placed in a library', groups: ['managers', 'placement'],
+    { id: 'import', note: 'Completed downloads placed in a library', groups: ['managers', 'placement'],
       adds: 'A manager imports, renames and writes files' },
-    { id: 'requests', label: 'Request sources', note: 'Requests from viewers and their approval', groups: ['requests'],
+    { id: 'requests', note: 'Requests from viewers and their approval', groups: ['requests'],
       adds: 'A request service takes requests and decides approvals' },
-    { id: 'playback', label: 'Playback history', note: 'Plays, devices and delivery details', groups: ['playback'],
+    { id: 'playback', note: 'Plays, devices and delivery details', groups: ['playback'],
       adds: 'Earlier plays and devices, nothing written' },
-    { id: 'ratings', label: 'Ratings', note: 'Publisher scores on titles', groups: ['requests'], types: ['seerr'],
+    { id: 'ratings', note: 'Publisher scores on titles', groups: ['requests'], types: ['seerr'],
       adds: 'IMDb and Rotten Tomatoes scores, nothing written' },
-    { id: 'processing', label: 'Processing', note: 'Files processed after import', groups: ['processing'],
+    { id: 'processing', note: 'Files processed after import', groups: ['processing'],
       adds: 'A worker rewrites files after import' },
-    { id: 'metadata', label: 'Metadata providers', note: 'Titles, artwork, ratings and episode order', groups: ['metadata'] },
-  ];
+    { id: 'metadata', note: 'Titles, artwork, ratings and episode order', groups: ['metadata'] },
+  ].map(r => ({ ...r, label: MQ.roleLabels[r.id] }));
   /* What each path requires from outside, and what Singularr fills itself on it. Import is Singularr's own on Native
      only where the server imports (nativeImport). */
   const REQUIRED = { native: ['server', 'downloads', 'indexers'], connected: ['server', 'catalog', 'search', 'import'] };
@@ -123,7 +123,12 @@
       if (r.id === 'import' && path === 'native' && !builtIn && !working.length) line = 'Downloads stay in the download client';
       /* The placement worker places a Native import's files once the owner allows its Place. */
       const worker = r.id === 'import' && path === 'native' ? working.find(i => i.type === 'placement') : null;
-      if (worker) line = (worker.actions || []).some(a => a.id === 'place' && a.access === 'act') ? 'Files placed by the placement worker' : 'Placing needs write access';
+      if (worker) {
+        const allowed = (worker.actions || []).some(a => a.id === 'place' && a.access === 'act');
+        const status = stateOf(r, worker);
+        line = allowed ? 'Placement permission on' : 'Placing needs write access';
+        line += status === 'ok' ? ' · Worker online' : status === 'down' ? ' · Worker offline' : ' · Check worker status';
+      }
       if (!state && roleFeeds.length) { state = enabled ? 'feeds' : 'paused'; line = enabled ? `${fmt.num(enabled)} enabled` : ''; }
       if (!state && r.id === 'indexers' && path === 'connected' && ctx.managers) { state = 'managed'; line = 'Indexers kept in each manager'; }
       if (!state) state = builtIn ? 'native' : required ? (r.id === 'indexers' && !ctx.feedsKnown ? 'unknown' : 'missing') : 'off';

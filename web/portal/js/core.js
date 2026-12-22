@@ -1129,6 +1129,12 @@
     ['portal', 'Portal', 'globe'], ['notifications', 'Notifications', 'bell'], ['appearance', 'Appearance', 'sun'], ['jobs', 'Jobs and cache', 'clock'],
     ['api', 'API and webhooks', 'api'], ['system', 'System', 'disk'],
   ];
+  // The sidebar is available on every page, including pages without the stack inventory.
+  MQ.roleLabels = {
+    server: 'Media server', downloads: 'Download clients', indexers: 'Indexers', catalog: 'Catalog',
+    search: 'Search', import: 'Import', requests: 'Request sources', playback: 'Playback history',
+    ratings: 'Ratings', processing: 'Processing', metadata: 'Metadata providers',
+  };
   const libPage = l => ({ movie: ['movies'], show: ['shows'], music: ['music'] }[l.kind] || ['library', { id: l.id }]);
   const libKey = l => ({ movie: 'movies', show: 'shows', music: 'music' }[l.kind] || 'library:' + l.id);
   function navTree(ws, desktop = true) {
@@ -1199,7 +1205,33 @@
   // Stay in the document for sibling sections so Setup's return link and unsaved edits survive.
   const childHref = (parent, child) => parent.page === 'settings' && herePage() === 'settings' && desktopNav?.matches
     ? '#' + new URLSearchParams(child.hash) : MQ.to(child.page || parent.page, parent.query, child.hash);
+  MQ.integrationDestination = ({ role, view, panel }) => {
+    if (role === 'managers') return 'catalog';
+    if (Object.hasOwn(MQ.roleLabels, role)) return role;
+    if (panel === 'movieImports') return 'config';
+    return ['config', 'paths', 'roles'].includes(view) ? view : 'services';
+  };
+  function integrationLinks(parent, main) {
+    const entry = (label, view) => html`<a class="mq-nav-nested" href="${childHref(parent, { hash: { tab: 'integrations', view } })}" data-destination="${view}">${label}</a>`;
+    const branch = (name, link, children) => html`<div class="mq-nav-branch">
+      <div>${link}<button type="button" aria-expanded="false" data-branch="${name}" aria-label="${name}">${icon('down', 'mq-icon--sm')}</button></div>
+      <div hidden>${children}</div></div>`;
+    return branch('Integration pages', main, [
+      entry('Configuration', 'config'), entry('Connected vs Native', 'paths'),
+      branch('Integration roles', entry('All roles', 'roles'),
+        html`<nav aria-label="Integration roles">${Object.entries(MQ.roleLabels).map(([id, label]) =>
+          html`<a class="mq-nav-nested" href="${childHref(parent, { hash: { tab: 'integrations', role: id } })}" data-role-nav="${id}" data-destination="${id}"><span>${label}</span></a>`)}</nav>`),
+    ]);
+  }
+  function expandBranch(button, open) {
+    button.setAttribute('aria-expanded', String(open));
+    button.parentElement.nextElementSibling.hidden = !open;
+  }
   function navRows(ws, current) {
+    const child = (it, k) => {
+      const link = html`<a class="mq-nav-subitem" href="${childHref(it, k)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`;
+      return desktopNav?.matches && it.page === 'settings' && k.hash?.tab === 'integrations' ? integrationLinks(it, link) : link;
+    };
     const row = it => {
       if (it.group) return html`<div class="mq-nav-label">${it.group}</div>`;
       const chosen = MQ.param('library');
@@ -1210,7 +1242,7 @@
       return html`<div class="mq-nav-group" data-nav="${key}"${raw(open ? ' data-open="1"' : '')}>
         <div class="mq-nav-row"><a class="mq-nav-item${kids.length ? ' mq-nav-item--parent' : ''}" href="${MQ.to(it.page, it.query)}"${raw(cur ? ' aria-current="page"' : '')} aria-label="${it.label}" data-tip-rail="${it.label}">${icon(it.icon)}<span>${it.label}</span>${it.count ? html`<span class="mq-nav-count"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}>${fmtNum(it.count)}</span>` : ''}</a>
         ${kids.length ? html`<button type="button" class="mq-nav-caret" data-nav-toggle="${key}" aria-label="${it.label} pages" aria-expanded="${open ? 'true' : 'false'}">${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
-        ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => html`<a class="mq-nav-subitem" href="${childHref(it, k)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`)}</div>` : ''}</div>`;
+        ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => child(it, k))}</div>` : ''}</div>`;
     };
     return navTree(ws, desktopNav?.matches).map(row);
   }
@@ -1245,6 +1277,19 @@
         const ok = want.length ? want.every(([k, v]) => state[k] === v) : ![...keys].some(k => h[k]);
         if (ok && want.length > most) { best = a; most = want.length; }
       }
+      const branch = $('.mq-nav-branch', g);
+      if (branch) {
+        const inside = best && branch.contains(best);
+        const destination = inside && MQ.integrationDestination(h);
+        if (inside) expandBranch($('[data-branch]', branch), true);
+        for (const a of $$('.mq-nav-nested', branch)) {
+          if (a.dataset.destination === destination) {
+            if (a.dataset.roleNav || destination === 'roles') expandBranch($('[data-branch="Integration roles"]', branch), true);
+            a.setAttribute('aria-current', a.dataset.roleNav ? 'page' : 'true');
+            best = null;
+          } else a.removeAttribute('aria-current');
+        }
+      }
       subs.forEach(a => (a === best ? a.setAttribute('aria-current', 'true') : a.removeAttribute('aria-current')));
     });
   }
@@ -1276,13 +1321,16 @@
     const reveal = group => {
       if (!group || !wideRail?.matches || compact()) return;
       const box = nav.getBoundingClientRect();
-      const target = group.offsetHeight <= nav.clientHeight ? group : $('.mq-nav-subitem[aria-current]', group) || $('.mq-nav-row', group);
+      const active = $('.mq-nav-sub [aria-current]', group);
+      const branch = active?.closest('.mq-nav-branch');
+      const target = group.offsetHeight <= nav.clientHeight ? group : branch && branch.offsetHeight <= nav.clientHeight ? branch : active || $('.mq-nav-row', group);
       const row = target.getBoundingClientRect();
       if (row.bottom > box.bottom) nav.scrollTop += row.bottom - box.bottom + 3;
       else if (row.top < box.top) nav.scrollTop -= box.top - row.top + 3;
     };
     const paintRail = () => {
       const small = compact();
+      const role = !small && doc.activeElement?.closest('.st-role-nav') ? doc.activeElement.dataset.roleNav : null;
       if (small && nav.contains(doc.activeElement) && doc.activeElement.closest('.mq-nav-sub')) {
         $('.mq-nav-item', doc.activeElement.closest('.mq-nav-group')).focus();
       }
@@ -1297,6 +1345,16 @@
         else btn.removeAttribute('aria-haspopup');
         btn.setAttribute('aria-expanded', String(!small && group.dataset.open === '1'));
       }
+      if (role != null) {
+        const target = $$('.mq-nav-nested', nav).find(a => a.dataset.destination === (role || 'roles'));
+        const group = target?.closest('.mq-nav-group');
+        if (group) {
+          group.dataset.open = '1';
+          $('[data-nav-toggle]', group).setAttribute('aria-expanded', 'true');
+          for (const b of $$('[data-branch]', group)) expandBranch(b, true);
+          target.focus();
+        }
+      }
       reveal($('.mq-nav-item[aria-current]', nav)?.closest('.mq-nav-group'));
     };
     toggle?.addEventListener('click', () => {
@@ -1307,10 +1365,16 @@
     });
     // Compact sidebars use the same destinations and selection as the inline list.
     const openMenu = (button, group) => {
-      const links = $$('.mq-nav-subitem', group);
+      const links = [...$$('.mq-nav-subitem', group), ...$$('.mq-nav-nested', group)];
       const active = links.findIndex(a => a.hasAttribute('aria-current'));
-      const menu = MQ.menu(button, [{ heading: $('.mq-nav-item span', group).textContent },
-        ...links.map((a, i) => ({ label: a.textContent, href: a.getAttribute('href'), checked: i === active }))], { stickyAnchor: true });
+      const choices = [{ heading: $('.mq-nav-item span', group).textContent }];
+      links.forEach((a, i) => {
+        if (a.dataset.destination === 'config') choices.push({ heading: 'Integrations' });
+        if (a.dataset.destination === 'server') choices.push({ heading: 'Roles' });
+        const label = a.dataset.roleNav ? 'Role · ' + MQ.roleLabels[a.dataset.roleNav] : a.textContent;
+        choices.push({ label, href: a.getAttribute('href'), checked: i === active });
+      });
+      const menu = MQ.menu(button, choices, { stickyAnchor: true });
       if (!menu) return;
       const items = $$('.mq-menu-item', menu.el);
       items.forEach(a => a.setAttribute('role', 'menuitem'));
@@ -1331,6 +1395,17 @@
       });
     };
     nav.addEventListener('click', e => {
+      const branch = e.target.closest('[data-branch]');
+      if (branch) {
+        const open = branch.getAttribute('aria-expanded') !== 'true';
+        expandBranch(branch, open);
+        if (open) {
+          const tree = branch.closest('.mq-nav-branch');
+          const target = tree.offsetHeight <= nav.clientHeight ? tree : $('a', branch.parentElement.nextElementSibling);
+          nav.scrollTop += Math.max(0, target.getBoundingClientRect().bottom - nav.getBoundingClientRect().bottom + 6);
+        }
+        return;
+      }
       const b = e.target.closest('[data-nav-toggle]'); if (!b) return;
       const g = b.closest('.mq-nav-group');
       if (compact()) { openMenu(b, g); return; }
@@ -1359,7 +1434,10 @@
     desktopNav?.addEventListener('change', rebuild);
     wideRail?.addEventListener('change', paintRail);
     paintNav(); paintRail();
-    addEventListener('mq:hash', paintNav);
+    addEventListener('mq:hash', () => {
+      paintNav();
+      if (herePage() === 'settings' && MQ.hash.get('tab') === 'integrations') reveal($('[data-nav="settings"]', nav));
+    });
     /* On a phone the sidebar is a sheet over the page. */
     $('[data-nav-open]')?.addEventListener('click', () => { app.dataset.nav = '1'; });
     app.addEventListener('click', e => { if (app.dataset.nav && (e.target === app || e.target.closest('.mq-nav a'))) delete app.dataset.nav; });
