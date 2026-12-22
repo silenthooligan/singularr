@@ -15,13 +15,6 @@ pub struct Reading<'a> {
     pub stuck_after: chrono::Duration,
 }
 
-/// Where a run is in a worker's own records, with what only the sentence of a stuck run needs.
-pub(super) struct WorkerFacts {
-    pub(super) record: RunInWorker,
-    /// The worker holds the file back until then.
-    pub(super) held_until: Option<DateTime<Utc>>,
-}
-
 impl Reading<'_> {
     /// The worker that is on a run: by the path the run waits at, or by the footprint of the
     /// worker's record of its file.
@@ -43,7 +36,7 @@ impl Reading<'_> {
     /// file stands is known for an open run alone: `working` when a worker is on it, else
     /// what the worker's record of the file said when it was asked. `None` without a worker,
     /// and when nothing is known.
-    pub(super) fn worker_facts(&self, run: &Run, full: bool) -> Option<WorkerFacts> {
+    pub fn in_worker(&self, run: &Run, full: bool) -> Option<RunInWorker> {
         let path = queue_of(run)?;
         let busy = self.worker_of(run);
         let placed = placed(self.engines, path).or_else(|| {
@@ -86,45 +79,36 @@ impl Reading<'_> {
         if placed.library.is_none() && state.is_none() {
             return None;
         }
-        Some(WorkerFacts {
-            record: RunInWorker {
-                service: placed.service,
-                library: placed.library.map(|l| RunLibrary {
-                    id: l.id,
-                    name: l.name,
-                }),
-                flow: placed.flow.map(|f| RunFlow {
-                    id: f.id,
-                    name: f.name,
-                    about: f.about.filter(|_| full),
-                    steps: full.then_some(f.steps),
-                }),
-                state: state.map(str::to_string),
-                words,
-                checked_at,
-            },
-            held_until,
+        Some(RunInWorker {
+            service: placed.service,
+            library: placed.library.map(|l| RunLibrary {
+                id: l.id,
+                name: l.name,
+            }),
+            flow: placed.flow.map(|f| RunFlow {
+                id: f.id,
+                name: f.name,
+                about: f.about.filter(|_| full),
+                steps: full.then_some(f.steps),
+            }),
+            state: state.map(str::to_string),
+            words,
+            checked_at,
+            hold_until: held_until,
         })
     }
 
-    /// Where a run is in a worker's own records, as the pages show it. `full` adds what the
-    /// flow is for and its steps, for the one place a run is read by its id.
-    pub fn in_worker(&self, run: &Run, full: bool) -> Option<RunInWorker> {
-        self.worker_facts(run, full).map(|f| f.record)
-    }
-
-    /// Why a stuck run is stuck, in one sentence, when the worker's records say. `None` for a
-    /// run that is not stuck.
-    pub fn stuck_why(&self, run: &Run) -> Option<String> {
-        if !self.is_stuck(run) {
-            return None;
+    /// The sentence and optional deadline for the same worker observation.
+    pub fn stuck_status(&self, run: &Run) -> (Option<String>, Option<DateTime<Utc>>) {
+        if self.is_stuck(run)
+            && let Some(f) = self.in_worker(run, false)
+        {
+            return (
+                stuck_why(f.state.as_deref(), f.words.as_deref(), f.hold_until),
+                f.hold_until,
+            );
         }
-        let facts = self.worker_facts(run, false)?;
-        stuck_why(
-            facts.record.state.as_deref(),
-            facts.record.words.as_deref(),
-            facts.held_until,
-        )
+        (None, None)
     }
 
     /// The label of a run's flow, in its adapter's words; the flow's id when the run's service
@@ -141,14 +125,11 @@ impl Reading<'_> {
     pub fn record(&self, run: &Run) -> ProcessingRun {
         let worker = self.worker_of(run);
         let stuck = is_stuck(run, worker.is_some(), self.now, self.stuck_after);
-        let facts = self.worker_facts(run, false);
-        let why = facts.as_ref().filter(|_| stuck).and_then(|f| {
-            stuck_why(
-                f.record.state.as_deref(),
-                f.record.words.as_deref(),
-                f.held_until,
-            )
-        });
+        let facts = self.in_worker(run, false);
+        let why = facts
+            .as_ref()
+            .filter(|_| stuck)
+            .and_then(|f| stuck_why(f.state.as_deref(), f.words.as_deref(), f.hold_until));
         let trigger = match self.engines.processor(&run.integration) {
             Some(p) => p.trigger(&run.trigger),
             None => TriggerWords {
@@ -203,7 +184,7 @@ impl Reading<'_> {
                     note: e.note.clone(),
                 })
                 .collect(),
-            in_worker: facts.map(|f| f.record),
+            in_worker: facts,
             stuck_why: why,
         }
     }

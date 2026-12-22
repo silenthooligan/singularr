@@ -433,6 +433,9 @@ pub struct HomeAttention {
     /// `bad` or `warn`, as the list of the workspace gives it. Null for a request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tone: Option<String>,
+    /// The worker's hold deadline for a processing file, when known.
+    #[serde(rename = "holdUntil", skip_serializing_if = "Option::is_none")]
+    pub hold_until: Option<DateTime<Utc>>,
     /// The act of an act's item. An unconfirmed one can be marked not sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub act: Option<i64>,

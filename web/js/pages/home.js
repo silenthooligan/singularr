@@ -109,7 +109,7 @@
               : act && a.page ? MQ.link(a.page)
                 : a.kind === 'removals' ? MQ.to('requests')
                   : MQ.to('activity', null, { state: 'attention', q: a.title });
-      return { ...a, reason: a.reason || a.detail, q, integ, proc, unconfirmed: act && !!a.act && a.tone === 'warn', href, fix: q?.attention?.fix || integ?.roles?.map(id => MQ.stack.role(id).label).join(', ') || integ?.detail || '' };
+      return { ...a, reason: fmt.attention(a), q, integ, proc, unconfirmed: act && !!a.act && a.tone === 'warn', href, fix: q?.attention?.fix || integ?.roles?.map(id => MQ.stack.role(id).label).join(', ') || integ?.detail || '' };
     }).sort((a, b) => new Date(b.since) - new Date(a.since));
     const rows = [...roleAttention(d.inventory?.gaps || [], d.types), ...listed];
     host.innerHTML = String(panel('Needs attention', rows.length, headLink(MQ.to('activity', null, { state: 'attention' }), 'Open Activity'), html`<div data-t></div>`, 'home-tablepanel'));

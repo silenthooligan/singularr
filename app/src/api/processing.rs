@@ -2103,6 +2103,7 @@ pub(super) struct RunAlert {
     pub detail: String,
     /// `warn` for a stuck run, `bad` for one that failed or was refused.
     pub tone: &'static str,
+    pub hold_until: Option<DateTime<Utc>>,
     /// A stuck run's start; for the others, when they closed.
     pub since: Option<DateTime<Utc>>,
 }
@@ -2125,6 +2126,7 @@ fn alert(
     title: Option<&RunTitle>,
     stuck: bool,
     why: Option<&str>,
+    hold_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> RunAlert {
     let name = match title {
@@ -2171,6 +2173,7 @@ fn alert(
         id: run.id.clone(),
         title: name,
         detail,
+        hold_until,
         tone,
         since,
     }
@@ -2223,8 +2226,19 @@ pub(super) async fn alerts(state: &AppState, caller: &Caller) -> AppResult<Vec<R
     Ok(listed
         .into_iter()
         .map(|(run, stuck)| {
-            let why = if stuck { reading.stuck_why(run) } else { None };
-            alert(run, titles.of_run(run).as_ref(), stuck, why.as_deref(), now)
+            let (why, hold_until) = if stuck {
+                reading.stuck_status(run)
+            } else {
+                (None, None)
+            };
+            alert(
+                run,
+                titles.of_run(run).as_ref(),
+                stuck,
+                why.as_deref(),
+                hold_until,
+                now,
+            )
         })
         .collect())
 }
@@ -2617,20 +2631,21 @@ mod tests {
         // A stuck run: how long it has waited, in days from two days on, since its start.
         let staged = &runs[6];
         let movie = title("movie", "Kingdom of Heaven");
-        let stuck = alert(staged, Some(&movie), true, None, seen);
+        let stuck = alert(staged, Some(&movie), true, None, None, seen);
         assert_eq!(
             stuck,
             RunAlert {
                 id: "hush:20261115T001015Z-cb34e7ec".to_string(),
                 title: "Kingdom of Heaven".to_string(),
                 detail: "Stuck 8 d, no worker".to_string(),
+                hold_until: None,
                 tone: "warn",
                 since: Some("2026-11-15T00:10:15Z".parse().unwrap()),
             }
         );
         let soon = staged.created_at + chrono::Duration::hours(30);
         assert_eq!(
-            alert(staged, Some(&movie), true, None, soon).detail,
+            alert(staged, Some(&movie), true, None, None, soon).detail,
             "Stuck 30 h, no worker"
         );
         // What the worker's own records say of a stuck run is said in its place.
@@ -2640,6 +2655,7 @@ mod tests {
                 Some(&movie),
                 true,
                 Some("Not in worker queue"),
+                None,
                 seen
             )
             .detail,
@@ -2650,15 +2666,15 @@ mod tests {
         // A run of a show names its episode; a run no title holds is named by its file.
         let show = title("show", "Shoresy");
         assert_eq!(
-            alert(&runs[7], Some(&show), true, None, seen).title,
+            alert(&runs[7], Some(&show), true, None, None, seen).title,
             "Shoresy S01 E03"
         );
         assert_eq!(
-            alert(&runs[7], None, true, None, seen).title,
+            alert(&runs[7], None, true, None, None, seen).title,
             "Shoresy (2022) - S01E03 - Know Your Role [HDTV-1080p][EAC3 5.1][h264].mkv"
         );
         // A run that failed or was refused: what the service said, since it closed.
-        let failed = alert(&runs[9], None, false, None, seen);
+        let failed = alert(&runs[9], None, false, None, None, seen);
         assert_eq!(
             (failed.detail.as_str(), failed.tone, failed.since),
             (
@@ -2668,7 +2684,7 @@ mod tests {
             )
         );
         assert!(failed.since.is_some());
-        let refused = alert(&runs[11], Some(&show), false, None, seen);
+        let refused = alert(&runs[11], Some(&show), false, None, None, seen);
         assert!(
             refused.detail.starts_with("Refused: the arr now holds"),
             "{}",
@@ -2676,7 +2692,10 @@ mod tests {
         );
         let mut silent = runs[9].clone();
         silent.detail = None;
-        assert_eq!(alert(&silent, None, false, None, seen).detail, "Failed");
+        assert_eq!(
+            alert(&silent, None, false, None, None, seen).detail,
+            "Failed"
+        );
     }
 
     #[test]

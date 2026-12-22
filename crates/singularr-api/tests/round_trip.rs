@@ -58,6 +58,7 @@ fn sparse() -> Workspace {
             since: None,
             act: None,
             page: None,
+            hold_until: None,
             holds: vec![],
         }],
         profiles: vec![],

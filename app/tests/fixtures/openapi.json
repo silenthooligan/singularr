@@ -20186,6 +20186,14 @@
           "detail": {
             "type": "string"
           },
+          "holdUntil": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The worker's hold deadline for a processing file, when known."
+          },
           "holds": {
             "type": "array",
             "items": {
@@ -27976,6 +27984,14 @@
             ],
             "format": "int64",
             "description": "The act of an act's item. An unconfirmed one can be marked not sent."
+          },
+          "holdUntil": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The worker's hold deadline for a processing file, when known."
           },
           "holds": {
             "type": "array",
@@ -40478,6 +40494,14 @@
                 "type": "null"
               }
             ]
+          },
+          "holdUntil": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The worker's hold deadline for a processing file, when known."
           },
           "library": {
             "oneOf": [

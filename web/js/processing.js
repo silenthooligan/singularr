@@ -45,7 +45,9 @@
     return html`${fmt.size(a)} to ${fmt.size(b)}${p ? html` <span class="muted">(${Math.abs(p)}% ${p > 0 ? 'smaller' : 'larger'})</span>` : ''}`;
   };
   /** The state of a run as a mark: its dot and word, how far a worker is, and whether it is stuck. */
-  const mark = r => html`<span class="mq-proc-mark"><span class="mq-state" data-tone="${tone(r)}"><span class="mq-dot"></span>${word(r)}${r.worker?.percent != null ? html` <span class="num">${Math.round(r.worker.percent)}%</span>` : ''}</span>${r.stuck ? html`<span class="mq-badge" data-tone="warn" data-tip="Open ${span((MQ.now - new Date(r.at)) / 1000)}, no worker">Stuck</span>` : ''}</span>`;
+  const hold = r => r.inWorker?.state === 'held' ? fmt.holdUntil(r.inWorker.holdUntil) : '';
+  const stuckText = r => hold(r) || r.stuckWhy || '';
+  const mark = (r, showHold = true) => html`<span class="mq-proc-mark"><span class="mq-state" data-tone="${tone(r)}"><span class="mq-dot"></span>${word(r)}${r.worker?.percent != null ? html` <span class="num">${Math.round(r.worker.percent)}%</span>` : ''}</span>${r.stuck ? html`<span class="mq-badge" data-tone="warn" data-tip="Open ${span((MQ.now - new Date(r.at)) / 1000)}, no worker">Stuck</span>` : ''}${showHold && hold(r) ? html`<small class="mq-proc-warn">${hold(r)}</small>` : ''}</span>`;
   const flowOf = r => `${r.trial ? 'Trial · ' : ''}${r.flowLabel || r.flow || 'Processing'}`;
 
   /** One line about a run, for the line under a file. */
@@ -54,7 +56,7 @@
     if (r.state === 'imported') return html`<b>${flowOf(r)}</b>, ${fmt.date(r.finished || r.updated || r.at, true)}${change(r) ? html`: ${change(r)}` : ''}${r.took ? html`, ${span(r.took)}` : ''}${by}`;
     if (isOpen(r)) {
       const w = r.worker;
-      return html`<b>${flowOf(r)}</b>: ${word(r).toLowerCase()} ${span((MQ.now - new Date(r.at)) / 1000)}${w?.percent != null ? html`, ${Math.round(w.percent)}%${w.eta ? html`, ${w.eta} left` : ''}` : ''}${by}${r.stuck && r.stuckWhy ? html` <span class="mq-proc-warn">${r.stuckWhy}</span>` : r.stuck ? html` <span class="mq-proc-warn">Stuck</span>` : ''}`;
+      return html`<b>${flowOf(r)}</b>: ${word(r).toLowerCase()} ${span((MQ.now - new Date(r.at)) / 1000)}${w?.percent != null ? html`, ${Math.round(w.percent)}%${w.eta ? html`, ${w.eta} left` : ''}` : ''}${by}${stuckText(r) ? html` <span class="mq-proc-warn">${stuckText(r)}</span>` : r.stuck ? html` <span class="mq-proc-warn">Stuck</span>` : ''}`;
     }
     return html`<b>${flowOf(r)}</b> ${word(r).toLowerCase()} ${fmt.date(r.finished || r.updated || r.at, true)}${r.detail ? html`: ${r.detail}` : ''}${by}`;
   }
@@ -105,11 +107,12 @@
       ${MQ.kv([
         ['Library', w.library ? html`${w.library.name}${w.library.id ? html` <code class="mq-proc-id">${w.library.id}</code>` : ''}` : ''],
         ['Flow', w.flow ? html`${w.flow.name || w.flow.id}${w.flow.id && w.flow.name ? html` <code class="mq-proc-id">${w.flow.id}</code>` : ''}` : ''],
-        ['File status', st ? html`<span class="mq-state" data-tone="${st[1]}"><span class="mq-dot"></span>${st[0]}</span>${w.words && w.words !== st[0] ? html` <span class="muted">${w.words}</span>` : ''}${w.checkedAt ? html` <span class="faint">checked ${fmt.rel(w.checkedAt)}</span>` : ''}` : ''],
+        ['File status', st ? html`<span class="mq-state" data-tone="${st[1]}"><span class="mq-dot"></span>${hold(r) || st[0]}</span>${w.words && w.words !== st[0] ? html` <span class="muted">${w.words}</span>` : ''}${w.checkedAt ? html` <span class="faint">checked ${fmt.rel(w.checkedAt)}</span>` : ''}` : ''],
       ])}
       ${w.flow?.about || steps.length ? html`<details class="mq-proc-steps"><summary>${MQ.join([w.flow?.about ? 'Description' : '', steps.length ? MQ.plural(steps.length, 'step') : ''], ' · ')}</summary>${w.flow?.about ? html`<p>${w.flow.about}</p>` : ''}${steps.length ? html`<ol>${steps.map(x => html`<li>${x}</li>`)}</ol>` : ''}</details>` : ''}`;
   }
-  const stuckNote = r => (r.stuck ? html`<div style="margin-top:14px">${MQ.callout(`Stuck ${span((MQ.now - new Date(r.at)) / 1000)}`, r.stuckWhy || '', 'warn')}</div>` : '');
+  const message = r => r.detail && !(r.trial && r.state === 'checked') ? html`<div style="margin-top:14px">${runNote(r)}</div>` : '';
+  const stuckNote = r => (r.stuck ? html`<div style="margin-top:14px">${MQ.callout(`Stuck ${span((MQ.now - new Date(r.at)) / 1000)}`, stuckText(r), 'warn')}</div>` : '');
   function runNote(r) {
     if (flowHold(r)) {
       const why = r.detail === 'Changed in Tdarr'
@@ -180,11 +183,11 @@
     const d = MQ.drawer({
       title: flowOf(r), label: flowOf(r), wide: true,
       sub: MQ.join([r.title && !r.title.unlinked ? r.title.title : '', r.episode ? fmt.ep(r.episode.season, r.episode.number) : '', fmt.datetime(r.at)], raw(' · ')),
-      head: html`<div class="mq-row" style="margin-top:6px">${mark(r)}${r.title?.id ? html`<a class="mq-link" style="font-size:13px" href="${MQ.link(r.title.id)}">Open title</a>` : ''}</div>`,
+      head: html`<div class="mq-row" style="margin-top:6px"><span id="proc-current">${mark(r, false)}</span>${r.title?.id ? html`<a class="mq-link" style="font-size:13px" href="${MQ.link(r.title.id)}">Open title</a>` : ''}</div>`,
       body: html`
         ${r.trial ? html`<div id="proc-trial">${r.controller ? trialComparison(r.controller) : 'Loading trial comparison'}</div>` : ''}
         <div id="proc-stuck">${stuckNote(r)}</div>
-        ${r.detail && !(r.trial && r.state === 'checked') ? html`<div style="margin-top:14px">${runNote(r)}</div>` : ''}
+        <div id="proc-message">${message(r)}</div>
         ${r.worker ? html`<h4>Progress</h4><div class="mq-stack">${raw(String(MQ.progress(r.worker.percent || 0, 'proc')).replace('mq-progress"', 'mq-progress mq-progress--lg"'))}${MQ.kv([['Worker', MQ.join([r.worker.node, r.worker.kind], ' · ')], ['Speed', r.worker.fps ? `${Math.round(r.worker.fps)} fps` : ''], ['Time left', r.worker.eta], ['Status', r.worker.status]])}</div>` : ''}
         <h4>Run</h4>
         ${MQ.kv([
@@ -222,14 +225,19 @@
        description and steps. */
     if (MQ.live && r.id) MQ.api('/processing/runs/' + encodeURIComponent(r.id)).then(full => {
       if (!full) return;
-      const slot = $('#proc-inworker', d.el); if (slot && full.inWorker) slot.innerHTML = String(inWorkerBlock(full));
+      /* The run can leave a hold between the list read and this reply. Draw its status together. */
+      if (full.state && full.id === r.id) {
+        $('#proc-current', d.el).innerHTML = String(mark(full, false));
+        $('#proc-message', d.el).innerHTML = String(message(full));
+      }
+      const slot = $('#proc-inworker', d.el); if (slot && 'inWorker' in full) slot.innerHTML = String(inWorkerBlock(full));
       const review = $('#proc-flow-review', d.el);
       const run = full.controller?.run;
       if (review && flowHold(run) && run.flow) {
         review.innerHTML = String(html`<a class="mq-btn mq-btn--sm" href="${MQ.to('processing', null, { tab: 'flows', flow: run.flow, part: 'tdarr' })}">Review flow</a>`);
         review.addEventListener('click', () => d.close(), { once: true });
       }
-      const note = $('#proc-stuck', d.el); if (note && full.stuck && full.stuckWhy) note.innerHTML = String(stuckNote(full));
+      const note = $('#proc-stuck', d.el); if (note && 'stuck' in full) note.innerHTML = String(stuckNote(full));
       const ctl = $('#proc-controller', d.el); if (ctl && full.controller) { ctl.innerHTML = String(controllerBlock(full.controller)); controllerActions(ctl, full, d, opts); }
     });
     return d;
@@ -742,7 +750,7 @@
       kind && { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, m: 'main', width: '26%', value: r => r.title.title, render: r => (r.title.id ? MQ.titleCell(r.title, r.source?.file || '', { mono: true }) : html`<span class="mq-cell-title"><span class="mq-noart">${icon('file', 'mq-icon--sm')}</span><span><b>${r.title.title}</b><small class="faint">${r.title.unlinked ? 'Unmatched' : r.source?.file || ''}</small></span></span>`) },
       (kind === 'show' || opts.episode) && { key: 'episode', label: 'Episode', width: '90px', value: r => (r.episode ? r.episode.season * 1000 + r.episode.number : 0), render: epCell },
       { key: 'flow', label: 'Flow', m: kind ? 'sub' : 'main', value: r => flowOf(r), render: r => html`<b style="font-weight:550">${flowOf(r)}</b>` },
-      { key: 'state', label: 'Status', m: 'side', value: r => word(r), stateValue: r => JSON.stringify([word(r), !!r.stuck]), sortValue: r => (r.stuck ? 0 : isOpen(r) ? 1 : ['failed', 'refused'].includes(r.state) ? 2 : 3), render: mark },
+      { key: 'state', label: 'Status', m: 'side', value: r => word(r), stateValue: r => JSON.stringify([word(r), !!r.stuck, hold(r)]), sortValue: r => (r.stuck ? 0 : isOpen(r) ? 1 : ['failed', 'refused'].includes(r.state) ? 2 : 3), render: mark },
       { key: 'size', label: 'Size', sort: true, value: r => r.source?.size || 0, cls: 'hide-md', render: r => (change(r) || (r.source?.size ? fmt.size(r.source.size) : '')) },
       { key: 'saved', label: 'Saved', type: 'size', cls: 'hide-lg', value: r => (r.saved > 0 ? r.saved : null) },
       { key: 'took', label: 'Duration', align: 'end', cls: 'hide-md c-dim', value: r => r.took ?? null, render: r => (r.took != null ? span(r.took) : isOpen(r) ? html`<span class="faint">${span((MQ.now - new Date(r.at)) / 1000)} so far</span>` : '') },

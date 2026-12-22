@@ -1118,6 +1118,9 @@ pub struct RunInWorker {
     pub state: Option<String>,
     /// The same in the worker's own words.
     pub words: Option<String>,
+    /// The worker's hold deadline for a processing file, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_until: Option<DateTime<Utc>>,
     /// When the worker was asked.
     pub checked_at: Option<DateTime<Utc>>,
 }

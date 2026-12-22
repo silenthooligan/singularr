@@ -152,6 +152,14 @@
     date(v, short) { if (!v) return ''; const p = partsOf(v); if (!p.ok) return ''; return writeDate(p, !!short && p.y === partsOf(MQ.now).y); },
     day(v) { if (!v) return ''; const p = partsOf(v); if (!p.ok) return ''; return `${DAYS[p.wd]}${formats.date === 'MMM D, YYYY' ? ',' : ''} ${writeDate(p, true)}`; },
     time(v) { if (!v) return ''; const p = partsOf(v); if (!p.ok) return ''; return formats.time === '12h' ? `${p.h % 12 || 12}:${pad(p.min)} ${p.h < 12 ? 'AM' : 'PM'}` : `${pad(p.h)}:${pad(p.min)}`; },
+    holdUntil(v) {
+      const date = v && fmt.date(v);
+      return date ? `Held until ${date}, ${fmt.time(v)}` : '';
+    },
+    attention(item) {
+      const held = item.kind === 'processing' && item.tone === 'warn' && fmt.holdUntil(item.holdUntil);
+      return held ? `Stuck · ${held}` : item.reason || item.detail || '';
+    },
     datetime(v) { return v ? `${fmt.date(v, true)}, ${fmt.time(v)}` : ''; },
     year(v) { if (!v) return ''; const p = partsOf(v); return p.ok ? String(p.y) : ''; },
     /** 5 min ago, 3 h ago, 2 d ago, in 4 d; falls back to the date after 30 days. */
@@ -1249,7 +1257,7 @@
       const all = MQ.to('activity', null, { state: 'attention' });
       /* An act's item leads to its title. An unconfirmed one carries the control that marks it not sent. Removals the
          request site's passes hold lead to Requests and carry the control that applies them. */
-      const item = x => html`<a class="mq-menu-item" href="${x.href || (x.page ? MQ.link(x.page) : all)}" style="align-items:flex-start;flex:1"><span class="mq-dot" data-tone="${x.tone || 'bad'}" style="margin-top:6px"></span><span style="display:grid;white-space:normal"><b style="font-weight:550">${x.title}</b><span class="muted" style="font-size:12px">${x.detail || x.reason || ''}</span></span></a>`;
+      const item = x => html`<a class="mq-menu-item" href="${x.href || (x.page ? MQ.link(x.page) : all)}" style="align-items:flex-start;flex:1"><span class="mq-dot" data-tone="${x.tone || 'bad'}" style="margin-top:6px"></span><span style="display:grid;white-space:normal"><b style="font-weight:550">${x.title}</b><span class="muted" style="font-size:12px">${fmt.attention(x)}</span></span></a>`;
       const row = x => (x.kind === 'removals' ? html`<div style="display:flex;align-items:flex-start">${item({ ...x, href: MQ.to('requests') })}<button type="button" class="mq-btn mq-btn--sm" data-removals style="margin:6px 8px 0 0">Remove</button></div>`
         : x.kind === 'act' && x.act && x.tone === 'warn' ? html`<div style="display:flex;align-items:flex-start">${item(x)}<button type="button" class="mq-btn mq-btn--sm" data-done="${x.act}" style="margin:6px 4px 0 0">Mark done</button><button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}" style="margin:6px 8px 0 0">Mark not sent</button></div>` : item(x));
       const m = MQ.menu(a, list.length ? html`<div class="mq-menu-label">Needs attention</div>${list.slice(0, 8).map(row)}<div class="mq-menu-sep"></div><a class="mq-menu-item" href="${all}">Open Activity</a>`

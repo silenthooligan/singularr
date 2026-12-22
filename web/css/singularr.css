@@ -1402,6 +1402,8 @@
   .mq-kv dt { color: var(--text-2); }
   .mq-kv dd { min-inline-size: 0; overflow-wrap: anywhere; }
   /* Processing: a run's files, the bars of its size before and after, and the hand-off's list of flows. */
+  .mq-proc-mark:has(small) { flex-wrap: wrap; row-gap: 3px; white-space: normal; }
+  .mq-proc-mark small { flex-basis: 100%; }
   .mq-proc-mark { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
   .mq-proc-flow[data-unfit="1"] { cursor: default; }
   .mq-proc-flow[data-unfit="1"] b, .mq-proc-flow[data-unfit="1"] small:first-of-type { color: var(--text-3); }

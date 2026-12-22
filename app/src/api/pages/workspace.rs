@@ -159,6 +159,7 @@ pub async fn run_attention(state: &AppState, caller: &Caller) -> AppResult<Vec<A
             detail: r.detail,
             tone: r.tone.to_string(),
             since: r.since,
+            hold_until: r.hold_until,
             act: None,
             page: None,
             holds: Vec::new(),
@@ -205,6 +206,7 @@ pub fn attention(
                 since: a.since,
                 act: None,
                 page: None,
+                hold_until: None,
                 holds: Vec::new(),
             })
         })
@@ -216,6 +218,7 @@ pub fn attention(
             title: i.name.clone(),
             detail: i.detail.clone(),
             tone: "bad".to_string(),
+            hold_until: None,
             since: down_since
                 .iter()
                 .find(|(id, _)| *id == i.id)

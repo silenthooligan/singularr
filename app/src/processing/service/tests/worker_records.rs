@@ -193,7 +193,7 @@ async fn a_run_says_where_it_is_in_the_worker_s_records() {
     );
     assert!(waiting.stuck);
     assert_eq!(waiting.stuck_why.as_deref(), Some("In worker queue"));
-    assert_eq!(reading.stuck_why(in_audio), waiting.stuck_why);
+    assert_eq!(reading.stuck_status(in_audio), (waiting.stuck_why, None));
     let lost = reading.record(in_shows);
     let lost_in = lost.in_worker.as_ref().unwrap();
     assert_eq!(
@@ -248,7 +248,7 @@ async fn a_run_says_where_it_is_in_the_worker_s_records() {
     let young = patient.record(in_shows);
     assert!(!young.stuck && young.stuck_why.is_none());
     assert_eq!(young.in_worker.unwrap().state.as_deref(), Some("absent"));
-    assert_eq!(patient.stuck_why(in_shows), None);
+    assert_eq!(patient.stuck_status(in_shows), (None, None));
 
     // What the worker's records can say of a file that waits, and what a stuck run makes
     // of it.
@@ -258,12 +258,21 @@ async fn a_run_says_where_it_is_in_the_worker_s_records() {
             path: audio_path.clone(),
             file: Some(file),
         }];
-        let record = Reading {
+        let seen = Reading {
             files: &files,
             ..reading
-        }
-        .record(in_audio);
+        };
+        let record = seen.record(in_audio);
         let in_worker = record.in_worker.unwrap();
+        let deadline = in_worker.hold_until;
+        assert_eq!(
+            deadline.is_some(),
+            in_worker.state.as_deref() == Some("held")
+        );
+        assert_eq!(
+            seen.stuck_status(in_audio),
+            (record.stuck_why.clone(), deadline)
+        );
         (in_worker.state, in_worker.words, record.stuck_why)
     };
     assert_eq!(
