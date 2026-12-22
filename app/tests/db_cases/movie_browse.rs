@@ -20,7 +20,7 @@ async fn movie_browse_pages_filters_counts_and_selection() {
         (
             1,
             Some(1u8),
-            json!({"title":"The Echo","id":"movie-1","state":"available","files":1,"size":10,"nativeLibraries":["archive"],"library":"Road","editions":["Theatrical"],"cutoffMet":false,"added":chrono::Utc::now(),"ratingSources":[{"source":"imdb","scale":10,"score":8.1}]}),
+            json!({"title":"The Echo","id":"movie-1","monitored":true,"state":"available","files":1,"size":10,"nativeLibraries":["archive"],"library":"Road","editions":["Theatrical"],"cutoffMet":false,"added":chrono::Utc::now(),"ratingSources":[{"source":"imdb","scale":10,"score":8.1}]}),
             json!({"library":["archive"],"genre":["Drama"],"video":["HEVC"],"imdb":["8.1"]}),
             "the echo drama hevc x265",
         ),
@@ -72,9 +72,13 @@ async fn movie_browse_pages_filters_counts_and_selection() {
     assert_eq!(first["libraryBytes"], 52);
     assert_eq!(
         first["views"],
-        json!({"all":4,"missing":1,"below":1,"recent":1,"unreleased":0,"unmonitored":1,"editions":1})
+        json!({"all":4,"missing":1,"below":1,"recent":1,"unreleased":0,"monitored":1,"wanted":1,"unmonitored":1,"editions":1})
     );
     assert_eq!(rows(&first), ["local-movie-2"]);
+    let watching = get_ok(&app, &query("view=monitored")).await;
+    assert_eq!(rows(&watching), ["local-movie-1"]);
+    let wanted = get_ok(&app, &query("view=wanted")).await;
+    assert_eq!(rows(&wanted), ["local-movie-1"]);
     assert!(first.get("ids").is_none());
     let second = get_ok(&app, &query("size=1&page=2&select=ids")).await;
     assert_eq!(rows(&second), ["local-movie-1"]);
@@ -190,5 +194,44 @@ async fn movie_browse_pages_filters_counts_and_selection() {
     let changed = get_ok(&app, BROWSE).await;
     assert_eq!(changed["total"], 3);
     assert_eq!(changed["sources"], json!(["imdb"]));
+    // A different manager supplied the projected profile and file. The
+    // selected manager has its own profile and has not imported the movie.
+    sqlx::raw_sql("UPDATE libraries SET kind='movie',section_key='1',managed_by='theater' WHERE id='archive';
+        INSERT INTO titles(id,ext_key,kind,title,sort_title) VALUES(1,'echo','movie','Echo','echo');
+        INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,profile,monitored,file_count)
+            VALUES ('theater',1,1,'archive','UHD',true,0),('other',2,1,'archive','HD',false,1);
+        UPDATE movie_browse_titles SET item=item || '{\"profile\":\"HD\",\"score\":99}'::jsonb,
+            facets=facets || '{\"profile\":[\"HD\"],\"range\":[\"HDR\"],\"depth\":[\"10\"],\"channels\":[\"6\"]}'::jsonb WHERE title_id=1;")
+        .execute(pool).await.unwrap();
+    let local = get_ok(&app, &query("library=archive&view=wanted&sort=profile")).await;
+    assert_eq!(local["facets"]["profile"], json!({"UHD":1}));
+    let movie = &table_rows(&local)[0];
+    assert_eq!(movie["profile"], "UHD");
+    assert_eq!(movie["state"], "missing");
+    assert_eq!(movie["files"], 0);
+    assert!(movie["score"].is_null());
+    let selected = get_ok(
+        &app,
+        &query("library=archive&filters=%7B%22profile%22%3A%5B%22UHD%22%5D%7D&select=ids"),
+    )
+    .await;
+    assert_eq!(selected["ids"], json!(["local-movie-1"]));
+    for key in ["range", "depth", "channels"] {
+        assert!(local["facets"][key].is_null());
+    }
+    let hdr = get_ok(
+        &app,
+        &query(
+            "library=archive&view=missing&filters=%7B%22range%22%3A%5B%22HDR%22%5D%7D&select=ids",
+        ),
+    )
+    .await;
+    assert_eq!(hdr["ids"], json!([]));
+    for state in ["attention", "importing", "downloading", "requested"] {
+        sqlx::query("UPDATE movie_browse_titles SET item=jsonb_set(item,'{state}',to_jsonb($1::text)) WHERE title_id=1")
+            .bind(state).execute(pool).await.unwrap();
+        let active = get_ok(&app, &query("library=archive&view=wanted")).await;
+        assert_eq!(table_rows(&active)[0]["state"], state);
+    }
     db.drop_db().await;
 }

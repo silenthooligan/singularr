@@ -55,7 +55,7 @@
       const ratings = MQ.table.ratings(rows, MQ.live ? Object.keys(MQ.ratingDisplay.sources) : undefined);
       const multipleLibraries = MQ.live ? libs.length > 1 : libraries.length > 1;
       const columns = [
-        { key: 'title', label: 'Title', always: true, m: 'main', width: '30%', value: r => r.title, sortValue: r => r.sortKey, render: r => MQ.titleCell(r, genres(r), { plain: true, href: r.id ? MQ.link(r.id) : false }) },
+        { key: 'title', label: 'Title', always: true, m: 'main', width: '30%', value: r => r.title, sortValue: r => r.sortKey, render: r => MQ.titleCell(r, genres(r), { plain: true, href: r.id ? MQ.libraryTitle(r.id, selectedLibrary) : false }) },
         ...ratings.columns,
         { key: 'runtime', label: 'Runtime', type: 'num', cls: 'hide-md', render: r => (r.runtime ? fmt.dur(r.runtime) : '') },
         { key: 'quality', label: 'Quality', m: 'sub', value: r => r.resolution || 0, sortValue: r => (r.resolution || 0) * 10 + (r.hdr ? 1 : 0), render: r => (hasFile(r) ? MQ.quality(r) : r.files == null ? none('Unknown') : none('No file')) },
@@ -80,8 +80,11 @@
       /* A view earns its tab when the library has rows for it. */
       const views = [
         { id: 'all', label: 'All' },
+        ...(matchMedia('(min-width: 901px)').matches ? [{ id: 'monitored', label: 'Monitored', filter: r => r.monitored === true }] : []),
         { id: 'missing', label: 'Missing', tone: 'warn', filter: r => r.files != null && !hasFile(r) && r.state !== 'unreleased' && !r.nativeLibraries?.length },
-        { id: 'below', label: 'Can be upgraded', filter: r => r.cutoffMet === false },
+        ...(matchMedia('(min-width: 901px)').matches ? [{ id: 'wanted', label: 'Wanted', filter: r => r.monitored === true &&
+          (r.cutoffMet === false || (r.files === 0 && r.state !== 'unreleased' && !r.nativeLibraries?.length)) }] : []),
+        { id: 'below', label: matchMedia('(min-width: 901px)').matches ? 'Cutoff unmet' : 'Can be upgraded', filter: r => r.cutoffMet === false },
         { id: 'editions', label: 'Multiple editions', filter: r => (r.editions || []).length > 1 || r.files > 1 },
         { id: 'recent', label: 'Recently added', filter: r => r.added && r.added >= since, sort: { key: 'added', dir: 'desc' } },
         { id: 'unreleased', label: 'Not released', filter: r => r.state === 'unreleased' },
@@ -106,6 +109,7 @@
         actions: html`<a class="mq-btn" href="${MQ.to('discover', null, { kind: 'movie' })}">${icon('plus', 'mq-icon--sm')}Add movie</a><button class="mq-btn mq-btn--icon" data-more aria-label="More actions" data-tip="More actions">${icon('more')}</button>`,
       })}<div id="lib"></div></div>`);
 
+      MQ.libraryContext(root, ws, 'movie', libs, selectedLibrary);
       const host = $('#lib', root);
       const remote = MQ.live && MQ.libraryBrowse('movie', selectedLibrary, reply => {
         $('.mq-head-meta', root).textContent = [MQ.plural(reply.libraryTotal, 'movie'), fmt.size(reply.libraryBytes)].filter(Boolean).join(' · ');
@@ -114,6 +118,7 @@
       const bulk = label => ({ label, needs: 'manager', kind: 'movie' });
       MQ.table(host, {
         id: '', rows, columns, views, facets, noun: 'movie', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' }, virtual: true, keepPlace: true,
+        libraryView: matchMedia('(min-width: 901px)').matches ? (selectedLibrary || '*') : null,
         remote,
         searchPlaceholder: 'Filter by title, studio, release group, codec', terms: MQ.media.terms(words, rows.map(r => r.media)),
         search: r => `${r.title} ${r.year || ''} ${(r.genres || []).join(' ')} ${r.studio || ''} ${r.collection || ''} ${r.group || ''} ${(r.editions || []).join(' ')} ${MQ.media.text(r.media, words)}`,
@@ -122,9 +127,9 @@
           { ...bulk('Change quality profile'), icon: 'sliders' }, { ...bulk('Unmonitor'), icon: 'eyeoff' }, { ...bulk('Delete movies'), icon: 'trash', tone: 'bad' },
         ],
         rowId: r => r.selectionId || r.id,
-        rowHref: r => r.id ? MQ.link(r.id) : null,
+        rowHref: r => r.id ? MQ.libraryTitle(r.id, selectedLibrary) : null,
         grid: r => MQ.card({ ...r, kind: 'movie' }, {
-          href: r.id ? MQ.link(r.id) : false,
+          href: r.id ? MQ.libraryTitle(r.id, selectedLibrary) : false,
           flag: r.state === 'available' ? '' : undefined,
           meta: MQ.join([r.year, hasFile(r) ? MQ.quality(r) : html`<span>${MQ.state(r.state).label}</span>`], dot),
         }),

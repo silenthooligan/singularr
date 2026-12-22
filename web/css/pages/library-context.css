@@ -1,0 +1,15 @@
+/* The selected library stays separate from the filters that narrow its titles. */
+@layer pages {
+  @media (min-width: 901px) {
+    .lb-scope { display: flex; gap: 18px; padding: 13px 16px; align-items: center; margin-block: 0 16px; flex-wrap: wrap; }
+    .lb-scope label { display: grid; gap: 5px; min-width: 0; flex: 1 1 12rem; }
+    .lb-scope select { width: 100%; min-width: 0; text-overflow: ellipsis; font-weight: 600; }
+    .lb-scope [data-library-facts] { display: grid; grid-template-columns: 1fr 1fr .85fr; align-items: start; gap: 14px; min-width: 0; flex: 3 1 25rem; }
+    .lb-scope [data-library-facts] div { display: grid; min-width: 0; gap: 6px; padding-inline-start: 16px; border-inline-start: 1px solid var(--line); overflow-wrap: anywhere; }
+    .lb-scope span { color: var(--text-2); font-size: var(--fs-sm); }
+    .lb-scope [role=status] { grid-column: 1 / -1; color: var(--warn); }
+    .lb-scope strong { font-weight: 600; }
+    .lb-scope nav { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-inline-start: auto; }
+    .lb-scope nav:empty { display: none; }
+  }
+}

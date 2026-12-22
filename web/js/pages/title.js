@@ -7,6 +7,24 @@
   const id = MQ.param('id') || '';
   const show = id.startsWith('show-');
   const kind = show ? 'show' : 'movie';
+  const chosen = matchMedia('(min-width: 901px)').matches ? MQ.param('library') : null;
+  const fileSource = f => {
+    if (!f.manager) return f.library || '';
+    const services = MQ.workspace?.integrations || [];
+    const name = services.find(i => i.id === f.manager)?.name;
+    return name && services.filter(i => i.name === name).length === 1 ? name : f.manager;
+  };
+  const scopeLine = () => {
+    if (!chosen) return '';
+    const lib = MQ.workspace?.libraries?.find(l => l.kind === kind && l.id === chosen);
+    const page = show ? 'shows' : 'movies';
+    if (!lib) return html`<p class="mq-section-note">Selected library unavailable. <a class="mq-link" href="${MQ.to(page)}">Open ${page}</a></p>`;
+    const native = lib.management ? lib.management === 'native' : Number.isSafeInteger(lib.nativeSearchRevision);
+    const who = native ? 'Singularr Native' : lib.management === 'catalog' ? 'Catalog only' : lib.manager ? fileSource(lib) : 'Media server';
+    return html`<p class="mq-section-note" data-title-library>
+      <a class="mq-link" href="${MQ.to(page, {library:chosen})}">${lib.name}</a> · ${who} · Files from all libraries
+    </p>`;
+  };
   const KEY_JOBS = ['Director', 'Creator', 'Screenplay', 'Writer', 'Story', 'Novel', 'Characters', 'Executive Producer', 'Producer', 'Director of Photography', 'Original Music Composer', 'Editor'];
   const DEPARTMENTS = ['Directing', 'Writing', 'Production', 'Camera', 'Editing', 'Sound', 'Art', 'Costume & Make-Up', 'Visual Effects', 'Lighting', 'Crew'];
 
@@ -28,6 +46,7 @@
   const band = (key, title, body, opts = {}) => html`<section class="mq-band${opts.sunk ? ' mq-band--sunk' : ''}" id="sec-${key}" data-sec="${key}" data-label="${title}">
     <div class="mq-band-in">
       <header class="mq-band-head"><h2>${title}${opts.count != null ? html`<span class="mq-count">${fmt.num(opts.count)}</span>` : ''}</h2>${opts.tools ? html`<div class="mq-band-tools">${opts.tools}</div>` : ''}</header>
+      ${key === 'library' ? scopeLine() : ''}
       ${opts.note ? html`<p class="mq-band-note">${opts.note}</p>` : ''}
       ${body}
     </div></section>`;
@@ -261,6 +280,7 @@
     mon.root = root;
     try { mon.view = await MQ.data(`monitoring/${id}.json`); mon.failed = !Array.isArray(mon.view?.libraries); } catch { mon.view = null; mon.failed = true; }
     const libraries = mon.view?.libraries || [];
+    if (!mon.library && libraries.some(l => l.id === chosen)) mon.library = chosen;
     if (!libraries.some(l => l.id === mon.library)) mon.library = (libraries.find(l => l.monitored) || libraries[0])?.id || null;
     monitorPaint();
   }
@@ -756,7 +776,7 @@
         ['Size', fileSize(f.size)], ['Runtime', typeof f.runtime === 'number' ? fmt.dur(f.runtime) : f.runtime],
         ['Frame rate', f.fps ? `${f.fps} fps` : ''], ['Average bitrate', megabits(f) ? `${megabits(f).toFixed(1)} Mbps` : '']])}
       ${info('Subtitles', subtitles(f).rows)}
-      ${info('Manager', [['Manager profile', f.profile], ['Manager formats', f.formats?.length ? f.formats.join(', ') : '']])}
+      ${info('Source', [['Library', f.library], ['Reported by', f.manager && fileSource(f)], ['Manager profile', f.profile], ['Manager formats', f.formats?.length ? f.formats.join(', ') : '']])}
       ${info('File information', [['File name', f.fileName ? html`<span class="mq-copy-location"><code>${f.fileName}</code>${copyBtn(f.fileName, 'File name', 'Copy file name')}</span>` : ''],
         ['File path', f.filePath ? html`<span class="mq-copy-location"><code>${f.filePath}</code>${copyBtn(f.filePath, 'Path', 'Copy file path')}</span>` : ''],
         ['Library', f.library], ['Release group', f.group], ['Release name', f.sceneName], ['Added', fmt.datetime(f.added)]])}
@@ -933,6 +953,7 @@
     if (table) {
       const many = copies.length > 3;
       const showProfile = !t.library?.manager && matchMedia('(min-width: 901px)').matches;
+      const desktop = matchMedia('(min-width: 901px)').matches;
       const severalEditions = new Set(copies.map(f => f.editionKey)).size > 1;
       const uniqueLibraries = new Set(copies.map(f => f.library)).size > 1;
       const column = (key, label, render, value, opts = {}) => ({
@@ -971,7 +992,7 @@
         },
         columns: [
           column('filename', 'File name', f => html`<span class="mq-copy-name"><code class="mq-copy-filename" title="${f.fileName || ''}">${f.fileName ? filenameText(f.fileName) : 'Filename unavailable'}</code>${f.fileName ? copyBtn(f.fileName, 'File name', 'Copy file name') : ''}</span>
-            ${copies.length > 1 || !f.fileName || (f.edition && f.editionKey !== 'theatrical') ? html`<small class="mq-copy-context">${[f.edition, f.isDefault && severalEditions ? 'Default' : '', uniqueLibraries ? f.library : '', f.group].filter(Boolean).join(' · ')}</small>` : ''}`,
+            ${desktop || copies.length > 1 || !f.fileName || (f.edition && f.editionKey !== 'theatrical') ? html`<small class="mq-copy-context">${[...new Set([f.edition, f.isDefault && severalEditions ? 'Default' : '', desktop || uniqueLibraries ? f.library : '', desktop ? fileSource(f) : '', desktop && !showProfile ? f.scoringProfile || f.profile : '', f.group].filter(Boolean))].join(' · ')}</small>` : ''}`,
             f => f.fileName, { m: 'main', always: true }),
           column('picture', 'Video', f => twoLines(qualityName(f), video(f)), f => f.resolution || 0, { cls: 'mq-copy-video' }),
           column('audio', 'Audio', f => twoLines(audio(f), soundLanguages(f)), f => audio(f), { cls: 'mq-copy-audio' }),
@@ -1091,7 +1112,7 @@
         <td class="c-check"><input type="checkbox" class="mq-check" data-ep aria-label="Select episode ${e.number}"${raw(on ? ' checked' : '')}></td>
         <td class="m-main"><span class="mq-ep"><span><b><button type="button" data-episode-open><span class="mq-episode-number">${fmt.ep(s.number, e.number)}</span> ${e.title || `Episode ${e.number}`}</button></b>
           <small>${[fmt.date(e.airDate, true), e.runtime ? `${e.runtime} min` : ''].filter(Boolean).join(' · ')}</small>
-          ${e.file?.fileName ? html`<small class="mono mq-ep-file" title="${e.file.fileName}">${filenameText(e.file.fileName)}</small>` : ''}${e.file ? subtitleLine(e.file) : ''}</span></span></td>
+          ${e.file?.fileName ? html`<small class="mono mq-ep-file" title="${e.file.fileName}">${filenameText(e.file.fileName)}</small>` : ''}${e.file && matchMedia('(min-width: 901px)').matches ? html`<small class="mq-copy-context">${[...new Set([e.file.library, fileSource(e.file), e.file.scoringProfile || e.file.profile].filter(Boolean))].join(' · ')}</small>` : ''}${e.file ? subtitleLine(e.file) : ''}</span></span></td>
         <td class="m-side">${me ? monCell(s, me, { season: s.number, episode: e.number }, `${fmt.ep(s.number, e.number)} monitored`) : st ? MQ.stateDot(st) : ''}${procMark(t, s.number, e.number)}</td>
         <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
         <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>

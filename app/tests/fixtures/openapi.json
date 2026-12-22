@@ -24454,6 +24454,9 @@
               "null"
             ]
           },
+          "library": {
+            "type": "string"
+          },
           "manager": {
             "type": [
               "string",
@@ -47495,6 +47498,13 @@
             "items": {
               "type": "string"
             }
+          },
+          "management": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Explicit management choice independent of the ability to search this library."
           },
           "manager": {
             "type": [

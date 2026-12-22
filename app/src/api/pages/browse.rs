@@ -1,6 +1,7 @@
 //! Paged movie reads over the persistent, incrementally maintained title projection.
 
 mod cache;
+mod scope;
 pub(super) mod shows;
 use super::{labels, library::MOVIE_COLUMNS};
 use crate::api::state::AppState;
@@ -16,13 +17,15 @@ use utoipa::{IntoParams, ToSchema};
 
 const PAGE_SIZE: i64 = 24;
 const SELECTION_ID: &str = "'local-movie-' || b.title_id::text";
-const VIEWS: [&str; 7] = [
+const VIEWS: [&str; 9] = [
     "all",
     "missing",
     "below",
     "editions",
     "recent",
     "unreleased",
+    "monitored",
+    "wanted",
     "unmonitored",
 ];
 const FACETS: [&str; 13] = [
@@ -325,6 +328,8 @@ struct Search {
     library: Option<String>,
     library_name: Option<String>,
     owner_defined: bool,
+    acquire: bool,
+    choices: Option<scope::Scope>,
     view: String,
     sort: String,
     descending: bool,
@@ -377,6 +382,8 @@ impl Search {
             library: q.library.filter(|s| !s.is_empty()),
             library_name: None,
             owner_defined: false,
+            acquire: false,
+            choices: None,
             sort: order(q.sort.as_deref().unwrap_or(if view == "recent" {
                 "added"
             } else {
@@ -390,6 +397,31 @@ impl Search {
             ids: q.select.is_some(),
             since: Utc::now() - TimeDelta::days(30),
         })
+    }
+
+    // Apply profile and availability before counting, sorting, selecting IDs
+    // or slicing a page. A missing movie has no local file facts.
+    fn from(&self, b: &mut Builder) {
+        let Some(c) = &self.choices else {
+            b.push(" FROM movie_browse_titles b ");
+            return;
+        };
+        b.push(" FROM (SELECT r.title_id,r.sort_title,r.sort_key,r.search_text,
+              CASE WHEN gap THEN (r.item - ARRAY['resolution','source','codec','hdr','audio','group','media','score','size'])
+                      || jsonb_build_object('files',0,'editions','[]'::jsonb,'state',
+                        CASE WHEN r.item->>'state' IN ('attention','importing','downloading','requested')
+                             THEN r.item->>'state' ELSE 'missing' END)
+                   ELSE r.item END || jsonb_build_object('profile',e.profile) AS item,
+              (CASE WHEN gap THEN r.facets - ARRAY['source','video','audio','depth','range','resolution','channels','edition','_terms']
+                    ELSE r.facets END - 'profile') ||
+                CASE WHEN nullif(e.profile,'') IS NULL THEN '{}'::jsonb
+                     ELSE jsonb_build_object('profile',jsonb_build_array(e.profile)) END AS facets
+             FROM movie_browse_titles r
+             LEFT JOIN (SELECT title_id, max(profile) AS profile FROM title_engines WHERE engine=")
+            .push_bind(c.manager())
+            .push(" GROUP BY title_id HAVING count(*)=1) e ON e.title_id=r.title_id
+                CROSS JOIN LATERAL (SELECT r.title_id=ANY(").push_bind(c.missing.clone())
+            .push(") AND r.item->>'state'<>'unreleased' AS gap) evidence) b ");
     }
 
     fn scope(&self, b: &mut Builder) {
@@ -407,6 +439,8 @@ impl Search {
                           WHERE m.library_id=",
                     )
                     .push_bind(id.clone())
+                    .push(" AND ")
+                    .push_bind(self.acquire)
                     .push(")");
                 return;
             }
@@ -423,7 +457,7 @@ impl Search {
     fn base(&self, b: &mut Builder) {
         self.scope(b);
         b.push(" AND ");
-        view_predicate(b, &self.view, self.since);
+        view_predicate(b, &self.view, self.since, self.choices.as_ref());
         for (term, word) in &self.terms {
             if *word {
                 b.push(" AND b.search_text ~ ")
@@ -504,13 +538,45 @@ impl Search {
     }
 }
 
-fn view_predicate(b: &mut Builder, view: &str, since: DateTime<Utc>) {
+fn view_predicate(
+    b: &mut Builder,
+    view: &str,
+    since: DateTime<Utc>,
+    choices: Option<&scope::Scope>,
+) {
+    // A catalog shortlist. The title still checks the target scope and release rules.
+    if view == "wanted" {
+        view_predicate(b, "monitored", since, choices);
+        b.push(" AND (");
+        view_predicate(b, "missing", since, choices);
+        b.push(" OR ");
+        view_predicate(b, "below", since, choices);
+        b.push(")");
+        return;
+    }
+    if let Some(c) = choices {
+        let ids = match view {
+            "monitored" => Some(&c.on),
+            "unmonitored" => Some(&c.off),
+            "below" => Some(&c.below),
+            "missing" => Some(&c.missing),
+            _ => None,
+        };
+        if let Some(ids) = ids {
+            b.push("b.title_id = ANY(").push_bind(ids.clone()).push(")");
+            if view == "missing" {
+                b.push(" AND b.item->>'state'<>'unreleased'");
+            }
+            return;
+        }
+    }
     match view {
         "missing" => b.push("(b.item->>'files')::bigint=0 AND b.item->>'state'<>'unreleased' AND COALESCE(jsonb_array_length(b.item->'nativeLibraries'),0)=0"),
         "below" => b.push("b.item->>'cutoffMet'='false'"),
         "editions" => b.push("(jsonb_array_length(b.item->'editions')>1 OR (b.item->>'files')::bigint>1)"),
         "recent" => b.push("(b.item->>'added')::timestamptz >= ").push_bind(since),
         "unreleased" => b.push("b.item->>'state'='unreleased'"),
+        "monitored" => b.push("b.item->>'monitored'='true'"),
         "unmonitored" => b.push("b.item->>'monitored'='false'"),
         _ => b.push("TRUE"),
     };
@@ -533,14 +599,20 @@ pub(super) async fn warm(state: &AppState) -> AppResult<()> {
                 view: Some(view.to_owned()),
                 ..BrowseQuery::default()
             },
+            true,
         )
         .await?;
     }
     Ok(())
 }
 
-pub(super) async fn answer(state: &AppState, query: BrowseQuery) -> AppResult<MovieBrowse> {
-    let q = Search::parse(query)?;
+pub(super) async fn answer(
+    state: &AppState,
+    query: BrowseQuery,
+    acquire: bool,
+) -> AppResult<MovieBrowse> {
+    let mut q = Search::parse(query)?;
+    q.acquire = acquire;
     if q.cached() {
         let (generation, ready): (i64, bool) = sqlx::query_as(STATE).fetch_one(&state.pool).await?;
         if !ready {
@@ -578,6 +650,13 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;
+        q.choices = scope::scope(&mut tx, id, "movie", q.acquire).await?;
+        if let Some(c) = &mut q.choices {
+            c.below = scope::below(state, &mut tx, Some(c), "movie")
+                .await?
+                .into_iter()
+                .collect();
+        }
         if !q.owner_defined {
             q.library_name =
                 sqlx::query_scalar("SELECT name FROM workspace_library_sources WHERE id=$1")
@@ -617,7 +696,7 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
     let at = q.since + TimeDelta::days(30);
     let scope = (q.library.clone(), q.library_name.clone());
     // Link edits and inventory removal become visible at commit, independently of the movie index generation.
-    let summary = if q.owner_defined {
+    let summary = if q.owner_defined || q.choices.is_some() {
         std::sync::Arc::new(library_summary(&mut tx, &q).await?)
     } else {
         match cache.libraries.get(generation, scope.clone(), at) {
@@ -641,7 +720,9 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
         result.total = if q.terms.is_empty() && q.filters.is_empty() {
             result.views[&q.view]
         } else {
-            let mut b = Builder::new("SELECT count(*) FROM movie_browse_titles b WHERE TRUE");
+            let mut b = Builder::new("SELECT count(*)");
+            q.from(&mut b);
+            b.push("WHERE TRUE");
             q.base(&mut b);
             q.chosen(&mut b, false);
             b.build_query_scalar().fetch_one(&mut *tx).await?
@@ -649,9 +730,9 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
         if result.total > 0 {
             let last = (result.total - 1) / q.size + 1;
             let offset = (q.page.min(last) - 1) * q.size;
-            let mut b = Builder::new(format!(
-                "SELECT b.item,{SELECTION_ID} FROM movie_browse_titles b WHERE TRUE"
-            ));
+            let mut b = Builder::new(format!("SELECT b.title_id,b.item,{SELECTION_ID}"));
+            q.from(&mut b);
+            b.push("WHERE TRUE");
             q.base(&mut b);
             q.chosen(&mut b, false);
             q.ordered(&mut b);
@@ -659,10 +740,18 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
                 .push_bind(q.size)
                 .push(" OFFSET ")
                 .push_bind(offset);
-            let page: Vec<(Value, String)> = b.build_query_as().fetch_all(&mut *tx).await?;
+            let page: Vec<(i64, Value, String)> = b.build_query_as().fetch_all(&mut *tx).await?;
             result.rows = page
                 .into_iter()
-                .map(|(mut item, selection_id)| {
+                .map(|(title_id, mut item, selection_id)| {
+                    if let Some(c) = &q.choices {
+                        item["monitored"] = json!(c.monitored(title_id));
+                        item["cutoffMet"] = if c.below.contains(&title_id) {
+                            json!(false)
+                        } else {
+                            Value::Null
+                        };
+                    }
                     MOVIE_COLUMNS
                         .iter()
                         .map(|&k| item.get_mut(k).map(Value::take).unwrap_or_default())
@@ -671,9 +760,9 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
                 })
                 .collect();
             if q.ids {
-                let mut b = Builder::new(format!(
-                    "SELECT {SELECTION_ID} FROM movie_browse_titles b WHERE TRUE"
-                ));
+                let mut b = Builder::new(format!("SELECT {SELECTION_ID}"));
+                q.from(&mut b);
+                b.push("WHERE TRUE");
                 q.base(&mut b);
                 q.chosen(&mut b, false);
                 q.ordered(&mut b);
@@ -703,7 +792,7 @@ async fn library_summary(db: &mut PgConnection, q: &Search) -> AppResult<Library
             b.push(",");
         }
         b.push(format!("'{view}',count(*) FILTER (WHERE "));
-        view_predicate(&mut b, view, q.since);
+        view_predicate(&mut b, view, q.since, q.choices.as_ref());
         b.push(")");
     }
     b.push("), array_remove(ARRAY[");
@@ -716,8 +805,10 @@ async fn library_summary(db: &mut PgConnection, q: &Search) -> AppResult<Library
         ));
     }
     b.push("], NULL), min((b.item->>'added')::timestamptz) FILTER (WHERE ");
-    view_predicate(&mut b, "recent", q.since);
-    b.push(") FROM movie_browse_titles b WHERE TRUE");
+    view_predicate(&mut b, "recent", q.since, None);
+    b.push(")");
+    q.from(&mut b);
+    b.push("WHERE TRUE");
     q.scope(&mut b);
     let (bytes, sqlx::types::Json(views), sources, oldest_recent): SummaryRow =
         b.build_query_as().fetch_one(db).await?;
@@ -740,8 +831,10 @@ async fn facet_counts(
     q: &Search,
     result: &mut MovieBrowse,
 ) -> AppResult<()> {
-    let mut b = Builder::new(
-        "SELECT f.key,v.value,count(*) FROM movie_browse_titles b
+    let mut b = Builder::new("SELECT f.key,v.value,count(*)");
+    q.from(&mut b);
+    b.push(
+        "
         CROSS JOIN LATERAL jsonb_each(b.facets) f(key,entries)
         CROSS JOIN LATERAL jsonb_array_elements_text(f.entries) v(value)
         WHERE f.key = ANY(",

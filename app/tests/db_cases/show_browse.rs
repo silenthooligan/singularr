@@ -51,7 +51,9 @@ async fn show_pages_are_bounded_and_selection_follows_the_actual_membership() {
         return;
     };
     let pool = &db.pool;
-    let app = routes::router(state_on(pool, Journal::new(), &[], Recorded::new()));
+    let state = state_on(pool, Journal::new(), &[], Recorded::new());
+    let stamp = format!("{}:fixture", &state.policy.current().hash[..16]);
+    let app = routes::router(state);
     let query = |args: &str| format!("{BROWSE}?{args}");
     let empty = get_ok(&app, BROWSE).await;
     assert_eq!(empty["total"], 0);
@@ -77,6 +79,12 @@ async fn show_pages_are_bounded_and_selection_follows_the_actual_membership() {
     assert_eq!(first["have"], 22);
     assert_eq!(first["views"]["recent"], 1);
     assert_eq!(first["views"]["unmonitored"], 1);
+    assert_eq!(first["views"]["monitored"], 2);
+    assert_eq!(first["views"]["wanted"], 1);
+    let wanted = get_ok(&app, &query("view=wanted")).await;
+    assert_eq!(table_rows(&wanted)[0]["title"], "The Signal");
+    let watching = get_ok(&app, &query("view=monitored")).await;
+    assert_eq!(watching["total"], 2);
     assert_eq!(first["views"]["missing"], 1);
     assert_eq!(first["views"]["soon"], 1);
     assert_eq!(first["views"]["continuing"], 2);
@@ -191,6 +199,54 @@ async fn show_pages_are_bounded_and_selection_follows_the_actual_membership() {
     );
     let max = get_ok(&app, &query("size=250")).await;
     assert_eq!(max["total"], 10000);
+    // No missing episodes on this show. Its assessed multi-episode file is
+    // below cutoff in one manager only. A stale assessment proves nothing.
+    sqlx::raw_sql("UPDATE libraries SET managed_by='series' WHERE id='east';
+        INSERT INTO engine_state(engine,kind) VALUES ('other','sonarr');
+        INSERT INTO libraries(id,name,kind,integration) VALUES ('second','Other','show','other');
+        INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,monitored,episode_count,file_count,profile)
+          SELECT 'other',id,id,'second',true,10,0,'Elsewhere' FROM titles WHERE ext_key IN ('b','c');
+        UPDATE title_engines SET profile='Local' WHERE engine='series';
+        UPDATE title_engines SET profile='Alternate' WHERE engine='series' AND title_id IN (SELECT id FROM titles WHERE ext_key='c');
+        UPDATE libraries SET managed_by='series' WHERE id='west';").execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,lane,season_number,episode_numbers,
+            relative_path,release_name,name_source,parsed,held,mq_score,assessed_with)
+         SELECT id,'managed','series',id,741,'shows-hd',1,ARRAY[1,2],'test.mkv','test','fixture','{}','{}',-100000,$1
+         FROM titles WHERE ext_key='c'").bind(stamp).execute(pool).await.unwrap();
+    let below = get_ok(&app, &query("library=east&view=below")).await;
+    assert_eq!(below["total"], 1);
+    let title = &table_rows(&below)[0];
+    assert_eq!(title["cutoffMet"], false);
+    assert_eq!(title["title"], "Signal 10");
+    assert_eq!(
+        get_ok(&app, &query("library=east&view=below&select=ids")).await["ids"],
+        json!([title["selectionId"]])
+    );
+    let other = get_ok(&app, &query("library=west&view=unmonitored")).await;
+    assert_eq!(other["total"], 1);
+    assert_eq!(other["views"]["wanted"], 0);
+    assert_eq!(table_rows(&other)[0]["monitored"], false);
+    assert_eq!(other["facets"]["profile"], json!({"Local":1}));
+    let filtered = get_ok(
+        &app,
+        &query("library=west&filters=%7B%22profile%22%3A%5B%22Local%22%5D%7D&select=ids"),
+    )
+    .await;
+    assert_eq!(
+        filtered["ids"],
+        json!([table_rows(&other)[0]["selectionId"]])
+    );
+    let sorted = get_ok(
+        &app,
+        &query("library=east&sort=episodes&dir=desc&select=ids"),
+    )
+    .await;
+    assert_eq!(sorted["ids"][0], title["selectionId"]);
+    sqlx::query("UPDATE copies SET assessed_with='stale:fixture'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(get_ok(&app, &query("view=below")).await["total"], 0);
     assert_eq!(table_rows(&max).len(), 250);
     db.drop_db().await;
 }

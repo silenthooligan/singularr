@@ -22,6 +22,7 @@ fn sparse() -> Workspace {
             role: "owner".into(),
         },
         libraries: vec![WorkspaceLibrary {
+            management: None,
             native_search_revision: None,
             owner_defined: false,
             sidebar_hidden: false,
@@ -79,6 +80,7 @@ fn full() -> Workspace {
         name: "Processing".into(),
     }];
     w.libraries[0] = WorkspaceLibrary {
+        management: Some("native".into()),
         native_search_revision: Some(3),
         owner_defined: true,
         sidebar_hidden: true,

@@ -142,7 +142,7 @@ async fn browse_movies(
     ApiQuery(query): ApiQuery<browse::BrowseQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     // Only decorate the returned page. The cached base page is shared.
-    let mut page = browse::answer(&state, query).await?;
+    let mut page = browse::answer(&state, query, caller.allows(Need::read(Area::Acquire))).await?;
     super::metadata::title_art::posters(
         &state,
         &caller,
@@ -163,7 +163,8 @@ async fn browse_shows(
     Extension(caller): Extension<Caller>,
     ApiQuery(query): ApiQuery<browse::BrowseQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    let mut page = browse::shows::answer(&state, query).await?;
+    let mut page =
+        browse::shows::answer(&state, query, caller.allows(Need::read(Area::Acquire))).await?;
     super::metadata::title_art::posters(
         &state,
         &caller,
@@ -176,7 +177,7 @@ async fn browse_shows(
 }
 
 /// Resolve section membership and Native choices on every scoped request, including ID reads.
-async fn show_scope(state: &AppState, id: &str) -> Result<Vec<i64>, AppError> {
+async fn show_scope(state: &AppState, id: &str, acquire: bool) -> Result<Vec<i64>, AppError> {
     Ok(sqlx::query_scalar(
         "SELECT title_id FROM defined_plex_titles WHERE id=$1
             UNION SELECT t.title_id FROM title_server t JOIN linkable_plex_sections s
@@ -186,9 +187,10 @@ async fn show_scope(state: &AppState, id: &str) -> Result<Vec<i64>, AppError> {
               JOIN titles t ON t.kind=m.kind AND t.tmdb_id=m.tmdb_id
               JOIN defined_libraries d ON d.id=m.library_id AND NOT d.archived
                AND d.definition->'choices'->>'mode'='native'
-            WHERE m.library_id=$1 AND m.kind='show'",
+            WHERE $2 AND m.library_id=$1 AND m.kind='show'",
     )
     .bind(id)
+    .bind(acquire)
     .fetch_all(&state.pool)
     .await?)
 }
@@ -206,6 +208,7 @@ struct ShowLibraryQuery {
     responses((status = 200, body = LibraryTable), (status = 304, description = "The tag sent is current"), (status = 401, body = ProblemDoc)))]
 async fn library_shows(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiQuery(query): ApiQuery<ShowLibraryQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
@@ -213,7 +216,7 @@ async fn library_shows(
         // A scoped read never reuses the global show-table cache or falls back to a display name.
         // What the library's section holds, and the shows an active Native library has a
         // choice for (`native_monitoring`), held or not.
-        let ids = show_scope(&state, &id).await?;
+        let ids = show_scope(&state, &id, caller.allows(Need::read(Area::Acquire))).await?;
         let table = library::table(
             &state.pool,
             TitleKind::Show,

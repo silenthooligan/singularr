@@ -169,8 +169,9 @@
       ? (c.stateValue ? c.stateValue(r) : val(c, r)) : null;
     const mainKey = (cols.find(c => c.m === 'main') || cols[0]).key;
     const phone = c => (c.key === mainKey ? 'm-main' : c.m === 'hide' ? '' : c.m ? 'm-' + c.m : ['stage', 'state', 'status', 'event'].includes(c.key) ? 'm-side' : c.type === 'progress' ? 'm-sub' : '');
-    const store = k => { try { return JSON.parse(localStorage.getItem(`mq:table:${cfg.id || location.pathname}:${k}`)); } catch { return null; } };
-    const keep = (k, v) => { try { localStorage.setItem(`mq:table:${cfg.id || location.pathname}:${k}`, JSON.stringify(v)); } catch { /* private mode */ } };
+    const preference = cfg.libraryView && cfg.libraryView !== '*' ? location.pathname + '?library=' + encodeURIComponent(cfg.libraryView) : cfg.id || location.pathname;
+    const store = k => { try { return JSON.parse(localStorage.getItem(`mq:table:${preference}:${k}`)); } catch { return null; } };
+    const keep = (k, v) => { try { localStorage.setItem(`mq:table:${preference}:${k}`, JSON.stringify(v)); } catch { /* private mode */ } };
     let rows = cfg.rows || [];
     let hidden = new Set(store('hidden') || cols.filter(c => c.optional).map(c => c.key));
     /* Row height: this table's own choice, else the person's preference (Settings, Appearance), else comfortable. */
@@ -199,6 +200,25 @@
     let result, metadata, readError, indexing = false;
     const available = field => !field.ratingSource || !remote || !metadata || metadata.sources.includes(field.ratingSource);
     let cursor = -1;
+    // Only the history entry that opened the title knows the row. Catalog ids
+    // distinguish copies whose links share an external title id.
+    let returning = cfg.libraryView && remote ? history.state?.libraryRow : null;
+    function rememberRow(row) {
+      if (!cfg.libraryView || !remote || !row?.dataset.id) return;
+      history.replaceState({ ...history.state, libraryRow: row.dataset.id }, '');
+    }
+    function returnToRow() {
+      if (!returning || !el.isConnected) return;
+      const row = $('[data-id="' + CSS.escape(returning) + '"]', inGrid() ? $('[data-grid]', el) : table);
+      if (!row) return;
+      returning = null;
+      history.replaceState({ ...history.state, libraryRow: null }, '');
+      const target = inGrid() ? $('.mq-card', row) : row;
+      if (target && (document.activeElement === document.body || document.activeElement === el)) {
+        cursor = indexOf(target);
+        target.focus({ preventScroll: true });
+      }
+    }
     let shown = [];
     /* Virtual scrolling's state: the window drawn ({grid, item, span, a, b}), the posters' measured lines, the items
        made by this draw (an item of an earlier draw is never kept), each row's measured height by its id (for one
@@ -275,7 +295,7 @@
       /* A list read in blocks starts again at its top: the first block is what a new query reads. A kept place is
          dropped with it. The first query's first read is the block of the kept place. */
       if (blocks && queryKey != null && el.getBoundingClientRect().top < 0) scrollTo({ top: 0 });
-      if (queryKey != null && keepPlace) { restoring = null; dropPlace(); }
+      if (queryKey != null && keepPlace) { restoring = null; returning = null; dropPlace(); }
       const firstBlock = blocks && restoring ? Math.floor(restoring.i / BLOCK) : 0;
       queryKey = query;
       criteriaKey = criteria;
@@ -603,6 +623,7 @@
       if (back) restoring = null;
       if (win) paint(true, back && shown.length ? Math.min(back.i, shown.length - 1) : undefined); else measured = null;
       if (back) goTo(back);
+      if (returning && result) requestAnimationFrame(returnToRow);
       if (keepPlace) placeSoon();
       cursor = Math.min(cursor, shown.length - 1);
       if (focusAttr && !focus.isConnected) {
@@ -666,6 +687,7 @@
       const at = cursor >= from && cursor < to ? itemAt(cursor) : null;
       if (at && !at.style.outline) markItem(at);
       if (refocus >= 0) itemAt(refocus)?.focus({ preventScroll: true });
+      if (returning) requestAnimationFrame(returnToRow);
     }
     /** The space the items not drawn stand for, above and below. A table's spacer rows stay while its window is
         drawn again (fill keeps them), so the list never stands shorter than it is and the browser never moves the
@@ -852,6 +874,11 @@
       };
       addEventListener('scroll', onPlace, { passive: true });
       addEventListener('click', onPlace, true);
+      if (cfg.libraryView && remote) el.addEventListener('click', e => {
+        if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.target.closest('a.mq-card, a.mq-cell-name')) {
+          rememberRow(e.target.closest('[data-id]'));
+        }
+      }, true);
       addEventListener('pagehide', onPlace);
     }
     if (virtual) {
@@ -938,7 +965,7 @@
     el.addEventListener('keydown', e => { if (e.key === 'Escape' && panelOpen && e.target.closest('.mq-filterpanel')) { e.stopPropagation(); panelOpen = false; draw(); $('[data-filters]', el)?.focus(); } });
     function open(tr) {
       const r = shown[tr.dataset.i]; if (!r) return;
-      if (tr.dataset.href) { if (placeTimer) savePlace(); location.href = tr.dataset.href; return; }
+      if (tr.dataset.href) { if (placeTimer) savePlace(); rememberRow(tr); location.href = tr.dataset.href; return; }
       if (cfg.onRow) { $$('tr[data-open]', table).forEach(x => x.removeAttribute('data-open')); tr.dataset.open = '1'; cfg.onRow(r, tr); }
     }
     function columnMenu(btn, focusKey) {

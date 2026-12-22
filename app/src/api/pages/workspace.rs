@@ -61,6 +61,7 @@ pub fn sections(
                 .as_deref()
                 .and_then(|m| totals.iter().find(|t| t.library_id == m));
             let mut lib = WorkspaceLibrary {
+                management: None,
                 native_search_revision: None,
                 owner_defined: false,
                 id: l.id.clone(),
@@ -303,7 +304,19 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
         },
         libraries: {
             let mut items = sections(&libraries, &totals, music);
+            let management = |mode| {
+                use crate::catalog::configuration::Mode;
+                match mode {
+                    Mode::Discovery => None,
+                    Mode::Connected => Some("connected".into()),
+                    Mode::Catalog => Some("catalog".into()),
+                    Mode::Native => Some("native".into()),
+                }
+            };
             for item in &mut items {
+                item.management = configurations
+                    .get(&item.id)
+                    .and_then(|s| management(s.mode));
                 item.sidebar_hidden = configurations.get(&item.id).is_some_and(|s| !s.visible);
             }
             let albums = music_store::library_totals(pool).await?;
@@ -315,6 +328,7 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
                 let d = record.definition;
                 let c = d.choices;
                 let mut item = WorkspaceLibrary {
+                    management: management(c.mode),
                     native_search_revision: (c.mode == crate::catalog::configuration::Mode::Native)
                         .then_some(record.revision),
                     owner_defined: true,

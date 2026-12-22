@@ -1142,7 +1142,8 @@
     const c = ws.counts || {};
     const sub = (label, hash) => ({ label, hash: hash || {} });
     const libraries = (ws.libraries || []).filter(l => !l.sidebarHidden);
-    const mediaViews = [sub('Wanted', { view: 'missing' }), sub('Cutoff unmet', { view: 'below' })];
+    const mediaViews = [sub('Monitored', { view: 'monitored' }), sub('Missing', { view: 'missing' }),
+      sub('Wanted', { view: 'wanted' }), sub('Cutoff unmet', { view: 'below' })];
     const kinds = [sub('Movies', { kind: 'movie' }), sub('Shows', { kind: 'show' })];
     const views = kind => {
       if (!desktop) return [];

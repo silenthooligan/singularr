@@ -15,7 +15,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use utoipa::ToSchema;
 
-const VIEWS: [&str; 8] = [
+const VIEWS: [&str; 10] = [
     "all",
     "missing",
     "below",
@@ -23,6 +23,8 @@ const VIEWS: [&str; 8] = [
     "recent",
     "continuing",
     "ended",
+    "monitored",
+    "wanted",
     "unmonitored",
 ];
 const FACETS: [&str; 12] = [
@@ -90,8 +92,7 @@ struct Show {
     search: String,
     facets: BTreeMap<String, Vec<String>>,
     state: String,
-    monitored: bool,
-    below: bool,
+    monitored: Option<bool>,
     seasons: i64,
     episodes: i64,
     have: i64,
@@ -160,8 +161,7 @@ impl Show {
                 value => value,
             }
             .to_owned(),
-            monitored: item["monitored"] != false,
-            below: item["cutoffMet"] == false,
+            monitored: item["monitored"].as_bool(),
             seasons: item["seasons"].as_i64().unwrap_or_default(),
             episodes: item["episodes"].as_i64().unwrap_or_default(),
             have: item["have"].as_i64().unwrap_or_default(),
@@ -181,10 +181,17 @@ impl Show {
         self.first(key)?.parse().ok()
     }
 
-    fn in_view(&self, view: &str, now: DateTime<Utc>) -> bool {
+    fn in_view(
+        &self,
+        view: &str,
+        now: DateTime<Utc>,
+        monitored: Option<bool>,
+        missing: bool,
+        below: bool,
+    ) -> bool {
         match view {
-            "missing" => self.episodes > 0 && self.have < self.episodes,
-            "below" => self.below,
+            "missing" => missing,
+            "below" => below,
             "soon" => self
                 .airing
                 .is_some_and(|day| (0..=14).contains(&(day - now.date_naive()).num_days())),
@@ -192,7 +199,9 @@ impl Show {
                 .added
                 .is_some_and(|date| date >= now - TimeDelta::days(30)),
             "continuing" | "ended" => self.first("status") == Some(view),
-            "unmonitored" => !self.monitored,
+            "wanted" => monitored == Some(true) && (below || missing),
+            "monitored" => monitored == Some(true),
+            "unmonitored" => monitored == Some(false),
             _ => true,
         }
     }
@@ -209,7 +218,21 @@ impl Show {
         }
     }
 
-    fn compare(&self, other: &Self, key: &str, desc: bool) -> Ordering {
+    fn counts(&self, choices: Option<&super::scope::Scope>) -> (i64, i64) {
+        choices.map_or((self.have, self.episodes), |c| {
+            c.counts.get(&self.id).map_or((0, 0), |(have, total)| {
+                (i64::from(*have), i64::from(total.unwrap_or_default()))
+            })
+        })
+    }
+
+    fn compare(
+        &self,
+        other: &Self,
+        key: &str,
+        desc: bool,
+        choices: Option<&super::scope::Scope>,
+    ) -> Ordering {
         fn cmp<T: PartialOrd>(a: Option<T>, b: Option<T>, desc: bool) -> Ordering {
             match (a, b) {
                 (Some(x), Some(y)) => {
@@ -220,8 +243,9 @@ impl Show {
             }
         }
         let progress = |s: &Self| {
-            if s.episodes > 0 {
-                10_000_000. * s.have as f64 / s.episodes as f64 + s.episodes as f64
+            let (have, episodes) = s.counts(choices);
+            if episodes > 0 {
+                10_000_000. * have as f64 / episodes as f64 + episodes as f64
             } else {
                 0.
             }
@@ -242,7 +266,22 @@ impl Show {
             "size" => cmp(self.size, other.size, desc),
             "added" => cmp(self.added, other.added, desc),
             "nextAir" => cmp(self.airing, other.airing, desc),
-            "state" => text(&self.state, &other.state),
+            "state" => text(
+                choices
+                    .and_then(|c| c.show_state(self.id, &self.state))
+                    .unwrap_or(&self.state),
+                choices
+                    .and_then(|c| c.show_state(other.id, &other.state))
+                    .unwrap_or(&other.state),
+            ),
+            "profile" if choices.is_some() => text(
+                choices
+                    .and_then(|c| c.profiles.get(&self.id))
+                    .map_or("", String::as_str),
+                choices
+                    .and_then(|c| c.profiles.get(&other.id))
+                    .map_or("", String::as_str),
+            ),
             "video" => text(&self.video, &other.video),
             "audio" => text(&self.audio, &other.audio),
             "library" => text(&self.library, &other.library),
@@ -283,7 +322,7 @@ async fn build(state: &AppState, inventory: &[(i64, i64)]) -> AppResult<Index> {
         }
     }
     // Most reads are title ascending, including every subsequent block in the default view.
-    rows.sort_unstable_by(|a, b| a.compare(b, "title", false));
+    rows.sort_unstable_by(|a, b| a.compare(b, "title", false, None));
     Ok(Index {
         inventory: inventory.to_vec(),
         rows,
@@ -297,6 +336,7 @@ fn selection(id: i64) -> String {
 pub(in crate::api::pages) async fn answer(
     state: &AppState,
     q: BrowseQuery,
+    acquire: bool,
 ) -> AppResult<ShowBrowse> {
     let view = q.view.as_deref().unwrap_or("all");
     let sort = q.sort.as_deref().unwrap_or(match view {
@@ -332,7 +372,7 @@ pub(in crate::api::pages) async fn answer(
     let mut result = ShowBrowse {
         columns: library::SHOW_COLUMNS
             .into_iter()
-            .chain(["selectionId"])
+            .chain(["cutoffMet", "selectionId"])
             .map(str::to_owned)
             .collect(),
         views: VIEWS.iter().map(|&v| (v.to_owned(), 0)).collect(),
@@ -342,7 +382,7 @@ pub(in crate::api::pages) async fn answer(
         ..Default::default()
     };
     let scope: Option<HashSet<i64>> = if let Some(library) = &q.library {
-        let mut ids = show_scope(state, library).await?;
+        let mut ids = show_scope(state, library, acquire).await?;
         ids.extend(store::discovered_shows(&state.pool, library).await?);
         if ids.is_empty() {
             return Ok(result);
@@ -350,6 +390,27 @@ pub(in crate::api::pages) async fn answer(
         Some(ids.into_iter().collect())
     } else {
         None
+    };
+    let (choices, below, gaps) = {
+        let mut db = state.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *db)
+            .await?;
+        let mut choices = if let Some(id) = &q.library {
+            super::scope::scope(&mut db, id, "show", acquire).await?
+        } else {
+            None
+        };
+        let below = super::scope::below(state, &mut db, choices.as_ref(), "show").await?;
+        let gaps = if let (Some(id), Some(c)) = (&q.library, &mut choices)
+            && c.source.as_ref().is_some_and(|s| s.native)
+        {
+            Some(super::scope::native_episodes(state, &mut db, id, c).await?)
+        } else {
+            None
+        };
+        db.commit().await?;
+        (choices, below, gaps)
     };
     let inventory = store::show_inventory(&state.pool).await?;
     let index = state
@@ -389,15 +450,21 @@ pub(in crate::api::pages) async fn answer(
         result.library_bytes = result
             .library_bytes
             .saturating_add(s.size.unwrap_or_default());
-        result.episodes += s.episodes;
-        result.have += s.have;
+        let (have, episodes) = s.counts(choices.as_ref());
+        result.episodes += episodes;
+        result.have += have;
+        let monitored = choices.as_ref().map_or(s.monitored, |c| c.monitored(s.id));
+        let gap = gaps
+            .as_ref()
+            .map_or(episodes > have, |ids| ids.contains(&s.id));
+        let low = below.contains(&s.id);
         for (name, count) in &mut result.views {
-            *count += usize::from(s.in_view(name, now));
+            *count += usize::from(s.in_view(name, now, monitored, gap, low));
         }
         for (i, (_, key, _)) in RATINGS.iter().enumerate() {
             sources[i] |= s.facets.contains_key(*key);
         }
-        if !s.in_view(view, now)
+        if !s.in_view(view, now, monitored, gap, low)
             || !terms.iter().all(|(term, word)| {
                 s.search
                     .match_indices(term)
@@ -410,14 +477,36 @@ pub(in crate::api::pages) async fn answer(
         // missing two filters contributes to neither counts nor results.
         let mut unmet = filters
             .iter()
-            .filter(|(key, f)| !s.matches(key, f))
+            .filter(|(key, f)| {
+                if key.as_str() == "profile"
+                    && let (Some(c), Filter::Values(wanted)) = (&choices, f)
+                {
+                    !c.profiles.get(&s.id).is_some_and(|p| wanted.contains(p))
+                } else {
+                    !s.matches(key, f)
+                }
+            })
             .map(|(key, _)| key);
         let missing = unmet.next();
         if unmet.next().is_some() {
             continue;
         }
         if facets {
+            if let Some(c) = &choices
+                && missing.is_none_or(|m| m == "profile")
+                && let Some(value) = c.profiles.get(&s.id)
+            {
+                *result
+                    .facets
+                    .entry("profile".into())
+                    .or_default()
+                    .entry(value.clone())
+                    .or_default() += 1;
+            }
             for (key, values) in &s.facets {
+                if key == "profile" && choices.is_some() {
+                    continue;
+                }
                 if !FACETS.contains(&key.as_str()) || missing.is_some_and(|m| m != key) {
                     continue;
                 }
@@ -438,7 +527,7 @@ pub(in crate::api::pages) async fn answer(
         .map(|((source, _, _), _)| (*source).to_owned())
         .collect();
     if sort != "title" || dir == "desc" {
-        matches.sort_unstable_by(|a, b| a.compare(b, sort, dir == "desc"));
+        matches.sort_unstable_by(|a, b| a.compare(b, sort, dir == "desc", choices.as_ref()));
     }
     result.total = matches.len();
     if q.select.is_some() {
@@ -466,6 +555,31 @@ pub(in crate::api::pages) async fn answer(
     let mut rows: HashMap<_, _> = cells.into_iter().map(|(id, _, row)| (id, row)).collect();
     for id in ids {
         if let Some(mut row) = rows.remove(&id) {
+            if let Some(c) = &choices {
+                for (i, key) in library::SHOW_COLUMNS.iter().enumerate() {
+                    match *key {
+                        "state" => {
+                            if let Some(value) =
+                                c.show_state(id, row[i].as_str().unwrap_or_default())
+                            {
+                                row[i] = Value::String(value.to_owned());
+                            }
+                        }
+                        "monitored" => row[i] = serde_json::json!(c.monitored(id)),
+                        "profile" => row[i] = serde_json::json!(c.profiles.get(&id)),
+                        "have" => row[i] = serde_json::json!(c.counts.get(&id).map(|v| v.0)),
+                        "episodes" => {
+                            row[i] = serde_json::json!(c.counts.get(&id).and_then(|v| v.1))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            row.push(if below.contains(&id) {
+                Value::Bool(false)
+            } else {
+                Value::Null
+            });
             row.push(Value::String(selection(id)));
             result.rows.push(row);
         } else {

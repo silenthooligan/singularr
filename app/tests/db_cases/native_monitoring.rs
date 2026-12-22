@@ -1266,6 +1266,74 @@ async fn movies_and_shows_read_the_native_choice() {
         .collect();
     ids.sort();
     assert_eq!(ids, vec!["movie-603", "movie-605", "movie-606"]);
+    // Watching the same movie and show in other destinations must not change
+    // this library's views, its selection or the monitoring shown in a row.
+    sqlx::query(
+        "INSERT INTO defined_libraries (id, creation_key, definition)
+         VALUES ('cinema', 'cinema', $1), ('drama', 'drama', $2)",
+    )
+    .bind(native("movie", "Cinema", "movies-hd", None))
+    .bind(native("show", "Drama", "shows-hd", None))
+    .execute(pool)
+    .await
+    .unwrap();
+    put_ok(
+        &fx,
+        "movie-605",
+        json!({"library": "cinema", "changes": [{"monitored": true}]}),
+    )
+    .await;
+    let watching = "/api/v1/library/movies/browse?library=cinema&view=monitored";
+    let scoped = get_ok(&fx.app, watching).await;
+    assert_eq!(scoped["total"], 1);
+    assert_eq!(table_rows(&scoped)[0]["monitored"], true);
+    let cinema = &table_rows(&scoped)[0];
+    assert_eq!(cinema["state"], "missing");
+    assert_eq!(cinema["files"], 0);
+    assert!(cinema["score"].is_null());
+    let (reader, _) = granted(&fx.st, "Library", vec![Grant::whole(Area::Library)]).await;
+    let restricted = |path: &'static str| {
+        let app = fx.app.clone();
+        let key = reader.clone();
+        async move {
+            let (status, _, body) =
+                call(&app, "GET", path, &[("authorization", key.as_str())], None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let hidden =
+        restricted("/api/v1/library/movies/browse?library=cinema&view=monitored&select=ids").await;
+    assert_eq!(hidden["ids"], json!([]));
+    assert_eq!(hidden["views"]["monitored"], 0);
+    sqlx::query("INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,lane,
+                   relative_path,release_name,name_source,parsed,held,mq_score,assessed_with)
+         SELECT id,'s2','plex-a',id,740,'movies-hd','elsewhere.mkv','other','fixture','{}','{}',-100000,$1
+         FROM titles WHERE tmdb_id=603 AND kind='movie'")
+        .bind(format!("{}:fixture",&fx.st.policy.current().hash[..16])).execute(pool).await.unwrap();
+    let visible = restricted("/api/v1/library/movies/browse?library=films").await;
+    assert!(visible["libraryTotal"].as_i64().unwrap() > 0);
+    assert_eq!(visible["views"]["below"], 0);
+    assert!(
+        table_rows(&visible)
+            .iter()
+            .all(|r| r["cutoffMet"].is_null())
+    );
+    let masked =
+        restricted("/api/v1/library/movies/browse?library=films&view=below&select=ids").await;
+    assert_eq!(masked["ids"], json!([]));
+    assert!(
+        table_rows(&visible)
+            .iter()
+            .all(|r| r["monitored"].is_null())
+    );
+    unmonitored(fx.app.clone(), vec!["movie-605"]).await;
+    let scoped = get_ok(
+        &fx.app,
+        "/api/v1/library/movies/browse?library=films&view=unmonitored",
+    )
+    .await;
+    assert_eq!(table_rows(&scoped)[0]["monitored"], false);
     put_ok(&fx, "movie-605", on).await;
     unmonitored(fx.app.clone(), vec![]).await;
     worker.abort();
@@ -1283,7 +1351,36 @@ async fn movies_and_shows_read_the_native_choice() {
         }
     };
     assert_eq!(shows(pool).await, vec![(Some(1396), Some(false))]);
+    put_ok(
+        &fx,
+        "show-1396",
+        json!({"library": "drama", "changes": [{"season": 1, "episode": 1, "monitored": true}]}),
+    )
+    .await;
+    let watch = "/api/v1/library/shows/browse?library=drama&view=monitored&select=ids";
+    let picked = get_ok(&fx.app, watch).await;
+    assert_eq!(picked["ids"].as_array().unwrap().len(), 1);
+    let wanted = "/api/v1/library/shows/browse?library=drama&view=wanted";
+    let gap = get_ok(&fx.app, wanted).await;
+    assert_eq!(gap["views"]["missing"], 1);
+    assert_eq!(table_rows(&gap)[0]["state"], "missing");
+    let private =
+        restricted("/api/v1/library/shows/browse?library=drama&view=wanted&select=ids").await;
+    assert_eq!(private["ids"], json!([]));
+    assert_eq!(private["views"]["monitored"], 0);
+    assert_eq!(private["episodes"], 0);
+    assert_eq!(table_rows(&gap)[0]["episodes"], 1);
+    assert_eq!(table_rows(&gap)[0]["have"], 0);
+    assert_eq!(gap["total"], 1);
+    assert_eq!(
+        get_ok(&fx.app, &format!("{wanted}&select=ids")).await["ids"],
+        picked["ids"]
+    );
     let off = "/api/v1/library/shows/browse?library=series&view=unmonitored";
+    assert_eq!(
+        table_rows(&get_ok(&fx.app, off).await)[0]["monitored"],
+        false
+    );
     assert_eq!(get_ok(&fx.app, off).await["total"], 1);
     put_ok(
         &fx,
@@ -1311,6 +1408,21 @@ async fn movies_and_shows_read_the_native_choice() {
     assert_eq!(block["total"], 1);
     assert_eq!(table_rows(&block)[0]["id"], "show-1396");
     assert_eq!(table_rows(&block)[0]["monitored"], true);
+    let below = "/api/v1/library/shows/browse?library=series&view=below&select=ids";
+    sqlx::query("INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,lane,season_number,episode_numbers,
+                    relative_path,release_name,name_source,parsed,held,mq_score,assessed_with)
+         SELECT id,'s2','plex-a',id,741,'shows-hd',1,ARRAY[1,2],'test.mkv','test','fixture','{}','{}',-100000,$1
+         FROM titles WHERE tmdb_id=1396 AND kind='show'")
+        .bind(format!("{}:fixture",&fx.st.policy.current().hash[..16])).execute(pool).await.unwrap();
+    assert_eq!(get_ok(&fx.app, below).await["total"], 1);
+    assert_eq!(restricted(below).await["ids"], json!([]));
+    sqlx::query("INSERT INTO titles(ext_key,kind,title,sort_title,tmdb_id) VALUES('duplicate','show','Duplicate','duplicate',1396)")
+        .execute(pool).await.unwrap();
+    assert_eq!(get_ok(&fx.app, watch).await["ids"], json!([]));
+    let ambiguous = get_ok(&fx.app, below).await;
+    assert_eq!(ambiguous["views"]["below"], 0);
+    assert_eq!(ambiguous["ids"], json!([]));
+    assert_eq!(get_ok(&fx.app, wanted).await["total"], 0);
     fx.t.drop_db().await;
 }
 

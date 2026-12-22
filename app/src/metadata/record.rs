@@ -732,6 +732,8 @@ pub struct PlayPerson {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EpisodeFile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub library: String,
     /// The catalog copy id and manager to use when searching from this file.
     pub copy_id: Option<i64>,
     pub manager: Option<String>,

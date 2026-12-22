@@ -1266,6 +1266,7 @@ async fn season_record(
                     ep.state = "available".to_string();
                 }
                 ep.file = Some(EpisodeFile {
+                    library: file.library,
                     copy_id: file.copy_id,
                     manager: file.manager,
                     quality: file.quality,

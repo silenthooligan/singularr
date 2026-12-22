@@ -80,6 +80,9 @@ pub struct WorkspaceUser {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceLibrary {
+    /// Explicit management choice independent of the ability to search this library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management: Option<String>,
     /// Revision required to search this owner-defined Native library.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_search_revision: Option<i64>,

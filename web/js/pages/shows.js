@@ -51,7 +51,7 @@
 
       const ratings = MQ.table.ratings(rows, MQ.live ? Object.keys(MQ.ratingDisplay.sources) : undefined);
       const columns = [
-        { key: 'title', label: 'Title', always: true, m: 'main', width: '28%', value: r => r.title, sortValue: r => sortTitle(r.title), render: r => MQ.titleCell(r, genres(r), { plain: true, href: r.id ? MQ.link(r.id) : false }) },
+        { key: 'title', label: 'Title', always: true, m: 'main', width: '28%', value: r => r.title, sortValue: r => sortTitle(r.title), render: r => MQ.titleCell(r, genres(r), { plain: true, href: r.id ? MQ.libraryTitle(r.id, selectedLibrary) : false }) },
         { key: 'network', label: 'Network', cls: 'hide-md', render: r => (r.network ? filterLink('network', r.network) : '') },
         { key: 'status', label: 'Show status', m: 'hide', cls: 'hide-lg', value: r => fmt.cap(r.status), render: r => (r.status ? MQ.stateDot(r.status) : '') },
         { key: 'seasons', label: 'Seasons', type: 'num', tip: 'Seasons in the library', sortValue: r => r.seasons || 0, render: seasonsCell },
@@ -72,8 +72,11 @@
       /* A view earns its tab when the library has rows for it. */
       const views = [
         { id: 'all', label: 'All' },
+        ...(matchMedia('(min-width: 901px)').matches ? [{ id: 'monitored', label: 'Monitored', filter: r => r.monitored === true }] : []),
         { id: 'missing', label: 'Missing episodes', tone: 'warn', filter: r => r.episodes && (r.have || 0) < r.episodes },
-        { id: 'below', label: 'Can be upgraded', filter: r => r.cutoffMet === false },
+        ...(matchMedia('(min-width: 901px)').matches ? [{ id: 'wanted', label: 'Wanted', filter: r => r.monitored === true &&
+          (r.cutoffMet === false || (r.episodes > 0 && (r.have || 0) < r.episodes)) }] : []),
+        { id: 'below', label: matchMedia('(min-width: 901px)').matches ? 'Cutoff unmet' : 'Can be upgraded', filter: r => r.cutoffMet === false },
         { id: 'soon', label: 'Airing soon', filter: r => r.nextAir && day(r.nextAir) >= today && day(r.nextAir) <= soon, sort: { key: 'nextAir', dir: 'asc' } },
         { id: 'recent', label: 'Recently added', filter: r => r.added && r.added >= since, sort: { key: 'added', dir: 'desc' } },
         { id: 'continuing', label: 'Continuing', filter: r => r.status === 'continuing' },
@@ -104,11 +107,13 @@
         actions: html`<a class="mq-btn" href="${MQ.to('discover', null, { kind: 'show' })}">${icon('plus', 'mq-icon--sm')}Add show</a><button class="mq-btn mq-btn--icon" data-more aria-label="More actions" data-tip="More actions">${icon('more')}</button>`,
       })}<div id="lib"></div></div>`);
 
+      MQ.libraryContext(root, ws, 'show', libs, selectedLibrary);
       const host = $('#lib', root);
       /* Bulk actions need write access to the show manager: without onClick the table draws them as controls that cannot act. */
       const bulk = label => ({ label, needs: 'manager', kind: 'show' });
       MQ.table(host, {
         id: '', rows, columns, views, facets, noun: 'show', mode: 'grid', selectable: true, sort: { key: 'title', dir: 'asc' }, virtual: true, keepPlace: true,
+        libraryView: matchMedia('(min-width: 901px)').matches ? (selectedLibrary || '*') : null,
         remote,
         searchPlaceholder: 'Filter by title, network, genre, codec', terms: MQ.media.terms(words, rows.map(r => r.media)),
         search: r => `${r.title} ${r.year || ''} ${r.network || ''} ${(r.genres || []).join(' ')} ${MQ.media.text(r.media, words)}`,
@@ -117,10 +122,10 @@
           { ...bulk('Change quality profile'), icon: 'sliders' }, { ...bulk('Unmonitor'), icon: 'eyeoff' }, { ...bulk('Delete shows'), icon: 'trash', tone: 'bad' },
         ],
         rowId: r => r.selectionId || r.id,
-        rowHref: r => r.id ? MQ.link(r.id) : null,
+        rowHref: r => r.id ? MQ.libraryTitle(r.id, selectedLibrary) : null,
         grid: r => {
           const card = String(MQ.card({ ...r, kind: 'show' }, {
-            href: r.id ? MQ.link(r.id) : false,
+            href: r.id ? MQ.libraryTitle(r.id, selectedLibrary) : false,
             flag: r.state === 'available' ? '' : undefined, progress: r.episodes ? pct(r) : null,
             meta: MQ.join([r.year, r.episodes ? `${fmt.num(r.have || 0)} of ${fmt.num(r.episodes)} episodes` : r.episodes == null ? MQ.state(r.state).label : 'No episodes'], dot),
           }));
