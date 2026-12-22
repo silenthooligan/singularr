@@ -22,7 +22,6 @@ use crate::import::model::ImportRow;
 use crate::import::store as import_store;
 use crate::lifecycle::model::Download;
 use crate::lifecycle::store as downloads_store;
-use crate::requests::store as requests_store;
 use chrono::{DateTime, Utc};
 use singularr_core::EvalContext;
 use singularr_core::policy::evaluate;
@@ -327,6 +326,8 @@ async fn grab_rows(
                 manager_id: None,
                 client_id: g.client.clone(),
                 native_library_id: Some(g.library_id.clone()),
+                delivery_act: Some(g.act_id),
+                reported_at: g.settled_at,
                 id: format!("g-{}", g.act_id),
                 kind: g.kind.clone(),
                 title: grab_card(&cards, g),
@@ -441,28 +442,32 @@ async fn queue_rows(
             .cmp(&a.added_at)
             .then_with(|| a.hash.cmp(&b.hash))
     });
-    // The native grabs that name these downloads: the newest of each.
+    // A shared job must not acquire a second delivery or its actions.
     let pairs: Vec<(String, String)> = downloads
         .iter()
         .map(|d| (d.client.clone(), d.hash.clone()))
         .collect();
-    let mut grabbed: HashMap<(String, String), GrabRow> = HashMap::new();
+    let mut grabbed: HashMap<(String, String), Vec<GrabRow>> = HashMap::new();
     for g in grabs::of_downloads(pool, &pairs).await? {
         let key = (g.client.clone(), g.download_id.clone().unwrap_or_default());
-        grabbed.entry(key).or_insert(g);
+        grabbed.entry(key).or_default().push(g);
     }
-    // Match import's instance check. A torrent removed and added again has the same
-    // hash, but the new download cannot inherit the earlier grab's destination.
     let grab_of = |d: &Download| {
-        grabbed
-            .get(&(d.client.clone(), d.hash.clone()))
+        let mut candidates = grabbed
+            .get(&(d.client.clone(), d.hash.clone()))?
+            .iter()
             .filter(|g| {
                 g.protocol == d.protocol
                     && (g.protocol == "usenet" || g.download_added_at == d.added_at)
-            })
+            });
+        let first = candidates.next()?;
+        (candidates.next().is_none()
+            && d.owner.is_none()
+            && d.title_id.is_none_or(|id| first.title_id == Some(id)))
+        .then_some(first)
     };
     // Recorded failures stay in history after a download resumes.
-    let acts: Vec<i64> = grabbed.values().map(|g| g.act_id).collect();
+    let acts: Vec<i64> = grabbed.values().flatten().map(|g| g.act_id).collect();
     let failures: HashMap<i64, crate::acquire::failed::Failure> =
         crate::acquire::failed::of_acts(pool, &acts)
             .await?
@@ -481,7 +486,31 @@ async fn queue_rows(
         .iter()
         .map(|i| ((i.client.clone(), i.download_id.clone()), i))
         .collect();
-    let import_of = |d: &Download| imports.get(&(d.client.clone(), d.hash.clone())).copied();
+    let same_category = |d: &Download| {
+        grab_of(d).is_some_and(|g| {
+            g.category.as_deref().unwrap_or_default() == d.category.as_deref().unwrap_or_default()
+        })
+    };
+    let import_of = |d: &Download| {
+        let i = *imports.get(&(d.client.clone(), d.hash.clone()))?;
+        let g = grab_of(d)?;
+        (i.grab_act_id == Some(g.act_id)
+            && i.intent_id == g.intent_id
+            // A missing category cannot undo a recorded placement for the same job.
+            // Keep the stricter category check for the inspector and its actions.
+            && (same_category(d)
+                || (d.category.as_deref().unwrap_or_default().is_empty()
+                    && crate::acquire::failed::IMPORT_DONE.contains(&i.state.as_str())))
+            && i.library_id == g.library_id
+            && i.protocol == g.protocol
+            && i.tmdb_id == g.tmdb_id
+            && i.kind == g.kind
+            && i.season == g.season
+            && i.episodes == g.episodes
+            && i.edition == g.edition
+            && i.release == g.release)
+            .then_some(i)
+    };
     let title_ids: Vec<i64> = downloads
         .iter()
         .filter_map(|d| d.title_id.or_else(|| grab_of(d).and_then(|g| g.title_id)))
@@ -493,20 +522,26 @@ async fn queue_rows(
         .map(|d| d.hash.clone())
         .collect();
     let events = core_store::subject_events(pool, "download", &hashes, 20_000).await?;
+    let current: HashMap<_, _> = downloads.iter().map(|d| (d.hash.as_str(), d)).collect();
     let mut by_hash: HashMap<&str, Vec<&Event>> = HashMap::new();
     for e in &events {
+        let Some(d) = current.get(e.subject_id.as_str()) else {
+            continue;
+        };
+        if e.body
+            .get("client")
+            .and_then(|v| v.as_str())
+            .is_some_and(|c| c != d.client)
+            || d.added_at.is_some_and(|added| e.at < added)
+            || e.body
+                .get("import")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|id| import_of(d).is_none_or(|i| i.id != id))
+        {
+            continue;
+        }
         by_hash.entry(e.subject_id.as_str()).or_default().push(e);
     }
-    // The open request of each title, newest first.
-    let open: Vec<(String, i64, i64)> = if full {
-        let tmdb: Vec<i64> = title_ids
-            .iter()
-            .filter_map(|id| cards.row(*id).and_then(|r| r.tmdb_id))
-            .collect();
-        requests_store::open_requests(pool, &tmdb).await?
-    } else {
-        Vec::new()
-    };
     // A download a native grab names goes by the grab's release name: its client may name it
     // after the link its file came from.
     let release_of =
@@ -674,15 +709,7 @@ async fn queue_rows(
             }
             None => (None, Vec::new()),
         };
-        let request = d
-            .title_id
-            .and_then(|t| cards.row(t))
-            .and_then(|r| {
-                let tmdb = r.tmdb_id?;
-                open.iter().find(|(k, n, _)| *k == r.kind && *n == tmdb)
-            })
-            .map(|(_, _, id)| format!("r-{id}"))
-            .or_else(|| grab.and_then(|g| g.request_id).map(|id| format!("r-{id}")));
+        let request = grab.and_then(|g| g.request_id).map(|id| format!("r-{id}"));
         let mut steps = if full {
             timeline(evs, &client, d.owner.is_some(), d.usenet())
         } else {
@@ -696,6 +723,8 @@ async fn queue_rows(
             row: QueueRow {
                 manager_id: d.owner.clone(),
                 client_id: d.client.clone(),
+                delivery_act: grab.map(|g| g.act_id),
+                reported_at: Some(d.updated_at),
                 native_library_id: grab
                     .filter(|g| {
                         d.owner.is_none() && d.title_id.is_none_or(|id| g.title_id == Some(id))
@@ -753,7 +782,8 @@ async fn queue_rows(
                 trace,
                 timeline: steps,
                 request,
-                import: import_of(d)
+                import: import
+                    .filter(|_| same_category(d))
                     .and_then(|i| import_views.iter().find(|v| v.id == i.id))
                     .cloned(),
             },

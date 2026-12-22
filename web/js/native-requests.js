@@ -92,6 +92,8 @@
           <select class="mq-input" id="rq-native-edition" disabled aria-describedby="rq-edition-help"><option value="">Any edition</option></select>
           <small id="rq-edition-help" class="faint" role="status">Loading editions…</small>
         </div>` : edition ? html`<p class="rq-edition">Movie edition <strong data-native-edition>${edition}</strong></p>` : ''}
+        <div data-deliveries></div>
+        ${can.retry && MQ.delivery?.enabled() ? html`<p class="dl-recovery" id="request-retry-hint"><strong>Retry</strong> rechecks a failed import or starts a new search if none needs a retry. <strong>Search again</strong> looks for another release.</p>` : ''}
         <div class="rq-native-acts">
           ${can.approve ? html`<button type="button" class="mq-btn mq-btn--primary" data-native-act="approve">Approve</button>` : ''}
           ${can.search ? html`<button type="button" class="mq-btn" data-native-act="search">Search again</button>` : ''}
@@ -101,6 +103,10 @@
           <textarea id="rq-native-reason" class="mq-input" maxlength="500" rows="2"></textarea>
           <button type="button" class="mq-btn" data-native-act="decline" disabled>Decline</button></div>` : ''}
         <p role="status" aria-live="polite" data-native-note tabindex="-1">${message}</p></section>`);
+      if ($('#request-retry-hint', host)) {
+        for (const button of host.querySelectorAll('.rq-native-acts button')) button.setAttribute('aria-describedby', 'request-retry-hint');
+      }
+      MQ.delivery?.attach($('[data-deliveries]', host), {intent:id});
       showEditions();
       const text = $('#rq-native-reason', host);
       text?.addEventListener('input', () => { $('[data-native-act="decline"]', host).disabled = !text.value.trim(); });

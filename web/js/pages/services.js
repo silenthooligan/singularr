@@ -121,9 +121,15 @@
 
   MQ.serviceList = (slot, { path, roleHref, runCheck, mono, accessSummary, countLabel, onCheck, testing }) => {
     const layout = $('.st-role-layout', slot);
+    const backTab = MQ.hash.get('back');
+    const backDownloads = ['queue','history'].includes(backTab) ? MQ.to('activity', null, {
+      tab:backTab, kind:MQ.hash.get('media'), state:MQ.hash.get('filter'), q:MQ.hash.get('search'),
+      delivery:backTab === 'history' ? MQ.hash.get('attempt') : null,
+    }) : null;
     const pane = MQ.el(html`<div class="sv" hidden>
       <div class="sv-top" hidden>
         <nav class="sv-views" aria-label="Integration views">
+          ${backDownloads ? html`<a class="mq-link" href="${backDownloads}">Back to ${backTab === 'queue' ? 'queue' : 'download history'}</a>` : ''}
           <a class="sv-back" href="#tab=integrations">Services</a>
           <button type="button" data-filter="all">Services <b></b></button>
           <button type="button" data-filter="issues">Needs attention <b></b></button>
@@ -133,6 +139,7 @@
         </nav>
         <span class="sv-path">${icon('layers', 'mq-icon--sm')}Management path: ${pathName(path)}</span>
       </div>
+      <p class="mq-callout" data-missing-service role="status" hidden></p>
       <div class="sv-gaps"></div>
       <div class="sv-body">
         <div class="sv-list">
@@ -203,6 +210,11 @@
       return MQ.callout(result.message, '', result.tone);
     }
     function inspect(i, focusPanel = false) {
+      const missing = $('[data-missing-service]', pane);
+      const id = current();
+      missing.hidden = !id || all.some(service => service.id === id);
+      missing.textContent = missing.hidden ? '' : `Service ${id} is no longer listed. Check the connection in Integrations.`;
+      if (!missing.hidden) i = null;
       // The address identifies a pending Manage read, including a retry or a restored link.
       const pending = MQ.hash.get('open');
       if (pending && pending === current() && pending !== i?.id && !MQ.drawer.current) {

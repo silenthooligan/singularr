@@ -1614,7 +1614,26 @@ async fn activity_follows_the_import_after_a_failed_download_resumes() {
         assert_eq!(row["id"], format!("q-{}", HASH_1.to_lowercase()), "{queue}");
         assert_eq!(row["stage"], stage, "{row}");
         assert_eq!(row["attention"], Value::Null, "{row}");
+        // This listing omitted the original movies category. No recovery controls.
+        assert!(row["import"].is_null(), "{row}");
     }
+    let delivery = get_ok(&fx.app, "/api/v1/activity/deliveries").await;
+    assert_eq!(delivery["items"][0]["conflict"], true);
+    assert_eq!(delivery["items"][0]["importId"], import);
+    sqlx::query("UPDATE downloads SET category='other'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let queue = get_ok(&fx.app, "/api/v1/activity/queue").await;
+    assert!(queue["queue"][0]["import"].is_null());
+    assert_eq!(queue["queue"][0]["stage"], "failed");
+    sqlx::query("UPDATE downloads SET category='movies'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let queue = get_ok(&fx.app, "/api/v1/activity/queue").await;
+    assert_eq!(queue["queue"][0]["import"]["id"], import);
+    assert_eq!(queue["queue"][0]["stage"], "seeding");
     assert_eq!(failures(&fx, "movie-603").await, vec![failure]);
     fx.t.drop_db().await;
 }

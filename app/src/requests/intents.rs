@@ -505,13 +505,14 @@ pub async fn list(
     page: Option<u32>,
     per_page: Option<u32>,
 ) -> AppResult<Page<RequestIntent>> {
-    list_scoped(pool, state, None, page, per_page).await
+    list_scoped(pool, state, None, None, page, per_page).await
 }
 
 pub async fn list_scoped(
     pool: &PgPool,
     state: Option<&str>,
     scope: Option<&str>,
+    id: Option<i64>,
     page: Option<u32>,
     per_page: Option<u32>,
 ) -> AppResult<Page<RequestIntent>> {
@@ -529,7 +530,7 @@ pub async fn list_scoped(
         )));
     }
     let paging = Paging::new(page, per_page);
-    let (items, total) = store::list_intents(pool, state, scope, paging).await?;
+    let (items, total) = store::list_intents(pool, state, scope, id, paging).await?;
     Ok(Page::new(items, paging, total))
 }
 

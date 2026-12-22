@@ -336,6 +336,8 @@ pub struct RequestIntent {
 #[cfg_attr(feature = "ssr", derive(utoipa::IntoParams))]
 #[cfg_attr(feature = "ssr", into_params(parameter_in = Query))]
 pub struct IntentQuery {
+    /// One request by its stable intent id, within the selected scope.
+    pub id: Option<i64>,
     /// Limit the page and total to individual episodes with `scope=episode`, or to the requests
     /// fulfilled by Singularr Native with `scope=native`.
     pub scope: Option<String>,

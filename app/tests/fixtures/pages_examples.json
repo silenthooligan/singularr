@@ -642,7 +642,9 @@
      }
     ],
     "clientId": "qbittorrent",
-    "managerId": "radarr"
+    "managerId": "radarr",
+    "reportedAt": "2026-11-23T04:49:20Z",
+    "deliveryAct": 3
    },
    {
     "added": "2026-11-21T16:24:00Z",
@@ -719,7 +721,8 @@
      }
     ],
     "clientId": "qbittorrent",
-    "managerId": "sonarr"
+    "managerId": "sonarr",
+    "reportedAt": "2026-11-22T21:51:03Z"
    },
    {
     "added": "2026-11-22T15:28:00Z",
@@ -784,7 +787,8 @@
      }
     ],
     "clientId": "qbittorrent",
-    "managerId": "sonarr"
+    "managerId": "sonarr",
+    "reportedAt": "2026-11-22T15:28:20Z"
    },
    {
     "added": "2026-11-23T12:52:00Z",
@@ -876,7 +880,8 @@
      }
     },
     "clientId": "qbittorrent",
-    "managerId": "radarr"
+    "managerId": "radarr",
+    "reportedAt": "2026-11-23T17:48:49Z"
    }
   ],
   "history": [

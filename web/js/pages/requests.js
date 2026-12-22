@@ -601,7 +601,7 @@
       if (e.target.closest("[data-retry-window]")) { scheduleWindow(view, true); return; }
       const receipt = e.target.closest('[data-receipt]'); if (receipt) { e.preventDefault(); MQ.hash.set({ id: receipt.dataset.receipt }); return; }
       const native = e.target.closest('[data-episode-open]'); if (native) { e.preventDefault(); MQ.hash.set({ id: native.dataset.episodeOpen }); return; }
-      const fulfilled = e.target.closest('[data-native-open]'); if (fulfilled) { e.preventDefault(); openNative(fulfilled.dataset.nativeOpen); return; }
+      const fulfilled = e.target.closest('[data-native-open]'); if (fulfilled) { e.preventDefault(); MQ.hash.set({id:fulfilled.dataset.nativeOpen}); return; }
       const v = e.target.closest('[data-rqview]');
       if (v) { MQ.hash.set({ view: v.dataset.rqview === 'all' ? null : v.dataset.rqview, 'rq-movie.page': null, 'rq-show.page': null }); return; }
       const only = e.target.closest('[data-only]');
@@ -667,10 +667,15 @@
   function openNative(id) {
     const r = natives?.rows.get(id);
     if (!r || !MQ.nativeRequests.enabled()) return;
+    openId = id;
     MQ.nativeRequests.open(r, update => {
       natives.rows.set(id, update);
       rows = allRows(); drawRequests.pick?.(); updateTotals();
     }, () => {
+      if (openId === id) {
+        openId = null;
+        if (MQ.hash.get('id') === id) MQ.hash.set({id:null});
+      }
       MQ.table.unmark();
       if (document.activeElement === document.body) document.querySelector('[data-native-open="' + id + '"]')?.focus();
     });
@@ -683,6 +688,19 @@
     if (!id) { if (openId) MQ.drawer.current?.close(); return; }
     if (openId === id || MQ.hash.get('tab') === 'people') return;
     const r = rows.find(x => x.id === id);
+    if (/^native-[1-9]\d*$/.test(id) && natives) {
+      if (natives.rows.has(id)) { openNative(id); return; }
+      if (focusLoading === id) return;
+      focusLoading = id;
+      MQ.api('/requests/intents?scope=native&id=' + id.slice(7)).then(answer => {
+        if (focusLoading !== id || MQ.hash.get('id') !== id || openId === id) return;
+        const item = answer?.items?.length === 1 ? MQ.nativeRequests.mapped(answer.items[0]) : null;
+        if (item?.id !== id) { MQ.toast('Could not load that request'); return; }
+        natives.rows.set(id, item);
+        openNative(id);
+      }).finally(() => { if (focusLoading === id) focusLoading = null; });
+      return;
+    }
     const native = /^episode-([1-9]\d*)$/.exec(id);
     if (native && MQ.episodes.enabled() && Number.isSafeInteger(Number(native[1]))) {
       openId = id;
@@ -779,6 +797,7 @@
       if (MQ.nativeRequests?.enabled()) natives = MQ.nativeRequests.list(() => {
         rows = allRows(); drawRequests.pick?.();
         natives.controls($('[data-native-pages]', root));
+        if (MQ.hash.get('id')?.startsWith('native-')) checkId();
         updateTotals();
       });
       const total = () => data.window ? countWindow('all', 'all', 'overall') : rows.length;

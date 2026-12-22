@@ -130,10 +130,6 @@ impl Cards {
         Cards::from_rows(pool, rows, true).await
     }
 
-    pub fn row(&self, title_id: i64) -> Option<&CardRow> {
-        self.rows.get(&title_id)
-    }
-
     /// The catalog title an engine knows by its own id.
     pub fn title_of(&self, engine: &str, engine_title_id: i64) -> Option<i64> {
         self.by_engine

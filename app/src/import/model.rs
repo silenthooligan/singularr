@@ -385,6 +385,8 @@ impl ImportReceipt {
 #[serde(rename_all = "camelCase")]
 pub struct ImportView {
     pub id: i64,
+    /// Compare this revision when retrying or canceling from the inspector.
+    pub revision: i64,
     /// `found`, `examined`, `unmatched`, `matched`, `decided`, `named`, `placing`, `placed`;
     /// closed: `imported`, `not_needed`, `refused`, `failed`, `cancelled`.
     pub state: String,
@@ -558,6 +560,7 @@ impl ImportView {
         let closed = !row.open();
         ImportView {
             id: row.id,
+            revision: row.revision,
             state: row.state.clone(),
             status: status(row).to_string(),
             reason: if closed {

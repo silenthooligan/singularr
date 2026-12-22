@@ -101,7 +101,7 @@
     const sort = SORT_PARAM[key] || 'date';
     const order = sort === 'date' && dir !== 'asc' ? { before } : { page, sort, dir };
     return MQ.api('/stats/plays?' + query(s, {
-      limit: PAGE, ...order, person: f.person, server: f.person != null ? f.of : null, player: f.player, platform: f.platform,
+      limit: PAGE, ...order, title:f.title, person: f.person, server: f.person != null ? f.of : null, player: f.player, platform: f.platform,
       product: f.product, decision: f.decision ? f.decision.replace(' ', '-') : null, from: f.from, to: f.to,
     }));
   }
@@ -250,7 +250,7 @@
   /** History: every play, sorted by any column on the server, filtered, a page at a time. */
   async function historyView(host, s, ctx) {
     const opts = ctx.options;
-    const f = () => ({ person: MQ.hash.get('user') ?? null, of: MQ.hash.get('of') || null, player: MQ.hash.get('player') || null, platform: MQ.hash.get('platform') || null, product: MQ.hash.get('app') || null, decision: MQ.hash.get('stream') || null, from: MQ.hash.get('from') || null, to: MQ.hash.get('to') || null, sort: MQ.hash.get('plays.sort') || null });
+    const f = () => ({ title: /^(movie|show)-[1-9]\d*$/.test(MQ.hash.get('title')) ? MQ.hash.get('title') : null, person: MQ.hash.get('user') ?? null, of: MQ.hash.get('of') || null, player: MQ.hash.get('player') || null, platform: MQ.hash.get('platform') || null, product: MQ.hash.get('app') || null, decision: MQ.hash.get('stream') || null, from: MQ.hash.get('from') || null, to: MQ.hash.get('to') || null, sort: MQ.hash.get('plays.sort') || null });
     /* A person's option names their media server (`data-of`): a person is an account of one server. */
     const pick = (key, label, list, cur, of) => html`<label class="mq-inline"><span class="sr">${label}</span><select class="mq-select" data-filter="${key}" aria-label="${label}"><option value="">${label}</option>${(list || []).map(([v, l, srv]) => html`<option value="${v}" data-of="${srv || ''}"${raw(String(cur ?? '') === String(v) && (!srv || !of || of === srv) ? ' selected' : '')}>${l}</option>`)}</select></label>`;
     const cur = f();
@@ -262,6 +262,7 @@
     };
     const people = (opts?.people || []).filter(p => !s.server || !p.server || p.server === s.server);
     host.innerHTML = String(html`<div class="mq-toolbar st-filters">
+        <a class="mq-link" data-play-title hidden></a>
         ${pick('user', 'All users', people.map(p => [p.id, personLabel(p), p.server]), cur.person, cur.of)}
         ${pick('player', 'All players', (opts?.players || []).map(v => [v, v]), cur.player)}
         ${pick('platform', 'All platforms', (opts?.platforms || []).map(v => [v, v]), cur.platform)}
@@ -307,7 +308,11 @@
       more.innerHTML = String(html`<span>${fmt.num(loaded.plays.length)} of ${fmt.num(loaded.total)} loaded</span>${loaded.plays.length < loaded.total ? html`<button class="mq-btn mq-btn--sm" data-load>Load more</button>` : ''}`);
       $('#credit', host).innerHTML = String(loaded.plays.some(p => p.location && !p.location.local) ? credit(opts?.locations) : '');
       const c = f();
-      $('[data-clear-filters]', host).hidden = !(c.person != null || c.player || c.platform || c.product || c.decision || c.from || c.to);
+      const title = $('[data-play-title]', host);
+      title.hidden = !c.title;
+      title.href = MQ.link(c.title);
+      title.textContent = c.title ? 'Title · ' + (loaded.plays[0]?.title?.title || c.title) : '';
+      $('[data-clear-filters]', host).hidden = !(c.title || c.person != null || c.player || c.platform || c.product || c.decision || c.from || c.to);
       ctx.meta(`${MQ.plural(loaded.total, 'play')}`);
     }
     host.addEventListener('change', e => {
@@ -319,7 +324,7 @@
     host.addEventListener('click', e => {
       if (e.target.closest('[data-load]')) { load(true); return; }
       if (e.target.closest('[data-retry-history]')) { load(false); return; }
-      if (e.target.closest('[data-clear-filters]')) MQ.hash.set({ user: null, of: null, player: null, platform: null, app: null, stream: null, from: null, to: null });
+      if (e.target.closest('[data-clear-filters]')) MQ.hash.set({ title: null, user: null, of: null, player: null, platform: null, app: null, stream: null, from: null, to: null });
     });
     let last = JSON.stringify(f());
     ctx.onHash(() => { const now = JSON.stringify(f()); if (now === last) return; last = now; load(false); });

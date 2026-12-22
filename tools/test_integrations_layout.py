@@ -207,8 +207,10 @@ def check(browser, base, width):
                      "shows":True,"episodes":True,"automatic":False,"interactive":False,"unavailableUntil":"2070-01-01T00:00:00Z"}]}
     for i in range(8, 13):
         answers[api_path]["indexers"].append(dict(answers[api_path]["indexers"][0], id=i, name="Archive " + str(i)))
+    # Start a fresh page with the new inventory. A same-document navigation
+    # can consume the open parameter before a subsequent reload.
+    page.goto("about:blank")
     page.goto(base + "/settings#tab=integrations&role=indexers&open=media-indexers")
-    page.reload()
     region = page.get_by_role("region", name="Prowlarr indexers")
     expect(region.get_by_text("Movie source", exact=True)).to_be_visible()
     expect(region.get_by_text("Season and episode search")).to_be_visible()
@@ -225,6 +227,23 @@ def check(browser, base, width):
     answers[api_path]["indexers"] = []
     region.get_by_role("button", name="Refresh indexers").press("Enter")
     expect(region.get_by_text("No indexers configured in Prowlarr.")).to_be_visible()
+    if width > 900:
+        page.goto(base + f"/settings?return=queue#tab=integrations&service={ident}&back=queue&filter=attention&media=movie&search=Fixture")
+        back = page.get_by_role("link", name="Back to queue", exact=True)
+        expect(back).to_be_visible()
+        address = back.get_attribute("href")
+        for field in ("tab=queue", "kind=movie", "q=Fixture", "state=attention"):
+            assert field in address, address
+        page.goto(base + "/settings?return=history#tab=integrations&service=retired-client&back=history&attempt=35")
+        expect(page.locator("[data-missing-service]")).to_contain_text("retired-client")
+        expect(page.locator(".sv-inspector")).to_be_hidden()
+        expect(page.locator('[data-pick][aria-pressed=true]')).to_have_count(0)
+        back = page.get_by_role("link", name="Back to download history", exact=True)
+        assert "delivery=35" in back.get_attribute("href")
+        page.locator("[data-pick]").first.click()
+        expect(page.locator("[data-missing-service]")).to_be_hidden()
+        expect(page.locator(".sv-inspector")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert not errors, errors
     page.close()
 

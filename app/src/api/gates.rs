@@ -550,6 +550,7 @@ pub const PLAIN: &[(&str, &str)] = &[
 /// Installation setup and API key administration are the owner's alone. Who the owners are is
 /// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
 pub const OWNER_ONLY: &[(&str, &str)] = &[
+    ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
     ("post", "/imports/{id}/upgrade"),
@@ -836,6 +837,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner can replace an imported file.".into())
             });
         }
+        if path == "/activity/deliveries" {
+            return caller.owner_only("Delivery history");
+        }
         if path == "/home-movies/{id}/process" {
             return caller.owner_only("Processing a recording");
         }
@@ -966,6 +970,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     }
     if path == "/imports/{id}/upgrade" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Confirmation needs both placement actions, place and replace-import.".into();
+    }
+    if path == "/activity/deliveries" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** only the owner may read delivery history.".to_string();
     }
     if path == "/home-movies/{id}/process" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** only the owner may process a recording.".to_string();

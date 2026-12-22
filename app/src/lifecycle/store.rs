@@ -110,8 +110,10 @@ pub async fn request_queue(
     titles: &[i64],
 ) -> Result<Vec<(i64, String, f64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT title_id, hash, progress FROM downloads
+        "SELECT title_id, hash, progress FROM downloads d
         WHERE absent_since IS NULL AND title_id = ANY($1)
+          AND NOT EXISTS (SELECT 1 FROM downloads other WHERE other.hash=d.hash
+              AND other.client<>d.client AND other.absent_since IS NULL)
           AND (progress < 1 OR queue_state IS NOT NULL OR stuck)
         ORDER BY title_id, hash, client",
     )

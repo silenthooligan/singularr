@@ -1301,11 +1301,17 @@ pub async fn cancel(
     journal: &Journal,
     id: i64,
     actor: &str,
+    revision: Option<i64>,
 ) -> Result<Asked, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
     let Some(row) = store::lock(tx.conn(), id).await? else {
         return Ok(Asked::Missing);
     };
+    if revision.is_some_and(|r| r != row.revision) {
+        return Ok(Asked::Refused(
+            "The import changed. Check its current status.",
+        ));
+    }
     if !row.open() {
         return Ok(Asked::Refused("Import closed"));
     }
@@ -1353,8 +1359,18 @@ pub async fn retry(
     actor: &str,
     owner: bool,
     places: bool,
+    revision: Option<i64>,
 ) -> Result<Asked, sqlx::Error> {
-    retry_scoped(pool, journal, id, actor, owner, places, None).await
+    retry_scoped(
+        pool,
+        journal,
+        id,
+        actor,
+        owner,
+        places,
+        RetryGuard::Revision(revision),
+    )
+    .await
 }
 
 /// A request can retry only its own failed import. A canceled import can
@@ -1373,9 +1389,17 @@ pub(crate) async fn retry_request(
         actor,
         false,
         true,
-        Some((request, import)),
+        RetryGuard::Request(request, import),
     )
     .await
+}
+
+enum RetryGuard<'a> {
+    Revision(Option<i64>),
+    Request(
+        &'a crate::requests::native::NativeRow,
+        crate::requests::native::RetryImport,
+    ),
 }
 
 async fn retry_scoped(
@@ -1385,16 +1409,20 @@ async fn retry_scoped(
     actor: &str,
     owner: bool,
     places: bool,
-    request: Option<(
-        &crate::requests::native::NativeRow,
-        crate::requests::native::RetryImport,
-    )>,
+    guard: RetryGuard<'_>,
 ) -> Result<Asked, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
     let Some(row) = store::lock(tx.conn(), id).await? else {
         return Ok(Asked::Missing);
     };
-    if let Some((before, target)) = request
+    if let RetryGuard::Revision(Some(expected)) = guard
+        && row.revision != expected
+    {
+        return Ok(Asked::Refused(
+            "The import changed. Check its current status.",
+        ));
+    }
+    if let RetryGuard::Request(before, target) = guard
         && (row.intent_id != Some(before.intent_id)
             || !matches!(row.state.as_str(), "failed" | "refused")
             || !crate::requests::native::still_failed(tx.conn(), before, target).await?)

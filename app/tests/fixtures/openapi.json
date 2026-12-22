@@ -484,6 +484,94 @@
         }
       }
     },
+    "/api/v1/activity/deliveries": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "One row per delivery attempt. The command and client observations are\nseparate from worker receipts and media server confirmation.",
+        "description": "**Grant:** only the owner may read delivery history.",
+        "operationId": "deliveries",
+        "parameters": [
+          {
+            "name": "act",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "intent",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "import",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "per_page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_Delivery"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/activity/history": {
       "get": {
         "tags": [
@@ -3277,6 +3365,16 @@
         "operationId": "import_cancel",
         "parameters": [
           {
+            "name": "revision",
+            "in": "query",
+            "description": "If supplied, refuse a change to a newer revision.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
             "name": "id",
             "in": "path",
             "description": "The import's id",
@@ -3416,6 +3514,16 @@
         "description": "**Grant:** `acquire`, or `acquire` narrowed to `singularr: imports`.",
         "operationId": "import_retry",
         "parameters": [
+          {
+            "name": "revision",
+            "in": "query",
+            "description": "If supplied, refuse a change to a newer revision.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
           {
             "name": "id",
             "in": "path",
@@ -13588,6 +13696,16 @@
         "operationId": "request_intents",
         "parameters": [
           {
+            "name": "id",
+            "in": "query",
+            "description": "One request by its stable intent id, within the selected scope.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
             "name": "scope",
             "in": "query",
             "description": "Limit the page and total to individual episodes with `scope=episode`, or to the requests\nfulfilled by Singularr Native with `scope=native`.",
@@ -23262,6 +23380,234 @@
           }
         }
       },
+      "Delivery": {
+        "type": "object",
+        "required": [
+          "act",
+          "kind",
+          "tmdbId",
+          "title",
+          "episodes",
+          "libraryId",
+          "libraryName",
+          "release",
+          "client",
+          "createdAt",
+          "command",
+          "stalled",
+          "conflict",
+          "events"
+        ],
+        "properties": {
+          "acceptedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "act": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "availableAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "checkedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "client": {
+            "type": "string"
+          },
+          "clientOk": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "clientState": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "command": {
+            "type": "string"
+          },
+          "completedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "conflict": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "decidedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "downloadId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Step"
+            }
+          },
+          "failedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "foundAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "importId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "importState": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "intent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "libraryId": {
+            "type": "string"
+          },
+          "libraryName": {
+            "type": "string"
+          },
+          "listedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "placedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "release": {
+            "type": "string"
+          },
+          "reportedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "requestedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "sentAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "settledAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "stalled": {
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "updatedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
       "DeliveryShare": {
         "type": "object",
         "description": "Plays by delivery.",
@@ -28603,6 +28949,7 @@
         "description": "One import as the API shows it.",
         "required": [
           "id",
+          "revision",
           "state",
           "status",
           "expected",
@@ -28699,6 +29046,11 @@
           },
           "release": {
             "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Compare this revision when retrying or canceling from the inspector."
           },
           "season": {
             "type": [
@@ -33908,6 +34260,265 @@
           }
         }
       },
+      "Page_Delivery": {
+        "type": "object",
+        "description": "One page of a list.",
+        "required": [
+          "items",
+          "page",
+          "per_page",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "act",
+                "kind",
+                "tmdbId",
+                "title",
+                "episodes",
+                "libraryId",
+                "libraryName",
+                "release",
+                "client",
+                "createdAt",
+                "command",
+                "stalled",
+                "conflict",
+                "events"
+              ],
+              "properties": {
+                "acceptedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "act": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "availableAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "checkedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "client": {
+                  "type": "string"
+                },
+                "clientOk": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "clientState": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "command": {
+                  "type": "string"
+                },
+                "completedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "conflict": {
+                  "type": "boolean"
+                },
+                "createdAt": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "decidedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "downloadId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "edition": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "episodes": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32"
+                  }
+                },
+                "events": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Step"
+                  }
+                },
+                "failedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "foundAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "importId": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64"
+                },
+                "importState": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "intent": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64"
+                },
+                "kind": {
+                  "type": "string"
+                },
+                "libraryId": {
+                  "type": "string"
+                },
+                "libraryName": {
+                  "type": "string"
+                },
+                "listedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "placedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "release": {
+                  "type": "string"
+                },
+                "reportedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "requestedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "season": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int32"
+                },
+                "sentAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "settledAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                },
+                "stalled": {
+                  "type": "boolean"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "tmdbId": {
+                  "type": "integer",
+                  "format": "int64"
+                },
+                "updatedAt": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time"
+                }
+              }
+            }
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1-based.",
+            "minimum": 0
+          },
+          "per_page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Rows that match the filters, over all pages."
+          }
+        }
+      },
       "Page_Download": {
         "type": "object",
         "description": "One page of a list.",
@@ -34251,6 +34862,7 @@
               "description": "One import as the API shows it.",
               "required": [
                 "id",
+                "revision",
                 "state",
                 "status",
                 "expected",
@@ -34347,6 +34959,11 @@
                 },
                 "release": {
                   "type": "string"
+                },
+                "revision": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "Compare this revision when retrying or canceling from the inspector."
                 },
                 "season": {
                   "type": [
@@ -38143,6 +38760,14 @@
               "null"
             ]
           },
+          "deliveryAct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The exact grab on the same client instance, when unique."
+          },
           "done": {
             "type": "integer",
             "format": "int64",
@@ -38300,6 +38925,13 @@
                 "type": "null"
               }
             ]
+          },
+          "reportedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           },
           "request": {
             "type": [
@@ -43812,6 +44444,22 @@
           "titles": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "Step": {
+        "type": "object",
+        "required": [
+          "at",
+          "stage"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "stage": {
+            "type": "string"
           }
         }
       },

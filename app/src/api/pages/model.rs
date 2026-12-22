@@ -100,6 +100,11 @@ pub struct QueueRow {
     /// Destination of a Native grab, absent for downloads owned by a manager.
     #[serde(rename = "nativeLibraryId", skip_serializing_if = "Option::is_none")]
     pub native_library_id: Option<String>,
+    /// The exact grab on the same client instance, when unique.
+    #[serde(rename = "deliveryAct", skip_serializing_if = "Option::is_none")]
+    pub delivery_act: Option<i64>,
+    #[serde(rename = "reportedAt", skip_serializing_if = "Option::is_none")]
+    pub reported_at: Option<DateTime<Utc>>,
     /// Opaque identity of this client's copy. Pass to DELETE to guard against ID reuse.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,

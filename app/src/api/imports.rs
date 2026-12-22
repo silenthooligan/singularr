@@ -5,6 +5,7 @@
 //! of them writes a file or asks a service anything. The separate owner-only upgrade route
 //! previews or queues one verified replacement with a recovery copy.
 
+mod delivery;
 use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::core::auth::Caller;
@@ -20,6 +21,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use delivery::{Delivery, Step, deliveries};
 use utoipa::OpenApi;
 
 /// The Native imports, newest first: each with its files, its library and what it waits for.
@@ -86,6 +88,13 @@ async fn answered(state: &AppState, asked: Asked, id: i64) -> AppResult<Response
     }
 }
 
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct ImportGuard {
+    /// If supplied, refuse a change to a newer revision.
+    revision: Option<i64>,
+}
+
 /// Retry: an import that closed refused, failed, not needed or canceled, or that needs a match,
 /// is examined again from the start; any other open one is looked at now. A file placed before
 /// stays as it is. A canceled import is opened again by the owner alone, and a Retry asked again
@@ -93,7 +102,7 @@ async fn answered(state: &AppState, asked: Asked, id: i64) -> AppResult<Response
 /// one) needs the `acquire` grant to cover `placement: place` too. Nothing is written outside
 /// the database.
 #[utoipa::path(post, path = "/api/v1/imports/{id}/retry", tag = "acquire",
-    params(("id" = i64, Path, description = "The import's id")),
+    params(ImportGuard, ("id" = i64, Path, description = "The import's id")),
     responses((status = 200, body = ImportView), (status = 404, body = ProblemDoc),
         (status = 409, description = "The import is imported, or a Retry was asked moments ago", body = ProblemDoc),
         (status = 403, description = "A key's Retry of a canceled import, a key's Retry that can lead to a placement without `placement: place`, or a change from another site", body = ProblemDoc),
@@ -102,6 +111,7 @@ async fn import_retry(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
+    ApiQuery(guard): ApiQuery<ImportGuard>,
 ) -> AppResult<Response> {
     // Reopening a canceled import is the owner's alone: the import says whether it is one.
     let owner = caller.owner_only("Reopening a canceled import").is_ok();
@@ -114,6 +124,7 @@ async fn import_retry(
         &caller.actor(),
         owner,
         places,
+        guard.revision,
     )
     .await?;
     answered(&state, asked, id).await
@@ -122,7 +133,7 @@ async fn import_retry(
 /// Cancel import: an open import closes canceled before any placement is asked. One placing or
 /// placed goes on.
 #[utoipa::path(post, path = "/api/v1/imports/{id}/cancel", tag = "acquire",
-    params(("id" = i64, Path, description = "The import's id")),
+    params(ImportGuard, ("id" = i64, Path, description = "The import's id")),
     responses((status = 200, body = ImportView), (status = 404, body = ProblemDoc),
         (status = 409, description = "The import is closed, placing or placed", body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
@@ -130,8 +141,16 @@ async fn import_cancel(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
+    ApiQuery(guard): ApiQuery<ImportGuard>,
 ) -> AppResult<Response> {
-    let asked = import::cancel(&state.pool, &state.journal, id, &caller.actor()).await?;
+    let asked = import::cancel(
+        &state.pool,
+        &state.journal,
+        id,
+        &caller.actor(),
+        guard.revision,
+    )
+    .await?;
     answered(&state, asked, id).await
 }
 
@@ -235,6 +254,7 @@ async fn import_upgrade(
 /// The import routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/activity/deliveries", get(deliveries))
         .route("/imports", get(imports_list))
         .route("/imports/{id}", get(import_get))
         .route("/imports/{id}/upgrade", post(import_upgrade))
@@ -248,6 +268,7 @@ pub fn router() -> Router<AppState> {
 #[derive(OpenApi)]
 #[openapi(
     paths(
+        delivery::deliveries,
         imports_list,
         import_get,
         import_upgrade,
@@ -260,6 +281,8 @@ pub fn router() -> Router<AppState> {
     components(schemas(
         UpgradeAsk,
         UpgradeReview,
+        Delivery,
+        Step,
         ImportView,
         crate::import::model::ImportFileView,
         crate::import::model::ImportReceipt,

@@ -359,6 +359,9 @@ async fn a_placed_movie_read_back_from_plex_closes_imported_and_fulfills_its_req
     );
     assert_eq!(kinds_after(fx.pool(), "request_fulfilled").await, 1);
     assert_eq!(request_state(&fx).await, "available");
+    let delivery = attempt(&fx).await;
+    assert!(delivery["availableAt"].is_string());
+    assert_eq!(delivery["kind"], "movie");
     // Again: a second pass, Retry, Check again and Scan again write nothing more.
     import::pass(&deps).await.unwrap();
     let app = routes::router(fx.st.clone());
@@ -456,6 +459,25 @@ async fn a_placed_episode_read_back_from_plex_closes_imported_and_fulfills_its_e
     started_ago(&fx, 20).await;
     import::pass(&deps).await.unwrap();
     assert_eq!(states(&fx).await, ["imported:skipped,in_server,skipped"]);
+    let delivery = attempt(&fx).await;
+    assert!(delivery["availableAt"].is_string());
+    assert_eq!(delivery["kind"], "show");
+    assert_eq!(delivery["episodes"], json!([2]));
+    let app = routes::router(fx.st.clone());
+    sqlx::query("UPDATE native_requests SET seasons=ARRAY[2]")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let (_, _, page) = call(&app, "GET", "/api/v1/activity/deliveries", OWNER, None).await;
+    let conflict = &page["items"][0];
+    assert_eq!(conflict["conflict"], true);
+    assert!(conflict["intent"].is_null());
+    assert!(conflict["importId"].is_null());
+    assert!(conflict["availableAt"].is_null());
+    sqlx::query("UPDATE native_requests SET seasons=ARRAY[1]")
+        .execute(fx.pool())
+        .await
+        .unwrap();
     assert_eq!(
         count(&fx, "SELECT count(*) FROM native_fulfillments WHERE reference = 'intent:7' AND scope = 's1e2'").await,
         1
@@ -2075,5 +2097,200 @@ async fn replacement_waits_for_the_new_file_before_fulfilling_the_request() {
     import::pass(&deps).await.unwrap();
     assert_eq!(states(&fx).await, ["imported:in_server"]);
     assert_eq!(request_state(&fx).await, "available");
+    fx.db.drop_db().await;
+}
+
+async fn attempt(fx: &Fx) -> Value {
+    let app = routes::router(fx.st.clone());
+    let path = "/api/v1/activity/deliveries?intent=7";
+    let (status, _, data) = call(&app, "GET", path, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["total"], 1);
+    let row = data["items"][0].clone();
+    assert_eq!(row["intent"], INTENT);
+    assert!(row["requestedAt"].is_string());
+    assert!(row["decidedAt"].is_string());
+    assert!(row["placedAt"].is_string());
+    assert!(row["events"].as_array().is_some_and(|v| !v.is_empty()));
+    let by_id = format!("/api/v1/activity/deliveries?import={}", row["importId"]);
+    let (_, _, same) = call(&app, "GET", &by_id, OWNER, None).await;
+    assert_eq!(same["items"][0], row);
+    row
+}
+
+#[tokio::test]
+async fn delivery_keeps_the_attempt_when_a_job_disappears_or_is_reused() {
+    let Some((fx, _top, _worker, _deps)) = with_plex("delivery_attempt").await else {
+        return;
+    };
+    placed_movie(&fx, "SAME").await;
+    let app = routes::router(fx.st.clone());
+    let path = "/api/v1/activity/deliveries";
+    let (key, _) = granted(&fx.st, "other", vec![Grant::whole(Area::All)]).await;
+    let (status, _, data) = call(&app, "GET", path, &[("authorization", &key)], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{data}");
+    assert!(!data.to_string().contains("SAME"));
+    let (_, _, other) = call(
+        &app,
+        "GET",
+        "/api/v1/activity/deliveries?intent=8",
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(other["total"], 0);
+    let before = attempt(&fx).await;
+    assert_eq!(before["downloadId"], "SAME");
+    assert!(before["availableAt"].is_null());
+    assert_eq!(before["conflict"], false);
+    let events = before["events"].clone();
+    for change in [
+        "UPDATE native_requests SET library_id='other'",
+        "UPDATE native_requests SET library_id='films', approved_edition='Extended'",
+    ] {
+        sqlx::query(change).execute(fx.pool()).await.unwrap();
+        let (_, _, page) = call(&app, "GET", path, OWNER, None).await;
+        assert_eq!(page["items"][0]["conflict"], true);
+        assert!(page["items"][0]["intent"].is_null());
+        assert!(page["items"][0]["importId"].is_null());
+        let (_, _, jobs) = call(&app, "GET", "/api/v1/activity/queue", OWNER, None).await;
+        assert!(jobs["queue"][0]["import"].is_null());
+    }
+    sqlx::query("UPDATE native_requests SET approved_edition=NULL")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let (_, _, jobs) = call(&app, "GET", "/api/v1/activity/queue", OWNER, None).await;
+    assert_eq!(jobs["queue"][0]["deliveryAct"], before["act"]);
+    sqlx::query("UPDATE downloads SET added_at=now(), status='failed', stuck=true")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let after = attempt(&fx).await;
+    assert_eq!(after["conflict"], true);
+    assert!(after["clientState"].is_null());
+    assert_eq!(after["importId"], before["importId"]);
+    let (_, _, jobs) = call(&app, "GET", "/api/v1/activity/queue", OWNER, None).await;
+    assert!(jobs["queue"][0]["deliveryAct"].is_null());
+    assert!(jobs["queue"][0]["import"].is_null());
+    sqlx::query("UPDATE downloads SET client='second-client', added_at=NULL")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let absent = attempt(&fx).await;
+    assert!(absent["reportedAt"].is_null());
+    assert_eq!(absent["events"], events);
+    assert_eq!(absent["placedAt"], before["placedAt"]);
+    assert_eq!(absent["conflict"], false);
+    sqlx::query("UPDATE native_imports SET library_id='other'")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let (_, _, conflict) = call(&app, "GET", path, OWNER, None).await;
+    let bad = &conflict["items"][0];
+    assert_eq!(bad["conflict"], true);
+    assert!(bad["importId"].is_null());
+    assert!(bad["placedAt"].is_null());
+    assert_eq!(bad["events"], json!([]));
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_manual_resolution_does_not_prove_acceptance_or_remove_a_duplicate_claim() {
+    let Some((fx, _top, _worker, _deps)) = with_plex("delivery_duplicate").await else {
+        return;
+    };
+    placed_movie(&fx, "JOB").await;
+    let other = grab(&fx, &film("elsewhere", "MANUAL"), "confirmed", false).await;
+    sqlx::query("UPDATE acts SET error_class='done_by_hand', settled_at=now() WHERE id=$1")
+        .bind(other)
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let app = routes::router(fx.st.clone());
+    let path = format!("/api/v1/activity/deliveries?act={other}");
+    let (_, _, reply) = call(&app, "GET", &path, OWNER, None).await;
+    let row = &reply["items"][0];
+    assert_eq!(row["command"], "manual");
+    assert!(row["acceptedAt"].is_null());
+    assert!(row["settledAt"].is_string());
+    assert!(row["listedAt"].is_null());
+
+    // A second claim with the wrong library cannot disappear during approval checks.
+    sqlx::query("UPDATE native_grabs SET download_id='JOB', intent_id=7 WHERE act_id=$1")
+        .bind(other)
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    for state in ["confirmed", "failed", "cancelled"] {
+        sqlx::query("UPDATE acts SET state=$2 WHERE id=$1")
+            .bind(other)
+            .bind(state)
+            .execute(fx.pool())
+            .await
+            .unwrap();
+        let (_, _, history) = call(&app, "GET", "/api/v1/activity/deliveries", OWNER, None).await;
+        assert_eq!(history["total"], 2);
+        for row in history["items"].as_array().unwrap() {
+            assert_eq!(row["conflict"], true);
+        }
+        let (_, _, jobs) = call(&app, "GET", "/api/v1/activity/queue", OWNER, None).await;
+        assert_eq!(jobs["queue"].as_array().unwrap().len(), 1);
+        assert!(jobs["queue"][0]["deliveryAct"].is_null());
+        assert!(jobs["queue"][0]["import"].is_null());
+    }
+    // Both claims are durable even after the client drops the job.
+    sqlx::query("UPDATE downloads SET absent_since=now()")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let (_, _, history) = call(&app, "GET", "/api/v1/activity/deliveries", OWNER, None).await;
+    assert_eq!(history["total"], 2);
+    for row in history["items"].as_array().unwrap() {
+        assert_eq!(row["conflict"], true);
+        assert!(row["reportedAt"].is_null());
+    }
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn delivery_cannot_retry_over_a_later_cancellation() {
+    let Some((fx, _top, _worker, _deps)) = with_plex("delivery_revision").await else {
+        return;
+    };
+    placed_movie(&fx, "REVISION").await;
+    let app = routes::router(fx.st.clone());
+    let id = count(&fx, "SELECT max(id) FROM native_imports").await;
+    sqlx::query("UPDATE native_imports SET state='found'")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let path = format!("/api/v1/imports/{id}");
+    let (_, _, before) = call(&app, "GET", &path, OWNER, None).await;
+    let revision = before["revision"].as_i64().unwrap();
+    let (status, _, after) = call(
+        &app,
+        "POST",
+        &format!("{path}/cancel?revision={revision}"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["state"], "cancelled");
+    for action in ["retry", "cancel"] {
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            &format!("{path}/{action}?revision={revision}"),
+            OWNER,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    let (_, _, latest) = call(&app, "GET", &path, OWNER, None).await;
+    assert_eq!(latest["state"], "cancelled");
+    assert_eq!(latest["revision"], after["revision"]);
     fx.db.drop_db().await;
 }

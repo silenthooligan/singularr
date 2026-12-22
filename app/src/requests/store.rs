@@ -973,6 +973,7 @@ pub async fn list_intents(
     pool: &PgPool,
     state: Option<&str>,
     scope: Option<&str>,
+    id: Option<i64>,
     paging: Paging,
 ) -> Result<(Vec<RequestIntent>, i64), sqlx::Error> {
     // `episode`: individual episodes; `native`: the requests fulfilled by Singularr Native.
@@ -982,13 +983,18 @@ pub async fn list_intents(
         _ => "true",
     };
     let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM request_intents WHERE ($1::text IS NULL OR state = $1) AND {scoped}"
+        "SELECT count(*) FROM request_intents WHERE ($1::text IS NULL OR state = $1) AND {scoped} AND ($2::bigint IS NULL OR id = $2)"
     )))
     .bind(state)
+    .bind(id)
     .fetch_one(pool)
     .await?;
     let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
-    qb.push(" WHERE ").push(scoped).push(" AND (");
+    qb.push(" WHERE ").push(scoped);
+    if let Some(id) = id {
+        qb.push(" AND id = ").push_bind(id);
+    }
+    qb.push(" AND (");
     qb.push_bind(state.map(str::to_string))
         .push("::text IS NULL OR state = ")
         .push_bind(state.map(str::to_string))

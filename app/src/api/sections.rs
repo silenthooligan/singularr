@@ -48,6 +48,7 @@ async fn request_intents(
         &state.pool,
         q.state.as_deref(),
         q.scope.as_deref(),
+        q.id,
         q.page,
         q.per_page,
     )
