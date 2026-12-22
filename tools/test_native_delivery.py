@@ -146,6 +146,16 @@ def identity_check(sql, kind, identity):
                  AND i.library_revision=1 AND f.kind='video' AND f.cut_label='Extended'
                  AND f.plex_edition='Extended')""")
         assert edition == "t", "Lost the selected movie edition or library revision"
+    else:
+        episode = sql(f"""SELECT count(*)=1 FROM native_imports i
+            JOIN native_grabs g ON g.act_id=i.grab_act_id AND g.intent_id=i.intent_id
+             AND g.client=i.client AND g.download_id=i.download_id
+             AND g.library_id=i.library_id AND g.library_revision=i.library_revision
+            JOIN native_import_files f ON f.import_id=i.id AND f.kind='video'
+            WHERE i.intent_id={identity} AND i.library_id='series' AND i.library_revision=1
+             AND i.season=1 AND i.episodes=ARRAY[1] AND f.season=1 AND f.episodes=ARRAY[1]
+             AND f.placed_at IS NOT NULL AND f.in_server_at IS NOT NULL""")
+        assert episode == "t", "Lost the episode, library, download or placement evidence"
 
 
 def run(image, folder):
@@ -259,6 +269,11 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
                      "QBIT_URL": "http://downloads:8080", "SINGULARR_NATIVE_MOVIE_ROOT": "/library/movies",
                      "SINGULARR_NATIVE_SHOW_ROOT": "/library/shows", "SINGULARR_NATIVE_DOWNLOAD_ROOT": str(ROOT),
                      "SINGULARR_PLACEMENT_SOCKET": SOCKET + "/worker.sock"}), image)
+        # Only the neighboring episode exists at intake. The scenario must
+        # never silently pick up titles managed by an external Arr instance.
+        docker("exec", services, "python", "-c",
+               "from native_delivery_services import LIBRARY, NEIGHBOR; "
+               "assert list(LIBRARY.rglob('*.mkv')) == [NEIGHBOR]")
         phase("configure")
         sql(seed(credentials["VIEWER"]))
         # Let the server pass start with a linked section. A show that was
@@ -345,6 +360,8 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
                 phase("match")
             receipt(kind, identity, "available")
             identity_check(sql, kind, identity)
+        assert sql("SELECT count(*) FROM title_engines") == "0"
+        assert sql("SELECT count(*) FROM engine_state WHERE kind IN ('radarr','sonarr')") == "0"
         assert sql("SELECT count(*) FROM request_intents") == "2"
         assert sql("SELECT count(*) FROM native_grabs") == "3"
         assert sql("SELECT count(*) FROM native_imports") == "2"
@@ -354,9 +371,10 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
         for kind, identity in seen.items():
             identity_check(sql, kind, identity)
         assert docker("exec", services, "cat", ADDS).splitlines() == ["1", "2", "3"]
-        docker("exec", services, "python", "-c", """
+        delivered = docker("exec", services, "python", "-c", """
 from test_native_delivery import NEIGHBOR, LIBRARY, file_hash
-import sys
+import json, sys
+paths = []
 files = list(LIBRARY.rglob('*.mkv'))
 assert NEIGHBOR in files and len(files) == 3
 assert file_hash(NEIGHBOR) == sys.argv[1]
@@ -365,7 +383,21 @@ for name, expected in zip(("movies", "shows"), sys.argv[2:]):
     if name == "movies":
         assert "{edition-Extended}" in placed.name
     assert file_hash(placed) == expected
+    paths.append(str(placed))
+print(json.dumps(paths))
 """, *digests)
+        # Read through the application's read-only mount. Decode every frame
+        # of the actual named file, with no shell interpolation of its path.
+        paths = json.loads(delivered)
+        assert len(paths) == 2
+        for path, seconds in zip(paths, (2, 3)):
+            frames = docker("exec", app, "ffprobe", "-v", "error", "-select_streams", "v:0",
+                            "-count_frames", "-show_entries", "stream=nb_read_frames",
+                            "-of", "default=nw=1:nk=1", path)
+            assert int(frames) == seconds * 24, "Unexpected frame count after placement"
+            docker("exec", app, "ffmpeg", "-nostdin", "-v", "error", "-xerror",
+                   "-i", path, "-map", "0:v:0", "-f", "null", "-")
+        print("Both placed files decoded in full from the read-only library with no Arr manager.")
         print("Native delivery passed Extended retry, wrong edition hold, episode isolation, placement, both receipts and Plex availability.")
     finally:
         docker("rm", "-fv", portal, app, worker, services, setup, pg, check=False)

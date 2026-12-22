@@ -274,6 +274,18 @@ async fn the_held_file_and_the_title_s_tags_decide_the_native_choice() {
     };
     let pool = &db.pool;
     held_title(pool).await;
+    sqlx::query(
+        "INSERT INTO native_monitoring(library_id,kind,tmdb_id,monitored,set_by)
+         VALUES ('linked','movie',4242,true,'fixture')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let managers: i64 = sqlx::query_scalar("SELECT count(*) FROM title_engines")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(managers, 0);
     let a = source(pool, "Fixture A", "https://a.example/api", 10).await;
     recorded(pool, &a, "a1", BETTER, Some(4242)).await;
     let state = state_on(pool, Journal::new(), &[], Recorded::new());
