@@ -36,7 +36,9 @@ use crate::engines::service::EngineSet;
 use crate::processing::sends::{NO_SYNC, SYNC_IS_OFF};
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
-use singularr_platform::placement::{Content, Destination, FOLDERS, MOUNT_MISMATCH, Placement};
+use singularr_platform::placement::{
+    Content, Destination, FOLDERS, JOURNAL_MISMATCH, MOUNT_MISMATCH, Placement,
+};
 use singularr_platform::storage::tree;
 use sqlx::PgPool;
 use std::io::{self, ErrorKind};
@@ -144,7 +146,9 @@ pub async fn ping(socket: Option<&str>) -> Result<(), String> {
 fn words(refusal: &str) -> &'static str {
     let text = refusal.to_ascii_lowercase();
     let says = |parts: &[&str]| parts.iter().any(|p| text.contains(p));
-    if refusal == MOUNT_MISMATCH {
+    if refusal == JOURNAL_MISMATCH {
+        JOURNAL_MISMATCH
+    } else if refusal == MOUNT_MISMATCH {
         MOUNT_MISMATCH
     } else if text.starts_with("source unreadable") {
         UNREADABLE
@@ -894,6 +898,7 @@ mod tests {
             ("the installed file changed", DIFFERS),
             ("Library folder unavailable", name::UNAVAILABLE),
             (MOUNT_MISMATCH, MOUNT_MISMATCH),
+            (JOURNAL_MISMATCH, JOURNAL_MISMATCH),
             ("Not a directory (os error 20)", name::UNAVAILABLE),
             (
                 "directory is outside the configured roots",

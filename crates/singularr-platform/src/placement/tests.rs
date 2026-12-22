@@ -823,6 +823,82 @@ fn an_install_into_an_empty_slot_keeps_no_second_name_once_recorded() {
 }
 
 #[test]
+fn a_remount_after_folder_creation_holds_the_job_before_staging() {
+    let (_area, roots, _) = fixture();
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    let dir = job_dir(&roots, &job);
+    super::filesystem::look_after_folders(Box::new(|roots, request| {
+        super::filesystem::simulate_remount(Some(&job_dir(roots, request)));
+    }));
+    let refusal = place(&roots, &job).unwrap_err();
+    assert_eq!(refusal.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(refusal.to_string(), super::JOURNAL_MISMATCH);
+    assert_ne!(refusal.to_string(), super::MOUNT_MISMATCH);
+    assert!(dir.join("intent.json").exists());
+    for name in ["output.tmp", "ready", "placed"] {
+        assert!(!dir.join(name).exists());
+    }
+    assert!(!job.destination.exists());
+    assert_eq!(digest(&job.staged), job.output);
+
+    // Restart with the mismatch still present. The private temporary and
+    // the journal must survive. A retry with existing folders also refuses.
+    let partial = dir.join("output.tmp");
+    fs::write(&partial, b"pending").unwrap();
+    super::filesystem::recover(&roots).unwrap();
+    assert_eq!(fs::read(&partial).unwrap(), b"pending");
+    assert_eq!(
+        place(&roots, &job).unwrap_err().to_string(),
+        super::JOURNAL_MISMATCH
+    );
+    assert!(!job.destination.exists());
+    // When the job still shares the root handle's mount, the reopened
+    // destination alone can differ. Neither case may discard the temporary.
+    super::filesystem::simulate_remount(job.destination.parent());
+    super::filesystem::recover(&roots).unwrap();
+    assert_eq!(fs::read(&partial).unwrap(), b"pending");
+    super::filesystem::simulate_remount(None);
+    super::filesystem::recover(&roots).unwrap();
+    assert!(!partial.exists());
+    assert!(!job.destination.exists());
+    let receipt = place(&roots, &job).unwrap();
+    assert_eq!(digest(&job.destination), job.output);
+    assert_eq!(place(&roots, &job).unwrap(), receipt);
+}
+
+#[test]
+fn recovery_cannot_start_another_import_on_a_replacement_root() {
+    let (area, roots, _) = fixture();
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    let dir = job_dir(&roots, &job);
+    let receipt = place(&roots, &job).unwrap();
+    fs::remove_file(dir.join("placed")).unwrap();
+    fs::hard_link(&job.destination, dir.join("ready")).unwrap();
+    let library = &roots.libraries[0];
+    let saved = area.0.join("held");
+    let hold = saved.clone();
+    super::filesystem::look_after_folders(Box::new(move |roots, request| {
+        // Recovery already saw publication. Swap the library for an empty
+        // tree with the same relative path while the download still exists.
+        fs::rename(&roots.libraries[0], &hold).unwrap();
+        fs::create_dir_all(request.destination.parent().unwrap()).unwrap();
+    }));
+    super::filesystem::recover(&roots).unwrap();
+    assert!(saved.exists());
+    assert!(!job.destination.exists());
+    assert!(!library.join(".singularr-recovery").exists());
+    assert_eq!(digest(&job.staged), job.output);
+    fs::rename(library, area.0.join("replacement")).unwrap();
+    fs::rename(saved, library).unwrap();
+    assert!(!dir.join("placed").exists());
+    super::filesystem::recover(&roots).unwrap();
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap(),
+        Some(receipt)
+    );
+}
+
+#[test]
 fn a_status_read_while_the_folders_are_made_answers_pending() {
     let (_area, roots, _) = fixture();
     let (_ipc, socket) = served(&roots);
