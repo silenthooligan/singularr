@@ -56,9 +56,12 @@
   /** The path of an integrations answer: Native while the managers' group is Singularr's own. */
   const pathOf = d => ((d?.groups || []).some(g => g.id === 'managers' && g.native) ? 'native' : 'connected');
 
-  /** The state an integration shows in a role, on every page: Off where it is not configured and the role does not
-      require it, else its own (Healthy, Degraded, Offline). */
-  const stateOf = (r, i) => (configured(i) || r.required ? i.state : 'off');
+  /** Each instance has its own status. A required capability with no configured instance is a role gap. */
+  function stateOf(_role, i) {
+    if (!configured(i)) return 'off';
+    if (i.group === 'metadata' && i.state === 'ok' && !i.lastCheck) return 'configured';
+    return ['ok', 'down', 'warn'].includes(i.state) ? i.state : 'unverified';
+  }
 
   /** What Singularr does in a built-in role today, in one line; nothing where a fact it rests on is unknown. */
   function builtInLine(id, f, ctx) {
@@ -83,7 +86,7 @@
       actions), types, feeds (the direct indexers, null when unknown), placementWorker, nativeImport, portal}. */
   function build(f) {
     const path = f.path === 'connected' ? 'connected' : 'native';
-    const list = f.integrations || [];
+    const list = [...new Map((f.integrations || []).filter(i => i?.id).map(i => [i.id, i])).values()];
     const feeds = Array.isArray(f.feeds) ? f.feeds : [];
     const enabled = feeds.filter(x => x.enabled !== false).length;
     const live = group => list.filter(i => i.group === group && configured(i));
@@ -105,7 +108,11 @@
       const leavesNative = path === 'native' && !builtIn && !required && fillers.length > 0 && fillers.every(t => t.selectsConnected);
       const roleFeeds = r.id === 'indexers' ? feeds : [];
       let line = builtIn ? builtInLine(r.id, f, ctx) : '';
-      let state = ['down', 'warn', 'ok'].find(s => working.some(i => i.state === s)) || '';
+      const health = working.map(i => stateOf(r, i));
+      let state = health.length ? (health.every(s => s === 'down') ? 'down'
+        : health.every(s => s === 'ok') ? 'ok'
+          : health.every(s => s === 'ok' || s === 'configured') ? 'configured' : 'warn') : '';
+      if (state === 'down' && (builtIn || (r.id === 'indexers' && enabled))) state = 'warn';
       if (r.id === 'downloads' && path === 'native' && working.length) {
         const able = working.filter(grab);
         const acting = able.filter(i => grab(i).access === 'act');
@@ -122,9 +129,8 @@
       if (!state) state = builtIn ? 'native' : required ? (r.id === 'indexers' && !ctx.feedsKnown ? 'unknown' : 'missing') : 'off';
       /* Direct indexers that could not be read are neither none nor some. */
       if (state === 'unknown') line = "Couldn't load indexers";
-      /* A role needs attention when what fills it fails, or when a required role is empty or incomplete. An
-         integration listed without its settings counts in a required role only (stateOf). */
-      const attention = ['down', 'warn', 'missing', 'gap', 'paused'].includes(state) || (required && services.some(i => !configured(i)));
+      /* Missing configuration belongs to the role. An unused instance alongside a working one is optional. */
+      const attention = ['down', 'warn', 'missing', 'gap', 'paused'].includes(state);
       return {
         ...r, path, services, working, feeds: roleFeeds, builtIn, required, leavesNative, line, state, attention,
         word: state in WORDS ? WORDS[state] : MQ.state(state).label,
@@ -143,6 +149,26 @@
       and are asked for once, under Catalog. Home lists these; the sidebar counts them. */
   const lacking = roles => (roles || []).filter(r => r.required && ['missing', 'gap', 'paused'].includes(r.state) && Object.values(PRIMARY).includes(r.id));
 
+  /** One entry per instance, with all its roles. A check and a successful sync are independent timestamps.
+      Keep unavailable readings separate from optional setup and a required role with no provider. */
+  function inventory(roles) {
+    const byId = new Map();
+    for (const r of roles) for (const i of r.services) {
+      let row = byId.get(i.id);
+      if (!row) {
+        const state = stateOf(r, i);
+        row = { ...i, state, primary: PRIMARY[i.group] || r.id, roles: [], attention: !['ok', 'off', 'configured'].includes(state) };
+        byId.set(i.id, row);
+      }
+      row.roles.push(r.id);
+    }
+    const services = [...byId.values()];
+    const issues = services.filter(i => i.attention);
+    const gaps = lacking(roles);
+    const unknown = roles.filter(r => r.state === 'unknown');
+    return { services, issues, gaps, unknown };
+  }
+
   /** The facts of an installation for build: the integrations answer (read when not given), the direct indexers
       and the portal of the workspace record. In the demo the sample answer stands for the server's. Null when the
       integrations cannot be read. */
@@ -151,7 +177,7 @@
       answer !== undefined ? answer : MQ.live ? MQ.fetchJson('/integrations').catch(() => null) : MQ.maybe('integrations.json'),
       MQ.live ? MQ.send('GET', '/indexers').then(r => (r.ok && Array.isArray(r.data) ? r.data : null), () => null) : Promise.resolve([]),
     ]);
-    if (!d || !Array.isArray(d.integrations)) return null;
+    if (!valid(d)) return null;
     const types = new Map((d.types || []).map(t => [t.type, t]));
     const integrations = d.integrations.map(i => ({ ...i, group: i.group || types.get(i.type)?.group || 'other', typeLabel: types.get(i.type)?.label || i.type }));
     return { path: pathOf(d), integrations, types: d.types || [], feeds, placementWorker: !!d.placementWorker, nativeImport: !!d.nativeImport, portal: ws?.portal || null, answer: d };
@@ -183,5 +209,8 @@
         : 'Built-in search decides what to grab and completed downloads stay in the download client'}; no title is removed`,
     'Switch path');
 
-  MQ.stack = { ROLES, PRIMARY, NEEDS_MANAGER, build, facts, lacking, pathOf, status, stateOf, listWords, managersOf, managerLinks, places, confirmPath, role: id => ROLES.find(r => r.id === (ALIAS[id] || id)) };
+  const valid = d => Array.isArray(d?.integrations) && d.integrations.every(i => typeof i?.id === 'string' && i.id)
+    && Array.isArray(d.groups) && d.groups.every(g => g?.id);
+
+  MQ.stack = { valid, ROLES, PRIMARY, NEEDS_MANAGER, build, facts, inventory, lacking, pathOf, status, stateOf, listWords, managersOf, managerLinks, places, confirmPath, role: id => ROLES.find(r => r.id === (ALIAS[id] || id)) };
 })();

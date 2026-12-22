@@ -287,15 +287,32 @@ pub fn integration_panel(
 }
 
 /// A metadata provider as an integration: configured by its variable, asked when a page needs
-/// a record, so it has no jobs and no recorded state.
+/// a record, so it has no sync jobs. Only an explicit test establishes health.
 pub fn provider_panel(
     id: &str,
     name: &str,
     configured: bool,
     needs: Option<&str>,
     host: &str,
+    checks: &[Check],
 ) -> IntegrationPanel {
     let kind = kinds().into_iter().find(|k| k.kind == id);
+    let checks = if configured { checks } else { &[] };
+    let last = checks.first();
+    let (state, detail) = match last {
+        Some(c) if c.ok => ("ok", "Connection verified".to_string()),
+        Some(_) => ("down", "Connection test failed".to_string()),
+        // The API keeps its existing three states. A configured provider without a check
+        // has no last_check and the desktop displays Configured, not a health verdict.
+        None if configured => ("ok", "Configured".to_string()),
+        None => (
+            "warn",
+            needs.map_or_else(
+                || "Not configured".to_string(),
+                |var| format!("Not configured: {var} is not set"),
+            ),
+        ),
+    };
     IntegrationPanel {
         id: id.to_string(),
         kind: id.to_string(),
@@ -305,15 +322,8 @@ pub fn provider_panel(
             .as_ref()
             .map(|k| k.description.clone())
             .unwrap_or_default(),
-        state: if configured { "ok" } else { "warn" }.to_string(),
-        detail: if configured {
-            "Configured".to_string()
-        } else {
-            match needs {
-                Some(var) => format!("Not configured: {var} is not set"),
-                None => "Not configured".to_string(),
-            }
-        },
+        state: state.to_string(),
+        detail,
         version: None,
         address: Some(format!("https://{host}")),
         source: if configured { "environment" } else { "default" }.to_string(),
@@ -321,10 +331,14 @@ pub fn provider_panel(
         file: None,
         editable: false,
         configured,
-        last_check: None,
+        last_check: last.map(|c| c.at),
         last_sync: None,
-        latency_ms: None,
-        latency: Vec::new(),
+        latency_ms: last.and_then(|c| i32::try_from(c.ms).ok()),
+        latency: checks
+            .iter()
+            .rev()
+            .filter_map(|c| i32::try_from(c.ms).ok())
+            .collect(),
         counts: Value::Object(Default::default()),
         reads: kind.map(|k| k.reads).unwrap_or_default(),
         writes: Vec::new(),

@@ -325,13 +325,13 @@
         const finish = $('[data-finish]', root);
         reviewVerified = false; finish.disabled = true;
         body.innerHTML = String(html`<p class="su-note" role="status">Checking current connections and libraries…</p>`);
-        let all = integrations(), libraryRows = libs, reviewFields = fields, effective = null, feeds = null;
+        let snapshot = ints, all = integrations(), libraryRows = libs, reviewFields = fields, effective = null, feeds = null;
         if (MQ.live) {
           try {
             const [catalog, library, settings, connection, direct] = await Promise.all([
               readPart('integrations', 'integrations'), readPart('libraries', 'libraries'), readPart('settings', 'sections'), MQ.plexConnection.read(), readFeeds(),
             ]);
-            effective = connection; all = catalog.integrations; libraryRows = library.libraries; feeds = direct;
+            effective = connection; snapshot = catalog; all = catalog.integrations; libraryRows = library.libraries; feeds = direct;
             reviewFields = settings.sections.flatMap(s => (s.groups || []).flatMap(g => g.fields || []));
           } catch {
             body.innerHTML = String(html`<div role="alert">Could not verify current connections, libraries and settings. Retry before finishing.</div><button type="button" class="mq-btn" data-review-retry>Retry review</button>`);
@@ -381,6 +381,13 @@
             ['Optional integrations', optional.length ? named(optional) : 'None', settingsLink, 'Settings'],
           ];
         }
+        const currentTypes = new Map((snapshot?.types || [...types.values()]).map(t => [t.type, t]));
+        const roles = MQ.stack.build({ path: selectedPath, feeds, types: [...currentTypes.values()],
+          integrations: all.map(i => ({ ...i, group: i.group || currentTypes.get(i.type)?.group })),
+          nativeImport: snapshot?.nativeImport, placementWorker: snapshot?.placementWorker });
+        const { issues, gaps } = MQ.stack.inventory(roles);
+        if (issues.length || gaps.length) rows.push(['Needs attention',
+          MQ.stack.listWords([...issues.map(i => i.name || i.id), ...gaps.map(r => r.label)]), settingsLink, 'Review']);
         body.innerHTML = String(html`<div class="su-done" data-tone="${tone}">${icon(statusIcon, 'mq-icon--lg')}<div><b>${message}</b></div></div>
           <dl class="su-summary">${[
             ['Management path', pathNames[selectedPath], '#step=path', 'Change'],

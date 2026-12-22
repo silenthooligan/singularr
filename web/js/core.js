@@ -1152,19 +1152,19 @@
   const herePage = () => (location.pathname.split('/').pop() || 'index').replace(/\.html$/, '') || 'index';
   const stored = k => { try { return localStorage.getItem(k); } catch { return null; } };
   const store = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
-  /* The sidebar's Services line: the workspace's integrations that fail. No healthy dot where none is healthy, nor
-     where the page drawing the stack counts required roles needing attention (roles: MQ.stack.lacking, as Home
-     lists them). A stopgap until the workspace says it itself. */
-  function servicesLine(ws, roles = 0) {
-    const list = ws.integrations || [];
-    const bad = list.filter(i => i.state !== 'ok').length;
-    const words = bad ? `${MQ.plural(bad, 'integration')} ${bad === 1 ? 'needs' : 'need'} attention`
+  /* Integrations, Home and Setup share the same inventory. Other pages have just the workspace summary. */
+  function servicesLine(ws, inventory) {
+    const list = inventory ? inventory.services.filter(i => i.state !== 'off' && i.state !== 'configured') : (ws.integrations || []);
+    const bad = inventory ? inventory.issues.length : list.filter(i => i.state !== 'ok').length;
+    const roles = inventory?.gaps.length || 0;
+    const unknown = inventory?.unavailable || inventory?.unknown.length || 0;
+    const words = inventory?.unavailable ? 'Status unavailable' : bad && roles ? `${MQ.plural(bad + roles, 'issue')} across services`
+      : bad ? `${MQ.plural(bad, 'integration')} ${bad === 1 ? 'needs' : 'need'} attention`
       : roles ? `${MQ.plural(roles, 'role')} ${roles === 1 ? 'needs' : 'need'} attention`
-        : list.length ? `${MQ.plural(list.length, 'integration')} healthy` : 'No integrations';
-    return html`<span class="mq-dot" data-tone="${bad || roles || !list.length ? 'warn' : 'ok'}"></span><b>${ws.server?.name || 'Services'}</b><span>${words}</span>`;
+        : unknown ? 'Incomplete status' : list.length ? `${MQ.plural(list.length, 'integration')} healthy` : 'No integrations';
+    return html`<span class="mq-dot" data-tone="${bad || roles || unknown || !list.length ? 'warn' : 'ok'}"></span><b>${ws.server?.name || 'Services'}</b><span>${words}</span>`;
   }
-  /** Draws the Services line again once a page knows how many required roles need attention. */
-  MQ.servicesLine = (ws, roles) => { const line = $('.mq-server'); if (line) line.innerHTML = String(servicesLine(ws, roles)); };
+  MQ.servicesLine = (ws, inventory) => { const line = $('.mq-server'); if (line) line.innerHTML = String(servicesLine(ws, inventory)); };
   function sidebar(ws, current) {
     const row = it => {
       if (it.group) return html`<div class="mq-nav-label">${it.group}</div>`;

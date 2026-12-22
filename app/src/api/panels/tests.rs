@@ -255,12 +255,39 @@ fn the_types_and_groups_are_data() {
         false,
         Some("SINGULARR_TMDB_TOKEN"),
         "api.themoviedb.org",
+        &[],
     );
     assert_eq!(
         (tmdb.state.as_str(), tmdb.group.as_str()),
         ("warn", "metadata")
     );
     assert!(tmdb.detail.contains("SINGULARR_TMDB_TOKEN"));
+}
+
+#[test]
+fn provider_health_requires_a_test_and_uses_the_latest_result() {
+    let panel =
+        |checks: &[Check]| provider_panel("tmdb", "TMDB", true, None, "example.org", checks);
+    let failed = Check {
+        at: "2026-12-21T15:05:00Z".parse().unwrap(),
+        ok: false,
+        via: "test".to_string(),
+        ms: 12,
+        detail: "private upstream error".to_string(),
+    };
+    assert_eq!(panel(&[]).detail, "Configured");
+    assert!(panel(&[]).last_check.is_none());
+    let prior = Check {
+        at: "2026-12-21T15:04:00Z".parse().unwrap(),
+        ok: true,
+        ..failed.clone()
+    };
+    assert_eq!(panel(std::slice::from_ref(&prior)).state, "ok");
+    let result = panel(&[failed.clone(), prior]);
+    assert_eq!(result.state, "down");
+    assert_eq!(result.detail, "Connection test failed");
+    assert_eq!(result.last_check, Some(failed.at));
+    assert!(result.last_sync.is_none());
 }
 
 /// The five download clients are types of one group, each read, any number of each, each with

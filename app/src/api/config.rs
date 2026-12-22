@@ -277,18 +277,14 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
     }
     for p in state.metadata.list() {
         if matches!(p.id.as_str(), "tmdb" | "tvdb") && state.config.integration(&p.id).is_none() {
-            let mut panel =
-                provider_panel(&p.id, &p.name, p.configured, p.needs.as_deref(), &p.host);
-            let checks = checks::recent().of(&p.id);
-            if let Some(last) = checks.first() {
-                panel.last_check = Some(last.at);
-                panel.latency_ms = i32::try_from(last.ms).ok();
-            }
-            panel.latency = checks
-                .iter()
-                .rev()
-                .filter_map(|c| i32::try_from(c.ms).ok())
-                .collect();
+            let panel = provider_panel(
+                &p.id,
+                &p.name,
+                p.configured,
+                p.needs.as_deref(),
+                &p.host,
+                &checks::recent().of(&p.id),
+            );
             out.push(panel);
         }
     }

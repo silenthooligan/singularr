@@ -68,7 +68,7 @@
       const get = name => {
         if (!cache.has(name)) {
           const livePath = { 'integrations.json': '/integrations', 'libraries.json': '/libraries' }[name];
-          const data = MQ.live && livePath ? MQ.fetchJson(livePath).catch(() => MQ.maybe(name)) : MQ.maybe(name);
+          const data = MQ.live && livePath ? MQ.fetchJson(livePath).catch(() => name === 'integrations.json' ? null : MQ.maybe(name)) : MQ.maybe(name);
           cache.set(name, data);
         }
         return cache.get(name);
@@ -210,6 +210,7 @@
         const put = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
         for (const k of keys) {
           const v = values[k];
+          if (k === PATH) { cache.delete('integrations.json'); cache.delete('libraries.json'); pathRead = null; }
           if (k === 'appearance.density') { put('mq:density', v); document.documentElement.dataset.density = v; }
           if (k === 'appearance.startPage') put('mq:start', v);
           if (k === 'appearance.sidebar') {
@@ -256,7 +257,8 @@
 
       /* ------------------------------------------------------ integrations */
       function normalizeIntegrations(d) {
-        const out = d && Array.isArray(d.integrations) ? d : { integrations: [] };
+        const unavailable = MQ.live && !MQ.stack.valid(d);
+        const out = !unavailable && Array.isArray(d?.integrations) ? d : { integrations: [] };
         const types = new Map((out.types || []).map(t => [t.type, t]));
         out.groups = out.groups?.length ? out.groups : [{ id: 'other', label: 'Integrations' }];
         const list = out.integrations.map(i => ({ ...i, group: i.group || types.get(i.type)?.group || 'other', typeLabel: types.get(i.type)?.label || humanize(i.type) }));
@@ -272,7 +274,7 @@
           }
         }
         if (!out.groups.some(g => g.id === 'other') && list.some(i => !out.groups.some(g => g.id === i.group))) out.groups = [...out.groups, { id: 'other', label: 'Other' }];
-        return { ...out, integrations: list, typeMap: types };
+        return { ...out, unavailable, integrations: list, typeMap: types };
       }
       const subOf = i => MQ.join([i.name === i.typeLabel ? '' : i.typeLabel, i.role], ' · ');
       const countsText = i => MQ.join(Object.entries(i.counts || {}).map(([k, v]) => `${fmt.num(v)} ${COUNT[k] || humanize(k).toLowerCase()}`), ' · ');
@@ -334,6 +336,26 @@
         /* Live, the libraries are the server's or unknown: a sample's count is never shown as this installation's. */
         const [d, sources, inventory] = await Promise.all([integrationsData(), MQ.live ? MQ.send('GET', '/indexers') : null, MQ.live ? MQ.api('/libraries') : MQ.maybe('libraries.json')]);
         if (!slot.isConnected) return;
+        if (d.unavailable) {
+          MQ.servicesLine?.(ws, { unavailable: true, services: [], issues: [], gaps: [] });
+          const add = slot.closest('.st-body')?.querySelector('[data-add-integration]');
+          if (add) { add.disabled = true; add.title = 'Load integrations first'; }
+          slot.innerHTML = String(html`<div role="alert">Couldn't load integrations</div><button type="button" class="mq-btn">Retry</button>`);
+          $('button', slot).onclick = async e => {
+            const retry = e.currentTarget;
+            retry.disabled = true;
+            cache.delete('integrations.json');
+            try {
+              await PANELS.integrations(slot);
+              if (!slot.isConnected || !openers.integration) return;
+              if (add) { add.disabled = false; add.removeAttribute('title'); }
+              openFromHash();
+            } finally {
+              retry.disabled = false;
+            }
+          };
+          return;
+        }
         /* The direct indexers; unknown (null) when the server does not list them. The demo has none. */
         let feeds = !MQ.live ? [] : sources?.ok && Array.isArray(sources.data) ? sources.data : null;
         const path = MQ.stack.pathOf(d);
@@ -342,7 +364,7 @@
         /* The sidebar's Services line counts the required roles that need attention, as Home does. */
         const build = () => {
           roles = MQ.stack.build({ path, integrations: d.integrations, types: d.types, feeds, placementWorker: d.placementWorker, nativeImport: d.nativeImport, portal: ws.portal });
-          MQ.servicesLine?.(ws, MQ.stack.lacking(roles).length);
+          MQ.servicesLine?.(ws, MQ.stack.inventory(roles));
         };
         build();
         /* A role's count; none where what fills it could not be read. */
@@ -421,7 +443,7 @@
           if (!r) {
             MQ.table(host, { id: 'integration-roles', rows: roles, noun: 'role', pageSize: 0, api: 'GET /api/v1/integrations',
               searchPlaceholder: 'Filter roles or services', search: x => [x.label, x.line, fillWords(x)].join(' '),
-              views: [{ id: 'all', label: 'All' }, { id: 'attention', label: 'Needs attention', filter: x => x.attention }, { id: 'builtin', label: 'Built in', filter: x => x.builtIn },
+              views: [{ id: 'all', label: 'All' }, { id: 'attention', label: 'Affected roles', filter: x => x.attention }, { id: 'builtin', label: 'Built in', filter: x => x.builtIn },
                 { id: 'read', label: 'Read-only', filter: x => x.working.length && accessSummary(x.working) === 'Read-only' }, { id: 'off', label: 'Off', filter: x => x.state === 'off' }],
               columns: [
                 { key: 'label', label: 'Role', always: true, m: 'main', render: x => html`<div class="mq-cell-two"><a class="mq-link" href="${roleHref(x.id)}">${x.label}</a>${x.required ? html`<small>Required</small>` : ''}</div>` },
@@ -523,6 +545,7 @@
       }
       async function openIntegration(id) {
         const d = await integrationsData();
+        if (d.unavailable) return;
         const base = d.integrations.find(i => i.id === id);
         if (!base) { MQ.toast(`Integration ${id} not found`, 'warn'); MQ.hash.set({ open: null }); return; }
         const det = (await integrationDetail(id)) || {};
@@ -540,7 +563,7 @@
         const dr = MQ.drawer({
           title: i.name, sub: String(subOf(i)), wide: true, cls: 'st-drawer',
           art: mono(i.typeLabel || i.type, i.group),
-          head: html`<div class="mq-row st-dhead">${MQ.badge(i.state)}<span class="muted">${i.detail || ''}</span></div>`,
+          head: html`<div class="mq-row st-dhead">${MQ.badge(MQ.stack.stateOf(null, i))}<span class="muted">${i.configured === false ? 'Not configured' : i.detail || ''}</span></div>`,
           body: html`<div data-result></div>
             ${i.error ? html`<div>${MQ.callout(i.state === 'down' ? 'Not responding' : 'Responding with errors', i.detail || '', i.state === 'down' ? 'bad' : 'warn')}<details class="mq-why"><summary>Details</summary><code>${i.error}</code></details></div>` : ''}
             ${plexManage ? html`<a class="mq-btn" href="#tab=general&panel=plex" data-pc-manage>Manage Plex connection</a>` : ''}
@@ -1442,6 +1465,7 @@
 
       /* ------------------------------------------------------------ page events */
       function openFromHash() {
+        if (drawn === 'integrations' && !openers.integration) return;
         const type = MQ.hash.get('configure');
         if (type && drawn === 'integrations') {
           MQ.hash.set({ configure: null });
