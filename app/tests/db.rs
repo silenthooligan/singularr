@@ -95,6 +95,8 @@ mod library_folders;
 mod library_types;
 #[path = "db_cases/manager_acts.rs"]
 mod manager_acts;
+#[path = "db_cases/manager_connection.rs"]
+mod manager_connection;
 #[path = "db_cases/manager_imports.rs"]
 mod manager_imports;
 #[path = "db_cases/managers.rs"]

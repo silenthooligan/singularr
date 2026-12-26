@@ -35,6 +35,7 @@ pub mod imports;
 #[cfg(feature = "ssr")]
 pub mod journal;
 mod library_configuration;
+pub mod manager_connection;
 #[cfg(feature = "ssr")]
 pub mod metadata;
 #[cfg(feature = "ssr")]

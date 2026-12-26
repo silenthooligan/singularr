@@ -1676,3 +1676,46 @@ async fn only_the_owner_can_grant_the_site_permission_to_request() {
     assert!(transport.seen.lock().unwrap().is_empty());
     t.drop_db().await;
 }
+
+#[tokio::test]
+async fn successful_manager_sync_withholds_an_echoed_key_from_status() {
+    let Some(t) = TestDb::new("status_echo").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_radarr(&recorded, RADARR, "[]", "[]");
+    recorded.answer_once(
+        Method::Get,
+        "/system/status",
+        200,
+        r#"{"appName":"Radarr","version":"5.test-key.0"}"#,
+        &[],
+    );
+    let engine: Arc<dyn LibraryEngine> = Arc::new(Radarr::new(arr(
+        "radarr",
+        ArrKind::Radarr,
+        "radarr",
+        RADARR,
+        &outbound(recorded),
+    )));
+    let set = Arc::new(EngineSet::new(
+        vec![engine.clone()],
+        None,
+        slots(&[("radarr", "radarr", Some("radarr"))]),
+    ));
+    let journal = Journal::new();
+    let inputs = deps(
+        &t.pool,
+        &journal,
+        set.clone(),
+        &Arc::new(ActivePolicy::builtin()),
+    );
+    let (pass, _) = titles_pass(&inputs, &engine, true).await.unwrap();
+    assert!(pass.version.is_none());
+    set.report(&t.pool, &journal, "radarr", "titles", Ok(pass))
+        .await
+        .unwrap();
+    let state = statuses(&t.pool, &set).await.unwrap();
+    assert!(state[0].ok && state[0].version.is_none());
+    t.drop_db().await;
+}

@@ -26,15 +26,15 @@ use crate::core::config::{Integration, IntegrationType};
 use crate::core::db;
 use crate::core::error::{AppError, AppResult};
 use crate::core::model::{Area, EventQuery, Need, Paging};
-use crate::core::outbound::Access;
+use crate::core::outbound::{Access, OutboundError};
 use crate::core::runtime;
 use crate::core::schema::ProblemDoc;
 use crate::core::store as core_store;
 use crate::core::units;
-use crate::engines::Protocol;
 use crate::engines::access::{AccessBook, AccessState};
 use crate::engines::service::integration_view;
 use crate::engines::store as engine_store;
+use crate::engines::{EngineError, Protocol};
 use crate::settings::model::{FieldView, OptionView, SettingsSaved};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -452,7 +452,18 @@ fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec
     let mut name = own_field(&i.id, "name", "Name", "text", "connection");
     name.value = Some(json!(i.name));
     name.default = Some(json!(i.kind.label()));
-    let named = from_file || i.name != i.kind.label();
+    let workspace_name = i.workspace_key.as_ref().is_some_and(|p| p.name_editable);
+    if workspace_name {
+        name.source = if i.workspace_key.as_ref().is_some_and(|p| p.revision > 0) {
+            "saved"
+        } else {
+            "default"
+        }
+        .into();
+        name.restart = true;
+        name.help = "Edit this display name in Manage.".into();
+    }
+    let named = !workspace_name && (from_file || i.name != i.kind.label());
     let name_var = format!(
         "{}_NAME",
         i.url_var.strip_suffix("_URL").unwrap_or(&i.url_var)
@@ -486,6 +497,11 @@ fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec
     } else {
         format!("Read from {} in the environment", i.secret_var)
     };
+    if i.workspace_key.is_some() {
+        secret.env = None;
+        secret.source = "saved".into();
+        secret.help = "Write-only workspace key. Restart Singularr after saving.".into();
+    }
     let mut out = vec![
         fixed(name, named, (!from_file).then_some(name_var)),
         fixed(address, i.url.is_some(), Some(i.url_var.clone())),
@@ -716,15 +732,32 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
                     Some(engine) => engine
                         .status()
                         .await
-                        .map(|info| {
-                            let app = info.app.clone().unwrap_or_else(|| label.to_string());
-                            let detail = match &info.version {
-                                Some(v) => format!("{app} {v}"),
-                                None => app,
-                            };
-                            (info.version, detail)
+                        // Report a rejected credential without logging the manager's reply.
+                        .map_err(|error| match error {
+                            EngineError::Outbound(OutboundError::Status {
+                                status: 401 | 403,
+                                ..
+                            }) => "Unauthorized".to_string(),
+                            _ => {
+                                "Manager check failed. Verify the address and API key.".to_string()
+                            }
                         })
-                        .map_err(|e| e.to_string()),
+                        .and_then(|info| {
+                            if info
+                                .app
+                                .as_deref()
+                                .is_some_and(|app| !app.eq_ignore_ascii_case(i.kind.as_str()))
+                            {
+                                return Err(
+                                    "The address answered as a different manager type.".to_string()
+                                );
+                            }
+                            let version = info.version;
+                            let detail = version
+                                .as_ref()
+                                .map_or_else(|| label.to_string(), |v| format!("{label} {v}"));
+                            Ok((version, detail))
+                        }),
                     None => Err("Not configured".to_string()),
                 },
                 Some(Kind::DownloadClient) => match state.engines.download_client(id) {
@@ -1388,6 +1421,7 @@ fn service_credential<'a>(config: &'a crate::core::config::Config, field: &str) 
             let service = config.integration(id)?;
             if !matches!(key, "apiKey" | "token")
                 || key != panels::secret_key(service.kind)
+                || service.workspace_key.is_some()
                 || service.source == "saved"
                 || service.secret_var.starts_with("SINGULARR_")
                 || service.secret_var == "DATABASE_URL"

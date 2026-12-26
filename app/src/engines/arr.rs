@@ -112,6 +112,40 @@ impl Endpoint for Configured {
         if kind != Read::Optional || res.status != 404 {
             expect_ok(&url, &res)?;
         }
+        if path == "/api/v3/system/status" {
+            // Both Test and scheduled reads publish this status. Keep the key
+            // at the transport boundary, even if the server echoes it in JSON.
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Status {
+                app_name: Option<String>,
+                version: Option<String>,
+            }
+            let status: Status =
+                serde_json::from_slice(&res.body).map_err(|_| EngineError::Decode {
+                    engine: self.id.clone(),
+                    what: "system status",
+                    message: "Invalid manager status".into(),
+                })?;
+            let version = status.version.filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 48
+                    && v.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+                    && !v.contains(&self.api_key)
+            });
+            let app = status.app_name.map(|name| {
+                if name.eq_ignore_ascii_case("radarr") {
+                    "Radarr"
+                } else if name.eq_ignore_ascii_case("sonarr") {
+                    "Sonarr"
+                } else {
+                    "Unknown manager"
+                }
+            });
+            res.body = serde_json::json!({"appName":app,"version":version})
+                .to_string()
+                .into_bytes();
+        }
         res.headers.clear();
         Ok(res)
     }

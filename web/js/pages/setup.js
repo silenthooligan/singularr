@@ -119,6 +119,8 @@
         const active = currentPath();
         const managers = installedManagers().map(i => i.name).join(', ');
         const locked = !pathField?.editable || (MQ.live && MQ.sampled.has('settings.json'));
+        const incomplete = MQ.live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches
+          ? integrations().filter(i => ['radarr', 'sonarr'].includes(i.type) && i.configured === false) : [];
         const guidance = managers ? `Configured services: ${managers}. To use Native, remove their connection settings and recreate the workspace service.`
           : pathField?.source === 'environment' ? 'The deployment sets the path with SINGULARR_MANAGEMENT_PATH.'
           : 'This account can view the current setup path.';
@@ -132,6 +134,8 @@
           <div class="su-path-details" aria-live="polite"></div>
           ${locked ? html`<p class="su-note">Current path · ${pathNames[active]}<span>${guidance}</span></p>` : ''}
           ${!locked && !installedManagers().length ? html`<p class="su-need" data-path-need hidden><span>${MQ.stack.NEEDS_MANAGER}</span><span class="su-need-links">${[...types.values()].filter(t => t.selectsConnected).map(service)}</span></p>` : ''}
+          ${incomplete.length ? html`<div class="su-need"><span>Finish an existing connection before adding a new manager.</span>
+            <span class="su-need-links">${incomplete.map(i => html`<a class="mq-chip" data-incomplete-manager="${i.id}" href="${MQ.to('settings', null, {tab:'integrations',service:i.id,open:i.id})}">Manage ${i.name} · ${i.id}</a>`)}</span></div>` : ''}
           <details class="su-helpers">
             <summary>Music, subtitles, retention and cleanup</summary>
             <p>On either path, you can browse the music in Plex. Use separate tools to download new albums, find subtitles, apply retention rules or clean up downloads automatically.</p>
@@ -374,7 +378,7 @@
           const managers = connected.filter(i => groupOfRow(i) === 'managers');
           rows = [
             ['Managers', managers.length ? named(managers) : missing, '#step=integrations', 'Change'],
-            ['Integrations', MQ.plural(connected.length, 'configured integration'), '#step=integrations', 'Change'],
+            ['Integrations', MQ.plural(connected.length, 'configured integration'), settingsLink, 'Settings'],
           ];
         } else {
           const clients = connected.filter(i => groupOfRow(i) === 'downloads');

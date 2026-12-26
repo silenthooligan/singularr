@@ -402,3 +402,17 @@
   .sv-review :is(dt,dd) { margin: 0; padding: 10px; border-top: 1px solid var(--line-2); overflow-wrap: anywhere; }
   .sv-review dd { color: var(--text-2); }
 }
+
+@layer pages {
+  .mc-editor, .mc-editor [data-maintain] { display: grid; gap: 16px; overflow-wrap: anywhere; }
+  .mc-target { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 14px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--sunk); }
+  .mc-target span { flex-basis: 100%; color: var(--text-2); }
+  .mc-editor :is(ol, p) { line-height: 1.55; margin: 0; }
+  .mc-editor ol { padding-inline-start: 1.3em; }
+  .mc-editor li + li { margin-block-start: 8px; }
+  .mc-editor p:empty { display: none; }
+  .mc-source { display: grid; gap: 8px; }
+  .mc-source div { display: grid; grid-template-columns: 6rem minmax(0, 1fr); gap: 10px; }
+  .mc-source dt { color: var(--text-2); }
+  .mc-editor [data-review-change], .mc-editor .mc-pending { padding: 12px 16px; border-inline-start: 3px solid var(--accent); background: var(--sunk); }
+}

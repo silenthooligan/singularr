@@ -575,6 +575,8 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/requests/intents/{id}/decline"),
     ("post", "/requests/intents/{id}/search"),
     ("post", "/requests/intents/{id}/retry"),
+    ("get", "/manager-connections/{id}"),
+    ("put", "/manager-connections/{id}"),
     ("get", "/integrations/plex/connection"),
     ("put", "/integrations/plex/connection"),
     ("delete", "/integrations/plex/connection"),
@@ -862,6 +864,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Request and account removals"
         } else if path == "/settings/credential" {
             "Reading a service credential"
+        } else if path == "/manager-connections/{id}" {
+            "Manager connection credentials"
         } else if path == "/integrations/plex/connection" {
             "Plex connection credentials"
         } else if matches!(path, "/setup" | "/setup/managers") {
@@ -938,6 +942,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
     }
     if path == "/settings/credential" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's same-origin browser session only.".into();
+    }
+    if path == "/manager-connections/{id}" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone can maintain a workspace manager credential."
+            .to_owned();
     }
     if path == "/integrations/plex/connection" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages Plex connection credentials."

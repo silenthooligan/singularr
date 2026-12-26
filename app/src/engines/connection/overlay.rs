@@ -56,6 +56,7 @@ pub fn with_saved_plex(config: &Config, server: &MediaServerConfig) -> Result<Co
                 access_var: String::new(),
                 source: "saved",
                 secret_optional: false,
+                workspace_key: None,
             });
             effective.integrations.last_mut().expect("added Plex")
         }

@@ -630,14 +630,18 @@
         const related = integrationGroups().filter(g => (i.group === 'metadata' && g.id === 'metadata')
           || (i.type === 'radarr' && g.id === 'movieImports') || (i.group === 'processing' && g.id === 'processing')
           || (g.id === 'connections' && i.group !== 'metadata'));
-        const note = plexManage ? 'Use Manage Plex connection to review the server and sign-in.'
+        const manager = MQ.live && MQ.caller?.kind === 'owner' && ['radarr', 'sonarr'].includes(i.type);
+        const workspaceKey = manager && MQ.managerConnection.local(fields);
+        const note = workspaceKey ? 'Edit the workspace key for this instance. The installation fixes its address and read-only access.'
+          : manager ? (file ? 'The instance file fixes this address. The application environment supplies the key.' : 'The application environment controls this connection.') + ' Open Edit connection for the exact settings and recovery steps.'
+          : plexManage ? 'Use Manage Plex connection to review the server and sign-in.'
           : editable ? (locked ? 'Your account can view this connection.' : 'Edit available fields in Connection below. Save applies them to this workspace.')
           : external ? (file ? 'Edit the service address in the instance file. Update its credential in the application environment.'
             : 'Edit the connection in the application environment.') + ' Restart Singularr with the updated configuration, then select Test.'
           : 'This connection is read-only here.';
         return html`<section class="sv-edit"><h3>Connection settings</h3><p>${note}</p>
           ${i.actions?.length ? html`<p>Access controls individual actions. Changing access leaves the connection and service settings unchanged.</p>` : ''}
-          <div class="sv-steps">${fields.length ? html`<button class="mq-link" type="button" data-connection-fields>${editable && !locked ? 'Edit connection' : 'View connection'} ${icon('down', 'mq-icon--sm')}</button>` : ''}
+          <div class="sv-steps">${manager ? html`<button class="mq-btn mq-btn--sm" type="button" data-maintain-manager>Edit connection</button>` : ''}${fields.length ? html`<button class="mq-link" type="button" data-connection-fields>${editable && !locked ? 'Edit connection' : 'View connection'} ${icon('down', 'mq-icon--sm')}</button>` : ''}
             ${related.map(g => html`<a class="mq-link" href="${configHref(g.id)}">${g.label} ${icon('right', 'mq-icon--sm')}</a>`)}</div></section>`;
       }
       async function openIntegration(id) {
@@ -705,6 +709,7 @@
           onClose,
         });
         dr.el.dataset.integration = id;
+        $('[data-maintain-manager]', dr.el)?.addEventListener('click', () => MQ.managerConnection.open(i, conn.fields, dr.el));
         $('[data-connection-fields]', dr.el)?.addEventListener('click', () => {
           const group = $('.st-dgroups .st-group', dr.el);
           group.tabIndex = -1;

@@ -415,6 +415,18 @@ pub async fn sealed_count(conn: &mut PgConnection, column: &str) -> Result<i64, 
     .await
 }
 
+/// The credentials bound to this installation and each manager's fixed identity.
+pub async fn manager_keys(
+    conn: &mut PgConnection,
+) -> Result<Vec<crate::engines::manager_connection::Saved>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT installation::text, manager, kind, m.endpoint, display_name, m.revision, sealed_key
+                  FROM manager_connections m CROSS JOIN plex_connection p WHERE p.singleton",
+    )
+    .fetch_all(conn)
+    .await
+}
+
 /// The saved Plex token: the installation, the address, the revision and the sealed token.
 pub type PlexToken = (String, String, i64, Vec<u8>);
 
@@ -551,6 +563,10 @@ END $$;"#,
         ],
     ),
     (89, &[r#"REVOKE ALL ON native_fulfillments FROM PUBLIC;"#]),
+    (
+        113,
+        &[r#"REVOKE ALL ON TABLE manager_connections FROM PUBLIC;"#],
+    ),
 ];
 
 /// The privileges of the migrations among `versions`, set again in the caller's transaction.
@@ -568,6 +584,7 @@ pub async fn set_privileges(conn: &mut PgConnection, versions: &[i64]) -> Result
 
 /// The relations the migrations take every privilege of from PUBLIC.
 const CLOSED_RELATIONS: &[&str] = &[
+    "manager_connections",
     "plex_connection",
     "episode_fulfillments",
     "episode_fulfillment_facts",

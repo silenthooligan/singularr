@@ -144,6 +144,20 @@ async fn seed_sealed(pool: &PgPool, key: &CredentialKey, at: &str) {
             .fetch_one(pool)
             .await
             .unwrap();
+    let manager = singularr::engines::manager_connection::Saved {
+        installation: installation.clone(),
+        manager: "catalog".into(),
+        kind: "radarr".into(),
+        endpoint: at.into(),
+        display_name: None,
+        revision: 1,
+        sealed_key: vec![],
+    };
+    let secret = key
+        .seal(manager.context().as_bytes(), b"fixture-manager-key")
+        .unwrap();
+    sqlx::query("INSERT INTO manager_connections(manager,kind,endpoint,revision,sealed_key) VALUES('catalog','radarr',$1,1,$2)")
+        .bind(at).bind(secret).execute(pool).await.unwrap();
     let context = singularr::engines::connection::token_context(&installation, at, 1);
     let token = key
         .seal(context.as_bytes(), b"plex-token-of-the-backup")
@@ -627,7 +641,7 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
         );
     }
     assert!(
-        checked.lines.iter().any(|l| l.contains("5 of 5")),
+        checked.lines.iter().any(|l| l.contains("6 of 6")),
         "{:?}",
         checked.lines
     );
@@ -802,7 +816,7 @@ async fn restore_refuses_what_it_cannot_trust_and_loads_nothing() {
         .await
         .unwrap();
     match &checked.verdict {
-        Verdict::Failed(why) => assert!(why.contains("0 of 3"), "{why}"),
+        Verdict::Failed(why) => assert!(why.contains("0 of 4"), "{why}"),
         v => panic!("{v:?}"),
     }
     let e = backup::restore_check(&setup, &made.folder, &url_of(&scratch.name), false)
@@ -1175,7 +1189,7 @@ async fn a_check_whose_seal_does_not_verify_is_not_verified() {
     assert_eq!((result.as_str(), sealed), ("failed", Some(false)));
     // The load and every other check held: what fails it is the seal alone.
     assert!(
-        checked.lines.iter().any(|l| l.contains("3 of 3")),
+        checked.lines.iter().any(|l| l.contains("4 of 4")),
         "{:?}",
         checked.lines
     );

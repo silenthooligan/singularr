@@ -27,6 +27,8 @@ pub mod deluge;
 pub mod feeds;
 #[cfg(feature = "ssr")]
 pub mod hush;
+#[cfg(feature = "ssr")]
+pub mod manager_connection;
 pub(crate) mod provider_accounts;
 // The processing bridge's worker flows, read for the parity of the controller's flows. Its
 // file is this repository's own: a build without `bridge-parity` has no worker flows to compare.

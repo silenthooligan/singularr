@@ -132,8 +132,6 @@ async fn serve_owner() -> Result<(), String> {
     // The install sets the recorder, so it comes before anything records a metric.
     let metrics = front::Metrics::install();
     let config = Config::from_env().map_err(|e| e.to_string())?;
-    // The whole configuration, with every secret replaced.
-    println!("{config}");
     if config.bootstrap.edge_token_placeholder {
         // The identity middleware would take the placeholder for the token, which anyone can
         // guess.
@@ -166,6 +164,11 @@ async fn serve_owner() -> Result<(), String> {
         .await
         .map_err(|e| format!("the migrations could not be applied: {e}"))?;
     tracing::info!("database migrations are applied");
+    let config = singularr::engines::manager_connection::apply(&pool, config)
+        .await
+        .map_err(|_| "Could not resolve saved manager connections".to_owned())?;
+    // Print the redacted startup diagnostics after resolving workspace keys.
+    println!("{config}");
     // The portal's role, when a portal password is set (requests::role). A refusal is one
     // warning. The start goes on.
     singularr::requests::role::keep(&pool, &config.portal_role)

@@ -51,6 +51,7 @@ pub const SIGN_IN: &[&str] = &["owner_codes", "owner_devices", "owner_sessions"]
 /// The sealed columns, as `table.column`: each value opens with the connection key under the
 /// context its owner builds.
 pub const SEALED: &[&str] = &[
+    "manager_connections.sealed_key",
     "native_indexers.sealed_key",
     "owner_account.totp_key_sealed",
     "owner_account.totp_pending_sealed",
@@ -67,6 +68,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "setup_state",
             "integration_access",
             "integration_actions",
+            "manager_connections",
         ],
     ),
     ("Keys and grants", &["api_keys"]),
@@ -1411,11 +1413,16 @@ async fn check_opened(
 
 /// How many of the sealed values open with `key`, of how many, each under the context its owner
 /// seals it for. What they hold is dropped unread.
-async fn open_sealed(
+pub(crate) async fn open_sealed(
     conn: &mut PgConnection,
     key: Option<&CredentialKey>,
 ) -> Result<(usize, usize), sqlx::Error> {
     let mut sealed: Vec<(String, Vec<u8>)> = Vec::new();
+    if store::has_table(conn, "manager_connections").await? {
+        for row in store::manager_keys(conn).await? {
+            sealed.push((row.context(), row.sealed_key));
+        }
+    }
     if store::has_table(conn, "plex_connection").await? {
         for (installation, endpoint, revision, token) in store::plex_tokens(conn).await? {
             let context =

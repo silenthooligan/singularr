@@ -1370,6 +1370,13 @@ fn origin_key(url: &Url) -> Option<String> {
     Some(format!("{}://{}", url.scheme(), host_key(url)?))
 }
 
+/// True when both addresses occupy the same allowlist slot, including
+/// equivalent default ports, host spellings and trailing slashes.
+pub fn same_integration_base(a: &str, b: &str) -> bool {
+    let key = |address: &str| Url::parse(address).ok().and_then(|url| rule_key(&url));
+    key(a).is_some_and(|left| Some(left) == key(b))
+}
+
 /// What a rule is listed by: the origin, then the path of the address without its last `/`
 /// (nothing for an address at the root).
 fn rule_key(url: &Url) -> Option<String> {

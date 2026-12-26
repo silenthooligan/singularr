@@ -97,7 +97,12 @@ async fn a_failed_read_of_a_manager_names_no_host_or_path() {
     };
     use serde_json::json;
     let recorded = Recorded::new();
-    recorded.answer(Method::Get, "/api/v3/system/status", 401, "");
+    recorded.answer(
+        Method::Get,
+        "/api/v3/system/status",
+        401,
+        "untrusted-manager-response",
+    );
     recorded.fail(
         Method::Get,
         "/api/v3/parse",
@@ -110,6 +115,7 @@ async fn a_failed_read_of_a_manager_names_no_host_or_path() {
     let test = "/api/v1/integrations/radarr/test";
     let (status, _, tested) = call(&app, "POST", test, &owner, None).await;
     assert_eq!(status, StatusCode::OK, "{tested}");
+    assert!(!tested.to_string().contains("untrusted-manager-response"));
     assert_eq!(
         (&tested["ok"], &tested["detail"]),
         (&json!(false), &json!("Unauthorized"))
