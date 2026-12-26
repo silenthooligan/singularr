@@ -309,8 +309,11 @@ pub async fn directory(
              SELECT person_id,person,at,-id FROM connected
              UNION ALL
              SELECT i.seerr_user_id,i.display_name,i.created_at,-i.id FROM request_intents i
-             JOIN episode_fulfillment_facts f ON f.id=i.id
-             WHERE $1 AND i.tmdb_id>0 AND i.episode_number>0 AND i.seasons[1]>=0
+             WHERE $1 AND i.tmdb_id>0 AND i.seerr_user_id IS NOT NULL
+               AND ((i.episode_number>0 AND i.seasons[1]>=0
+                     AND EXISTS (SELECT FROM episode_fulfillment_facts f WHERE f.id=i.id))
+                    OR (i.kind IN ('movie','show') AND EXISTS
+                        (SELECT FROM native_request_states n WHERE n.id=i.id)))
          ), counts AS (
              SELECT requested_by_id AS id, count(*) AS total,
                     (array_agg(requested_by ORDER BY requested_at DESC, id DESC))[1] AS name

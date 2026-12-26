@@ -450,7 +450,7 @@
           ${actions.length ? html`<p class="dl-recovery" id="recovery-hint">${actions.includes('retry') ? 'Retry checks this import again and may place missing files. ' : ''}${actions.includes('cancel') ? 'Cancel stops this import. ' : ''}The download and placed files stay in place.</p>` : ''}
           ${imp ? html`<div class="dl-files">${importSection({profile:imp.profile}, imp, true)}</div>` : ''}`);
         controls.innerHTML = String(MQ.join(actions.map(a => html`<button class="mq-btn${a === 'retry' ? ' mq-btn--primary' : ''}" type="button"
-          aria-describedby="recovery-hint" data-recover="${a}">${IMPORT_ACT[a][0]}</button>`)));
+          aria-describedby="recovery-hint" data-recover="${a}">${a === 'retry' ? 'Retry import' : IMPORT_ACT[a][0]}</button>`)));
         if (imp) showRecovery(host,imp);
       } catch { current = null; host.textContent = (message + ' Delivery details unavailable. Refresh to check the current state.').trim(); }
       finally { busy = false; }

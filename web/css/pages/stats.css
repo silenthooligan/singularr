@@ -111,6 +111,10 @@
 
   .st-filterbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
   .st-stream { display: inline-flex; align-items: center; gap: 6px; }
+  .st-play-scope:not([hidden]) {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px;
+    font-weight: 600; font-size: var(--fs-md); overflow-wrap: anywhere;
+  }
   .st-filters { flex-wrap: wrap; gap: 8px; margin-block-end: var(--s3); }
   .st-filters .mq-input[type="date"] { block-size: 32px; inline-size: auto; }
   .st-credit { margin-block-start: 8px; color: var(--text-2); font-size: var(--fs-sm); }

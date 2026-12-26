@@ -817,13 +817,13 @@
     (node.querySelector('[autofocus]') || node.querySelector('[data-close]'))?.focus();
     return close;
   }
-  /** The side drawer. opts: title, sub, art (markup), head (markup under the title), body, foot (markup), wide, cls, onClose. Returns {el, close}. */
+  /** The side drawer. opts: title, sub, art (markup), head (markup under the title), body, foot (markup), wide, cls, canClose, onClose. Returns {el, close}. */
   MQ.drawer = opts => {
     MQ.drawer.current?.close();
     const el = MQ.el(html`<aside class="mq-drawer${opts.wide ? ' mq-drawer--wide' : ''}${opts.cls ? ' ' + opts.cls : ''}" role="dialog" aria-modal="true" aria-label="${opts.label || opts.title || 'Details'}">
       <header class="mq-drawer-head">${opts.art || ''}<div><h2>${opts.title}</h2>${opts.sub ? html`<p>${opts.sub}</p>` : ''}${opts.head || ''}</div><button class="mq-btn mq-btn--ghost mq-btn--icon" data-close aria-label="Close">${icon('x')}</button></header>
       <div class="mq-drawer-body">${opts.body || ''}</div>${opts.foot ? html`<footer class="mq-drawer-foot">${opts.foot}</footer>` : ''}</aside>`);
-    const close = overlay(el, { onClose: () => { MQ.drawer.current = null; opts.onClose?.(); } });
+    const close = overlay(el, { canClose: opts.canClose, onClose: () => { MQ.drawer.current = null; opts.onClose?.(); } });
     return (MQ.drawer.current = { el, close });
   };
   MQ.dialog = opts => {
@@ -1177,7 +1177,7 @@
       }),
       ...(desktop ? watching : []),
       { group: desktop ? 'Acquire' : 'Manage' },
-      { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...kinds, sub('People', { tab: 'people' }), ...(desktop && MQ.live && MQ.caller?.kind === 'owner' ? [sub('Viewer access', { tab: 'viewers' })] : [])] },
+      { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' }), ...(desktop && MQ.live && MQ.caller?.kind === 'owner' ? [sub('Viewer access', { tab: 'viewers' })] : [])] },
       { id: 'activity', label: desktop ? 'Downloads' : 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [...activity, ...kinds] : kinds },
       ...(desktop ? [{ group: 'Automate' }] : []),
       ...((desktop && (!MQ.live || MQ.permits('processing'))) || (ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',

@@ -516,6 +516,12 @@ fn filters(qb: &mut QueryBuilder<Postgres>, f: &Filter) {
     if let Some(title) = f.title_id {
         qb.push(" AND p.title_id = ").push_bind(title);
     }
+    if let Some((season, episode)) = f.episode {
+        qb.push(" AND p.kind = 'episode' AND p.season = ")
+            .push_bind(season)
+            .push(" AND p.episode = ")
+            .push_bind(episode);
+    }
     if let Some(decision) = &f.decision {
         qb.push(" AND p.decision = ").push_bind(decision.clone());
     }

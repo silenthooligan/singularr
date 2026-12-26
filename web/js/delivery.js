@@ -77,6 +77,9 @@
   function summary(d, full = false) {
     const [label,tone,next] = status(d);
     const id = titleId(d);
+    const single = d.kind === 'show' && d.season != null && d.episodes.length === 1;
+    const watch = { tab: 'history', title: id, range: 'all' };
+    if (single) Object.assign(watch, { season: String(d.season), episode: String(d.episodes[0]) });
     const stamp = d.availableAt || d.updatedAt || d.reportedAt || latest(d);
     const responsible = d.availableAt ? 'Media server' : d.importId ? 'Singularr Native' : d.client;
     return html`<section class="dl-summary" data-delivery="${d.act}">
@@ -90,7 +93,7 @@
       <nav>${full && d.intent ? html`<a class="mq-link" href="${MQ.to('requests', null, {kind:d.kind, id:'native-' + d.intent})}">Request #${d.intent}</a>` : ''}
         ${full ? '' : html`<a class="mq-link" href="${historyLink(d)}">Download history · #${d.act}</a>`}
         <a class="mq-link" href="${MQ.to('title',{id},{at:'library'})}">Files</a>
-        <a class="mq-link" href="${MQ.to('stats',null,{tab:'history',title:id,range:'all'})}">${d.kind === 'show' ? 'Show watch history' : 'Watch history'}</a>
+        <a class="mq-link" href="${MQ.to('stats', null, watch)}">${single ? fmt.ep(d.season, d.episodes[0]) + ' watch history' : d.kind === 'show' ? 'Show watch history' : 'Watch history'}</a>
       </nav></section>`;
   }
   async function attach(host, filters) {

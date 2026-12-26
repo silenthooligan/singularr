@@ -13,14 +13,14 @@
   const WAIT = ['requested', 'pending'];
   const isReceipt = r => /^connected-[1-9]\d*$/.test(r?.id || '');
   const receiptLabel = r => r.note || 'Awaiting an update';
-  const MOVING = ['approved', 'missing', 'searching', 'downloading', 'importing', 'awaitingPlex', 'processing', 'attention', 'failed'];
+  const ATTENTION = ['attention', 'failed', 'missing'];
   const DONE = ['available', 'partial'];
   const ORDER = ['requested', 'pending', 'attention', 'failed', 'missing', 'approved', 'searching', 'downloading', 'importing', 'awaitingPlex', 'processing', 'partial', 'available', 'declined'];
   const VIEWS = [
     { id: 'all', label: 'All', test: () => true },
     { id: 'waiting', label: 'Pending', tone: 'warn', word: 'pending', test: r => WAIT.includes(r.status) },
-    /* Every status has a view: what is not waiting, done or declined is in progress, a status this list does not name too. */
-    { id: 'moving', label: 'In progress', tone: 'info', word: 'in progress', test: r => !WAIT.includes(r.status) && !DONE.includes(r.status) && r.status !== 'declined' },
+    { id: 'attention', label: 'Needs attention', tone: 'bad', word: 'needing attention', test: r => ATTENTION.includes(r.status) },
+    { id: 'moving', label: 'In progress', tone: 'info', word: 'in progress', test: r => !WAIT.includes(r.status) && !ATTENTION.includes(r.status) && !DONE.includes(r.status) && r.status !== 'declined' },
     { id: 'available', label: 'Available', tone: 'ok', word: 'available', test: r => DONE.includes(r.status) },
     { id: 'declined', label: 'Declined', tone: 'mute', word: 'declined', test: r => r.status === 'declined' },
   ];
@@ -236,14 +236,21 @@
       if (!localCache.has(x.id)) localCache.set(x.id, { rules: [], ...x, local: true });
       return localCache.get(x.id);
     });
+    if (Array.isArray(data.window?.native) && natives) {
+      natives.rows.clear();
+      for (const item of data.window.native) {
+        const row = MQ.nativeRequests.mapped(item);
+        if (row) natives.rows.set(row.id, row);
+      }
+    }
     const native = [...(natives?.rows.values() || [])];
     /* A viewer's episode request waiting for the owner is also a Native request. With a show manager it stays an episode
        request too, each row its own way to fulfill it; without one, or once the owner decided it as Native, the Native
        row alone. */
     const nativeState = new Map(native.map(r => [r.nativeId, r.status]));
-    const manager = (MQ.workspace?.integrations || []).some(i => i.type === 'sonarr');
+    const manager = (MQ.workspace?.integrations || []).some(i => i.type === 'sonarr' && i.configured !== false);
     const episodes = (data.window ? data.window.episodes.map(MQ.episodes.mapped) : [...(inbox?.rows.values() || [])])
-      .filter(r => !r || !nativeState.has(r.intentId) || (manager && nativeState.get(r.intentId) === 'requested'));
+      .filter(r => data.window?.native || !r || !nativeState.has(r.intentId) || (manager && nativeState.get(r.intentId) === 'requested'));
     return [...local, ...native, ...episodes, ...(data.requests || [])].filter(r => r && r.title && r.title.id);
   }
 
@@ -300,7 +307,10 @@
       : MQ.act('Decline', { icon: 'x', needs: 'requests' });
     return html`<span class="rq-acts">${approve}${decline}</span>`;
   }
-  const rowEnd = r => isReceipt(r) ? html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-receipt="${r.id}" aria-label="Details for ${r.title.title}">Details</button>` : r.nativeId ? html`<button type="button" class="mq-btn mq-btn--sm" data-native-open="${r.id}" aria-label="Manage ${r.title.title}">Manage</button>` : r.intentId ? html`<button type="button" class="mq-btn mq-btn--sm" data-episode-open="${r.id}" aria-label="Manage ${r.title.title} ${r.code}">Manage</button>` : (isWait(r) ? decide(r) : html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-more aria-label="More actions">${icon('more')}</button>`);
+  const rowEnd = r => isReceipt(r) ? html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-receipt="${r.id}" aria-label="Details for ${r.title.title}">Details</button>` : r.nativeId && r.managerChoice ? html`<span class="rq-acts">
+    <button type="button" class="mq-btn mq-btn--sm" data-native-open="${r.id}" aria-label="Manage ${r.title.title} ${r.code} in Native">Native</button>
+    <button type="button" class="mq-btn mq-btn--sm" data-episode-open="episode-${r.nativeId}" aria-label="Review ${r.title.title} ${r.code} with Sonarr">Sonarr</button>
+  </span>` : r.nativeId ? html`<button type="button" class="mq-btn mq-btn--sm" data-native-open="${r.id}" aria-label="Manage ${r.title.title}">Manage</button>` : r.intentId ? html`<button type="button" class="mq-btn mq-btn--sm" data-episode-open="${r.id}" aria-label="Manage ${r.title.title} ${r.code}">Manage</button>` : (isWait(r) ? decide(r) : html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-more aria-label="More actions">${icon('more')}</button>`);
 
   /* --------------------------------------------------------------- columns */
   function columns(kind) {
@@ -387,6 +397,24 @@
     return html`<ol class="mq-timeline">${events.map(e => html`<li><time>${fmt.datetime(e.at)}</time><div data-tone="${TONE[e.stage] || 'mute'}"><b>${e.title}</b><p>${e.detail}</p></div></li>`)}
       ${now ? html`<li><time>Now</time><div data-tone="${TONE[r.status] || 'mute'}"><b>${statusLabel(r)}</b></div></li>` : ''}</ol>`;
   }
+  // The table rebuilds its rows for a hash change. Remember which control opened
+  // the drawer, including when the row has both a title link and a Manage button.
+  let requestOpener = null, pendingReturn = null;
+  function restoreOpener(id, attr) {
+    const tag = requestOpener?.id === id ? requestOpener.tag : '';
+    requestOpener = null;
+    const restore = () => {
+      if (openId || MQ.drawer.current || document.activeElement !== document.body) return;
+      if (pendingWindow) { pendingReturn = restore; return; }
+      const retry = document.querySelector('[data-retry-window]');
+      if (retry) { retry.focus(); return; }
+      const back = document.querySelector(`${tag}[${attr}="${CSS.escape(id)}"]`) ||
+        document.querySelector('[data-rqview][aria-pressed="true"]');
+      back?.focus({ preventScroll: true });
+    };
+    queueMicrotask(restore);
+  }
+
   function openReceipt(r, id = r.id) {
     openId = id;
     const show = kindOf(r) === 'show';
@@ -396,9 +424,10 @@
     const heading = r.note || 'Awaiting an update';
     return MQ.drawer({
       title: html`<a href="${MQ.link(t.id)}">${t.title}</a>${t.year ? html` <span class="muted">(${t.year})</span>` : ''}`,
-      label: t.title, sub: 'Viewer request',
+      label: t.title, sub: 'Viewer request · Connected stack',
       body: html`
         <h4>Status</h4>${MQ.stateDot(r.status, heading)}
+        ${ATTENTION.includes(r.status) ? html`<p class="dl-recovery">Check the request in Seerr before submitting it again.</p>` : ''}
         <h4>Request</h4><p>${scope} · ${r.target || 'HD'}</p>
         ${decisions ? html`<h4>Season decisions</h4><p>${decisions}</p>` : ''}
         <h4>Requested by</h4>${who(r.by)}
@@ -407,6 +436,7 @@
       onClose: () => {
         if (openId === id) { openId = null; if (MQ.hash.get('id') === id) MQ.hash.set({ id: null }); }
         MQ.table.unmark();
+        restoreOpener(r.id, 'data-receipt');
       },
     });
   }
@@ -474,6 +504,7 @@
   function windowParams() {
     const kind = kindNow();
     const params = new URLSearchParams({ view: 'window' });
+    if (MQ.nativeRequests?.enabled()) params.set('native', 'true');
     for (const [param, key] of [['status', 'view'], ['person', 'by'], ['q', 'q']]) {
       const value = MQ.hash.get(key);
       if (value) params.set(param, value);
@@ -499,33 +530,52 @@
       ((!kind || kind === 'all' || c.kind === kind) && (!bucket || bucket === 'all' || c.bucket === bucket) ? c[field] : 0), 0);
   }
 
-  let currentWindow = '', pendingWindow = '', generation = 0, timer;
+  let currentWindow = '', pendingWindow = '', failedWindow = '', generation = 0, timer;
   function scheduleWindow(view, force = false) {
     if (!data.window) return;
     const key = windowParams().toString();
     const message = $('[data-window-status]', view);
     if (!message) return;
+    const blocks = $('[data-blocks]', view);
+    if (force) currentWindow = '';
     if (!force && key === pendingWindow) return;
+    if (!force && key === failedWindow && $('[data-retry-window]', message)) {
+      blocks.hidden = true;
+      return;
+    }
+    failedWindow = '';
     clearTimeout(timer);
     const token = ++generation;
     if (!force && key === currentWindow) {
+      blocks.hidden = false;
       pendingWindow = ''; message.replaceChildren(); view.removeAttribute('aria-busy'); return;
     }
     pendingWindow = key;
+    blocks.hidden = true;
+    if ($('[data-retry-window]', message) === document.activeElement) $('[data-rqview][aria-pressed="true"]', view)?.focus();
     view.setAttribute('aria-busy', 'true');
     message.textContent = 'Updating requests…';
     timer = setTimeout(async () => {
       try {
         const next = await MQ.api('/requests?' + key);
-        if (!next?.window) throw new Error();
+        if (!next?.window || !Array.isArray(next.window.order) || !Array.isArray(next.window.counts)
+            || !Array.isArray(next.window.episodes) || !Array.isArray(next.requests)
+            || (data.window.native && !Array.isArray(next.window.native))) throw new Error();
         if (token !== generation || !view.isConnected) return;
-        currentWindow = key; pendingWindow = '';
+        currentWindow = key; pendingWindow = ''; blocks.hidden = false;
         data = next; rows = allRows(); updateTotals(); drawRequests.pick?.(); checkId();
       } catch {
         if (token !== generation) return;
-        pendingWindow = '';
+        pendingWindow = ''; failedWindow = key; blocks.hidden = true;
         message.innerHTML = String(html`Could not load these requests. <button type="button" class="mq-link" data-retry-window>Retry</button>`);
-      } finally { if (token === generation) view.removeAttribute('aria-busy'); }
+      } finally {
+        if (token === generation) view.removeAttribute('aria-busy');
+        if (!pendingWindow && pendingReturn) {
+          const restore = pendingReturn;
+          pendingReturn = null;
+          queueMicrotask(restore);
+        }
+      }
     }, 100);
   }
 
@@ -571,10 +621,12 @@
         { id: 'all', label: 'All', count: count("all", s.view) },
         ...KINDS.map(k => ({ id: k.id, label: k.label, icon: k.icon, count: count(k.id, s.view) })),
       ], s.kind, v => MQ.hash.set({ kind: v === 'all' ? null : v }), 'Type'));
+      const focusedView = document.activeElement?.closest('[data-rqview]')?.dataset.rqview;
       $('[data-views]', view).innerHTML = String(MQ.join(VIEWS.map(v => {
         const n = count(s.kind, v);
-        return html`<button class="mq-chip" data-rqview="${v.id}" aria-pressed="${v === s.view}">${v.tone === 'warn' && n ? html`<span class="mq-dot" data-tone="warn"></span>` : ''}${v.label}<small>${fmt.num(n)}</small></button>`;
+        return html`<button class="mq-chip" data-rqview="${v.id}" aria-pressed="${v === s.view}">${['warn', 'bad'].includes(v.tone) && n ? html`<span class="mq-dot" data-tone="${v.tone}"></span>` : ''}${v.label}<small>${fmt.num(n)}</small></button>`;
       })));
+      if (focusedView) $(`[data-rqview="${focusedView}"]`, view)?.focus({ preventScroll: true });
       const p = s.by ? people.find(x => x.id === s.by) || rows.find(r => r.by?.id === s.by)?.by : null;
       $('[data-by]', view).innerHTML = s.by ? String(html`<button class="mq-chip" data-active="1" data-clear-by>Requested by: <b>${p?.name || s.by}</b>${icon('x')}</button>`) : '';
 
@@ -583,9 +635,9 @@
         const t = tables[k.id];
         if (!t) continue;
         const mine = base.filter(r => kindOf(r) === k.id);
-        /* The server's window holds the synced and episode requests; the Native requests, read apart, lead it. */
+        /* Older servers return only synced and episode requests. Preserve their separate Native list. */
         const shown = data.window
-          ? [...mine.filter(r => r.nativeId && s.view.test(r)), ...data.window.order.map(id => byId.get(id)).filter(r => r && kindOf(r) === k.id)]
+          ? [...(data.window.native ? [] : mine.filter(r => r.nativeId && s.view.test(r))), ...data.window.order.map(id => byId.get(id)).filter(r => r && kindOf(r) === k.id)]
           : mine.filter(s.view.test);
         t.cfg.empty.title = count(k.id, VIEWS[0]) && s.view.word ? `None ${s.view.word}` : words.length || s.by ? 'No results' : `No ${k.one} requests`;
         t.cfg.empty.text = '';
@@ -599,9 +651,14 @@
 
     view.onclick = e => {
       if (e.target.closest("[data-retry-window]")) { scheduleWindow(view, true); return; }
-      const receipt = e.target.closest('[data-receipt]'); if (receipt) { e.preventDefault(); MQ.hash.set({ id: receipt.dataset.receipt }); return; }
-      const native = e.target.closest('[data-episode-open]'); if (native) { e.preventDefault(); MQ.hash.set({ id: native.dataset.episodeOpen }); return; }
-      const fulfilled = e.target.closest('[data-native-open]'); if (fulfilled) { e.preventDefault(); MQ.hash.set({id:fulfilled.dataset.nativeOpen}); return; }
+      const opener = e.target.closest('[data-receipt],[data-native-open],[data-episode-open]');
+      if (opener) {
+        e.preventDefault();
+        const id = opener.dataset.receipt || opener.dataset.nativeOpen || opener.dataset.episodeOpen;
+        requestOpener = { id, tag: opener.localName };
+        MQ.hash.set({ id });
+        return;
+      }
       const v = e.target.closest('[data-rqview]');
       if (v) { MQ.hash.set({ view: v.dataset.rqview === 'all' ? null : v.dataset.rqview, 'rq-movie.page': null, 'rq-show.page': null }); return; }
       const only = e.target.closest('[data-only]');
@@ -652,12 +709,12 @@
       }
     });
     if (data.window) {
-      MQ.api('/requests?' + new URLSearchParams({view:'window',person:p.id,movie_size:6,show_size:6})).then(answer => {
+      MQ.api('/requests?' + new URLSearchParams({view:'window',person:p.id,movie_size:6,show_size:6, ...(data.window.native ? { native: 'true' } : {})})).then(answer => {
         const host = $('[data-person-history]', drawer.el);
         if (!host || !drawer.el.isConnected) return;
         if (!answer?.window) { host.textContent = 'Could not load recent requests.'; return; }
         personWindow = answer.window;
-        const items = new Map([...answer.requests, ...personWindow.episodes.map(MQ.episodes.mapped)].filter(Boolean).map(r => [r.id,r]));
+        const items = new Map([...answer.requests, ...personWindow.episodes.map(MQ.episodes.mapped), ...(personWindow.native?.map(MQ.nativeRequests.mapped) || [])].filter(Boolean).map(r => [r.id,r]));
         mine = personWindow.order.map(id => items.get(id)).filter(Boolean);
         host.innerHTML = String(history());
       });
@@ -669,6 +726,13 @@
     if (!r || !MQ.nativeRequests.enabled()) return;
     openId = id;
     MQ.nativeRequests.open(r, update => {
+      if (data.window?.native) {
+        // Never reopen the pre-action state if the refresh fails.
+        data.window.native = data.window.native.filter(item => item.id !== update.nativeId);
+        natives.rows.delete(id);
+        scheduleWindow($('#view'), true);
+        return;
+      }
       natives.rows.set(id, update);
       rows = allRows(); drawRequests.pick?.(); updateTotals();
     }, () => {
@@ -677,7 +741,7 @@
         if (MQ.hash.get('id') === id) MQ.hash.set({id:null});
       }
       MQ.table.unmark();
-      if (document.activeElement === document.body) document.querySelector('[data-native-open="' + id + '"]')?.focus();
+      restoreOpener(id, 'data-native-open');
     });
   }
 
@@ -704,10 +768,18 @@
     const native = /^episode-([1-9]\d*)$/.exec(id);
     if (native && MQ.episodes.enabled() && Number.isSafeInteger(Number(native[1]))) {
       openId = id;
-      MQ.episodes.open(Number(native[1]), r, update => {
+      const intentId = Number(native[1]);
+      const choice = rows.find(x => x.managerChoice && x.nativeId === intentId);
+      MQ.episodes.open(intentId, choice || r, update => {
         if (data.window) {
-          const current = rows.find(x => x.id === id);
-          if (current && current.status !== update.state) scheduleWindow($('#view'), true);
+          const current = rows.find(x => x.id === id || (x.managerChoice && x.nativeId === intentId));
+          if (current && current.status !== update.state) {
+            if (current.managerChoice) {
+              data.window.native = data.window.native.filter(item => item.id !== intentId);
+              natives.rows.delete(current.id);
+            }
+            scheduleWindow($('#view'), true);
+          }
           return;
         }
         const row = inbox?.rows.get(id);
@@ -715,7 +787,7 @@
       }, () => {
         if (openId === id) { openId = null; if (MQ.hash.get('id') === id) MQ.hash.set({id: null}); }
         MQ.table.unmark();
-        if (document.activeElement === document.body) document.querySelector('a[data-episode-open="' + id + '"]')?.focus();
+        restoreOpener(id, 'data-episode-open');
       });
       return;
     }
@@ -801,7 +873,12 @@
         updateTotals();
       });
       const total = () => data.window ? countWindow('all', 'all', 'overall') : rows.length;
-      const summary = () => MQ.plural(data.window ? countWindow('all','waiting','overall') : rows.filter(isWait).length, 'pending request') + ', ' + (data.window ? countWindow('all','moving','overall') : rows.filter(r => MOVING.includes(r.status)).length) + ' in progress';
+      const overall = bucket => data.window ? countWindow('all', bucket, 'overall')
+        : rows.filter(VIEWS.find(v => v.id === bucket).test).length;
+      const summary = () => [
+        overall('attention') ? MQ.plural(overall('attention'), 'request') + ' needing attention' : '',
+        MQ.plural(overall('waiting'), 'pending request'), fmt.num(overall('moving')) + ' in progress',
+      ].filter(Boolean).join(' · ');
       let tabs = null;
       updateTotals = () => {
         tabs?.setCount('requests', total());
@@ -843,6 +920,12 @@
         $('#qbox', root).hidden = next !== 'requests';
         $('#kind', root).hidden = next !== 'requests';
         if (next === 'requests') { drawRequests(view, $('#kind', root)); checkId(); return; }
+        // A pending read belongs to the old table. The next visit will request its own window.
+        clearTimeout(timer);
+        generation++;
+        pendingWindow = '';
+        pendingReturn = null;
+        view.removeAttribute('aria-busy');
         view.onclick = null;
         drawRequests.pick = null;
         if (MQ.hash.get('kind')) MQ.hash.set({ kind: null });
@@ -863,7 +946,7 @@
         checkWho();
       });
       inbox?.more();
-      natives?.more();
+      if (!data.window?.native) natives?.more();
 
     },
   });

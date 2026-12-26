@@ -27,18 +27,15 @@ Singularr is a self-hosted media manager for Plex. On the development build, an 
 |---|---|---|
 | Start with | Plex, a download client and an indexer. Add metadata providers or a processing worker when needed. | Your existing services. Connect Radarr for movies, Sonarr for shows, Seerr for requests and any supported download or processing services. |
 | What works today | See Plex library sections and playback history, score releases and scan mounted music folders. Add TMDB for title metadata. | Use the same workspace to compare releases, inspect queues and send supported actions through the service that owns the item. Each integration has separate permissions. |
-| Where the work happens | Singularr owns scoring and viewer access. With Seerr, it admits the Plex accounts Seerr knows, on either path, until the owner revokes one. Without Seerr, the owner grants each account. Native interactive search queries direct indexers for a movie or individual episode. Automated acquisition, import, subtitles, music acquisition, retention and cleanup are planned. | Radarr and Sonarr handle supported acquisitions and imports. Seerr handles requests made there. Lidarr, Bazarr, Cleanuparr and Maintainerr do not currently have connectors. |
+| Where the work happens | Singularr owns scoring and viewer access. With Seerr, it admits the Plex accounts Seerr knows, on either path, until the owner revokes one. Without Seerr, the owner grants each account. On development builds, supported movie and episode workflows include searches, grabs and import. Placement requires a configured worker and permissions. File details distinguish embedded subtitles from separate files. | Radarr and Sonarr handle supported acquisitions and imports. Seerr handles requests made there. Lidarr, Bazarr, Cleanuparr and Maintainerr do not currently have connectors. |
 
-On the development build, open **Setup → Libraries** or **Activity → Storage** to check an import destination. Each observation names the service that supplied it. Enter the expected file size to see whether a folder has enough space.
+On the development build, open **Setup → Libraries** or **Downloads → Storage** to check an import destination. Each observation names the service that supplied it. Enter the expected file size to see whether a folder has enough space.
 
-Start with the [standard install](#install). [Configuration](docs/configuration.md#management-path) explains how to select a path, keep an existing stack or require a manager-free deployment.
+Start with the [standard install](#install). Then [check one title](docs/configuration.md#check-one-title-on-desktop) before switching a library. [Configuration](docs/configuration.md#management-path) explains how to select a path, keep an existing stack or require a manager-free deployment.
 
 ## Status
 
-Singularr 0.2 is a beta and a work in progress. It still searches, grabs and imports through Radarr
-and Sonarr, and Seerr still fulfills requests: Singularr scores every release itself and drives
-those apps through their APIs. It takes over each of those jobs in turn. Run it beside an existing
-setup and retire each app when Singularr takes over its job.
+Development builds support Native and Connected libraries side by side. Check which service owns a library and which actions are enabled before switching. Test recovery before retiring a manager.
 
 Version 0.2 brings the first half of a controller for Tdarr: flows built on the Flows pages, written
 to Tdarr and run there, their output handed back through the managers. Its smart steps run through a

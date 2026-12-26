@@ -43,7 +43,7 @@ async fn request_intents(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<IntentQuery>,
-) -> ApiResult<Page<RequestIntent>> {
+) -> Result<Response, AppError> {
     let mut page = crate::requests::intents::list_scoped(
         &state.pool,
         q.state.as_deref(),
@@ -105,7 +105,7 @@ async fn request_intents(
             item.native_edition = choices.remove(&item.id);
         }
     }
-    Ok(Json(page))
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response())
 }
 
 /// One request, with the other requests for the same title on either site.

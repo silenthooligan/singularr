@@ -321,6 +321,16 @@ async fn calls(app: &axum::Router, path: &str, more: usize) -> (f64, f64, f64, V
     (first, rest[0], rest[rest.len() / 2], body)
 }
 
+pub(super) async fn owner_window(app: &axum::Router, fixture: &str) -> serde_json::Value {
+    let (first, fastest, median, body) =
+        calls(app, "/api/v1/requests?view=window&native=true", 5).await;
+    report(&format!(
+        "owner window with {fixture}: first {first:.0} ms, fastest {fastest:.0} ms, median {median:.0} ms over five further reads, {} bytes",
+        body.len()
+    ));
+    serde_json::from_slice(&body).unwrap()
+}
+
 fn digest(v: &serde_json::Value) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(v).unwrap()))
 }
@@ -485,7 +495,7 @@ async fn a_large_request_list_is_read_and_its_time_is_printed() {
             actual, first,
             "the smaller response must retain ratings, rules, motion and order"
         );
-        for bucket in ["available", "moving", "waiting", "declined"] {
+        for bucket in ["available", "attention", "moving", "waiting", "declined"] {
             let n = list
                 .iter()
                 .filter(|r| {
@@ -494,6 +504,7 @@ async fn a_large_request_list_is_read_and_its_time_is_printed() {
                             "available" | "partial" => bucket == "available",
                             "declined" => bucket == "declined",
                             "pending" | "requested" => bucket == "waiting",
+                            "failed" | "attention" | "missing" => bucket == "attention",
                             _ => bucket == "moving",
                         }
                 })
@@ -551,6 +562,9 @@ async fn a_large_request_list_is_read_and_its_time_is_printed() {
         window_body.len(),
         order.len()
     ));
+    let combined_page = owner_window(&app, "1500 synced requests").await;
+    assert_eq!(combined_page["window"]["order"], window["window"]["order"]);
+    assert_eq!(combined_page["window"]["native"], serde_json::json!([]));
     // An episode outside the synced request history shares paging, search and counts.
     // The same read through a key must omit both its existence and its title.
     let token = singularr::face::session::new_token();

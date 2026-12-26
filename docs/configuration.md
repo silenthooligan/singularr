@@ -13,6 +13,21 @@ On **Singularr Native**, the default, work through Management, Media server, Dow
 
 The owner session can read progress at `GET /api/v1/setup`. To save a step, send the last observed step and the new step in `PATCH /api/v1/setup`, for example `{"from":"server","step":"downloads"}` (Native) or `{"from":"server","step":"integrations"}` (Connected). When leaving Management, you can save the choice in that same request with `{"from":"path","step":"server","managementPath":"native"}`. Omit `managementPath` to keep the active choice. Without a configured Radarr or Sonarr, `"managementPath":"connected"` returns HTTP 422 and saves neither the path nor the step. A conflicting update from another browser returns HTTP 409 with the current step and preserves the accepted choice. Completing the wizard leaves the manual Setup page available.
 
+### Check one title on desktop
+
+Start with a single library and a title you know. Keep a [verified backup](backup.md#check-a-backup) and a separate copy of the files before changing who manages the library.
+
+| Task | Singularr Native | Connected stack |
+|---|---|---|
+| Choose a profile | Open **Settings → Libraries**, choose a library, then **Configure library** or **Edit configuration**. Pick Native, a destination and a default quality profile. | Choose Connected and the exact manager instance. Select the profile for that library. Check the manager's own cutoff and permissions before sending work. |
+| Find a missing episode | Open **Shows → Wanted**. Open the show and check the season, episode and monitoring state. | Open **Downloads → Wanted** for the manager's list. Check the same episode in the mapped library. |
+| Inspect subtitles | Open the file details. Check embedded tracks and separate subtitle files independently. | Check the same details. Missing track information can mean the file has not been inspected. |
+| Understand a rejection | In interactive search open the release details. Check the failed condition, then **Rules → How scoring works**. A high score cannot override a failed requirement. | Compare the manager's verdict with the Singularr score. Changing a local rule does not change the manager's rules. |
+| Find a failed delivery | Open **Requests → Needs attention** and select **Manage**. Follow the attempt into **Download history**. | Open the receipt under **Requests → Needs attention**. Check the decision in Seerr and the job in the responsible manager before attempting another request. |
+| Locate a viewer | **Playback → Now playing** shows current viewers. From a delivery use the watch history link for a single episode or the whole show. | The same playback views use media server data. An empty watch history says nothing about whether the library has a file. |
+
+**Retry import** checks the existing download again and may place missing files. **Retry request** checks for a failed import first and may start a new search. **Search again** looks for another release. Check the destination and existing attempts first. Available actions depend on the state of the job and the caller's permissions.
+
 ### Connect Plex from setup
 
 On a 0.3.0 development build, open the **Media server** step and enter the server address as Singularr reaches it and a Plex token. Save the connection, then test it. Library sections appear after a successful sync. Both management paths use the same connection. The owner can return to **Settings → Integrations** to update or disconnect it.

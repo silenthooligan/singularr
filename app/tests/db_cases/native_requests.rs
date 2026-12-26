@@ -305,6 +305,27 @@ async fn a_single_episode_request_leaves_its_neighbors_unmonitored() {
     let id = portal
         .ask(&fx.st, &token, "show", 1396, &[2], Some(1))
         .await;
+    let path = "/api/v1/requests?view=window&native=true&status=waiting&show_size=1";
+    for configured in [false, true] {
+        let extra = if configured {
+            vec![("SONARR_API_KEY", "fixture")]
+        } else {
+            vec![]
+        };
+        let st = super::state_with(pool, super::Journal::new(), &extra);
+        let page = get_ok(&super::routes::router(st), path).await;
+        assert_eq!(page["window"]["order"], json!([format!("native-{id}")]));
+        assert_eq!(
+            page["window"]["counts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|g| g["overall"].as_i64().unwrap())
+                .sum::<i64>(),
+            1
+        );
+        assert_eq!(page["window"]["native"][0]["managerChoice"], configured);
+    }
     approve(&fx.app, id).await;
     assert_eq!(
         monitoring::rows(pool, 1396).await,
@@ -331,6 +352,10 @@ async fn a_single_episode_request_leaves_its_neighbors_unmonitored() {
         .collect();
     assert_eq!(episodes, vec![(1, true), (2, false)], "{view}");
     assert_eq!(season["monitored"], false, "{view}");
+    let page = get_ok(&fx.app, "/api/v1/requests?view=window&native=true&q=S02E01").await;
+    assert_eq!(page["window"]["order"], json!([format!("native-{id}")]));
+    assert_eq!(page["window"]["episodes"], json!([]));
+    assert_eq!(page["window"]["native"][0]["episode_number"], 1);
     portal.close(fx.t).await;
 }
 
@@ -2325,6 +2350,41 @@ async fn an_import_after_five_hundred_open_requests_is_seen() {
     grabbed_and_imported(pool, 605, id, "placed").await;
     pass(&fx.st).await;
     assert_eq!(portal.both(&fx.app, &token, id).await, "importing");
+    let first = super::requests_speed::owner_window(&fx.app, "501 Native requests").await;
+    assert_eq!(first["window"]["native"].as_array().unwrap().len(), 10);
+    assert_eq!(first["window"]["order"].as_array().unwrap().len(), 10);
+    // An older failure is found before paging, even beyond the first hundred.
+    sqlx::raw_sql("UPDATE native_requests SET state='failed' WHERE intent_id=(SELECT min(intent_id) FROM native_requests)").execute(pool).await.unwrap();
+    let page = get_ok(
+        &fx.app,
+        "/api/v1/requests?view=window&native=true&status=attention&movie_size=1",
+    )
+    .await;
+    assert_eq!(page["window"]["native"][0]["nativeState"], "failed");
+    assert_eq!(page["window"]["native"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        page["window"]["counts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["overall"].as_i64().unwrap())
+            .sum::<i64>(),
+        501
+    );
+    // A viewer linked to a manager account has the same history on People and Requests.
+    sqlx::query("UPDATE request_intents SET seerr_user_id=9005 WHERE id=$1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let people = get_ok(&fx.app, "/api/v1/requests?view=people&person=u-9005").await;
+    assert_eq!(people["people"][0]["requests"], 1);
+    let filtered = get_ok(
+        &fx.app,
+        "/api/v1/requests?view=window&native=true&person=u-9005",
+    )
+    .await;
+    assert_eq!(filtered["window"]["order"], json!([format!("native-{id}")]));
     portal.close(fx.t).await;
 }
 
@@ -2348,6 +2408,18 @@ async fn a_native_intake_failure_is_private_on_both_request_lists() {
         owner_reads(&fx.app, id).await,
         (Some("failed".to_string()), Some(why.to_string()))
     );
+    let path = "/api/v1/requests?view=window&native=true&status=attention";
+    let page = get_ok(&fx.app, path).await;
+    assert_eq!(page["window"]["order"], json!([format!("native-{id}")]));
+    assert_eq!(page["window"]["native"][0]["nativeReason"], why);
+    assert!(page["window"]["native"][0].get("outcome").is_none());
+    let active = get_ok(
+        &fx.app,
+        "/api/v1/requests?view=window&native=true&status=moving",
+    )
+    .await;
+    assert_eq!(active["window"]["order"], json!([]));
+    assert_eq!(active["window"]["counts"], page["window"]["counts"]);
     // The intent exists, but no decision started work that can be retried.
     let (status, answer) = act(&fx.app, id, "retry", None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
@@ -2363,6 +2435,9 @@ async fn a_native_intake_failure_is_private_on_both_request_lists() {
     assert_eq!(portal.reads(&token, id).await.1, None);
     let (reader, _) = super::granted(&fx.st, "Request reader", Vec::new()).await;
     reader_sees_status(&fx.app, &reader, id, "failed", why).await;
+    let (status, _, body) = call(&fx.app, "GET", path, &[("authorization", &reader)], None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!body.to_string().contains(why));
 
     // An intake failure has no decision row. After the last library
     // is archived, only the full intents list still contains it.

@@ -300,8 +300,37 @@ pub struct InboxEpisode {
     pub state: String,
 }
 
+/// Only the fields the owner needs for this page. Never project the full intake outcome.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema, sqlx::FromRow)]
+pub struct InboxNative {
+    pub id: i64,
+    pub kind: String,
+    pub tmdb_id: i64,
+    pub title: Option<String>,
+    pub year: Option<i32>,
+    pub seasons: Vec<i32>,
+    pub episode_number: Option<i32>,
+    pub requested_by: String,
+    pub asked_at: DateTime<Utc>,
+    pub state: String,
+    #[serde(rename = "nativeState")]
+    pub native_state: String,
+    #[serde(rename = "nativeReason")]
+    pub native_reason: Option<String>,
+    #[serde(rename = "nativeSeasons")]
+    pub native_seasons: Option<Vec<i32>>,
+    #[serde(rename = "nativeEdition")]
+    pub native_edition: Option<String>,
+    #[serde(rename = "managerChoice")]
+    pub manager_choice: bool,
+    pub trimmed: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct InboxWindow {
+    /// Present only in an owner's combined Native window, even on an empty page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native: Option<Vec<InboxNative>>,
     pub counts: Vec<InboxCount>,
     pub order: Vec<String>,
     pub episodes: Vec<InboxEpisode>,

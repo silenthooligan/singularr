@@ -898,6 +898,8 @@ pub struct Filter {
     pub library: Option<String>,
     pub account: Option<i64>,
     pub title_id: Option<i64>,
+    /// Exact season and episode of this show.
+    pub episode: Option<(i32, i32)>,
     /// As stored: `direct play`, `direct stream`, `transcode`.
     pub decision: Option<String>,
     pub platform: Option<String>,

@@ -1655,6 +1655,46 @@ async fn statistics_are_the_owner_s_and_a_title_carries_its_plays() {
     let page = owner_get(&app, "/api/v1/stats/plays?title=movie-603").await;
     assert_eq!(page["total"], 3);
     assert_eq!(page["plays"][0]["title"]["id"], "movie-603");
+
+    // Match within the show before counting, sorting or paging. Specials use season zero.
+    sqlx::raw_sql(
+        "INSERT INTO titles (ext_key,kind,tmdb_id,title,sort_title)
+          VALUES ('test:watch','show',9101,'Test show','test show'),
+                 ('test:other','show',9102,'Other show','other show');
+         INSERT INTO plays (server,kind,title,show_title,title_id,season,episode,started_at)
+          SELECT 'plex','episode','Test',t.title,t.id,s,e,now()-n*interval '1 hour'
+          FROM titles t CROSS JOIN (VALUES (0,2,1),(1,1,2),(1,2,3),(1,2,4),(2,2,5)) AS x(s,e,n)
+          WHERE t.ext_key IN ('test:watch','test:other')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let path = "/api/v1/stats/plays?title=show-9101&season=1&episode=2&limit=1";
+    let first = owner_get(&app, path).await;
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["plays"].as_array().unwrap().len(), 1);
+    assert_eq!(first["plays"][0]["episode"]["number"], 2);
+    assert_eq!(first["plays"][0]["episode"]["season"], 1);
+    assert_eq!(first["plays"][0]["title"]["id"], "show-9101");
+    let special = owner_get(&app, &path.replace("season=1", "season=0")).await;
+    assert_eq!(special["total"], 1);
+    let missing = owner_get(&app, &path.replace("episode=2", "episode=3")).await;
+    assert_eq!(missing["total"], 0);
+    for invalid in [
+        "season=1&episode=2",
+        "title=movie-603&season=1&episode=2",
+        "title=show-9101&episode=2",
+        "title=show-9101&season=1",
+        "title=show-9101&season=-1&episode=2",
+        "title=show-9101&season=1&episode=0",
+    ] {
+        assert_eq!(
+            get(&app, &format!("/api/v1/stats/plays?{invalid}"), &[OWNER])
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
     t.drop_db().await;
 }
 

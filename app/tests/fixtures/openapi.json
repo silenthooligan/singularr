@@ -13702,7 +13702,7 @@
           {
             "name": "status",
             "in": "query",
-            "description": "all, waiting, moving, available or declined.",
+            "description": "all, waiting, attention, moving, available or declined.\nAttention includes failed deliveries, stalled work and missing files.",
             "required": false,
             "schema": {
               "type": "string"
@@ -13780,6 +13780,15 @@
             "name": "connected",
             "in": "query",
             "description": "Limit the owner's window to Connected requests. Cannot be combined with focus.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "native",
+            "in": "query",
+            "description": "Include Native requests in the same counts, ordering and pages. Owner only.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -15912,6 +15921,26 @@
             }
           },
           {
+            "name": "season",
+            "in": "query",
+            "description": "A season number, including season zero. Requires a show title and an episode.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "episode",
+            "in": "query",
+            "description": "An episode number within the selected season, starting at one.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
             "name": "address",
             "in": "query",
             "description": "A client address.",
@@ -16125,6 +16154,26 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "season",
+            "in": "query",
+            "description": "A season number, including season zero. Requires a show title and an episode.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "episode",
+            "in": "query",
+            "description": "An episode number within the selected season, starting at one.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
             }
           },
           {
@@ -16383,6 +16432,26 @@
             }
           },
           {
+            "name": "season",
+            "in": "query",
+            "description": "A season number, including season zero. Requires a show title and an episode.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "episode",
+            "in": "query",
+            "description": "An episode number within the selected season, starting at one.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
             "name": "address",
             "in": "query",
             "description": "A client address.",
@@ -16596,6 +16665,26 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "season",
+            "in": "query",
+            "description": "A season number, including season zero. Requires a show title and an episode.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "episode",
+            "in": "query",
+            "description": "An episode number within the selected season, starting at one.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
             }
           },
           {
@@ -16825,6 +16914,26 @@
             }
           },
           {
+            "name": "season",
+            "in": "query",
+            "description": "A season number, including season zero. Requires a show title and an episode.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "episode",
+            "in": "query",
+            "description": "An episode number within the selected season, starting at one.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
             "name": "address",
             "in": "query",
             "description": "A client address.",
@@ -17041,6 +17150,26 @@
             }
           },
           {
+            "name": "season",
+            "in": "query",
+            "description": "A season number, including season zero. Requires a show title and an episode.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "episode",
+            "in": "query",
+            "description": "An episode number within the selected season, starting at one.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
             "name": "address",
             "in": "query",
             "description": "A client address.",
@@ -17254,6 +17383,26 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "season",
+            "in": "query",
+            "description": "A season number, including season zero. Requires a show title and an episode.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "episode",
+            "in": "query",
+            "description": "An episode number within the selected season, starting at one.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
             }
           },
           {
@@ -29473,6 +29622,105 @@
           }
         }
       },
+      "InboxNative": {
+        "type": "object",
+        "description": "Only the fields the owner needs for this page. Never project the full intake outcome.",
+        "required": [
+          "id",
+          "kind",
+          "tmdb_id",
+          "seasons",
+          "requested_by",
+          "asked_at",
+          "state",
+          "nativeState",
+          "managerChoice"
+        ],
+        "properties": {
+          "asked_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "episode_number": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "managerChoice": {
+            "type": "boolean"
+          },
+          "nativeEdition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nativeReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nativeSeasons": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "nativeState": {
+            "type": "string"
+          },
+          "requested_by": {
+            "type": "string"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "state": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tmdb_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "trimmed": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "InboxWindow": {
         "type": "object",
         "required": [
@@ -29492,6 +29740,16 @@
             "items": {
               "$ref": "#/components/schemas/InboxEpisode"
             }
+          },
+          "native": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/InboxNative"
+            },
+            "description": "Present only in an owner's combined Native window, even on an empty page."
           },
           "order": {
             "type": "array",

@@ -297,10 +297,10 @@ async fn requests_route(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiQuery(query): ApiQuery<inbox::InboxQuery>,
-) -> ApiResult<RequestsPage> {
+) -> Result<Response, AppError> {
     let episodes_visible =
         super::gates::decide(&caller, "get", Some("/requests/intents/{id}/episode")).is_ok();
-    match (query.view.as_deref(), query.person.as_deref()) {
+    let response = match (query.view.as_deref(), query.person.as_deref()) {
         (Some("window"), _) => Ok(Json(inbox::page(&state, episodes_visible, query).await?)),
         (None, None) => Ok(Json(requests::requests(&state, true).await?)),
         (Some("inbox"), None) => Ok(Json(requests::requests(&state, false).await?)),
@@ -320,7 +320,8 @@ async fn requests_route(
         _ => Err(AppError::bad_request(
             "Choose window, inbox or people for the request view",
         )),
-    }
+    }?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], response).into_response())
 }
 
 /// Episodes airing and movies releasing between two days, from the managers' calendars, each

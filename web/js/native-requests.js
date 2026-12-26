@@ -25,10 +25,11 @@
     const scope = Array.isArray(i.nativeSeasons) ? i.nativeSeasons : i.seasons;
     const seasons = Array.isArray(scope) ? scope.filter(n => Number.isInteger(n) && n >= 0) : [];
     const gate = i.outcome?.gate;
-    const trimmed = gate?.result === 'trim' && typeof gate.reason === 'string' ? gate.reason : '';
+    const trimmed = gate?.result === 'trim' && typeof gate.reason === 'string' ? gate.reason : typeof i.trimmed === 'string' ? i.trimmed : '';
     const episode = i.kind === 'show' && seasons.length === 1 && positive(i.episode_number) ? i.episode_number : null;
     return {
       id: 'native-' + i.id, nativeId: i.id, kind: i.kind,
+      managerChoice: i.managerChoice === true, tmdbId: i.tmdb_id, season: seasons[0], episode,
       intakeFailed: i.nativeState === 'failed' && i.state === 'failed' && !Array.isArray(i.nativeSeasons),
       title: { id: i.kind + '-' + i.tmdb_id, kind: i.kind, title: i.title || (i.kind === 'show' ? 'Show ' : 'Movie ') + i.tmdb_id, year: i.year },
       by: { name: i.requested_by }, at: i.asked_at, status: i.nativeState, reason: typeof i.nativeReason === 'string' ? i.nativeReason : '', trimmed,
@@ -71,11 +72,12 @@
   /* The drawer of one request: its state and reason, and what the owner may do now. */
   function open(row, changed, closed) {
     const id = row.nativeId;
+    let busy = false;
     const drawer = MQ.drawer({ title: 'Viewer request', sub: 'Singularr Native', cls: 'rq-native-drawer',
       body: html`<div data-native-body></div>`, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Close</button>`,
-      onClose: closed });
+      canClose: () => !busy, onClose: closed });
     const host = $('[data-native-body]', drawer.el);
-    let state = row.status, reason = row.reason, busy = false;
+    let state = row.status, reason = row.reason;
     let edition = row.edition, choices = null, selected = '';
     // Intake failed before approval. No search or import ran for this request.
     const available = () => row.intakeFailed ? {} : actions(state);
@@ -93,11 +95,15 @@
           <small id="rq-edition-help" class="faint" role="status">Loading editions…</small>
         </div>` : edition ? html`<p class="rq-edition">Movie edition <strong data-native-edition>${edition}</strong></p>` : ''}
         <div data-deliveries></div>
-        ${can.retry && MQ.delivery?.enabled() ? html`<p class="dl-recovery" id="request-retry-hint"><strong>Retry</strong> rechecks a failed import or starts a new search if none needs a retry. <strong>Search again</strong> looks for another release.</p>` : ''}
+        ${can.retry && MQ.delivery?.enabled() ? html`<dl class="rq-guidance" id="request-retry-hint">
+          <dt>Retry request</dt><dd>Recheck a failed import or start a new search.</dd>
+          <dt>Search again</dt><dd>Look for another release.</dd>
+          <dt>Retry import</dt><dd>Check the same download in Download history.</dd>
+        </dl>` : ''}
         <div class="rq-native-acts">
           ${can.approve ? html`<button type="button" class="mq-btn mq-btn--primary" data-native-act="approve">Approve</button>` : ''}
+          ${can.retry ? html`<button type="button" class="mq-btn" data-native-act="retry">Retry request</button>` : ''}
           ${can.search ? html`<button type="button" class="mq-btn" data-native-act="search">Search again</button>` : ''}
-          ${can.retry ? html`<button type="button" class="mq-btn" data-native-act="retry">Retry</button>` : ''}
         </div>
         ${can.decline ? html`<div class="rq-native-decline"><label for="rq-native-reason">Reason</label>
           <textarea id="rq-native-reason" class="mq-input" maxlength="500" rows="2"></textarea>
@@ -141,10 +147,12 @@
         ? '?' + new URLSearchParams({ edition: selected, editionLabel: choices.find(e => e.key === selected).label })
         : '';
       for (const control of host.querySelectorAll('button, textarea, select')) control.disabled = true;
+      for (const close of drawer.el.querySelectorAll('[data-close]')) close.disabled = true;
       $('[data-native-note]', host).textContent = 'Sending…';
       const r = await MQ.send('POST', path + '/' + id + '/' + action + query, body, AbortSignal.timeout(45000), { redirect: 'error', mode: 'same-origin' });
       busy = false;
       if (!host.isConnected) return;
+      for (const close of drawer.el.querySelectorAll('[data-close]')) close.disabled = false;
       if (!r.ok || !valid(r.data, id)) {
         render(r.data?.detail || (r.status === 409 ? 'Request changed' : 'Couldn’t confirm the change'), true);
         return;
