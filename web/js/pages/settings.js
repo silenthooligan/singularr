@@ -489,6 +489,7 @@
             }
           } else if (mode === 'paths') {
             extra.innerHTML = String(MQ.pathGuide(path, roles, sections, roleHref, accessSummary));
+            MQ.pathImpact?.mount(extra);
             const check = $('[data-library-check]', extra);
             if (MQ.live) MQ.libraryCheck(check, { inventory, d, roles, feeds, ws, roleHref });
             else check.remove();

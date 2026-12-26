@@ -1,5 +1,6 @@
 """Check both setup paths against the workspace HTTP API contract in Chromium."""
 from copy import deepcopy
+import json
 import os
 import re
 from functools import partial
@@ -40,7 +41,7 @@ def check(browser, base, width, locked):
     page.on("pageerror", lambda error: errors.append(str(error)))
     # Locked: a configured Radarr selects the Connected stack. Open: a Connected stack saved before a manager was
     # required, with none configured.
-    state = {"value": "connected"}
+    state = {"value": "connected", "impact_down": True}
     writes = []
     types = [
         {"type": "radarr", "label": "Radarr", "group": "manager", "selectsConnected": True},
@@ -71,13 +72,49 @@ def check(browser, base, width, locked):
                                     "types": types, "editable": False,
                                     "groups": [{"id": "manager", "label": "Managers"}, {"id": "worker", "label": "Workers"}, {"id":"playback","label":"Playback"}, {"id":"indexers","label":"Indexers"}]}}
         replies.update(libraries={"libraries":[]}, people={"people":[],"roles":[]}, rules={"profiles":[]})
-        route.fulfill(json=replies.get(path, {}))
+        if path == "setup/impact" and state["impact_down"]:
+            state["impact_down"] = False
+            return route.fulfill(status=503, json={})
+        replies["setup/impact"] = {
+            "work":[{"library":"native", "imports":2, "unsettledGrabs":1, "activeDownloads":3}],
+            "claims":[{"manager":"movies", "claims":2, "overlapping":1}],
+            "identities":[{"manager":"movies", "library":"movies", "onServer":3, "exclusive":2, "shared":1}],
+            "schedules":[{"key":"movies:titles", "integration":"movies", "enabled":True, "pending":True}]}
+        replies["setup/managers"] = [{"manager":"movies", "kind":"movie", "library":"movies",
+            "profiles":["HD","High"], "mappings":{"HD":"Movies","High":None}, "lastTitlesAt":"2026-12-03T13:00:00Z", "ok":True,
+            "roots":["/data/movies"], "unmapped":1, "unmatched":0}] if locked else []
+        replies["libraries"] = {"libraries":[{"id":"native", "name":"Local films", "kind":"movie",
+            "management":"native", "roots":["/data/movies/hd"], "profile":"local-hd"}]}
+        route.fulfill(content_type="application/json", body=json.dumps(replies.get(path, {})))
 
     page.route("**/api/v1/**", api)
     page.goto(base + "/setup.html")
     native = page.get_by_role("radio", name="Singularr Native", exact=False)
     connected = page.get_by_role("radio", name="Connected stack", exact=False)
     go = page.get_by_role("button", name="Continue")
+
+    if width > 900:
+        page.locator("[data-impact]").click()
+        pane = page.get_by_role("dialog", name="Management impact")
+        expect(pane).to_contain_text("Inventory unavailable")
+        pane.get_by_role("button", name="Retry").click()
+        expect(pane).to_contain_text("2 open imports")
+        expect(pane).to_contain_text("3 active downloads")
+        expect(pane).to_contain_text("1 overlapping download claim.")
+        expect(pane.locator(".pi-warnings dt")).to_contain_text(["Native work", "Queue"])
+        expect(pane).to_contain_text("movies:titles")
+        expect(pane).to_contain_text("Work pending")
+        if locked:
+            expect(pane).to_contain_text("HD → Movies")
+            expect(pane).to_contain_text("High → Unmapped")
+            expect(pane).to_contain_text("3 also in Plex")
+            expect(pane).to_contain_text("2 only here")
+            expect(pane).to_contain_text("Possible folder overlap")
+        else:
+            expect(pane).to_contain_text("No configured manager")
+        expect(pane.get_by_role("button", name="Switch path")).to_have_count(0)
+        page.keyboard.press("Escape")
+        assert not writes
 
     def check_scope():
         writes_seen = []

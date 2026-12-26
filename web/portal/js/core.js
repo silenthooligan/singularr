@@ -235,6 +235,12 @@
       if (api && (r.type === 'opaqueredirect' || r.status === 401)) throw fail('auth', 'Session expired', url, r.status || 401);
       if (!r.ok) {
         last = fail('status', `Server error ${r.status}`, url, r.status);
+        if (api && r.status === 422 && /json/.test(r.headers.get('content-type') || '')) {
+          try {
+            const problem = await r.json();
+            if (problem?.code === 'singularr.profile_missing') last.profileMissing = problem.detail;
+          } catch { /* Fall back to the status code on an incomplete response. */ }
+        }
         if (TRANSIENT.includes(r.status)) continue;
         throw last;
       }

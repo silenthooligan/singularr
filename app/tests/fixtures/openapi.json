@@ -15406,6 +15406,44 @@
         }
       }
     },
+    "/api/v1/setup/impact": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "description": "**Grant:** the owner's alone. The owner controls installation setup.",
+        "operationId": "impact",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PathImpact"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/setup/managers": {
       "get": {
         "tags": [
@@ -18955,6 +18993,16 @@
           },
           "409": {
             "description": "`singularr.busy`: a search of the title runs now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "No local quality profile applies to this manager",
             "content": {
               "application/json": {
                 "schema": {
@@ -28830,6 +28878,39 @@
           }
         }
       },
+      "IdentityCounts": {
+        "type": "object",
+        "required": [
+          "manager",
+          "library",
+          "onServer",
+          "exclusive",
+          "shared"
+        ],
+        "properties": {
+          "exclusive": {
+            "type": "integer",
+            "format": "int64",
+            "description": "No server link or second manager at the time of the read."
+          },
+          "library": {
+            "type": "string"
+          },
+          "manager": {
+            "type": "string"
+          },
+          "onServer": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Distinct catalog IDs known to the server as well."
+          },
+          "shared": {
+            "type": "integer",
+            "format": "int64",
+            "description": "IDs also associated with another manager, including ones on the server."
+          }
+        }
+      },
       "ImportAnswer": {
         "type": "object",
         "description": "What an import saved.",
@@ -31978,6 +32059,31 @@
           }
         }
       },
+      "LocalSchedule": {
+        "type": "object",
+        "required": [
+          "key",
+          "enabled",
+          "pending"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "integration": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "pending": {
+            "type": "boolean"
+          }
+        }
+      },
       "LocationSource": {
         "type": "object",
         "description": "The location database in use, with the credit its license asks for.",
@@ -32167,6 +32273,27 @@
           }
         }
       },
+      "ManagerClaims": {
+        "type": "object",
+        "required": [
+          "manager",
+          "claims",
+          "overlapping"
+        ],
+        "properties": {
+          "claims": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "manager": {
+            "type": "string"
+          },
+          "overlapping": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "ManagerConnection": {
         "type": "object",
         "required": [
@@ -32225,6 +32352,7 @@
           "unmatched",
           "unmapped",
           "profiles",
+          "mappings",
           "roots"
         ],
         "properties": {
@@ -32257,6 +32385,18 @@
           },
           "manager": {
             "type": "string"
+          },
+          "mappings": {
+            "type": "object",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "ok": {
             "type": [
@@ -36477,6 +36617,41 @@
           }
         }
       },
+      "PathImpact": {
+        "type": "object",
+        "required": [
+          "identities",
+          "work",
+          "schedules",
+          "claims"
+        ],
+        "properties": {
+          "claims": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManagerClaims"
+            }
+          },
+          "identities": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IdentityCounts"
+            }
+          },
+          "schedules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalSchedule"
+            }
+          },
+          "work": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PendingWork"
+            }
+          }
+        }
+      },
       "PauseRequest": {
         "type": "object",
         "description": "`POST .../nodes/{node}/pause`.",
@@ -36490,6 +36665,32 @@
           }
         },
         "additionalProperties": false
+      },
+      "PendingWork": {
+        "type": "object",
+        "required": [
+          "library",
+          "imports",
+          "unsettledGrabs",
+          "activeDownloads"
+        ],
+        "properties": {
+          "activeDownloads": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "imports": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "library": {
+            "type": "string"
+          },
+          "unsettledGrabs": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
       },
       "PeoplePage": {
         "type": "object",
@@ -38414,6 +38615,8 @@
         "type": "object",
         "required": [
           "id",
+          "fallback",
+          "mappingCurrent",
           "label",
           "minScore"
         ],
@@ -38426,11 +38629,26 @@
             "format": "int32",
             "description": "The score at which a held file is good enough. Null: no cutoff."
           },
+          "fallback": {
+            "type": "boolean",
+            "description": "A release was judged under the first profile for this manager."
+          },
           "id": {
             "type": "string"
           },
           "label": {
             "type": "string"
+          },
+          "managerProfile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The profile reported for this exact title by the selected instance."
+          },
+          "mappingCurrent": {
+            "type": "boolean",
+            "description": "The current policy still maps the observed name to the profile used."
           },
           "minScore": {
             "type": "integer",

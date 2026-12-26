@@ -131,6 +131,7 @@
             <span><b>${pathNames[value]}</b><small>${copy}</small></span></label>`)}
           </fieldset>
           ${MQ.connectedSetup.enabled() ? html`<p class="su-note">Native manages your media in Singularr. In Connected stack, Radarr or Sonarr stays in charge of its files. This sets the workspace default. Choose a manager and destination folders per library in Settings.</p>` : ''}
+          ${MQ.pathImpact?.link() || ''}
           <div class="su-path-details" aria-live="polite"></div>
           ${locked ? html`<p class="su-note">Current path · ${pathNames[active]}<span>${guidance}</span></p>` : ''}
           ${!locked && !installedManagers().length ? html`<p class="su-need" data-path-need hidden><span>${MQ.stack.NEEDS_MANAGER}</span><span class="su-need-links">${[...types.values()].filter(t => t.selectsConnected).map(service)}</span></p>` : ''}
@@ -142,6 +143,7 @@
             <p>Choosing a path leaves write access unchanged. Check each service in Settings → Integrations.</p>
           </details>
           <div role="alert" data-path-error></div>`);
+        MQ.pathImpact?.mount(body);
         /* The stack of the path picked: what each role needs on it, in the words Settings uses. Import is built in
            only where the server imports; until then it is Off on Native, as in Settings, since only a manager would
            fill it and a manager selects the Connected stack. */

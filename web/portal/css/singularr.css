@@ -1609,6 +1609,30 @@
   .mq-release-name small, .mq-release-current { display: block; }
   .mq-release-current { color: var(--accent); margin-block-end: var(--s1); }
   .mq-release-chips { flex-wrap: wrap; }
+  .pi-body { overflow-wrap: anywhere; }
+  .pi-body p { margin: var(--s1) 0 var(--s2); }
+  .pi-body h3 { margin: var(--s4) 0 var(--s2); }
+  .pi-body small { color: var(--text-2); }
+  .pi-rows { list-style: none; padding: 0; font-size: var(--fs-sm); }
+  .pi-rows li { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s3); padding-block: var(--s2); border-block-start: 1px solid var(--line); }
+  .pi-rows code { display: block; }
+  .pi-warnings { margin: 0; padding-inline: var(--s3); border-inline-start: 3px solid var(--warn); background: var(--panel); border-radius: var(--r); }
+  .pi-warnings > div { display: grid; grid-template-columns: 9em minmax(0, 1fr); gap: var(--s2); padding-block: var(--s2); }
+  .pi-warnings > div + div { border-block-start: 1px solid var(--line); }
+  .pi-warnings dt { color: var(--warn); font-weight: 650; }
+  .pi-warnings dd { margin: 0; }
+  .pi-warnings dd div + div { margin-block-start: var(--s1); }
+  .mq-decision { margin-block: var(--s3); padding: var(--s3); border: 1px solid var(--line-2); border-radius: 9px; background: var(--panel); overflow-wrap: anywhere; }
+  .mq-decision header { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: var(--s2); }
+  .mq-decision header strong { font-size: var(--fs-lg); }
+  .mq-decision small { display: block; color: var(--text-2); }
+  .mq-decision p { margin-block: var(--s1); font-size: var(--fs-sm); }
+  .mq-decision-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s2); margin-block: var(--s2); }
+  .mq-decision-grid > div { padding: var(--s2) var(--s3); background: var(--head); border-radius: 6px; }
+  .mq-decision-grid strong { display: block; margin-top: var(--s1); font-variant-numeric: tabular-nums; }
+  .mq-decision summary { cursor: pointer; color: var(--accent); width: fit-content; }
+  .mq-decision label { display: flex; align-items: center; gap: var(--s2); margin-block: var(--s2); }
+  .mq-decision input { inline-size: 10em; }
   .mq-release-drawer .mq-tablewrap { max-inline-size: 100%; overflow-x: auto; }
   .mq-release-drawer tr[data-pinned] { background: var(--panel-2, var(--panel)); }
   .mq-release-drawer tr[data-pinned] td:first-child { box-shadow: inset 3px 0 var(--accent); }

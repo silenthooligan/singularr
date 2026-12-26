@@ -527,6 +527,8 @@ async fn a_saved_switch_to_connected_and_back_keeps_every_title_and_what_hangs_o
     let st = state_on(p, Journal::new(), &PLEX_VARS, recorded.clone());
     let app = routes::router(st.clone());
     let before = native_catalog(p, &st.settings, &server).await;
+    let snapshot = job_and_permission_snapshot(p).await;
+    let impact = get_ok(&app, "/api/v1/setup/impact").await;
 
     let connected = json!({"values": {KEY: "connected"}}).to_string();
     let (status, _, refused) =
@@ -539,6 +541,8 @@ async fn a_saved_switch_to_connected_and_back_keeps_every_title_and_what_hangs_o
     assert!(refused["errors"][KEY].is_string(), "{refused}");
     assert_eq!(st.settings.text(KEY).as_deref(), Some("native"));
 
+    assert_eq!(get_ok(&app, "/api/v1/setup/impact").await, impact);
+    assert_eq!(job_and_permission_snapshot(p).await, snapshot);
     // The path an earlier version let the owner save: the Connected stack with no manager.
     sqlx::query(
         r#"INSERT INTO settings (scope, key, value, saved_by)
@@ -586,6 +590,8 @@ async fn a_saved_switch_to_connected_and_back_keeps_every_title_and_what_hangs_o
     plex_pass(p, &st.settings, &server).await;
     assert_eq!(kept(p).await, before);
     assert_eq!(removals(p).await, 0);
+    assert_eq!(get_ok(&app, "/api/v1/setup/impact").await, impact);
+    assert_eq!(job_and_permission_snapshot(p).await, snapshot);
     t.drop_db().await;
 }
 
@@ -1171,5 +1177,82 @@ async fn an_empty_listing_after_a_new_plex_credential_keeps_the_titles_plex_hold
     for label in ["title movie 11974", "title show 95396"] {
         assert!(unmanaged(p, title_id(&before, label)).await, "{label}");
     }
+    t.drop_db().await;
+}
+
+async fn job_and_permission_snapshot(p: &PgPool) -> serde_json::Value {
+    sqlx::query_scalar("SELECT jsonb_build_object(
+        'permissions',(SELECT jsonb_agg(jsonb_build_array(id, grants, revoked_at) ORDER BY id) FROM api_keys),
+        'schedules',(SELECT jsonb_agg(jsonb_build_array(key, integration, enabled) ORDER BY key) FROM job_schedules),
+        'jobs',(SELECT count(*) FROM jobs),
+        'claims',(SELECT count(*) FROM download_claims),
+        'acts',(SELECT count(*) FROM acts))").fetch_one(p).await.unwrap()
+}
+
+#[tokio::test]
+async fn preview_uses_exact_title_identity_and_leaves_the_installation_alone() {
+    let Some(t) = TestDb::new("path_impact").await else {
+        return;
+    };
+    let p = &t.pool;
+    let recorded = Recorded::new();
+    record_plex(&recorded, SHOWS);
+    record_manager(&recorded);
+    let server = plex(&recorded);
+    let st = state_on(p, Journal::new(), &PLEX_VARS, recorded.clone());
+    let before = native_catalog(p, &st.settings, &server).await;
+    manager_pass(p, &recorded).await;
+    let (token, _) = granted(&st, "All permissions", vec![Grant::whole(Area::All)]).await;
+    let app = routes::router(st.clone());
+    sqlx::query(
+        "INSERT INTO download_claims(manager,source,download_id,queue_id)
+        SELECT 'radarr','queue',download_id,7 FROM native_imports",
+    )
+    .execute(p)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO job_schedules(key,kind,integration,queue,every_secs,floor_secs,next_run_at)
+        VALUES('radarr:titles','manager.titles','radarr','default',600,60,now()) ON CONFLICT DO NOTHING").execute(p).await.unwrap();
+    let snapshot = job_and_permission_snapshot(p).await;
+    let url = "/api/v1/setup/impact";
+    assert_eq!(
+        call(&app, "GET", url, &[("authorization", token.as_str())], None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let first = get_ok(&app, url).await;
+    assert_eq!(first["identities"][0]["manager"], "radarr");
+    assert_eq!(first["identities"][0]["onServer"], 1);
+    assert_eq!(first["identities"][0]["exclusive"], 0);
+    assert_eq!(first["claims"][0]["overlapping"], 1);
+    assert_eq!(first["work"][0]["library"], "native");
+    assert_eq!(first["work"][0]["imports"], 1);
+    assert!(
+        first["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["key"] == "radarr:titles")
+    );
+    assert_eq!(get_ok(&app, url).await, first);
+    assert_eq!(kept(p).await, before);
+    assert_eq!(job_and_permission_snapshot(p).await, snapshot);
+    assert_eq!(st.settings.text(KEY).as_deref(), Some("native"));
+    // A confirmed grab and its manager claim can exist before import sees it.
+    sqlx::raw_sql(
+        "UPDATE native_grabs SET download_id=(SELECT download_id FROM native_imports);
+        DELETE FROM native_imports;
+        UPDATE acts SET state='confirmed' WHERE idempotency_key='grab-path-change';
+        UPDATE downloads SET progress=0.45,owner='radarr',owner_source='queue';",
+    )
+    .execute(p)
+    .await
+    .unwrap();
+    let active = get_ok(&app, url).await;
+    assert_eq!(active["claims"][0]["overlapping"], 1);
+    assert_eq!(active["work"][0]["activeDownloads"], 1);
+    assert_eq!(active["work"][0]["imports"], 0);
+    assert_eq!(active["work"][0]["unsettledGrabs"], 0);
     t.drop_db().await;
 }

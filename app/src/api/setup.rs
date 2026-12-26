@@ -84,6 +84,8 @@ struct ManagerRead {
     unmatched: i64,
     unmapped: i64,
     profiles: Vec<String>,
+    #[sqlx(skip)]
+    mappings: BTreeMap<String, Option<String>>,
     roots: Vec<String>,
 }
 
@@ -99,7 +101,7 @@ async fn managers(
     let ids: Vec<_> = engines.iter().map(|e| e.id.as_str()).collect();
     let libraries: Vec<_> = engines.iter().map(|e| e.library.as_str()).collect();
     let kinds: Vec<_> = engines.iter().map(|e| e.kind.as_str()).collect();
-    let rows = sqlx::query_as::<_, ManagerRead>(
+    let mut rows = sqlx::query_as::<_, ManagerRead>(
         "SELECT m.manager, m.library, m.kind, $4 AND coalesce(s.enabled, false) AS enabled,
              EXISTS (SELECT FROM jobs j WHERE j.schedule_key=s.key AND j.state IN ('queued','running')) AS pending,
              CASE WHEN s.last_run_at IS NOT NULL AND (s.failures>0 OR s.last_error IS NOT NULL)
@@ -131,6 +133,20 @@ async fn managers(
     .bind(state.config.sync.enabled)
     .fetch_all(&state.pool)
     .await?;
+    let policy = state.policy.current();
+    for row in &mut rows {
+        row.mappings = row
+            .profiles
+            .iter()
+            .map(|profile| {
+                let local = policy
+                    .policy
+                    .lane_for_arr(&row.manager, profile)
+                    .map(|lane| lane.label.clone());
+                (profile.clone(), local)
+            })
+            .collect();
+    }
     Ok(Json(rows))
 }
 

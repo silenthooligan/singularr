@@ -37,7 +37,7 @@
       { key: 'leechers', label: 'Peers', optional: true, type: 'num', value: r => r.leechers ?? null },
       { key: 'formats', label: 'Custom formats', td: 'c-wrap', value: r => words(r.manager.formats), render: r => words(r.manager.formats) || 'None' },
       { key: 'managerScore', label: `${manager} score`, type: 'num', value: r => r.manager.score ?? null, render: r => number(r.manager.score) },
-      { key: 'verdict', label: 'Verdict', value: r => r.singularr.chips?.[0]?.label || '', render: r => r.held ? '' : html`<div class="mq-release-chips">${chips(r)}</div>` },
+      { key: 'verdict', label: 'Verdict', value: r => r.singularr.chips?.[0]?.label || '', render: r => r.held ? '' : html`<div class="mq-release-chips">${chips(r)}${desktop() && enough(r, list.profile) && r.singularr.accepted !== r.manager.accepted ? html`<button type="button" class="mq-link" data-compare-decisions="${r.id}" aria-label="Compare decisions for ${r.name}">Why they differ</button>` : ''}</div>` },
       { key: 'rejections', label: `${manager} decision`, td: 'c-wrap', value: r => r.held ? '' : words(r.manager.rejections) || (r.manager.accepted ? 'Accepted' : 'Refused') },
       { key: 'languages', label: 'Languages', value: r => words(r.languages) },
       { key: 'protocol', label: 'Protocol', value: r => r.protocol || '' },
@@ -48,11 +48,65 @@
     ];
   }
 
+  const desktop = () => matchMedia('(min-width: 901px)').matches;
+  const enough = (r, p) => p && Number.isInteger(p.minScore) && Number.isInteger(r.singularr.score)
+    && (r.quality || r.singularr.quality) && typeof r.singularr.accepted === 'boolean' && typeof r.manager.accepted === 'boolean';
+  function comparison(r, list) {
+    if (!desktop() || r.held) return '';
+    const p = list.profile, local = r.singularr, remote = r.manager;
+    const known = enough(r, p);
+    const same = local.accepted === remote.accepted;
+    const verdict = !known ? 'Comparison incomplete' : same ? (local.accepted ? 'Both would accept' : 'Both would pass over this release')
+      : local.accepted ? `Singularr prefers it · ${list.manager.name} refused` : `${list.manager.name} accepts it · Singularr would pass`;
+    const mapping = !p ? 'No local profile applied.' : p.fallback ? 'No stored match. Used the first local profile for this manager.'
+      : !p.managerProfile ? 'Manager profile unknown. Sync this manager and search again.'
+      : p.mappingCurrent === false ? 'The stored mapping no longer matches. Sync titles and check the profile name in Rules.'
+      : p.mappingCurrent ? 'Matched by manager and profile name.' : 'Mapping unverified.';
+    return html`<section class="mq-decision" data-verdict>
+      <header><strong>${verdict}</strong>${list.searched ? html`<small>At search · ${fmt.datetime(list.searched)}</small>` : ''}</header>
+      <div class="mq-decision-grid">
+        <div><small>Singularr · ${p?.label || 'No local profile'}</small>
+          <strong>${p ? number(local.score) + ' points' : 'Unscored'}${Number.isInteger(p?.minScore) ? ' · minimum ' + number(p.minScore) : ''}</strong>
+          <p>${local.reasons?.[0] || local.chips?.[0]?.label || 'No local reason available.'}</p>
+          ${p?.id ? html`<a class="mq-link" href="${MQ.to('rules', null, { tab:'profiles', profile:p.id })}">Review local profile</a>` : ''}
+        </div>
+        <div><small>${list.manager.name} · ${list.manager.id} · ${p?.managerProfile || 'Profile unknown'}</small>
+          <strong>${remote.accepted == null ? 'Unknown' : remote.accepted ? 'Accepted' : remote.temporary ? 'Temporarily refused' : 'Refused'} · ${remote.score == null ? 'Score unavailable' : number(remote.score) + ' points'}</strong>
+          <p>${remote.rejections?.[0] || (remote.accepted ? 'No rejection reported.' : 'No reason reported.')}</p>
+          <small>In ${list.manager.name}, open Settings → Profiles.</small>
+        </div>
+      </div>
+      <p>${mapping} Each side uses its own scoring scale.</p>
+      ${known ? html`<details><summary>Try a different local minimum</summary>
+        <label>Proposed minimum <input class="mq-input" type="number" min="-2147483648" max="2147483647" step="1" data-try-min value="${p.minScore}"></label>
+        <p role="status" data-trial></p>
+        <small>Only this score check is previewed. Quality, cutoff and other rules still apply. Nothing is saved or sent to ${list.manager.name}.</small>
+      </details>` : html`<p>Check the local profile, quality and release details before comparing decisions.</p>`}
+    </section>`;
+  }
+
+  function previewMinimum(root, r, p) {
+    const input = $('[data-try-min]', root);
+    if (!input) return;
+    const answer = n => r.singularr.score >= n ? 'passes' : 'falls short';
+    const update = () => {
+      const n = input.valueAsNumber;
+      $('[data-trial]', root).textContent = input.validity.valid && Number.isInteger(n)
+        ? `${number(r.singularr.score)} points · Current (${number(p.minScore)}) ${answer(p.minScore)} · Proposed (${number(n)}) ${answer(n)}`
+        : 'Enter a whole number in range.';
+    };
+    input.addEventListener('input', update);
+    update();
+  }
+
   function details(r, list, held) {
+    const against = r.singularr.against;
+    const basis = against == null ? null : list.held.find(h => h.copyId === against);
     const d = MQ.dialog({
       title: 'Release details', wide: true,
       body: html`<div class="mq-release-name"><code>${r.name}</code>${copy(r)}</div>
-        ${MQ.kv([['Indexer', r.indexer], ['Indexer flags', r.indexerFlags == null ? 'Not reported' : (r.indexerFlags.join(', ') || 'None')], ['Protocol', r.protocol], ['Age', r.age == null ? '' : `${r.age} d`], ['Published', fmt.datetime(r.published)], ['Size', fmt.size(r.size)], ['Availability', peers(r)], ['Quality', fmt.quality(r.quality)], ['Group', r.singularr.group], ['Languages', words(r.languages)], ['Episodes', episodes(r)], ['Compared with', held?.file], ['Score difference', signed(delta(r, held))]])}
+        ${comparison(r, list)}
+        ${MQ.kv([['Indexer', r.indexer], ['Indexer flags', r.indexerFlags == null ? 'Not reported' : (r.indexerFlags.join(', ') || 'None')], ['Protocol', r.protocol], ['Age', r.age == null ? '' : `${r.age} d`], ['Published', fmt.datetime(r.published)], ['Size', fmt.size(r.size)], ['Availability', peers(r)], ['Quality', fmt.quality(r.quality)], ['Group', r.singularr.group], ['Languages', words(r.languages)], ['Episodes', episodes(r)], ['Decision based on', basis?.file || (against == null ? 'No matching file' : 'File unavailable')], ['Table comparison', held?.file], ['Table score difference', signed(delta(r, held))]])}
         <h4>Singularr</h4><div class="mq-release-chips">${chips(r)}</div>
         ${r.singularr.reasons?.length ? html`<ul>${r.singularr.reasons.map(x => html`<li>${x}</li>`)}</ul>` : ''}
         ${r.singularr.trace?.length ? MQ.trace(r.singularr.trace, r.singularr.score) : ''}
@@ -61,6 +115,7 @@
       foot: html`<button type="button" class="mq-btn" data-close>Close</button>`,
     });
     $('[data-copy-name]', d.el)?.addEventListener('click', () => MQ.copy(r.name, 'Release name'));
+    previewMinimum(d.el, r, list.profile);
   }
 
   const clientStates = { downloading:'Downloading', queued:'Queued', paused:'Paused', stalled:'Stalled', checking:'Checking', unpacking:'Unpacking', seeding:'Seeding', completed:'Completed', failed:'Failed' };
@@ -139,8 +194,8 @@
     d.el.addEventListener('click', e => {
       const copyButton = e.target.closest('[data-copy-name]');
       if (copyButton) { e.stopPropagation(); MQ.copy(copyButton.dataset.copyName, copyButton.closest('[data-pinned]') ? 'File name' : 'Release name'); return; }
-      const detail = e.target.closest('[data-release-detail]');
-      if (detail) { e.stopPropagation(); details(rows[Number(detail.dataset.releaseDetail)], list, current); return; }
+      const detail = e.target.closest('[data-release-detail],[data-compare-decisions]');
+      if (detail) { e.stopPropagation(); details(rows[Number(detail.dataset.releaseDetail ?? detail.dataset.compareDecisions)], list, current); return; }
       const g = e.target.closest('button[data-grab]');
       if (g) { e.stopPropagation(); const row = rows[Number(g.dataset.grab)]; if (row) grab(t, scope, row, list, ctl, alive); return; }
       if (e.target.closest('[data-retry]:not([data-signin])')) load();
@@ -153,7 +208,13 @@
     async function load() {
       body.innerHTML = String(html`<div class="mq-loading" role="status">Searching indexers</div>`);
       try { list = await MQ.fetchJson(endpoint, { timeout: 150000, tries: 1 }); }
-      catch (e) { body.innerHTML = String(MQ.failed(e, 'releases')); return; }
+      catch (e) {
+        body.innerHTML = String(e.profileMissing ? html`<div class="mq-failed" data-no-profile>
+          <h3>Local profile needed</h3><p>${e.profileMissing}</p>
+          <a class="mq-link" href="${MQ.to('rules', null, {tab:'profiles'})}">Review local profiles</a>
+          <button type="button" class="mq-btn" data-retry>Retry</button></div>` : MQ.failed(e, 'releases'));
+        return;
+      }
       if (!alive()) return;
       rows = list.releases.map((r, id) => ({ ...r, id }));
       current = list.held[0];

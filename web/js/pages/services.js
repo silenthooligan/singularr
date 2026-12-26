@@ -108,6 +108,7 @@
         'Keep your Arr apps. Open Manage to test each connection and sync its library. Start read-only and allow individual actions in Access as needed.'}</p>
       ${managers.length ? html`<div class="sv-steps">${managers.map(i => html`<a class="mq-btn mq-btn--sm" href="#tab=integrations&view=paths&open=${encodeURIComponent(i.id)}">Manage ${nameOf(i)} <small>${accessSummary([i])}</small></a>`)}</div>` :
         !native ? html`<a class="mq-link" href="${roleHref('catalog')}">Connect a manager</a>` : ''}
+      ${MQ.pathImpact?.link() || ''}
       <section class="mq-panel sv-library-check" data-library-check aria-label="Library check"></section>
       <div class="mq-panel"><table><thead><tr><th>Role</th><th>Singularr Native${native ? ' · Current' : ''}</th><th>Connected stack${!native ? ' · Current' : ''}</th><th>This workspace</th></tr></thead>
         <tbody>${jobs.map(step)}</tbody></table></div>

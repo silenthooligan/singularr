@@ -5,6 +5,15 @@
 (() => {
   'use strict';
   const { html, raw, icon, fmt, $, $$ } = MQ;
+  const wide = () => matchMedia('(min-width: 901px)').matches;
+  const managers = () => (MQ.workspace?.integrations || []).filter(i => ['radarr', 'sonarr'].includes(i.type));
+  const equal = (a, b) => a.replace(/[A-Z]/g, c => c.toLowerCase()) === b.replace(/[A-Z]/g, c => c.toLowerCase());
+  function mappedName(value) {
+    const [id, ...name] = value.split(':');
+    const manager = managers().find(m => equal(m.id, id));
+    return wide() ? [manager?.name, id, name.join(':')].filter(Boolean).join(' · ') : name.join(':') || value;
+  }
+
   const STANCES = ['prefer', 'allow', 'avoid', 'block'];
   const STANCE = { prefer: 'Prefer', allow: 'Allow', avoid: 'Avoid', block: 'Block' };
   const KIND = { movie: 'Movies', show: 'Shows' };
@@ -117,7 +126,7 @@
     const card = p => html`<article class="mq-panel rl-card" tabindex="0" role="button" data-open="${p.id}" aria-label="${p.name}">
       <div class="mq-panel-head"><h3>${p.name}</h3><span class="mq-tag">${MQ.plural(p.titles || 0, 'title')}</span></div>
       <div class="mq-panel-body"><p class="rl-summary">${p.summary || ''}</p>
-      ${(p.managerProfiles || []).length ? html`<div class="rl-managers">${p.managerProfiles.map(m => html`<span class="mq-tag mono">${m.split(':').slice(1).join(':') || m}</span>`)}</div>` : ''}</div></article>`;
+      ${(p.managerProfiles || []).length ? html`<div class="rl-managers">${p.managerProfiles.map(m => html`<span class="mq-tag mono">${mappedName(m)}</span>`)}</div>` : ''}</div></article>`;
     const block = kind => {
       const ps = all.filter(p => (p.target?.kind || 'movie') === kind);
       return ps.length ? html`<section class="rl-block"><h2 class="rl-block-title">${KIND[kind]}</h2><div class="rl-cards">${ps.map(card)}</div></section>` : '';
@@ -317,6 +326,51 @@
     }
 
     /* ---------------------------------------------------------- 1. target */
+    // Offer assignments actually seen on titles. A missing name alone cannot prove a deletion.
+    let reads;
+    const inspect = wide() && MQ.live && MQ.caller?.kind === 'owner' && managers().length;
+    function showMappings() {
+      const pane = $('[data-mappings]', root);
+      if (!pane) return;
+      const links = draft.managerProfiles || [];
+      const prior = saved.managerProfiles || [];
+      const older = prior.filter(m => !links.includes(m));
+      const added = links.filter(m => !prior.includes(m));
+      const status = m => {
+        const [id, ...name] = m.split(':');
+        if (!name.join(':')) return 'Use instance ID followed by a colon and a profile name.';
+        const manager = managers().find(i => equal(i.id, id));
+        if (!manager || manager.configured === false) return 'Manager unavailable. Check Services.';
+        if (!inspect) return 'Assignment unverified.';
+        if (!Array.isArray(reads)) return reads === null ? 'Could not read assignments.' : 'Checking…';
+        const row = reads.find(i => i.manager === manager.id);
+        if (!row) return 'No read for this instance.';
+        if (row.pending) return 'Sync in progress. Reopen after it finishes.';
+        if (row.ok === false || row.failedShows) return 'Read incomplete. Retry sync in Services.';
+        if (!row.lastTitlesAt) return 'No completed title sync.';
+        if (!row.profiles.some(p => equal(p, name.join(':')))) return 'No assignment seen. Check for a rename or an unused profile.';
+        const other = (ctx.profiles.profiles || []).find(p => p.id !== saved.id && p.managerProfiles?.some(v => equal(m, v)));
+        return other ? `Also mapped in ${other.name}. Check which rule was used in interactive search.`
+          : `Assigned on titles · ${fmt.datetime(row.lastTitlesAt)}`;
+      };
+      const choices = (reads || []).filter(r => r.lastTitlesAt && r.ok && !r.pending && !r.failedShows && r.kind === draft.target.kind)
+        .flatMap(r => r.profiles.map(p => r.manager + ':' + p)).filter(m => !links.some(l => equal(l, m)));
+      pane.innerHTML = String(html`<p>Mappings select a local rule by instance and profile name. Save changes Singularr only. In the manager, open Settings → Profiles to change quality or cutoff.</p>
+        ${links.length ? links.map(m => html`<div><strong>${mappedName(m)}</strong><span>${status(m)}</span></div>`)
+          : 'No manager profile mapped to this rule.'}
+        ${added.length || older.length ? html`<p role="status">After saving · ${[...older.map(m => 'Remove ' + mappedName(m)), ...added.map(m => 'Add ' + mappedName(m))].join(' / ')}</p>` : ''}
+        ${editable && choices.length ? html`<label>Seen on titles <select class="mq-select" data-assign>
+          <option value="">Choose a profile to map…</option>
+          ${choices.map(m => html`<option value="${m}">${mappedName(m)}</option>`)}</select></label>` : ''}
+        ${inspect && !links.length && !choices.length ? html`<p>${reads === undefined ? 'Checking assignments…' : 'No verified assignments available. Check the last title sync in Services.'}</p>` : ''}`);
+      $('[data-assign]', pane)?.addEventListener('change', e => {
+        if (!e.target.value) return;
+        draft.managerProfiles = [...links, e.target.value];
+        paintTarget(); touch();
+        $('[data-manage]', root)?.focus();
+      });
+    }
+
     function paintTarget() {
       const t = draft.target;
       const fixedLadder = draft.scores?.ladder;
@@ -333,11 +387,13 @@
         <div class="rl-row"><span class="rl-row-label">Accept from</span>${select('acceptFrom', t.acceptFrom)}<span class="rl-row-label rl-row-label--inline">Stop at</span>${select('stopAt', t.stopAt, 'Top of the strip')}</div>`}
         <div class="rl-row"><span class="rl-row-label">Manager profiles</span><div class="rl-managers">${(draft.managerProfiles || []).map(m => html`<span class="mq-tag mono">${m}${editable ? html`<button type="button" class="rl-x" data-unmanage="${m}" aria-label="Remove ${m}">${icon('x', 'mq-icon--sm')}</button>` : ''}</span>`)}
           ${editable ? html`<input class="mq-input rl-add" data-manage placeholder="radarr:HD-1080p" aria-label="Add a manager profile" spellcheck="false">` : ''}</div></div>
+        ${wide() && (managers().length || draft.managerProfiles?.length || saved.managerProfiles?.length) ? html`<section class="rl-maps" data-mappings></section>` : ''}
       </div>`);
+      showMappings();
       const segs = { kind: [{ id: 'movie', label: 'Movies' }, { id: 'show', label: 'Shows' }], resolution: (opts.resolutions || ['720p', '1080p', '2160p']).map(r => ({ id: r, label: r })) };
       if (fixedLadder) return;
       for (const [f, choices] of Object.entries(segs)) {
-        const el = MQ.seg(choices, t[f], v => { t[f] = v; touch(); }, f === 'kind' ? 'Kind' : 'Resolution');
+        const el = MQ.seg(choices, t[f], v => { t[f] = v; showMappings(); touch(); }, f === 'kind' ? 'Kind' : 'Resolution');
         if (!editable) $$('button', el).forEach(b => b.setAttribute('aria-disabled', 'true'));
         $(`[data-seg="${f}"]`, q('target')).append(el);
       }
@@ -658,6 +714,9 @@
     }
 
     paintAll();
+    if (inspect) MQ.fetchJson('/setup/managers', { tries: 1, timeout: 8000 })
+      .then(rows => { reads = Array.isArray(rows) ? rows : null; }, () => { reads = null; })
+      .then(() => { if (root.isConnected) showMappings(); });
     preview();
     return { dirty: () => dirty };
   }

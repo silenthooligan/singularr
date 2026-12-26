@@ -41,6 +41,8 @@ pub enum AcquireError {
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
+    MissingProfile(String),
+    #[error("{0}")]
     BadRequest(String),
     /// The manager's access is `read`: nothing was sent.
     #[error("{0}")]
@@ -77,6 +79,7 @@ pub struct Target {
     pub engine_title_id: i64,
     pub library: String,
     pub lane: Option<String>,
+    pub manager_profile: Option<String>,
     pub tags: Vec<String>,
     pub original_language: Option<String>,
 }
@@ -329,6 +332,7 @@ impl<'a> Asker<'a> {
             engine_title_id: facts.engine_title_id,
             library: facts.library,
             lane: facts.lane,
+            manager_profile: facts.profile,
             tags: facts.tags,
             original_language: row.original_language,
         })
@@ -430,6 +434,20 @@ impl<'a> Asker<'a> {
         if !t.is_movie() && season.is_none() {
             return Err(BadRequest("`season` is needed for a show.".to_string()));
         }
+        let policy = &self.policy.policy;
+        let lane_id = t
+            .lane
+            .clone()
+            .or_else(|| first_lane_of_arr(policy, &t.manager));
+        let lane = lane_id
+            .as_deref()
+            .and_then(|l| policy.lane(l))
+            .ok_or_else(|| {
+                AcquireError::MissingProfile(format!(
+                    "No active local profile for {name} ({}). Match its profile in Rules, sync titles and try again.",
+                    t.manager
+                ))
+            })?;
         let _hold = self
             .engines
             .searches
@@ -462,17 +480,6 @@ impl<'a> Asker<'a> {
         };
         let took = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let held = self.held(t, season, episode).await?;
-        let policy = &self.policy.policy;
-        let lane_id = t
-            .lane
-            .clone()
-            .or_else(|| first_lane_of_arr(policy, &t.manager));
-        let lane = lane_id
-            .as_deref()
-            .and_then(|l| policy.lane(l))
-            .ok_or_else(|| {
-                NotFound(format!("No quality profile in force for {}.", t.card.title))
-            })?;
         let editions = crate::policy::load_editions(&self.config.editions_path)
             .map_err(|e| BadRequest(e.to_string()))?
             .0;
@@ -497,6 +504,13 @@ impl<'a> Asker<'a> {
             profile: Some(ProfileRef {
                 id: lane.id.clone(),
                 label: lane.label.clone(),
+                manager_profile: t.manager_profile.clone(),
+                fallback: t.lane.is_none(),
+                mapping_current: t
+                    .manager_profile
+                    .as_deref()
+                    .and_then(|name| policy.lane_for_arr(&t.manager, name))
+                    .is_some_and(|mapped| mapped.id == lane.id),
                 min_score: lane.min_score,
                 cutoff: (lane.cutoff_score != i32::MAX).then_some(lane.cutoff_score),
             }),

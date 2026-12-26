@@ -56,6 +56,11 @@
   .rl-summary { margin: 0; color: var(--text); line-height: 1.5; }
   .rl-managers { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .rl-managers .mq-tag { gap: 4px; }
+  .rl-maps { border-inline-start: 2px solid var(--line-2); padding-inline-start: var(--s3); display: grid; gap: var(--s2); font-size: var(--fs-sm); color: var(--text-2); overflow-wrap: anywhere; }
+  .rl-maps p { margin: 0; }
+  .rl-maps strong, .rl-maps [role="status"] { color: var(--text); }
+  .rl-maps > div { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: var(--s2); }
+  .rl-maps select { max-inline-size: 100%; }
 
   /* the editor */
   .rl-edit-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-block-end: var(--s3); }

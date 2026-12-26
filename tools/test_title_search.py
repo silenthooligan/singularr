@@ -156,13 +156,30 @@ def check_episode_release_decisions(page):
                 "singularr": {"accepted": not pack, "score": 8, "chips": [{"code": code, "label": label}],
                               "reasons": [explanation], "trace": []}}
     pack = release("Season bundle", "episode_bundle", "Includes other episodes", reason, True)
-    exact = release("Single episode", "no_file", "No file held", "Episode match", False)
+    exact = release("Single episode", "better_quality", "Better quality", "Higher quality for this episode", False)
     exact["indexerFlags"] = []
     unknown = {**exact, "name": "Unreported flags", "guid": "missing", "indexerFlags": None}
+    refused = {**exact, "name": "Other group", "guid": "declined",
+               "manager": {"accepted": False, "score": -75, "formats": [], "rejections": ["Below manager cutoff"]}}
+    unknown["quality"] = None
+    profile = {"id": "test", "label": "Local HD", "managerProfile": "HD", "minScore": 5,
+               "fallback": False, "mappingCurrent": True}
     grabs = []
+    desktop = page.viewport_size["width"] > 900
+    held = [{"copyId": n, "file": f"Existing {n}.mkv", "size": 128, "edition": "",
+             "manager": {"formats": [], "score": 2, "quality": "WEBRip-720p"},
+             "singularr": {"score": n, "quality": "WEBRip-720p", "chips": []}} for n in [1, 2]]
+    exact["singularr"]["against"] = 2
+    missing = desktop
     def result(route):
-        return route.fulfill(json={"manager": {"name": "Sonarr", "canGrab": True}, "held": [],
-                                   "releases": [pack, exact, unknown]})
+        nonlocal missing
+        if missing:
+            missing = False
+            return route.fulfill(status=422, json={"code":"singularr.profile_missing",
+                "detail":"No active local profile for Sonarr (shows)."})
+        return route.fulfill(json={"manager": {"name": "Sonarr", "id": "shows", "canGrab": True}, "held": held,
+                                   "profile": profile, "searched": "2026-12-01T17:00:00Z",
+                                   "releases": [pack, exact, unknown, refused]})
     def grab(route):
         grabs.append(route.request.post_data_json["guid"])
         return route.fulfill(status=409, json={"detail": "Fixture complete"})
@@ -172,19 +189,63 @@ def check_episode_release_decisions(page):
     expect(page.locator("body")).to_have_attribute("data-ready", "1")
     page.evaluate("""() => { MQ.releases.open({id:'show-20', title:'Test Show'}, {season:2, episode:1}); }""")
     drawer = page.get_by_role("dialog", name="Interactive search")
+    if desktop:
+        warning = drawer.locator("[data-no-profile]")
+        expect(warning).to_contain_text("Sonarr (shows)")
+        expect(warning.locator("a")).to_have_attribute("href", "/rules#tab=profiles")
+        warning.locator("[data-retry]").click()
     bundle = drawer.locator("[data-release-detail='0']")
     bundle.press("Enter")
     detail = page.get_by_role("dialog", name="Release details")
     flags = detail.locator('dt:text-is("Indexer flags") + dd')
     expect(flags).to_have_text("Internal")
     expect(detail).to_contain_text(reason)
+    compare = detail.locator("[data-verdict]")
+    if desktop:
+        expect(detail.locator('dt:text-is("Decision based on") + dd')).to_have_text("No matching file")
+        expect(compare).to_contain_text("Sonarr accepts it")
+        expect(compare).to_contain_text("Matched by manager")
+        expect(compare).to_contain_text("shows · HD")
+        expect(compare).to_contain_text(reason)
     page.keyboard.press("Escape")
     expect(detail).to_have_count(0)
     for i, value in [(1, "None"), (2, "Not reported")]:
         drawer.locator(f"[data-release-detail='{i}']").press("Enter")
         expect(flags).to_have_text(value)
+        if desktop:
+            expect(compare).to_contain_text("Comparison incomplete" if i == 2 else "Both would accept")
+            expect(detail.locator('dt:text-is("Decision based on") + dd')).to_have_text("Existing 2.mkv")
+            expect(detail.locator('dt:text-is("Table comparison") + dd')).to_have_text("Existing 1.mkv")
         page.keyboard.press("Escape")
         expect(detail).to_have_count(0)
+    if desktop:
+        drawer.locator("[data-compare-decisions='3']").click()
+        expect(compare).to_contain_text("Singularr prefers it")
+        expect(compare).to_contain_text("Below manager cutoff")
+        compare.locator("summary").click()
+        field = compare.locator("[data-try-min]")
+        field.fill("9")
+        expect(compare).to_contain_text("Proposed (9) falls short")
+        expect(compare).to_contain_text("Current (5) passes")
+        expect(compare).to_contain_text("-75 points")
+        if os.environ.get("COMPARE_SCREEN") and page.viewport_size["width"] == 1366:
+            page.screenshot(path=os.environ["COMPARE_SCREEN"])
+        field.fill("8")
+        expect(compare).to_contain_text("Proposed (8) passes")
+        field.fill("8.5")
+        expect(compare).to_contain_text("whole number")
+        page.keyboard.press("Escape")
+        assert not grabs
+        for fallback, message in [(True, "Used the first local profile"), (False, "stored mapping no longer matches")]:
+            page.keyboard.press("Escape")
+            expect(drawer).to_have_count(0)
+            profile.update(fallback=fallback, mappingCurrent=False, managerProfile="Renamed")
+            page.evaluate("MQ.releases.open({id:'show-20', title:'Test Show'}, {season:2, episode:1})")
+            bundle.press("Enter")
+            expect(compare).to_contain_text(message)
+            expect(compare).to_contain_text("shows · Renamed")
+            page.keyboard.press("Escape")
+            assert not grabs
     drawer.locator("[data-grab='0']").press("Enter")
     confirm = page.get_by_role("dialog").filter(has=page.get_by_role("button", name="Grab release", exact=True))
     expect(confirm).to_contain_text(reason)

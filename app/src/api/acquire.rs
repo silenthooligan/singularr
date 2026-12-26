@@ -107,6 +107,12 @@ pub struct SearchManyRequest {
 pub(super) fn refused(e: AcquireError) -> Response {
     match e {
         AcquireError::NotFound(m) => AppError::not_found(m).into_response(),
+        AcquireError::MissingProfile(m) => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "singularr.profile_missing",
+            "Local profile needed",
+            m,
+        ),
         AcquireError::BadRequest(m) => AppError::bad_request(m).into_response(),
         AcquireError::NotAllowed(m) => not_allowed(m),
         AcquireError::Forbidden(m) => AppError::Forbidden(m).into_response(),
@@ -525,6 +531,7 @@ async fn answer_one(state: &AppState, headers: &HeaderMap, actor: &str, ask: Ask
     responses((status = 200, body = ReleaseList), (status = 400, body = ProblemDoc),
         (status = 403, description = "A key without the `acquire` grant", body = ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.busy`: a search of the title runs now", body = ProblemDoc),
+        (status = 422, description = "No local quality profile applies to this manager", body = ProblemDoc),
         (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn title_releases(
     State(state): State<AppState>,

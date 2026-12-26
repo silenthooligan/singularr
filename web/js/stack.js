@@ -207,7 +207,7 @@
     && (i.actions || []).some(a => a.id === 'place' && a.access === 'act'));
   /** Asks before the management path changes to `to`; resolves true when the switch goes ahead. placed: the placement
       worker copies a completed download into the library (places); else it stays in the download client. */
-  const confirmPath = (to, placed) => MQ.ask(
+  const confirmPath = (to, placed) => MQ.pathImpact?.enabled() ? MQ.pathImpact.review(to, placed) : MQ.ask(
     to === 'connected' ? 'Switch to the Connected stack?' : 'Switch to Singularr Native?',
     `${to === 'connected' ? 'Radarr and Sonarr decide what to grab and write the files'
       : placed ? 'Built-in search decides what to grab and completed downloads are copied into the library'

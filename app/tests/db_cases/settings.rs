@@ -1629,7 +1629,19 @@ async fn connected_setup_reads_each_catalog_without_granting_or_writing() {
             };
             assert_eq!(row["titles"], n, "{row}");
             assert!(row["lastTitlesAt"].is_string());
-            assert!(!row["profiles"].as_array().unwrap().is_empty(), "{row}");
+            let profiles = row["profiles"].as_array().unwrap();
+            assert!(!profiles.is_empty(), "{row}");
+            let mappings = row["mappings"].as_object().unwrap();
+            assert_eq!(mappings.len(), profiles.len());
+            let policy = st.policy.current();
+            for profile in profiles {
+                let name = profile.as_str().unwrap();
+                let assigned = policy
+                    .policy
+                    .lane_for_arr(row["manager"].as_str().unwrap(), name)
+                    .map(|lane| lane.label.as_str());
+                assert_eq!(mappings[name].as_str(), assigned);
+            }
         }
         if second {
             sqlx::query("UPDATE integration_health SET ok=false WHERE integration='radarr-4k'")

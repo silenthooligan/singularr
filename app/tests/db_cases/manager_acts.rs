@@ -250,6 +250,39 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     }
     assert_eq!(recorded.calls_sent().len(), before, "nothing was sent");
 
+    // A renamed profile can leave a stored choice that no policy offers.
+    let lane: String =
+        sqlx::query_scalar("SELECT lane FROM title_engines WHERE title_id=$1 AND engine='radarr'")
+            .bind(damsel)
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "UPDATE title_engines SET lane='missing-lane' WHERE title_id=$1 AND engine='radarr'",
+    )
+    .bind(damsel)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (status, _, gap) = call(
+        &app,
+        "GET",
+        "/api/v1/titles/movie-763215/releases",
+        &[("x-auth-request-email", "owner@example.com")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{gap}");
+    assert_eq!(gap["code"], "singularr.profile_missing");
+    assert!(gap["detail"].as_str().unwrap().contains("radarr"));
+    assert_eq!(recorded.calls_sent().len(), before);
+    sqlx::query("UPDATE title_engines SET lane=$2 WHERE title_id=$1 AND engine='radarr'")
+        .bind(damsel)
+        .bind(lane)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+
     // The interactive search is a read: it answers under read access, with both verdicts.
     let list = get_ok(&app, "/api/v1/titles/movie-763215/releases").await;
     assert_eq!(list["releases"].as_array().unwrap().len(), 205);
@@ -285,6 +318,9 @@ async fn the_managers_are_asked_by_the_owner_only_with_write_access() {
     assert_eq!(list["counts"]["total"], 205);
     assert_eq!(list["counts"]["managerAccepted"], 0);
     assert_eq!(list["profile"]["id"], "movies-hd");
+    assert_eq!(list["profile"]["managerProfile"], "HD-1080p");
+    assert_eq!(list["profile"]["mappingCurrent"], true);
+    assert_eq!(list["profile"]["fallback"], false);
     assert_eq!(
         list["held"].as_array().unwrap().len(),
         1,
