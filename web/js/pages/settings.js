@@ -1627,6 +1627,7 @@
           <article class="mq-panel st-service">
             <header>${icon('check')}<h3>Last successful restore check</h3></header>
             <b class="st-provider">${when(verifiedAt)}</b>
+            <p>Database only. Back up media and subtitles separately.</p>
             ${verifiedAt ? html`<p>${verifiedBackupAt ? html`Backup made ${when(verifiedBackupAt)}` : 'No matching backup in this history'}</p>` : ''}
             ${checkFailedAt && checkFailedAt !== latestCheckFailedAt ? html`<p><span class="mq-badge" data-tone="bad">Check failed</span> ${when(checkFailedAt)}</p>` : ''}
           </article>

@@ -7,6 +7,7 @@ Singularr records everything it knows in its PostgreSQL database. A backup is on
 | What | Where | Kept by |
 |---|---|---|
 | The workspace: settings, integrations and their permissions, API keys, rules, requests, history, the journal and its acts, the owner account with its second factor and recovery codes | The PostgreSQL database | `singularrd backup` |
+| Media files and subtitles | Library roots and any separate subtitle folders | You, in a separate file backup |
 | The deployment | `.env`, the instance file (`SINGULARR_INSTANCE`), a pinned policy file (`SINGULARR_POLICY`), a flows folder (`SINGULARR_FLOWS`), the placement worker's configuration (`SINGULARR_PLACEMENT_CONFIG`) | You, with your Compose files |
 | The connection key | `connection.key` in the `data` volume (mode 0600, owned by uid 10001), or `SINGULARR_CONNECTION_KEY` | You, apart from the backups |
 | The other secrets | The integrations' keys and passwords in `.env`, `POSTGRES_PASSWORD`, `MEILI_MASTER_KEY`, the edge token (`SINGULARR_EDGE_TOKEN`), the portal's database password (`SINGULARR_REQUESTS_DB_PASSWORD`) and session secret (`SINGULARR_REQUESTS_SESSION_SECRET`) | You, apart from the backups |
@@ -14,7 +15,7 @@ Singularr records everything it knows in its PostgreSQL database. A backup is on
 
 A backup leaves out the rows of seven tables, and its manifest names them. The first start after a restore writes the built-in search index (`search_documents`, `search_state`) again. `backups` and `restore_checks` record the backups and checks of the host that made them. `owner_sessions`, `owner_devices` and `owner_codes` hold the built-in sign-in's sessions, the browsers it knows and the pending setup and reset codes: after a restore no session is signed in, and you sign in again with your password and, when it is on, the second factor. You can restore an older backup that includes these rows. Restore discards its sessions, remembered browsers and pending codes. Your account and unused recovery codes stay in place.
 
-The database holds the Plex connection, the indexers' keys, the release links and the authenticator key of the second factor sealed with the connection key. They open only with that key: without it, connect them again after a restore. With no connection key in place, a backup of a database that holds sealed values stops and names the key: put `connection.key` or `SINGULARR_CONNECTION_KEY` back first. A new key would open none of them.
+The database holds saved Radarr and Sonarr credentials, the Plex connection, the indexers' keys, the release links and the authenticator key of the second factor sealed with the connection key. They open only with the original key. If it is missing, stop and recover the key before restoring. The `--unverified-source` option cannot decrypt saved credentials. Re-entering a manager credential cannot replace a saved one that Singularr cannot open. With no connection key in place, a backup of a database that holds sealed values stops and names the key: put `connection.key` or `SINGULARR_CONNECTION_KEY` back first. A new key would open none of them.
 
 A backup also holds, in clear as the database does, what is not sealed: the notification channels' secrets (webhook addresses, tokens and passwords), the viewers' play history with their network addresses, the requests and the journal. Keep every backup and every copy of it as private as the database itself. Singularr does not encrypt backups yet: encrypt a copy before it leaves the host.
 
@@ -39,7 +40,7 @@ On a network share the owner and modes shown are the mount's, not the files' own
 
 `singularrd doctor` (`docker compose exec singularr /app/singularrd doctor`) shows `pg_dump` and `pg_restore` with their versions (Backup tools), and the last backup and the last check (Backups). It warns when the backup directory is a symbolic link, belongs to another account, takes no file or lets another account write, when no backup is younger than 7 days, when an attempt failed after the last backup, when the last check failed, and when a partial folder is older than an hour. A third line, Hold after a restore, warns while the workspace is held, and after a restore whose hold the next start will set.
 
-The image holds PostgreSQL 19's `pg_dump` and `pg_restore`. A database server of a later major version needs its own client programs: set `SINGULARR_PG_BIN` to their folder. The commands refuse programs older than the server and name both versions.
+The packaged server defaults to PostgreSQL 18. The application image contains PostgreSQL 19's `pg_dump` and `pg_restore`. A database server of a later major version needs its own client programs: set `SINGULARR_PG_BIN` to their folder. The commands refuse programs older than the server and name both versions.
 
 ## Move to a new host
 
@@ -55,7 +56,7 @@ The commands below copy through a folder `move` beside your Compose files. It ho
      sh -c 'cp -a /backups/singularr-20261207T031500Z /data/connection.key /move/'
    ```
 
-   Use the folder name the backup printed. With `SINGULARR_CONNECTION_KEY` in `.env`, leave out `/data/connection.key`.
+   Use the folder name the backup printed. With `SINGULARR_CONNECTION_KEY` in `.env`, leave out `/data/connection.key` here and omit `&& cp -p /move/connection.key /data/` on the new host. Keep the same key on both hosts.
 2. Copy your Compose files, `.env`, the files of the deployment and the `move` folder to the new host, with their owners (`sudo rsync -a`, for example).
 3. On the new host, start the database alone. Do not start Singularr yet: its first start makes the database's tables, and a restore goes only into an empty database. Then put the backup and the key in their volumes, and restore:
 
@@ -68,7 +69,7 @@ The commands below copy through a folder `move` beside your Compose files. It ho
 
    The restore checks the manifest's seal and the dump's digest, loads the dump in one transaction, then holds each table to the manifest's row count and digest. When anything differs it stops and leaves the database empty. It refuses a backup sealed under another connection key: `--unverified-source` restores it anyway. Use that only for a backup you know, because the dump runs with the rights of the database's login. It refuses a template database and the server's maintenance databases (`postgres`, `template0`, `template1`).
 
-   A restore that is stopped after the load, before it finishes, leaves the database marked: Singularr refuses to start on it, so nothing that waited to go out at the backup is sent. Drop the database, make it again and restore again.
+   A restore that is stopped after the load, before it finishes, leaves the database marked: Singularr refuses to start on it, so nothing that waited to go out at the backup is sent. Keep the source untouched. Retry the same backup in a fresh, empty database. Never clear the marker by hand.
 4. Check the backup (below), then start everything: `docker compose up -d`. Delete the `move` folder on both hosts.
 
 The first start applies the migrations newer than the backup, gives the portal's role its permissions again and writes the search index. An act that was waiting to go out, or going out, when the backup was made is marked unknown: it may have gone out after the backup. Singularr settles it when it finds the result at the service. Otherwise it waits for you. From that first start the workspace is held until you resume it: see [The hold after a restore](#the-hold-after-a-restore).
@@ -85,6 +86,20 @@ docker compose exec db dropdb -U singularr singularr_check
 ```
 
 `SINGULARR_RESTORE_CHECK_DATABASE_URL` names the scratch database and keeps its password out of the process list; `--database-url <address>` names it on the command line instead, and the command warns when that address holds a password. It prints the rows of each group of tables (settings, keys and grants, rules, requests and their scopes, history), then a verdict: `Verified`, or `Failed` with the reason, such as `2 of 3 sealed values open with the connection key in force`. A backup whose seal does not verify is never `Verified`: with `--unverified-source` the check loads it and reports what holds, then fails, since nothing shows where the backup came from. Singularr records the result in its database, with whether the seal verified.
+
+## Rehearse an upgrade
+
+1. Record the running version, database major, library mounts and active configuration. Keep the previous image, configuration and connection key together with a way to recover the original storage. Store the key separately from the dump.
+2. Stop all writers for the final backup. Budget space for the dump, a scratch database, an independent restore and rebuilt indexes while retaining the source. Run [Check a backup](#check-a-backup) first. A failed check stops the move.
+3. Restore into a different empty database with client tools at least as new as the server and the tools that made the dump. Keep the same integration definitions and IDs. Block outbound access to services at the network boundary and mount a separate copy of the library read-only. Start the new version there. Leave the workspace on hold.
+4. Compare profiles, lists, library roots, requests, history and permissions with the source. Check pending work for uncertain outcomes. Open a sample from each root and check picture, sound and subtitles. A verified database cannot recover a missing file.
+5. To abandon the trial before cutover, stop the trial and return to the previous image, configuration and untouched database. Keep only one installation active. Once work resumes, reconcile any new files, requests and actions before going back. Restoring an older snapshot loses later changes.
+
+| Change | Recovery boundary |
+|---|---|
+| Restore with the packaged PostgreSQL 18 server and version 19 client tools | Use a separate empty target on the same major. Keep the original storage. |
+| Application schema 0112 to 0113 | The reverse script requires 0113 to be the last migration and the manager credential table to be empty. It refuses to discard a saved key. Never remove credentials to force a rollback. |
+| Database major change | Requires a separate migration plan and compatible tools. Changing the database image alone cannot upgrade a populated volume. |
 
 ## The hold after a restore
 
