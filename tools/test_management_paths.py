@@ -577,7 +577,7 @@ def onboarding(browser, base, width):
     expect(page.locator(".su-done")).to_have_attribute("data-tone","info")
     expect(page.get_by_text("No libraries discovered",exact=True)).to_be_visible()
     # The path is Native by now: the review names what it needs from outside.
-    expect(page.locator(".su-summary > div").filter(has_text="Download client")).to_contain_text("Not configured")
+    expect(page.locator(".su-summary > div").filter(has=page.locator("dt").filter(has_text=re.compile("^Download client$")))).to_contain_text("Not configured")
     page.get_by_role("button",name="Skip setup",exact=True).click()
     chooser = page.get_by_role("dialog")
     chooser.get_by_role("button",name="Cancel").click()

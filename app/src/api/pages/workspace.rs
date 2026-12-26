@@ -13,6 +13,7 @@ use crate::catalog::store::{self as catalog_store, LibraryTotals};
 use crate::core::auth::Caller;
 use crate::core::config::{Config, IntegrationType};
 use crate::core::error::AppResult;
+use crate::core::model::{Area, Need};
 use crate::engines::model::IntegrationView;
 use crate::engines::service as engines;
 use crate::engines::store as engine_store;
@@ -366,6 +367,50 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
                     _ => {}
                 }
                 items.push(item);
+            }
+            // Before any media server is connected, the manager's own catalog is
+            // a valid browse destination. Never substitute a retired instance.
+            for adapter in &state.engines.arrs {
+                let engine = adapter.engine();
+                let Some(library) = libraries.iter().find(|l| {
+                    l.section_key.is_none()
+                        && l.id == engine.library
+                        && l.integration.as_deref().unwrap_or(&l.id) == engine.id
+                }) else {
+                    continue;
+                };
+                if items.iter().any(|l| l.id == library.id)
+                    || libraries.iter().any(|l| {
+                        l.section_key.is_some()
+                            && l.managed_by.as_deref() == Some(library.id.as_str())
+                    })
+                {
+                    continue;
+                }
+                items.push(WorkspaceLibrary {
+                    management: Some("connected".into()),
+                    native_search_revision: None,
+                    owner_defined: false,
+                    sidebar_hidden: false,
+                    id: library.id.clone(),
+                    kind: engine.kind.as_str().into(),
+                    name: library.name.clone(),
+                    plex_key: None,
+                    manager: Some(engine.id.clone()),
+                    locations: vec![],
+                    titles: Some(library.titles),
+                    have: None,
+                    size: Some(library.size_bytes),
+                    episodes: None,
+                    albums: None,
+                    artists: None,
+                    tracks: None,
+                });
+            }
+            if !caller.allows(Need::read(Area::Settings)) {
+                for item in &mut items {
+                    item.locations.clear();
+                }
             }
             // By kind, the media server's sections of a kind first: a stable sort.
             items.sort_by_key(|item| kind_order(&item.kind));

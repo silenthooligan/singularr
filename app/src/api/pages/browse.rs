@@ -328,6 +328,7 @@ struct Search {
     library: Option<String>,
     library_name: Option<String>,
     owner_defined: bool,
+    manager: Option<String>,
     acquire: bool,
     choices: Option<scope::Scope>,
     view: String,
@@ -382,6 +383,7 @@ impl Search {
             library: q.library.filter(|s| !s.is_empty()),
             library_name: None,
             owner_defined: false,
+            manager: None,
             acquire: false,
             choices: None,
             sort: order(q.sort.as_deref().unwrap_or(if view == "recent" {
@@ -426,6 +428,16 @@ impl Search {
 
     fn scope(&self, b: &mut Builder) {
         if let Some(id) = &self.library {
+            if let Some(manager) = &self.manager {
+                // A movie present in two managers can have only one display
+                // library in the index. Scope by identity, never the label.
+                b.push(" AND b.title_id IN (SELECT title_id FROM title_engines WHERE library_id=")
+                    .push_bind(id.clone())
+                    .push(" AND engine=")
+                    .push_bind(manager.clone())
+                    .push(")");
+                return;
+            }
             if self.owner_defined {
                 // What the library's section holds, and what an active Native library has a
                 // choice for (`native_monitoring`), held or not.
@@ -658,6 +670,13 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
                 .collect();
         }
         if !q.owner_defined {
+            q.manager = state
+                .engines
+                .arrs
+                .iter()
+                .map(|a| a.engine())
+                .find(|e| e.library == *id && e.kind.as_str() == "movie")
+                .map(|e| e.id.clone());
             q.library_name =
                 sqlx::query_scalar("SELECT name FROM workspace_library_sources WHERE id=$1")
                     .bind(id)
@@ -696,7 +715,7 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
     let at = q.since + TimeDelta::days(30);
     let scope = (q.library.clone(), q.library_name.clone());
     // Link edits and inventory removal become visible at commit, independently of the movie index generation.
-    let summary = if q.owner_defined || q.choices.is_some() {
+    let summary = if q.owner_defined || q.manager.is_some() || q.choices.is_some() {
         std::sync::Arc::new(library_summary(&mut tx, &q).await?)
     } else {
         match cache.libraries.get(generation, scope.clone(), at) {

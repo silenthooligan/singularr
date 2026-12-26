@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.3.5-dev.1"
+    "version": "0.3.6-dev.1"
   },
   "paths": {
     "/api/v1/account": {
@@ -15268,6 +15268,48 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SettingsRefused"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/setup/managers": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The owner's Connected catalog preview. Reading the preview starts no jobs.",
+        "description": "**Grant:** the owner's alone. The owner controls installation setup.",
+        "operationId": "managers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ManagerRead"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -31991,6 +32033,88 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ManagerRead": {
+        "type": "object",
+        "description": "A catalog read belongs to one instance. Queue, history and connection\nchecks never advance its timestamp. Counts can survive a failed refresh.",
+        "required": [
+          "manager",
+          "library",
+          "kind",
+          "enabled",
+          "pending",
+          "failedShows",
+          "titles",
+          "unmatched",
+          "unmapped",
+          "profiles",
+          "roots"
+        ],
+        "properties": {
+          "attemptedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "failedShows": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "lastTitlesAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "library": {
+            "type": "string"
+          },
+          "manager": {
+            "type": "string"
+          },
+          "ok": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "pending": {
+            "type": "boolean"
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "titles": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "unmapped": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "unmatched": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },

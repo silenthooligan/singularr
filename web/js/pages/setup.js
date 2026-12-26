@@ -71,6 +71,7 @@
       const profileName = id => (rules?.profiles || []).find(p => p.id === id)?.label || id;
       let busy = false;
       let plexEditor = null;
+      let landing = null;
       const dirtyFields = () => (ctl?.dirty() || 0) + Number(!!plexEditor?.dirty());
       const dirty = () => dirtyFields() + Number(current === 'path' && picked !== currentPath());
       let ctl = null;
@@ -123,10 +124,11 @@
           : 'This account can view the current setup path.';
         body.innerHTML = String(html`<fieldset class="su-paths-choice"><legend class="sr">Management path</legend>
           ${[['native', 'Catalog, search, grabs, requests and playback history built in'],
-             ['connected', 'Radarr and Sonarr keep the catalog, search and import']].map(([value, copy]) => html`
+             ['connected', MQ.connectedSetup.enabled() ? 'Keep my Arr apps for catalog, search and import' : 'Radarr and Sonarr keep the catalog, search and import']].map(([value, copy]) => html`
             <label class="su-path-card"><input type="radio" name="managementPath" value="${value}"${raw(picked === value ? ' checked' : '')}>
             <span><b>${pathNames[value]}</b><small>${copy}</small></span></label>`)}
           </fieldset>
+          ${MQ.connectedSetup.enabled() ? html`<p class="su-note">Native manages your media in Singularr. In Connected stack, Radarr or Sonarr stays in charge of its files. This sets the workspace default. Choose a manager and destination folders per library in Settings.</p>` : ''}
           <div class="su-path-details" aria-live="polite"></div>
           ${locked ? html`<p class="su-note">Current path · ${pathNames[active]}<span>${guidance}</span></p>` : ''}
           ${!locked && !installedManagers().length ? html`<p class="su-need" data-path-need hidden><span>${MQ.stack.NEEDS_MANAGER}</span><span class="su-need-links">${[...types.values()].filter(t => t.selectsConnected).map(service)}</span></p>` : ''}
@@ -256,6 +258,11 @@
       }
       /* The Connected path's managers, then the services beside them by role. */
       function integrationsStep(body) {
+        const managers = installedManagers().filter(i => i.group === 'managers' && ['radarr', 'sonarr'].includes(i.type));
+        if (MQ.connectedSetup.enabled() && managers.length) {
+          MQ.connectedSetup.mount(body, managers);
+          return [];
+        }
         const list = integrations().filter(i => i.group !== 'server' && i.configured !== false);
         const order = ['managers', 'downloads', 'indexers', 'requests', 'playback', 'processing', 'metadata'];
         const choices = [...types.values()].filter(t => t.group !== 'server');
@@ -323,7 +330,7 @@
       let reviewVerified = false;
       async function reviewStep(body) {
         const finish = $('[data-finish]', root);
-        reviewVerified = false; finish.disabled = true;
+        reviewVerified = false; finish.disabled = true; landing = null;
         body.innerHTML = String(html`<p class="su-note" role="status">Checking current connections and libraries…</p>`);
         let snapshot = ints, all = integrations(), libraryRows = libs, reviewFields = fields, effective = null, feeds = null;
         if (MQ.live) {
@@ -339,7 +346,7 @@
           }
         } else feeds = [];
         if (!body.isConnected) return [];
-        reviewVerified = true; finish.disabled = false;
+
         const plex = effective ? (effective.configured ? all.find(i => i.type === 'plex' && i.id === effective.integrationId) || { name: 'Plex' } : null)
           : MQ.mediaServer(all.filter(i => !MQ.live || i.configured === true));
         const libraries = libraryRows.map(l => l.name).filter(Boolean);
@@ -385,6 +392,11 @@
         const roles = MQ.stack.build({ path: selectedPath, feeds, types: [...currentTypes.values()],
           integrations: all.map(i => ({ ...i, group: i.group || currentTypes.get(i.type)?.group })),
           nativeImport: snapshot?.nativeImport, placementWorker: snapshot?.placementWorker });
+        const target = selectedPath === 'connected' ? await MQ.connectedSetup.landing(all, libraryRows) : null;
+        if (!body.isConnected) return [];
+        landing = target;
+        if (landing) rows.push(['Open after setup', landing.name, '#step=integrations', 'Change']);
+        reviewVerified = true; finish.disabled = false;
         const { issues, gaps } = MQ.stack.inventory(roles);
         if (issues.length || gaps.length) rows.push(['Needs attention',
           MQ.stack.listWords([...issues.map(i => i.name || i.id), ...gaps.map(r => r.label)]), settingsLink, 'Review']);
@@ -526,7 +538,10 @@
           plexEditor?.discard(); ctl?.discardAll();
           if (to === 'complete') {
             try { sessionStorage.removeItem(probeKey); } catch { /* private mode */ }
-            picked = currentPath(); location.assign(MQ.to('index')); return;
+            picked = currentPath();
+            MQ.connectedSetup.clear();
+            location.assign(!skip && picked === 'connected' && landing ? MQ.connectedSetup.destination(landing) : MQ.to('index'));
+            return;
           }
           current = to; putHash(to); await paint(true); scrollTo({ top: 0 });
         } catch { say('Could not reach the server. The setup step is still open. Try again.'); }

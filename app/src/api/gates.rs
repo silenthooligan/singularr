@@ -579,6 +579,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("put", "/integrations/plex/connection"),
     ("delete", "/integrations/plex/connection"),
     ("get", "/setup"),
+    ("get", "/setup/managers"),
     ("patch", "/setup"),
     ("post", "/settings/credential"),
     ("get", "/keys"),
@@ -863,7 +864,7 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Reading a service credential"
         } else if path == "/integrations/plex/connection" {
             "Plex connection credentials"
-        } else if path == "/setup" {
+        } else if matches!(path, "/setup" | "/setup/managers") {
             "Installation setup"
         } else if path == "/signout" || path.starts_with("/account") {
             "The owner's account"
@@ -981,7 +982,7 @@ pub fn grant_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner's alone. Only the owner may read recording media details."
             .to_string();
     }
-    if path == "/setup" && OWNER_ONLY.contains(&(method, path)) {
+    if matches!(path, "/setup" | "/setup/managers") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner controls installation setup.".to_string();
     }
     if path.starts_with("/hold") && OWNER_ONLY.contains(&(method, path)) {

@@ -17,6 +17,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use utoipa::{OpenApi, ToSchema};
@@ -63,6 +64,74 @@ struct SetupChange {
 // cannot silently reset the setting or turn an explicit submission into an omitted choice.
 fn present_string<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
     String::deserialize(value).map(Some)
+}
+
+/// A catalog read belongs to one instance. Queue, history and connection
+/// checks never advance its timestamp. Counts can survive a failed refresh.
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct ManagerRead {
+    manager: String,
+    library: String,
+    kind: String,
+    enabled: bool,
+    pending: bool,
+    ok: Option<bool>,
+    attempted_at: Option<DateTime<Utc>>,
+    last_titles_at: Option<DateTime<Utc>>,
+    failed_shows: i64,
+    titles: i64,
+    unmatched: i64,
+    unmapped: i64,
+    profiles: Vec<String>,
+    roots: Vec<String>,
+}
+
+/// The owner's Connected catalog preview. Reading the preview starts no jobs.
+#[utoipa::path(get, path = "/api/v1/setup/managers", tag = "settings", responses(
+    (status = 200, body = [ManagerRead]), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
+async fn managers(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> AppResult<Json<Vec<ManagerRead>>> {
+    caller.owner_only("Installation setup")?;
+    let engines: Vec<_> = state.engines.arrs.iter().map(|a| a.engine()).collect();
+    let ids: Vec<_> = engines.iter().map(|e| e.id.as_str()).collect();
+    let libraries: Vec<_> = engines.iter().map(|e| e.library.as_str()).collect();
+    let kinds: Vec<_> = engines.iter().map(|e| e.kind.as_str()).collect();
+    let rows = sqlx::query_as::<_, ManagerRead>(
+        "SELECT m.manager, m.library, m.kind, $4 AND coalesce(s.enabled, false) AS enabled,
+             EXISTS (SELECT FROM jobs j WHERE j.schedule_key=s.key AND j.state IN ('queued','running')) AS pending,
+             CASE WHEN s.last_run_at IS NOT NULL AND (s.failures>0 OR s.last_error IS NOT NULL)
+                       AND (h.last_run_at IS NULL OR s.last_run_at>=h.last_run_at)
+                  THEN false ELSE h.ok END AS ok,
+             greatest(h.last_run_at, s.last_run_at) AS attempted_at, h.last_ok_at AS last_titles_at,
+             coalesce((es.counts->>'shows_failed')::bigint,0) AS failed_shows,
+             facts.titles, facts.unmatched, facts.unmapped, facts.profiles,
+             coalesce(l.root_folders, '{}') AS roots
+         FROM unnest($1::text[], $2::text[], $3::text[]) m(manager,library,kind)
+         LEFT JOIN libraries l ON l.id=m.library AND coalesce(l.integration,l.id)=m.manager
+         LEFT JOIN integration_health h ON h.integration=m.manager AND h.pass='titles'
+         LEFT JOIN engine_state es ON es.engine=m.manager
+         LEFT JOIN job_schedules s ON s.key=m.manager || ':titles' AND s.kind='manager.titles'
+             AND s.integration=m.manager
+         CROSS JOIN LATERAL (
+             SELECT count(DISTINCT t.id) AS titles,
+                 count(DISTINCT t.id) FILTER (WHERE t.tmdb_id IS NULL) AS unmatched,
+                 count(DISTINCT t.id) FILTER (WHERE te.lane IS NULL) AS unmapped,
+                 coalesce(array_agg(DISTINCT te.profile ORDER BY te.profile)
+                     FILTER (WHERE te.profile IS NOT NULL), '{}') AS profiles
+             FROM title_engines te JOIN titles t ON te.title_id=t.id
+             WHERE te.engine=m.manager AND te.library_id=m.library AND t.kind=m.kind
+         ) facts ORDER BY m.manager",
+    )
+    .bind(ids)
+    .bind(libraries)
+    .bind(kinds)
+    .bind(state.config.sync.enabled)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(rows))
 }
 
 /// Read the installation's current setup step.
@@ -172,12 +241,14 @@ fn patch_error(error: PatchError) -> AppResult<Response> {
 
 /// Relative to the authenticated /api/v1 router.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/setup", get(read_setup).patch(change_setup))
+    Router::new()
+        .route("/setup", get(read_setup).patch(change_setup))
+        .route("/setup/managers", get(managers))
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(read_setup, change_setup),
+    paths(read_setup, change_setup, managers),
     components(schemas(SetupStep, SetupState, SetupChange))
 )]
 struct SetupApi;

@@ -1534,3 +1534,175 @@ async fn a_migration_numbered_below_an_applied_one_is_still_applied() {
     assert_eq!(columns, 2);
     t.drop_db().await;
 }
+
+#[tokio::test]
+async fn connected_setup_reads_each_catalog_without_granting_or_writing() {
+    let Some(t) = TestDb::new("connected_setup").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_radarr(
+        &recorded,
+        RADARR,
+        &fixture("radarr_movie.json"),
+        &fixture("radarr_moviefile.json"),
+    );
+    record_radarr(
+        &recorded,
+        RADARR4K,
+        &fixture("radarr_movie_upgraded.json"),
+        &fixture("radarr_moviefile_upgraded.json"),
+    );
+    record_sonarr(&recorded, &fixture("sonarr_episodefile.json"));
+    let instance = format!(
+        r#"[[integration]]
+        id = "radarr-4k"
+        type = "radarr"
+        url = "{RADARR4K}""#
+    );
+    let out = outbound(recorded.clone());
+    let key = "disposable-secret";
+    let journal = Journal::new();
+    let path = "/api/v1/setup/managers";
+    for (movie, series, second) in [
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let mut vars = Vec::new();
+        if movie {
+            vars.push(("RADARR_API_KEY", key));
+        }
+        if series {
+            vars.push(("SONARR_API_KEY", key));
+        }
+        if second {
+            vars.push(("RADARR_4K_API_KEY", key));
+        }
+        let st = state_with_instance(
+            &t.pool,
+            journal.clone(),
+            &vars,
+            &out,
+            second.then_some(instance.as_str()),
+        );
+        let app = routes::router(st.clone());
+        let sync = deps(
+            &t.pool,
+            &journal,
+            st.engines.clone(),
+            &Arc::new(ActivePolicy::builtin()),
+        );
+        let before = get_ok(&app, path).await;
+        assert_eq!(before.as_array().unwrap().len(), vars.len());
+        for engine in &st.engines.arrs {
+            let id = &engine.engine().id;
+            if !second || id == "radarr-4k" {
+                let row = before
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["manager"] == *id)
+                    .unwrap();
+                assert!(row["lastTitlesAt"].is_null());
+            }
+            titles_pass(&sync, engine, true).await.unwrap();
+            let (_, again) = titles_pass(&sync, engine, true).await.unwrap();
+            assert_eq!((again.titles_added, again.copies_added), (0, 0));
+            sqlx::query(
+                "INSERT INTO integration_health (integration, pass, ok, last_ok_at)
+                         VALUES ($1,'titles',true,now()) ON CONFLICT (integration,pass)
+                         DO UPDATE SET ok=true,last_ok_at=now()",
+            )
+            .bind(id)
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        }
+        let answer = get_ok(&app, path).await;
+        assert!(!answer.to_string().contains(key));
+        for row in answer.as_array().unwrap() {
+            let n = match row["manager"].as_str().unwrap() {
+                "radarr" => 3,
+                "radarr-4k" | "sonarr" => 2,
+                _ => panic!("unknown manager"),
+            };
+            assert_eq!(row["titles"], n, "{row}");
+            assert!(row["lastTitlesAt"].is_string());
+            assert!(!row["profiles"].as_array().unwrap().is_empty(), "{row}");
+        }
+        if second {
+            sqlx::query("UPDATE integration_health SET ok=false WHERE integration='radarr-4k'")
+                .execute(&t.pool)
+                .await
+                .unwrap();
+            let after = get_ok(&app, path).await;
+            assert_eq!(after[0]["ok"], true);
+            assert_eq!(after[1]["ok"], false);
+            assert_eq!(after[1]["lastTitlesAt"], answer[1]["lastTitlesAt"]);
+            sqlx::query("INSERT INTO job_schedules(key,kind,integration,queue,every_secs,floor_secs,next_run_at,last_run_at,last_error,failures)
+                VALUES ('radarr:titles','manager.titles','radarr','sync',60,60,now(),now(),'private detail',1)")
+                .execute(&t.pool).await.unwrap();
+            let failure = get_ok(&app, path).await;
+            assert_eq!(failure[0]["ok"], false);
+            assert_eq!(failure[0]["lastTitlesAt"], answer[0]["lastTitlesAt"]);
+            assert_ne!(failure[0]["attemptedAt"], answer[0]["attemptedAt"]);
+            assert!(!failure.to_string().contains("private detail"));
+            let ws = get_ok(&app, "/api/v1/workspace").await;
+            let worker = singularr::api::pages::spawn_movie_browse(st.clone());
+            for row in answer.as_array().unwrap() {
+                let id = row["library"].as_str().unwrap();
+                assert!(
+                    ws["libraries"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|l| l["id"] == id && l["manager"] == row["manager"]),
+                    "{id}"
+                );
+                let kind = row["kind"].as_str().unwrap();
+                let route = format!("/api/v1/library/{kind}s/browse?library={id}");
+                let page = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                    loop {
+                        let page = get_ok(&app, &route).await;
+                        if page["ready"] == true {
+                            break page;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(page["libraryTotal"], row["titles"], "{id}");
+            }
+            worker.abort();
+            let _ = worker.await;
+            let (token, _) = granted(&st, "catalog", vec![Grant::whole(Area::Library)]).await;
+            let auth = [("authorization", token.as_str())];
+            assert_eq!(
+                call(&app, "GET", path, &auth, None).await.0,
+                StatusCode::FORBIDDEN
+            );
+            let (_, _, data) = call(&app, "GET", "/api/v1/libraries", &auth, None).await;
+            for lib in data["libraries"].as_array().unwrap() {
+                assert_eq!(lib["roots"], serde_json::json!([]));
+                assert_eq!(lib["locations"], serde_json::json!([]));
+            }
+        }
+    }
+    assert!(
+        recorded
+            .calls_sent()
+            .iter()
+            .all(|r| r.method == Method::Get)
+    );
+    for table in ["acts", "downloads"] {
+        let n: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+                .fetch_one(&t.pool)
+                .await
+                .unwrap();
+        assert_eq!(n, 0);
+    }
+    t.drop_db().await;
+}

@@ -1000,6 +1000,15 @@ async fn libraries(
             scan_refused: scan.and_then(|s| s.refusal()),
         });
     }
+    if !caller.allows(Need::read(Area::Settings)) {
+        for library in &mut libraries {
+            library.locations.clear();
+            library.roots.clear();
+            library.scan_folders.clear();
+            library.scan_error = None;
+            library.scan_refused = None;
+        }
+    }
     Ok(Json(LibraryPanels {
         can_create,
         total: libraries.len() as i64,

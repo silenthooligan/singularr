@@ -41,6 +41,22 @@ async fn discovered_library_configuration_survives_sync_conflicts_and_machine_ch
     )
     .await;
     let app = routes::router(state);
+    sqlx::query("UPDATE libraries SET locations=ARRAY['/private-mount'] WHERE id='one'")
+        .execute(p)
+        .await
+        .unwrap();
+    for path in ["/api/v1/workspace", "/api/v1/libraries"] {
+        assert!(
+            get_ok(&app, path)
+                .await
+                .to_string()
+                .contains("/private-mount")
+        );
+        let (status, _, data) =
+            call(&app, "GET", path, &[("authorization", &read_key)], None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!data.to_string().contains("/private-mount"));
+    }
     let first = get_ok(&app, ROUTE).await;
     assert_eq!(first["revision"], 0);
     assert!(first["configurationId"].is_null());
@@ -291,6 +307,15 @@ async fn owned_libraries_round_trip_without_changing_files_or_discovered_section
         vec![Grant::only(Area::Library, &[])],
     )
     .await;
+    let (editor, _) = granted(
+        &state,
+        "Limited editor",
+        vec![Grant::only(
+            Area::Library,
+            &[("singularr", &["configuration"])],
+        )],
+    )
+    .await;
     let app = routes::router(state);
     let base = "/api/v1/libraries";
     let folder = get_ok(&app, "/api/v1/libraries/folders?kind=movie").await;
@@ -369,8 +394,22 @@ async fn owned_libraries_round_trip_without_changing_files_or_discovered_section
         StatusCode::CONFLICT
     );
     let edit = json!({"revision":1,"definition":d}).to_string();
-    let saved = call(&app, "PATCH", &path, OWNER, Some(&edit)).await;
+    let auth = [("authorization", editor.as_str())];
+    let (_, _, mut limited) = call(&app, "GET", &path, &auth, None).await;
+    assert_eq!(limited["definition"]["destinations"], json!([]));
+    limited["definition"]["choices"]["displayName"] = json!("Weekend renamed");
+    let rename = json!({"revision":1,"definition":limited["definition"]}).to_string();
+    let saved = call(&app, "PATCH", &path, &auth, Some(&rename)).await;
     assert_eq!(saved.0, StatusCode::OK);
+    assert_eq!(saved.2["definition"]["destinations"], json!([]));
+    assert_eq!(
+        get_ok(&app, &path).await["definition"]["destinations"],
+        d["destinations"]
+    );
+    let same = json!({"revision":2,"definition":limited["definition"]}).to_string();
+    let echoed = call(&app, "PATCH", &path, &auth, Some(&same)).await;
+    assert_eq!(echoed.0, StatusCode::OK);
+    assert_eq!(echoed.2["definition"]["destinations"], json!([]));
     assert_eq!(saved.2["revision"], 2);
     assert_eq!(
         call(&app, "PATCH", &path, OWNER, Some(&edit)).await.0,
@@ -415,7 +454,19 @@ async fn owned_libraries_round_trip_without_changing_files_or_discovered_section
         assert!(rows.iter().all(|r| r["id"] != id));
         assert!(rows.iter().any(|r| r["id"] == created.2["id"]));
     }
+    for route in [path.clone(), format!("{path}?revision=1")] {
+        let (status, _, limited) =
+            call(&app, "GET", &route, &[("authorization", &reader)], None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(limited["definition"]["destinations"], json!([]));
+    }
     let original = get_ok(&app, &format!("{path}?revision=1")).await;
+    assert!(
+        !original["definition"]["destinations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(original["definition"]["choices"]["displayName"], "Weekend");
     assert_eq!(original["archived"], false);
     assert_eq!(std::fs::read(family.join("held.mkv")).unwrap(), b"held");

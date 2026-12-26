@@ -11,7 +11,7 @@ use crate::core::{
     auth::Caller,
     error::{AppError, AppResult},
     journal::event,
-    model::ScanReport,
+    model::{Area, Need, ScanReport},
     schema::ProblemDoc,
     units,
 };
@@ -414,6 +414,13 @@ fn conflict(reason: &str) -> Response {
     super::config::conflict_of("Library changed", reason)
 }
 
+fn visible_definition(caller: &Caller, mut record: DefinedLibrary) -> DefinedLibrary {
+    if !caller.allows(Need::read(Area::Settings)) {
+        record.definition.destinations.clear();
+    }
+    record
+}
+
 #[utoipa::path(post,path="/api/v1/libraries",tag="catalog",request_body=LibraryDefinition,
  params(("Idempotency-Key"=String,Header,description="Stable key for this creation request")),
  responses((status=201,body=DefinedLibrary),(status=200,body=DefinedLibrary),(status=409,description="Key used for a different definition")))]
@@ -450,7 +457,7 @@ pub(super) async fn create_library(
     };
     let Some(rec) = inserted else {
         return Ok(match defined::replay(tx.conn(), &key, &d).await? {
-            Some(saved) => Json(saved).into_response(),
+            Some(saved) => Json(visible_definition(&caller, saved)).into_response(),
             None => conflict("This creation key already belongs to another library definition."),
         });
     };
@@ -472,7 +479,7 @@ pub(super) async fn create_library(
     ))
     .await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(rec)).into_response())
+    Ok((StatusCode::CREATED, Json(visible_definition(&caller, rec))).into_response())
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -484,6 +491,7 @@ pub(super) struct AsOf {
 #[utoipa::path(get,path="/api/v1/libraries/{id}",tag="catalog",params(("id"=String,Path),AsOf),responses((status=200,body=DefinedLibrary),(status=404,body=ProblemDoc)))]
 pub(super) async fn read_defined_library(
     State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<AsOf>,
 ) -> AppResult<Json<DefinedLibrary>> {
@@ -492,9 +500,9 @@ pub(super) async fn read_defined_library(
         Some(revision) => defined::at(&mut conn, &id, revision).await?,
         None => defined::read(&mut conn, &id).await?,
     };
-    Ok(Json(record.ok_or_else(|| {
-        AppError::not_found("Library definition or revision not found.")
-    })?))
+    let record =
+        record.ok_or_else(|| AppError::not_found("Library definition or revision not found."))?;
+    Ok(Json(visible_definition(&caller, record)))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -554,6 +562,18 @@ pub(super) async fn update_defined_library(
             .plex_source
             .clone_from(&current.definition.plex_source);
     }
+    // A restricted editor round-trips an empty list for hidden destinations.
+    // It must never replace a placement it cannot inspect.
+    if !caller.allows(Need::read(Area::Settings)) {
+        if !u.definition.destinations.is_empty() {
+            return Err(AppError::bad_request(
+                "Reading settings is required to change destination folders.",
+            ));
+        }
+        u.definition
+            .destinations
+            .clone_from(&current.definition.destinations);
+    }
     if keep_category {
         u.definition
             .download_category
@@ -570,7 +590,7 @@ pub(super) async fn update_defined_library(
         }
     }
     if current.definition == u.definition {
-        return Ok(Json(current).into_response());
+        return Ok(Json(visible_definition(&caller, current)).into_response());
     }
     check_folders(tx.conn(), &u.definition, Some(&id)).await?;
     validate(&s, &mut u.definition, &current.definition.destinations).await?;
@@ -621,7 +641,7 @@ pub(super) async fn update_defined_library(
     ))
     .await?;
     tx.commit().await?;
-    Ok(Json(saved).into_response())
+    Ok(Json(visible_definition(&caller, saved)).into_response())
 }
 
 /// What the owner confirmed in Apply scan: the rows the refused folder loses, as the dialog
