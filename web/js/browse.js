@@ -39,7 +39,7 @@ MQ.libraryContext = (root, ws, kind, libs, selected) => {
   const host = MQ.el(html`<section class="mq-panel lb-scope" aria-label="Library settings">
     <label><span>Library</span><select class="mq-input">
       <option value="">${all}</option>
-      ${libs.map(l => html`<option value="${l.id}">${l.name}</option>`)}
+      ${libs.map(l => html`<option value="${l.id}">${MQ.choiceName(l, libs)}</option>`)}
       ${selected && !current ? html`<option value="${selected}">Unknown library</option>` : ''}
     </select></label>
     <div data-library-facts></div>
@@ -86,7 +86,7 @@ MQ.libraryContext = (root, ws, kind, libs, selected) => {
     nav.innerHTML = String(html`${wanted && MQ.permits('acquire') ? link(MQ.to('activity', null, { tab: 'wanted', kind }), 'Manager wanted list') : ''}
       ${setup ? html`<a class="mq-btn mq-btn--sm" href="${current ? MQ.to('settings', null, {tab:'integrations',view:'paths',check:current.id}) : MQ.to('settings', null, {tab:'libraries'})}">${icon(current ? 'check' : 'settings', 'mq-icon--sm')}${current ? 'Check library' : 'Libraries'}</a>` : ''}`);
   }
-  const note = MQ.el(html`<p class="mq-section-note lb-wanted" hidden>Monitored titles with a known gap or a score below cutoff. ${kind === 'show' ? 'Native checks aired episodes using saved season data. ' : ''}Open a title to check each library before searching.</p>`);
+  const note = MQ.el(html`<p class="mq-section-note lb-wanted" hidden>Monitored titles with a known gap or a score below cutoff. ${kind === 'show' ? 'Singularr checks aired episodes using saved season data. ' : ''}Open a title to check each library before searching.</p>`);
   host.after(note);
   if (current) host.after(MQ.el(html`<p class="mq-section-note lb-coverage">Status and monitoring follow this library. File sizes, formats and scores can include copies from other libraries.</p>`));
   const explain = () => {

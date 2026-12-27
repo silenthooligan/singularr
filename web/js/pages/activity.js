@@ -150,7 +150,7 @@
   };
 
   /* ------------------------------------------------------------------ import */
-  /* The Native import of a download: where it stands, each file to import with its match, its decision and its target
+  /* The Singularr import of a download: where it stands, each file to import with its match, its decision and its target
      name, the files set aside, and the owner's Retry, Cancel import and Use current settings; while it waits for Plex,
      Scan again (with write access to Plex) and Check again. */
   const KIND = { video: 'Video', sample: 'Sample', extra: 'Extra', subtitle: 'Subtitle', archive: 'Archive', disc: 'Disc image', executable: 'Executable',
@@ -543,8 +543,8 @@
         const result = await MQ.fetchJson('/acquire/backlog?' + query, { tries: 1 });
         if (seq !== generation || host.hidden) return;
         const current = result.libraries.find(l => l.id === result.library);
-        host.innerHTML = String(html`<div class="mq-toolbar"><h2>Native movies</h2>
-          ${current ? html`<select class="mq-input" aria-label="Native movie library">${result.libraries.map(l =>
+        host.innerHTML = String(html`<div class="mq-toolbar"><h2>Movies managed by Singularr</h2>
+          ${current ? html`<select class="mq-input" aria-label="Singularr movie library">${result.libraries.map(l =>
             html`<option value="${l.id}">${l.name} · ${l.id}</option>`)}</select>
             ${current.profile ? html`<a class="mq-link" href="${MQ.to('rules', null, { tab: 'profiles', profile: current.profile })}">${current.profile}</a>` : 'No profile'}` : ''}
           <button type="button" class="mq-btn mq-btn--sm" data-repeat>Refresh</button></div>
@@ -621,7 +621,7 @@
       clearTimeout(timer);
       generation++;
       if (!visible) return;
-      host.textContent = 'Reading Native movies…';
+      host.textContent = 'Reading movies managed by Singularr…';
       timer = setTimeout(load, 160);
     };
   }
@@ -641,8 +641,8 @@
         const active = r.shows.find(t => t.tmdb === r.show);
         const chosen = r.seasons.find(s => s.number === r.season);
         const title = active && MQ.to('title', { id: 'show-' + active.tmdb, library: r.library }, { at: 'library', season: r.season == null ? null : String(r.season) });
-        host.innerHTML = String(html`<div class="mq-toolbar"><h2>Native series</h2>
-          ${lib ? html`<select class="mq-input" aria-label="Native series library" data-s-library>${r.libraries.map(l =>
+        host.innerHTML = String(html`<div class="mq-toolbar"><h2>Series managed by Singularr</h2>
+          ${lib ? html`<select class="mq-input" aria-label="Singularr series library" data-s-library>${r.libraries.map(l =>
             html`<option value="${l.id}">${l.name} · ${l.id}</option>`)}</select>
             ${lib.profile ? html`<a class="mq-link" href="${MQ.to('rules',null,{tab:'profiles',profile:lib.profile})}">${lib.profile}</a>` : 'No profile'}` : ''}
           <button class="mq-btn mq-btn--sm" data-s-refresh>Refresh</button></div>
@@ -703,7 +703,7 @@
       clearTimeout(timer);
       const seq = ++generation;
       if (!visible) return;
-      host.textContent = 'Reading Native series…';
+      host.textContent = 'Reading series managed by Singularr…';
       host.setAttribute('aria-busy', 'true');
       timer = setTimeout(() => load(params, seq), 160);
     }
@@ -764,8 +764,8 @@
           <div class="mq-head-actions"><button class="mq-btn mq-btn--ghost" data-jump-requests hidden>Viewer requests</button>${MQ.act('Search missing', { icon: 'search', needs: 'manager' })}${MQ.act('Pause all', { icon: 'pause', ghost: true, needs: 'downloads' })}</div></header>
         <div class="mq-kindbar" id="kind"></div>
         <div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title, release, indexer" aria-label="Filter"></div></div>
-        <section data-series-backlog aria-label="Native series backlog" hidden></section>
-        <section data-movie-backlog aria-label="Native movie backlog" hidden></section>
+        <section data-series-backlog aria-label="Singularr series backlog" hidden></section>
+        <section data-movie-backlog aria-label="Singularr movie backlog" hidden></section>
         <div id="view"></div>
         <section class="ep-activity" data-viewer-requests aria-label="Viewer requests" hidden></section>
         <section class="ep-activity" data-episode-activity hidden></section></div>`);
@@ -908,7 +908,7 @@
         },
         history: {
           part: 'history', rows: data.history, dflt: 'all', api: 'GET /api/v1/activity/history',
-          chips: [['all', 'All', () => true], ...(MQ.delivery?.enabled() ? [['native','Native',h => !!h.delivery]] : []), ...Object.entries(EVENT).map(([k, v]) => [k, v[0], h => h.event === k, k === 'failed' ? 'bad' : ''])],
+          chips: [['all', 'All', () => true], ...(MQ.delivery?.enabled() ? [['native','Singularr',h => !!h.delivery]] : []), ...Object.entries(EVENT).map(([k, v]) => [k, v[0], h => h.event === k, k === 'failed' ? 'bad' : ''])],
           columns: historyColumns, sort: { key: 'at', dir: 'desc' }, onRow: historyDrawer, search: h => `${h.title.title} ${epText(h)} ${h.detail} ${h.source} ${h.quality} ${h.delivery?.downloadId || ''} ${h.label || ''}`, pageSize: 50,
           summary: rows => { const last = rows.reduce((m, h) => (h.at > m ? h.at : m), ''); return [last ? `last event ${fmt.rel(last)}` : '', count(rows.filter(h => h.event === 'failed').length, 'failed', 'failed')]; },
           empty: { title: 'No history' },
@@ -1008,8 +1008,8 @@
           finally { if (started === epoch) set.loadingMore = null; }
         };
         set.load = async () => { await further(); if (draw.tab === 'history') draw('history'); };
-        set.more = () => set.failed ? {text:'Native delivery history unavailable', button:'Try again'}
-          : set.remaining ? {text:set.remaining + ' older Native deliveries',button:'Load older'} : null;
+        set.more = () => set.failed ? {text:'Singularr delivery history unavailable', button:'Try again'}
+          : set.remaining ? {text:set.remaining + ' older Singularr deliveries',button:'Load older'} : null;
         set.start = async rows => {
           ++epoch;
           set.rows = rows;

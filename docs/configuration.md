@@ -7,19 +7,19 @@ them unset.
 
 ## First visit
 
-On the development build, sign in through your workspace proxy as the configured owner and open Home. A fresh workspace opens Setup even when Plex or other services are already configured. Return to Home from another browser or device to resume the saved step. Existing installations keep their usual start page. Viewers use the Requests portal.
+Sign in as the owner and open Home. On a new installation Setup opens automatically. A saved step is available when you return. Existing installations keep their usual start page. Viewers use the Requests portal.
 
-On **Singularr Native**, the default, work through Management, Media server, Download client, Indexers, Libraries and People, then review the result. A media server, a download client and at least one indexer are what Native needs from outside; Singularr keeps the catalog, searches, sends grabs, takes requests and records plays itself. On the **Connected stack**, a Managers step for Radarr, Sonarr and the services beside them takes the place of Download client and Indexers. Optional services can wait: Settings → Integrations lists each role, what fills it and what an added service changes. Finishing or explicitly skipping setup dismisses the automatic welcome. You can revisit Setup to change settings later.
+Choose **Manage with Singularr** for a new workspace. Connect Plex, an external download client and at least one indexer. Configure each library and review the result. Choose **Keep Radarr or Sonarr** to start with existing managers. Add the relevant instances in **Settings → Integrations** and leave writes disabled while comparing results.
 
-The owner session can read progress at `GET /api/v1/setup`. To save a step, send the last observed step and the new step in `PATCH /api/v1/setup`, for example `{"from":"server","step":"downloads"}` (Native) or `{"from":"server","step":"integrations"}` (Connected). When leaving Management, you can save the choice in that same request with `{"from":"path","step":"server","managementPath":"native"}`. Omit `managementPath` to keep the active choice. Without a configured Radarr or Sonarr, `"managementPath":"connected"` returns HTTP 422 and saves neither the path nor the step. A conflicting update from another browser returns HTTP 409 with the current step and preserves the accepted choice. Completing the wizard leaves the manual Setup page available.
+The owner session can read progress at `GET /api/v1/setup`. To save a step, send the last observed step and the new step in `PATCH /api/v1/setup`, for example `{"from":"server","step":"downloads"}` (Singularr) or `{"from":"server","step":"integrations"}` (Radarr or Sonarr). When leaving Management, you can save the choice in that same request with `{"from":"path","step":"server","managementPath":"native"}`. Omit `managementPath` to keep the active choice. Without a configured Radarr or Sonarr, `"managementPath":"connected"` returns HTTP 422 and saves neither the path nor the step. A conflicting update from another browser returns HTTP 409 with the current step and preserves the accepted choice. Completing the wizard leaves the manual Setup page available.
 
 ### Check one title on desktop
 
 Start with a single library and a title you know. Keep a [verified backup](backup.md#check-a-backup) and a separate copy of the files before changing who manages the library.
 
-| Task | Singularr Native | Connected stack |
+| Task | Singularr | Radarr or Sonarr |
 |---|---|---|
-| Choose a profile | Open **Settings → Libraries**, choose a library, then **Configure library** or **Edit configuration**. Pick Native, a destination and a default quality profile. | Choose Connected and the exact manager instance. Select the profile for that library. Check the manager's own cutoff and permissions before sending work. |
+| Choose a profile | Open **Settings → Libraries** and select **Edit library** or **Use Singularr**. Choose a destination and a default quality profile. | Choose **Edit assignment**, the exact manager and its profile. Review the manager's own cutoff and permissions before sending work. |
 | Find a missing episode | Open **Shows → Wanted**. Open the show and check the season, episode and monitoring state. | Open **Downloads → Wanted** for the manager's list. Check the same episode in the mapped library. |
 | Inspect subtitles | Open the file details. Check embedded tracks and separate subtitle files independently. | Check the same details. Missing track information can mean the file has not been inspected. |
 | Understand a rejection | In interactive search open the release details. Check the failed condition, then **Rules → How scoring works**. A high score cannot override a failed requirement. | Compare the manager's verdict with the Singularr score. Changing a local rule does not change the manager's rules. |
@@ -30,19 +30,21 @@ Start with a single library and a title you know. Keep a [verified backup](backu
 
 ### Connect Plex from setup
 
-On a 0.3.0 development build, open the **Media server** step and enter the server address as Singularr reaches it and a Plex token. Save the connection, then test it. Library sections appear after a successful sync. Both management paths use the same connection. The owner can return to **Settings → Integrations** to update or disconnect it.
+Open the **Media server** step and enter the server address as Singularr reaches it and a Plex token. Save the connection, then test it. Library sections appear after a successful sync. Both management paths use the same connection. The owner can return to **Settings → Integrations** to update or disconnect it.
 
 The owner API exposes `GET`, `PUT` and `DELETE` on `/api/v1/integrations/plex/connection`. Read the current revision before a change and include it in the write. If another session has edited the connection, reload its current values before retrying. Responses report whether a token is present. Enter a new token when changing the server address.
 
 A connection defined in the environment or instance file stays under the deployment's control, including a partially configured entry. To let Setup manage a previously pinned connection, clear its Plex connection variables or remove its instance-file entry and recreate the owner service. Older sample environments prefilled `PLEX_URL`; on a new installation using that sample, clear it before the first start if you want to use the editor.
 
-### Browse a Native Plex library
+<a id="browse-a-native-plex-library"></a>
 
-After connecting Plex in Native mode, open **Movies** or **Shows**. Titles with a TMDB identity appear after the first full library sync. Use the library filter to select a Plex section. A title held in two sections appears once and lists both locations.
+### Browse a Plex library managed by Singularr
+
+After connecting Plex to Singularr, open **Movies** or **Shows**. Titles with a TMDB identity appear after the first full library sync. Use the library filter to select a Plex section. A title held in two sections appears once and lists both locations.
 
 A Plex holding records what the server reported. A series may be present while individual episodes still need verification. Viewers can open the episode picker and request a specific episode. Connected installations continue to use their configured managers for monitoring and file information.
 
-On Native, each library keeps its own monitoring for a movie, a whole show, a season or an episode. The owner sets it on the title page: **Monitor** for a title outside the catalog, then the **Monitored** switch beside each library, season and episode. A choice for a show covers its regular seasons, and a choice for a season covers its episodes, until a narrower choice replaces it. Specials stay unmonitored until you choose them. Each scope reads one state: Unmonitored, Not released or Not aired, Missing, In Plex or Unverified when Plex holds it and its file has not been read, Can be upgraded, or Available. A change records the choice in the journal and starts no search or download. The owner API exposes `GET` and `PUT` on `/api/v1/titles/{id}/monitoring`, where `{id}` is `movie-<tmdb>` or `show-<tmdb>`. Choose **Unmonitored** on Movies or Shows to list the titles no library monitors.
+When Singularr manages your media, each library keeps its own monitoring for a movie, a whole show, a season or an episode. The owner sets it on the title page: **Monitor** for a title outside the catalog, then the **Monitored** switch beside each library, season and episode. A choice for a show covers its regular seasons, and a choice for a season covers its episodes, until a narrower choice replaces it. Specials stay unmonitored until you choose them. Each scope reads one state: Unmonitored, Not released or Not aired, Missing, In Plex or Unverified when Plex holds it and its file has not been read, Can be upgraded, or Available. A change records the choice in the journal and starts no search or download. The owner API exposes `GET` and `PUT` on `/api/v1/titles/{id}/monitoring`, where `{id}` is `movie-<tmdb>` or `show-<tmdb>`. Choose **Unmonitored** on Movies or Shows to list the titles no library monitors.
 
 ### Back up a saved connection
 
@@ -52,24 +54,23 @@ PostgreSQL holds the encrypted Plex credential. By default the owner service kee
 
 ## Management path
 
-Open **Setup → Management** or **Settings → General → Library management**. A workspace without a management service starts on **Singularr Native**. A configured Radarr or Sonarr selects the **Connected stack** (see the table below); until one is configured, the Connected stack cannot be chosen. The choice is stored for the workspace, and only the owner can change it: an API key cannot, whatever its grants. Setup and Settings ask before a switch and say who decides what to grab and who writes the files on the new path. Changing the path does not install software or grant write access.
+**Setup → Management** and **Settings → General** set the workspace default. An installation with no manager starts with Singularr. A configured Radarr or Sonarr selects external managers by default. A saved choice can outlast a connection. If you see **Needs a configured Radarr or Sonarr**, configure one or review the default. Only an owner can change it.
 
-A change of path never removes a title. Every title keeps its seasons, episodes, editions, requests, plays and processing runs. On the Connected stack, a title Plex lists and no manager tracks stays in the catalog and reads **In Plex**, without monitoring or file details; a title a manager stops tracking stays the same way while Plex lists it. Setting or clearing `SINGULARR_MANAGEMENT_PATH` and a new Plex token or address remove no title. When Radarr or Sonarr starts tracking a title Plex lists, the title keeps everything on it under the manager's ids. Removing the last Radarr or Sonarr keeps every title Plex lists; a title only that service tracked leaves with it. A title no manager tracks leaves the catalog when Plex no longer lists it.
+Open **Settings → Libraries** to verify the manager of each library. Movies can use Singularr or Radarr. Shows can use Singularr or Sonarr. You can keep one manager while you evaluate another library in Singularr. A change of default leaves library assignments, files and permissions in place. Review any pending jobs, monitoring and overlaps before a switch. Do not run competing automation against the same folder.
 
-If the stored path is the Connected stack and no Radarr or Sonarr is configured, the choice stays. Home and Settings report **Needs a configured Radarr or Sonarr** with links to add one, and the configuration check warns that the Connected stack needs one.
+### Browse and change a folder
 
-| Path | Configure |
-|---|---|
-| Singularr Native | Connect Plex, a download client and at least one indexer, direct or through Prowlarr. Add TMDB for discovery and a Tdarr worker when needed. Seerr can add the requests made there and publisher ratings. Leave the Radarr and Sonarr connection settings empty. Lidarr, Bazarr, Cleanuparr and Maintainerr are unnecessary. |
-| Connected stack | Set the address and credentials for each supported service you use. For example, set `RADARR_URL` and `RADARR_API_KEY` for movies, or `SONARR_URL` and `SONARR_API_KEY` for shows. Open Settings → Integrations to check the connection and choose which actions to allow. |
+**Singularr** uses mounted paths. In the library editor, choose **Browse folders** and a destination. Confirm the folder as Plex sees it. **Save in Singularr** saves the local library definition. A container administrator must mount additional roots before you can select them.
 
-Both paths let you browse music from Plex. Use separate tools for album downloads, subtitle searches, library retention rules and automatic download cleanup. Setup offers no connectors for Lidarr, Bazarr, Maintainerr or Cleanuparr. In **Settings → Integrations**, check which actions each service allows before you use it.
+**Radarr folders** and **Sonarr folders** read from the selected service. A path in one container can mean something different in another. Sonarr folder access is read-only. To register an existing folder in Radarr, the owner needs the `manage-folders` grant for that instance. Browse outside existing roots and review the path before choosing **Save to Radarr**. This adds a root and leaves existing assignments in place.
+
+For a missing movie, open the title from the specific Radarr library and choose **Change movie folder**. Select another accessible root. This also requires `edit`. Singularr checks identity, occupancy and the movie record before saving and reads the result back. The action changes the future import path for that movie only. It does not move files, rename an existing root or migrate a collection. If confirmation fails, refresh the manager before attempting another change.
 
 Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. Both paths can read which indexers support movies and episodes, their Prowlarr sync profiles and any temporary outage. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
 
 ### Check storage before an import
 
-Open **Setup → Libraries** or **Activity** to check folder visibility. On a Native installation, set the movie and show mounts and the source of completed downloads in `.env`, then choose each library's destination folders under its mount in **Settings → Libraries**. The completed downloads folder shows on each download client. Each value is an absolute path as seen by the Singularr workspace container.
+Open **Settings → Libraries** or **Downloads → Storage** to check folder visibility. For a Singularr-managed library, set the movie and show mounts and the source of completed downloads in `.env`, then choose each library's destination folders under its mount in **Settings → Libraries**. The completed downloads folder shows on each download client. Each value is an absolute path as seen by the Singularr workspace container.
 
 ```dotenv
 SINGULARR_NATIVE_MOVIE_ROOT=/library/movies
@@ -77,7 +78,7 @@ SINGULARR_NATIVE_SHOW_ROOT=/library/shows
 SINGULARR_NATIVE_DOWNLOAD_ROOT=/downloads/complete
 ```
 
-Mount those folders into the `singularr` service. For example, place the following in `compose.storage.yml` alongside the standard `docker-compose.yml`. Replace the three source paths with existing host directories. Singularr only reads them: the [placement worker](#place-a-native-import) is the one process that writes in a Native library, so mount all three read-only. Give the container user (UID 10001 in the standard image) read access to those host folders.
+Mount those folders into the `singularr` service. For example, place the following in `compose.storage.yml` alongside the standard `docker-compose.yml`. Replace the three source paths with existing host directories. Singularr only reads them: the [placement worker](#place-a-native-import) is the one process that writes in a library managed by Singularr, so mount all three read-only. Give the container user (UID 10001 in the standard image) read access to those host folders.
 
 ```yaml
 services:
@@ -116,7 +117,9 @@ A manager mapping row includes `mappingAssessment`. Automations can use these st
 | `uncomparablePath` | A client was identified, but either path was unavailable, invalid or in a different path format. |
 
 
-### Place a Native import
+<a id="place-a-native-import"></a>
+
+### Place an import with Singularr
 
 Singularr examines a completed download, matches and decides each file and names its slot in the library. The placement worker then places each file. It makes a missing title or season folder (mode `0750`, or `2750` inside a setgid folder, with the worker's group), copies the download's file into the empty slot (a clone where the filesystem can make one) and never changes the download. Singularr then reads the placed file back through its own read-only mount: it must be a regular file of the download's size whose sampled print (sixteen blocks of 1 MiB) matches the download's. It records the worker's receipt, which holds the SHA-256 the worker verified before installing the file. Activity shows the import as Importing, with the file at Placing and then Placed.
 
@@ -201,7 +204,7 @@ Plex often sees the library under another path than Singularr does, for example 
 
 ### Give someone access to Requests
 
-On the 0.3.0 development build, ask the viewer to open the Requests portal and sign in with Plex. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal. Configure the portal's `SINGULARR_TMDB_TOKEN` to enable title search and episode selection on a fresh Native installation.
+Ask the viewer to open the Requests portal and sign in with Plex. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal. Configure the portal's `SINGULARR_TMDB_TOKEN` to enable title search and episode selection on a new installation without Seerr.
 
 With Seerr, Singularr admits the Plex accounts Seerr knows, on either path, until the owner revokes one. Without Seerr, the owner grants each account. An explicit owner decision takes precedence. Revoking access ends the viewer’s active sessions and keeps their request history. Granting the same account access again requires a fresh Plex sign-in.
 
@@ -213,7 +216,7 @@ A viewer can choose an individual episode from its season page and track it in *
 
 For the equivalent API flow, read `GET /api/v1/requests/intents?scope=episode`, then `GET /api/v1/requests/intents/{id}/episode`. The detail returns the current state and permitted actions. Post to its `/approve`, `/import` or `/verify` endpoint. Send the selected candidate’s `downloadId` and `selection` to import. A changed offer returns HTTP 409 and requires the owner to review the new choice.
 
-A Radarr or Sonarr connection with its required address and credentials selects **Connected stack**, including a named connection in the instance file. Seerr selects no path: it supplies requests and publisher ratings on either one. Existing instances retain their connections and permissions. To pin either path, set `SINGULARR_MANAGEMENT_PATH=native` or `connected` in `.env` and recreate the workspace service. An explicit native pin with a manager configuration stops startup and reports the conflict before any jobs start.
+A Radarr or Sonarr connection with its required address and credentials selects external managers by default, including a named connection in the instance file. Seerr selects no path: it supplies requests and publisher ratings on either one. Existing instances retain their connections and permissions. To pin either path, set `SINGULARR_MANAGEMENT_PATH=native` or `connected` in `.env` and recreate the workspace service. An explicit native pin with a manager configuration stops startup and reports the conflict before any jobs start.
 
 `GET /api/v1/settings` returns `general.managementPath` with its active value, source and editability. On an editable installation, the owner can send `{"values":{"general.managementPath":"native"}}` to `PATCH /api/v1/settings`. An API key receives HTTP 403 for this field, on any installation. A change to `connected` without a configured Radarr or Sonarr returns HTTP 422; the active value sent again is accepted. `GET /api/v1/integrations` lists the installed services and the actions available to the caller.
 
@@ -434,18 +437,21 @@ scope the saving of settings.
 
 ## Integrations
 
-Each action of an integration is read only until the owner grants it write access in Settings,
-Integrations. Each integration sends only the calls its adapter declares. No adapter declares a call that deletes a title or its
-files, shuts down or restarts a service, or changes a service's settings. The one change to a title is Radarr's `edit`: a movie's
-quality profile and root folder, after the import of a processed file. In Tdarr, Singularr writes and removes only its own flows
-and libraries, whose ids begin with `singularr-`.
+Start with read access. Review the actions for each instance in **Settings → Integrations**. A setting in the environment or instance file can fix its permissions. Check the active permissions before allowing a viewer's requests to proceed automatically. An approved request can trigger search, download and import without another owner click.
+
+Use a comma-separated list to grant only the actions you need. The broad `act` setting excludes the following eight actions, which require explicit grants.
+
+- Seerr requires `request` to send a request.
+- Radarr requires `manage-folders` to register a root. Changing the destination of one missing movie also needs `edit`. Neither folder action moves files.
+- Radarr import rules require `import-edit` and `edit` to change a movie, `delete-file` to recycle its file, or `mark-failed` to mark a grab failed. Recycling can remove media permanently. Check the manager's recycling settings and your backup first.
+- The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
 
 | Setting | Meaning |
 |---|---|
-| `PLEX_URL`, `PLEX_TOKEN` | the Plex server (id `plex`): libraries, ratings, plays, music, sessions and images. Read only |
+| `PLEX_URL`, `PLEX_TOKEN` | the Plex server (id `plex`): libraries, ratings, plays, music, sessions and images. An optional scan can refresh a library after import. |
 | `TDARR_WEB_URL` | Tdarr's own screen, where a processing flow's Open in Tdarr goes, when Singularr reads Tdarr at another address (its server port). Default: Tdarr's address |
-| `RADARR_URL`, `RADARR_API_KEY`, `RADARR_NAME` | Radarr (id `radarr`). With write access: search, grab, import a refused download, remove a download, import a processed file, change a movie's profile and folder |
-| `SONARR_URL`, `SONARR_API_KEY`, `SONARR_NAME` | Sonarr (id `sonarr`), the same as Radarr without the change of a title |
+| `RADARR_URL`, `RADARR_API_KEY`, `RADARR_NAME` | Radarr (id `radarr`). With write access: search, grab, import a refused download, remove a download, import a processed file and the Radarr actions below |
+| `SONARR_URL`, `SONARR_API_KEY`, `SONARR_NAME` | Sonarr (id `sonarr`), the shared manager actions below. Folder browsing is read-only |
 | `QBIT_URL`, `QBIT_USER`, `QBIT_PASS` | qBittorrent (id `qbittorrent`). Without a user and password Singularr does not sign in |
 | `TRANSMISSION_URL`, `TRANSMISSION_USER`, `TRANSMISSION_PASS` | Transmission (id `transmission`): its torrents through its RPC. The user and password are needed only when its RPC asks for them |
 | `DELUGE_URL`, `DELUGE_PASS` | Deluge (id `deluge`): its torrents through its Web UI, signed in with the web password. The Web UI must be connected to its daemon. The category is the Label plugin's label |
@@ -455,17 +461,20 @@ and libraries, whose ids begin with `singularr-`.
 | `TAUTULLI_URL`, `TAUTULLI_API_KEY` | Tautulli (id `tautulli`): its play history imports into Statistics |
 | `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, a library's flow, and Singularr's own flows and libraries (write, remove, queue a file, clear a file's record) |
 | `PROWLARR_URL`, `PROWLARR_API_KEY` | Prowlarr indexers, search capabilities, sync profiles and current availability. Open Settings → Integrations → Indexers and select the connection. |
-| `<TYPE>_ACCESS` | `read`, `act` (every action of that integration) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
+| `<TYPE>_ACCESS` | `read`, `act` (except the eight explicit opt-ins above) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
 
 The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `access` take:
 
 | Type | Actions |
 |---|---|
 | Radarr, Sonarr | `search` Search for releases, `grab` Grab a release, `import` Import a refused download, `remove` Remove a download, `import-file` Import a processed file |
-| Radarr | `edit` Change a movie's profile and folder |
+| Plex | `scan` Refresh a library folder after import. |
+| Seerr | `request` Submit a request to Seerr. |
+| qBittorrent, SABnzbd | `grab` Submit a release to the external client. |
+| Radarr | `edit` Change a movie's profile and folder. `manage-folders` Register an existing root, or with `edit` change the next destination of one missing movie. `import-edit`, `delete-file` and `mark-failed` control the import actions above. |
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
-| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place a download's file in a library, a Native import's |
+| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `export-recording` and `replace-recording` control replacement and recording outputs as described above. |
 
 With Seerr connected, **Jobs → Publisher ratings** shows the result of the latest batch.
 Singularr checks up to 12 titles per site every two minutes across movies, shows and Discover.
@@ -473,7 +482,7 @@ A title page can also refresh a due score. A provider that returns no scores get
 in seven days. Movies and Shows display available RT critics scores by default. Use **Columns**
 to add RT audience or change a saved table view.
 
-Every other type has no action. Its access is `read` whatever is set.
+Check the instance in **Settings → Integrations** for its effective actions. An API key is also limited by its own grants.
 
 A download client the configuration stops listing (its variables lost, its id renamed) keeps its
 downloads for 30 days, out of every list. Its return finds them as they were. Two download

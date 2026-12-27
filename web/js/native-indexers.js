@@ -271,7 +271,7 @@
     const desktop = MQ.acquisitionRoutes && MQ.live && matchMedia('(min-width: 901px)').matches;
     const editable = !desktop || MQ.permits('settings', 'singularr', 'indexers');
     host.innerHTML = String(html`<div class="mq-section-head"><h3>Direct indexers</h3><div class="mq-row">${!desktop || MQ.permits('acquire') ? html`<button class="mq-btn mq-btn--sm" type="button" data-browse>Collected releases</button>` : ''}${editable ? html`<button type="button" class="mq-btn mq-btn--sm" data-add disabled>Add indexer</button>` : 'Read-only'}</div></div>
-      <p class="mq-section-note">Native search queries these providers directly for movies and individual episodes.</p>
+      <p class="mq-section-note">Singularr search queries these providers directly for movies and individual episodes.</p>
       ${desktop ? html`<div data-sources></div>` : ''}<div data-table></div><p role="status" aria-live="polite"></p>`);
     const message = $('[role=status]',host);
     const refresh = () => mount(host, onRows);

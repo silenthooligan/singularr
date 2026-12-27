@@ -93,7 +93,7 @@
       ['catalog', 'Radarr tracks movies and Sonarr tracks series. Sync brings their titles and files into Singularr.', 'Singularr builds its catalog from the media server. Choose a destination for each library.'],
       ['search', 'Managers search their indexers and apply their profiles. Singularr can compare releases using local rules.', 'Singularr searches direct indexers or an indexer manager and scores releases locally.'],
       ['downloads', 'The manager sends an approved grab to its download client.', 'Sending a grab requires a supported download client with write access.'],
-      ['import', 'The manager imports and renames completed downloads. Set naming and upgrade cutoffs there.', 'File placement needs a native library, import support and an authorized placement worker.'],
+      ['import', 'The manager imports and renames completed downloads. Set naming and upgrade cutoffs there.', 'File placement needs a library managed by Singularr, import support and an authorized placement worker.'],
     ];
     const step = ([id, connected, direct]) => {
       const r = roles.find(x => x.id === id);

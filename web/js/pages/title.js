@@ -23,7 +23,7 @@
     const page = show ? 'shows' : 'movies';
     if (!lib) return html`<p class="mq-section-note">Selected library unavailable. <a class="mq-link" href="${MQ.to(page)}">Open ${page}</a></p>`;
     const native = lib.management ? lib.management === 'native' : Number.isSafeInteger(lib.nativeSearchRevision);
-    const who = native ? 'Singularr' : lib.management === 'catalog' ? 'Catalog only' : lib.manager ? fileSource(lib) : 'Media server';
+    const who = native ? 'Singularr' : lib.management === 'catalog' ? 'Catalog only' : lib.manager ? MQ.libraryOwner(lib, () => fileSource(lib)) : 'Media server';
     return html`<p class="mq-section-note" data-title-library>
       <a class="mq-link" href="${MQ.to(page, {library:chosen})}">${lib.name}</a> · ${who} · Files from all libraries
     </p>`;
@@ -175,9 +175,9 @@
     return searchOptions(null, t, scopes).map((o, i) => html`<button type="button" class="mq-btn${compact ? ' mq-btn--sm mq-btn--icon' : ''}" data-title-search="${level}" data-mode="${i ? 'interactive' : 'automatic'}" aria-label="${compact ? o.name + ' for ' + subject : o.name}" data-tip="${o.name} · ${o.detail}" aria-description="${o.detail}"${raw(o.disabled ? ' disabled' : '')}>${icon(o.icon, 'mq-icon--sm')}${compact ? '' : o.name}</button>`);
   }
 
-  /* Native automatic search: the search of a Native library, its quality profile's choice sent to the download
+  /* Automatic search with Singularr: the search of a Native library, its quality profile's choice sent to the download
      client. A movie, one episode, or a season's wanted episodes; never a whole show at once, nor an episode not aired. */
-  const AUTO = 'Native automatic search';
+  const AUTO = 'Automatic search with Singularr';
   function nativeAutoButton(t, scope, compact = false) {
     if (!MQ.releases.nativeLibraries(t).length) return '';
     const why = scope.waiting || (scope.unaired ? 'Not aired' : MQ.releases.autoUnavailable());
@@ -195,12 +195,12 @@
     if (!libraries.length) return;
     const season = scope.season != null && scope.episode == null;
     const run = async (library, source) => {
-      if (season && !await MQ.ask('Start automatic search?', `Searches the wanted episodes of ${t.title}, ${scope.label}, and sends each release the quality profile takes.`, 'Start search')) return;
+      if (season && !await MQ.ask('Start automatic search?', `Searches the wanted episodes of ${t.title}, ${scope.label}, for the library ${MQ.choiceName(library)}, and sends each release the quality profile takes.`, 'Start search')) return;
       MQ.releases.autoNative(t, scope, library, source);
     };
     const sources = library => MQ.releases.nativeSources().map(src => ({ name: src.name, detail: src.detail, run: () => run(library, src.id) }));
     choiceMenu(anchor, 'Search with', libraries.length === 1 ? sources(libraries[0])
-      : libraries.flatMap(library => [{ heading: library.name }, ...sources(library)]));
+      : libraries.flatMap(library => [{ heading: MQ.choiceName(library) }, ...sources(library)]));
   }
 
   /* ------------------------------------------------------------- monitoring */
@@ -245,8 +245,8 @@
     if (mon.failed) return html`<p class="mq-monitor-failed">Couldn’t load monitoring <button type="button" data-mon-retry>Retry</button></p>`;
     const libraries = mon.view?.titleId != null ? mon.view.libraries || [] : [];
     return libraries.length ? html`<div class="mq-monitoring">${libraries.map(l => html`<div class="mq-monitor">
-      <label class="mq-monitor-switch">${monitorSwitch(l.id, {}, l.monitored, `Monitored in ${l.name}`)}<span>Monitored</span></label>
-      <span class="mq-monitor-library" id="mq-mon-lib-${l.id}">${l.name}</span>
+      <label class="mq-monitor-switch">${monitorSwitch(l.id, {}, l.monitored, `Monitored in ${MQ.choiceName(l, libraries)}`)}<span>Monitored</span></label>
+      <span class="mq-monitor-library" id="mq-mon-lib-${l.id}">${MQ.choiceName(l, libraries)}</span>
       <span class="mq-monitor-state">${monitorState(l)}${l.reason && l.reason !== l.stateReason ? html`<small class="mq-monitor-why">${l.reason}</small>` : ''}</span>${monitorRemoveButton(l)}</div>`)}</div>` : '';
   }
   /** Monitor: a title the catalog lacks, brought in by a Native library's choice. */
@@ -339,7 +339,7 @@
       if (answer) location.reload();
     };
     if (libraries.length === 1) { run(libraries[0]); return; }
-    choiceMenu(anchor, 'Monitor in', libraries.map(l => ({ name: l.name, run: () => run(l) })));
+    choiceMenu(anchor, 'Monitor in', libraries.map(l => ({ name: MQ.choiceName(l, libraries), run: () => run(l) })));
   }
   /** Remove from library pressed: asked first, naming the library; its choices for the title go. A title nothing else
       holds leaves the catalog, and the page is drawn again; else the library's row is drawn from the answer. */
@@ -347,7 +347,8 @@
     if (anchor.getAttribute('aria-disabled') === 'true' || mon.busy) return;
     const library = (mon.view?.libraries || []).find(l => l.id === anchor.dataset.monRemove);
     if (!library) return;
-    if (!await MQ.ask(`Remove ${t.title} from ${library.name}?`, `Its monitoring in ${library.name} is removed, and it leaves the catalog when nothing else holds it. Files are not touched.`, 'Remove from library', { danger: true })) return;
+    const label = MQ.choiceName(library, mon.view.libraries);
+    if (!await MQ.ask(`Remove ${t.title} from ${label}?`, `Its monitoring in ${label} is removed, and it leaves the catalog when nothing else holds it. Files are not touched.`, 'Remove from library', { danger: true })) return;
     mon.busy = true; anchor.setAttribute('aria-busy', 'true');
     const r = await MQ.send('DELETE', `/titles/${encodeURIComponent(id)}/monitoring?library=${encodeURIComponent(library.id)}`);
     mon.busy = false; anchor.removeAttribute('aria-busy');
@@ -481,7 +482,7 @@
       uhd ? html`<span class="mq-badge mq-badge--plain">4K</span>` : '',
       files.some(f => f.hdr) ? html`<span class="mq-badge mq-badge--plain">${files.some(f => String(f.hdr).includes('DV')) ? 'Dolby Vision' : 'HDR'}</span>` : '',
       editions > 1 ? html`<span class="mq-badge mq-badge--plain">${editions} editions</span>` : '',
-      selectedNative() && lib?.manager ? html`<span class="mq-badge mq-badge--line" data-connected-monitor>Connected · ${lib.monitored == null ? 'Monitoring unknown' : lib.monitored ? 'Monitored' : 'Unmonitored'}</span>` :
+      selectedNative() && lib?.manager ? html`<span class="mq-badge mq-badge--line" data-connected-monitor>${show ? 'Sonarr' : 'Radarr'} · ${lib.monitored == null ? 'Monitoring unknown' : lib.monitored ? 'Monitored' : 'Unmonitored'}</span>` :
       !selectedNative() && lib && lib.monitored === false ? html`<span class="mq-badge mq-badge--line" data-unmonitored>Unmonitored</span>` : '',
     ];
     const play = lib?.plex?.url
@@ -494,7 +495,7 @@
       monitors(t) ? html`<span class="mq-monitor-slot" data-monitor-slot></span>` : '',
       managerControls(t) ? searchButtons('title', t, titleScope(t)) : '',
       show ? '' : nativeAutoButton(t, { label: t.title }),
-      MQ.releases.nativeLibraries(t).length ? html`<button class="mq-btn" data-native-search>${icon('table')}Native interactive search</button>` : '',
+      MQ.releases.nativeLibraries(t).length ? html`<button class="mq-btn" data-native-search>${icon('table')}Search with Singularr</button>` : '',
       trailer ? html`<a class="mq-btn" href="https://www.youtube.com/watch?v=${trailer.key}" target="_blank" rel="noopener noreferrer">${icon('play')}Trailer</a>` : '',
       html`<button class="mq-btn mq-btn--icon" data-more aria-label="More actions">${icon('more')}</button>`,
     ];
@@ -899,7 +900,7 @@
     });
     const host = $('[data-rename]', el);
     const fileKey = r => r.copyId == null ? `scan-${r.untrackedId}` : `file-${r.copyId}`;
-    const label = r => [r.edition, r.season == null ? '' : `Season ${r.season} · ${r.episodes.length === 1 ? 'Episode' : 'Episodes'} ${r.episodes.join(', ')}`, r.owner].filter(Boolean).join(' · ');
+    const label = r => [r.edition, r.season == null ? '' : `Season ${r.season} · ${r.episodes.length === 1 ? 'Episode' : 'Episodes'} ${r.episodes.join(', ')}`, r.owner === 'Native' ? 'Singularr' : r.owner].filter(Boolean).join(' · ');
     const row = r => html`<tr data-status="${r.status}">
       <td><span>${label(r)}</span>${r.current}</td>
       <td>${r.proposed || 'Unavailable'}</td>
@@ -1201,7 +1202,7 @@
         <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
         <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>
         <td class="c-num hide-md">${e.file ? fileSize(e.file.size) : ''}</td>
-        <td class="c-actions m-sub">${managerControls(t) && !e.placeholder ? searchButtons('episode', t, [episodeScope(s, e)], true) : ''}${e.placeholder ? '' : nativeAutoButton(t, { season: s.number, episode: e.number, label: fmt.ep(s.number, e.number), unaired: e.state === 'unaired', waiting: e.waiting }, true)}${!e.placeholder && MQ.releases.nativeLibraries(t).length ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-native-search data-season="${s.number}" data-episode="${e.number}" aria-label="Native interactive search for ${fmt.ep(s.number,e.number)}">${icon('table','mq-icon--sm')}</button>` : ''}</td></tr>`;
+        <td class="c-actions m-sub">${managerControls(t) && !e.placeholder ? searchButtons('episode', t, [episodeScope(s, e)], true) : ''}${e.placeholder ? '' : nativeAutoButton(t, { season: s.number, episode: e.number, label: fmt.ep(s.number, e.number), unaired: e.state === 'unaired', waiting: e.waiting }, true)}${!e.placeholder && MQ.releases.nativeLibraries(t).length ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-native-search data-season="${s.number}" data-episode="${e.number}" aria-label="Search with Singularr for ${fmt.ep(s.number,e.number)}">${icon('table','mq-icon--sm')}</button>` : ''}</td></tr>`;
     };
     const pickedScopes = () => seasons.flatMap(s => s.eps.filter(ep => picked.has(keyOf(s.number, ep.number))).map(ep => episodeScope(s, ep)));
     const seasonBlock = (s, only) => {
@@ -1240,7 +1241,7 @@
       host.innerHTML = String(html`<div class="mq-toolbar">
         ${canFilter ? html`<span class="mq-row" style="gap:6px">${F.button(count, fopen, true)}${filtering ? html`<button class="mq-btn mq-btn--ghost mq-btn--sm" data-fclear>${icon('x', 'mq-icon--sm')}Clear filters</button>` : ''}</span>` : ''}
         <span class="mq-toolbar-count">${filtering ? `${fmt.num(matched)} of ${MQ.plural(total, 'episode')}` : tracksEpisodes ? `${fmt.num(have)} of ${fmt.num(total)} episodes in the library${short ? `, ${fmt.num(short)} not in the library` : ''}` : `${fmt.num(total)} episodes in ${MQ.plural(seasons.length, 'season')}`}</span>
-        <div class="mq-toolbar-end">${(mon.view?.titleId != null && mon.view.libraries.length > 1) ? html`<select class="mq-select" data-mon-library aria-label="Library" data-tip="Library">${mon.view.libraries.map(l => html`<option value="${l.id}"${raw(l.id === monLibrary()?.id ? ' selected' : '')}>${l.name}</option>`)}</select>` : ''}${short && !filtering ? html`<button class="mq-btn mq-btn--sm" data-pickall>Select missing</button>` : ''}${filtering ? '' : html`<button class="mq-btn mq-btn--sm mq-btn--ghost" data-expand>${open.size === seasons.length ? 'Collapse all' : 'Expand all'}</button>`}</div></div>
+        <div class="mq-toolbar-end">${(mon.view?.titleId != null && mon.view.libraries.length > 1) ? html`<select class="mq-select" data-mon-library aria-label="Library" data-tip="Library">${mon.view.libraries.map(l => html`<option value="${l.id}"${raw(l.id === monLibrary()?.id ? ' selected' : '')}>${MQ.choiceName(l, mon.view.libraries)}</option>`)}</select>` : ''}${short && !filtering ? html`<button class="mq-btn mq-btn--sm" data-pickall>Select missing</button>` : ''}${filtering ? '' : html`<button class="mq-btn mq-btn--sm mq-btn--ghost" data-expand>${open.size === seasons.length ? 'Collapse all' : 'Expand all'}</button>`}</div></div>
         <div class="mq-filterpanel" data-panel role="group" aria-label="Filters"${raw(fopen && canFilter ? '' : ' hidden')}></div>
         ${filtering ? html`<div class="mq-active-filters">${F.chips(efacets, ch)}</div>` : ''}
         ${hits ? (hits.length ? hits.map(([s, eps]) => seasonBlock(s, eps)) : html`<div class="mq-season">${MQ.empty('No results', '', 'filter', html`<button type="button" class="mq-btn mq-btn--sm" data-fclear>${icon('x', 'mq-icon--sm')}Clear filters</button>`)}</div>`) : seasons.map(s => seasonBlock(s))}
@@ -1333,7 +1334,7 @@
         MQ.request.open(t, { wholeSeasons: [...wholeSeasons], preset });
         return;
       }
-      /* Native automatic search of an episode, or of a season's wanted episodes: aired, no file in the library. */
+      /* Automatic search with Singularr of an episode, or of a season's wanted episodes: aired, no file in the library. */
       const auto = el.closest('[data-native-auto]');
       if (auto) {
         e.stopPropagation();

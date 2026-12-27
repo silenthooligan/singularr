@@ -21,40 +21,26 @@
 <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/contributions-welcome-5B3D92" alt="Contributions welcome"></a>
 </p>
 
-Singularr is a self-hosted media manager for Plex. On the development build, an owner opening Home on a fresh installation gets a guided setup. Choose how you want to run your library, connect Plex and add the services you use. You can return to the same step from another device. Both paths use the same package, workspace, API and optional viewer portal.
+Singularr is a self-hosted media manager for Plex. Manage movies and shows, review requests, compare releases, follow downloads and see what is playing in one desktop workspace.
 
-| | Singularr Native | Connected stack |
+## Who manages my library?
+
+Open **Settings → Libraries**. The **Managed by** column and the label below each movie or show library in the expanded sidebar tell you which system makes decisions. The **Manage library** shortcut under a movie or show library takes you to the same editor.
+
+| Task | Singularr manages the library | Keep Radarr or Sonarr |
 |---|---|---|
-| Start with | Plex, a download client and an indexer. Add metadata providers or a processing worker when needed. | Your existing services. Connect Radarr for movies, Sonarr for shows, Seerr for requests and any supported download or processing services. |
-| What works today | See Plex library sections and playback history, score releases and scan mounted music folders. Add TMDB for title metadata. | Use the same workspace to compare releases, inspect queues and send supported actions through the service that owns the item. Each integration has separate permissions. |
-| Where the work happens | Singularr owns scoring and viewer access. With Seerr, it admits the Plex accounts Seerr knows, on either path, until the owner revokes one. Without Seerr, the owner grants each account. On development builds, supported movie and episode workflows include searches, grabs and import. Placement requires a configured worker and permissions. File details distinguish embedded subtitles from separate files. | Radarr and Sonarr handle supported acquisitions and imports. Seerr handles requests made there. Lidarr, Bazarr, Cleanuparr and Maintainerr do not currently have connectors. |
-
-On the development build, open **Setup → Libraries** or **Downloads → Storage** to check an import destination. Each observation names the service that supplied it. Enter the expected file size to see whether a folder has enough space.
-
-Start with the [standard install](#install). Then [check one title](docs/configuration.md#check-one-title-on-desktop) before switching a library. [Configuration](docs/configuration.md#management-path) explains how to select a path, keep an existing stack or require a manager-free deployment.
+| Choose a library | Add a library or select a Plex section and choose **Use Singularr**. | Choose the manager instance in **Edit assignment**. |
+| Quality and upgrades | Pick a profile. In **Rules → Quality profiles**, test a release name and see which rules add points, which subtract them and whether the file would change. | The manager keeps its profiles and cutoffs. A mapping lets you compare the Singularr score. |
+| Search and import | Connect an indexer and an external download client. Configure the [placement worker](docs/placement-worker.md) for imports. | The assigned manager searches and imports. Singularr can send the actions you explicitly allow. |
+| Folders | Browse a configured mount and pick the destination. A Plex folder describes what Plex sees. | Inspect manager roots. An owner can register an existing Radarr folder and change the next import for a missing movie. Sonarr folder browsing is read-only. |
 
 ## Status
 
-Development builds support Native and Connected libraries side by side. Check which service owns a library and which actions are enabled before switching. Test recovery before retiring a manager.
-
-Version 0.2 brings the first half of a controller for Tdarr: flows built on the Flows pages, written
-to Tdarr and run there, their output handed back through the managers. Its smart steps run through a
-processing toolkit on the Tdarr node that is not published yet; basic steps for a stock Tdarr come in
-0.3.0. It also brings the TRaSH Guides catalog under Rules, Guides, an outbox that sends every change
-once and confirms it, and release images that are signed, with a record of their build
-([Verify an image](#verify-an-image)).
-
-The [roadmap](docs/roadmap.md) lists what works today and what comes next. The
-[project board](https://github.com/users/silenthooligan/projects/2) tracks each item. The [milestones](https://github.com/silenthooligan/singularr/milestones) track the Plex MVP in [0.3.0](https://github.com/silenthooligan/singularr/milestone/4), product launch and alternate media server editions. A release before
-1.0 may change settings or behavior. The [changelog](CHANGELOG.md) lists the changes.
+**0.4.0 is a beta.** Start with [one familiar title](docs/configuration.md#check-one-title-on-desktop). Check its folder, profile, download route and playback before switching another library. Keep a [tested backup](docs/backup.md) and leave existing managers available until you have checked recovery. See the [changelog](CHANGELOG.md) for upgrade notes and the [roadmap](docs/roadmap.md) for coverage.
 
 ## Contributing
 
-Contributions are welcome. An adapter for another media server or download client is self-contained
-work. Every job on the roadmap is open: native search and import, subtitles, retention and
-download cleanup. Bug reports from other setups are welcome too.
-[CONTRIBUTING.md](CONTRIBUTING.md) covers setup and conventions. Use
-[Discussions](https://github.com/silenthooligan/singularr/discussions) for ideas and questions.
+Try the [desktop setup](#check-your-first-library) or run a [disposable test](CONTRIBUTING.md). Useful contributions include a release name that scores unexpectedly, an ambiguous episode match, an inaccessible control or a reproducible client compatibility problem. Use synthetic examples and remove private details. The [project board](https://github.com/users/silenthooligan/projects/2) tracks work. Use [Discussions](https://github.com/silenthooligan/singularr/discussions) for ideas.
 
 ## Workspace and portal
 
@@ -64,7 +50,7 @@ edition or episode, the service handling it and its state.
 
 **Singularr Requests** lets viewers sign in with Plex, browse titles, and record a request for a
 movie, selected seasons, or one episode. Open **Choose an episode** on a season to see individual
-episodes and their availability. Your request history shows the exact episode you chose. On the development build, the owner manages portal access from **Requests → Viewer access**. Viewers sign in with Plex. A connected Sonarr can import a completed episode download, and Singularr can confirm an existing episode directly in Plex. [Native request fulfillment](https://github.com/silenthooligan/singularr/issues/47)
+episodes and their availability. Your request history shows the exact episode you chose. The owner manages portal access from **Requests → Viewer access**. Viewers sign in with Plex. A connected Sonarr can import a completed episode download, and Singularr can confirm an existing episode directly in Plex. [Request fulfillment in Singularr](https://github.com/silenthooligan/singularr/issues/47)
 
 ## Features
 
@@ -79,39 +65,20 @@ episodes and their availability. Your request history shows the exact episode yo
   inside the configured movie or show mount. Storage observations identify the workspace. The
   placement worker must verify a destination before import. Archiving retains the definition
   and its revisions. You can read one with `GET /api/v1/libraries/{id}?revision=1`.
-- **Activity:** the download queue with each item's stage and the reason an item is stuck; the
-  managers' history; the wanted list (missing titles and titles below the profile's cutoff).
-- **Search and grab:** interactive search through Radarr and Sonarr. Each release shows Singularr's
-  verdict and score next to the manager's. Grab a release, import a download the manager refused, or
-  remove a download and blocklist it.
-- **Changes:** every change Singularr asks of a service (a grab, a search, an import, a removal, a
-  send to processing, a change in Tdarr) is written down first, sent once and confirmed by reading
-  the service. A change without a clear answer is Unconfirmed until the owner marks it done or not
-  sent.
-- **Quality profiles:** profiles built from grouped lists of release groups and traits. A lab tests
-  release names. Naming previews follow the managers' conventions.
+- **Downloads** shows the queue, client, import progress and recovery actions. Check Wanted for missing titles and potential upgrades.
+- **Search** uses direct indexers or a supported manager. Inspect a release before sending it to the selected external client.
+- **Quality profiles** explain accepted qualities, format scores, ranked lists and upgrade limits. Try two names or compare a candidate to a library file. The [scoring guide](docs/profiles.md) walks through an example.
 - **Guides:** the whole [TRaSH Guides](https://github.com/TRaSH-Guides/Guides) catalog for Radarr
   and Sonarr, read once a day unless the owner turns that off. Custom formats with their
   specifications, scores and descriptions, quality profiles, size tables and naming templates,
-  each in a table to sort and filter. The catalog is read: nothing is imported.
+  each in a table to sort and filter. Review supported additions before saving a profile or format.
 - **Requests:** requests from the portal and from Seerr in one list. Each viewer may have a limited
   number of seasons of a show at a time.
-- **Processing:** the first half of a controller for Tdarr. Flows built in Singularr are written to
-  Tdarr as flows and libraries of Singularr's own (their ids begin with `singularr-`), and Apply shows
-  the difference first. Each run is planned, queued and followed in Singularr, and its output goes
-  back through the title's manager. The smart steps run through a processing toolkit on the Tdarr
-  node that is not published yet; basic steps for a stock Tdarr come in 0.3.0. Tdarr's workers and
-  libraries show beside them, and rules pick the files a processing bridge sends to its flows.
+- **Processing** uses a separately installed Tdarr server and node. Configure the connection and use **Processing → Setup and guide** to test a disposable file. Review supported flows, runs and worker state in Singularr. Some steps require additional tools on the worker.
 - **Flows:** one table of every flow, and a page per flow with its steps, runs, state in Tdarr and
   history. The step editor puts a setting's overrides by height and kind in one table. Save makes a
   version; History compares the versions and restores one.
-- **Statistics:** every play of every media server, from its sessions, a Plex server's history or
-  Tautulli's. Overview, History, Users, Libraries, Players and Graphs, each with the same filters.
-  Each play names the media server, the player app and platform with their versions, the device,
-  the client's address and its location, and how the stream was delivered (direct play, direct
-  stream or transcode, the file and the stream sent, and why the server transcoded). Locations are
-  looked up on the server in DB-IP's IP to City Lite database, downloaded once a month unless the
-  owner turns that off. IP geolocation by [DB-IP](https://db-ip.com).
+- **Playback** shows who is watching, the title, the player and how the stream is delivered. Inspect the session for transcoding details when the server supplies them. Use **Watch history** to review past sessions. The owner can see client addresses and estimated locations. Singularr updates the DB-IP IP to City Lite database monthly unless disabled. IP geolocation by [DB-IP](https://db-ip.com).
 - **Calendar:** episodes and movies by air and release date.
 - **Notifications:** a choice of channels per event: Slack, Discord, email, webhooks, ntfy, Telegram,
   Pushover and Gotify. Webhooks use at-least-once delivery. If a receiver acts but its reply
@@ -129,7 +96,7 @@ episodes and their availability. Your request history shows the exact episode yo
 
 ## Install
 
-Start with Docker Compose and a Plex server for library and playback data. The owner signs in with an email address and a password, or through a sign-in proxy such as oauth2-proxy, Authelia or Authentik (Sign-in, below). Connected installations can add a movie or show manager and a download client for acquisition. Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
+Start with Docker Compose and a Plex server for library and playback data. The owner signs in with an email address and a password, or through a sign-in proxy such as oauth2-proxy, Authelia or Authentik (Sign-in, below). Add an external download client for acquisition. Radarr and Sonarr are optional. Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
 
 ```bash
 git clone https://github.com/silenthooligan/singularr.git
@@ -139,10 +106,10 @@ docker compose up -d
 ```
 
 Compose pulls the beta image from `ghcr.io/silenthooligan/singularr`. `docker compose up -d --build`
-builds the development version from the checkout. Compose publishes the workspace on `127.0.0.1:7300`, so only this host reaches it: open it there and enter the setup code from the log (`docker compose logs singularr`), or point a proxy there and give it the edge token (Sign-in, below). In the development wizard, connect Plex at the **Media server** step. The `db` volume holds the catalog and encrypted connection settings. Back it up with the owner’s `data` volume or the deployment key you supplied. `singularrd backup` writes backups of the database to the `backups` volume ([Back up and restore](docs/backup.md)). The `search` volume holds a rebuildable index.
+builds the development version from the checkout. Compose publishes the workspace on `127.0.0.1:7300`, so only this host reaches it: open it there and enter the setup code from the log (`docker compose logs singularr`), or point a proxy there and give it the edge token (Sign-in, below). In Setup, connect Plex at the **Media server** step. The `db` volume holds the catalog and encrypted connection settings. Back it up with the owner’s `data` volume or the deployment key you supplied. `singularrd backup` writes backups of the database to the `backups` volume ([Back up and restore](docs/backup.md)). The `search` volume holds a rebuildable index.
 [docs/configuration.md](docs/configuration.md) describes every setting.
 
-To run Native indexer searches through a WireGuard VPN, add the optional acquisition Compose overlay. It supports multiple provider endpoints and a shared VPN namespace for acquisition clients. [Optional acquisition VPN](docs/acquisition-vpn.md)
+To run Singularr indexer searches through a WireGuard VPN, add the optional acquisition Compose overlay. It supports multiple provider endpoints and a shared VPN namespace for acquisition clients. [Optional acquisition VPN](docs/acquisition-vpn.md)
 
 ### Verify an image
 
@@ -153,13 +120,13 @@ release's tag. Either command below checks an image before it runs: the first ne
 later, the second the GitHub CLI.
 
 ```bash
-cosign verify ghcr.io/silenthooligan/singularr:0.2.2 \
-  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.2.2 \
+cosign verify ghcr.io/silenthooligan/singularr:0.4.0 \
+  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.4.0 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.2.2 \
+gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.4.0 \
   --repo silenthooligan/singularr \
   --signer-workflow silenthooligan/singularr/.github/workflows/docker.yml \
-  --source-ref refs/tags/v0.2.2
+  --source-ref refs/tags/v0.4.0
 ```
 
 For another release, change the version in the image, in the identity (`@refs/tags/v<version>`) and
@@ -221,32 +188,23 @@ uses, or the owner's changes are refused.
 
 ### Check your first library
 
-1. Open **Library overview** in the desktop sidebar. Select a movie or series library. **Add library** starts a new one. For a discovered Plex section, choose **Set up Native** to review its profile, destination and section before saving. Leave an existing Connected library with its manager until you are ready to switch.
-2. In **Library folders**, check the completed downloads mount, the import destination and the Plex folder. Your container administrator provides the mounts and the separate Native placement service.
-3. For Native, select the same library in **Indexers** and **Download clients**. Match a direct source to an external client that supports its protocol. For Connected, check the assigned Radarr or Sonarr instance. It handles search, submission and import.
-4. Return to **Library overview**. Follow the first blocker, then choose **Recheck**. **Check library** opens a title check. Verify one delivery in **Downloads** and playback in Plex. Review embedded tracks and separate files in **Subtitles**.
+1. Open **Settings → Libraries**. Choose **Add library** or select a Plex movie or show section. Review **Managed by** before saving.
+2. For Singularr, choose a default profile, browse the destination and confirm the Plex folder. Check **Indexers** and **Download clients** for the same library. Check the completed downloads mount and placement worker before importing.
+3. For Radarr or Sonarr, verify the service name and access. **Save in Singularr** changes the assignment. **Save to Radarr** sends the reviewed folder change to that Radarr instance.
+4. Open a title and check its file score and subtitles. Follow a test delivery in **Downloads** and confirm playback in Plex.
 
 Processing is optional. If you want it, open **Processing** and choose **Setup and guide**. Provide your own Tdarr server and node. Leave automation off until a disposable file passes verification.
 
 ## Security
 
-- Every action of an integration starts with read access. The owner grants write access per action
-  in Settings, Integrations. Each action has its own switch there.
-- Each adapter declares the exact calls it may send. Singularr refuses every other call before it is
-  sent. No adapter declares a call that deletes a title or its files, shuts down or restarts a
-  service, or changes a service's settings or quality profiles. The one change to a title is
-  Radarr's: a movie's quality profile and root folder, after the import of a processed file. In
-  Tdarr, Singularr writes and removes only its own flows and libraries (their ids begin with
-  `singularr-`).
-- Searches, grabs, imports of a download and removals run only when the owner starts them. No
-  background job starts them. The import of a processed file follows a run the owner started. It
-  replaces the file the run was made from, as the manager's own import of an upgrade does.
-- Every change Singularr asks of a service is written down before it is sent. It is sent once and
-  confirmed by reading the service afterwards. A change without a clear answer holds its release,
-  download or file until the owner marks it done or not sent.
+- Start with read access. Check **Settings → Integrations** for each service. Environment or instance settings can fix permissions. Review the [action list](docs/configuration.md#integrations) before enabling writes.
+- An approved request can start a search, submit a download and place a file when the relevant rules, worker and permissions allow it. Automatic approval can start that work without another owner click. Keep it off while testing.
+- Radarr has separate permissions for folder changes, import edits, recycling a movie file and marking a grab failed. A processed import can replace media. Review Radarr's recycling settings and keep a tested backup before granting access.
+- Replacing a file through the Singularr placement worker requires owner confirmation for the same movie cut or exact episode. The worker keeps the original for recovery. Recording exports and replacement have separate permissions.
+- A result can be uncertain after a service timeout. Check the journal and the external service before retrying an action.
 - Singularr Requests runs as its own process with its own database role. It reads only the views made
   for it and has no integration secrets.
-- The players' addresses in Statistics are the owner's alone: no API key reads them and Singularr
+- Only the owner can see player addresses in Playback. API keys cannot read them and Singularr
   Requests cannot reach them. No address is written to the log or sent anywhere to be placed.
 
 Report security problems privately as described in [SECURITY.md](SECURITY.md).

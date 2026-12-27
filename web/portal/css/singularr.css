@@ -241,6 +241,15 @@
   .mq-nav-row { position: relative; display: flex; }
   .mq-nav-row .mq-nav-item { flex: 1; min-inline-size: 0; }
   .mq-nav-item--parent { padding-inline-end: 34px; }
+  @media (min-width: 1101px) {
+    .mq-app:not([data-rail="1"]) .mq-nav-item:has(.mq-library-name) {
+      block-size: auto; min-block-size: 44px; line-height: 1.35; padding-block: 5px;
+    }
+    .mq-nav-item .mq-library-name small {
+      display: block; white-space: normal; overflow-wrap: anywhere;
+      color: var(--text-3); font-size: var(--fs-xs); font-weight: 450;
+    }
+  }
   .mq-nav-caret {
     position: absolute; inset-inline-end: 4px; inset-block-start: 4px; inline-size: 26px; block-size: 26px;
     display: grid; place-items: center; border-radius: var(--r); color: var(--text-3);

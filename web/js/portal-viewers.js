@@ -1,5 +1,5 @@
 /* Owner-only access to the Requests portal. A viewer signs in with the Plex account
-   identified here. A viewer set to automatic approval has their requests on a Native library
+   identified here. A viewer set to automatic approval has their requests on a Singularr library
    approved at once; the others wait for the owner. */
 (() => {
   'use strict';
@@ -26,7 +26,7 @@
         </div>
       </form>
       <div class="rq-access-message"><p role="status" tabindex="-1">Loading viewer access…</p><button type="button" class="mq-btn mq-btn--sm" data-refresh hidden>Refresh viewers</button></div>
-      <p id="rq-auto-help">With automatic approval, a viewer's requests can add titles to a Native library, start monitoring and send downloads without your review. Request rules still apply. The portal allows 10 new requests per viewer in a rolling hour.</p>
+      <p id="rq-auto-help">With automatic approval, a viewer's requests can add titles to a Singularr library, start monitoring and send downloads without your review. Request rules still apply. The portal allows 10 new requests per viewer in a rolling hour.</p>
       <div data-directory></div></section>`);
     view.replaceChildren(panel);
     const form = $('form', panel);

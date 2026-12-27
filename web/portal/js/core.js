@@ -1145,10 +1145,41 @@
   const libPage = l => ({ movie: ['movies'], show: ['shows'], music: ['music'] }[l.kind] || ['library', { id: l.id }]);
   const libKey = l => ({ movie: 'movies', show: 'shows', music: 'music' }[l.kind] || 'library:' + l.id);
   MQ.folderRoutes = () => ['workspace', 'setup'].includes(MQ.face) && MQ.permits('settings') && MQ.permits('library');
+  MQ.choiceName = (item, options = MQ.workspace?.libraries || []) => {
+    const sameName = other => other.id !== item.id &&
+      other.name?.trim().toLowerCase() === item.name?.trim().toLowerCase();
+    return options.some(sameName) ? `${item.name} · ${item.id}` : item.name;
+  };
+  MQ.libraryOwner = (l, name, media = true) => {
+    if (l.management === 'native') return l.ownerDefined ? 'Singularr' : 'Singularr · setup incomplete';
+    if (l.management === 'catalog') return 'Catalog only';
+    if (!l.manager) return 'Unassigned';
+    const label = name(l.manager) || l.manager;
+    if (!media) return label;
+    const type = l.kind === 'movie' ? 'Radarr' : 'Sonarr';
+    return label.toLowerCase() === type.toLowerCase() ? type : `${type} · ${label}`;
+  };
+  // Names can repeat across servers, including two instances with the same display name.
+  MQ.libraryLabels = (libraries, name) => {
+    const rows = libraries.filter(l => ['movie','show'].includes(l.kind))
+      .map(l => ({l, owner: MQ.libraryOwner(l, name)}));
+    const labels = new Map();
+    for (const row of rows) {
+      const {l, owner} = row;
+      const peers = rows.filter(x => x.l.name === l.name);
+      const ties = peers.filter(x => x.owner === owner);
+      const uniqueManager = l.manager && ties.every(x => x === row || x.l.manager !== l.manager);
+      const detail = ties.length === 1 ? owner : `${owner} · ${uniqueManager ? l.manager : l.id}`;
+      labels.set(l.id, {detail, label: peers.length === 1 ? l.name : `${l.name} · ${detail}`});
+    }
+    return labels;
+  };
   function navTree(ws, desktop = true) {
     const c = ws.counts || {};
     const sub = (label, hash) => ({ label, hash: hash || {} });
     const libraries = (ws.libraries || []).filter(l => !l.sidebarHidden);
+    const labels = desktop && MQ.live ? MQ.libraryLabels(libraries, id =>
+      (ws.integrations || []).find(i => i.id === id)?.name || id) : new Map();
     const mediaViews = [sub('Monitored', { view: 'monitored' }), sub('Missing', { view: 'missing' }),
       sub('Wanted', { view: 'wanted' }), sub('Cutoff unmet', { view: 'below' })];
     const kinds = [sub('Movies', { kind: 'movie' }), sub('Shows', { kind: 'show' })];
@@ -1174,7 +1205,8 @@
         /* With several libraries of one kind each entry names its library; the first stands for the kind's page as it is. */
         const twins = (ws.libraries || []).filter(x => x.kind === l.kind);
         const scoped = (twins.length > 1 || l.ownerDefined || (desktop && l.kind === 'movie' && l.manager)) && ['movie', 'show'].includes(l.kind);
-        return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l,
+        const identity = labels.get(l.id);
+        return { id: libKey(l), label: identity?.label || l.name, libraryName: l.name, owner: identity?.detail, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l,
           children: [...views(l.kind), ...(desktop && MQ.folderRoutes() && ['movie','show'].includes(l.kind)
             ? [{label:'Manage library', page:'settings', hash:{tab:'libraries', library:l.id}}] : [])] };
       }),
@@ -1186,7 +1218,7 @@
       ...(acquisition ? [
         {id:'indexers', label:'Indexers', icon:'search', page:'settings', hash:{tab:'indexers'},
           children: MQ.permits('library') ? libraries.filter(l => ['movie','show'].includes(l.kind))
-            .map(l => sub(l.name, {tab:'indexers',library:l.id})) : []},
+            .map(l => sub(labels.get(l.id)?.label || l.name, {tab:'indexers',library:l.id})) : []},
         {id:'clients', label:'Download clients', icon:'download', page:'settings', hash:{tab:'integrations', role:'downloads'}},
       ] : []),
       { id: 'activity', label: desktop ? 'Downloads' : 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [...activity, ...kinds] : kinds },
@@ -1270,7 +1302,7 @@
       const saved = stored('mq:nav:' + key);
       const open = kids.length && (saved === '1' || (cur && (desktopNav?.matches || saved !== '0')));
       return html`<div class="mq-nav-group" data-nav="${key}"${raw(open ? ' data-open="1"' : '')}>
-        <div class="mq-nav-row"><a class="mq-nav-item${kids.length ? ' mq-nav-item--parent' : ''}" href="${MQ.to(it.page, it.query, it.hash)}"${raw(cur ? ' aria-current="page"' : '')} aria-label="${it.label}" data-tip-rail="${it.label}">${icon(it.icon)}<span>${it.label}</span>${it.count ? html`<span class="mq-nav-count"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}>${fmtNum(it.count)}</span>` : ''}</a>
+        <div class="mq-nav-row"><a class="mq-nav-item${kids.length ? ' mq-nav-item--parent' : ''}" href="${MQ.to(it.page, it.query, it.hash)}"${raw(cur ? ' aria-current="page"' : '')} aria-label="${it.label}" data-tip-rail="${it.label}"${it.owner ? html` aria-description="${it.owner}"` : ''}>${icon(it.icon)}${it.owner ? html`<span class="mq-library-name">${it.libraryName}<small>${it.owner}</small></span>` : html`<span>${it.label}</span>`}${it.count ? html`<span class="mq-nav-count"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}>${fmtNum(it.count)}</span>` : ''}</a>
         ${kids.length ? html`<button type="button" class="mq-nav-caret" data-nav-toggle="${key}" aria-label="${it.label} pages" aria-expanded="${open ? 'true' : 'false'}">${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
         ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => child(it, k))}</div>` : ''}</div>`;
     };
@@ -1427,7 +1459,7 @@
     const openMenu = (button, group) => {
       const links = [...$$('.mq-nav-subitem', group), ...$$('.mq-nav-nested', group)];
       const active = links.findIndex(a => a.hasAttribute('aria-current'));
-      const choices = [{ heading: $('.mq-nav-item span', group).textContent }];
+      const choices = [{ heading: $('.mq-nav-item', group).getAttribute('aria-label') }];
       links.forEach((a, i) => {
         if (a.dataset.destination === 'config') choices.push({ heading: 'Integrations' });
         if (a.dataset.destination === 'server') choices.push({ heading: 'Roles' });

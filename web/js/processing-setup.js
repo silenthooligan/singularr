@@ -74,7 +74,7 @@
 
   function paths(roots, libraries) {
     return html`<section class="pr-card"><header><b>Files and storage</b>${config()}</header><div>
-      <p>Singularr reads the source from the library. The separate Native placement service handles imports. Tdarr works on queued files.</p>
+      <p>Singularr reads the source from the library. The separate Singularr placement service handles imports. Tdarr works on queued files.</p>
       ${MQ.permits('settings') && MQ.folderRoutes?.() ? html`<a class="mq-link" href="${MQ.to('settings', null, {tab:'folders'})}">Check library folders</a>` : ''}
       ${roots.length ? roots.map(r => html`<div class="pg-path"><b>${r.id}</b>
         <span>Queue <code>${r.path || 'Missing'}</code></span><span>Cache <code>${r.cache || 'Missing'}</code></span>
@@ -115,7 +115,7 @@
         </div></section>
       <section class="pr-card"><header><b>3. Verify the result</b>${target('History','history')}</header>
         <div><p>Follow the run in ${target('Queue','runs')}. Open its details for steps, logs, retries and output verification. If the worker disconnects, recheck the run before sending anything again.</p>
-        <p>Check the output path and playback before using ${target('Rules','rules')}. Start with a preview. Required processing waits for the worker and verification. For a Connected import, confirm the Radarr movie or Sonarr episode handoff in the run.</p>
+        <p>Check the output path and playback before using ${target('Rules','rules')}. Start with a preview. Required processing waits for the worker and verification. For a manager import, confirm the Radarr movie or Sonarr episode handoff in the run.</p>
       </div></section></div>`;
   }
 

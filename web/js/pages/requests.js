@@ -308,7 +308,7 @@
     return html`<span class="rq-acts">${approve}${decline}</span>`;
   }
   const rowEnd = r => isReceipt(r) ? html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-receipt="${r.id}" aria-label="Details for ${r.title.title}">Details</button>` : r.nativeId && r.managerChoice ? html`<span class="rq-acts">
-    <button type="button" class="mq-btn mq-btn--sm" data-native-open="${r.id}" aria-label="Manage ${r.title.title} ${r.code} in Native">Native</button>
+    <button type="button" class="mq-btn mq-btn--sm" data-native-open="${r.id}" aria-label="Manage ${r.title.title} ${r.code} in Singularr">Singularr</button>
     <button type="button" class="mq-btn mq-btn--sm" data-episode-open="episode-${r.nativeId}" aria-label="Review ${r.title.title} ${r.code} with Sonarr">Sonarr</button>
   </span>` : r.nativeId ? html`<button type="button" class="mq-btn mq-btn--sm" data-native-open="${r.id}" aria-label="Manage ${r.title.title}">Manage</button>` : r.intentId ? html`<button type="button" class="mq-btn mq-btn--sm" data-episode-open="${r.id}" aria-label="Manage ${r.title.title} ${r.code}">Manage</button>` : (isWait(r) ? decide(r) : html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-more aria-label="More actions">${icon('more')}</button>`);
 

@@ -3,19 +3,31 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
-## Unreleased
+## 0.4.0 (beta)
 
-### Notifications
+### Before upgrading
 
-- Late replies can no longer change a delivery after its two-minute attempt expires. Retried webhooks keep the same delivery ID. The Journal and the saved channel test agree when a reply arrives too late.
+- Back up PostgreSQL, the connection key and your files. Check that you can restore them. The schema changes. Rolling back requires the matching database backup.
+- Review the Compose and [configuration changes](https://github.com/silenthooligan/singularr/blob/v0.4.0/docs/configuration.md). Keep existing managers available while testing one library.
 
-### Backups
+### Your files and data
 
-- The first backup or doctor check creates a missing backup directory with mode 0700. Existing permissions stay unchanged. A restore report keeps an unexpected table name on one line.
+- Check **Settings → Libraries** to see whether Singularr, Radarr or Sonarr manages each library. Browse folders on the service that owns them.
+- With explicit permission, the owner can register an existing Radarr root or change the next destination for one missing movie. Neither action moves existing media. Sonarr folders are read-only.
+- File placement and replacement require separate permissions. Review the destination, original and recovery path before confirming a replacement.
 
-### Connector SDK
+### New
 
-- `OutRequest` and `OutboundError::CircuitOpen` now include a `kind` field. Update struct literals and exhaustive patterns. Use `CallKind::Ratings` for publisher ratings and `CallKind::Other` for other calls. The request constructors default to `Other`.
+- Test a quality profile against two releases or an existing file. See format points, unknown facts, minimums and cutoff decisions before saving.
+- Follow movie and episode requests through search, an external download client and import. Inspect subtitles beside each file. Review playback and manage optional Tdarr processing from the workspace.
+- Connector authors should supply `kind` on `OutRequest` and `OutboundError::CircuitOpen`. Constructors default to `CallKind::Other`.
+
+### Fixed
+
+- Late webhook replies no longer change expired attempts. Retries keep the delivery ID.
+- Backup and doctor create missing backup directories with private permissions.
+
+[Contribute a test or compatibility report](https://github.com/silenthooligan/singularr/blob/v0.4.0/CONTRIBUTING.md).
 
 ## 0.3.0 (beta)
 

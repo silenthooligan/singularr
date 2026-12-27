@@ -8,14 +8,7 @@
   const eligible = l => media(l) && (l.ownerDefined || !!l.plexKey);
   const canGuide = (l, inventory) => eligible(l) && l.canConfigure && inventory.canCreate && MQ.permits('settings');
   const label = l => l.ownerDefined && l.management === 'native' ? 'Edit library' : 'Use Singularr';
-  const managerName = (l,name) => {
-    const label = name(l.manager) || l.manager;
-    if (!media(l)) return label;
-    const type = l.kind === 'movie' ? 'Radarr' : 'Sonarr';
-    return label.toLowerCase() === type.toLowerCase() ? type : `${type} · ${label}`;
-  };
-  const owner = (l, name) => l.management === 'native' ? (l.ownerDefined ? 'Singularr' : 'Singularr · setup incomplete')
-    : l.management === 'catalog' ? 'Catalog only' : l.manager ? managerName(l, name) : 'Unassigned';
+  const owner = (l, name) => MQ.libraryOwner(l, name, media(l));
   const get = path => MQ.send('GET', path, undefined, AbortSignal.timeout(20000), {cache:'no-store'});
   const route = id => '/libraries/' + encodeURIComponent(id);
   const key = b => b && JSON.stringify([b.source, b.machine, b.section, b.kind]);

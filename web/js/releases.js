@@ -399,7 +399,7 @@
     const ref = data.explanation;
     const explain = matchMedia('(min-width: 901px)').matches && MQ.live && MQ.caller?.kind === 'owner' &&
       Number.isSafeInteger(r.score) && data.library === library.id && ref?.version === 1 && !ref.unavailable && /^[a-f0-9]{64}$/.test(ref.id);
-    const selection = movie && Number.isSafeInteger(data.revision) ? library.name + ' · Revision ' + data.revision : '';
+    const selection = movie && Number.isSafeInteger(data.revision) ? MQ.choiceName(library) + ' · Revision ' + data.revision : '';
     const d = MQ.dialog({
       title: 'Release details', wide: true,
       body: html`<div class="mq-release-name"><code>${r.name}</code>${copy(r)}</div>
@@ -473,11 +473,11 @@
     const libraries = nativeLibraries(t);
     const show = t.kind === 'show';
     const seasons = t.seasons || [];
-    const drawer = MQ.drawer({ title: 'Native interactive search', sub: t.title, wide: true, cls: 'mq-drawer--xl mq-release-drawer' });
+    const drawer = MQ.drawer({ title: 'Search with Singularr', sub: t.title, wide: true, cls: 'mq-drawer--xl mq-release-drawer' });
     const body = $('.mq-drawer-body', drawer.el);
     body.innerHTML = String(html`<form class="mq-native-search">
       <div class="mq-native-field"><label for="native-source">Search with</label><select name="source" id="native-source" class="mq-select"><option value="collected">Collected releases</option><option value="direct">Direct indexers · live</option>${(MQ.workspace?.integrations || []).some(i => i.type === 'prowlarr' && i.configured !== false) ? html`<option value="prowlarr">Prowlarr · live</option>` : ''}</select></div>
-      <div class="mq-native-field"><label for="native-search-library">Library</label><select id="native-search-library" name="library" class="mq-select">${libraries.length > 1 ? html`<option value="">Choose a library</option>` : ''}${libraries.map(l => html`<option value="${l.id}">${l.name}</option>`)}</select></div>
+      <div class="mq-native-field"><label for="native-search-library">Library</label><select id="native-search-library" name="library" class="mq-select">${libraries.length > 1 ? html`<option value="">Choose a library</option>` : ''}${libraries.map(l => html`<option value="${l.id}">${MQ.choiceName(l)}</option>`)}</select></div>
       ${show ? html`<div class="mq-native-field"><label for="native-search-season">Season</label><select id="native-search-season" class="mq-select" name="season">${seasons.map(s => html`<option value="${s.number}">${s.name || (s.number ? 'Season ' + s.number : 'Specials')}</option>`)}</select></div>
       <div class="mq-native-field"><label for="native-search-episode">Episode</label><select id="native-search-episode" name="episode" class="mq-select"></select></div>` : html`<div class="mq-native-field"><label for="native-search-edition">Edition (optional)</label><input id="native-search-edition" class="mq-input" name="edition" maxlength="160" placeholder="Any edition"></div>`}
       <button class="mq-btn mq-btn--primary" type="submit">${icon('search')}Show collected releases</button>
@@ -553,7 +553,7 @@
         shown = { data, offers, library: lib };
         const answered = sources.filter(s => s.status === 'Answered');
         const omitted = sources.reduce((n, s) => n + s.omitted, 0);
-        out.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(offers.length, 'release')}</h3><span>${lib.name} · ${data.profile}${Number.isSafeInteger(data.revision) ? ` · Revision ${data.revision}` : ''}</span></div>
+        out.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(offers.length, 'release')}</h3><span>${MQ.choiceName(lib)} · ${data.profile}${Number.isSafeInteger(data.revision) ? ` · Revision ${data.revision}` : ''}</span></div>
           ${local ? html`<p>Stored releases scored with this library’s current profile. ${omitted ? MQ.plural(omitted, 'offer') + ' omitted. ' : ''}${offers.length?'':'Choose a live source to check upstream.'}</p>` : sources.length ? html`<details class="mq-native-sources"><summary>${answered.length} of ${sources.length} sources answered${omitted ? ' · ' + MQ.plural(omitted, 'offer') + ' omitted' : ''}</summary>
           <ul>${sources.map(s => html`<li><b>${s.name}</b> · ${s.status}${s.status === 'Answered' ? ' · ' + MQ.plural(s.returned, 'offer') : ''}${s.omitted ? ' · ' + s.omitted + ' omitted' : ''}</li>`)}</ul></details>`
           : html`<p>No enabled indexers answered for this source. <a class="mq-link" href="${MQ.to('settings')}#tab=indexers">Manage indexers</a></p>`}
@@ -606,7 +606,7 @@
     readCollected();
   }
 
-  /* Native automatic search: the same search as the list above, the decision's choice sent through the grab. */
+  /* Automatic search with Singularr: the same search as the list above, the decision's choice sent through the grab. */
   const SOURCES = { collected: 'Collected releases', direct: 'Direct indexers', prowlarr: 'Prowlarr' };
   /** Where a Native search can read its offers: the drawer's own choices. */
   function nativeSources() {
@@ -667,7 +667,7 @@
   function autoNative(t, scope, library, source) {
     const season = scope.season != null && scope.episode == null;
     const what = scope.episode != null ? fmt.ep(scope.season, scope.episode) : season ? scope.label : t.year;
-    const d = MQ.drawer({ title: 'Native automatic search', sub: [t.title, what].filter(Boolean).join(' · '), wide: true, cls: 'mq-release-drawer' });
+    const d = MQ.drawer({ title: 'Automatic search with Singularr', sub: [t.title, what].filter(Boolean).join(' · '), wide: true, cls: 'mq-release-drawer' });
     const body = $('.mq-drawer-body', d.el);
     const alive = () => d.el.isConnected;
     const searching = SEARCHING[source] || SEARCHING.collected;
@@ -726,7 +726,7 @@
       if (!r.ok) { body.innerHTML = String(r.status >= 400 && r.status < 500 && r.data?.title ? MQ.callout(r.data.title, r.data.detail || '', 'bad') : retry("Couldn't search", r.data?.detail || r.data?.title || '')); return; }
       run = r.data;
       shown = 0;
-      body.innerHTML = String(html`<div class="mq-release-head"><h3 data-auto-count></h3><span>${[library.name, run.profile, SOURCES[run.source]].filter(Boolean).join(' · ')}</span></div>
+      body.innerHTML = String(html`<div class="mq-release-head"><h3 data-auto-count></h3><span>${[MQ.choiceName(library), run.profile, SOURCES[run.source]].filter(Boolean).join(' · ')}</span></div>
         <div data-auto-results></div><div data-auto-status></div>`);
       paint();
       follow();

@@ -1,4 +1,4 @@
-/* Native subtitle inventory. Preview settings stay in this desktop tab. */
+/* Singularr subtitle inventory. Preview settings stay in this desktop tab. */
 (() => {
   'use strict';
   const { html, fmt, $ } = MQ;
@@ -64,7 +64,7 @@
     const lib=data?.libraries?.find(l=>l.id===data.library);
     if (!answer.ok || !lib) {
       root.innerHTML=String(html`<div class="mq-wrap">${MQ.head({title:'Subtitles'})}
-        ${MQ.empty(!answer.ok ? 'Could not open this inventory' : 'No Native libraries',
+        ${MQ.empty(!answer.ok ? 'Could not open this inventory' : 'No libraries managed by Singularr',
         !answer.ok ? 'This file may have changed. Check your access or choose the file again from the inventory.' : 'Connect a movie or series library to its Plex section to review tracks.',
         'subtitles',html`<a class="mq-btn" href="${!answer.ok?link(null):MQ.to('settings',null,{tab:'libraries'})}">${!answer.ok?'All libraries':'Library settings'}</a>`)}</div>`);
       return;
@@ -76,7 +76,7 @@
       if (codes.includes(old?.lang)) Object.assign(prefs,{lang:old.lang,forced:old.forced===true,sdh:old.sdh===true});
     } catch {}
     root.innerHTML=String(html`<div class="mq-wrap sub-work">${MQ.head({title:'Subtitles'})}
-      <div class="sub-bar"><label>Native library <select class="mq-select" data-library>
+      <div class="sub-bar"><label>Singularr library <select class="mq-select" data-library>
         ${data.libraries.map(l=>html`<option value="${l.id}">${l.name.toLowerCase()===(l.kind==='show'?'series':'movies')?l.name:l.name+' · '+(l.kind==='show'?'Series':'Movies')}</option>`)}</select></label>
         <span class="muted">Read-only · Last Plex listing and matching files on disk</span></div>
       <div data-tabs></div><section data-body></section></div>`);
@@ -92,7 +92,7 @@
       {tab:lib.kind==='movie'?'files':'episodes',season:f.season,copy:f.copy,stamp:f.stamp,episode:f.episodes[0]});
     function inventory(){
       if (!lib.linked) {
-        body.innerHTML=String(MQ.empty('Plex section required','Link this Native library to the matching Plex section before checking its files.','plug'));
+        body.innerHTML=String(MQ.empty('Plex section required','Link this Singularr library to the matching Plex section before checking its files.','plug'));
         return;
       }
       const rows=data.files.map(f=>({f,...assess(f,prefs)}));

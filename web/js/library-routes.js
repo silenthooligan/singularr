@@ -62,7 +62,7 @@
     const category = MQ.caller.kind === 'owner' ? native.category : null;
     const step = library.import;
     const reason = {
-      destinationRequired:'Choose an import destination in Edit Native.',
+      destinationRequired:'Choose an import destination in Edit library.',
       sectionRequired:'Open Library details and link a Plex section in Edit configuration.',
       sectionMissing:'Check the server listing and verify the Plex section in Library details.',
       mountChanged:missing.mountChanged,
@@ -155,7 +155,7 @@
           <div><b>${l.ownerDefined ? 'Assigned folders' : 'Manager folders'}</b>${l.roots?.length ? l.roots.map(p => path(p)) : 'None reported'}</div></div>
           ${l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">Manage ${name(l.manager)}</a>` : ''}`));
         return stop(l.manager ? 'The connected manager handles imports. Its folders stay in that service.' :
-          details ? 'Set up Native to choose an import destination.' : 'Ask the owner to set up a Native destination.');
+          details ? 'Use Singularr to choose an import destination.' : 'Ask the owner to set up a Singularr destination.');
       }
       if (!MQ.permits('acquire')) return stop('Ask the owner for Acquire access to view the file route.');
       status.textContent = 'Checking paths and current placement settings…';
@@ -176,7 +176,7 @@
         return stop(response.status === 403 ? 'Library, Settings and Acquire access required.' :
           response.status === 409 || response.ok ? 'Library evidence changed. Recheck folders.' : 'Route unavailable. Recheck folders.');
       }
-      if (!report.native) return stop('No unique Native route. Check the Plex link in Library details.');
+      if (!report.native) return stop('Singularr could not identify one route. Check the Plex link in Library details.');
       const binding = report.library.observed;
       if (report.library.link === 'matched' && (!binding?.source || !binding.machine || !binding.section ||
           binding.kind !== l.kind || MQ.librarySetup.key(binding) !== MQ.librarySetup.key(saved.definition.plexSource))) {

@@ -8,15 +8,19 @@ labeled help wanted are open to anyone. Open an issue or a
 
 ## Open work
 
-- **Adapters:** the Plex media server, players, download clients (Transmission,
-  Deluge, SABnzbd, NZBGet), indexers (Prowlarr, Jackett, Torznab and Newznab) and transcoders. The
-  roadmap shows which layers exist.
-- **Native jobs:** search and grab through indexers and download clients, import and renaming,
-  subtitles, retention, download cleanup, built-in sign-in and first-run setup.
-- **Testing:** run the beta beside an existing setup and report what it gets wrong: a release scored
-  oddly, a misread file, a slow or unclear page.
-- **Docs:** guides for other media servers and proxies. Interface text that follows
-  [docs/copy.md](docs/copy.md).
+- Reproduce a scoring discrepancy using two invented release names, a profile, expected quality order and the actual matching rules.
+- Test library setup with different Plex, manager and worker mounts. Include the expected and observed service names. Use disposable data.
+- Improve accessibility in the desktop library and profile editors. Include the viewport, theme and keyboard steps.
+- Add recorded connector responses for a client or indexer. Remove tokens, account details, local addresses and real paths.
+
+For a focused desktop check, install the Python Playwright package and its Chromium browser, then run the following from the repository root. The fixtures use a loopback server and simulated responses.
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+python tools/test_manager_folders.py
+python tools/test_profile_comparison.py
+```
 
 ## Bug reports
 

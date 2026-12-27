@@ -1039,6 +1039,7 @@
         /* Home videos and other videos both stand for a media server section of personal media. */
         const sectionKind = k => (k === 'video' ? 'homevideo' : k);
         const setup = MQ.librarySetup;
+        const labels = setup.desktop() ? MQ.libraryLabels(libs, intName) : new Map();
         const canGuide = l => setup.canGuide(l, inventory);
         const foldersLink = l => setup.media(l) && MQ.folderRoutes() ? html`<a class="mq-btn mq-btn--sm" data-library-route href="#tab=folders&library=${encodeURIComponent(l.id)}">Check paths</a>` : '';
         const guideButton = l => canGuide(l) ? html`<button type="button" class="mq-btn mq-btn--sm" data-native-library="${l.id}">${setup.label(l)}</button>` : '';
@@ -1060,10 +1061,28 @@
             actions.append(add.parentElement);
           }
           table.before(actions);
+          // Move focus only as the destination becomes visible. A later frame can
+          // otherwise steal focus from an Edit button the user already reached.
+          let pending;
+          slot.addEventListener('click', e => {
+            const from = e.target.closest('[data-all-libraries], [data-select-library]');
+            if (!from || e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+            pending = {from, backTo: MQ.hash.get('library')};
+          });
           const choose = () => {
             const selected = !!MQ.hash.get('library') && libs.some(setup.media);
+            const target = pending;
+            pending = null;
             actions.hidden = table.hidden = selected;
             report.hidden = !selected;
+            // The table replaces its links in its own handler for this same event.
+            if (target) queueMicrotask(() => {
+              const focused = document.activeElement;
+              if (!slot.isConnected || (focused !== target.from && focused !== document.body)) return;
+              if (selected) $('[data-overview-pick]', slot)?.focus();
+              else [...table.querySelectorAll('[data-select-library]')].find(a =>
+                new URLSearchParams(new URL(a.href).hash.slice(1)).get('library') === target.backTo)?.focus();
+            });
           };
           choose();
           const close = releaseView;
@@ -1077,7 +1096,7 @@
           columns: [
             { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', td: 'c-wrap', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${overview && setup.media(l) ? html`<a class="mq-link" href="#tab=libraries&library=${encodeURIComponent(l.id)}" data-select-library>${l.name}</a>` : l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.ownerDefined ? (l.plexKey ? ` · Linked to Plex section ${l.plexKey}` : ' · Singularr library') : l.plexKey ? ` · Plex section ${l.plexKey}` : ''}${l.sidebarHidden ? ' · Hidden from sidebar' : ''}</small></span></span>` },
             ...(setup.desktop() ? [
-              { key:'owner', label:'Managed by', td:'c-wrap', render:l => html`<span class="mq-cell-two"><b>${setup.owner(l, intName)}</b>
+              { key:'owner', label:'Managed by', td:'c-wrap', render:l => html`<span class="mq-cell-two"><b>${labels.get(l.id)?.detail || setup.owner(l, intName)}</b>
                 <small>${l.profile ? profName(l.profile) : setup.media(l) ? 'No profile' : ''}</small>
                 <small>${l.canConfigure ? '' : 'Read-only'}</small></span>` },
               { key:'destination', label:'Library folder', sort:false, td:'c-wrap', render:l => html`<span class="st-paths">
@@ -1113,13 +1132,6 @@
           if (b?.dataset.foldersLibrary) openLibrary(b.dataset.foldersLibrary);
         });
         slot.addEventListener('click', e => {
-          const back = e.target.closest('[data-all-libraries]');
-          if (back) {
-            const id = MQ.hash.get('library');
-            requestAnimationFrame(()=>[...slot.querySelectorAll('[data-select-library]')].find(a=>new URL(a.href).hash.includes('library='+encodeURIComponent(id)))?.focus());
-          }
-          const selected = e.target.closest('[data-select-library]');
-          if (selected) requestAnimationFrame(()=> $('[data-overview-pick]',slot)?.focus());
           const b = e.target.closest('[data-manager-folders-open]');
           if (b) {
             const item = libs.find(l=>l.id === b.dataset.managerFoldersOpen);
@@ -1183,7 +1195,7 @@
           let writing = false;
           const dlg = MQ.dialog({
             canClose: () => !writing,
-            wide: !!guide || setup.desktop(), title: guide ? setup.label(guide.source) + ' · ' + (c.displayName || KIND[kind]) : creating ? 'Add library' : 'Configure ' + l.name, sub: owned ? (creating ? '' : KIND[kind] + ' · Singularr library') : (KIND[kind] || kind) + ' · Plex section ' + l.plexKey,
+            wide: !!guide || setup.desktop(), title: guide ? setup.label(guide.source) + ' · ' + (c.displayName || KIND[kind]) : creating ? 'Add library' : 'Configure ' + MQ.choiceName(l, libs), sub: owned ? (creating ? '' : KIND[kind] + ' · Singularr library') : (KIND[kind] || kind) + ' · Plex section ' + l.plexKey,
             body: html`<form class="mq-stack${guide ? ' st-native-form' : ''}" id="library-configuration">
               ${guide ? html`<p class="st-native-intro">${KIND[kind]} · Currently managed by ${setup.owner(guide.target || guide.source, intName)}. Saving changes the assignment in Singularr. External managers keep their own settings.</p>` : ''}
               ${creating && !guide ? html`<label class="mq-field"><span id="lc-kind-label">Media type</span><select name="kind" class="mq-input" aria-labelledby="lc-kind-label" aria-describedby="lc-kind-note">${Object.entries(TYPE_NOTE).map(([k]) => html`<option value="${k}">${KIND[k]}</option>`)}</select><small id="lc-kind-note" data-kind-note>${TYPE_NOTE[kind]}</small></label>` : ''}
@@ -1259,7 +1271,7 @@
           const plexLocations = () => sources.find(o => sourceKey(o.binding) === sourceSelect?.value)?.locations || [];
           folderPicker?.setLocations(plexLocations());
           sourceSelect?.addEventListener('change', () => folderPicker?.setLocations(plexLocations()));
-          const managers = chosen => populate(manager, available.managers.map(m => ({id:m.id,label:m.name})), chosen, 'Choose a manager');
+          const managers = chosen => populate(manager, available.managers.map(m => ({id:m.id,label:MQ.choiceName(m, available.managers)})), chosen, 'Choose a manager');
           managers(c.manager || current.discoveredManager || (creating && available.managers.length === 1 ? available.managers[0].id : null));
           const note = $('[data-management-note]', form);
           /* A folder type is a catalog: the only management it offers is Catalog only. */
@@ -1459,7 +1471,7 @@
           const drawer = MQ.drawer({
             title: l.name, sub: `${KIND[l.kind] || humanize(l.kind)}${l.plexKey ? ` · Section ${l.plexKey}` : ''}`, wide: true, cls: 'st-drawer',
             art: html`<span class="st-mono st-mono--lg">${icon(l.kind)}</span>`,
-            body: html`${setup.media(l) ? html`<div class="st-folder-actions"><b>${setup.owner(l, intName)}</b>
+            body: html`${setup.media(l) ? html`<div class="st-folder-actions"><b>${labels.get(l.id)?.detail || setup.owner(l, intName)}</b>
                 ${foldersLink(l)}${guideButton(l)}</div>
               <div class="st-library-checks" data-library-checks aria-live="polite"></div>` : ''}
               <h4 data-folder-title tabindex="-1">${!l.ownerDefined ? 'Plex folders' : reads ? 'Folders' : l.manager ? 'Saved Singularr folders · Inactive' : 'Destination folders'}</h4>

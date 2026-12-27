@@ -2,7 +2,7 @@
 
 The workspace approves a file and the placement worker installs it. This overlay requires an image built with the placement worker. Only the worker mounts the selected library with write access. It receives work over a Unix socket and requires no network, database password or manager API key. Singularr asks Radarr or Sonarr to rescan the specific movie or series and verifies the manager's resulting file.
 
-On a Native installation the same worker places each imported download's file into its library. Its mounts and roots for that are in [Configuration, Place a Native import](configuration.md#place-a-native-import).
+When Singularr manages a library, the same worker places each imported download's file into its library. Its mounts and roots for that are in [Configuration, Place an import with Singularr](configuration.md#place-a-native-import).
 
 ## Mount one library
 

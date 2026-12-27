@@ -15,9 +15,9 @@
       ${d.editable === false ? html`<span>Managed by deployment. Choose the connector for configuration instructions.</span>` : ''}</div>
     <details><summary>Installation guide</summary>
       <ol><li>Run a separate client for your protocol, such as qBittorrent for torrents or SABnzbd for Usenet. Singularr does not install download engines.</li>
-        <li>For Native, connect its private service address and credentials in the connector. Verify the service is reachable from Singularr and run Test. Keep the existing connection when reconnecting so queued jobs retain their client identity.</li>
+        <li>For libraries managed by Singularr, enter the client's private address and credentials in the connector. Verify the service is reachable from Singularr and run Test. Keep the existing connection when reconnecting so queued jobs retain their client identity.</li>
         <li>Use a category the client recognizes. Usenet needs one. Map completed downloads read-only in the workspace and review the separate placement service in Library folders.</li>
-        <li>For Connected, configure downloads in the manager. Its client credentials can stay there. A direct connection here is optional for queue visibility.</li></ol></details>
+        <li>For Radarr or Sonarr libraries, configure downloads in the manager. Its client credentials can stay there. A direct connection here is optional for queue visibility.</li></ol></details>
   </div>`;
 
   function sourceRows(data, n, l, search) {
@@ -80,7 +80,7 @@
 
   function decisions(data, report, samples, sources, l) {
     const n = report.native, library = report.library;
-    if (!n) return html`<p>Native route unavailable. Review the library and its Plex section.</p>`;
+    if (!n) return html`<p>Singularr route unavailable. Review the library and its Plex section.</p>`;
     const folders = link('Library folders', {tab:'folders', library:l.id});
     const next = sources ? link('Download clients', {tab:'integrations', role:'downloads', library:l.id}) :
       link('Indexers', {tab:'indexers', library:l.id});
@@ -134,14 +134,14 @@
         const state = !available ? 'Services unavailable' : !manager ? 'Manager missing' :
           manager.configured === false || manager.state === 'off' ? 'Manager disabled' :
             manager.state === 'down' ? 'Manager offline' : manager.state !== 'ok' ? 'Manager unverified' : '';
-        out.innerHTML = String(html`<p><b>Connected · ${manager ? service(l.manager, manager.name, {role:'catalog'}) : state}</b></p>
-          ${state ? html`<p>${manager ? state + '. ' : ''}Review ${link('Connected managers', {tab:'integrations', role:'catalog'})} and the library assignment. Avoid sending a second copy.</p>`
+        out.innerHTML = String(html`<p><b>${type === 'radarr' ? 'Radarr' : 'Sonarr'} · ${manager ? service(l.manager, manager.name, {role:'catalog'}) : state}</b></p>
+          ${state ? html`<p>${manager ? state + '. ' : ''}Review ${link('Radarr and Sonarr', {tab:'integrations', role:'catalog'})} and the library assignment. Avoid sending a second copy.</p>`
             : html`<p>The manager handles search, submission and import through its own indexers and external download client. Keep credentials there. Singularr does not submit a second copy.</p>`}`);
         return;
       }
       if (!l.ownerDefined || l.management !== 'native') {
         const configure = MQ.librarySetup.canGuide(l, inventory.data);
-        out.innerHTML = String(html`<p>No active Native definition. ${configure ? link('Set up Native', {tab:'libraries', native:l.id}) : link('Library details', {tab:'libraries', open:l.id})}</p>`);
+        out.innerHTML = String(html`<p>Singularr does not manage this library yet. ${configure ? link('Use Singularr', {tab:'libraries', native:l.id}) : link('Library details', {tab:'libraries', open:l.id})}</p>`);
         return;
       }
       if (!MQ.permits('acquire')) return message('Acquire access required to verify this route.');

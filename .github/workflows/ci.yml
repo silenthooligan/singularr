@@ -97,6 +97,8 @@ jobs:
           python -m playwright install --with-deps --only-shell chromium
           python tools/test_key_dialog.py
           python tools/test_management_paths.py
+          WIDTHS=1280,1920 python tools/test_manager_folders.py
+          WIDTHS=1280,1920 python tools/test_profile_comparison.py
           python tools/test_plex_connection.py
           python tools/test_rating_marks.py
           python tools/test_title_files.py
