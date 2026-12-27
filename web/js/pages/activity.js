@@ -507,6 +507,125 @@
   }
 
   /* ------------------------------------------------------------------ wanted */
+  function movieBacklog(host) {
+    let generation = 0, timer = null;
+    const labels = { unmonitored: 'Monitoring off', missing: 'Missing', unreleased: 'Release pending',
+      inPlex: 'Check Plex files', upgrade: 'Below target', available: 'Available' };
+    function row(r, library) {
+      const title = r.name || 'TMDB ' + r.tmdb;
+      const href = MQ.to('title', { id: 'movie-' + r.tmdb, library }, { at: 'library' });
+      const search = r.lastSearch;
+      const action = search && (search.notSent || (search.queued ? 'Grab queued' : search.action === 'hold' ? 'Held' : 'Decision only'));
+      return html`<tr>
+        <td>${r.name ? html`<a class="mq-link" href="${href}">${title}</a>` : title}
+          <small>${[r.year, 'TMDB ' + r.tmdb].filter(Boolean).join(' · ')}</small></td>
+        <td><b>${labels[r.state] || 'Review'}</b><small>${r.reason || (r.monitored ? 'Monitored' : 'Kept in library')}</small>
+          <small>${[r.digital && 'Digital ' + r.digital, r.physical && 'Disc ' + r.physical,
+            !r.digital && !r.physical && r.theatrical && 'Theaters ' + r.theatrical].filter(Boolean).join(' · ')}</small></td>
+        <td>${r.files.map(f => html`<div>${f.edition} · ${f.quality || 'Quality unknown'}
+          <small>${f.score} points · Target ${r.cutoff} ${f.protections.length ? ' · Protected by ' + f.protections.join(', ') : ''}</small></div>`)}
+          ${r.files.length ? '' : r.state === 'missing' ? 'No file listed' : 'No verified file score'}</td>
+        <td>${search ? html`${action} · ${search.reason || 'Review the search'}
+          <small>${search.edition || 'Any cut'} · ${fmt.datetime(search.at)}</small>` : 'No decision recorded'}</td>
+      </tr>`;
+    }
+    async function load() {
+      const seq = ++generation;
+      const query = new URLSearchParams();
+      const text = MQ.hash.get('q', '');
+      if (text) query.set('q', text);
+      const lib = MQ.hash.get('backlogLibrary');
+      if (lib) query.set('library', lib);
+      const page = MQ.hash.get('backlogPage');
+      if (page) query.set('page', page);
+      host.setAttribute('aria-busy', 'true');
+      try {
+        const result = await MQ.fetchJson('/acquire/backlog?' + query, { tries: 1 });
+        if (seq !== generation || host.hidden) return;
+        const current = result.libraries.find(l => l.id === result.library);
+        host.innerHTML = String(html`<div class="mq-toolbar"><h2>Native movies</h2>
+          ${current ? html`<select class="mq-input" aria-label="Native movie library">${result.libraries.map(l =>
+            html`<option value="${l.id}">${l.name} · ${l.id}</option>`)}</select>
+            ${current.profile ? html`<a class="mq-link" href="${MQ.to('rules', null, { tab: 'profiles', profile: current.profile })}">${current.profile}</a>` : 'No profile'}` : ''}
+          <button type="button" class="mq-btn mq-btn--sm" data-repeat>Refresh</button></div>
+          ${current ? html`<p>Open a title to review monitoring or search for a cut. A saved choice tracks the movie. Feed collection alone does not search the backlog.</p>
+            <details><summary>Check a movie list</summary>
+              <p>Paste up to 100 TMDB movie IDs. Exclusions apply to this preview only. Nothing is added or saved.</p>
+              <form class="mq-toolbar" data-preview-list>
+                <label>Movie IDs <input class="mq-input" required name="proposed" maxlength="1500" placeholder="603, 604"></label>
+                <label>Exclude IDs <input class="mq-input" name="exclude" maxlength="1500"></label>
+                <button type="submit" class="mq-btn">Check list</button>
+                <output role="status"></output>
+              </form>
+            </details>
+            ${result.collectionGap ? html`<p role="status">Feed gap since ${fmt.datetime(result.collectionGap)}. Check indexer limits and use live search for missing titles.</p>` : ''}
+            ${result.rows.length ? html`<table><thead><tr><th>Movie</th><th>Library status</th><th>File scores</th><th>Last automatic search</th></tr></thead>
+              <tbody>${result.rows.map(r => row(r, current.id))}</tbody></table>` : html`<p>${text ? 'No matching choices.' : 'No saved monitoring choices. Open a movie to add it to this library.'}</p>`}
+            <div class="mq-toolbar">
+              ${result.page > 1 ? html`<button class="mq-btn mq-btn--sm" data-bpage="${result.page - 1}">Previous</button>` : ''}
+              <span>Page ${result.page}</span>
+              ${result.more ? html`<button class="mq-btn mq-btn--sm" data-bpage="${result.page + 1}">Next</button>` : ''}
+            </div>` : html`<p>Choose a movie library in <a class="mq-link" href="${MQ.to('settings', null, { tab: 'libraries' })}">Settings → Libraries</a> to start monitoring.</p>`}`);
+        if (current) {
+          const form = $('[data-preview-list]', host);
+          form.onsubmit = async event => {
+            event.preventDefault();
+            const output = $('output', form);
+            const clean = field => form.elements.namedItem(field).value.trim().split(/[,\s]+/).filter(Boolean).join(',');
+            const list = clean('proposed');
+            const exclude = clean('exclude');
+            const valid = ids => ids.split(',').length <= 100 && ids.split(',').every(id =>
+              /^[1-9][0-9]{0,9}$/.test(id) && Number(id) <= 2147483647);
+            if (!valid(list) || (exclude && !valid(exclude))) {
+              output.textContent = 'Enter up to 100 numeric TMDB IDs in each field.';
+              return;
+            }
+            const submit = $('button', form);
+            submit.disabled = true;
+            output.textContent = 'Checking list…';
+            try {
+              const params = new URLSearchParams({ library: current.id, list });
+              if (exclude) params.set('exclude', exclude);
+              const check = await MQ.fetchJson('/acquire/backlog?' + params, { tries: 1 });
+              if (check.library !== current.id) throw Error();
+              output.innerHTML = String(html`<ul>${check.list.map(t => html`<li>${t.title || 'TMDB'} · ${t.tmdb} · ${t.outcome}</li>`)}</ul>`);
+            } catch {
+              output.textContent = 'Cannot check this list. Check the library and enter up to 100 numeric IDs.';
+            } finally { submit.disabled = false; }
+          };
+          const picker = $('select', host);
+          picker.value = current.id;
+          picker.onchange = () => MQ.hash.set({ backlogLibrary: picker.value, backlogPage: null });
+        }
+      } catch {
+        if (seq === generation) host.innerHTML = String(html`<p>Movie backlog unavailable. Check the library and retry.</p><button type="button" class="mq-btn" data-repeat>Retry</button>`);
+      } finally {
+        if (seq === generation) host.removeAttribute('aria-busy');
+      }
+    }
+    host.onclick = event => {
+      const btn = event.target.closest('button');
+      if (!btn) return;
+      if (btn.dataset.bpage) MQ.hash.set({ backlogPage: btn.dataset.bpage });
+      if ('repeat' in btn.dataset) {
+        if (!$('select', host) && MQ.hash.get('backlogLibrary')) MQ.hash.set({ backlogPage: null, backlogLibrary: null });
+        else load();
+      }
+    };
+    let key;
+    return visible => {
+      host.hidden = !visible;
+      const next = visible && JSON.stringify(['q', 'backlogLibrary', 'backlogPage'].map(k => MQ.hash.get(k)));
+      if (key === next) return;
+      key = next;
+      clearTimeout(timer);
+      generation++;
+      if (!visible) return;
+      host.textContent = 'Reading Native movies…';
+      timer = setTimeout(load, 160);
+    };
+  }
+
   function wantedColumns(kind) {
     return [
       { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, value: r => r.title.title, width: '30%', render: r => MQ.titleCell(r.title, r.monitored === false ? 'Unmonitored' : '') },
@@ -561,10 +680,14 @@
           <div class="mq-head-actions"><button class="mq-btn mq-btn--ghost" data-jump-requests hidden>Viewer requests</button>${MQ.act('Search missing', { icon: 'search', needs: 'manager' })}${MQ.act('Pause all', { icon: 'pause', ghost: true, needs: 'downloads' })}</div></header>
         <div class="mq-kindbar" id="kind"></div>
         <div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title, release, indexer" aria-label="Filter"></div></div>
+        <section data-movie-backlog aria-label="Native movie backlog" hidden></section>
         <div id="view"></div>
         <section class="ep-activity" data-viewer-requests aria-label="Viewer requests" hidden></section>
         <section class="ep-activity" data-episode-activity hidden></section></div>`);
       const view = $('#view', root);
+      const nativeDesktop = live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches;
+      const hasManagers = MQ.workspace?.integrations?.some(i => ['radarr','sonarr'].includes(i.type) && i.configured !== false);
+      const showMovies = movieBacklog($('[data-movie-backlog]', root));
       const receipts = $('[data-viewer-requests]', root);
       const jump = $('[data-jump-requests]', root);
       jump.onclick = () => {
@@ -819,7 +942,7 @@
       const countTabs = () => {
         if (!tabsCtl) return;
         if (SETS.queue.state === 'ready') tabsCtl.setCount('queue', data.queue.filter(q => !done(q)).length, data.queue.some(q => q.attention) ? 'bad' : '');
-        if (SETS.wanted.state === 'ready') tabsCtl.setCount('wanted', data.wanted.filter(w => !notOut(w)).length);
+        if (SETS.wanted.state === 'ready' && !nativeDesktop) tabsCtl.setCount('wanted', data.wanted.filter(w => !notOut(w)).length);
       };
       currentDownload = q => data.queue.find(row => row.id === q.id && downloadKey(row) === downloadKey(q));
       function repaintQueue() {
@@ -878,7 +1001,7 @@
       }
 
       const q = $('#q', root);
-      q.oninput = () => MQ.hash.set({ q: q.value.trim() || null });
+      q.oninput = () => MQ.hash.set({ q: q.value.trim() || null, backlogPage: null });
       function syncSearch() {
         const words = MQ.hash.get('q', '');
         if (words !== q.value.trim()) q.value = words;
@@ -901,9 +1024,18 @@
         syncSearch();
         showEpisodes(tab, kind);
         showReceipts();
+        const backlog = nativeDesktop && tab === 'wanted' && kind !== 'show';
+        showMovies(backlog);
+        view.hidden = backlog && !hasManagers;
+        q.parentElement.hidden = tab === 'storage';
+        $('#kind', root).hidden = tab === 'storage';
+        if (view.hidden) {
+          draw.tables = null; draw.kind = kind;
+          draw.pick = () => { syncSearch(); showMovies(true); };
+          kinds(kind);
+          return;
+        }
         const storage = tab === 'storage';
-        $('#q', root).parentElement.hidden = storage;
-        $('#kind', root).hidden = storage;
         if (storage) {
           draw.tables = null; draw.pick = null; draw.kind = kind;
           view.onclick = null;
@@ -913,11 +1045,15 @@
         /* A part not read yet is asked for now; while it is on its way, or when it failed, the tab says so. */
         if (set.part && set.state !== 'ready') {
           draw.tables = null; draw.pick = null; draw.kind = kind;
+          if (nativeDesktop && tab === 'wanted') {
+            kinds(kind);
+            draw.pick = () => { syncSearch(); showMovies(backlog); };
+          }
           if (set.state === 'idle') { loadPart(set); return; }
           if (tab === 'queue' && live && MQ.caller?.kind === 'owner') {
             kinds(kind);
             draw.pick = pickRequests;
-          } else $('#kind', root).replaceChildren();
+          } else if (!draw.pick) $('#kind', root).replaceChildren();
           view.innerHTML = String(set.state === 'error' ? MQ.failed(set.error, WHAT[set.part]) : html`<div class="mq-loading" role="status">Loading</div>`);
           view.onclick = e => { if (e.target.closest('[data-retry]:not([data-signin])')) loadPart(set); };
           return;
@@ -947,7 +1083,7 @@
           const base = set.rows.filter(r => !words.length || words.every(w => set.search(r).toLowerCase().includes(w)));
           const by = k => base.filter(r => r.kind === k);
           /* The kind switch and the chips, with counts for the current search. */
-          kinds(kind, k => (k === 'all' ? base : by(k)).filter(chip[2]).length);
+          kinds(kind, nativeDesktop && tab === 'wanted' ? undefined : k => (k === 'all' ? base : by(k)).filter(chip[2]).length);
           const inKind = kind === 'all' ? base : by(kind);
           /* A set that knows the server's totals shows them, as long as nothing narrows the view to what is loaded. */
           const whole = set.counts && !words.length && kind === 'all';
@@ -974,7 +1110,7 @@
           const ws = e.target.closest('[data-wsearch]'); if (ws) { const w = data.wanted.find(x => x.id === ws.dataset.wsearch); if (w) searchWanted([w]); return; }
           const m = e.target.closest('[data-queue-actions]'); if (m) { const tr = m.closest('tr'); const k = m.closest('[data-table]').dataset.kind; rowMenu(m, tables[k].visible()[tr.dataset.i]); }
         };
-        draw.pick = pick;
+        draw.pick = () => { showMovies(backlog); pick(); };
         draw.kind = kind;
         draw.tables = tab === 'queue' ? tables : null;
         pick();

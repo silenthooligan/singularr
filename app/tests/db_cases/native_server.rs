@@ -282,6 +282,46 @@ fn films(fx: &Fx, items: Vec<Value>) {
     );
 }
 
+/// An operator has manually restored the original on the disposable volume.
+/// Verify through the Plex adapter with a deliberately wrong item beside it.
+pub(super) async fn restored_movie(fx: &Fx, original: &std::path::Path) {
+    use singularr::core::config::{MediaServerConfig, MediaServerKind};
+    use singularr::engines::plex::{PlacedFile, Shown, connect};
+    let plex = connect(
+        &MediaServerConfig {
+            id: "plex".into(),
+            kind: MediaServerKind::Plex,
+            url: Some(PLEX.into()),
+            secret: Some("fixture".into()),
+            web_url: None,
+        },
+        super::outbound(fx.recorded.clone()),
+    )
+    .unwrap();
+    let size = original.metadata().unwrap().len() as i64;
+    let name = original.file_name().unwrap().to_str().unwrap();
+    let path = original.to_str().unwrap();
+    films(
+        fx,
+        vec![
+            movie("501", 1111, None, path, size),
+            movie("502", 4242, None, path, size),
+        ],
+    );
+    let shown = plex
+        .movie_shown("1", 4242, PlacedFile { name, size })
+        .await
+        .unwrap();
+    assert_eq!(
+        shown,
+        Shown::Held {
+            item: "502".to_owned(),
+            part: "601".to_owned(),
+            edition: None
+        }
+    );
+}
+
 /// What Plex was sent: method and address of every call to it.
 fn sent_to_plex(fx: &Fx) -> Vec<String> {
     fx.recorded

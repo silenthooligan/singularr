@@ -2310,6 +2310,28 @@ async fn replacement_is_owner_confirmed_and_the_worker_keeps_the_exact_original(
         settle(&restarted).await;
         assert_eq!(act_state(&fx, id).await, ("confirmed".into(), 1));
         assert_eq!(entries(root), before);
+        if !show {
+            // Operator rehearsal only. Preserve both files and never overwrite
+            // an occupied destination. The worker exposes no restore command.
+            let recovery = backup.parent().unwrap();
+            let parked = recovery.join("replacement");
+            std::fs::hard_link(&intent.destination, &parked).unwrap();
+            assert_eq!(
+                std::fs::hard_link(&backup, &intent.destination)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            std::fs::remove_file(&intent.destination).unwrap();
+            std::fs::hard_link(&backup, &original).unwrap();
+            assert_eq!(std::fs::read(&original).unwrap(), old);
+            assert_eq!(
+                std::fs::read(&parked).unwrap(),
+                std::fs::read(&intent.staged).unwrap()
+            );
+            super::native_server::restored_movie(&fx, &original).await;
+            assert_eq!(entries(&fx.downloads), downloads);
+        }
         fx.db.drop_db().await;
     }
 }

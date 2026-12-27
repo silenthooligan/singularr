@@ -232,6 +232,20 @@ async fn a_movie_plex_holds_reads_by_the_file_plex_lists() {
         [(Some("available"), None), (Some("upgrade"), None)],
         "the x265 file meets the cutoff of 100, the x264 file does not: {film} {second}"
     );
+    let backlog = get_ok(&fx.app, "/api/v1/acquire/backlog?library=films").await;
+    let entry = |id: i64| {
+        backlog["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["tmdb"] == id)
+            .unwrap()
+    };
+    assert_eq!(entry(603)["state"], "available");
+    assert_eq!(entry(605)["state"], "upgrade");
+    assert_eq!(entry(606)["state"], "inPlex");
+    assert!(entry(603)["files"][0]["score"].as_i64().unwrap() >= 100);
+    assert!(entry(605)["files"][0]["score"].as_i64().unwrap() < 100);
     let unread = view(&fx.app, "movie-606", "").await;
     assert_eq!(
         state_of(first(&unread)),

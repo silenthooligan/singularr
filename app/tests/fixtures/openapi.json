@@ -484,6 +484,99 @@
         }
       }
     },
+    "/api/v1/acquire/backlog": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "description": "**Grant:** only the owner may review the Native backlog.",
+        "operationId": "backlog",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "list",
+            "in": "query",
+            "description": "Up to 100 TMDB movie ids for a single read-only list comparison.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "exclude",
+            "in": "query",
+            "description": "Temporary exclusions. Never saves a do-not-add rule.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NativeBacklog"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/acquire/decisions/{id}/replay": {
       "post": {
         "tags": [
@@ -21544,6 +21637,160 @@
           }
         }
       },
+      "BacklogLibrary": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "revision"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "BacklogMovieFile": {
+        "type": "object",
+        "required": [
+          "edition",
+          "score",
+          "protections"
+        ],
+        "properties": {
+          "edition": {
+            "type": "string"
+          },
+          "protections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "quality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "score": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "BacklogTitle": {
+        "type": "object",
+        "required": [
+          "tmdb",
+          "monitored",
+          "changed",
+          "files"
+        ],
+        "properties": {
+          "changed": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "cutoff": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "digital": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BacklogMovieFile"
+            }
+          },
+          "lastSearch": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PriorSearch"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "metadataAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "monitored": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "physical": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Wanted"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "theatrical": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "BackupHistory": {
         "type": "object",
         "description": "Recent host-local results for the owner. Never expose the stored manifest,\nfolder, digest or diagnostic text through this view.",
@@ -34681,6 +34928,28 @@
           }
         }
       },
+      "MovieListCheck": {
+        "type": "object",
+        "required": [
+          "tmdb",
+          "outcome"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "MovieRecycleBin": {
         "type": "string",
         "enum": [
@@ -35211,6 +35480,62 @@
           "title": {
             "type": "string",
             "description": "`movie-603` or `show-1396`."
+          }
+        }
+      },
+      "NativeBacklog": {
+        "type": "object",
+        "required": [
+          "libraries",
+          "page",
+          "pageSize",
+          "more",
+          "rows",
+          "list"
+        ],
+        "properties": {
+          "collectionGap": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "libraries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BacklogLibrary"
+            }
+          },
+          "library": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "list": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MovieListCheck"
+            }
+          },
+          "more": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "pageSize": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BacklogTitle"
+            }
           }
         }
       },
@@ -40118,6 +40443,46 @@
           }
         },
         "additionalProperties": false
+      },
+      "PriorSearch": {
+        "type": "object",
+        "required": [
+          "at",
+          "queued"
+        ],
+        "properties": {
+          "action": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notSent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "queued": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
       },
       "Probed": {
         "type": "object",

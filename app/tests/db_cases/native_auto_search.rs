@@ -714,6 +714,91 @@ async fn a_movie_s_automatic_search_takes_the_choice_and_sends_it() {
 }
 
 #[tokio::test]
+async fn a_movie_s_automatic_direct_search_recovers_a_late_release_after_a_gap() {
+    let Some(fx) = setup("backlog_late").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let (_, empty) = press(&fx, "movie-603", json!({"library":"films","revision":1})).await;
+    assert_eq!(only(&empty)["candidates"], 0, "{empty}");
+    assert!(only(&empty)["grab"].is_null());
+    assert_eq!(adds(&fx.recorded), 0);
+    sqlx::query(
+        "INSERT INTO native_monitoring(library_id,kind,tmdb_id,monitored,set_by)
+        VALUES ('films','movie',603,true,'owner')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    inbox::configure(
+        pool,
+        &fx.feed,
+        inbox::CollectorSettings {
+            mode: "recent".into(),
+            account: "movies".into(),
+            daily_limit: 120,
+            hourly_limit: None,
+            manual_reserve: 5,
+            interval_minutes: 30,
+            revision: 0,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE release_collectors SET gap_at=now()-interval '2 hours' WHERE source_id::text=$1",
+    )
+    .bind(&fx.feed)
+    .execute(pool)
+    .await
+    .unwrap();
+    let report = get_ok(&fx.app, "/api/v1/acquire/backlog?library=films").await;
+    assert!(report["collectionGap"].is_string(), "{report}");
+    assert_eq!(report["rows"][0]["lastSearch"]["queued"], false, "{report}");
+    direct_offers(
+        &fx,
+        vec![
+            offer(
+                "late",
+                "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+                Some(603),
+                None,
+            ),
+            offer(
+                "worse",
+                "Fixture.Film.1999.720p.HDTV.x264-GRP",
+                Some(603),
+                None,
+            ),
+        ],
+    );
+    let running = acts_runtime(&fx.st);
+    let (_, recovery) = press(
+        &fx,
+        "movie-603",
+        json!({"library":"films","revision":1,"source":"direct"}),
+    )
+    .await;
+    running.stop().await;
+    let one = only(&recovery);
+    assert_eq!(one["release"]["key"], "late", "{recovery}");
+    assert!(one["release"]["score"].is_number(), "{recovery}");
+    assert_eq!(one["decision"]["action"], "take");
+    let journal = decided(pool).await;
+    assert_eq!(journal.len(), 2);
+    assert!(journal.iter().any(|(_, e)| e["source"] == "direct"
+        && e["act"] == one["grab"]["act"]
+        && e["explanation"] == one["decision"]["explanation"]));
+    let report = get_ok(&fx.app, "/api/v1/acquire/backlog?library=films").await;
+    let stored = &report["rows"][0]["lastSearch"];
+    assert_eq!(stored["action"], one["decision"]["action"], "{report}");
+    assert_eq!(stored["reason"], one["decision"]["reason"]["label"]);
+    assert_eq!(stored["queued"], true);
+    assert_eq!(adds(&fx.recorded), 1);
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
 async fn a_busy_history_store_cannot_block_a_grab_or_its_journal() {
     let Some(fx) = setup("native_busy_history").await else {
         return;

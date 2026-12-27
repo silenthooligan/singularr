@@ -203,9 +203,10 @@
   /* ------------------------------------------------------------- monitoring */
   /* Native monitoring (`/titles/{id}/monitoring`): each Native library's choice for the movie, the whole show, a
      season or an episode, and the state each reads. For a title no manager holds, where a Native library of its
-     kind is; a Connected title keeps its manager's monitoring. A change sends nothing. */
+     kind is; a Connected title keeps its manager's monitoring unless a Native library was selected. A change sends nothing. */
   const monitorLibraries = () => (MQ.workspace?.libraries || []).filter(l => l.kind === kind && Number.isSafeInteger(l.nativeSearchRevision));
-  const monitors = t => !t.library?.manager && monitorLibraries().length > 0;
+  const selectedNative = () => !!chosen && monitorLibraries().some(l => l.id === chosen);
+  const monitors = t => selectedNative() || (!t.library?.manager && monitorLibraries().length > 0);
   /* The manager's own search controls, for a title a manager may hold: none where the Native libraries decide. */
   const managerControls = t => !!t.library && !plexOnly(t) && !monitors(t);
   /* view: the route's answer. library: the one the season and episode switches change. episodes: by library, each
@@ -267,7 +268,7 @@
     if (block) block.innerHTML = String(monitorBlock());
     const flags = $('.mq-hero-flags', root);
     const flag = $('[data-unmonitored]', flags);
-    if (flags && mon.view?.titleId != null) {
+    if (flags && !selectedNative() && mon.view?.titleId != null) {
       const unknownSeasons = show && (mon.view.libraries || []).some(l => l.reason === NO_RECORD);
       if (monitorAny()) flag?.remove();
       else if (!flag && !unknownSeasons) flags.insertAdjacentHTML('beforeend', String(html`<span class="mq-badge mq-badge--line" data-unmonitored>Unmonitored</span>`));
@@ -279,6 +280,10 @@
     if (!monitors(t)) return;
     mon.root = root;
     try { mon.view = await MQ.data(`monitoring/${id}.json`); mon.failed = !Array.isArray(mon.view?.libraries); } catch { mon.view = null; mon.failed = true; }
+    if (selectedNative() && !mon.failed) {
+      mon.view.libraries = mon.view.libraries.filter(l => l.id === chosen);
+      if (!mon.view.libraries.length) mon.failed = true;
+    }
     const libraries = mon.view?.libraries || [];
     if (!mon.library && libraries.some(l => l.id === chosen)) mon.library = chosen;
     if (!libraries.some(l => l.id === mon.library)) mon.library = (libraries.find(l => l.monitored) || libraries[0])?.id || null;
@@ -473,7 +478,8 @@
       uhd ? html`<span class="mq-badge mq-badge--plain">4K</span>` : '',
       files.some(f => f.hdr) ? html`<span class="mq-badge mq-badge--plain">${files.some(f => String(f.hdr).includes('DV')) ? 'Dolby Vision' : 'HDR'}</span>` : '',
       editions > 1 ? html`<span class="mq-badge mq-badge--plain">${editions} editions</span>` : '',
-      lib && lib.monitored === false ? html`<span class="mq-badge mq-badge--line" data-unmonitored>Unmonitored</span>` : '',
+      selectedNative() && lib?.manager ? html`<span class="mq-badge mq-badge--line" data-connected-monitor>Connected · ${lib.monitored == null ? 'Monitoring unknown' : lib.monitored ? 'Monitored' : 'Unmonitored'}</span>` :
+      !selectedNative() && lib && lib.monitored === false ? html`<span class="mq-badge mq-badge--line" data-unmonitored>Unmonitored</span>` : '',
     ];
     const play = lib?.plex?.url
       ? html`<a class="mq-btn mq-btn--primary" href="${lib.plex.url}" target="_blank" rel="noopener noreferrer">${icon('play')}Play on Plex</a>`

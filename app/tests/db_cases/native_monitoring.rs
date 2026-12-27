@@ -1680,3 +1680,145 @@ async fn a_title_from_tmdb_is_cleaned_and_cut_where_it_is_kept() {
     }
     fx.t.drop_db().await;
 }
+
+#[tokio::test]
+async fn movie_backlog_keeps_libraries_separate_through_arrival_gaps_and_restart() {
+    let Some(fx) = setup("movie_backlog").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let backlog = "/api/v1/acquire/backlog?library=films";
+    sqlx::query(
+        "INSERT INTO defined_libraries(id,creation_key,definition) VALUES ('second','second',$1)",
+    )
+    .bind(native("movie", "Second", "movies-uhd", None))
+    .execute(pool)
+    .await
+    .unwrap();
+    for (library, id, on) in [
+        ("films", 603, true),
+        ("films", 604, true),
+        ("films", 607, true),
+        ("films", 608, true),
+        ("second", 603, false),
+        ("second", 604, true),
+    ] {
+        put_ok(
+            &fx,
+            &format!("movie-{id}"),
+            json!({"library":library,"changes":[{"monitored":on}]}),
+        )
+        .await;
+    }
+    // Same display name, separate provider identities. An off choice never
+    // drops the movie and never stands for a permanent list exclusion.
+    sqlx::query("UPDATE titles SET title='Twins' WHERE tmdb_id IN (603,604)")
+        .execute(pool)
+        .await
+        .unwrap();
+    let (key, _) = granted(&fx.st, "Every grant", vec![Grant::whole(Area::All)]).await;
+    assert_eq!(
+        call(
+            &fx.app,
+            "GET",
+            backlog,
+            &[("authorization", key.as_str())],
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &fx.app,
+            "GET",
+            "/api/v1/acquire/backlog?library=series",
+            &OWNER,
+            None
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let sent = fx.recorded.calls_sent().len();
+    let report = get_ok(&fx.app, backlog).await;
+    let find = |v: &Value, id: i64| {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["tmdb"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find(&report, 603)["state"], "missing", "{report}");
+    assert_eq!(find(&report, 604)["state"], "unreleased");
+    assert_eq!(find(&report, 607)["state"], "unreleased");
+    assert_eq!(find(&report, 608)["state"], "missing");
+    let twins = get_ok(&fx.app, &format!("{backlog}&q=twins")).await;
+    assert_eq!(twins["rows"].as_array().unwrap().len(), 2);
+    let second = "/api/v1/acquire/backlog?library=second";
+    assert_eq!(
+        find(&get_ok(&fx.app, second).await, 603)["state"],
+        "unmonitored"
+    );
+    let mut extended = item("after", "movie", "s1", 603, None);
+    extended.edition = Some("Extended".into());
+    let mut theatrical = extended.clone();
+    theatrical.edition = None;
+    theatrical.rating_key = "before".into();
+    pass(pool, &[extended, theatrical]).await;
+    let arrived = get_ok(&fx.app, backlog).await;
+    let preview = get_ok(
+        &fx.app,
+        &format!("{backlog}&list=603,604,603,605,606&exclude=605"),
+    )
+    .await;
+    let checks = preview["list"].as_array().unwrap();
+    assert_eq!(checks.len(), 4);
+    assert_eq!(checks[0]["outcome"], "Listed in Plex");
+    assert_eq!(checks[1]["outcome"], "Already monitored");
+    assert_eq!(checks[2]["outcome"], "Excluded from this preview");
+    assert_eq!(checks[3]["outcome"], "Review before adding");
+    let other = get_ok(&fx.app, &format!("{second}&list=603")).await;
+    assert_eq!(other["list"][0]["outcome"], "Monitoring off");
+    assert_eq!(get_ok(&fx.app, backlog).await["rows"], arrived["rows"]);
+    assert_eq!(find(&arrived, 603)["state"], "inPlex");
+    assert!(find(&arrived, 603)["lastSearch"].is_null());
+    pass(pool, &[]).await;
+    let restart = routes::router(fx.st.clone());
+    assert_eq!(
+        find(&get_ok(&restart, backlog).await, 603)["state"],
+        "missing"
+    );
+    assert_eq!(
+        find(&get_ok(&restart, second).await, 603)["state"],
+        "unmonitored"
+    );
+    sqlx::query("UPDATE metadata_cache SET fetched_at=now()-interval '30 days'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let stale = get_ok(&restart, backlog).await;
+    assert!(find(&stale, 603)["state"].is_null());
+    let unsafe_label = "https://fixture.invalid/?token=PRIVATE";
+    sqlx::query("UPDATE titles SET title=$1 WHERE tmdb_id=603")
+        .bind(unsafe_label)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO events(kind,subject_type,subject_id,actor,body) VALUES ('search_decided','title','603','owner',$1)")
+        .bind(json!({"kind":"movie","tmdb_id":603,"library":"films","edition":unsafe_label,
+            "reason":{"label":unsafe_label},"action":unsafe_label,"not_sent":unsafe_label}))
+        .execute(pool).await.unwrap();
+    let guarded = get_ok(&restart, &format!("{backlog}&list=603")).await;
+    assert!(!guarded.to_string().contains("PRIVATE"));
+    assert_eq!(
+        find(&guarded, 603)["lastSearch"]["reason"],
+        "Label withheld"
+    );
+    assert_eq!(guarded["list"][0]["title"], "Label withheld");
+    assert_eq!(fx.recorded.calls_sent().len(), sent);
+    fx.t.drop_db().await;
+}

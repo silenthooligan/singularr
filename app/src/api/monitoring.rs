@@ -7,6 +7,7 @@
 //! Remove from library (`DELETE`, the same grant) takes one library's choices for the title, and
 //! the title leaves the catalog only when nothing else holds it. No file is ever touched.
 
+mod backlog;
 use super::config::conflict_of;
 use super::native_search::title_tags;
 use super::routes::{ApiJson, ApiPath, ApiQuery};
@@ -28,6 +29,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
+use backlog::NativeBacklog;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -895,18 +897,21 @@ async fn monitoring_delete(
 
 /// The monitoring routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
-    Router::new().route(
-        "/titles/{id}/monitoring",
-        get(monitoring_get)
-            .put(monitoring_put)
-            .delete(monitoring_delete),
-    )
+    Router::new()
+        .route("/acquire/backlog", get(backlog::backlog))
+        .route(
+            "/titles/{id}/monitoring",
+            get(monitoring_get)
+                .put(monitoring_put)
+                .delete(monitoring_delete),
+        )
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(monitoring_get, monitoring_put, monitoring_delete),
+    paths(backlog::backlog, monitoring_get, monitoring_put, monitoring_delete),
     components(schemas(
+        NativeBacklog,
         TitleMonitoring,
         LibraryMonitoring,
         SeasonMonitoring,
