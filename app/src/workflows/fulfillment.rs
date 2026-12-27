@@ -285,14 +285,24 @@ pub(crate) async fn known(s: &impl Runtime, intent: &RequestIntent) -> AppResult
     let record = records.title(kind, intent.tmdb_id).await?;
     let seasons: Vec<i32> = listed_seasons(&record).into_iter().collect();
     let (scope, episode) = native::scope_of(intent);
+    let mut episode_id = None;
     let episodes = match (kind, episode, scope.as_slice()) {
-        (TitleKind::Show, Some(_), [season]) if seasons.contains(season) => {
-            let listed = records.season(intent.tmdb_id, *season).await?;
+        (TitleKind::Show, Some(number), [season]) if seasons.contains(season) => {
+            let listed = records
+                .checked_season(intent.tmdb_id, *season)
+                .await?
+                .record;
+            episode_id = listed
+                .episodes
+                .iter()
+                .find(|e| e.number == number)
+                .and_then(|r| r.tmdb_episode_id);
             Some((*season, listed.episodes.iter().map(|e| e.number).collect()))
         }
         _ => None,
     };
     Ok(native::Record {
+        episode_id,
         title: kept_title(&record.title, intent.tmdb_id),
         year: record.year,
         tvdb: record.tvdb,

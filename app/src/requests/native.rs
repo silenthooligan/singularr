@@ -376,6 +376,7 @@ pub fn scope_of(intent: &RequestIntent) -> (Vec<i32>, Option<i32>) {
 /// it lists (a show's), and, for an episode request, the episodes it lists of that season.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Record {
+    pub episode_id: Option<i64>,
     pub title: String,
     pub year: Option<i32>,
     pub tvdb: Option<i64>,
@@ -520,6 +521,18 @@ pub(crate) async fn approve_edition_in(
     if let Some(refusal) = unlisted(&intent, record) {
         return Ok(Decision::Refused(refusal));
     }
+    if intent.episode_number.is_some() {
+        let saved: Option<i64> =
+            sqlx::query_scalar("SELECT episode_tmdb_id FROM request_intents WHERE id=$1")
+                .bind(intent.id)
+                .fetch_one(tx.conn())
+                .await?;
+        if saved.is_none() || saved != record.episode_id {
+            return Ok(Decision::Refused(Refusal::NotListed(
+                "Review the episode identity before approving.".into(),
+            )));
+        }
+    }
     // Archive also takes inventory before the library row.
     catalog::lock_inventory(tx.conn()).await?;
     let Some(library) = library_of(tx.conn(), &intent.kind).await? else {
@@ -605,6 +618,7 @@ pub(crate) async fn approve_edition_in(
             tmdb: intent.tmdb_id,
             season,
             episode,
+            episode_tmdb_id: record.episode_id,
             monitored: true,
         };
         let Some(made) = catalog::set_monitoring(tx.conn(), &choice, actor).await? else {

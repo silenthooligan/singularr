@@ -200,6 +200,35 @@ fn upstream(e: MetadataError) -> AppError {
     }
 }
 
+pub(crate) struct CheckedSeason {
+    pub record: SeasonRecord,
+    pub key: String,
+    pub at: DateTime<Utc>,
+}
+
+pub(crate) fn fresh_record(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    at <= now && now - at < Duration::days(RECORD_TTL)
+}
+
+pub(crate) fn valid_episode_rows(raw: &Value, show: i64, record: &SeasonRecord) -> bool {
+    let parent = |r: &Value| r.get("show_id").is_none_or(|id| id.as_i64() == Some(show));
+    let mut numbers = HashSet::new();
+    let mut ids = HashSet::new();
+    parent(raw)
+        && raw["episodes"].as_array().is_some_and(|rows| {
+            rows.len() == record.episodes.len()
+                && rows.iter().zip(&record.episodes).all(|(row, e)| {
+                    parent(row)
+                        && row
+                            .get("season_number")
+                            .is_none_or(|n| n.as_i64() == Some(i64::from(record.number)))
+                        && e.number > 0
+                        && numbers.insert(e.number)
+                        && e.tmdb_episode_id.is_none_or(|id| ids.insert(id))
+                })
+        })
+}
+
 impl Records<'_> {
     /// One TMDB answer through the cache. `Ok(None)`: TMDB has no such record.
     pub async fn cached(&self, path: &str, ttl_days: i64) -> AppResult<Option<Value>> {
@@ -303,6 +332,31 @@ impl Records<'_> {
             AppError::Upstream(format!(
                 "TMDB did not confirm season {number} of show {tmdb}."
             ))
+        })
+    }
+
+    /// Presentation may fall back to stale data. Operations must see the
+    /// exact fresh provider response in storage before using its ordinals.
+    pub(crate) async fn checked_season(&self, tmdb: i64, n: i32) -> AppResult<CheckedSeason> {
+        let path = season_path(tmdb, n);
+        let key = localized(&path, &self.language);
+        let raw = self
+            .need(&path, RECORD_TTL, &format!("season {n} of show {tmdb}"))
+            .await?;
+        let error =
+            || AppError::Upstream("Refresh the season and verify its episode order.".into());
+        let cached = store::get(self.pool, &key).await?.ok_or_else(error)?;
+        if cached.body.as_ref() != Some(&raw) || !fresh_record(cached.fetched_at, Utc::now()) {
+            return Err(error());
+        }
+        let record = season_record(tmdb, n, &raw).ok_or_else(error)?;
+        if !valid_episode_rows(&raw, tmdb, &record) {
+            return Err(error());
+        }
+        Ok(CheckedSeason {
+            record,
+            key,
+            at: cached.fetched_at,
         })
     }
 

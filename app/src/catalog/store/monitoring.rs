@@ -24,6 +24,7 @@ pub struct MonitoringRow {
     pub library_id: String,
     pub season: Option<i32>,
     pub episode: Option<i32>,
+    pub episode_tmdb_id: Option<i64>,
     pub monitored: bool,
     pub set_by: String,
     pub set_at: DateTime<Utc>,
@@ -37,7 +38,7 @@ pub async fn monitoring_rows(
     tmdb: i64,
 ) -> Result<Vec<MonitoringRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT library_id, season, episode, monitored, set_by, set_at FROM native_monitoring
+        "SELECT library_id, season, episode, episode_tmdb_id, monitored, set_by, set_at FROM native_monitoring
          WHERE kind = $1 AND tmdb_id = $2
          ORDER BY library_id, season NULLS FIRST, episode NULLS FIRST",
     )
@@ -45,6 +46,19 @@ pub async fn monitoring_rows(
     .bind(tmdb)
     .fetch_all(pool)
     .await
+}
+
+/// Include explicit overrides in other seasons. Identifiers can move across
+/// season boundaries and must never silently move an override with them.
+pub async fn show_choices(
+    conn: &mut PgConnection,
+    library: &str,
+    tmdb: i64,
+) -> Result<Vec<MonitoringRow>, sqlx::Error> {
+    sqlx::query_as("SELECT library_id, season, episode, episode_tmdb_id, monitored, set_by, set_at FROM native_monitoring
+        WHERE library_id=$1 AND kind='show' AND tmdb_id=$2
+        ORDER BY season NULLS FIRST, episode NULLS FIRST")
+        .bind(library).bind(tmdb).fetch_all(conn).await
 }
 
 /// A choice to make: the library, the title and the scope.
@@ -55,6 +69,7 @@ pub struct Choice<'a> {
     pub tmdb: i64,
     pub season: Option<i32>,
     pub episode: Option<i32>,
+    pub episode_tmdb_id: Option<i64>,
     pub monitored: bool,
 }
 
@@ -82,8 +97,8 @@ pub async fn set_monitoring(
     c: &Choice<'_>,
     actor: &str,
 ) -> Result<Option<ChoiceMade>, sqlx::Error> {
-    let before: Option<bool> = sqlx::query_scalar(
-        "SELECT monitored FROM native_monitoring
+    let previous: Option<(bool, Option<i64>)> = sqlx::query_as(
+        "SELECT monitored, episode_tmdb_id FROM native_monitoring
          WHERE library_id = $1 AND kind = $2 AND tmdb_id = $3
            AND season IS NOT DISTINCT FROM $4 AND episode IS NOT DISTINCT FROM $5 FOR UPDATE",
     )
@@ -110,7 +125,8 @@ pub async fn set_monitoring(
     .bind(c.episode)
     .fetch_all(&mut *conn)
     .await?;
-    if before == Some(c.monitored) && replaced.is_empty() {
+    let before = previous.map(|x| x.0);
+    if previous == Some((c.monitored, c.episode_tmdb_id)) && replaced.is_empty() {
         return Ok(None);
     }
     if !replaced.is_empty() {
@@ -129,10 +145,10 @@ pub async fn set_monitoring(
         .await?;
     }
     sqlx::query(
-        "INSERT INTO native_monitoring (library_id, kind, tmdb_id, season, episode, monitored, set_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        "INSERT INTO native_monitoring (library_id, kind, tmdb_id, season, episode, monitored, set_by, episode_tmdb_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT ON CONSTRAINT native_monitoring_scope
-         DO UPDATE SET monitored = EXCLUDED.monitored, set_by = EXCLUDED.set_by, set_at = now()",
+         DO UPDATE SET episode_tmdb_id = EXCLUDED.episode_tmdb_id, monitored = EXCLUDED.monitored, set_by = EXCLUDED.set_by, set_at = now()",
     )
     .bind(c.library)
     .bind(c.kind)
@@ -141,6 +157,7 @@ pub async fn set_monitoring(
     .bind(c.episode)
     .bind(c.monitored)
     .bind(actor)
+    .bind(c.episode_tmdb_id)
     .execute(&mut *conn)
     .await?;
     Ok(Some(ChoiceMade { before, replaced }))

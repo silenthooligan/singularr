@@ -626,6 +626,90 @@
     };
   }
 
+  function seriesBacklog(host) {
+    const keys = { q: 'q', library: 'seriesLibrary', page: 'seriesPage', show: 'seriesChoice', season: 'seriesSeason' };
+    const states = { unmonitored: 'Monitoring off', missing: 'Missing', unaired: 'Upcoming',
+      unverified: 'Check Plex files', available: 'Available', upgrade: 'Below target' };
+    const seasonLabel = n => n === 0 ? 'Specials' : 'Season ' + n;
+    let timer, generation = 0, current;
+    const reset = { seriesPage: null, seriesChoice: null, seriesSeason: null };
+    async function load(params, seq) {
+      try {
+        const r = await MQ.fetchJson('/acquire/series-backlog?' + params, { tries: 1 });
+        if (seq !== generation || host.hidden) return;
+        const lib = r.libraries.find(l => l.id === r.library);
+        const active = r.shows.find(t => t.tmdb === r.show);
+        const chosen = r.seasons.find(s => s.number === r.season);
+        const title = active && MQ.to('title', { id: 'show-' + active.tmdb, library: r.library }, { at: 'library', season: r.season == null ? null : String(r.season) });
+        host.innerHTML = String(html`<div class="mq-toolbar"><h2>Native series</h2>
+          ${lib ? html`<select class="mq-input" aria-label="Native series library" data-s-library>${r.libraries.map(l =>
+            html`<option value="${l.id}">${l.name} · ${l.id}</option>`)}</select>
+            ${lib.profile ? html`<a class="mq-link" href="${MQ.to('rules',null,{tab:'profiles',profile:lib.profile})}">${lib.profile}</a>` : 'No profile'}` : ''}
+          <button class="mq-btn mq-btn--sm" data-s-refresh>Refresh</button></div>
+          ${!lib ? html`<p>Choose a series library in <a class="mq-link" href="${MQ.to('settings', null, { tab: 'libraries' })}">Settings → Libraries</a> to start monitoring.</p>` : html`
+          <div class="mq-toolbar">
+            ${active ? html`<select class="mq-input" aria-label="Series" data-s-show>${r.shows.map(t =>
+              html`<option value="${t.tmdb}">${t.name || 'Unknown series'} · TMDB ${t.tmdb}</option>`)}</select>
+              ${chosen ? html`<select class="mq-input" aria-label="Season" data-s-season>${r.seasons.map(s =>
+                html`<option value="${s.number}">${seasonLabel(s.number)} · ${s.monitored ? 'Monitored' : 'Off'}${s.airDate ? ' · ' + s.airDate : ''}</option>`)}</select>` : ''}
+              ${active.name ? html`<a class="mq-link" href="${title}">Open series</a>` : ''}` : 'No series with saved choices on this page.'}
+            ${r.page > 1 ? html`<button class="mq-btn mq-btn--sm" data-s-page="${r.page - 1}">Previous series</button>` : ''}
+            ${r.more ? html`<button class="mq-btn mq-btn--sm" data-s-page="${r.page + 1}">Next series</button>` : ''}
+          </div>
+          ${active ? html`<p>${r.status || 'Schedule unknown'}${r.recordedAt ? ' · Season checked ' + fmt.datetime(r.recordedAt) : ''}
+            ${r.reason ? '' : html` · <b>${r.verified} of ${r.episodes.length} episodes with verified files</b>`}</p>
+            ${r.reason ? html`<p role="status">${r.reason} Review the calendar before searching. Saved overrides stay on their original slots.</p>`
+              : html`<p>Open the series to adjust monitoring or search for missed episodes. Specials need their own choice.</p>`}
+            ${r.episodes.length ? html`<details${MQ.raw(MQ.hash.get('kind') === 'show' ? ' open' : '')}>
+              <summary>${seasonLabel(r.season)} · ${r.episodes.length} episodes</summary>
+              <table aria-label="Season coverage"><thead><tr><th>Episode</th><th>Air date</th><th>Monitoring</th><th>Coverage</th></tr></thead>
+              <tbody>${r.episodes.map(e => html`<tr><td><b>E${e.number}</b> ${e.title || 'Title unknown'}
+                  ${e.savedId && e.savedId !== e.currentId ? html`<small>Saved TMDB ${e.savedId} · Current ${e.currentId || 'unknown'}</small>` : ''}</td>
+                <td>${e.airDate || 'Unscheduled'}</td><td>${e.monitored ? 'On' : 'Off'}<small>${e.source}</small></td>
+                <td>${states[e.state] || 'Review order'}<small>${e.copies ? e.copies + (e.copies === 1 ? ' file' : ' files') : e.reason || ''}</small></td></tr>`)}</tbody></table></details>` : ''}` : ''}`}`);
+        for (const [key, value, change] of [
+          ['library', r.library, id => ({ ...reset, seriesLibrary: id })],
+          ['show', r.show, id => ({ seriesChoice: id, seriesSeason: null })],
+          ['season', r.season, id => ({ seriesChoice: String(r.show), seriesSeason: id })],
+        ]) {
+          const select = $('[data-s-' + key + ']', host);
+          if (!select) continue;
+          select.value = String(value);
+          select.onchange = () => MQ.hash.set(change(select.value));
+        }
+      } catch {
+        if (seq === generation) host.innerHTML = String(html`<p>Series calendar unavailable. Check the library and try again.</p><button class="mq-btn" data-s-reset>Reset series view</button>`);
+      } finally {
+        if (seq === generation) host.removeAttribute('aria-busy');
+      }
+    }
+    host.onclick = event => {
+      const btn = event.target.closest('button');
+      if (!btn) return;
+      if (btn.dataset.sPage) MQ.hash.set({ ...reset, seriesPage: btn.dataset.sPage });
+      else if ('sReset' in btn.dataset) { MQ.hash.set({ ...reset, seriesLibrary: null }); draw(true, true); }
+      else if ('sRefresh' in btn.dataset) draw(true, true);
+    };
+    function draw(visible, force = false) {
+      host.hidden = !visible;
+      const params = new URLSearchParams();
+      for (const [name, key] of Object.entries(keys)) {
+        const value = MQ.hash.get(key);
+        if (value) params.set(name, value);
+      }
+      const key = visible && params.toString() + ':' + MQ.hash.get('kind', 'all');
+      if (key === current && !force) return;
+      current = key;
+      clearTimeout(timer);
+      const seq = ++generation;
+      if (!visible) return;
+      host.textContent = 'Reading Native series…';
+      host.setAttribute('aria-busy', 'true');
+      timer = setTimeout(() => load(params, seq), 160);
+    }
+    return draw;
+  }
+
   function wantedColumns(kind) {
     return [
       { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, value: r => r.title.title, width: '30%', render: r => MQ.titleCell(r.title, r.monitored === false ? 'Unmonitored' : '') },
@@ -680,6 +764,7 @@
           <div class="mq-head-actions"><button class="mq-btn mq-btn--ghost" data-jump-requests hidden>Viewer requests</button>${MQ.act('Search missing', { icon: 'search', needs: 'manager' })}${MQ.act('Pause all', { icon: 'pause', ghost: true, needs: 'downloads' })}</div></header>
         <div class="mq-kindbar" id="kind"></div>
         <div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title, release, indexer" aria-label="Filter"></div></div>
+        <section data-series-backlog aria-label="Native series backlog" hidden></section>
         <section data-movie-backlog aria-label="Native movie backlog" hidden></section>
         <div id="view"></div>
         <section class="ep-activity" data-viewer-requests aria-label="Viewer requests" hidden></section>
@@ -687,6 +772,7 @@
       const view = $('#view', root);
       const nativeDesktop = live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches;
       const hasManagers = MQ.workspace?.integrations?.some(i => ['radarr','sonarr'].includes(i.type) && i.configured !== false);
+      const showSeries = seriesBacklog($('[data-series-backlog]', root));
       const showMovies = movieBacklog($('[data-movie-backlog]', root));
       const receipts = $('[data-viewer-requests]', root);
       const jump = $('[data-jump-requests]', root);
@@ -1001,7 +1087,7 @@
       }
 
       const q = $('#q', root);
-      q.oninput = () => MQ.hash.set({ q: q.value.trim() || null, backlogPage: null });
+      q.oninput = () => MQ.hash.set({ q: q.value.trim() || null, backlogPage: null, seriesPage: null, seriesChoice: null, seriesSeason: null });
       function syncSearch() {
         const words = MQ.hash.get('q', '');
         if (words !== q.value.trim()) q.value = words;
@@ -1024,14 +1110,18 @@
         syncSearch();
         showEpisodes(tab, kind);
         showReceipts();
-        const backlog = nativeDesktop && tab === 'wanted' && kind !== 'show';
-        showMovies(backlog);
+        const backlog = nativeDesktop && tab === 'wanted';
+        const showBacklogs = () => {
+          showMovies(backlog && kind !== 'show');
+          showSeries(backlog && kind !== 'movie');
+        };
+        showBacklogs();
         view.hidden = backlog && !hasManagers;
         q.parentElement.hidden = tab === 'storage';
         $('#kind', root).hidden = tab === 'storage';
         if (view.hidden) {
           draw.tables = null; draw.kind = kind;
-          draw.pick = () => { syncSearch(); showMovies(true); };
+          draw.pick = () => { syncSearch(); showBacklogs(); };
           kinds(kind);
           return;
         }
@@ -1047,7 +1137,7 @@
           draw.tables = null; draw.pick = null; draw.kind = kind;
           if (nativeDesktop && tab === 'wanted') {
             kinds(kind);
-            draw.pick = () => { syncSearch(); showMovies(backlog); };
+            draw.pick = () => { syncSearch(); showBacklogs(); };
           }
           if (set.state === 'idle') { loadPart(set); return; }
           if (tab === 'queue' && live && MQ.caller?.kind === 'owner') {
@@ -1103,14 +1193,14 @@
         view.onclick = e => {
           if (e.target.closest('[data-reload-history]')) { refreshHistory(); return; }
           const c = e.target.closest('[data-chip]'); if (c) { MQ.hash.set({ state: c.dataset.chip === set.dflt ? null : c.dataset.chip }); return; }
-          if (e.target.closest('#clear')) { q.value = ''; MQ.hash.set({ q: null, state: null, kind: null }); return; }
+          if (e.target.closest('#clear')) { q.value = ''; MQ.hash.set({ q: null, state: null, kind: null, seriesPage: null, seriesChoice: null, seriesSeason: null, backlogPage: null }); return; }
           const only = e.target.closest('[data-only]'); if (only) { e.preventDefault(); MQ.hash.set({ kind: only.dataset.only }); scrollTo({ top: 0 }); return; }
           const wk = e.target.closest('[data-worker]'); if (wk && proc) { const sv = (proc.services || []).find(x => x.id === wk.dataset.worker); if (sv) MQ.proc.workerDrawer(sv); return; }
           const load = e.target.closest('[data-load]'); if (load && set.load) { const m = load.closest('#more'); set.load(m.dataset.view, m.dataset.words); return; }
           const ws = e.target.closest('[data-wsearch]'); if (ws) { const w = data.wanted.find(x => x.id === ws.dataset.wsearch); if (w) searchWanted([w]); return; }
           const m = e.target.closest('[data-queue-actions]'); if (m) { const tr = m.closest('tr'); const k = m.closest('[data-table]').dataset.kind; rowMenu(m, tables[k].visible()[tr.dataset.i]); }
         };
-        draw.pick = () => { showMovies(backlog); pick(); };
+        draw.pick = () => { showBacklogs(); pick(); };
         draw.kind = kind;
         draw.tables = tab === 'queue' ? tables : null;
         pick();

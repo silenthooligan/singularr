@@ -209,6 +209,7 @@ pub(super) async fn native_grab(
         Err(block) => return ineligible(block),
     };
     let offered = Offered {
+        monitoring: None,
         kind,
         k,
         tmdb,

@@ -2362,3 +2362,160 @@ async fn half_of_the_clients_grabs_is_not_a_majority() {
     assert!(failed::due(pool, 10).await.unwrap().is_empty());
     fx.t.drop_db().await;
 }
+
+#[tokio::test]
+async fn a_failed_grab_of_an_episode_recovers_only_the_failed_slot_once() {
+    for (manual, changed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let Some(fx) = setup("recover_episode").await else {
+            return;
+        };
+        let pool = &fx.t.pool;
+        found(
+            &fx,
+            vec![offer(
+                "late-2",
+                "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            )],
+        )
+        .await;
+        let running = acts_runtime(&fx.st);
+        let act = if manual {
+            let list=get_ok(&fx.app,"/api/v1/titles/show-1396/native-releases?library=series&revision=1&season=1&episode=2").await;
+            let first = &list["results"]["offers"][0];
+            let body = json!({"library":"series","revision":1,"season":1,"episode":2,
+                "source":first["connector"],"indexer":first["indexer"],"release":first["release"]});
+            let (status, _, answer) = call(
+                &fx.app,
+                "POST",
+                "/api/v1/titles/show-1396/native-grab",
+                &OWNER,
+                Some(&body.to_string()),
+            )
+            .await;
+            assert!(status.is_success(), "{answer} {list}");
+            super::acts_rest(pool).await;
+            grabs(pool).await.1.unwrap()
+        } else {
+            let (status, answer) = press(
+                &fx,
+                "show-1396",
+                json!({"library":"series","revision":1,"season":1,"episode":2}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            only(&answer)["grab"]["act"].as_i64().unwrap()
+        };
+        running.stop().await;
+        let pin: Option<i64> =
+            sqlx::query_scalar("SELECT episode_tmdb_id FROM native_grabs WHERE act_id=$1")
+                .bind(act)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(pin, Some(60102));
+        confirm(&fx, act, HASH_1).await;
+        lists(&fx, &[torrent(HASH_1, "error")]);
+        assert_eq!(read(&fx, "qbittorrent").await, 0);
+        later(pool).await;
+        assert_eq!(read(&fx, "qbittorrent").await, 1);
+        found(
+            &fx,
+            vec![
+                offer(
+                    "adjacent",
+                    "Breaking.Bad.S01E01.1080p.BluRay.x265-KEEP",
+                    None,
+                    Some(SHOW_TVDB),
+                ),
+                offer(
+                    "late-2b",
+                    "Breaking.Bad.S01E02.1080p.WEB-DL.x265-ABC",
+                    None,
+                    Some(SHOW_TVDB),
+                ),
+            ],
+        )
+        .await;
+        if changed {
+            let updated=sqlx::query("UPDATE metadata_cache SET body=jsonb_set(body,'{episodes,1,id}','60199') WHERE key LIKE '/tv/1396/season/1%'").execute(pool).await.unwrap();
+            assert_eq!(updated.rows_affected(), 1);
+        }
+        let result = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+        if changed {
+            assert_eq!(result.skipped, 1);
+            assert_eq!(grabs(pool).await.0, 1);
+            assert_eq!(adds(&fx), 1);
+            fx.t.drop_db().await;
+            continue;
+        }
+        assert_eq!(result.started, 1);
+        assert_eq!(
+            singularr::api::failed_releases::pass(&fx.st)
+                .await
+                .unwrap()
+                .started,
+            0
+        );
+        let (total, last) = grabs(pool).await;
+        assert_eq!(total, 2);
+        assert_eq!(
+            release_of(pool, last.unwrap()).await,
+            "Breaking.Bad.S01E02.1080p.WEB-DL.x265-ABC"
+        );
+        let decisions = events(pool, "search_decided").await;
+        assert_eq!(decisions.len(), if manual { 1 } else { 2 });
+        for (_, decision) in decisions {
+            assert_eq!(decision["season"], 1);
+            assert_eq!(decision["episodes"], json!([2]));
+        }
+        fx.t.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn a_failed_grab_of_an_episode_cannot_be_prepared_after_an_identity_swap() {
+    let Some(fx) = setup("manual_ordinal_swap").await else {
+        return;
+    };
+    found(
+        &fx,
+        vec![offer(
+            "late-2",
+            "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+            None,
+            Some(SHOW_TVDB),
+        )],
+    )
+    .await;
+    let list = get_ok(
+        &fx.app,
+        "/api/v1/titles/show-1396/native-releases?library=series&revision=1&season=1&episode=2",
+    )
+    .await;
+    let first = &list["results"]["offers"][0];
+    let body = json!({"library":"series","revision":1,"season":1,"episode":2,
+        "source":first["connector"],"indexer":first["indexer"],"release":first["release"]});
+    let changed = sqlx::query(
+        "UPDATE metadata_cache SET fetched_at=now(),
+        body=jsonb_set(jsonb_set(body,'{episodes,0,id}','60102'),'{episodes,1,id}','60101')
+        WHERE key LIKE '/tv/1396/season/1%'",
+    )
+    .execute(&fx.t.pool)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    let (status, _, answer) = call(
+        &fx.app,
+        "POST",
+        "/api/v1/titles/show-1396/native-grab",
+        &OWNER,
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["title"], "Episode changed", "{answer}");
+    assert_eq!((grabs(&fx.t.pool).await.0, adds(&fx)), (0, 0));
+    fx.t.drop_db().await;
+}

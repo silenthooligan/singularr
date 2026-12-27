@@ -8,7 +8,7 @@ const PAGE: i64 = 20;
 
 // Old catalog imports and journal entries may predate label filtering.
 // Keep the observation while withholding any transport details.
-fn label(value: String) -> String {
+pub(super) fn label(value: String) -> String {
     if crate::core::safe_label(&value) {
         value
     } else {

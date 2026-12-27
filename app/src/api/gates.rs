@@ -554,6 +554,7 @@ pub const PLAIN: &[(&str, &str)] = &[
 pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/acquire/decisions/{id}/replay"),
     ("get", "/acquire/backlog"),
+    ("get", "/acquire/series-backlog"),
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
@@ -849,7 +850,7 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         if path == "/acquire/decisions/{id}/replay" {
             return caller.owner_only("Native decision history");
         }
-        if path == "/acquire/backlog" {
+        if matches!(path, "/acquire/backlog" | "/acquire/series-backlog") {
             return caller.owner_only("Native backlog");
         }
         if path == "/activity/deliveries" {
@@ -998,7 +999,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path == "/acquire/decisions/{id}/replay" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** only the owner may replay a Native decision.".to_owned();
     }
-    if path == "/acquire/backlog" && OWNER_ONLY.contains(&(method, path)) {
+    if matches!(path, "/acquire/backlog" | "/acquire/series-backlog")
+        && OWNER_ONLY.contains(&(method, path))
+    {
         return "**Grant:** only the owner may review the Native backlog.".into();
     }
     if path == "/activity/deliveries" && OWNER_ONLY.contains(&(method, path)) {

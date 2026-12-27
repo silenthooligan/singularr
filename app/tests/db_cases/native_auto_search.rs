@@ -120,8 +120,8 @@ impl IndexerSource for Offers {
                 enabled: true,
                 profile_known: true,
                 movies: Some(true),
-                shows: None,
-                episodes: None,
+                shows: Some(true),
+                episodes: Some(true),
                 unavailable_until: None,
                 interactive: Some(true),
                 automatic: None,
@@ -271,11 +271,20 @@ pub(super) async fn setup(name: &str) -> Option<Fx> {
         200,
         r#"{"history":{"slots":[]}}"#,
     );
+    let mut calendar: Value = serde_json::from_str(&fixture("tmdb_tv_1396_season_1.json")).unwrap();
+    for (i, e) in calendar["episodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        e["id"] = json!(60101 + i);
+    }
     recorded.answer(
         Method::Get,
         &format!("{TMDB}/tv/1396/season/1"),
         200,
-        &fixture("tmdb_tv_1396_season_1.json"),
+        &calendar.to_string(),
     );
     prowlarr(&recorded);
     let hooked = Arc::new(Hooked {
@@ -730,28 +739,7 @@ async fn a_movie_s_automatic_direct_search_recovers_a_late_release_after_a_gap()
     .execute(pool)
     .await
     .unwrap();
-    inbox::configure(
-        pool,
-        &fx.feed,
-        inbox::CollectorSettings {
-            mode: "recent".into(),
-            account: "movies".into(),
-            daily_limit: 120,
-            hourly_limit: None,
-            manual_reserve: 5,
-            interval_minutes: 30,
-            revision: 0,
-        },
-    )
-    .await
-    .unwrap();
-    sqlx::query(
-        "UPDATE release_collectors SET gap_at=now()-interval '2 hours' WHERE source_id::text=$1",
-    )
-    .bind(&fx.feed)
-    .execute(pool)
-    .await
-    .unwrap();
+    feed_gap(&fx, "movies").await;
     let report = get_ok(&fx.app, "/api/v1/acquire/backlog?library=films").await;
     assert!(report["collectionGap"].is_string(), "{report}");
     assert_eq!(report["rows"][0]["lastSearch"]["queued"], false, "{report}");
@@ -2501,4 +2489,309 @@ async fn cancelled_previews_give_their_slots_back() {
     ));
     assert_eq!(grabs(&fx.t.pool).await, 0);
     fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_episode_override_during_discovery_cancels_only_that_new_grab() {
+    let Some(fx) = setup("native_episode_override").await else {
+        return;
+    };
+    found(
+        &fx,
+        vec![
+            offer(
+                "saved-1",
+                "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+            offer(
+                "saved-2",
+                "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+        ],
+    )
+    .await;
+    let pool = fx.t.pool.clone();
+    sqlx::query(
+        "INSERT INTO native_monitoring(library_id,kind,tmdb_id,monitored,set_by)
+        VALUES('series','show',1396,true,'owner')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut season: Value = serde_json::from_str(&fixture("tmdb_tv_1396_season_1.json")).unwrap();
+    season["episodes"][0]["id"] = json!(60101);
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{TMDB}/tv/1396/season/1"),
+        200,
+        &season.to_string(),
+    );
+    fx.hooked.on("/tv/1396/season/1",hook(async move{
+        sqlx::query("INSERT INTO native_monitoring(library_id,kind,tmdb_id,season,episode,episode_tmdb_id,monitored,set_by)
+            VALUES('series','show',1396,1,1,60101,false,'owner')").execute(&pool).await.unwrap();
+    }));
+    let run = acts_runtime(&fx.st);
+    let (status, result) = press(
+        &fx,
+        "show-1396",
+        json!({"library":"series","revision":1,"season":1,"episode":1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        only(&result)["notSent"]["reason"],
+        "Monitoring changed",
+        "{result}"
+    );
+    assert_eq!(grabs(&fx.t.pool).await, 0);
+    let (_, neighbor) = press(
+        &fx,
+        "show-1396",
+        json!({"library":"series","revision":1,"season":1,"episode":2}),
+    )
+    .await;
+    assert_eq!(only(&neighbor)["decision"]["action"], "take", "{neighbor}");
+    assert_eq!(adds(&fx.recorded), 1);
+    run.stop().await;
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_season_cannot_turn_removed_choices_into_one_off_presses() {
+    let Some(fx) = setup("removed_choice").await else {
+        return;
+    };
+    let pool = fx.t.pool.clone();
+    sqlx::query("INSERT INTO native_monitoring(library_id,kind,tmdb_id,season,episode,episode_tmdb_id,monitored,set_by)
+      VALUES('series','show',1396,1,1,60101,true,'owner'),('series','show',1396,1,2,60102,false,'owner')")
+        .execute(&pool).await.unwrap();
+    found(
+        &fx,
+        vec![
+            offer(
+                "wanted",
+                "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+            offer(
+                "off",
+                "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+        ],
+    )
+    .await;
+    fx.hooked.on(
+        "/tv/1396/season/1",
+        hook(async move {
+            sqlx::query("DELETE FROM native_monitoring WHERE tmdb_id=1396")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }),
+    );
+    let run = acts_runtime(&fx.st);
+    let (_, answer) = press(
+        &fx,
+        "show-1396",
+        json!({"library":"series","revision":1,"season":1}),
+    )
+    .await;
+    run.stop().await;
+    assert_eq!(
+        answer["searches"][0]["notSent"]["reason"], "Monitoring changed",
+        "{answer}"
+    );
+    assert_eq!(
+        answer["searches"][1]["held"]["reason"], "Monitoring off",
+        "{answer}"
+    );
+    assert_eq!((grabs(&fx.t.pool).await, adds(&fx.recorded)), (0, 0));
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_episode_with_stale_or_cross_show_evidence_is_never_sent() {
+    let Some(fx) = setup("unsafe_episode").await else {
+        return;
+    };
+    found(
+        &fx,
+        vec![offer(
+            "wanted",
+            "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+            None,
+            Some(SHOW_TVDB),
+        )],
+    )
+    .await;
+    let run = acts_runtime(&fx.st);
+    let path = format!("{TMDB}/tv/1396/season/1");
+    for case in ["show_id", "season_number", "episode_number", "stale"] {
+        let mut raw: Value = serde_json::from_str(&fixture("tmdb_tv_1396_season_1.json")).unwrap();
+        if case == "episode_number" {
+            raw["episodes"][1][case] = json!(1);
+        } else if case != "stale" {
+            raw["episodes"][0][case] = json!(800);
+        }
+        let records = fx.st.metadata.records(&fx.t.pool);
+        let key = singularr::metadata::records::localized(
+            &singularr::metadata::records::season_path(1396, 1),
+            &records.language,
+        );
+        singularr::metadata::store::put(&fx.t.pool, &key, Some(&raw))
+            .await
+            .unwrap();
+        if case == "stale" {
+            sqlx::query(
+                "UPDATE metadata_cache SET fetched_at=now()-interval '12 days' WHERE key=$1",
+            )
+            .bind(key)
+            .execute(&fx.t.pool)
+            .await
+            .unwrap();
+            fx.recorded.answer(Method::Get, &path, 503, "{}");
+        }
+        let (_, answer) = press(
+            &fx,
+            "show-1396",
+            json!({"library":"series","revision":1,"season":1,"episode":1}),
+        )
+        .await;
+        assert!(
+            answer["error"].is_string() || only(&answer)["error"].is_string(),
+            "{case} {answer}"
+        );
+        assert_eq!((grabs(&fx.t.pool).await, adds(&fx.recorded)), (0, 0));
+    }
+    run.stop().await;
+    fx.t.drop_db().await;
+}
+
+async fn feed_gap(fx: &Fx, account: &str) {
+    let pool = &fx.t.pool;
+    inbox::configure(
+        pool,
+        &fx.feed,
+        inbox::CollectorSettings {
+            mode: "recent".into(),
+            account: account.into(),
+            daily_limit: 120,
+            hourly_limit: None,
+            manual_reserve: 5,
+            interval_minutes: 30,
+            revision: 0,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE release_collectors SET gap_at=now()-interval '2 hours' WHERE source_id::text=$1",
+    )
+    .bind(&fx.feed)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_season_recovers_a_feed_gap_once_and_respects_the_off_neighbor() {
+    let Some(fx) = setup("series_gap").await else {
+        return;
+    };
+    sqlx::query("INSERT INTO native_monitoring(library_id,kind,tmdb_id,season,episode,episode_tmdb_id,monitored,set_by)
+      VALUES('series','show',1396,1,1,60101,true,'owner'),('series','show',1396,1,2,60102,false,'owner')")
+        .execute(&fx.t.pool).await.unwrap();
+    feed_gap(&fx, "series").await;
+    direct_offers(
+        &fx,
+        vec![
+            offer(
+                "wanted",
+                "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+            offer(
+                "off",
+                "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+        ],
+    );
+    let run = acts_runtime(&fx.st);
+    for _ in 0..2 {
+        let (_, result) = press(
+            &fx,
+            "show-1396",
+            json!({"library":"series","revision":1,"season":1,"source":"direct"}),
+        )
+        .await;
+        assert_eq!(
+            result["searches"][1]["held"]["reason"], "Monitoring off",
+            "{result}"
+        );
+    }
+    run.stop().await;
+    let saved = decided(&fx.t.pool).await;
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_eq!(saved[0].1["episodes"], json!([1]));
+    assert_eq!(saved[0].1["action"], "take");
+    assert_eq!((grabs(&fx.t.pool).await, adds(&fx.recorded)), (1, 1));
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_episode_checks_the_show_first_learned_during_discovery() {
+    for consistent in [false, true] {
+        let Some(fx) = setup("summary_on_miss").await else {
+            return;
+        };
+        sqlx::query("DELETE FROM titles WHERE tmdb_id=1396")
+            .execute(&fx.t.pool)
+            .await
+            .unwrap();
+        let mut title: Value = serde_json::from_str(&fixture("tmdb_tv_1396.json")).unwrap();
+        if consistent {
+            title["seasons"][1]["episode_count"] = json!(3);
+        }
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{TMDB}/tv/1396"),
+            200,
+            &title.to_string(),
+        );
+        found(
+            &fx,
+            vec![offer(
+                "one",
+                "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            )],
+        )
+        .await;
+        let run = acts_runtime(&fx.st);
+        let (_, answer) = press(
+            &fx,
+            "show-1396",
+            json!({"library":"series","revision":1,"season":1,"episode":1}),
+        )
+        .await;
+        run.stop().await;
+        assert_eq!(only(&answer)["decision"]["action"], "take", "{answer}");
+        assert_eq!(
+            (grabs(&fx.t.pool).await, adds(&fx.recorded)),
+            (i64::from(consistent), usize::from(consistent)),
+            "{answer}"
+        );
+        fx.t.drop_db().await;
+    }
 }

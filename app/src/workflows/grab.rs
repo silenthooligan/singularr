@@ -142,6 +142,64 @@ pub(crate) fn not_taken(s: &impl Runtime, act: &Act) -> Rejection {
     p.with_act(act.id)
 }
 
+/// Snapshot held from discovery through the transaction that records the grab.
+pub(crate) struct EpisodeEvidence {
+    pub choices: std::sync::Arc<Vec<crate::catalog::store::MonitoringRow>>,
+    pub key: String,
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub id: Option<i64>,
+    pub total: i32,
+    pub title_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl EpisodeEvidence {
+    async fn current(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        s: &impl Runtime,
+        tmdb: i64,
+        season: i32,
+    ) -> AppResult<bool> {
+        use crate::metadata::records;
+        let current: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            "SELECT fetched_at FROM metadata_cache WHERE key=$1 AND body IS NOT NULL FOR SHARE",
+        )
+        .bind(&self.key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if current != Some(self.at) || !records::fresh_record(self.at, chrono::Utc::now()) {
+            return Ok(false);
+        }
+        // A catalog miss may have fetched a show summary during discovery.
+        // Lock and check it here even if the search started without one.
+        let source = s.metadata().records(s.pool());
+        let key = records::localized(
+            &records::title_path(TitleKind::Show, tmdb),
+            &source.language,
+        );
+        let row: Option<(chrono::DateTime<chrono::Utc>, Option<serde_json::Value>)> =
+            sqlx::query_as("SELECT fetched_at,body FROM metadata_cache WHERE key=$1 FOR SHARE")
+                .bind(key)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let Some((stamp, body)) = row else {
+            return Ok(self.title_at.is_none());
+        };
+        let Some(raw) = body else { return Ok(false) };
+        if self.title_at.is_some_and(|old| old != stamp)
+            || !records::fresh_record(stamp, chrono::Utc::now())
+            || raw["id"].as_i64() != Some(tmdb)
+        {
+            return Ok(false);
+        }
+        let listed = records::title_record(TitleKind::Show, &raw, &source.region)
+            .seasons
+            .unwrap_or_default();
+        let mut matched = listed.iter().filter(|r| r.number == season);
+        Ok(matched.next().is_some_and(|r| r.total == self.total) && matched.next().is_none())
+    }
+}
+
 /// A release one Native search returned, for a title's scope in a library: what a grab names.
 pub(crate) struct Offered<'a> {
     pub kind: TitleKind,
@@ -149,6 +207,7 @@ pub(crate) struct Offered<'a> {
     pub k: &'a str,
     pub tmdb: i64,
     pub episode: Option<(i32, i32)>,
+    pub monitoring: Option<&'a EpisodeEvidence>,
     pub edition: Option<String>,
     /// The library as the grab read it: Native, at the revision the search was made under.
     pub library: &'a DefinedLibrary,
@@ -193,6 +252,7 @@ pub(crate) async fn take(
         k,
         tmdb,
         episode,
+        monitoring,
         edition,
         library,
         lane,
@@ -403,6 +463,40 @@ pub(crate) async fn take(
         }
     }
     let outbox = s.outbox();
+    // A manual choice need not be monitored. Keep the fresh provider
+    // identity for recovery, independent of monitoring eligibility.
+    let interactive = if let (None, Some((season, number))) = (monitoring, episode) {
+        let checked = s
+            .metadata()
+            .records(s.pool())
+            .checked_season(tmdb, season)
+            .await?;
+        // Both revisions are stamped by the database. Even a refresh
+        // with the same season size can replace an ordinal's identity.
+        if checked.at > tie.searched_at {
+            return Ok(Taken::Refused(conflict(
+                "Episode changed",
+                "The season was refreshed. Search again to verify this episode.",
+            )));
+        }
+        let Some(row) = checked.record.episodes.iter().find(|r| r.number == number) else {
+            return Ok(Taken::Refused(conflict(
+                "Episode changed",
+                "Review the episode before searching again.",
+            )));
+        };
+        Some(EpisodeEvidence {
+            choices: Default::default(),
+            key: checked.key,
+            at: checked.at,
+            id: row.tmdb_episode_id,
+            total: checked.record.total,
+            title_at: None,
+        })
+    } else {
+        None
+    };
+    let evidence = monitoring.or(interactive.as_ref());
     let mut tx = s.journal().begin(s.pool()).await?;
     let act = match outbox.enqueue(&mut tx, new).await {
         Ok(Enqueued::New(act)) => {
@@ -441,7 +535,30 @@ pub(crate) async fn take(
                     "Verdict out of date. Search again.",
                 )));
             }
+            // Monitoring changes hold the same journal lock. Roll back the
+            // new send and its job together, preserving idempotent replays.
+            let choices_changed = if let Some(expected) = monitoring {
+                crate::catalog::store::show_choices(tx.conn(), &library.id, tmdb).await?
+                    != *expected.choices
+            } else {
+                false
+            };
+            if let (Some(expected), Some(season)) = (evidence, season)
+                && (choices_changed || !expected.current(tx.conn(), s, tmdb, season).await?)
+            {
+                return Ok(Taken::Refused(conflict(
+                    "Monitoring changed",
+                    "Review the episode before searching again.",
+                )));
+            }
             grabs::store::insert(tx.conn(), act.id, &g).await?;
+            if let Some(id) = evidence.and_then(|e| e.id) {
+                sqlx::query("UPDATE native_grabs SET episode_tmdb_id=$2 WHERE act_id=$1")
+                    .bind(act.id)
+                    .bind(id)
+                    .execute(tx.conn())
+                    .await?;
+            }
             if let Some(intent) = intent {
                 grabs::store::serves(tx.conn(), act.id, intent).await?;
             }

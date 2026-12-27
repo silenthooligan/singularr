@@ -36,7 +36,13 @@ fn asked<'a>(
         tmdb_id: tmdb,
         seasons,
         episode_number: episode,
-        episode_tmdb_id: episode.map(|n| tmdb * 1000 + i64::from(n)),
+        episode_tmdb_id: episode.map(|n| {
+            if tmdb == 1396 && seasons == [2] {
+                60200 + i64::from(n)
+            } else {
+                tmdb * 1000 + i64::from(n)
+            }
+        }),
         episode_tvdb_id: None,
         title: Some("Asked title"),
         year: None,
@@ -334,6 +340,8 @@ async fn a_single_episode_request_leaves_its_neighbors_unmonitored() {
         monitoring::rows(pool, 1396).await,
         vec![(Some(2), Some(1), true)]
     );
+    let saved: Option<i64>=sqlx::query_scalar("SELECT episode_tmdb_id FROM native_monitoring WHERE tmdb_id=1396 AND season=2 AND episode=1").fetch_one(pool).await.unwrap();
+    assert_eq!(saved, Some(60201));
     let view = monitoring::view(&fx.app, "show-1396", "?season=2").await;
     let season = monitoring::first(&view)["seasons"]
         .as_array()
@@ -1453,52 +1461,58 @@ async fn approval_rollback_never_discards_a_chosen_cut() {
         return;
     };
     let pool = &fx.t.pool;
-    sqlx::raw_sql(super::support::BACK_TO_0110)
+    async fn back_to_parts(pool: &PgPool) {
+        sqlx::raw_sql(super::support::BACK_TO_0110)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../rollback/0110_movie_rule_observations.sql"
+        ))
         .execute(pool)
         .await
         .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../rollback/0110_movie_rule_observations.sql"
-    ))
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0109_viewer_artwork.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0108_request_grants.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    assert!(!applied(pool, 108).await);
-    sqlx::raw_sql(include_str!("../../rollback/0107_viewer_receipts.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    assert!(!applied(pool, 107).await);
-    sqlx::raw_sql(include_str!("../../rollback/0106_request_admission.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    assert!(!applied(pool, 106).await);
-    sqlx::raw_sql(include_str!("../../rollback/0105_artwork_references.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    assert!(!applied(pool, 105).await);
+        sqlx::raw_sql(include_str!("../../rollback/0109_viewer_artwork.sql"))
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../../rollback/0108_request_grants.sql"))
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(!applied(pool, 108).await);
+        sqlx::raw_sql(include_str!("../../rollback/0107_viewer_receipts.sql"))
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(!applied(pool, 107).await);
+        sqlx::raw_sql(include_str!("../../rollback/0106_request_admission.sql"))
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(!applied(pool, 106).await);
+        sqlx::raw_sql(include_str!("../../rollback/0105_artwork_references.sql"))
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(!applied(pool, 105).await);
+    }
+    back_to_parts(pool).await;
     const PARTS: &str = include_str!("../../rollback/0104_readable_movie_parts.sql");
     sqlx::raw_sql(PARTS).execute(pool).await.unwrap();
     assert!(!applied(pool, 104).await);
     sqlx::raw_sql(DOWN).execute(pool).await.unwrap();
     assert!(!applied(pool, 103).await);
-    super::db::MIGRATOR.run_to(104, pool).await.unwrap();
+    // Exercise current writes on the current schema. The rollback
+    // must still protect the selected cut when returning to 0103.
+    super::db::MIGRATOR.run(pool).await.unwrap();
     let portal = Portal::open(&fx.t).await;
     let token = portal.viewer(pool, 5101, "First Viewer", false).await;
     let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
     let path = "approve?edition=extended&editionLabel=Extended";
     let (status, answer) = act(&fx.app, id, path, None).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
+    back_to_parts(pool).await;
     let mut conn = pool.acquire().await.unwrap();
     sqlx::raw_sql(PARTS).execute(&mut *conn).await.unwrap();
     let refused = sqlx::raw_sql(DOWN).execute(&mut *conn).await.unwrap_err();
@@ -2098,6 +2112,15 @@ async fn approval_refuses_what_the_record_does_not_list() {
     let portal = Portal::open(&fx.t).await;
     let pool = &fx.t.pool;
     let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let wrong = rs::IntentWrite {
+        episode_tmdb_id: Some(888),
+        ..asked("show", 1396, &[2], Some(1))
+    };
+    let other = portal.viewer(pool, 5002, "Second Viewer", false).await;
+    let changed = portal.ask_as(&fx.st, &other, &wrong, &ungated()).await;
+    let (status, result) = act(&fx.app, changed, "approve", None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+    assert!(monitoring::rows(pool, 1396).await.is_empty());
     let season = portal.ask(&fx.st, &token, "show", 1396, &[5], None).await;
     let episode = portal
         .ask(&fx.st, &token, "show", 1396, &[1], Some(9))
@@ -2247,6 +2270,20 @@ async fn an_episode_request_waiting_for_the_owner_still_asks_to_confirm_its_epis
         .unwrap_or_else(|| panic!("intent {id} is not on the episode list: {list}"))
         .clone();
     assert_eq!(item["nativeState"], "requested", "{item}");
+    let (status, answer) = act(&fx.app, id, "approve", None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert!(portal.mine(&token, id).await.needs_identity);
+    let confirmed = asked("show", 1396, &[2], Some(1));
+    rs::insert_intent(&portal.face, &token, &confirmed)
+        .await
+        .unwrap();
+    let saved: Option<i64> =
+        sqlx::query_scalar("SELECT episode_tmdb_id FROM request_intents WHERE id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(saved, Some(60201));
     approve(&fx.app, id).await;
     let mine = portal.mine(&token, id).await;
     assert_eq!(

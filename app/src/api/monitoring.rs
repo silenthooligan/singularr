@@ -8,6 +8,7 @@
 //! the title leaves the catalog only when nothing else holds it. No file is ever touched.
 
 mod backlog;
+mod series;
 use super::config::conflict_of;
 use super::native_search::title_tags;
 use super::routes::{ApiJson, ApiPath, ApiQuery};
@@ -33,6 +34,7 @@ use backlog::NativeBacklog;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use series::SeriesCalendar;
 use singularr_core::edition::EditionList;
 use sqlx::PgPool;
 use std::collections::btree_map::Entry;
@@ -655,7 +657,7 @@ async fn monitoring_put(
             continue;
         };
         if let Entry::Vacant(slot) = seasons.entry(season) {
-            slot.insert(Some(records.season(tmdb, season).await?));
+            slot.insert(Some(records.checked_season(tmdb, season).await?.record));
         }
         let has = seasons
             .get(&season)
@@ -753,6 +755,15 @@ async fn monitoring_put(
             tmdb,
             season: c.season,
             episode: c.episode,
+            episode_tmdb_id: c.season.zip(c.episode).and_then(|(n, num)| {
+                seasons
+                    .get(&n)?
+                    .as_ref()?
+                    .episodes
+                    .iter()
+                    .find(|e| e.number == num)?
+                    .tmdb_episode_id
+            }),
             monitored: c.monitored,
         };
         let Some(made) = store::set_monitoring(tx.conn(), &choice, &actor).await? else {
@@ -898,6 +909,7 @@ async fn monitoring_delete(
 /// The monitoring routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/acquire/series-backlog", get(series::calendar))
         .route("/acquire/backlog", get(backlog::backlog))
         .route(
             "/titles/{id}/monitoring",
@@ -909,9 +921,16 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(backlog::backlog, monitoring_get, monitoring_put, monitoring_delete),
+    paths(
+        series::calendar,
+        backlog::backlog,
+        monitoring_get,
+        monitoring_put,
+        monitoring_delete
+    ),
     components(schemas(
         NativeBacklog,
+        SeriesCalendar,
         TitleMonitoring,
         LibraryMonitoring,
         SeasonMonitoring,

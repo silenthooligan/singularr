@@ -413,6 +413,42 @@ pub fn movie_state(
     }
 }
 
+/// An ordinal by itself cannot transfer an override to a different episode.
+/// Keep both the old choice and any newly occupied slot visible for review.
+pub(crate) fn calendar_issue(
+    record: &crate::metadata::record::SeasonRecord,
+    choices: &[store::MonitoringRow],
+    library: &str,
+) -> Option<&'static str> {
+    let mut ids = BTreeMap::new();
+    let mut numbers = BTreeMap::new();
+    for row in &record.episodes {
+        if row.number <= 0
+            || numbers.insert(row.number, row.tmdb_episode_id).is_some()
+            || row
+                .tmdb_episode_id
+                .is_some_and(|id| ids.insert(id, row.number).is_some())
+        {
+            return Some("Episode identity is ambiguous");
+        }
+    }
+    for c in choices.iter().filter(|c| c.library_id == library) {
+        let (Some(n), Some(e)) = (c.season, c.episode) else {
+            continue;
+        };
+        if n == record.number
+            && (c.episode_tmdb_id.is_none() || numbers.get(&e) != Some(&c.episode_tmdb_id))
+            || c.episode_tmdb_id.is_some_and(|id| {
+                ids.get(&id)
+                    .is_some_and(|num| (n, e) != (record.number, *num))
+            })
+        {
+            return Some("Review episode order and saved overrides");
+        }
+    }
+    None
+}
+
 /// An episode's state in a library, as a movie's ([`movie_state`]) with its own words: Not aired
 /// ([`aired`]) without a file, whatever the media server holds of the show; Unverified for an
 /// aired episode when the media server's inventory is incomplete.
@@ -529,6 +565,7 @@ mod tests {
             library_id: "series".into(),
             season,
             episode,
+            episode_tmdb_id: None,
             monitored,
             set_by: "user:owner@example.com".into(),
             set_at: Utc::now(),

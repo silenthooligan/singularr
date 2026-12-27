@@ -2228,6 +2228,15 @@ async fn replacement_is_owner_confirmed_and_the_worker_keeps_the_exact_original(
                 "Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv",
             )
         };
+        let neighbor = if show {
+            let path =
+                original.with_file_name("Fixture Show (2001) - S01E01 [WEBDL-720p]-KEEP.mkv");
+            video(&path);
+            let bytes = grow(&path, 244);
+            Some((path, bytes))
+        } else {
+            None
+        };
         video(&original);
         let old = grow(&original, 320);
         settle(&fx.deps).await;
@@ -2310,7 +2319,7 @@ async fn replacement_is_owner_confirmed_and_the_worker_keeps_the_exact_original(
         settle(&restarted).await;
         assert_eq!(act_state(&fx, id).await, ("confirmed".into(), 1));
         assert_eq!(entries(root), before);
-        if !show {
+        {
             // Operator rehearsal only. Preserve both files and never overwrite
             // an occupied destination. The worker exposes no restore command.
             let recovery = backup.parent().unwrap();
@@ -2329,7 +2338,11 @@ async fn replacement_is_owner_confirmed_and_the_worker_keeps_the_exact_original(
                 std::fs::read(&parked).unwrap(),
                 std::fs::read(&intent.staged).unwrap()
             );
-            super::native_server::restored_movie(&fx, &original).await;
+            if let Some((path, bytes)) = neighbor {
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+            } else {
+                super::native_server::restored_movie(&fx, &original).await;
+            }
             assert_eq!(entries(&fx.downloads), downloads);
         }
         fx.db.drop_db().await;

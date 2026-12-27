@@ -123,3 +123,20 @@ In Settings → Integrations → Indexers, choose **Add indexer**. Enter the pro
 On a title, choose **Native interactive search**, select a Native library with a quality profile, and choose an edition or a single episode as appropriate. Singularr queries enabled direct providers, displays which ones answered, and scores candidates against the selected library profile. A configured Prowlarr connection is an optional choice in **Search with**. This search is read-only.
 
 API clients can manage sources at `/api/v1/indexers` and test a saved source at `/api/v1/indexers/{id}/capabilities`. Use the returned revision when updating or removing a source. Omit `apiKey` on an edit to keep the current key, or supply an empty value to clear it. Changing a credentialed endpoint requires an explicit key decision. Native release lookup defaults to `source=direct` and accepts `source=prowlarr` for connected installations.
+
+## Following a series without Sonarr
+
+On desktop, open **Wanted → Shows**. Pick the Native library, series and season. A series choice covers later regular seasons. Specials start off. A season choice overrides the series and an episode choice overrides both. Changing a broader choice replaces the narrower choices beneath it, so review exceptions before changing a whole season.
+
+**Open series** shows the Native monitoring controls for the selected library. A Connected badge summarizes managers separately. Use the season on the series page to refresh episode details, then refresh Wanted. Wanted reads saved observations only. If the schedule is stale or the episode count changed, check the series page before searching.
+
+| What you see | What to do |
+| --- | --- |
+| Missing | An aired episode has no known file here. After a feed gap, review direct search on the exact episode or search the season's missing episodes. Automatic search can send a release to the external client. |
+| Upcoming or unscheduled | Wait for an air date and refresh. A delay or hiatus leaves your saved choices in place. |
+| Check Plex files | Read the library again. A show listing with incomplete file evidence cannot establish which episodes are missing. |
+| Review episode order | Compare the current episode and its original provider identity. Confirm the intended overrides again. A saved override stays on its numbered slot. Automatic episode search holds a conflicting order. |
+| Below target | A file is present. Review the individual release, score and protections. Season catch-up skips held files. |
+| Upgrade held | Review the exact episode in Imports. Replacement needs owner confirmation and permission. Keep the original and verify the new item in Plex. |
+
+A file covering two episodes counts once for each named episode. The pack title alone proves no coverage. Review failures separately from successful siblings in Activity. A failed download can retry its own scope. An existing verified file prevents automatic failure recovery from replacing it. A shared file, ambiguous numbering and an absolute number without a verified season mapping need manual review. Singularr does not convert alternate numbering schemes. Restoring a retained original is a manual operation. Keep both files until readback is verified.

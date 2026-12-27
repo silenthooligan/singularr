@@ -1822,3 +1822,131 @@ async fn movie_backlog_keeps_libraries_separate_through_arrival_gaps_and_restart
     assert_eq!(fx.recorded.calls_sent().len(), sent);
     fx.t.drop_db().await;
 }
+
+#[tokio::test]
+async fn series_calendar_tracks_delays_specials_overrides_and_conflicting_orders() {
+    use singularr::catalog::model::TitleKind;
+    use singularr::metadata::{records, store as cache};
+    let Some(fx) = setup("series_calendar").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let route = "/api/v1/acquire/series-backlog?library=series";
+    let (key, _) = granted(&fx.st, "Calendar key", vec![Grant::whole(Area::All)]).await;
+    assert_eq!(
+        call(
+            &fx.app,
+            "GET",
+            route,
+            &[("authorization", key.as_str())],
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let source = fx.st.metadata.records(pool);
+    let title = records::localized(
+        &records::title_path(TitleKind::Show, 1396),
+        &source.language,
+    );
+    let season = |n| records::localized(&records::season_path(1396, n), &source.language);
+    let mut info: Value = serde_json::from_str(&fixture("tmdb_tv_1396.json")).unwrap();
+    info["seasons"][0]["episode_count"] = json!(2);
+    info["seasons"][1]["episode_count"] = json!(4);
+    info["status"] = json!("Returning Series");
+    let mut recorded: Value = serde_json::from_str(&season_answer(
+        1,
+        &[
+            (1, Some(&day(-10))),
+            (2, Some(&day(-5))),
+            (3, Some(&day(10))),
+            (4, None),
+        ],
+    ))
+    .unwrap();
+    cache::put(pool, &title, Some(&info)).await.unwrap();
+    cache::put(pool, &season(1), Some(&recorded)).await.unwrap();
+    put_ok(&fx,"show-1396",json!({"library":"series","changes":[{"monitored":true},{"season":1,"episode":2,"monitored":false}]})).await;
+    view(&fx.app, "show-1396", "?season=0").await;
+    let sent = fx.recorded.calls_sent().len();
+    let original = rows(pool, 1396).await;
+    let initial = get_ok(&fx.app, route).await;
+    let eps = &initial["episodes"];
+    assert_eq!(initial["season"], 1, "{initial}");
+    assert_eq!(eps[0]["state"], "missing", "{initial}");
+    assert_eq!(eps[1]["source"], "Episode override");
+    assert_eq!(eps[1]["state"], "unmonitored");
+    assert_eq!(eps[2]["state"], "unaired");
+    assert_eq!(eps[3]["state"], "unaired");
+    let specials = get_ok(&fx.app, &format!("{route}&season=0")).await;
+    assert_eq!(specials["episodes"][0]["monitored"], false, "{specials}");
+    // A delay and a late airing cross in opposite directions. A new season
+    // inherits the series choice even before its first episode airs.
+    recorded["episodes"][0]["air_date"] = json!(day(6));
+    recorded["episodes"][2]["air_date"] = json!(day(-2));
+    info["seasons"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"season_number":3,"episode_count":1,"air_date":day(80)}));
+    info["status"] = json!("On hiatus");
+    let future: Value = serde_json::from_str(&season_answer(3, &[(1, Some(&day(80)))])).unwrap();
+    cache::put(pool, &title, Some(&info)).await.unwrap();
+    cache::put(pool, &season(1), Some(&recorded)).await.unwrap();
+    cache::put(pool, &season(3), Some(&future)).await.unwrap();
+    let restart = routes::router(fx.st.clone());
+    let delayed = get_ok(&restart, route).await;
+    assert_eq!(delayed["status"], "On hiatus");
+    assert_eq!(delayed["episodes"][0]["state"], "unaired");
+    assert_eq!(delayed["episodes"][1]["monitored"], false);
+    assert_eq!(delayed["episodes"][2]["state"], "missing");
+    let next = get_ok(&restart, &format!("{route}&season=3")).await;
+    assert_eq!(next["episodes"][0]["monitored"], true);
+    assert_eq!(next["episodes"][0]["state"], "unaired");
+    // A double episode is one file of each of the two exact slots. Its
+    // existence says nothing about the rest of the pack.
+    pass(pool, &[item("1396", "show", "s2", 1396, None)]).await;
+    file(
+        pool,
+        1396,
+        "s2",
+        123,
+        Some((1, 1)),
+        "Breaking.Bad.S01E01E02.1080p.WEB-DL.x265-GRP",
+    )
+    .await;
+    sqlx::query("UPDATE copies SET episode_numbers='{1,2}' WHERE engine_file_id=123")
+        .execute(pool)
+        .await
+        .unwrap();
+    let held = get_ok(&restart, route).await;
+    assert_eq!(held["verified"], 2, "{held}");
+    assert_eq!(held["episodes"][0]["copies"], 1);
+    assert_eq!(held["episodes"][1]["state"], "unmonitored");
+    assert_eq!(held["episodes"][2]["state"], "unverified");
+    // Alternate order, duplicate identity, then absolute numbering with a
+    // now absent ordinal. The saved exception must stay visible throughout.
+    for (first, second, number) in [(60102, 60101, 2), (60102, 60102, 2), (60101, 60102, 102)] {
+        recorded["episodes"][0]["id"] = json!(first);
+        recorded["episodes"][1]["id"] = json!(second);
+        recorded["episodes"][1]["episode_number"] = json!(number);
+        cache::put(pool, &season(1), Some(&recorded)).await.unwrap();
+        let review = get_ok(&restart, route).await;
+        assert!(review["reason"].is_string(), "{review}");
+        let current = review["episodes"].as_array().unwrap();
+        assert!(current.iter().all(|e| e["state"].is_null()));
+        assert!(current.iter().any(|e| e["number"] == 2
+            && e["monitored"] == false
+            && e["source"] == "Episode override"));
+    }
+    sqlx::query("UPDATE metadata_cache SET fetched_at=now()-interval '8 days'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let old = get_ok(&restart, route).await;
+    assert!(old["reason"].is_string());
+    assert_eq!(old["episodes"][0]["number"], 2);
+    assert_eq!(rows(pool, 1396).await, original);
+    assert_eq!(fx.recorded.calls_sent().len(), sent);
+    fx.t.drop_db().await;
+}

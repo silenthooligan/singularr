@@ -14,6 +14,7 @@ use crate::acquire::wanted::{aired, holding, search_holding};
 use crate::catalog::{
     defined::{self, DefinedLibrary},
     model::TitleKind,
+    store::{MonitoringRow, show_choices},
 };
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
@@ -535,6 +536,9 @@ fn starter(caller: &Caller) -> String {
 /// pressed.
 #[derive(Clone)]
 struct Ask {
+    /// Capture choices before reading a season. Each child inherits the same
+    /// snapshot even if the owner removes every choice between searches.
+    choices: Option<Arc<Vec<MonitoringRow>>>,
     kind: TitleKind,
     tmdb: i64,
     /// A movie's edition as asked, and its cut ([`grabs::cut_of`]): its scope.
@@ -695,6 +699,15 @@ fn begin_season(
 /// an episode whose search failed is reported with why, and the next one is searched. Their
 /// grabs go on without a wait: each result names its act.
 async fn season_run(s: &impl Runtime, caller: &Caller, ask: &Ask, season: i32, run: &Run) {
+    let mut scoped = ask.clone();
+    match snapshot(s, ask).await {
+        Ok(rows) => scoped.choices = Some(rows),
+        Err(e) => {
+            run.update(|v| v.error = Some(words_of(e)));
+            return;
+        }
+    }
+    let ask = &scoped;
     let episodes = match wanted(s, ask, season).await {
         Ok(episodes) => episodes,
         Err(e) => {
@@ -723,19 +736,94 @@ async fn season_run(s: &impl Runtime, caller: &Caller, ask: &Ask, season: i32, r
     }
 }
 
-/// Whether one episode has aired ([`aired`]), by its season's record: one the record does not
-/// list has no date, so it has not.
-async fn has_aired(s: &impl Runtime, ask: &Ask, (season, number): (i32, i32)) -> AppResult<bool> {
-    let record = s
-        .metadata()
-        .records(s.pool())
-        .season(ask.tmdb, season)
-        .await?;
-    let now = Utc::now();
-    Ok(record
-        .episodes
-        .iter()
-        .any(|e| e.number == number && aired(e.air_date.as_deref(), now)))
+async fn snapshot(s: &impl Runtime, ask: &Ask) -> AppResult<Arc<Vec<MonitoringRow>>> {
+    if let Some(saved) = &ask.choices {
+        return Ok(saved.clone());
+    }
+    let mut conn = s.pool().acquire().await?;
+    Ok(Arc::new(
+        show_choices(&mut conn, &ask.library.id, ask.tmdb).await?,
+    ))
+}
+
+/// Confirmation of a request can authorize its own scope. It cannot change
+/// the identity of an episode, and a failed download cannot move slots.
+async fn check_episode(
+    s: &impl Runtime,
+    ask: &Ask,
+    (season, number): (i32, i32),
+) -> AppResult<Result<native_grab::EpisodeEvidence, &'static str>> {
+    use crate::metadata::{records, store as cache};
+    const ORDER: &str = "Review episode order";
+    let choices = snapshot(s, ask).await?;
+    if ask.request.is_none()
+        && !choices.is_empty()
+        && !crate::acquire::wanted::Chosen::of(choices.iter()).episode(season, number)
+    {
+        return Ok(Err("Monitoring off"));
+    }
+    let source = s.metadata().records(s.pool());
+    let checked = source.checked_season(ask.tmdb, season).await?;
+    let record = &checked.record;
+    if let Some(reason) = crate::acquire::wanted::calendar_issue(record, &choices, &ask.library.id)
+    {
+        return Ok(Err(reason));
+    }
+    let Some(episode) = record.episodes.iter().find(|e| e.number == number) else {
+        return Ok(Err(NOT_AIRED));
+    };
+    let id = episode.tmdb_episode_id;
+    if !aired(episode.air_date.as_deref(), Utc::now()) {
+        return Ok(Err(NOT_AIRED));
+    }
+    // Catalog-only presses may have no title record. Where present the
+    // current season summary must agree with the provider's episode list.
+    let title_key = records::localized(
+        &records::title_path(TitleKind::Show, ask.tmdb),
+        &source.language,
+    );
+    let title = if let Some(c) = cache::get(s.pool(), &title_key).await? {
+        let Some(raw) = c.body.filter(|r| r["id"].as_i64() == Some(ask.tmdb)) else {
+            return Ok(Err(ORDER));
+        };
+        let listed = records::title_record(TitleKind::Show, &raw, &source.region)
+            .seasons
+            .unwrap_or_default();
+        let mut matched = listed.iter().filter(|r| r.number == season);
+        if !records::fresh_record(c.fetched_at, Utc::now())
+            || matched.next().is_none_or(|r| r.total != record.total)
+            || matched.next().is_some()
+        {
+            return Ok(Err(ORDER));
+        }
+        Some(c.fetched_at)
+    } else {
+        None
+    };
+    if let Some(intent) = ask.request {
+        let (slot,saved):(Option<i32>,Option<i64>)=sqlx::query_as(
+            "SELECT episode_number,episode_tmdb_id FROM request_intents WHERE id=$1 AND kind='show' AND tmdb_id=$2 AND $3=ANY(seasons)")
+            .bind(intent).bind(ask.tmdb).bind(season).fetch_one(s.pool()).await?;
+        if slot.is_some() && (slot != Some(number) || saved.is_none() || saved != id) {
+            return Ok(Err(ORDER));
+        }
+    }
+    if let Some(retry) = &ask.retry {
+        let saved:Option<i64>=sqlx::query_scalar(
+            "SELECT g.episode_tmdb_id FROM failed_releases f JOIN native_grabs g ON g.act_id=f.act_id WHERE f.id=$1")
+            .bind(retry.failure).fetch_one(s.pool()).await?;
+        if saved.is_none() || saved != id {
+            return Ok(Err(ORDER));
+        }
+    }
+    Ok(Ok(native_grab::EpisodeEvidence {
+        choices,
+        key: checked.key,
+        at: checked.at,
+        id,
+        total: record.total,
+        title_at: title,
+    }))
 }
 
 /// A season's wanted episodes, in order: numbered, aired ([`aired`]), and nothing of them held
@@ -771,6 +859,8 @@ async fn wanted(s: &impl Runtime, ask: &Ask, season: i32) -> AppResult<Vec<i32>>
             episodes.push(e.number);
         }
     }
+    episodes.sort_unstable();
+    episodes.dedup();
     Ok(episodes)
 }
 
@@ -860,16 +950,20 @@ async fn one(
         "automatic"
     };
     let mut out = AutoSearch::of(episode);
-    // An episode not aired yet, by the rule a season's follow: nothing is searched.
-    if let Some(at) = episode
-        && !has_aired(s, ask, at).await?
-    {
-        out.held = Some(NotSent {
-            reason: NOT_AIRED.to_string(),
-            ..NotSent::default()
-        });
-        return Ok(out);
-    }
+    let monitoring = if let Some(scope) = episode {
+        match check_episode(s, ask, scope).await? {
+            Ok(evidence) => Some(evidence),
+            Err(reason) => {
+                out.held = Some(NotSent {
+                    reason: reason.into(),
+                    ..NotSent::default()
+                });
+                return Ok(out);
+            }
+        }
+    } else {
+        None
+    };
     // A grab of it open, or its download in its client: nothing is searched.
     if let Some(why) = held(s, &ask.open_key(episode)).await? {
         out.held = Some(why);
@@ -1015,6 +1109,7 @@ async fn one(
             caller,
             ask,
             episode,
+            monitoring.as_ref(),
             offer,
             &options,
             (lane, policy_now.hash.as_str()),
@@ -1085,6 +1180,7 @@ async fn send(
     caller: &Caller,
     ask: &Ask,
     episode: Option<(i32, i32)>,
+    monitoring: Option<&native_grab::EpisodeEvidence>,
     offer: &native::Found,
     options: &GrabOptions,
     (lane, policy): (&singularr_core::policy::Lane, &str),
@@ -1109,6 +1205,7 @@ async fn send(
         return Ok(Err(why));
     }
     let offered = Offered {
+        monitoring,
         kind: ask.kind,
         k: ask.k(),
         tmdb: ask.tmdb,
@@ -1310,6 +1407,7 @@ pub(super) async fn for_request(
         None
     };
     let ask = Ask {
+        choices: None,
         kind,
         tmdb,
         edition,
@@ -1447,6 +1545,7 @@ pub(super) async fn for_failure(
         _ => return skipped("In the library"),
     }
     let ask = Ask {
+        choices: None,
         kind,
         tmdb,
         cut,
@@ -1664,6 +1763,7 @@ pub(crate) async fn start(s: &impl Runtime, caller: &Caller, body: Search) -> Ap
     let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
     let ask = Ask {
+        choices: None,
         kind,
         tmdb,
         cut: grabs::cut_of(&editions.list, edition.as_deref()),
