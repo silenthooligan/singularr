@@ -22,6 +22,7 @@
     return lc === target || name(lc) === target ||
       (!wanted.includes('-') && name(lc.split('-')[0]) === target);
   }
+  MQ.subtitleLanguage=matches;
   function assess(file, prefs) {
     const checked = Array.isArray(file.folder?.tracks);
     const reported = file.readable && Array.isArray(file.server);
@@ -168,12 +169,7 @@
               ${r.checked?'Checked the video folder.':file.folder?'Could not verify the video or its folder.':'No local root configured.'}
               ${r.unconfirmed?'A reported external track could not be matched on disk.':''}</p>
           </div><div class="mq-panel mq-stack" data-comparison>
-            <h2>Provider preview</h2>
-            <p>Example results for ${phrase(prefs)}. No provider is connected. Downloading and placement are unavailable.</p>
-            <div class="sub-evidence"><strong>Exact edition or episode</strong><small>Example A · Available · 2 queries left</small>
-            Same release and duration. Timing still needs verification.</div>
-            <div class="sub-evidence"><strong>Ambiguous version</strong><small>Example B · Rate limited</small>
-            A matching title alone cannot identify this copy. Hold for review.</div>
+            <h2>Provider preview</h2><p>Examples are unavailable. No provider is connected.</p>
           </div>
         </div>`);
       MQ.subtitleComparison?.($('[data-comparison]',body),file,prefs,lib);
