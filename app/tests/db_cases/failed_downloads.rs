@@ -210,6 +210,42 @@ async fn fails(fx: &Fx, hash: &str) -> Value {
         .expect("the newest grab's failure")
 }
 
+/// A failure retains its movie scope even if its library record becomes inconsistent.
+#[tokio::test]
+async fn a_failed_movie_cannot_retry_in_a_non_movie_library() {
+    let Some(fx) = setup("failure_library_kind").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let original = grabbed(&fx).await;
+    let id = fails(&fx, HASH_1).await["id"].as_i64().unwrap();
+    let sent = adds(&fx);
+    // A personal video library is neither a series library nor a movie library.
+    sqlx::query(
+        "UPDATE defined_libraries SET revision = revision + 1,
+             definition = jsonb_set(definition, '{kind}', to_jsonb('video'::text))
+         WHERE id = 'films'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+    assert_eq!((passed.started, passed.waiting, passed.skipped), (0, 0, 1));
+    let row = failed::one(pool, id).await.unwrap().unwrap();
+    assert_eq!(
+        row.search_reason.as_deref(),
+        Some("Not a movie or one episode")
+    );
+    assert_eq!(
+        failed::searches_today(pool, &row.open_key).await.unwrap(),
+        0
+    );
+    assert_eq!(grabs(pool).await, (1, Some(original)));
+    assert_eq!(adds(&fx), sent);
+    fx.t.drop_db().await;
+}
+
 /// A disabled integration must not spend a search. A later pass can use
 /// the saved delay, even when it starts with a fresh copy of the state.
 #[tokio::test]

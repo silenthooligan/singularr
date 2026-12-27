@@ -40,18 +40,17 @@
 //!   failed, decided nothing.
 
 use super::acquire::not_asked;
-use super::config::conflict_of;
 use super::native_grab::{self, GrabOptions, Offered, Taken, client_name, not_taken};
-use super::native_search::{Found, discover, target};
+use super::native_search::{Found, discover, ineligible, target};
 use super::processing::{SEND_WAIT, titled};
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
+use crate::acquire::eligibility::{self, Block};
 use crate::acquire::failed::{self, Retry, RetryCheck};
 use crate::acquire::grabs::{self, GRAB, scope_of};
 use crate::acquire::native::{self, Asked, DecisionView, Results};
 use crate::acquire::wanted::{aired, holding, search_holding};
 use crate::catalog::{
-    configuration::Mode,
     defined::{self, DefinedLibrary},
     model::TitleKind,
 };
@@ -64,6 +63,7 @@ use crate::core::outbox::{self, Act};
 use crate::core::schema::ProblemDoc;
 use crate::engines::DownloadStatus;
 use crate::engines::access::read_only_words;
+use crate::requests::native::NativeRow;
 use axum::{
     Extension, Json,
     extract::State,
@@ -1247,6 +1247,14 @@ pub(super) enum RequestSearch {
     Failed(String),
 }
 
+fn background_reason(block: Block) -> &'static str {
+    match block {
+        Block::Changed | Block::NotNative => "The library is no longer Native",
+        Block::WrongKind => "The library and request have different media types",
+        Block::ProfileUnavailable => "Quality profile unavailable",
+    }
+}
+
 /// The automatic search a Native request asked for (#66): its movie, its one episode, or the
 /// wanted episodes of each of its seasons, in the request's library, from the collected releases,
 /// as `caller`, through the same decision, checks and grab as a press; every search and grab
@@ -1257,32 +1265,23 @@ pub(super) async fn for_request(
     s: &AppState,
     caller: &Caller,
     library: DefinedLibrary,
-    tmdb: i64,
-    request: i64,
-    seasons: &[i32],
-    episode: Option<i32>,
+    taken: &NativeRow,
 ) -> Option<RequestSearch> {
     let failed = |why: &str| Some(RequestSearch::Failed(why.to_string()));
     if !s.config.sync.enabled {
         return failed("Integration sync is off");
     }
-    if library.archived || library.definition.choices.mode != Mode::Native {
-        return failed("The library is no longer Native");
-    }
-    let kind = if library.definition.kind == "show" {
-        TitleKind::Show
-    } else {
-        TitleKind::Movie
+    let request = taken.intent_id;
+    let tmdb = taken.tmdb_id;
+    let kind = match taken.kind.as_str() {
+        "movie" => TitleKind::Movie,
+        "show" => TitleKind::Show,
+        _ => return failed("Unsupported request type"),
     };
     let policy = s.policy.current();
-    let Some(lane) = library
-        .definition
-        .choices
-        .profile
-        .as_deref()
-        .and_then(|id| policy.policy.lane(id))
-    else {
-        return failed("Quality profile unavailable");
+    let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
+        Ok(lane) => lane,
+        Err(block) => return failed(background_reason(block)),
     };
     if let Some(problem) = sendable(s, caller) {
         return Some(RequestSearch::Failed(
@@ -1320,7 +1319,7 @@ pub(super) async fn for_request(
         request: Some(request),
         retry: None,
     };
-    let begun = begin_request(s, caller, &ask, request, seasons, episode)?;
+    let begun = begin_request(s, caller, &ask, request, &taken.seasons, taken.episode)?;
     begun.ending.await;
     let ended = begun.run.view();
     if let Some(why) = ended.error {
@@ -1363,26 +1362,16 @@ pub(super) async fn for_failure(
             "Integration sync is off".to_string(),
         ));
     }
-    if library.archived || library.definition.choices.mode != Mode::Native {
-        return skipped("The library is no longer Native");
-    }
-    let kind = if library.definition.kind == "show" {
+    let kind = if episode.is_some() {
         TitleKind::Show
     } else {
         TitleKind::Movie
     };
-    if (kind == TitleKind::Show) != episode.is_some() {
-        return skipped("Not a movie or one episode");
-    }
     let policy = s.policy.current();
-    let Some(lane) = library
-        .definition
-        .choices
-        .profile
-        .as_deref()
-        .and_then(|id| policy.policy.lane(id))
-    else {
-        return skipped("Quality profile unavailable");
+    let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
+        Ok(lane) => lane,
+        Err(Block::WrongKind) => return skipped("Not a movie or one episode"),
+        Err(block) => return skipped(background_reason(block)),
     };
     if let Some(only) = retry.only_client.as_deref() {
         if let Some(actor) = retry.key_actor.as_deref()
@@ -1674,28 +1663,10 @@ pub(super) async fn native_search(
         defined::read(&mut conn, &body.library).await?
     }
     .ok_or_else(|| AppError::not_found("This library does not exist."))?;
-    if library.archived || library.revision != body.revision {
-        return Ok(conflict_of(
-            "Library changed",
-            "Reopen the title to use the current library revision.",
-        ));
-    }
-    let choices = &library.definition.choices;
-    if library.definition.kind != k || choices.mode != Mode::Native {
-        return Err(AppError::bad_request(
-            "Choose a Native library for this media type.",
-        ));
-    }
     let policy = s.policy.current();
-    let Some(lane) = choices
-        .profile
-        .as_deref()
-        .and_then(|id| policy.policy.lane(id))
-    else {
-        return Ok(conflict_of(
-            "Quality profile unavailable",
-            "Select an available quality profile in the library settings.",
-        ));
+    let lane = match eligibility::profile(&library, Some(body.revision), kind, &policy.policy) {
+        Ok(lane) => lane,
+        Err(block) => return ineligible(block),
     };
     // What a grab needs, before anything is searched.
     if let Some(problem) = sendable(&s, &caller) {

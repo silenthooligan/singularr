@@ -221,18 +221,7 @@ async fn search(s: &AppState, taken: &NativeRow) -> AppResult<()> {
         None => Some(RequestSearch::Failed(
             "The library no longer exists".to_string(),
         )),
-        Some(library) => {
-            native_auto::for_request(
-                s,
-                &fulfiller(),
-                library,
-                taken.tmdb_id,
-                taken.intent_id,
-                &taken.seasons,
-                taken.episode,
-            )
-            .await
-        }
+        Some(library) => native_auto::for_request(s, &fulfiller(), library, taken).await,
     };
     let Some(outcome) = outcome else {
         native::ask_again(&s.pool, taken.intent_id, RETRY_AFTER).await?;

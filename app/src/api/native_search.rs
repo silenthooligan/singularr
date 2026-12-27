@@ -14,11 +14,11 @@ use super::{
 };
 use crate::{
     acquire::{
+        eligibility::{self, Block},
         native::{self, DecisionView, Judge, ResultsView, Target},
         wanted::holding,
     },
     catalog::{
-        configuration::Mode,
         defined::{self, DefinedLibrary},
         model::TitleKind,
         store,
@@ -43,6 +43,23 @@ use singularr_core::{
 };
 use sqlx::PgPool;
 use utoipa::{IntoParams, ToSchema};
+
+/// Keep the same HTTP contract for interactive search, automatic search and grab.
+pub(super) fn ineligible(block: Block) -> AppResult<Response> {
+    match block {
+        Block::Changed => Ok(conflict_of(
+            "Library changed",
+            "Reopen the title to use the current library revision.",
+        )),
+        Block::NotNative | Block::WrongKind => Err(AppError::bad_request(
+            "Choose a Native library for this media type.",
+        )),
+        Block::ProfileUnavailable => Ok(conflict_of(
+            "Quality profile unavailable",
+            "Select an available quality profile in the library settings.",
+        )),
+    }
+}
 
 #[derive(Deserialize, IntoParams)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -367,28 +384,10 @@ pub(super) async fn releases(
     let library = read()
         .await?
         .ok_or_else(|| AppError::not_found("This library does not exist."))?;
-    if library.archived || library.revision != q.revision {
-        return Ok(conflict_of(
-            "Library changed",
-            "Reopen the title to use the current library revision.",
-        ));
-    }
-    let choices = &library.definition.choices;
-    if library.definition.kind != k || choices.mode != Mode::Native {
-        return Err(AppError::bad_request(
-            "Choose a Native library for this media type.",
-        ));
-    }
     let policy = s.policy.current();
-    let Some(lane) = choices
-        .profile
-        .as_deref()
-        .and_then(|id| policy.policy.lane(id))
-    else {
-        return Ok(conflict_of(
-            "Quality profile unavailable",
-            "Select an available quality profile in the library settings.",
-        ));
+    let lane = match eligibility::profile(&library, Some(q.revision), kind, &policy.policy) {
+        Ok(lane) => lane,
+        Err(block) => return ineligible(block),
     };
     // The slots this process's Native searches share (`native_auto::Running`).
     let _permit = match s.native_searches.slots.try_acquire() {

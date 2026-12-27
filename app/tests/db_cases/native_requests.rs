@@ -1571,6 +1571,37 @@ async fn native_row(pool: &PgPool, id: i64) -> (Option<DateTime<Utc>>, String, O
     .unwrap()
 }
 
+/// A queued approval still names the requested type if the library reference is inconsistent.
+#[tokio::test]
+async fn a_movie_request_cannot_search_a_series_library() {
+    let Some(fx) = auto::setup("native_requests_kind").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 605, "Third Film");
+    let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "movie", 605, &[], None).await;
+    approve(&fx.app, id).await;
+    sqlx::query("UPDATE native_requests SET library_id = 'series' WHERE intent_id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    pass(&fx.st).await;
+    let (asked_at, state, reason) = native_row(pool, id).await;
+    assert!(asked_at.is_none());
+    assert_eq!(state, "failed");
+    assert_eq!(
+        reason.as_deref(),
+        Some("The library and request have different media types")
+    );
+    assert!(decided_for(pool, id).await.is_empty());
+    assert_eq!(portal.both(&fx.app, &token, id).await, "failed");
+    portal.close(fx.t).await;
+}
+
 /// Finding 1: with the fulfillment's runs all going on, the search that cannot start is asked for
 /// again later, waking nothing, and no pass takes it before its time; once its time comes it is
 /// searched. Every request's search is journaled once.

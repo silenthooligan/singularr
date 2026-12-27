@@ -21,11 +21,11 @@
 
 use super::acquire::not_asked;
 use super::acts::{ActView, key_of, mismatch_problem};
-use super::config::conflict_of;
-use super::native_search::target;
+use super::native_search::{ineligible, target};
 use super::processing::{SEND_WAIT, SYNC_OFF, titled};
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
+use crate::acquire::eligibility;
 use crate::acquire::failed;
 use crate::acquire::grabs::{
     self, GRAB, Grab, KEPT_HOURS, LINK_GONE, LibraryRef, NEEDS_CATEGORY, NOT_OFFERED, ReleaseRef,
@@ -34,7 +34,6 @@ use crate::acquire::grabs::{
 };
 use crate::acquire::native::{Results, Verdict};
 use crate::catalog::{
-    configuration::Mode,
     defined::{self, DefinedLibrary},
     model::TitleKind,
 };
@@ -238,7 +237,7 @@ pub(super) fn not_taken(s: &AppState, act: &Act) -> Problem {
 }
 
 /// A problem of the grab's own: `singularr.conflict` with its title and why, as
-/// [`conflict_of`] answers it.
+/// [`super::config::conflict_of`] answers it.
 fn conflict(title: &str, why: &str) -> Problem {
     titled(StatusCode::CONFLICT, "singularr.conflict", title, why)
 }
@@ -645,28 +644,10 @@ pub(super) async fn native_grab(
         defined::read(&mut conn, &body.library).await?
     }
     .ok_or_else(|| AppError::not_found("This library does not exist."))?;
-    if library.archived || library.revision != body.revision {
-        return Ok(conflict_of(
-            "Library changed",
-            "Reopen the title to use the current library revision.",
-        ));
-    }
-    let choices = &library.definition.choices;
-    if library.definition.kind != k || choices.mode != Mode::Native {
-        return Err(AppError::bad_request(
-            "Choose a Native library for this media type.",
-        ));
-    }
     let policy = s.policy.current();
-    let Some(lane) = choices
-        .profile
-        .as_deref()
-        .and_then(|id| policy.policy.lane(id))
-    else {
-        return Ok(conflict_of(
-            "Quality profile unavailable",
-            "Select an available quality profile in the library settings.",
-        ));
+    let lane = match eligibility::profile(&library, Some(body.revision), kind, &policy.policy) {
+        Ok(lane) => lane,
+        Err(block) => return ineligible(block),
     };
     let offered = Offered {
         kind,
