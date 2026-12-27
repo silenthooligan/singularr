@@ -359,7 +359,7 @@ def library_editor(browser, base, width):
         name = urlsplit(route.request.url).path.removeprefix("/api/v1/")
         lib = dict(id="cinema", name=choices["displayName"] or "Cinema", kind="movie", plexKey="2",
                    roots=[], locations=[], canConfigure=True, configured=revision>0, management=choices["mode"],
-                   sidebarHidden=not choices["visible"])
+                   manager=choices["manager"], sidebarHidden=not choices["visible"])
         if name == "libraries/cinema/configuration":
             if route.request.method == "PATCH":
                 body = route.request.post_data_json
@@ -391,15 +391,24 @@ def library_editor(browser, base, width):
     page.get_by_role("button", name="Save library").click()
     expect(form.get_by_role("alert")).to_contain_text("Library changed")
     page.get_by_role("button", name="Reload configuration").click()
-    form.get_by_label("Management", exact=True).select_option("native")
-    form.get_by_label("Default quality profile").select_option("film")
+    if width >= 901:
+        assert form.locator('[name="mode"] option[value="native"]').evaluate("option => option.disabled")
+        form.get_by_label("Management", exact=True).select_option("connected")
+        form.get_by_label("Manager", exact=True).select_option("radarr")
+        form.get_by_label("Default quality profile").select_option("hd")
+    else:
+        form.get_by_label("Management", exact=True).select_option("native")
+        form.get_by_label("Default quality profile").select_option("film")
     form.get_by_label("Display name", exact=False).fill("Weekend movies")
     form.get_by_label("Show in the workspace sidebar").uncheck()
     page.get_by_role("button", name="Save library").click()
     expect(table.get_by_text("Weekend movies", exact=True)).to_be_visible()
-    expect(table.get_by_text("Singularr Native", exact=True)).to_be_visible()
+    expect(table.get_by_text("radarr" if width >= 901 else "Singularr Native", exact=True)).to_be_visible()
     expect(page.locator(".mq-nav a").filter(has_text="Weekend movies")).to_have_count(0)
-    assert choices == dict(displayName="Weekend movies",mode="native",profile="film",manager=None,visible=False)
+    if width >= 901:
+        assert choices == dict(displayName="Weekend movies",mode="connected",profile="hd",manager="radarr",visible=False)
+    else:
+        assert choices == dict(displayName="Weekend movies",mode="native",profile="film",manager=None,visible=False)
     assert len(writes) == 2 and not errors, errors
     page.close()
 

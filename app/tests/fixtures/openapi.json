@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.3.9-dev.1"
+    "version": "0.3.10-dev.1"
   },
   "paths": {
     "/api/v1/account": {
@@ -5676,6 +5676,25 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "sourceLibrary",
+            "in": "query",
+            "description": "Discovered library ID. Supply with sourceRevision.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sourceRevision",
+            "in": "query",
+            "description": "Configuration revision of the discovered section, including zero.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         ],
         "requestBody": {
@@ -5961,6 +5980,25 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "sourceLibrary",
+            "in": "query",
+            "description": "Discovered library ID. Supply with sourceRevision.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sourceRevision",
+            "in": "query",
+            "description": "Configuration revision of the discovered section, including zero.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
             }
           }
         ],

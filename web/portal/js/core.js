@@ -1173,7 +1173,10 @@
         const twins = (ws.libraries || []).filter(x => x.kind === l.kind);
         const scoped = (twins.length > 1 || l.ownerDefined) && ['movie', 'show'].includes(l.kind);
         return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l,
-          children: views(l.kind) };
+          children: [...views(l.kind), ...(desktop && MQ.face === 'workspace' && MQ.permits('settings') && MQ.permits('library') && ['movie','show'].includes(l.kind)
+            ? [{label: 'Folders', page: 'settings', hash: {tab:'libraries', open:l.id}},
+              ...((l.ownerDefined || l.plexKey) && MQ.permits('library', 'singularr', 'configuration')
+                ? [{label: l.ownerDefined && l.management === 'native' ? 'Edit Native' : 'Set up Native', page:'settings', hash:{tab:'libraries', native:l.id}}] : [])] : [])] };
       }),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.permits('library') ? [{ id:'subtitles', label:'Subtitles', icon:'subtitles', page:'library', query:{workspace:'subtitles',library:MQ.param('workspace')==='subtitles'?MQ.param('library'):null},
         children:[sub('Inventory'),sub('Preferences',{tab:'preferences'}),sub('Provider preview',{tab:'preview'})] }] : []),
@@ -1220,7 +1223,7 @@
   const wideRail = typeof matchMedia === 'function' ? matchMedia('(min-width: 1101px)') : null;
   // Stay in the document for sibling sections so Setup's return link and unsaved edits survive.
   const childHref = (parent, child) => parent.page === 'settings' && herePage() === 'settings' && desktopNav?.matches
-    ? '#' + new URLSearchParams(child.hash) : MQ.to(child.page || parent.page, parent.query, child.hash);
+    ? '#' + new URLSearchParams(child.hash) : MQ.to(child.page || parent.page, child.page ? null : parent.query, child.hash);
   MQ.integrationDestination = ({ role, view, panel }) => {
     if (role === 'managers') return 'catalog';
     if (Object.hasOwn(MQ.roleLabels, role)) return role;

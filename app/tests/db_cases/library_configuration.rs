@@ -498,6 +498,78 @@ async fn defined_library_revision_history_survives_the_0052_rollback() {
 }
 
 #[tokio::test]
+async fn guided_library_checks_discovery_inside_the_save_transaction() {
+    let Some(db) = TestDb::new("guided_library").await else {
+        return;
+    };
+    let pool = &db.pool;
+    sqlx::raw_sql(
+        "INSERT INTO engine_state(engine,kind) VALUES ('plex','plex');
+        INSERT INTO libraries(id,name,kind,integration,section_key,machine_id)
+        VALUES ('one','Cinema','movie','plex','1','A');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let app = routes::router(state_on(pool, Journal::new(), &[], Recorded::new()));
+    let first = get_ok(&app, ROUTE).await;
+    let choices = json!({"displayName":"Cinema","mode":"catalog","visible":true});
+    let d =
+        json!({"kind":"movie","choices":choices,"destinations":[],"plexSource":first["binding"]});
+    let payload = d.to_string();
+    let key = [OWNER[0], ("idempotency-key", "guided")];
+    let create = "/api/v1/libraries?sourceLibrary=one&sourceRevision=0";
+    // A different tab changes visibility after the editor's last read.
+    let change = patch(
+        &first,
+        json!({"displayName":"Cinema","mode":"catalog","visible":false}),
+    );
+    assert_eq!(
+        call(&app, "PATCH", ROUTE, OWNER, Some(&change)).await.0,
+        StatusCode::OK
+    );
+    for stale in [
+        create,
+        "/api/v1/libraries?sourceLibrary=two&sourceRevision=1",
+        "/api/v1/libraries?sourceLibrary=one",
+    ] {
+        assert_eq!(
+            call(&app, "POST", stale, &key, Some(&payload)).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    let fresh = "/api/v1/libraries?sourceLibrary=one&sourceRevision=1";
+    let created = call(&app, "POST", fresh, &key, Some(&payload)).await;
+    assert_eq!(created.0, StatusCode::CREATED);
+    let id = created.2["id"].as_str().unwrap();
+    let path = format!("/api/v1/libraries/{id}?sourceLibrary=one&sourceRevision=1");
+    let edit = json!({"revision":1,"definition":d}).to_string();
+    sqlx::query(
+        "INSERT INTO libraries(id,name,kind,integration,section_key,machine_id,updated_at)
+        VALUES ('other','New','movie','plex','2','A',now()+interval '1 minute')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        call(&app, "PATCH", &path, OWNER, Some(&edit)).await.0,
+        StatusCode::CONFLICT
+    );
+    sqlx::query("UPDATE libraries SET machine_id='replacement' WHERE id='one'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&app, "PATCH", &path, OWNER, Some(&edit)).await.0,
+        StatusCode::CONFLICT
+    );
+    let replay = call(&app, "POST", fresh, &key, Some(&payload)).await;
+    assert_eq!(replay.0, StatusCode::OK);
+    assert_eq!(replay.2["id"], id);
+    db.drop_db().await;
+}
+
+#[tokio::test]
 async fn plex_links_follow_typed_server_identity_and_release_the_section_on_archive() {
     let Some(db) = TestDb::new("plex_library_link").await else {
         return;

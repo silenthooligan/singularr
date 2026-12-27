@@ -20,7 +20,7 @@
     [a, b] = [trimmed(a), trimmed(b)];
     return a === b || a === '/' || b === '/' || b.startsWith(a + '/') || a.startsWith(b + '/');
   };
-  MQ.libraryFolders = (host, mediaKind, initial, others = []) => {
+  MQ.libraryFolders = (host, mediaKind, initial, others = [], required = false) => {
     let kind = mediaKind, chosen = initial.map(d => ({...d})), folder = null, seq = 0, mountRoot = null, locations = [];
     const selections = new Map();
     const pathOf = d => d.relative ? d.root.replace(/\/$/, '') + '/' + d.relative : d.root;
@@ -115,8 +115,8 @@
       if (!folder?.visible) {
         retry.hidden = false;
         status.textContent = !result.ok ? (result.data?.detail || 'Could not read this folder.') :
-          folder.root ? "Couldn't read this folder. Retry, or save without a folder." :
-          'No ' + (NOUN[kind] || kind) + ' mount is configured. Set ' + (folder.variable || VARIABLE[kind]) + ' to a mounted folder, or save without a folder.';
+          folder.root ? (required ? "Couldn't read this folder. Check the mount and retry." : "Couldn't read this folder. Retry, or save without a folder.") :
+          'No ' + (NOUN[kind] || kind) + ' mount is configured. Set ' + (folder.variable || VARIABLE[kind]) + ' to a mounted folder' + (required ? ' and retry.' : ', or save without a folder.');
         return;
       }
       $('[data-current]', host).textContent = pathOf(folder);
