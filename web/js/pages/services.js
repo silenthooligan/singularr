@@ -9,7 +9,7 @@
   const nameOf = i => i.name || i.typeLabel || i.type;
   const job = i => ({ radarr: 'Movies', sonarr: 'Shows', qbittorrent: 'Torrents', transmission: 'Torrents', deluge: 'Torrents', sabnzbd: 'Usenet' }[i.type] || fmt.cap(i.role || i.typeLabel || i.type));
   const label = key => MQ.stack.role(key)?.label || key;
-  const pathName = path => path === 'native' ? 'Singularr Native' : 'Connected stack';
+  const pathName = path => path === 'native' ? 'Singularr' : 'External managers';
   const isManager = i => ['radarr', 'sonarr'].includes(i.type);
   const actionName = (i, action) => {
     if (action.id === 'edit' && i.type === 'radarr') return 'Assign an existing profile or change the movie folder during processing';
@@ -102,7 +102,7 @@
         <td data-guide-role="${id}">${MQ.guideStatus(r)}</td></tr>`;
     };
     return html`<div class="sv-guide">
-      <div class="mq-section-head"><h2>${native ? 'Using Singularr Native' : 'Using the Connected stack'}</h2>
+      <div class="mq-section-head"><h2>${native ? 'Using Singularr' : 'Using Radarr or Sonarr'}</h2>
         ${available('general') ? html`<a class="mq-link" href="#tab=general">Management settings ${icon('right', 'mq-icon--sm')}</a>` : ''}</div>
       <p>${native ? 'Check the media server, indexers and download client before searching. Review Import before relying on automatic placement.' :
         'Keep your Arr apps. Open Manage to test each connection and sync its library. Start read-only and allow individual actions in Access as needed.'}</p>
@@ -110,7 +110,7 @@
         !native ? html`<a class="mq-link" href="${roleHref('catalog')}">Connect a manager</a>` : ''}
       ${MQ.pathImpact?.link() || ''}
       <section class="mq-panel sv-library-check" data-library-check aria-label="Library check"></section>
-      <div class="mq-panel"><table><thead><tr><th>Role</th><th>Singularr Native${native ? ' · Current' : ''}</th><th>Connected stack${!native ? ' · Current' : ''}</th><th>This workspace</th></tr></thead>
+      <div class="mq-panel"><table><thead><tr><th>Role</th><th>Singularr${native ? ' · Current' : ''}</th><th>External managers${!native ? ' · Current' : ''}</th><th>This workspace</th></tr></thead>
         <tbody>${jobs.map(step)}</tbody></table></div>
       <div class="sv-next">
         <section><h3>Compare a release</h3><p>Open a movie or episode and search for releases. <a class="mq-link" href="${MQ.to('rules')}">Quality profiles</a> score them here. Saving a rule leaves Radarr and Sonarr profiles unchanged.</p></section>
@@ -136,9 +136,9 @@
           <button type="button" data-filter="issues">Needs attention <b></b></button>
           <a data-view="roles" href="${roleHref('')}">All roles</a>
           <a data-view="config" href="#tab=integrations&view=config">Configuration</a>
-          <a data-view="paths" href="#tab=integrations&view=paths">Connected vs Native</a>
+          <a data-view="paths" href="#tab=integrations&view=paths">Who manages what</a>
         </nav>
-        <span class="sv-path">${icon('layers', 'mq-icon--sm')}Management path: ${pathName(path)}</span>
+        <span class="sv-path">${icon('layers', 'mq-icon--sm')}Workspace default · ${pathName(path)}</span>
       </div>
       <p class="mq-callout" data-missing-service role="status" hidden></p>
       <div class="sv-gaps"></div>
@@ -420,7 +420,7 @@
   const movieOrShow = l => l && ['movie', 'show'].includes(l.kind);
   const native = l => l.management === 'native';
   const managerOf = l => native(l) || l.management === 'catalog' ? null : l.manager;
-  const mode = l => native(l) ? 'Singularr Native' : managerOf(l) ? 'Connected' : 'Catalog only';
+  const mode = l => native(l) ? 'Singularr' : managerOf(l) ? (l.kind === 'movie' ? 'Radarr' : 'Sonarr') : 'Catalog only';
   const disabled = x => MQ.raw(x ? ' disabled' : '');
   const name = x => x.name || x.typeLabel || x.id;
   const link = (to, label) => to ? html`<a class="mq-link" href="${to}">${label}</a>` : '';
@@ -470,9 +470,9 @@
       if (typeof choice?.monitored === 'boolean') add('Monitoring', choice.monitored ? 'Monitored' : 'Unmonitored', who, settings);
       else unknown('Monitoring', 'Manager has no reading for this selection', settings);
     } else if (denied(mon)) limited('Monitoring', 'Requires acquisition access');
-    else if (!ready) add('Monitoring', 'Unsupported', 'Monitoring requires a Native destination or a manager', libraryLink(), 'warn');
+    else if (!ready) add('Monitoring', 'Unsupported', 'Monitoring requires a Singularr destination or a manager', libraryLink(), 'warn');
     else if (!scope || typeof scope.monitored !== 'boolean') unknown('Monitoring', mon?.reason || 'No monitoring record', open);
-    else add('Monitoring', scope.monitored ? 'Monitored' : 'Unmonitored', info.reason || (t.engines?.length ? 'Native choice · Also listed by a manager' : 'Singularr Native'), open);
+    else add('Monitoring', scope.monitored ? 'Monitored' : 'Unmonitored', info.reason || (t.engines?.length ? 'Singularr choice · Also listed by a manager' : 'Singularr'), open);
     const profile = assigned ? managed?.profile : info?.profile || lib.profile;
     const profileName = !assigned && ws.profiles?.find(p => p.id === profile)?.label || profile;
     const rules = link(MQ.to('rules', null, { tab: 'profiles' }), 'Quality profiles');
@@ -513,7 +513,7 @@
       managerAction('Search', 'search');
       managerAction('Grab', 'grab');
     } else if (!ready || !key) {
-      const reason = !key ? 'Missing title identity' : 'Choose an indexed Native destination';
+      const reason = !key ? 'Missing title identity' : 'Choose an indexed Singularr destination';
       gap('Search', reason, libraryLink());
       gap('Grab', reason, libraryLink());
     } else if (!canRead) {
@@ -534,7 +534,7 @@
       else if (!writable.length) limited('Grab', 'Client or account lacks grab access', downloads);
       else if (writable.every(i => i.state === 'down')) offline('Grab', writable.map(name).join(', '), downloads);
       else if (!writable.some(i => i.state === 'ok')) unknown('Grab', 'Check download client health', downloads);
-      else unknown('Grab', 'Check the selected client, protocol and Usenet category in Native interactive search', open);
+      else unknown('Grab', 'Check the selected client, protocol and Usenet category in Singularr interactive search', open);
     }
     const queueLink = link(MQ.to('activity', null, { tab: 'queue', q: t.title }), 'Open queue');
     const jobs = queue?.data?.queue;
@@ -553,13 +553,13 @@
     } else {
       const worker = d.integrations.find(i => i.type === 'placement' && i.configured !== false);
       const placement = roleLink('import', 'Review import');
-      if (!ready || !lib.roots?.length) gap('Import', 'Choose a Native destination folder', libraryLink());
+      if (!ready || !lib.roots?.length) gap('Import', 'Choose a Singularr destination folder', libraryLink());
       else if (!d.placementWorker || !worker) gap('Import', 'Placement worker unavailable', placement);
       else if (worker.state === 'down') offline('Import', 'Placement worker offline', placement);
       else if (!worker.actions?.some(a => a.id === 'place' && a.access === 'act')) limited('Import', 'Enable placement for the worker', placement);
       else if (worker.state !== 'ok') unknown('Import', 'Check the placement worker', placement);
       else add('Import', 'Configured', 'Worker online · File checks still apply', placement);
-      if (!ready) add('Naming', 'Unsupported', 'Choose a Native library for import naming', libraryLink(), 'warn');
+      if (!ready) add('Naming', 'Unsupported', 'Choose a Singularr library for import naming', libraryLink(), 'warn');
       else add('Naming', 'Built in', 'Preview names on a title with files', link(MQ.to('rules', null, { tab: 'naming' }), 'Naming rules'));
       const scoring = link(MQ.to('rules', null, { tab: 'scoring', scoring: profile || '' }), 'How scoring works');
       if (!profile || info?.reason || scope?.stateReason === 'Quality profile unavailable') unknown('Upgrades', info?.reason || scope?.stateReason || 'Choose a quality profile', rules);

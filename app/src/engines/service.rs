@@ -55,6 +55,7 @@ pub struct EngineSet {
     pub placement_socket: Option<std::path::PathBuf>,
     pub(crate) recording_mounts: crate::homemovies::facts::Mounts,
     pub arrs: Vec<Arc<dyn LibraryEngine>>,
+    pub(crate) folder_clients: std::collections::HashMap<String, arr::ArrClient>,
     /// Every download client that is configured, torrents and usenet alike.
     pub download_clients: Vec<Arc<dyn DownloadClient>>,
     /// The Seerr integration requests are read from, when it is configured.
@@ -451,6 +452,11 @@ impl EngineSet {
             .with_processors(processors);
         // The reserved id can also belong to a configured integration. Only
         // the actual worker may keep its permissions or receive placements.
+        set.folder_clients = config
+            .arrs
+            .iter()
+            .filter_map(|a| arr::connect(a, out.clone()).map(|client| (a.id.clone(), client)))
+            .collect();
         set.recording_mounts = config.into();
         set.placement_socket = super::access::placement(config)
             .and(config.placement_socket.as_ref())
@@ -474,6 +480,7 @@ impl EngineSet {
         slots: Vec<EngineSlot>,
     ) -> EngineSet {
         EngineSet {
+            folder_clients: Default::default(),
             arrs,
             download_clients: download_clients.into_iter().collect(),
             request_sites: Vec::new(),
@@ -1162,6 +1169,7 @@ mod tests {
                         (Method::Post, "/api/v3/command"),
                         (Method::Post, "/api/v3/command"), // title-scoped rescan after placement
                         (Method::Delete, "/api/v3/queue/{id}"),
+                        (Method::Post, "/api/v3/rootfolder"),
                         (Method::Put, "/api/v3/movie/{id}"),
                         (Method::Delete, "/api/v3/moviefile/{id}"),
                         (Method::Post, "/api/v3/history/failed/{id}"),
@@ -1170,6 +1178,7 @@ mod tests {
                 );
                 assert!(rule.never.iter().any(|p| p == "/api/v3/movie/editor"));
                 assert!(rule.never.iter().any(|p| p == "/api/v3/moviefile/bulk"));
+                assert!(!rule.access.allows("manage-folders"));
                 assert!(!rule.access.allows("delete-file"));
                 assert!(!rule.access.allows("mark-failed"));
                 assert_eq!(rule.access.get(), Access::Read, "{origin}");

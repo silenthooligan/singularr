@@ -686,3 +686,156 @@ async fn removals_need_current_membership_exact_labels_and_both_permissions() {
     assert_eq!(puts(&out).len(), 1);
     assert_eq!(puts(&out)[0].1["tags"], json!([]));
 }
+
+#[tokio::test]
+async fn manager_folders_require_a_real_directory_named_grant_and_readback() {
+    let out = Recorded::new();
+    let (client, switch) = acting(ArrKind::Radarr, out.clone());
+    out.answer(
+        Method::Get,
+        "/system/status",
+        200,
+        r#"{"appName":"Radarr"}"#,
+    );
+    out.answer(Method::Get, "/rootfolder", 200, "[]");
+    out.answer(Method::Get,"/filesystem",200,r#"{"directories":[{"path":"/media/Film & TV/"},{"path":"/media/../other/"},{"path":"/elsewhere/"},{"path":"/media/deeper/child/"}]}"#);
+    out.answer(Method::Post, "/rootfolder", 201, "{}");
+    let path = "/media/Film & TV";
+    assert_eq!(client.folder_children("/media").await.unwrap(), [path]);
+    for bad in [
+        "",
+        "/",
+        "/media/.",
+        "relative",
+        "/media/../x",
+        "/media/Missing",
+        path,
+    ] {
+        assert!(client.save_manager_folder(bad, None).await.is_err());
+    }
+    let writes = || {
+        out.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == Method::Post)
+            .count()
+    };
+    assert_eq!(writes(), 0);
+    switch.set_actions([FOLDERS]);
+    for response in [r#"{"appName":"Sonarr"}"#, "{}", r#"{"appName":"Other"}"#] {
+        out.answer_once(Method::Get, "/system/status", 200, response, &[]);
+        assert!(client.save_manager_folder(path, None).await.is_err());
+        assert_eq!(writes(), 0);
+    }
+    assert!(
+        client.save_manager_folder(path, None).await.is_err(),
+        "an accepted post without readback is unconfirmed"
+    );
+    assert_eq!(writes(), 1);
+    out.answer_once(Method::Get, "/rootfolder", 200, "[]", &[]);
+    out.answer(
+        Method::Get,
+        "/rootfolder",
+        200,
+        r#"[{"path":"/media/Film & TV","accessible":true}]"#,
+    );
+    client.save_manager_folder(path, None).await.unwrap();
+    assert!(client.save_manager_folder(path, None).await.is_err());
+    assert_eq!(writes(), 2);
+    let sent = out.sent.lock().unwrap();
+    for r in sent.iter().filter(|r| r.method == Method::Post) {
+        assert_eq!(r.url, format!("{BASE_RADARR}/api/v3/rootfolder"));
+        let Body::Json(body) = &r.body else {
+            panic!("root folder")
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({"path":path})
+        );
+    }
+}
+
+#[tokio::test]
+async fn manager_folders_change_only_one_missing_movie_without_moving_files() {
+    let out = Recorded::new();
+    let (client, switch) = acting(ArrKind::Radarr, out.clone());
+    out.answer(
+        Method::Get,
+        "/system/status",
+        200,
+        r#"{"appName":"Radarr"}"#,
+    );
+    out.answer(
+        Method::Get,
+        "/rootfolder",
+        200,
+        r#"[{"path":"/old","accessible":true},{"path":"/new","accessible":true}]"#,
+    );
+    out.answer(
+        Method::Get,
+        "/filesystem",
+        200,
+        r#"{"directories":[],"files":[]}"#,
+    );
+    out.answer(
+        Method::Get,
+        "/api/v3/movie",
+        200,
+        r#"[{"id":7,"tmdbId":22}]"#,
+    );
+    out.answer(Method::Get, MOVIE, 200, &movie().to_string());
+    assert!(client.missing_movie(22).await.is_err());
+    let mut row = movie();
+    row["movieFile"] = Value::Null;
+    row["movieFileId"] = json!(0);
+    row["hasFile"] = json!(false);
+    out.answer(Method::Get, MOVIE, 200, &row.to_string());
+    let before = client.missing_movie(22).await.unwrap();
+    out.answer(Method::Put, MOVIE, 202, "{}");
+    for permission in [EDIT, FOLDERS] {
+        switch.set_actions([permission]);
+        assert!(
+            client
+                .save_manager_folder("/new", Some(&before))
+                .await
+                .is_err()
+        );
+    }
+    switch.set_actions([FOLDERS, EDIT]);
+    for listing in [
+        r#"{"directories":[]}"#,
+        r#"{"directories":[],"files":[{"path":"/new/Example (2004)"}]}"#,
+        r#"{"directories":[{"path":"/NEW/Example (2004)/"}],"files":[]}"#,
+        r#"{"directories":[{"path":"/elsewhere/unrelated/"}],"files":[]}"#,
+    ] {
+        out.answer_once(Method::Get, "/filesystem", 200, listing, &[]);
+        assert!(
+            client
+                .save_manager_folder("/new", Some(&before))
+                .await
+                .is_err()
+        );
+        assert!(puts(&out).is_empty());
+    }
+    out.answer_once(Method::Get, MOVIE, 200, &movie().to_string(), &[]);
+    assert!(
+        client
+            .save_manager_folder("/new", Some(&before))
+            .await
+            .is_err()
+    );
+    assert!(puts(&out).is_empty());
+    out.answer_once(Method::Get, MOVIE, 200, &row.to_string(), &[]);
+    row["rootFolderPath"] = json!("/new");
+    row["path"] = json!("/new/Example (2004)");
+    out.answer(Method::Get, MOVIE, 200, &row.to_string());
+    client
+        .save_manager_folder("/new", Some(&before))
+        .await
+        .unwrap();
+    assert_eq!(
+        puts(&out),
+        [(format!("{BASE_RADARR}{MOVIE}?moveFiles=false"), row)]
+    );
+}

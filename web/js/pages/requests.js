@@ -424,7 +424,7 @@
     const heading = r.note || 'Awaiting an update';
     return MQ.drawer({
       title: html`<a href="${MQ.link(t.id)}">${t.title}</a>${t.year ? html` <span class="muted">(${t.year})</span>` : ''}`,
-      label: t.title, sub: 'Viewer request · Connected stack',
+      label: t.title, sub: 'Viewer request · External managers',
       body: html`
         <h4>Status</h4>${MQ.stateDot(r.status, heading)}
         ${ATTENTION.includes(r.status) ? html`<p class="dl-recovery">Check the request in Seerr before submitting it again.</p>` : ''}
@@ -720,7 +720,7 @@
       });
     }
   }
-  /* A request fulfilled by Singularr Native opens its own drawer, with the owner's decisions. */
+  /* A request fulfilled by Singularr opens its own drawer, with the owner's decisions. */
   function openNative(id) {
     const r = natives?.rows.get(id);
     if (!r || !MQ.nativeRequests.enabled()) return;

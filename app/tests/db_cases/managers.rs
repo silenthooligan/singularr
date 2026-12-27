@@ -893,15 +893,15 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    // Nine for Radarr, five for Sonarr, a grab for qBittorrent and a request for Seerr.
-    for action in ["delete-file", "mark-failed"] {
+    // Ten for Radarr, five for Sonarr, a grab for qBittorrent and a request for Seerr.
+    for action in ["delete-file", "mark-failed", "manage-folders"] {
         assert!(recorded.contains(&("radarr".to_owned(), action.to_owned())));
         assert!(!book.allows("radarr", action));
     }
     assert!(recorded.contains(&("radarr".to_owned(), "import-edit".to_owned())));
     assert!(!book.allows("radarr", "import-edit"));
     assert!(recorded.contains(&("seerr".to_owned(), "request".to_owned())));
-    assert_eq!(recorded.len(), 16, "{recorded:?}");
+    assert_eq!(recorded.len(), 17, "{recorded:?}");
 
     // The last start knew three of Radarr's four actions and two of Sonarr's.
     sqlx::query(
@@ -969,6 +969,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     manager.as_array_mut().unwrap().extend([
         json!({"id":"delete-file","label":"Recycle a movie file from import rules","access":"read"}),
         json!({"id":"mark-failed","label":"Mark a movie grab as failed from import rules","access":"read"}),
+        json!({"id":"manage-folders","label":"Add root folders and assign folders to missing movies","access":"read"}),
     ]);
 
     // All integrations, including the request site, start read-only.
@@ -1575,7 +1576,13 @@ async fn a_settings_key_cannot_enable_request_or_import_actions() {
     let (settings, _) = granted(&state, "settings", vec![Grant::whole(Area::Settings)]).await;
     let key = &[("authorization", settings.as_str())];
     let app = routes::router(state.clone());
-    for action in ["request", "import-edit", "delete-file", "mark-failed"] {
+    for action in [
+        "request",
+        "import-edit",
+        "delete-file",
+        "mark-failed",
+        "manage-folders",
+    ] {
         let body = serde_json::json!({"actions":{(action):"act","edit":"act"}}).to_string();
         let (status, _, problem) = call(
             &app,
@@ -1601,7 +1608,7 @@ async fn a_settings_key_cannot_enable_request_or_import_actions() {
     assert!(!state.engines.access.allows("radarr", "import-edit"));
     let owner = &[("x-auth-request-email", "owner@example.com")];
     for (value, acting) in [("act", true), ("read", false)] {
-        let body = serde_json::json!({"actions":{"import-edit":value,"delete-file":value,"mark-failed":value}}).to_string();
+        let body = serde_json::json!({"actions":{"import-edit":value,"delete-file":value,"mark-failed":value,"manage-folders":value}}).to_string();
         let (status, _, result) = call(
             &app,
             "PATCH",
@@ -1611,7 +1618,12 @@ async fn a_settings_key_cannot_enable_request_or_import_actions() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{result}");
-        for action in ["import-edit", "delete-file", "mark-failed"] {
+        for action in [
+            "import-edit",
+            "delete-file",
+            "mark-failed",
+            "manage-folders",
+        ] {
             assert_eq!(state.engines.access.allows("radarr", action), acting);
             assert!(!state.engines.access.allows("sonarr", action));
         }
@@ -1717,5 +1729,74 @@ async fn successful_manager_sync_withholds_an_echoed_key_from_status() {
         .unwrap();
     let state = statuses(&t.pool, &set).await.unwrap();
     assert!(state[0].ok && state[0].version.is_none());
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn manager_folders_reject_keys_and_stale_confirmations() {
+    let Some(t) = TestDb::new("manager_folders").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let state = state_on(
+        &t.pool,
+        Journal::new(),
+        &[("RADARR_API_KEY", "test-key")],
+        recorded.clone(),
+    );
+    let (settings, _) = granted(&state, "settings", vec![Grant::whole(Area::Settings)]).await;
+    let key = &[("authorization", settings.as_str())];
+    let owner = &[("x-auth-request-email", "owner@example.com")];
+    let app = routes::router(state);
+    let browse = "/api/v1/manager-folders/radarr/browse";
+    let save = "/api/v1/manager-folders/radarr/save";
+    assert_eq!(
+        call(&app, "POST", browse, key, Some("{}")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    recorded.answer(Method::Get, "/rootfolder", 200, "[]");
+    let (status, _, view) = call(&app, "POST", browse, owner, Some("{}")).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["canRegister"], false);
+    let body = serde_json::json!({"revision":view["revision"],"path":"/movies","confirm":true})
+        .to_string();
+    assert_eq!(
+        call(&app, "POST", save, owner, Some(&body)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PATCH",
+            "/api/v1/integrations/radarr",
+            owner,
+            Some(r#"{"actions":{"manage-folders":"act"}}"#)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "POST", save, key, Some(&body)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    recorded.answer(
+        Method::Get,
+        "/rootfolder",
+        200,
+        r#"[{"path":"/other","accessible":true}]"#,
+    );
+    assert_eq!(
+        call(&app, "POST", save, owner, Some(&body)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(
+        recorded
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.method == Method::Get)
+    );
     t.drop_db().await;
 }

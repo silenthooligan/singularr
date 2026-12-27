@@ -63,6 +63,7 @@ pub(super) const NEVER_SONARR: [&str; 6] = [
 /// The action that imports one processed file into its title, and the one that changes a movie.
 pub const IMPORT_FILE: &str = "import-file";
 pub const EDIT: &str = "edit";
+pub const FOLDERS: &str = "manage-folders";
 pub const IMPORT_EDIT: &str = "import-edit";
 pub const DELETE_FILE: &str = "delete-file";
 pub const MARK_FAILED: &str = "mark-failed";
@@ -105,6 +106,10 @@ pub const RADARR_ACTIONS: &[Action] = &[
     Action {
         id: MARK_FAILED,
         label: "Mark a movie grab as failed from import rules",
+    },
+    Action {
+        id: FOLDERS,
+        label: "Add root folders and assign folders to missing movies",
     },
 ];
 
@@ -276,6 +281,12 @@ pub fn calls(kind: ArrKind) -> Calls {
     // and whether its files move. What may differ from the record read is held at the send.
     let calls = match kind {
         ArrKind::Radarr => calls
+            .act_with(
+                FOLDERS,
+                Method::Post,
+                "/api/v3/rootfolder",
+                BodyRule::new().only("", &["path"]).text("/path"),
+            )
             .act_with_query(
                 EDIT,
                 Method::Put,

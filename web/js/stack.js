@@ -102,7 +102,7 @@
       const working = services.filter(configured);
       const builtIn = BUILT_IN[path].includes(r.id) && (r.id !== 'import' || !!f.nativeImport);
       const required = REQUIRED[path].includes(r.id);
-      /* A role on Native that only types selecting the Connected stack would fill (Import, while the server imports
+      /* A role on Native that only types selecting the External managers would fill (Import, while the server imports
          nothing): adding one leaves Native, so the role is Off here, not a step to take. */
       const fillers = (f.types || []).filter(t => r.groups.includes(t.group) && (!r.types || r.types.includes(t.type)));
       const leavesNative = path === 'native' && !builtIn && !required && fillers.length > 0 && fillers.every(t => t.selectsConnected);
@@ -188,16 +188,16 @@
     return { path: pathOf(d), integrations, types: d.types || [], feeds, placementWorker: !!d.placementWorker, nativeImport: !!d.nativeImport, portal: ws?.portal || null, answer: d };
   }
 
-  /* A change of management path. The Connected stack needs a configured manager, as the server says; a switch is
+  /* A change of management path. The External managers needs a configured manager, as the server says; a switch is
      asked about first, in the words of who decides what to grab and who writes the files on the path taken. A change
      of path removes no title. */
   const NEEDS_MANAGER = 'Needs a configured Radarr or Sonarr';
-  /** The managers configured in an integrations answer: its integrations of a type that selects the Connected stack. */
+  /** The managers configured in an integrations answer: its integrations of a type that selects the External managers. */
   const managersOf = d => {
     const selecting = new Set((d?.types || []).filter(t => t.selectsConnected).map(t => t.type));
     return (d?.integrations || []).filter(i => selecting.has(i.type) && configured(i));
   };
-  /** The managers to add where the Connected stack has none, as Setup offers them: a link to each one's form in
+  /** The managers to add where the External managers has none, as Setup offers them: a link to each one's form in
       Settings. types: the integrations answer's types. */
   const managerLinks = types => (types || []).filter(t => t.selectsConnected)
     .map(t => MQ.html`<a class="mq-chip" href="${MQ.to('settings')}#tab=integrations&configure=${encodeURIComponent(t.type)}">${t.label}</a>`);
@@ -208,7 +208,7 @@
   /** Asks before the management path changes to `to`; resolves true when the switch goes ahead. placed: the placement
       worker copies a completed download into the library (places); else it stays in the download client. */
   const confirmPath = (to, placed) => MQ.pathImpact?.enabled() ? MQ.pathImpact.review(to, placed) : MQ.ask(
-    to === 'connected' ? 'Switch to the Connected stack?' : 'Switch to Singularr Native?',
+    to === 'connected' ? 'Use Radarr or Sonarr by default?' : 'Use Singularr by default?',
     `${to === 'connected' ? 'Radarr and Sonarr decide what to grab and write the files'
       : placed ? 'Built-in search decides what to grab and completed downloads are copied into the library'
         : 'Built-in search decides what to grab and completed downloads stay in the download client'}; no title is removed`,

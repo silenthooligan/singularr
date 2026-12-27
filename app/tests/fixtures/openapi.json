@@ -7439,6 +7439,140 @@
         }
       }
     },
+    "/api/v1/manager-folders/{id}/browse": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "description": "**Grant:** the owner alone. Save requires Radarr's manage-folders action. A movie assignment also requires edit.",
+        "operationId": "browse",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowseManagerFolders"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagerFolders"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/manager-folders/{id}/save": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "description": "**Grant:** the owner alone. Save requires Radarr's manage-folders action. A movie assignment also requires edit.",
+        "operationId": "save",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveManagerFolder"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagerFolders"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagerFolders"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/metadata/collections/{id}": {
       "get": {
         "tags": [
@@ -22243,6 +22377,27 @@
           }
         }
       },
+      "BrowseManagerFolders": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty to start at the manager's volumes. Omit to read only registered roots."
+          },
+          "tmdb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For an existing Radarr entry without a movie file."
+          }
+        },
+        "additionalProperties": false
+      },
       "BrowseTile": {
         "type": "object",
         "description": "A genre, a studio or a network as Discover shows it; `key` is its list.",
@@ -34726,6 +34881,67 @@
           }
         }
       },
+      "ManagerFolders": {
+        "type": "object",
+        "required": [
+          "manager",
+          "name",
+          "kind",
+          "roots",
+          "children",
+          "canRegister",
+          "canAssign",
+          "revision"
+        ],
+        "properties": {
+          "canAssign": {
+            "type": "boolean"
+          },
+          "canRegister": {
+            "type": "boolean"
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "kind": {
+            "type": "string"
+          },
+          "manager": {
+            "type": "string"
+          },
+          "movie": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Movie"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "string"
+          },
+          "roots": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Root"
+            }
+          }
+        }
+      },
       "ManagerFormat": {
         "type": "object",
         "required": [
@@ -35067,6 +35283,35 @@
           }
         },
         "additionalProperties": false
+      },
+      "Movie": {
+        "type": "object",
+        "required": [
+          "id",
+          "tmdb",
+          "title",
+          "path",
+          "root"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "path": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
       },
       "MovieBrowse": {
         "type": "object",
@@ -44340,6 +44585,23 @@
           }
         }
       },
+      "Root": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "accessible": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
       "RootObservation": {
         "type": "object",
         "description": "Observed by the named process during the last owner storage check. Folder\nvisibility is not evidence of another process's access or a placement receipt.",
@@ -45462,6 +45724,33 @@
           },
           "revision": {
             "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SaveManagerFolder": {
+        "type": "object",
+        "required": [
+          "path",
+          "revision",
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "tmdb": {
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64"
           }
         },

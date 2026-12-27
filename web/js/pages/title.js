@@ -23,7 +23,7 @@
     const page = show ? 'shows' : 'movies';
     if (!lib) return html`<p class="mq-section-note">Selected library unavailable. <a class="mq-link" href="${MQ.to(page)}">Open ${page}</a></p>`;
     const native = lib.management ? lib.management === 'native' : Number.isSafeInteger(lib.nativeSearchRevision);
-    const who = native ? 'Singularr Native' : lib.management === 'catalog' ? 'Catalog only' : lib.manager ? fileSource(lib) : 'Media server';
+    const who = native ? 'Singularr' : lib.management === 'catalog' ? 'Catalog only' : lib.manager ? fileSource(lib) : 'Media server';
     return html`<p class="mq-section-note" data-title-library>
       <a class="mq-link" href="${MQ.to(page, {library:chosen})}">${lib.name}</a> · ${who} · Files from all libraries
     </p>`;
@@ -965,10 +965,27 @@
     load();
   }
 
+  // A title can aggregate several libraries. Its first manager is never
+  // enough to pick a write target, even for a movie with no files.
+  function folderManager(t) {
+    if (!MQ.live || !chosen || show || MQ.caller?.kind !== 'owner' || filesOf(t).length ||
+        t.placedFiles?.length || !/^movie-[1-9][0-9]*$/.test(t.id) || t.id !== id ||
+        !Number.isSafeInteger(Number(id.slice(6)))) return null;
+    const matches = (MQ.workspace?.libraries || []).filter(l => l.kind === 'movie' && l.id === chosen);
+    const lib = matches[0];
+    // The workspace omits management for a discovered Plex section.
+    const discovered = lib?.plexKey && !lib.ownerDefined && (lib.management == null || lib.management === 'discovery');
+    if (matches.length !== 1 || !(lib.management === 'connected' || discovered) ||
+        !lib.manager || lib.manager !== t.library?.manager || Number.isSafeInteger(lib.nativeSearchRevision)) return null;
+    const managers = (MQ.workspace?.integrations || []).filter(i=>i.id === lib.manager);
+    return managers.length === 1 && managers[0].type === 'radarr' && managers[0].configured !== false ? managers[0] : null;
+  }
   function filesBand(t) {
     const lib = t.library;
     const rows = fileRows(t);
-    const monitoring = html`${placedFiles(t)}${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div><div data-failed-releases></div>` : ''}`;
+    const radarr = folderManager(t);
+    const monitoring = html`${radarr ? html`<div class="mf-title"><b>Managed by Radarr · ${radarr.name}</b>
+      <button type="button" class="mq-btn mq-btn--sm" data-radarr-folder="${radarr.id}">Change movie folder</button></div>` : ''}${placedFiles(t)}${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div><div data-failed-releases></div>` : ''}`;
     if (t.placedFiles?.length && !rows.length && matchMedia('(min-width: 901px)').matches) return band('library', 'Files', monitoring);
     if (plexOnly(t) && !rows.some(r => !r.missing)) return band('library', 'Files', html`${monitoring}<p class="mq-file-summary">${plexLibraries(lib)} <span>File details unknown</span></p>`);
     if (!lib || !rows.length) return band('library', 'Files', html`${monitoring}<div class="mq-files-empty">${askBox(t)}</div>`);
@@ -1610,6 +1627,10 @@
         ${show ? seasonsBand(t) : filesBand(t)}${overviewBand(t)}${castBand(t)}${crewBand(t)}${videosBand(t)}${relatedBand(t)}${historyBand(t)}`);
       if (t.processing && MQ.proc) MQ.proc.summary();
       show ? wireSeasons(t, root) : wireFiles(t, root);
+      $('[data-radarr-folder]',root)?.addEventListener('click',e=>{
+        const manager = folderManager(t);
+        if (manager && manager.id === e.currentTarget.dataset.radarrFolder) MQ.managerFolders(manager.id,'movie',Number(id.slice(6)));
+      });
       $('[data-rename-preview]', root)?.addEventListener('click', () => previewNames(t));
       wireMonitoring(t, root);
       wireFailed(t, root);

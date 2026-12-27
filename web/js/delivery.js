@@ -82,7 +82,7 @@
     const watch = { tab: 'history', title: id, range: 'all' };
     if (single) Object.assign(watch, { season: String(d.season), episode: String(d.episodes[0]) });
     const stamp = d.availableAt || d.updatedAt || d.reportedAt || latest(d);
-    const responsible = d.availableAt ? 'Media server' : d.importId ? 'Singularr Native' : d.client;
+    const responsible = d.availableAt ? 'Media server' : d.importId ? 'Singularr' : d.client;
     return html`<section class="dl-summary" data-delivery="${d.act}">
       <header><strong data-tone="${tone}">${label}</strong><small>${responsible} · ${fmt.datetime(stamp)}</small></header>
       <p>${d.conflict ? next : d.reason || next}</p>

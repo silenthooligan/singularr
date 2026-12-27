@@ -57,7 +57,7 @@ MQ.libraryContext = (root, ws, kind, libs, selected) => {
     const manager = item ? item.manager : current?.manager;
     const connected = manager && !native && mode !== 'catalog';
     const service = connected && ws.integrations?.find(i => i.id === manager);
-    const who = native ? 'Singularr Native' : connected ? service?.name || manager :
+    const who = native ? 'Singularr' : connected ? service?.name || manager :
       mode === 'catalog' ? 'Catalog only' : current ? 'Media server' : '';
     const profile = connected && !item?.ownerDefined && !(item?.configured && mode === 'connected') ? null : item?.profile;
     const profileName = ws.profiles?.find(p => p.id === profile)?.label || profile;
@@ -72,7 +72,7 @@ MQ.libraryContext = (root, ws, kind, libs, selected) => {
     } else if (!current) {
       const count = libs.filter(l => l.management === 'native' || Number.isSafeInteger(l.nativeSearchRevision)).length;
       facts.innerHTML = String(html`${text('Sources', MQ.plural(libs.length, 'library', 'libraries'))}
-        ${text('Singularr Native', count ? MQ.plural(count, 'library', 'libraries') : 'No destinations')}
+        ${text('Singularr', count ? MQ.plural(count, 'library', 'libraries') : 'No destinations')}
         ${text('Quality profile', 'Per title')}`);
     } else {
       const status = service?.state === 'down' ? ' · Offline' : '';

@@ -12,7 +12,7 @@
 
   /* Each step's place in the steps and its heading. */
   const STEPS = {
-    path: ['Management', 'Choose the management path'],
+    path: ['Management', 'Who manages your libraries?'],
     server: ['Media server', 'Connect the media server'],
     downloads: ['Download client', 'Add a download client'],
     indexers: ['Indexers', 'Add indexers'],
@@ -77,8 +77,8 @@
       let ctl = null;
 
       const pathField = fields.find(f => f.key === 'general.managementPath');
-      const pathNames = { native: 'Singularr Native', connected: 'Connected stack' };
-      /* The managers configured: the integrations of a type whose configuration selects the Connected stack, as the
+      const pathNames = { native: 'Manage with Singularr', connected: 'Keep Radarr or Sonarr' };
+      /* The managers configured: the integrations of a type whose configuration selects the External managers, as the
          server says per type. */
       const installedManagers = () => MQ.stack.managersOf({ types: [...types.values()], integrations: integrations() });
       const currentPath = () => pathField?.value || (installedManagers().length ? 'connected' : 'native');
@@ -121,19 +121,19 @@
         const locked = !pathField?.editable || (MQ.live && MQ.sampled.has('settings.json'));
         const incomplete = MQ.live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches
           ? integrations().filter(i => ['radarr', 'sonarr'].includes(i.type) && i.configured === false) : [];
-        const guidance = managers ? `Configured services: ${managers}. To use Native, remove their connection settings and recreate the workspace service.`
+        const guidance = managers ? `Installed managers · ${managers}. Choose who manages each library in Settings → Libraries.`
           : pathField?.source === 'environment' ? 'The deployment sets the path with SINGULARR_MANAGEMENT_PATH.'
           : 'This account can view the current setup path.';
         body.innerHTML = String(html`<fieldset class="su-paths-choice"><legend class="sr">Management path</legend>
-          ${[['native', 'Catalog, search, grabs, requests and playback history built in'],
-             ['connected', MQ.connectedSetup.enabled() ? 'Keep my Arr apps for catalog, search and import' : 'Radarr and Sonarr keep the catalog, search and import']].map(([value, copy]) => html`
+          ${[['native', 'Singularr chooses releases, sends downloads and places files when import is enabled. Connect an indexer, a download client and Plex.'],
+             ['connected', MQ.connectedSetup.enabled() ? 'Radarr manages movies and Sonarr manages shows. Review them from Singularr.' : 'Radarr and Sonarr keep the catalog, search and import']].map(([value, copy]) => html`
             <label class="su-path-card"><input type="radio" name="managementPath" value="${value}"${raw(picked === value ? ' checked' : '')}>
             <span><b>${pathNames[value]}</b><small>${copy}</small></span></label>`)}
           </fieldset>
-          ${MQ.connectedSetup.enabled() ? html`<p class="su-note">Native manages your media in Singularr. In Connected stack, Radarr or Sonarr stays in charge of its files. This sets the workspace default. Choose a manager and destination folders per library in Settings.</p>` : ''}
+          ${MQ.connectedSetup.enabled() ? html`<p class="su-note">This sets the workspace default. Choose a different manager for each library in <a class="mq-link" href="/settings#tab=libraries">Settings → Libraries</a>.</p>` : ''}
           ${MQ.pathImpact?.link() || ''}
           <div class="su-path-details" aria-live="polite"></div>
-          ${locked ? html`<p class="su-note">Current path · ${pathNames[active]}<span>${guidance}</span></p>` : ''}
+          ${locked ? html`<p class="su-note">Workspace default · ${pathNames[active]}<span>${guidance}</span></p>` : ''}
           ${!locked && !installedManagers().length ? html`<p class="su-need" data-path-need hidden><span>${MQ.stack.NEEDS_MANAGER}</span><span class="su-need-links">${[...types.values()].filter(t => t.selectsConnected).map(service)}</span></p>` : ''}
           ${incomplete.length ? html`<div class="su-need"><span>Finish an existing connection before adding a new manager.</span>
             <span class="su-need-links">${incomplete.map(i => html`<a class="mq-chip" data-incomplete-manager="${i.id}" href="${MQ.to('settings', null, {tab:'integrations',service:i.id,open:i.id})}">Manage ${i.name} · ${i.id}</a>`)}</span></div>` : ''}
@@ -146,7 +146,7 @@
         MQ.pathImpact?.mount(body);
         /* The stack of the path picked: what each role needs on it, in the words Settings uses. Import is built in
            only where the server imports; until then it is Off on Native, as in Settings, since only a manager would
-           fill it and a manager selects the Connected stack. */
+           fill it and a manager selects the External managers. */
         function describe() {
           const roles = MQ.stack.build({ path: picked, integrations: [], types: [...types.values()], feeds: [], nativeImport: !!ints?.nativeImport });
           const word = r => (r.builtIn ? 'Built in' : r.leavesNative ? 'Off' : r.required ? 'Required' : 'Optional');
@@ -157,7 +157,7 @@
           if (kicker) kicker.textContent = `Step 1 of ${ids().length}`;
           const next = $('[data-continue-path]', root);
           next.disabled = savingPath || (locked && picked !== active);
-          /* A switch to the Connected stack needs a configured manager; a Connected stack saved before stays. */
+          /* A switch to the External managers needs a configured manager; a External managers saved before stays. */
           const refused = !!$('[data-path-need]', body) && picked === 'connected' && picked !== active;
           $('[data-path-need]', body)?.toggleAttribute('hidden', !refused);
           if (refused) { next.setAttribute('aria-disabled', 'true'); next.dataset.tip = MQ.stack.NEEDS_MANAGER; }
@@ -317,9 +317,9 @@
           empty: { title: 'No libraries', text: '', icon: 'layers' },
           columns: [
             { key: 'name', label: 'Library', always: true, m: 'main', render: l => html`<span class="su-lib">${icon(l.kind, 'mq-icon--sm')}<span class="mq-cell-two"><b>${l.name}</b><small>${MQ.join([l.name === KIND[l.kind] ? '' : KIND[l.kind] || humanize(l.kind), held(l), fmt.size(l.size)], ' · ')}</small></span></span>` },
-            { key: 'manager', label: 'Manager', m: 'side', render: l => setup.media(l) ? setup.owner(l, name) : (l.manager ? name(l.manager) : l.management === 'native' ? 'Singularr Native' : html`<span class="muted">None</span>`) },
+            { key: 'manager', label: 'Manager', m: 'side', render: l => setup.media(l) ? setup.owner(l, name) : (l.manager ? name(l.manager) : l.management === 'native' ? 'Singularr' : html`<span class="muted">None</span>`) },
             { key: 'folders', label: 'Folders', m: 'sub', sort: false, td: 'c-wrap', render: l => setup.media(l) ? html`<span class="su-paths">${l.plexKey ? `Plex section ${l.plexKey}` : 'No linked section'}
-              <small>${l.ownerDefined && l.roots?.length ? 'Destination · ' + l.roots.join(', ') : 'No Native destination'}</small></span>` : html`<span class="su-paths">${(l.locations || []).map((p, n) => html`<code>${p}</code>${l.manager && l.roots?.[n] && l.roots[n] !== p ? html`<span class="muted"> as ${l.roots[n]}</span>` : ''}`)}</span>` },
+              <small>${l.manager ? 'Folders in ' + setup.owner(l,name) : l.ownerDefined && l.roots?.length ? 'Destination · ' + l.roots.join(', ') : 'No destination assigned'}</small></span>` : html`<span class="su-paths">${(l.locations || []).map((p, n) => html`<code>${p}</code>${l.manager && l.roots?.[n] && l.roots[n] !== p ? html`<span class="muted"> as ${l.roots[n]}</span>` : ''}`)}</span>` },
             ...(setup.desktop() && MQ.permits('settings') ? [{key:'setup', label:'Setup', sort:false, render:l => html`<div class="st-folder-actions">
               <a class="mq-btn mq-btn--sm" href="${edit(setup.media(l) && MQ.folderRoutes() ? {tab:'folders', library:l.id} : {open:l.id})}">Folders</a>
               ${setup.media(l) && MQ.folderRoutes() ? html`<a class="mq-btn mq-btn--sm" href="${edit({library:l.id})}">Check library</a>` : ''}

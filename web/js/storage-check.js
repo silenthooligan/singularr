@@ -88,7 +88,7 @@
         show(data.rows);
         const blocked = data.rows.filter(r => r.status === 'blocked').length;
         const unknown = data.rows.filter(r => r.status === 'unknown').length;
-        message.textContent = [data.managementPath === 'native' ? 'Singularr Native' : 'Connected stack',
+        message.textContent = [data.managementPath === 'native' ? 'Singularr' : 'External managers',
           required === null ? '' : capacity(required) + ' to import',
           blocked ? blocked + ' blocked' : '', unknown ? unknown + ' unverified' : ''].filter(Boolean).join(' · ');
       } catch (error) {

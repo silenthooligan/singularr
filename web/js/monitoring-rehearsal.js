@@ -71,7 +71,7 @@
     const moved=Object.values(bindings);
     if (!m.native || Object.keys(m.native).some(k=>moved.some(t=>k===t||k.startsWith(t+'/')) &&
         (!Object.hasOwn(choices,k) || m.native[k]!==choices[k])))
-      return stop('Compare the existing Native overrides first.');
+      return stop('Compare the existing Singularr overrides first.');
     const watch=[...new Set(m.list)].filter(n=>!excluded.has(n)).map(n=>targetKey(m,n));
     const original=snapshot(m);
     const after=snapshot(m);
@@ -89,7 +89,7 @@
     const baseline=forward(plan.original).after;
     if(!baseline) return stop('The original snapshot is incomplete.');
     const changes=[];
-    for(const [field,label] of [['titles','Manager choices or version identities'],['native','Native monitoring'],
+    for(const [field,label] of [['titles','Manager choices or version identities'],['native','Singularr monitoring'],
       ['list','Watch list'],['excluded','Exclusions'],['history','History'],['claims','Importer assignments']])
       if(!equal(now[field],baseline[field])) changes.push(label);
     for(const key of ['source','manager','library','kind','folder','client','category','complete'])
@@ -137,9 +137,9 @@
       <dl class="pi-facts">
         ${fact('Selected titles', !fresh || unavailable ? 'Incomplete evidence. Check both readings and open one title at a time.' :
           unique.length+' of '+relevant.length+' manager titles have a single identity here. '+relevant.filter(t=>!t.retained).length+' at risk on removal.')}
-        ${fact('Saved choices',fresh && !unavailable ? known.length+' explicit choices here. '+different.length+' disagree with Native.' : 'Review the incomplete scope list.')}
+        ${fact('Saved choices',fresh && !unavailable ? known.length+' explicit choices here. '+different.length+' disagree with Singularr.' : 'Review the incomplete scope list.')}
         ${fact('Import ownership',unsettled ? 'Check queued work and let both sides finish.' : 'Confirm one importer per folder and client category. An empty queue cannot verify ownership.')}
-        ${fact('Target',s.mode==='native' && r.nativeProfile ? 'Native profile '+r.nativeProfile : 'No verified Native destination and profile. Check Library settings.')}
+        ${fact('Target',s.mode==='native' && r.nativeProfile ? 'Singularr profile '+r.nativeProfile : 'No verified Singularr destination and profile. Check Library settings.')}
       </dl>
       <details><summary>Current section · Workflow checks</summary>
       <p>These checks apply to the saved mode. A delegated step depends on the manager.</p>
@@ -175,10 +175,10 @@
           <button type="button" class="mq-btn mq-btn--sm" data-practice="reset">Reset sample</button>
         </div>
         <div role="status" aria-live="polite"><b>${note}</b></div>
-        ${conflict?html`<div class="pi-file"><p>Upcoming title · Previous manager on · Native off</p>
+        ${conflict?html`<div class="pi-file"><p>Upcoming title · Previous manager on · Singularr off</p>
           <button type="button" class="mq-btn mq-btn--sm" data-practice="resolve">Restore original choice</button></div>`:''}
         <dl class="pi-facts">
-          ${fact('Importer',plan?'Native owns the sample folder and client category.':'Previous manager owns both routes.')}
+          ${fact('Importer',plan?'Singularr owns the sample folder and client category.':'Previous manager owns both routes.')}
           ${fact('Monitoring',isShow?'Series on · Specials and season 1 off · S01E02 on':'Movie on · Theatrical and Extended tracked separately')}
           ${fact('No files yet','Missing title off · Upcoming title '+(plan?.after.native[targetKey(base,203)]===false?'off':'on'))}
           ${fact('List entries',plan?plan.watch.length+' distinct after exclusion. List membership does not override monitoring.':'Four entries include one duplicate and one exclusion.')}
@@ -195,14 +195,14 @@
         draw('Sample transferred. The previous manager is disconnected.');
       } else if(action==='change' && plan) {
         plan.after.native[targetKey(plan.original,203)]=false;
-        draw('The upcoming title is now off in Native. Try returning.');
+        draw('The upcoming title is now off in Singularr. Try returning.');
       } else if(action==='resolve' && plan) {
         const key=targetKey(plan.original,203);
         plan.after.native[key]=plan.choices[key];
         draw('Upcoming title restored to on. Rehearse return to check for other changes.');
       } else if(action==='return' && plan) {
         const result=reverse(plan,plan.after);
-        if(result.blocked) draw(result.blocked,result.changes?.includes('Native monitoring'));
+        if(result.blocked) draw(result.blocked,result.changes?.includes('Singularr monitoring'));
         else {plan=null;draw('Sample restored. The previous manager has its original choices and history.');}
       } else {
         if(action==='switch') kind=kind==='show'?'movie':'show';

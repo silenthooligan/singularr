@@ -92,7 +92,7 @@ def check(browser, base, width):
     panel = page.get_by_role("region",name="Storage check")
     row = panel.get_by_role("row")
     expect(row.filter(has_text="/imports/tv")).to_contain_text("Mount the import folder read-write.")
-    expect(panel).to_contain_text("Singularr Native")
+    expect(panel).to_contain_text("Singularr")
     expect(panel).to_contain_text("1 blocked")
     expect(panel).to_contain_text("1 unverified")
     assert reads == [None]
@@ -101,7 +101,7 @@ def check(browser, base, width):
     page.goto(base + "/activity")
     tab = page.get_by_role("tab",name="Storage",exact=True)
     tab.press("Enter")
-    expect(panel).to_contain_text("Connected stack")
+    expect(panel).to_contain_text("External managers")
     expect(row.filter(has_text="Radarr")).to_contain_text("/library/movies")
     expect(row.filter(has_text="Radarr")).to_contain_text("Review the manager path mapping.")
     expect(row.filter(has_text="qBittorrent")).to_contain_text("Free space unknown")
@@ -187,7 +187,7 @@ def check(browser, base, width):
     for grant in ("library","all"):
         state["grants"] = [{"area":grant}]
         page.reload()
-        expect(panel).to_contain_text("Connected stack")
+        expect(panel).to_contain_text("External managers")
         expect(row.filter(has_text="Radarr")).to_contain_text("/library/movies")
     assert not errors, errors
     page.close()

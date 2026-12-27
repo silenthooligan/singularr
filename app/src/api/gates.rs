@@ -581,6 +581,8 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/requests/intents/{id}/decline"),
     ("post", "/requests/intents/{id}/search"),
     ("post", "/requests/intents/{id}/retry"),
+    ("post", "/manager-folders/{id}/browse"),
+    ("post", "/manager-folders/{id}/save"),
     ("get", "/manager-connections/{id}"),
     ("put", "/manager-connections/{id}"),
     ("get", "/integrations/plex/connection"),
@@ -878,6 +880,8 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Request and account removals"
         } else if path == "/settings/credential" {
             "Reading a service credential"
+        } else if path.starts_with("/manager-folders/") {
+            "Manager folders"
         } else if path == "/manager-connections/{id}" {
             "Manager connection credentials"
         } else if path == "/integrations/plex/connection" {
@@ -959,6 +963,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     }
     if path == "/settings/credential" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's same-origin browser session only.".into();
+    }
+    if path.starts_with("/manager-folders/") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone. Save requires Radarr's manage-folders action. A movie assignment also requires edit.".to_string();
     }
     if path == "/manager-connections/{id}" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner alone can maintain a workspace manager credential."

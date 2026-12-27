@@ -171,7 +171,8 @@ mod tests {
                 "edit",
                 "import-edit",
                 "delete-file",
-                "mark-failed"
+                "mark-failed",
+                "manage-folders"
             ]
         );
         assert_eq!(

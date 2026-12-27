@@ -59,6 +59,8 @@ use std::time::Duration;
 mod acts;
 mod client;
 mod facts;
+mod folders;
+pub use folders::*;
 mod import_edit;
 mod import_recovery;
 mod movies;
@@ -538,6 +540,7 @@ pub trait Endpoint: Send + Sync {
         path: &str,
         body: Body,
     ) -> Result<OutResponse, EngineError>;
+    async fn save_folder(&self, movie: Option<i64>, record: Value) -> Result<(), EngineError>;
     fn may_edit_import(&self) -> bool;
     async fn edit_import(
         &self,

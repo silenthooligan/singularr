@@ -195,7 +195,7 @@
     return html`<select class="mq-select" id="${id}"${dis(off)} aria-label="${label}">${list.map(o => html`<option value="${o.value}"${raw(String(o.value) === String(value) ? ' selected' : '')}>${o.label ?? o.value}</option>`)}</select>`;
   };
   /* A `rows` field: one line of inputs per row, each input labeled (the label shows above it on a phone), Remove on each. */
-  const rowItem = (f, r = {}) => html`<div class="st-rowsitem" data-rowitem>${(f.columns || []).map(c => html`<label class="st-cell"><span>${c.label}</span><input class="mq-input${c.type === 'path' ? ' mono' : ''}" type="text" data-col="${c.key}" value="${r[c.key] ?? ''}" spellcheck="false" autocomplete="off"></label>`)}<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-droprow aria-label="Remove row" data-tip="Remove">${icon('x', 'mq-icon--sm')}</button></div>`;
+  const rowItem = (f, r = {}) => html`<div class="st-rowsitem" data-rowitem>${(f.columns || []).map(c => html`<div class="st-cell"><span>${c.label}</span><input aria-label="${c.label}" class="mq-input${c.type === 'path' ? ' mono' : ''}" type="text" data-col="${c.key}" value="${r[c.key] ?? ''}" spellcheck="false" autocomplete="off">${c.type === 'path' && MQ.live && MQ.caller?.kind === 'owner' && MQ.pickSettingFolder ? html`<button type="button" class="mq-btn mq-btn--sm" data-pick-setting>Browse</button>` : ''}</div>`)}<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-droprow aria-label="Remove row" data-tip="Remove">${icon('x', 'mq-icon--sm')}</button></div>`;
   const fullRows = (f, n) => f.max != null && n >= f.max;
   /* Each type: draw(field, value, id, off) returns the control; read(row) returns the value it holds; show(field, value) is the read-only form. */
   const TYPES = {
@@ -314,6 +314,10 @@
   let seq = 0;
   /** One field as a row: label and help on the left, the control, its source and its error on the right. */
   function row(f, opts = {}) {
+    if (f.key === 'general.managementPath') {
+      f = {...f, label:'Workspace default', help:'Choose who manages individual libraries in Settings → Libraries.',
+        options:f.options?.map(o=>({...o,label: o.value === 'native' ? 'Singularr' : o.value === 'connected' ? 'Radarr or Sonarr' : o.label}))};
+    }
     const id = `st-${++seq}`;
     const off = !f.editable || opts.locked || f.withheld;
     const t = typeOf(f);
@@ -425,6 +429,11 @@
       }
       const drop = t.closest('[data-drop]');
       if (drop && drop.closest('[data-list]')) { const list = drop.closest('[data-list]'); drop.closest('[data-item]').remove(); changed({ target: list }); return; }
+      const browse = t.closest('[data-pick-setting]');
+      if (browse) {
+        MQ.pickSettingFolder(browse.previousElementSibling);
+        return;
+      }
       const addRow = t.closest('[data-addrow]');
       const dropRow = t.closest('[data-droprow]');
       if (addRow || dropRow) {

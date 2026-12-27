@@ -59,7 +59,7 @@
     }
     const step = row.import;
     if (step?.reason !== 'placementUnverified' && step?.state !== 'ready') {
-      const why = {workerMissing:'The separate Native placement service is missing.',placementReadOnly:'The placement service needs write access.',
+      const why = {workerMissing:'The separate placement service is missing.',placementReadOnly:'The placement service needs write access.',
         mountChanged:'The destination mount changed.',destinationRequired:'Choose an import destination.',downloadRootMissing:'Set the completed downloads mount.',
         restoreHold:'The workspace is on hold after a restore.'}[step?.reason] || step?.next || 'Import checks are unavailable.';
       return problem('Check import',why,'Review folders',folders(l));
@@ -74,8 +74,8 @@
     const path = mode(l);
     const guide = MQ.librarySetup.canGuide(l,inventory);
     const assign = () => problem('Choose who manages this library',path === 'Catalog only' ?
-      'Catalog only. Search and import are disabled.' : 'Choose a profile, folders and a management path.',
-      guide ? 'Set up Native' : 'Library details',guide ? local({tab:'libraries',library:l.id,native:l.id}) : edit(l));
+      'Catalog only. Search and import are disabled.' : 'Choose a manager, quality profile and download folder.',
+      guide ? 'Use Singularr' : 'Library details',guide ? local({tab:'libraries',library:l.id,native:l.id}) : edit(l));
     if (!row) return unavailable(l);
     if (!['active','sectionOnly'].includes(row.identity) || row.link === 'ambiguous' ||
         (l.ownerDefined && row.identity !== 'active') || !sameSection(l,row) ||
@@ -88,7 +88,7 @@
           'Review manager',manager(l,services));
       }
       if (!l.managerLibrary) return problem('Check the library assignment','Sync the manager and choose its library before checking titles.','Review assignment',edit(l));
-      return {task:'Check a title',why:'The connected manager handles monitoring, search, downloads and import. Review the handoff for one title.',label:'Check library',href:check(l)};
+      return {task:'Check a title',why:`${l.kind === 'movie' ? 'Radarr' : 'Sonarr'} handles monitoring, search and import. Review the handoff for one title.`,label:'Check library',href:check(l)};
     }
     if (path !== 'Native' || !l.ownerDefined) return assign();
     if ([row.import,row.submission?.torrent,row.submission?.usenet].some(s => s?.reason === 'restoreHold')) {
@@ -112,7 +112,7 @@
   }
 
   function coverage(l, result) {
-    if (mode(l) !== 'Native' || !l.ownerDefined) return 'Native inventory only';
+    if (mode(l) !== 'Native' || !l.ownerDefined) return 'Available with Singularr management';
     const d = result?.data;
     if (!result?.ok || d?.library !== l.id || !Array.isArray(d.files)) return 'Unavailable';
     if (!d.files.length) return 'No files reported';
@@ -159,14 +159,15 @@
       return;
     }
     host.innerHTML = String(html`<section class="lo" aria-label="Library overview">
-      <div class="lo-head"><label>Library overview<select class="mq-select" data-overview-pick>
-        ${libs.map(l => html`<option value="${l.id}">${l.name} · ${mode(l)}${libs.some(x => x.id !== l.id && x.name === l.name) ? ' · ' + l.id : ''}</option>`)}
+      <div class="lo-head"><a class="mq-link" href="#tab=libraries" data-all-libraries>← All libraries</a><label><span class="sr">Library</span><select class="mq-select" data-overview-pick>
+        ${libs.map(l => html`<option value="${l.id}">${l.name} · ${MQ.librarySetup.owner(l,intName)}${libs.some(x => x.id !== l.id && x.name === l.name) ? ' · ' + l.id : ''}</option>`)}
       </select></label><button type="button" class="mq-btn mq-btn--sm" data-overview-refresh>Recheck</button></div>
       <div data-overview-body aria-live="polite"></div></section>`);
     const pick = $('select',host), body = $('[data-overview-body]',host);
     let last, request = 0;
     async function draw() {
-      const id = MQ.hash.get('library') || libs[0].id, ticket = ++request;
+      const id = MQ.hash.get('library'), ticket = ++request;
+      if (!id) { last = null; body.replaceChildren(); return; }
       last = pick.value = id;
       const l = one(libs.filter(x => x.id === id));
       if (!l) { body.textContent = 'Library unavailable. Choose another library.'; return; }
@@ -180,27 +181,43 @@
       }
       const next = decide(l,row,route,services,delivery,inventory,missingHistory);
       const connected = mode(l) === 'Connected';
-      const destination = connected ? 'Managed by ' + (l.manager ? intName(l.manager) : 'an external service') :
+      const who = MQ.librarySetup.owner(l,intName);
+      const type = l.kind === 'movie' ? 'Radarr' : 'Sonarr';
+      const localManager = mode(l) === 'Native' && l.ownerDefined;
+      const canEdit = l.canConfigure && MQ.permits('settings');
+      const canGuide = MQ.librarySetup.canGuide(l,inventory);
+      const managerReady = connected && assigned(l,services) && row?.manager === l.manager && !changed;
+      const destination = connected ? (!l.ownerDefined && l.roots?.length ? l.roots.join(' · ') : managerReady ? 'See ' + type + ' folders' : 'Unavailable') :
         mode(l) === 'Native' ? l.roots?.join(' · ') || 'Unassigned' : 'No import destination';
       const processors = route?.processing;
       const processing = row?.processing?.state === 'disabled' ? 'Off · optional' : !MQ.permits('processing') ? 'Access required' :
         Array.isArray(processors) ? !processors.length ? 'Off · optional' :
           processors.some(x => x.processor?.state === 'observed' && x.nodes > 0) ? 'Worker observed · verify flow' : 'Check worker and nodes' : 'Status unavailable';
-      body.innerHTML = String(html`<div class="lo-info">
-        <div><small>Managed by</small><b>${MQ.librarySetup.owner(l,intName)}</b></div>
-        <div><small>Quality profile</small>${l.profile ? direct(profile(l),profName(l.profile)) : 'None assigned'}</div>
-        <div><small>Destination</small><code>${destination}</code></div></div>
-        <div class="lo-next"><div><small>${next.label === 'Check library' ? 'Next step' : 'First blocker'}</small>
-          <h3>${next.task}</h3><p>${next.why}</p></div><a class="mq-btn mq-btn--primary" href="${next.href}">${next.label}</a></div>
+      body.innerHTML = String(html`<div class="lo-owner">
+        <div><small>Managed by</small><h2>${who}</h2>
+          <p>${localManager ? 'Singularr chooses releases, sends them to your download client and imports the files.' :
+          connected ? type + ' chooses releases and imports files. Singularr tracks progress and shows which actions are allowed.' :
+          'Choose who handles searches, downloads and imports.'}</p></div>
+        <div class="lo-actions">
+          ${managerReady && MQ.caller?.kind==='owner' ? html`<button class="mq-btn mq-btn--primary" data-manager-folders-open="${l.id}">${type} folders</button>` : ''}
+          ${canEdit ? html`<button class="mq-btn ${localManager ? 'mq-btn--primary' : ''}" data-configure-library="${l.id}">${localManager ? 'Edit library' : 'Edit assignment'}</button>` : ''}
+          ${!localManager && canGuide && next.label!=='Use Singularr' ? html`<button class="mq-btn" data-native-library="${l.id}">Use Singularr</button>` : ''}
+        </div></div>
+        <div class="lo-info">
+        <div><small>${connected ? type + ' profile' : 'Quality profile'}</small>${l.profile ? connected ? profName(l.profile) : direct(profile(l),profName(l.profile)) : 'None assigned'}</div>
+        <div><small>Catalog and playback</small>${l.plexKey ? 'Plex · ' + l.name : 'No Plex section'}</div>
+        <div><small>${connected ? type + ' roots' : 'Import destination'}</small><code>${destination}</code></div></div>
+        <div class="lo-next"><div><small>${next.label === 'Check library' ? 'Next step' : 'Needs attention'}</small>
+          <h3>${next.task}</h3><p>${next.why}</p></div><a class="mq-btn" href="${next.href}">${next.label}</a></div>
         <div class="lo-info"><div><small>Subtitles</small>${mode(l) === 'Native' && l.ownerDefined ?
-          direct(MQ.to('library',{workspace:'subtitles',library:l.id}),coverage(l,subtitles)) : 'Native inventory only'}</div>
+          direct(MQ.to('library',{workspace:'subtitles',library:l.id}),coverage(l,subtitles)) : 'Available with Singularr management'}</div>
         <div><small>Processing</small>${MQ.permits('processing') ? direct(MQ.to('processing',null,{tab:'setup'}),processing) : processing}</div>
         <div><small>Recent delivery</small>${delivery ? direct(delivery.href,delivery.title + ' · ' + delivery.state[0]) :
           connected ? direct(manager(l,services),'Check the manager') : MQ.delivery.enabled() ? missingHistory ? 'History unavailable' : 'No deliveries reported' : 'Owner access required'}</div></div>
         ${route?.native?.clients?.some(c => c.selected && c.completedRoot?.pathReported && c.completedRoot.visible == null) ?
           html`<small class="lo-note">The download client reports its path. Only the workspace can confirm its own access.</small>` : ''}
         <nav aria-label="Library shortcuts">${next.href !== check(l) && (!connected || (assigned(l,services) && l.managerLibrary)) ? direct(check(l),'Check library') : ''}
-          ${next.href !== folders(l) ? direct(folders(l),'Folders') : ''}${connected ? next.href !== manager(l,services) ? direct(manager(l,services),'Manager') : '' : mode(l)==='Native' ?
+          ${next.href !== folders(l) ? direct(folders(l),'Check folder paths') : ''}${connected ? next.href !== manager(l,services) ? direct(manager(l,services),type + ' connection') : '' : mode(l)==='Native' ?
             [next.href !== sources(l) ? direct(sources(l),'Indexers') : '',next.href !== clients(l) ? direct(clients(l),'Download clients') : '',l.ownerDefined && MQ.caller?.kind === 'owner' ? direct(wanted(l),'Wanted') : ''] : ''}
           ${next.href !== edit(l) ? direct(edit(l),'Details') : ''}</nav>`);
     }
@@ -208,7 +225,7 @@
     $('[data-overview-refresh]',host).onclick = draw;
     const follow = () => {
       if (!host.isConnected) { removeEventListener('mq:hash',follow); return; }
-      if (MQ.hash.get('tab')==='libraries' && last !== (MQ.hash.get('library') || libs[0].id)) draw();
+      if (MQ.hash.get('tab')==='libraries' && last !== MQ.hash.get('library')) draw();
     };
     addEventListener('mq:hash',follow);
     draw();

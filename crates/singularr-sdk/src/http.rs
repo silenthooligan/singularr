@@ -307,6 +307,7 @@ pub fn requires_named_grant(action: &str) -> bool {
             | "import-edit"
             | "delete-file"
             | "mark-failed"
+            | "manage-folders"
             | "export-recording"
             | "replace-recording"
             | "replace-import"

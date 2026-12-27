@@ -15,7 +15,7 @@
   const folders = l => (l.roots?.length ? l.roots : l.locations || []).filter(Boolean);
   const manager = l => ['native','catalog'].includes(l.management) ? null : l.manager;
   const name = id => MQ.workspace?.integrations?.find(i => i.id === id)?.name || id;
-  const owner = l => native(l) ? 'Singularr Native' : manager(l) ? (name(l.manager) === l.manager ? l.manager : name(l.manager) + ' · ' + l.manager) : l.management === 'catalog' ? 'Catalog only' : 'Unassigned';
+  const owner = l => native(l) ? 'Singularr' : manager(l) ? (name(l.manager) === l.manager ? l.manager : name(l.manager) + ' · ' + l.manager) : l.management === 'catalog' ? 'Catalog only' : 'Unassigned';
 
   function inventory(libraries, reads, result) {
     const { work, schedules, identities, claims } = result;
@@ -26,7 +26,7 @@
     };
     const count = (n, unit) => (n ?? 'Unknown') + ' ' + unit + (n === 1 ? '' : 's');
     const relevant = libraries.filter(kind);
-    if (!reads.length) warn('Manager', 'No configured manager found. Check Services before relying on Connected search or import.');
+    if (!reads.length) warn('Manager', 'No configured manager found. Check Services before relying on manager search or import.');
     const targets = [];
     const add = (who, label, roots) => {
       for (const root of roots) {
@@ -40,7 +40,7 @@
       const remote = manager(l);
       const source = reads.find(r => r.manager === remote && r.kind === l.kind && (!l.managerLibrary || r.library === l.managerLibrary));
       if ((remote && !source) || (l.management === 'connected' && !remote)) warn('Library', `${l.name} needs a matching manager and library. Repair the assignment in Settings → Libraries.`);
-      if (native(l) && reads.some(m => m.kind === l.kind)) warn('Monitoring', `${l.name} uses Native alongside a manager. Keep one search schedule per title.`);
+      if (native(l) && reads.some(m => m.kind === l.kind)) warn('Monitoring', `${l.name} uses Singularr alongside a manager. Keep one search schedule per title.`);
       if (native(l) && !folders(l).length) warn('Folders', `${l.name} has no reported destination. Set a folder in Libraries before importing.`);
       if (native(l) || remote) add(remote ? 'manager:' + remote : 'local:' + l.id, l.name + ' (' + l.id + ')', folders(l));
       return html`<li><div><strong>${l.name}</strong> <small>${l.id}${l.sidebarHidden ? ' · Hidden' : ''}</small>
@@ -63,7 +63,7 @@
           <p>${r.lastTitlesAt ? `${r.unmapped} unmapped · ${r.unmatched} without a TMDB ID` : 'Mapping unknown'}</p>
           ${(r.roots || []).map(p => html`<code>${p}</code>`)}</div></li>`;
     });
-    if (work.length) warn('Native work', 'Resolve open downloads and imports before changing destinations or sending another grab.');
+    if (work.length) warn('Singularr work', 'Resolve open downloads and imports before changing destinations or sending another grab.');
     for (const claim of claims) {
       if (claim.overlapping) warn('Queue', `${claim.manager} has ${count(claim.overlapping, 'overlapping download claim')}. Check IDs and client categories. Use one importer.`);
       if (!reads.some(r => r.manager === claim.manager)) warn('Queue', `${claim.manager} has recorded claims without a configured manager. Verify its queue in the original app.`);
@@ -78,7 +78,7 @@
       <h3>Catalog identity and profiles</h3>
       ${sources.length ? html`<ul class="pi-rows">${sources}</ul>` : 'No connected title sources.'}
       <p>Counts use the same catalog ID. A shared title may also be in Plex. Sync after renaming a manager profile and check the matching local rule in Rules.</p>
-      <h3>Pending Native work</h3>
+      <h3>Pending Singularr work</h3>
       ${work.length ? work.map(w => html`<p>${libraries.find(l => l.id === w.library)?.name || w.library} · ${count(w.imports, 'open import')} · ${count(w.activeDownloads, 'active download')} · ${count(w.unsettledGrabs, 'unsettled grab')}</p>`) : 'No open imports, active downloads or unsettled grabs recorded.'}
       <h3>Schedules in Singularr</h3>
       ${schedules.length ? html`<ul class="pi-rows">${schedules.map(s => html`<li><span>${s.integration ? name(s.integration) + ' · ' : ''}${s.key}</span>
@@ -108,22 +108,22 @@
       <p>${nativeProfile ? 'Destination profile' : 'Mapped profile simulation only'} · <a data-compare-rules class="mq-link" href="${MQ.to('rules', null, { tab: 'profiles', profile: n.profile })}">${n.profile}</a></p>
       <dl class="pi-facts">
         ${field('Manager', html`<b>${points(score.managerScore)}</b> · ${formats(score.managerFormats)}`)}
-        ${field('Native', html`<b>${points(n.files[0]?.score)}</b> · ${n.files[0]?.quality || 'Unknown quality'}${parts(score.heldPoints)}`)}
+        ${field('Singularr', html`<b>${points(n.files[0]?.score)}</b> · ${n.files[0]?.quality || 'Unknown quality'}${parts(score.heldPoints)}`)}
         ${field('Upgrade rules', `Minimum ${n.minimumScore} · Gain ${n.minimumGain} · Cutoff ${n.cutoffScore} · ${n.cutoffQuality || 'No quality cutoff'}`)}
       </dl>
       <p>Manager results include totals. Per-format points and exact upgrade thresholds need review in the original profile.</p>
       ${n.offers.length ? html`<h3>Search sample · ${score.searchAgeSeconds}s ago</h3>
-        <p>${nativeProfile ? 'Native' : 'Mapped profile'} would ${n.decision.action === 'take' ? 'take ' + (n.offers[n.decision.offer]?.name || 'a release') : 'hold'} · ${reasons(n.decision.reason)}</p>
+        <p>${nativeProfile ? 'Singularr' : 'Mapped profile'} would ${n.decision.action === 'take' ? 'take ' + (n.offers[n.decision.offer]?.name || 'a release') : 'hold'} · ${reasons(n.decision.reason)}</p>
         <small>Up to 20 results from the last matching search. Equal source priority, no seeder floor. The decision applies only to this sample and file.</small>
         ${n.offers.map((o, i) => {
           const m = score.managerOffers[i];
           return html`<article><strong>${o.name}</strong><dl class="pi-facts">
             ${field('Manager', html`<b>${points(m.score)}</b> · ${m.temporary ? 'Deferred' : m.approved ? 'Approved' : 'Rejected'}
               <div>${m.reasons.join(' · ')}</div><small>${formats(m.formats)}</small>`)}
-            ${field('Native', html`<b>${points(o.score)}</b> · ${o.accepted ? 'Eligible' : 'Rejected'}
+            ${field('Singularr', html`<b>${points(o.score)}</b> · ${o.accepted ? 'Eligible' : 'Rejected'}
               <div>${[...o.reasons, o.outcome].map(reasons).filter(Boolean).join(' · ')}</div>${parts(o.parts)}`)}
           </dl></article>`;
-        })}` : html`<p>No usable search sample. Run Interactive search for this file in Connected, then compare again within 30 minutes.</p>`}
+        })}` : html`<p>No usable search sample. Run Interactive search for this file in the manager, then compare again within 30 minutes.</p>`}
     </div>`;
   }
 
@@ -145,7 +145,7 @@
       </dl>
       <details><summary>Monitoring and files</summary>
         <small>Explicit choices only. Missing manager overrides are unknown. Whole-show monitoring covers regular seasons. Check specials separately.</small>
-        <table><thead><tr><th>Scope</th><th>Manager</th><th>Native</th></tr></thead><tbody>
+        <table><thead><tr><th>Scope</th><th>Manager</th><th>Singularr</th></tr></thead><tbody>
         ${scopes.map(s => html`<tr><td>${exact(s.season, s.episode)}</td><td>${choice(s.manager)}</td>
           <td>${s.native == null ? 'No explicit choice' : choice(s.native) + ' · ' + when(s.setAt)}</td></tr>`)}</tbody></table>
         ${files.length ? files.map(f => {
@@ -164,14 +164,14 @@
   function risks(r) {
     return html`<details><summary>Paths, rules and exceptions</summary>
       <dl class="pi-facts">${field('Manager roots', r.roots.join(' · ') || 'Unknown')}
-        ${field('Native folders', r.destinations.join(' · ') || 'No destinations')}
-        ${field('Native category', r.category || 'No category')}
+        ${field('Singularr folders', r.destinations.join(' · ') || 'No destinations')}
+        ${field('Singularr category', r.category || 'No category')}
         ${r.mapping.map(m => field(m.subject, html`<b>${m.state === 'samePaths' ? 'Same path text' : m.state}</b> · ${m.reason}`))}
       </dl></details>
       <details><summary>Queue and schedules · ${r.queue.length}${r.queueTruncated ? '+' : ''} ${r.queue.length === 1 ? 'entry' : 'entries'} · ${r.schedules.length} ${r.schedules.length === 1 ? 'schedule' : 'schedules'}</summary>
         <p>Check both the manager queue and download client before changing ownership. Category matches alone cannot identify an owner.</p>
         ${r.queue.map(d => html`<p><b>${d.title || 'Unresolved title'}</b> · ${[d.client || 'No client match', d.category, d.status,
-          d.native && 'Native grab', d.competing && 'Competing owner', d.unresolved && 'Check claim', when(d.observedAt)].filter(Boolean).join(' · ')}</p>`)}
+          d.native && 'Singularr grab', d.competing && 'Competing owner', d.unresolved && 'Check claim', when(d.observedAt)].filter(Boolean).join(' · ')}</p>`)}
         ${r.schedules.map(s => html`<p>${s.key} · ${s.enabled ? 'Enabled' : 'Paused'} ${s.pending ? ' · Pending' : ''} ${s.nextRunAt ? ' · Next ' + when(s.nextRunAt) : ''}</p>`)}
       </details>
       <details><summary>Pause and recovery checklist</summary><ol>${r.recovery.map(text => html`<li>${text}</li>`)}</ol></details>`;
@@ -263,7 +263,7 @@
       <select class="mq-input" data-compare-manager>
         ${reads.map((r, i) => html`<option value="${i}">${[...new Set([name(r.manager), r.manager, r.library])].join(' · ')}</option>`)}
       </select></label>
-      <button type="button" class="mq-btn mq-btn--primary" data-compare>Compare with Native</button></div>
+      <button type="button" class="mq-btn mq-btn--primary" data-compare>Compare with Singularr</button></div>
       <div data-compare-body></div>`);
     const picker = $('[data-compare-manager]', slot);
     const body = $('[data-compare-body]', slot);
@@ -299,13 +299,13 @@
     return new Promise(done => {
       let confirmed = false;
       const dialog = MQ.dialog({
-        title: to ? (connected ? 'Switch to the Connected stack?' : 'Switch to Singularr Native?') : 'Management impact',
+        title: to ? (connected ? 'Use Radarr or Sonarr by default?' : 'Use Singularr by default?') : 'Management impact',
         wide: true,
         body: html`<div class="pi-body">
           ${to ? html`<p><strong>${connected ? 'Radarr and Sonarr decide what to grab and import.' :
-            placed ? 'Native search scores releases. Authorized placement can copy completed downloads.' : 'Native search scores releases. File placement is unavailable.'}</strong></p>` : ''}
+            placed ? 'Singularr search scores releases. Authorized placement can copy completed downloads.' : 'Singularr search scores releases. File placement is unavailable.'}</strong></p>` : ''}
           <p>Changing the workspace default keeps library settings and permissions. It leaves files and services in place.</p>
-          <p>Keep Connected as long as you like. To leave a manager, review its queue and back up first. Removing its configuration and restarting can remove its copies and manager-only titles from the catalog. Plex-linked titles retain their identity.</p>
+          <p>You can keep using Radarr or Sonarr. To leave a manager, review its queue and back up first. Removing its configuration and restarting can remove its copies and manager-only titles from the catalog. Plex-linked titles retain their identity.</p>
           ${to ? '' : html`<section class="pi-compare" data-compare-host></section>`}<div data-inventory role="status"></div></div>`,
         foot: html`<button type="button" class="mq-btn" data-close>${to ? 'Cancel' : 'Close'}</button>
           ${to ? html`<button type="button" class="mq-btn mq-btn--primary" disabled data-switch-path>Switch path</button>` : ''}`,

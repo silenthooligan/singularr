@@ -1,4 +1,4 @@
-/* Requests fulfilled by Singularr Native: a viewer's request on a Native library. The owner
+/* Requests fulfilled by Singularr: a viewer's request on a Native library. The owner
    approves it (its scope monitored, searched at once) or declines it with a reason the viewer
    reads; one that holds or failed is searched again or retried under the same request. Its
    state is the one the viewer reads in My requests. */
@@ -73,7 +73,7 @@
   function open(row, changed, closed) {
     const id = row.nativeId;
     let busy = false;
-    const drawer = MQ.drawer({ title: 'Viewer request', sub: 'Singularr Native', cls: 'rq-native-drawer',
+    const drawer = MQ.drawer({ title: 'Viewer request', sub: 'Singularr', cls: 'rq-native-drawer',
       body: html`<div data-native-body></div>`, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Close</button>`,
       canClose: () => !busy, onClose: closed });
     const host = $('[data-native-body]', drawer.el);

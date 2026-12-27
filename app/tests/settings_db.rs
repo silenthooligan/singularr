@@ -735,7 +735,8 @@ async fn the_settings_panels_answer_in_the_brief_s_shapes() {
             "Change a movie's profile and folder",
             "Edit movies from import rules (also requires movie editing)",
             "Recycle a movie file from import rules",
-            "Mark a movie grab as failed from import rules"
+            "Mark a movie grab as failed from import rules",
+            "Add root folders and assign folders to missing movies"
         ])
     );
     let inventory = "/api/v1/integrations/prowlarr/indexers";

@@ -47,6 +47,9 @@ impl Endpoint for Recorded {
         assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), expected);
         Ok(reply(json!({"id":9})))
     }
+    async fn save_folder(&self, _: Option<i64>, _: Value) -> Result<(), EngineError> {
+        panic!("unexpected folder edit")
+    }
     fn may_edit_import(&self) -> bool {
         false
     }

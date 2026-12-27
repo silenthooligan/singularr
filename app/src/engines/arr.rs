@@ -46,6 +46,26 @@ pub fn adapter(config: &ArrConfig, out: &Outbound) -> Option<Arc<dyn LibraryEngi
     ))
 }
 
+struct FolderAuthority {
+    access: AccessSwitch,
+    assigning: bool,
+}
+
+#[async_trait]
+impl SendCheck for FolderAuthority {
+    async fn allows(&self) -> bool {
+        self.granted_at_dispatch()
+    }
+
+    fn granted_at_dispatch(&self) -> bool {
+        if self.assigning {
+            self.access.allows_all(&[FOLDERS, EDIT])
+        } else {
+            self.access.allows(FOLDERS)
+        }
+    }
+}
+
 struct Authority<'a> {
     access: AccessSwitch,
     check: &'a dyn SendCheck,
@@ -157,7 +177,7 @@ impl Endpoint for Configured {
         path: &str,
         body: Body,
     ) -> Result<OutResponse, EngineError> {
-        if matches!(action, DELETE_FILE | MARK_FAILED | IMPORT_EDIT) {
+        if matches!(action, DELETE_FILE | MARK_FAILED | IMPORT_EDIT | FOLDERS) {
             return Err(self.refused());
         }
         let req = self.request(method, path, body, Class::Act(action))?;
@@ -168,6 +188,38 @@ impl Endpoint for Configured {
         }
         res.headers.clear();
         Ok(res)
+    }
+
+    async fn save_folder(&self, movie: Option<i64>, record: Value) -> Result<(), EngineError> {
+        let guard = FolderAuthority {
+            access: self
+                .out
+                .allowlist()
+                .switch_at(&self.id, &self.base)
+                .ok_or_else(|| self.refused())?,
+            assigning: movie.is_some(),
+        };
+        let (action, method, path) = match movie {
+            Some(id) => (
+                EDIT,
+                Method::Put,
+                format!("/api/v3/movie/{id}?moveFiles=false"),
+            ),
+            None => (FOLDERS, Method::Post, "/api/v3/rootfolder".to_owned()),
+        };
+        if !guard.granted_at_dispatch() {
+            return Err(self.refused());
+        }
+        let req = self.request(
+            method,
+            &path,
+            Body::Json(record.to_string()),
+            Class::Act(action),
+        )?;
+        let url = req.url.clone();
+        let res = self.out.send_checked(req, &guard).await?;
+        expect_ok(&url, &res)?;
+        Ok(())
     }
 
     fn may_edit_import(&self) -> bool {

@@ -104,7 +104,7 @@
         }
         summary.innerHTML = String(html`<strong>Changes in Singularr</strong>
           <p>${name !== info.name ? html`${info.name} → ${name}` : 'Keep the display name'} · ${key.value ? (info.keySet ? 'Replace the key' : 'Set the key') : 'Keep the saved key'}</p>
-          ${!info.keySet || info.pendingRestart ? html`<p>Activating this manager on restart sets the workspace to Connected stack and keeps it there while a manager is configured. Each library keeps its assignment.</p>` : ''}
+          ${!info.keySet || info.pendingRestart ? html`<p>Activating this manager on restart makes external managers the default and keeps it there while a manager is configured. Each library keeps its assignment.</p>` : ''}
           <p>Test ${info.address} before saving. Restart Singularr to apply. Library mappings, history, access and manager settings stay unchanged.</p>`);
         summary.hidden = false;
         step('Test and save', submit);

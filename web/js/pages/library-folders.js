@@ -53,7 +53,7 @@
         <code data-current></code>
         <p class="st-fine tone-warn" data-clash role="alert"></p>
         <label class="mq-field" data-filter hidden>Find a subfolder<input class="mq-input" type="search" maxlength="128" data-prefix></label>
-        <label class="mq-field" data-child-field><span id="lc-child-label">Subfolder</span><select class="mq-input" aria-labelledby="lc-child-label" data-child></select></label>
+        <label class="mq-field" data-child-field><span id="lc-child-label">Browse folders</span><select class="mq-input" aria-labelledby="lc-child-label" data-child></select></label>
         <div class="st-folder-actions"><button type="button" class="mq-btn mq-btn--sm" data-parent>Up one folder</button>
         <button type="button" class="mq-btn mq-btn--sm" data-pick>Use this folder</button></div>
       </div>

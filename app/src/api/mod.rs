@@ -40,6 +40,7 @@ mod library_configuration;
 mod library_readiness;
 mod library_routes;
 pub mod manager_connection;
+mod manager_folders;
 #[cfg(feature = "ssr")]
 pub mod metadata;
 #[cfg(feature = "ssr")]
