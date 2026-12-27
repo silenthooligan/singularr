@@ -395,7 +395,20 @@ impl Sources {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id.to_string(), (revision, source));
     }
+    /// An owner connection check always has a private, cold capabilities cache.
+    pub(crate) fn probe(pool: &PgPool, c: &Config, r: &Saved) -> AppResult<Arc<dyn IndexerSource>> {
+        Self::default().build(pool, c, r, true)
+    }
     pub fn get(&self, pool: &PgPool, c: &Config, r: &Saved) -> AppResult<Arc<dyn IndexerSource>> {
+        self.build(pool, c, r, false)
+    }
+    fn build(
+        &self,
+        pool: &PgPool,
+        c: &Config,
+        r: &Saved,
+        standalone: bool,
+    ) -> AppResult<Arc<dyn IndexerSource>> {
         let mut cache = self
             .0
             .lock()
@@ -430,6 +443,7 @@ impl Sources {
                 r.name.clone(),
                 r.protocol == "torznab",
                 Arc::new(crate::acquire::inbox::Budgeted {
+                    standalone,
                     pool: pool.clone(),
                     source: r.id.clone(),
                     endpoint: transport.feed_endpoint(url.to_string(), r.key(c)?),

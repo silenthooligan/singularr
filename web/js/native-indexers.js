@@ -215,12 +215,18 @@
       <label class="mq-field"><span>Hourly query cap</span><input class="mq-input" name="hourlyLimit" type="number" min="1" max="100000" value="${settings.hourlyLimit || ''}" placeholder="No hourly cap"><small>Counts live searches and collection across the account group.</small></label>
       <label class="mq-field"><span>Queries reserved for manual use</span><input class="mq-input" name="manualReserve" type="number" required min="0" value="${settings.manualReserve}"></label>
       <label class="mq-field" data-interval><span>Minimum polling interval (minutes)</span><input class="mq-input" name="intervalMinutes" type="number" required min="1" max="1440" value="${settings.intervalMinutes}"></label>
-      <p data-info></p><p role="status" aria-live="polite"></p></form>`,
+      <p data-info></p><p data-reserve></p><p role="status" aria-live="polite"></p></form>`,
       foot:html`<button type="button" data-close class="mq-btn">Cancel</button><button type="submit" form="feed-collection" class="mq-btn mq-btn--primary">Save collection</button>`});
     const form=$('form',dlg.el), fields=form.elements;
     fields.mode.value=settings.mode;
     function explain() {
       fields.manualReserve.max=String(Number(fields.dailyLimit.value)-1);
+      const hourly=fields.hourlyLimit.valueAsNumber, reserved=fields.manualReserve.valueAsNumber;
+      const cap=Math.min(hourly||Infinity,fields.dailyLimit.valueAsNumber);
+      $('[data-reserve]',form).textContent=cap<2 ? 'A fresh search needs two queries for capabilities and a title. Raise the daily or hourly cap.' :
+        reserved===0 ? 'Without a reserve, polling can use the full account allowance.' :
+        cap===2 ? 'Both queries are reserved for live use. Raise the cap to allow polling.' :
+        'Polling leaves at least two queries for live use. A fresh connection needs one for capabilities and one for the title.';
       $('[data-interval]',form).hidden=fields.mode.value!=='recent';
       $('[data-info]',form).textContent=fields.mode.value==='announce' ? 'Listen on Rizon through the acquisition VPN. Interruptions appear in coverage.' :
         fields.mode.value==='recent' ? 'Use a newest-first feed that supports recent releases. Reads share this account’s allowance.' :
@@ -293,6 +299,8 @@
           const desc=s.mode==='off'?(capability?.supportsAnnounce?'IRC available':capability?.supportsRecent?'Recent feed available':'Search only'):s.coverage;
           return html`<div class="mq-cell-two"><button type="button" class="mq-btn mq-btn--sm" data-action="Collection" data-feed="${r.id}" aria-label="Collection settings for ${r.name}">${desc}</button>
             ${s.revision?html`<small>${s.used}/${s.dailyLimit} daily${s.hourlyLimit?' · '+s.hourlyUsed+'/'+s.hourlyLimit+' hourly':''}</small>`:''}
+            ${s.liveRemaining!=null?html`<small>${s.cooldownUntil?'Rate limited until '+new Date(s.cooldownUntil).toLocaleString():
+              s.liveRemaining+(s.liveRemaining===1?' query':' queries')+' left now'+(s.mode!=='off'?', up to '+s.collectionRemaining+' for polling':'')}</small>`:''}
             ${s.mode!=='off'?html`<small>${s.lastSuccess?'Checked '+new Date(s.lastSuccess).toLocaleTimeString():'Awaiting first check'}</small><small>${s.gapSince?'Coverage gap since '+new Date(s.gapSince).toLocaleString():'Next check '+new Date(s.nextCheck).toLocaleTimeString()}</small>`:''}</div>`;
         }},
         {key:'priority',label:'Priority',m:'sub',value:r=>r.preferences?.priority??25},

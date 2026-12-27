@@ -104,9 +104,10 @@ pub(super) async fn test_edit(
 }
 async fn inventory(s: &AppState, r: &feeds::Saved) -> AppResult<Json<IndexerInventory>> {
     // An explicit connection test always makes a fresh capabilities request.
-    let source = feeds::Sources::default().get(&s.pool, &s.config, r)?;
+    let source = feeds::Sources::probe(&s.pool, &s.config, r)?;
     source.inventory().await.map(Json).map_err(|e|AppError::Upstream(match e{
         singularr_sdk::kinds::EngineError::Login{..}=>"The indexer refused its API key.",
+        singularr_sdk::kinds::EngineError::Outbound(singularr_sdk::error::OutboundError::Status{status:429,..})=>"The indexer allowance is exhausted or cooling down. Review Collection and limits.",
         singularr_sdk::kinds::EngineError::RateLimited{..}=>"The indexer is rate limited. Try again later.",
         _=>"The endpoint did not return readable indexer capabilities. Check its address and protocol.",
     }.into()))

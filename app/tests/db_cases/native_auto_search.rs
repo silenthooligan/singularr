@@ -99,6 +99,69 @@ impl Transport for Hooked {
     }
 }
 
+/// One corpus, two routes. Direct discovery never falls through to the
+/// aggregator, and a second automatic search sees the existing grab first.
+#[tokio::test]
+async fn direct_and_aggregated_offers_keep_their_origin_and_one_download() {
+    let Some(fx) = setup("direct_aggregated").await else {
+        return;
+    };
+    let same = "Fixture.Film.1999.1080p.HDTV.x265-GRP";
+    let mut matching = offer("direct-answer", same, Some(603), None);
+    matching.size = Some(4294967296);
+    direct_offers(&fx, vec![matching]);
+    let searches = || {
+        fx.recorded
+            .calls_sent()
+            .iter()
+            .filter(|c| c.url.contains("/api/v1/search"))
+            .count()
+    };
+    let path = "/api/v1/titles/movie-603/native-releases?library=films&revision=1&source=";
+    let direct = get_ok(&fx.app, &format!("{path}direct")).await;
+    assert_eq!(searches(), 0);
+    let other = get_ok(&fx.app, &format!("{path}prowlarr")).await;
+    assert!(searches() > 0);
+    let matching_offer = |answer: &Value| {
+        answer["results"]["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["name"] == same)
+            .unwrap_or_else(|| panic!("{answer}"))
+            .clone()
+    };
+    let one = matching_offer(&direct);
+    let two = matching_offer(&other);
+    assert_ne!(one["connector"], two["connector"]);
+    assert_eq!(one["score"], two["score"]);
+    assert!(one["score"].is_number());
+    let before = searches();
+    let run = acts_runtime(&fx.st);
+    let (_, picked) = press(
+        &fx,
+        "movie-603",
+        json!({"library":"films","revision":1,"source":"direct"}),
+    )
+    .await;
+    assert_eq!(only(&picked)["grab"]["state"], "sent", "{picked}");
+    let (_, again) = press(
+        &fx,
+        "movie-603",
+        json!({"library":"films","revision":1,"source":"prowlarr"}),
+    )
+    .await;
+    run.stop().await;
+    assert!(only(&again)["held"].is_object(), "{again}");
+    assert_eq!(searches(), before);
+    assert_eq!((grabs(&fx.t.pool).await, adds(&fx.recorded)), (1, 1));
+    let decisions = decided(&fx.t.pool).await;
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].1["source"], "direct");
+    assert_eq!(decisions[0].1["release"], same);
+    fx.t.drop_db().await;
+}
+
 /// An indexer that answers every search with its offers.
 struct Offers(Vec<IndexerOffer>, String);
 

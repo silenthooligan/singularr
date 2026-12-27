@@ -22,6 +22,38 @@ impl QueryEndpoint for Count {
         })
     }
 }
+struct Protocol(AtomicUsize);
+#[async_trait]
+impl QueryEndpoint for Protocol {
+    async fn get(&self, params: &[(&str, String)]) -> Result<OutResponse, OutboundError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let body = if params
+            .iter()
+            .any(|(key, value)| *key == "t" && value == "caps")
+        {
+            r#"<caps><limits max="25"/><searching><movie-search available="yes" supportedParams="q"/></searching></caps>"#
+        } else {
+            assert!(params.iter().any(|(key, _)| *key == "q"));
+            "<rss><channel/></rss>"
+        };
+        Ok(OutResponse {
+            status: 200,
+            body: body.as_bytes().to_vec(),
+            headers: vec![],
+        })
+    }
+}
+
+struct Timeout;
+#[async_trait]
+impl QueryEndpoint for Timeout {
+    async fn get(&self, _: &[(&str, String)]) -> Result<OutResponse, OutboundError> {
+        Err(OutboundError::Transport {
+            host: "feed.example".into(),
+            message: "timeout".into(),
+        })
+    }
+}
 struct Limited;
 #[async_trait]
 impl QueryEndpoint for Limited {
@@ -61,6 +93,7 @@ async fn overlapping_sources_keep_the_manual_reserve_and_survive_restart() {
             .unwrap()
         );
         sources.push(Budgeted {
+            standalone: false,
             source: id,
             pool: t.pool.clone(),
             endpoint: upstream.clone(),
@@ -85,6 +118,7 @@ async fn overlapping_sources_keep_the_manual_reserve_and_survive_restart() {
     assert_eq!(inbox::status(&t.pool).await.unwrap()[0]["used"], 2);
     assert_eq!(upstream.0.load(Ordering::SeqCst), 2);
     let s = Budgeted {
+        standalone: false,
         source: sources[0].source.clone(),
         pool: t.pool.clone(),
         endpoint: upstream.clone(),
@@ -108,6 +142,7 @@ async fn overlapping_sources_keep_the_manual_reserve_and_survive_restart() {
         .await
         .unwrap();
     let limited = Budgeted {
+        standalone: false,
         source: sources[0].source.clone(),
         pool: t.pool.clone(),
         endpoint: Arc::new(Limited),
@@ -140,6 +175,7 @@ async fn overlapping_sources_keep_the_manual_reserve_and_survive_restart() {
             .is_err()
     );
     sqlx::query("UPDATE release_query_usage SET requested_at=now()-interval '61 minutes' WHERE requested_at>now()-interval '1 hour'").execute(&t.pool).await.unwrap();
+    assert!(sources[0].get(&[("offset", "50".into())]).await.is_err());
     assert!(sources[1].get(&[("q", "window-open".into())]).await.is_ok());
     assert!(
         sources[0]
@@ -148,5 +184,127 @@ async fn overlapping_sources_keep_the_manual_reserve_and_survive_restart() {
             .is_err()
     );
     assert_eq!(inbox::status(&t.pool).await.unwrap()[0]["hourlyUsed"], 1);
+    // Two feeds race a later page against the first page on a shared
+    // account. Keep a capabilities read and a live lookup after restart.
+    sqlx::query("UPDATE release_query_usage SET requested_at=now()-interval '25 hours'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE release_collectors SET daily_limit=20,hourly_limit=3")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let first = [("offset", "0".into())];
+    let next = [("offset", "50".into())];
+    let (a, b) = tokio::join!(sources[0].get(&first), sources[1].get(&next));
+    assert_ne!(a.is_ok(), b.is_ok());
+    let statuses = inbox::status(&t.pool).await.unwrap();
+    assert_eq!(statuses.len(), 2);
+    assert!(
+        statuses.iter().all(|r| r["hourlyUsed"] == 1
+            && r["liveRemaining"] == 2
+            && r["collectionRemaining"] == 0)
+    );
+    let preview = inbox::source_routes(&t.pool, &state.config, true)
+        .await
+        .unwrap();
+    assert!(
+        preview
+            .iter()
+            .all(|s| s.background_budget == Some(false) && s.configured_for_search)
+    );
+    let restarted = Budgeted {
+        standalone: false,
+        source: sources[1].source.clone(),
+        pool: t.pool.clone(),
+        endpoint: upstream.clone(),
+    };
+    assert!(restarted.get(&next).await.is_err());
+    use singularr_sdk::indexers::{IndexerQuery, IndexerSource};
+    // Cold caches on both feeds. The account must fund one full lookup
+    // even when the second inventory is fetched before any title lookup.
+    let counter = Arc::new(Protocol(AtomicUsize::new(0)));
+    let new_feed = |i: usize| {
+        singularr_connector_znab::Feed::new(
+            format!("fixture-{i}"),
+            "Feed".into(),
+            true,
+            Arc::new(Budgeted {
+                standalone: false,
+                source: sources[i].source.clone(),
+                pool: t.pool.clone(),
+                endpoint: counter.clone(),
+            }),
+        )
+    };
+    let (left, right) = (new_feed(0), new_feed(1));
+    let (a, b) = tokio::join!(left.inventory(), right.inventory());
+    assert_ne!(a.is_ok(), b.is_ok());
+    let chosen = if a.is_ok() { left } else { right };
+    let query = IndexerQuery {
+        indexer: 1,
+        text: "Film".into(),
+        title: "Film".into(),
+        year: None,
+        episode: None,
+        tmdb: 603,
+        tvdb: None,
+        imdb: None,
+        movie: true,
+        limit: 25,
+    };
+    chosen.search(&query).await.unwrap();
+    assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+    assert_eq!(inbox::status(&t.pool).await.unwrap()[0]["liveRemaining"], 0);
+    sqlx::query("UPDATE release_query_usage SET requested_at=now()-interval '61 minutes' WHERE requested_at>now()-interval '1 hour'").execute(&t.pool).await.unwrap();
+    let timeout = Budgeted {
+        standalone: false,
+        source: sources[0].source.clone(),
+        pool: t.pool.clone(),
+        endpoint: Arc::new(Timeout),
+    };
+    assert!(matches!(
+        timeout.get(&first).await,
+        Err(OutboundError::Transport { .. })
+    ));
+    assert!(restarted.get(&next).await.is_err());
+    assert_eq!(inbox::status(&t.pool).await.unwrap()[0]["liveRemaining"], 2);
+    sqlx::query("UPDATE release_collectors SET manual_reserve=0")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(restarted.get(&next).await.is_ok());
+    assert!(restarted.get(&first).await.is_ok());
+    assert!(restarted.get(&first).await.is_err());
+    sqlx::query("UPDATE release_query_usage SET requested_at=now()-interval '25 hours'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE release_collectors SET hourly_limit=2,manual_reserve=1")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(restarted.get(&first).await.is_err());
+    new_feed(0).search(&query).await.unwrap();
+    assert_eq!(counter.0.load(Ordering::SeqCst), 4);
+    sqlx::query("UPDATE release_query_usage SET requested_at=now()-interval '25 hours'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE release_collectors SET hourly_limit=1,manual_reserve=0")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(new_feed(0).inventory().await.is_err());
+    let probe = Budgeted {
+        standalone: true,
+        source: sources[0].source.clone(),
+        pool: t.pool.clone(),
+        endpoint: counter.clone(),
+    };
+    let caps = [("t", "caps".into())];
+    assert!(probe.get(&caps).await.is_ok());
+    assert!(probe.get(&caps).await.is_err());
+    assert_eq!(counter.0.load(Ordering::SeqCst), 5);
     t.drop_db().await;
 }

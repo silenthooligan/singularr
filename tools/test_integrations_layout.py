@@ -21,6 +21,11 @@ def check(browser, base, width):
                     authentication="sessionCookie", credentialSet=False, inherited=False, freeleechOnly=False)
     def route_api(route):
         key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+        if key == "release-inbox/sources":
+            return route.fulfill(json=[dict(id=feed["id"], account="fixture", mode="recent", revision=1,
+                coverage="Overlap observed", used=7, dailyLimit=40, hourlyLimit=4, hourlyUsed=3,
+                liveRemaining=1, collectionRemaining=0, manualReserve=3, intervalMinutes=60,
+                nextCheck="2031-01-01T04:00:00Z") for feed in feeds])
         if key == "indexer-accounts":
             return route.fulfill(json=[provider])
         if key in ("indexer-accounts/private", "indexer-accounts/private/test"):
@@ -132,6 +137,16 @@ def check(browser, base, width):
     editor.get_by_label("API endpoint").fill("https://feed.example.org/api")
     editor.get_by_label("API key",exact=True).fill("fixture")
     editor.get_by_role("button",name="Save indexer").press("Enter")
+    expect(main).to_contain_text("1 query left now, up to 0 for polling")
+    main.get_by_role("button",name="Collection settings for Test feed").press("Enter")
+    limits=page.get_by_role("dialog",name="Edit Test feed")
+    expect(limits).to_contain_text("leaves at least two queries")
+    limits.locator("[name=hourlyLimit]").fill("1")
+    expect(limits).to_contain_text("A fresh search needs two queries")
+    limits.locator("[name=hourlyLimit]").fill("4")
+    limits.locator("[name=manualReserve]").fill("0")
+    expect(limits).to_contain_text("use the full account allowance")
+    page.keyboard.press("Escape")
     main.get_by_role("button",name="Test Test feed").press("Enter")
     expect(main).to_contain_text("Supports movies and individual episodes.")
     main.get_by_role("button",name="Edit Test feed").press("Enter")

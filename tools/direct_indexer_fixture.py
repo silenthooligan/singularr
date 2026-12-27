@@ -129,10 +129,30 @@ def exercise(api):
             assert api(route,"PUT",{**template,"revision":2,"apiKey":"refused"})[0]==200
             sources=api(url+"&source=direct")[1]["results"]["sources"]
             assert sorted(s["status"] for s in sources)==["Access refused","Answered"],sources
+            # The failed key invalidates the previously cached capabilities.
+            code,restored=api(route,"PUT",{**template,"revision":3,"apiKey":key,"enabled":False})
+            assert code==200 and restored["keySet"] and key not in json.dumps(restored)
+            assert [s["name"] for s in api(url+"&source=direct")[1]["results"]["sources"]]==["Torrents"]
+            code,restored=api(route,"PUT",{**template,"revision":4})
+            assert code==200 and restored["revision"]==5 and restored["keySet"]
+            code,caps=api(route+"/capabilities")
+            assert code==200 and caps["indexers"][0]["episodes"] and key not in json.dumps(caps)
+            code,result=api(url+"&source=direct")
+            assert code==200 and key not in json.dumps(result)
+            assert sorted(s["status"] for s in result["results"]["sources"])==["Answered","Answered"]
         assert api("/libraries/"+library["id"]+"?revision=1","DELETE")[0] in (200,204)
+    # A connection test or credential preview can spend a single remaining query.
+    for source in (usenet, public):
+        settings = {"mode":"off","revision":0,"account":"","dailyLimit":10,
+                    "hourlyLimit":1,"manualReserve":0,"intervalMinutes":30}
+        assert api("/release-inbox/sources/"+source["id"],"PUT",settings)[0]==204
+    assert api(route+"/test","POST",{**template,"revision":5,"apiKey":key})[0]==200
+    assert api("/indexers/"+public["id"]+"/capabilities")[0]==200
+    blocked,detail=api(route+"/capabilities")
+    assert blocked==502 and "allowance" in detail["detail"],(blocked,detail)
     verify_collection(api, torrent["id"])
     assert api(route+"?revision=1","DELETE")[0]==409
-    for feed,rev in ((usenet,3),(torrent,torrent["revision"]),(public,1)):
+    for feed,rev in ((usenet,5),(torrent,torrent["revision"]),(public,1)):
         assert api("/indexers/"+feed["id"]+"?revision="+str(rev),"DELETE")[0]==204
     assert api("/indexers")== (200,[])
 
@@ -163,6 +183,8 @@ def verify_collection(api, source):
             assert names == [f"Inbox.{name}.2020.1080p.WEB-DL" for name in expected_names], names
             assert api("/release-inbox/changes?after="+str(cursor))[1] == replay
             assert state["used"] == step+1, state
+            assert state["liveRemaining"] == 60-state["used"]
+            assert state["collectionRemaining"] == 48-state["used"]
             assert any("Inbox." in r["name"] for r in api("/release-inbox?q=Inbox")[1]["releases"])
             cursor = replay["next"]
     finally:

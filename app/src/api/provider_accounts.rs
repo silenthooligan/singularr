@@ -62,21 +62,27 @@ async fn change(
     {
         return Err(AppError::bad_request("Invalid session cookie."));
     }
+    let mut account = None;
     if test || edit.cookie.is_some() {
         let source: Option<String> =
             sqlx::query_scalar("SELECT id::text FROM native_indexers WHERE endpoint=$1")
                 .bind(format!("{base}/{id}"))
                 .fetch_optional(pool)
                 .await?;
-        if let Some(id) = source
-            && let Err(e) = crate::acquire::inbox::reserve(pool, &id, false).await
-        {
-            return match e {
-                singularr_sdk::error::OutboundError::Status { status: 429, .. } => Ok(response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    serde_json::json!({"detail":"Tracker account allowance is exhausted or cooling down."}),
-                )),
-                _ => Err(unavailable()),
+        if let Some(id) = source {
+            account = match crate::acquire::inbox::reserve(pool, &id, false, false).await {
+                Ok(key) => key,
+                Err(e) => {
+                    return match e {
+                        singularr_sdk::error::OutboundError::Status { status: 429, .. } => {
+                            Ok(response(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                serde_json::json!({"detail":"Tracker account allowance is exhausted or cooling down."}),
+                            ))
+                        }
+                        _ => Err(unavailable()),
+                    };
+                }
             };
         }
     }
@@ -93,6 +99,17 @@ async fn change(
         let mut row: Account = res.json().await.map_err(|_| unavailable())?;
         row.endpoint = format!("{base}/{id}");
         return Ok(response(StatusCode::OK, row));
+    }
+    if status.as_u16() == 429
+        && let Some(key) = account
+    {
+        let retry = res
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok());
+        crate::acquire::inbox::cooldown(pool, &key, retry)
+            .await
+            .map_err(|_| unavailable())?;
     }
     let message = match status.as_u16() {
         400 => "Enter a session cookie as name=value pairs separated by semicolons.",
