@@ -21,6 +21,9 @@ use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 use std::time::{Duration, Instant};
 
+#[path = "native_backlog.rs"]
+mod backlog;
+
 /// What a viewer asks for, as the portal writes it: the episode identified by its TMDB id.
 fn asked<'a>(
     kind: &'a str,

@@ -2859,3 +2859,305 @@ async fn a_grab_s_mark_stays_on_while_held() {
     assert_eq!(part_of(&fx.recorded, DELETE_TAGS, "tags"), mark);
     fx.t.drop_db().await;
 }
+
+/// Two owner requests with distinct idempotency keys race to open one grab.
+#[tokio::test]
+async fn competing_owner_requests_share_one_native_add() {
+    let Some(fx) = fixture("delivery_owner_race").await else {
+        return;
+    };
+    searchable(
+        &fx,
+        "racing",
+        "Fixture.Film.1999.1080p.WEB-DL-GRP",
+        &format!("https://tracker.example/dl/race?passkey={PASSKEY}"),
+        603,
+    )
+    .await;
+    fx.recorded.answer(Method::Post, ADD, 200, "Ok.");
+    let path = "/api/v1/titles/movie-603/native-grab";
+    let body = ask(&fx, &fx.torrents, "racing");
+    let a = keyed("owner-window-a");
+    let b = keyed("owner-window-b");
+    let running = acts_runtime(&fx.st);
+    let ((first, _, one), (second, _, two)) = tokio::join!(
+        call(&fx.app, "POST", path, &a, Some(&body)),
+        call(&fx.app, "POST", path, &b, Some(&body))
+    );
+    running.stop().await;
+    assert_eq!((first, second), (StatusCode::OK, StatusCode::OK));
+    let id = one["act"].as_i64().unwrap();
+    assert_eq!(two["act"], id);
+    let ids: Vec<i64> =
+        sqlx::query_scalar("SELECT a.id FROM acts a JOIN native_grabs g ON g.act_id=a.id")
+            .fetch_all(&fx.t.pool)
+            .await
+            .unwrap();
+    assert_eq!(ids, vec![id]);
+    assert_eq!(act_of(&fx.t.pool, id).await.attempts, 1);
+    assert_eq!(adds(&fx.recorded), 1);
+    fx.t.drop_db().await;
+}
+
+/// A no-request grab runs through the durable queue. Lose the worker both
+/// before a send and after acceptance but before its job can report completion.
+/// Even a late duplicate callback cannot take this act away from its client.
+#[tokio::test]
+async fn one_delivery_survives_claim_races_lease_loss_and_late_reads() {
+    use singularr_platform::runtime::store::{claim, reap};
+    let Some(fx) = fixture("delivery_leases").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    searchable(
+        &fx,
+        "lease-1",
+        "Fixture.Film.1999.1080p.WEB-DL-GRP",
+        &format!("https://tracker.example/dl/lease?passkey={PASSKEY}"),
+        603,
+    )
+    .await;
+    fx.recorded.answer(Method::Post, ADD, 200, "Ok.");
+    let id = enqueued(&fx, &fx.torrents, 603, "lease-1", "user:owner@example.com").await;
+    let lease = Duration::from_secs(60);
+    let (a, b) = tokio::join!(
+        claim(pool, "acts", "a", lease, None),
+        claim(pool, "acts", "b", lease, None)
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a.is_some(), b.is_some());
+    let first = a.or(b).unwrap().job;
+    assert_eq!(first.payload["act"], id);
+    let expire = || async {
+        let count=sqlx::query("UPDATE jobs SET locked_until=now()-interval '1 minute' WHERE id=$1 AND state='running'")
+            .bind(first.id).execute(pool).await.unwrap().rows_affected();
+        assert_eq!(count, 1);
+        assert_eq!(reap(pool).await.unwrap().len(), 1);
+    };
+    expire().await;
+    assert_eq!(adds(&fx.recorded), 0);
+    let next = claim(pool, "acts", "replacement", lease, None)
+        .await
+        .unwrap()
+        .unwrap()
+        .job;
+    assert_eq!((next.id, next.attempt), (first.id, 2));
+    let outbox = fx.st.outbox();
+    outbox.send(id).await.unwrap();
+    assert_eq!(adds(&fx.recorded), 1);
+    expire().await;
+    let grab = grabs_store::one(pool, id).await.unwrap().unwrap();
+    let hash = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB2";
+    fx.recorded.answer(
+        Method::Get,
+        &format!("tag={}", grab.mark),
+        200,
+        &json!([torrent(hash, &format!("singularr,{}", grab.mark))]).to_string(),
+    );
+    deliver_acts(&fx.st).await;
+    assert_eq!(act_of(pool, id).await.state, "confirmed");
+    // Old send and read callbacks after confirmation, including wrong attempts.
+    for (send, read) in [(1, 2), (1, 1), (1, 2), (2, 1)] {
+        outbox.confirm(id, send, read).await.unwrap();
+        outbox.send(id).await.unwrap();
+    }
+    assert_eq!(adds(&fx.recorded), 1);
+    let final_grab: (Option<i64>, Option<String>, i32) = sqlx::query_as(
+        "SELECT g.intent_id,g.download_id,a.attempts FROM native_grabs g
+         JOIN acts a ON a.id=g.act_id WHERE a.id=$1 AND a.state='confirmed'",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(final_grab, (None, Some(hash.to_owned()), 1));
+    println!(
+        "Native grab lease loss before send and after acceptance, one provider add and one confirmation"
+    );
+    fx.t.drop_db().await;
+}
+
+/// Take a real backup with an act in flight. Its client accepted the add
+/// before the workspace could record an answer. No restored worker may resend.
+#[tokio::test]
+async fn a_restored_grab_waits_for_resume_and_recovers_by_client_mark() {
+    use super::Folder;
+    use singularr::backup::{self, Setup};
+    use singularr_platform::hold;
+    let Some(fx) = fixture("delivery_restore").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    searchable(
+        &fx,
+        "restore-1",
+        "Fixture.Film.1999.1080p.WEB-DL-GRP",
+        &format!("https://tracker.example/dl/recovery?passkey={PASSKEY}"),
+        603,
+    )
+    .await;
+    fx.recorded.answer(Method::Post, ADD, 200, "Ok.");
+    let id = enqueued(
+        &fx,
+        &fx.torrents,
+        603,
+        "restore-1",
+        "user:owner@example.com",
+    )
+    .await;
+    // The second title has a search but no act at backup time. Its new grab
+    // on the restored database will be pending, unlike the interrupted add.
+    searchable(
+        &fx,
+        "pending-2",
+        "Second.Film.1999.1080p.WEB-DL-GRP",
+        &format!("https://tracker.example/dl/pending?passkey={PASSKEY}"),
+        604,
+    )
+    .await;
+    let pending_ask = ask(&fx, &fx.torrents, "pending-2");
+    let key = connection_key();
+    let keys = Folder::new("delivery-keys");
+    let out = Folder::new("delivery-dump");
+    let url = std::env::var("SINGULARR_TEST_DATABASE_URL").unwrap();
+    let (base, _) = url.rsplit_once('/').unwrap();
+    let setup = Setup {
+        database_url: format!("{base}/{}", fx.t.name),
+        dir: out.0.clone(),
+        pg_bin: Some(
+            std::env::var_os("SINGULARR_PG_BIN")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("/usr/lib/postgresql/18/bin")),
+        ),
+        data_dir: keys.0.clone(),
+        connection_key: Some(key.clone()),
+    };
+    // Take the snapshot inside the fake client's add, before its reply.
+    let dir = Arc::new(Mutex::new(None));
+    let saved = dir.clone();
+    let source = setup.clone();
+    fx.hooked.on(
+        ADD,
+        hook(async move {
+            let backup = backup::backup(&source).await.unwrap();
+            *saved.lock().unwrap() = Some(backup.folder);
+        }),
+    );
+    fx.st.outbox().send(id).await.unwrap();
+    assert_eq!(adds(&fx.recorded), 1);
+    let folder = dir.lock().unwrap().take().unwrap();
+    let target = TestDb::bare("delivery_recovered").await.unwrap();
+    let recovery_start = std::time::Instant::now();
+    let restored = backup::restore(
+        &Setup {
+            database_url: format!("{base}/{}", target.name),
+            ..setup
+        },
+        &folder,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(restored.verified);
+    assert_eq!(restored.acts.len(), 1);
+    super::db::migrate(&target.pool).await.unwrap();
+    let held = hold::held(&target.pool).await.unwrap().unwrap();
+    assert!(hold::held(pool).await.unwrap().is_none());
+    let mut allow = Allowlist::with_metadata_providers();
+    allow
+        .allow_integration("qbittorrent", QBIT, singularr::engines::qbit::calls())
+        .unwrap();
+    let out = Outbound::with_transport(allow, fx.hooked.clone());
+    let st = state_over(
+        &target.pool,
+        Journal::new(),
+        &[
+            ("QBIT_URL", QBIT),
+            ("QBIT_PASS", "fixture"),
+            ("SINGULARR_CONNECTION_KEY", &key),
+        ],
+        &out,
+    );
+    // Read the saved fixture permissions just as startup does. The restore
+    // hold must suppress a pending add that would otherwise have permission.
+    st.engines.access.load(&target.pool).await.unwrap();
+    let app = routes::router(st.clone());
+    let row = act_of(&target.pool, id).await;
+    assert_eq!(row.state, "unknown");
+    st.outbox().send(id).await.unwrap();
+    assert_eq!(adds(&fx.recorded), 1);
+    let held_ms = recovery_start.elapsed().as_millis();
+    let (status, _, pending) = call(
+        &app,
+        "POST",
+        "/api/v1/titles/movie-604/native-grab",
+        &keyed("restored-pending"),
+        Some(&pending_ask),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{pending}");
+    let pending_id = pending["id"].as_i64().unwrap();
+    assert_ne!(id, pending_id);
+    let check_hold = || async {
+        let calls = fx.recorded.calls_sent().len();
+        assert_eq!(st.outbox().send(pending_id).await.unwrap(), outbox::HELD);
+        let pending = act_of(&target.pool, pending_id).await;
+        assert_eq!((pending.state.as_str(), pending.attempts), ("pending", 0));
+        assert_eq!(fx.recorded.calls_sent().len(), calls);
+        assert_eq!(adds(&fx.recorded), 1);
+    };
+    check_hold().await;
+    let later = held.backup_taken_at + chrono::Duration::seconds(1);
+    let resume =
+        |at: chrono::DateTime<chrono::Utc>| json!({"backupTakenAt":at.to_rfc3339()}).to_string();
+    let path = "/api/v1/hold/resume";
+    let (status, _, _) = call(&app, "POST", path, &OWNER, Some(&resume(later))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(hold::held(&target.pool).await.unwrap().is_some());
+    check_hold().await;
+    let resumed = std::time::Instant::now();
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        path,
+        &OWNER,
+        Some(&resume(held.backup_taken_at)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let grab = grabs_store::one(&target.pool, id).await.unwrap().unwrap();
+    let hash = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB2";
+    fx.recorded.answer(
+        Method::Get,
+        &format!("tag={}", grab.mark),
+        200,
+        &json!([torrent(hash, &format!("singularr,{}", grab.mark))]).to_string(),
+    );
+    let client = st.engines.download_client("qbittorrent").unwrap().clone();
+    for _ in 0..2 {
+        grabs::settle_unnamed(&target.pool, &st.outbox(), &st.engines, &client, &[])
+            .await
+            .unwrap();
+    }
+    assert_eq!(act_of(&target.pool, id).await.state, "confirmed");
+    assert_eq!(adds(&fx.recorded), 1);
+    let recovered = grabs_store::one(&target.pool, id).await.unwrap().unwrap();
+    assert_eq!(recovered.download_id.as_deref(), Some(hash));
+    let resumed_ms = resumed.elapsed().as_millis();
+    println!(
+        "Delivery restore to hold {held_ms} ms, resume to confirmed read {resumed_ms} ms, provider adds 1, duplicate adds 0"
+    );
+    assert!(
+        resumed_ms < 15000,
+        "restored provider read did not converge"
+    );
+    st.outbox().send(pending_id).await.unwrap();
+    let delivered = act_of(&target.pool, pending_id).await;
+    assert_eq!((delivered.state.as_str(), delivered.attempts), ("sent", 1));
+    assert_eq!(adds(&fx.recorded), 2);
+    println!(
+        "Distinct pending Native grab held twice with zero attempts, then one add after valid resume"
+    );
+    target.drop_db().await;
+    fx.t.drop_db().await;
+}

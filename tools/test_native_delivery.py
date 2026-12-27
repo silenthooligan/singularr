@@ -80,6 +80,20 @@ def exercise(action, kind=None, identity=None, state=None):
             assert answer["edition"] == "Extended"
         else:
             owner(path, "POST")
+    elif action == "history":
+        delivery, decision = state.split("|")
+        history = owner(f"/activity/deliveries?import={int(delivery)}")
+        row, = history["items"]
+        assert not row["conflict"] and row["intent"] == int(identity)
+        assert row["importId"] == int(delivery) and row["placedAt"] and row["availableAt"]
+        assert row["events"], "Missing delivery journal"
+        comparison = owner(f"/acquire/decisions/{decision}/replay", "POST", {})
+        historical = comparison["historical"]
+        assert historical["decision"]["action"] == "take"
+        winner = historical["offers"][historical["decision"]["offer"]]
+        assert winner["name"] == RELEASES["2" if kind == "movie" else "3"][0]
+        assert historical["decision"]["offer"] >= 0
+        assert comparison["preview"] is None and not comparison["unavailable"]
     elif action == "subtitles":
         placed, = owner(f"/metadata/titles/{kind}/{TITLES[kind]}")["placedFiles"]
         assert placed["library"] == ("Films" if kind == "movie" else "Series")
@@ -142,6 +156,25 @@ def identity_check(sql, kind, identity):
       AND (SELECT count(*)=1 FROM events WHERE kind='request_status_changed'
            AND body->>'intent_id'='{identity}' AND body->>'to'='available');""")
     assert result == "t", f"Lost {kind} request identity or duplicate transition"
+    # Join the decision evidence, both acts, real client id, file receipt and
+    # listing. Selecting a count keeps provider and download identifiers private.
+    key, item, part = ("2", "60", "601") if kind == "movie" else ("3", "91", "801")
+    chain = sql(f"""SELECT count(*)=1
+        FROM native_requests r
+        JOIN native_grabs g ON g.intent_id=r.intent_id AND g.tmdb_id={tmdb}
+        JOIN acts a ON a.id=g.act_id AND a.state='confirmed'
+        JOIN events e ON e.kind='search_decided' AND e.body->>'act'=a.id::text
+            AND e.body->>'request'=r.intent_id::text
+        JOIN native_decisions n ON n.id=e.body->'explanation'->>'id'
+            AND n.evidence::jsonb->>'library'=g.library_id
+        JOIN native_imports i ON i.grab_act_id=a.id AND i.intent_id=r.intent_id
+            AND i.client=g.client AND i.download_id=g.download_id
+        JOIN native_import_files f ON f.import_id=i.id AND f.kind='video'
+        JOIN acts placement ON placement.id=f.act_id AND placement.state='confirmed'
+        WHERE r.intent_id={identity} AND f.receipt IS NOT NULL
+            AND f.placed_at IS NOT NULL AND f.in_server_at>=f.placed_at
+            AND g.download_id='{key * 40}' AND f.plex_item='{item}' AND f.plex_part='{part}'""")
+    assert chain == "t", f"Broken {kind} decision, delivery or listing chain"
     if kind == "movie":
         edition = sql(f"""SELECT
           (SELECT approved_edition='Extended' AND library_id='films'
@@ -188,6 +221,13 @@ def run(image, folder):
 
     def sql(query):
         return docker("exec", "-i", pg, "psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-U", "singularr", source=query)
+
+    def receipt_identity(identity, listed):
+        condition = "IS NOT NULL" if listed else "IS NULL"
+        return sql(f"""SELECT i.id, f.ordinal, f.act_id, md5(f.receipt::text), f.placed_at
+            FROM native_imports i JOIN native_import_files f ON f.import_id=i.id
+            WHERE i.intent_id={int(identity)} AND f.kind='video' AND f.receipt IS NOT NULL
+              AND f.placed_at IS NOT NULL AND f.in_server_at {condition}""")
 
     def phase(*args):
         docker("exec", services, "python", SERVICE, "--exercise", *args)
@@ -309,6 +349,7 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
         assert docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", worker) == "none"
         assert sql("SELECT has_table_privilege('singularr_requests','request_viewer_grants','UPDATE')") == "f"
         seen = {}
+        receipts = {}
         for kind, tmdb in TITLES.items():
             phase("submit", kind)
             identity = eventually(f"one {kind} receipt", lambda: sql(
@@ -351,6 +392,17 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
                 return state == "placed" and docker(
                     "exec", services, "sh", "-c", f"test -f /tmp/absent-{kind} && echo yes", check=False) == "yes"
             eventually(f"placed {kind} awaiting its Plex listing", placed, seconds=180)
+            # Stop this disposable process while its durable receipt exists but
+            # the server has no item. A new process must pick up the same act.
+            saved = receipt_identity(identity, False)
+            assert len(saved.split("|")) == 5 and all(saved.split("|"))
+            receipts[kind] = saved
+            docker("stop", "--time", "20", app)
+            docker("exec", services, "python", "-c",
+                   f"from pathlib import Path; Path('/tmp/absent-{kind}').unlink()")
+            docker("start", app)
+            eventually(f"recovered {kind} awaiting listing", placed, seconds=120)
+            assert saved == receipt_identity(identity, False), "Placement changed over restart"
             receipt(kind, identity, "importing")
             assert sql(f"""SELECT count(*) FROM events WHERE kind='request_status_changed'
                            AND body->>'intent_id'='{identity}' AND body->>'to'='available'""") == "0"
@@ -379,6 +431,7 @@ video.with_name("Another cut.en.srt").write_text("other")
                 phase("match")
             receipt(kind, identity, "available")
             identity_check(sql, kind, identity)
+            assert receipts[kind] == receipt_identity(identity, True), "Original placement changed"
         assert sql("SELECT count(*) FROM title_engines") == "0"
         assert sql("SELECT count(*) FROM engine_state WHERE kind IN ('radarr','sonarr')") == "0"
         assert sql("SELECT count(*) FROM request_intents") == "2"
@@ -387,8 +440,15 @@ video.with_name("Another cut.en.srt").write_text("other")
         assert sql("SELECT count(*) FROM events WHERE kind='search_decided'") == "3"
         assert sql("SELECT season,episode,monitored FROM native_monitoring WHERE tmdb_id=42") == "1|1|t"
         assert sql("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename='singularr_requests')") == "t"
+        docker("restart", "--time", "20", app)
         for kind, identity in seen.items():
+            receipt(kind, identity, "available")
             identity_check(sql, kind, identity)
+            assert receipts[kind] == receipt_identity(identity, True), "Original placement changed"
+            keys = sql(f"""SELECT i.id,e.body->'explanation'->>'id'
+                FROM native_imports i JOIN events e ON e.kind='search_decided'
+                  AND e.body->>'act'=i.grab_act_id::text WHERE i.intent_id={identity}""")
+            phase("history", kind, identity, keys)
         assert docker("exec", services, "cat", ADDS).splitlines() == ["1", "2", "3"]
         delivered = docker("exec", services, "python", "-c", """
 from test_native_delivery import NEIGHBOR, LIBRARY, file_hash
@@ -418,6 +478,7 @@ print(json.dumps(paths))
                    "-i", path, "-map", "0:v:0", "-f", "null", "-")
         print("Both placed files decoded in full from the read-only library with no Arr manager.")
         print("Native delivery passed Extended retry, wrong edition hold, episode isolation, placement, both receipts and Plex availability.")
+        print("Reboots preserved both placement receipts, delivery histories, decisions and original file hashes.")
     finally:
         docker("rm", "-fv", portal, app, worker, services, setup, pg, check=False)
         docker("volume", "rm", storage, ipc, config, data, staging, check=False)
