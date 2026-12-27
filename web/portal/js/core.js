@@ -1193,8 +1193,9 @@
       { id: 'activity', label: desktop ? 'Downloads' : 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [...activity, ...kinds] : kinds },
       ...(desktop ? [{ group: 'Automate' }] : []),
       ...((desktop && (!MQ.live || MQ.permits('processing'))) || (ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',
-        children: [sub('Runs'), sub('Flows', { tab: 'flows' }), sub('Worker', { tab: 'worker' }), sub('Libraries', { tab: 'libraries' }), sub('Rules', { tab: 'rules' }),
-          ...(desktop && MQ.permits('settings') ? [{label:'Tdarr setup', page:'settings', hash:{tab:'integrations', role:'processing'}}] : [])] }] : []),
+        children: desktop ? [sub('Setup and guide', {tab:'setup'}), sub('Queue'), sub('Nodes', {tab:'worker'}),
+          sub('Libraries', {tab:'libraries'}), sub('Flows', {tab:'flows'}), sub('Rules', {tab:'rules'}), sub('History', {tab:'history'})]
+          : [sub('Runs'), sub('Flows', { tab: 'flows' }), sub('Worker', { tab: 'worker' }), sub('Libraries', { tab: 'libraries' }), sub('Rules', { tab: 'rules' })] }] : []),
       ...(!desktop ? watching : []),
       ...(!desktop ? [{ group: 'Automate' }] : []),
       { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), ...(desktop ? [sub('How scoring works', { tab: 'scoring' })] : []), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('Guides', { tab: 'guides' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
@@ -1302,6 +1303,7 @@
       const library = $('.mq-nav-item', g);
       const active = !['movies', 'shows', 'library'].includes(here) || library.hasAttribute('aria-current');
       const state = { ...h };
+      if (here === 'processing' && h.tab === 'runs') delete state.tab;
       if (here === 'stats' && MQ.live && h.tab === 'now') delete state.tab;
       if (here === 'activity' && !h.tab && !h.kind) state.tab = 'queue';
       if (here === 'settings' && g.dataset.nav === 'settings' && desktopNav?.matches && destination === 'settings' && !subs.some(a => JSON.parse(a.dataset.hash).tab === h.tab)) {

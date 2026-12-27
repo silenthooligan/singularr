@@ -1538,8 +1538,37 @@ pub struct ControllerDetail {
     pub can_cancel: bool,
 }
 
+// A key can retry only if it can send the same work and complete its saved hand-back.
+fn retry_worker_grants(caller: &Caller, run: &Run) -> AppResult<()> {
+    if !run
+        .failure
+        .as_deref()
+        .is_some_and(|f| crate::processing::handback::RETRIED.contains(&f))
+    {
+        for action in [
+            crate::processing::controller_acts::RECORD_REMOVE,
+            crate::processing::controller_acts::ENQUEUE,
+        ] {
+            caller.may(Need::act(Area::Processing, &run.integration, action))?;
+        }
+    }
+    Ok(())
+}
+
+fn retry_plan_grants(caller: &Caller, saved: Option<&Value>) -> AppResult<()> {
+    let stored = saved.ok_or_else(|| AppError::bad_request("The run has no saved plan."))?;
+    let plan: Plan = serde_json::from_value(stored.clone())
+        .map_err(|_| AppError::bad_request("The saved run plan cannot be read."))?;
+    handback_grants(caller, &plan, stored[runs::FRAME].get("manager"))?;
+    Ok(())
+}
+
 /// A controller run's detail. `None` for a service's run.
-pub(super) async fn detail(state: &AppState, run: &Run) -> AppResult<Option<ControllerDetail>> {
+pub(super) async fn detail(
+    state: &AppState,
+    caller: &Caller,
+    run: &Run,
+) -> AppResult<Option<ControllerDetail>> {
     if !run.controller {
         return Ok(None);
     }
@@ -1562,6 +1591,29 @@ pub(super) async fn detail(state: &AppState, run: &Run) -> AppResult<Option<Cont
     let blocked = eligible
         && protections::retry_protected(&mut *state.pool.acquire().await?, &state.engines, run)
             .await?;
+    let changes = caller.allows(Need::change(Area::Processing, "runs"));
+    let worker_read_only = !run.trial
+        && !run
+            .failure
+            .as_deref()
+            .is_some_and(|f| crate::processing::handback::RETRIED.contains(&f))
+        && !state.engines.access.allows(
+            &run.integration,
+            crate::processing::controller_acts::RECORD_REMOVE,
+        );
+    let retry_access = changes
+        && (!matches!(caller, Caller::Key { .. })
+            || !eligible
+            || blocked
+            || (retry_worker_grants(caller, run).is_ok()
+                && retry_plan_grants(caller, papers.as_ref().and_then(|p| p.plan.as_ref()))
+                    .is_ok()));
+    let cancel_access = changes
+        && caller.allows(Need::act(
+            Area::Processing,
+            &run.integration,
+            crate::processing::worker_acts::CANCEL,
+        ));
     Ok(Some(ControllerDetail {
         comparison,
         run: ControllerRunView::of(run),
@@ -1584,10 +1636,21 @@ pub(super) async fn detail(state: &AppState, run: &Run) -> AppResult<Option<Cont
             .and_then(|p| p.run_json.clone())
             .filter(|j| j.get("schema").is_some()),
         handback: papers.as_ref().and_then(|p| p.handback.clone()),
-        can_retry: eligible && !blocked,
-        retry_blocked: blocked.then(|| protections::PROTECTED.to_string()),
+        can_retry: eligible && !blocked && retry_access && !worker_read_only,
+        retry_blocked: if blocked {
+            Some(protections::PROTECTED.to_string())
+        } else if eligible && worker_read_only {
+            Some("The worker needs permission to remove the previous job record".to_string())
+        } else if eligible && !retry_access {
+            Some(
+                "Retry requires Processing runs access and the actions in the saved plan"
+                    .to_string(),
+            )
+        } else {
+            None
+        },
         // A run handing back can be canceled too: a hand-back that cannot go on.
-        can_cancel: run.is_open() && (!run.trial || run.cancel_asked_at.is_none()),
+        can_cancel: cancel_access && run.is_open() && (!run.trial || run.cancel_asked_at.is_none()),
     }))
 }
 
@@ -2175,25 +2238,9 @@ async fn processing_retry(
         caller.owner_only("Managing a recording run")?;
     }
     if matches!(&caller, Caller::Key { .. }) {
-        if !run
-            .failure
-            .as_deref()
-            .is_some_and(|f| crate::processing::handback::RETRIED.contains(&f))
-        {
-            for action in [
-                crate::processing::controller_acts::RECORD_REMOVE,
-                crate::processing::controller_acts::ENQUEUE,
-            ] {
-                caller.may(Need::act(Area::Processing, &run.integration, action))?;
-            }
-        }
-        let stored = store::papers(&state.pool, &id)
-            .await?
-            .and_then(|p| p.plan)
-            .ok_or_else(|| AppError::bad_request("The run has no saved plan."))?;
-        let plan: Plan = serde_json::from_value(stored.clone())
-            .map_err(|_| AppError::bad_request("The saved run plan cannot be read."))?;
-        handback_grants(&caller, &plan, stored[runs::FRAME].get("manager"))?;
+        retry_worker_grants(&caller, &run)?;
+        let stored = store::papers(&state.pool, &id).await?.and_then(|p| p.plan);
+        retry_plan_grants(&caller, stored.as_ref())?;
     }
     // A hand-back's retry reads the manager alone: a worker that is not configured stops only a
     // retry in Tdarr.

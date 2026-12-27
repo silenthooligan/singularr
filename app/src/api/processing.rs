@@ -1030,7 +1030,7 @@ async fn one(state: &AppState, caller: &Caller, id: &str) -> AppResult<RunDetail
     } else {
         None
     };
-    let controller = super::processing_runs::detail(state, &run).await?;
+    let controller = super::processing_runs::detail(state, caller, &run).await?;
     Ok(RunDetail {
         run: view.run,
         title: view.title,

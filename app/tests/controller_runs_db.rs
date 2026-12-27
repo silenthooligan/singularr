@@ -1386,6 +1386,24 @@ async fn a_run_goes_from_process_to_its_hand_back_with_every_step_s_evidence() {
     assert!(detail["controller"]["plan"].get("frame").is_none());
     assert_eq!(detail["controller"]["result"]["ok"], json!(true));
     assert_eq!(detail["controller"]["canCancel"], json!(true));
+    {
+        use singularr::core::model::{Area, Grant, SINGULARR};
+        let limited = key_with(
+            &st,
+            "Runs without cancel",
+            vec![Grant::only(Area::Processing, &[(SINGULARR, &["runs"])])],
+        )
+        .await;
+        let (_, restricted) = call_as(
+            &app,
+            ("authorization", &limited),
+            "GET",
+            &format!("/api/v1/processing/runs/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(restricted["controller"]["canCancel"], false, "{restricted}");
+    }
 
     // Cancelling after a worker produced a file preserves the only available output.
     let (status, canceled) = call(
@@ -8765,6 +8783,41 @@ async fn a_protected_title_cannot_be_retried_until_cleared() {
     let (_, detail) = call(&app, "GET", &path, None).await;
     assert_eq!(detail["controller"]["canRetry"], true, "{detail}");
     assert!(detail["controller"].get("retryBlocked").is_none());
+    let (_, granted) = call_as(&app, who, "GET", &path, None).await;
+    assert_eq!(granted["controller"]["canRetry"], true, "{granted}");
+    let limited = key_with(
+        &st,
+        "Runs without worker access",
+        vec![Grant::only(Area::Processing, &[(SINGULARR, &["runs"])])],
+    )
+    .await;
+    let (_, restricted) = call_as(&app, ("authorization", &limited), "GET", &path, None).await;
+    assert_eq!(restricted["controller"]["canRetry"], false, "{restricted}");
+    assert!(
+        restricted["controller"]["retryBlocked"]
+            .as_str()
+            .unwrap()
+            .contains("access")
+    );
+    for access in [Access::Read, Access::Act] {
+        st.engines
+            .access
+            .set_actions(
+                &st.pool,
+                &st.journal,
+                ACTOR,
+                "tdarr",
+                &[("record-remove".to_string(), access)],
+            )
+            .await
+            .unwrap();
+        let (_, detail) = call(&app, "GET", &path, None).await;
+        assert_eq!(
+            detail["controller"]["canRetry"],
+            access == Access::Act,
+            "{detail}"
+        );
+    }
     let mark = "/api/v1/processing/protections/movie-603";
     let (status, _) = call(&app, "PUT", mark, Some(json!({"reason":"Hold this title"}))).await;
     assert_eq!(status, StatusCode::OK);

@@ -315,6 +315,8 @@
     ])}`;
   }
   function controllerBlock(c) {
+    const restricted = MQ.live && matchMedia('(min-width: 901px)').matches &&
+      !MQ.permits('processing','singularr','runs');
     const checks = c.plan?.checks || [];
     const steps = c.steps || [];
     return html`
@@ -324,7 +326,7 @@
       ${c.result ? html`<details class="mq-proc-steps"><summary>Result</summary>${code(c.result)}</details>` : ''}
       ${c.run?.trial ? '' : handbackBlock(c.handback)}
       ${c.retryBlocked ? html`<p class="muted">${c.retryBlocked}. Retry is unavailable.</p>` : ''}
-      ${c.canRetry || c.canCancel ? html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>${c.run?.trial ? 'Retry verification' : 'Retry'}</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
+      ${c.canRetry || c.canCancel ? restricted ? html`<p class="muted">Retry and cancellation require Processing runs access.</p>` : html`<div class="mq-row" style="margin-top:12px">${c.canRetry ? html`<button type="button" class="mq-btn mq-btn--sm" data-retry>${c.run?.trial ? 'Retry verification' : 'Retry'}</button>` : ''}${c.canCancel ? html`<button type="button" class="mq-btn mq-btn--sm" data-cancel>Cancel run</button>` : ''}</div>` : ''}`;
   }
   function controllerActions(el, run, d, opts, refreshTrial) {
     /* word: the toast's, or a function of the run as the answer gives it. */
