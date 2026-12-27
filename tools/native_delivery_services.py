@@ -97,7 +97,8 @@ def metadata(path):
 
 def part(file, number):
     return [{"Part": [{"id": number, "file": str(file), "size": file.stat().st_size,
-                       "key": f"/library/parts/{number}/1/file.mkv", "exists": 1, "accessible": 1}]}]
+                       "key": f"/library/parts/{number}/1/file.mkv", "exists": 1, "accessible": 1,
+                       "Stream": [{"streamType": 3, "index": 1, "external": False, "language": "English", "languageCode": "eng", "codec": "srt"}]}]}]
 
 
 def plex(path, query):
@@ -167,6 +168,13 @@ class Services(BaseHTTPRequestHandler):
                 data = {"MediaContainer": listing}
         elif port == 9696 and path == "/torrent/api":
             return self.reply(200, feed(query), "application/xml")
+        elif port == 8081 and path == "/api" and query.get("apikey") == [os.environ["SAB_FIXTURE"]]:
+            mode = query.get("mode", [""])[0]
+            data = {"version": {"version": "4.5.0"},
+                    "get_cats": {"categories": ["*", "movies", "tv"]},
+                    "queue": {"queue": {"slots": []}},
+                    "history": {"history": {"slots": []}},
+                    "fullstatus": {"status": {"completedir": str(ROOT)}}}.get(mode)
         elif port == 8080:
             if path == "/api/v2/torrents/info":
                 hashes = query.get("hashes", [""])[0].lower().split("|")
@@ -198,7 +206,7 @@ class Services(BaseHTTPRequestHandler):
 
 
 def serve():
-    for port in (8080, 9696, 32400, 443):
+    for port in (8080, 8081, 9696, 32400, 443):
         server = ThreadingHTTPServer(("", port), Services)
         if port == 443:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import secrets
 import subprocess
@@ -39,7 +40,7 @@ def both(kind, identity, state):
 def collect(kind, retry):
     # The request worker only considers collected releases. Prime its inbox
     # through the owner API and check the exact winner before every attempt.
-    library = "films" if kind == "movie" else "series"
+    library = (STATE / ("library-" + kind)).read_text()
     path = f"/titles/{kind}-{TITLES[kind]}/native-releases?library={library}&revision=1"
     if kind == "show":
         path += "&season=1&episode=1"
@@ -62,6 +63,50 @@ def exercise(action, kind=None, identity=None, state=None):
             owner(f"/integrations/{target}", "PATCH", {"actions": {name: "act"}})
         answer = owner("/requests/viewers/55001", "PUT", {"allowed": True, "displayName": "Fixture viewer"})
         assert answer["allowed"] and answer["plexAccountId"] == "55001"
+    elif action == "discover":
+        def observed():
+            rows = owner("/libraries/options")["plexSources"]
+            return {row["binding"]["section"] for row in rows} == {"1", "2"}
+        eventually("both discovered Plex sections", observed)
+        for definition in definitions():
+            if definition["kind"] == "movie":
+                failure = owner("/libraries", "POST", dict(definition, downloadCategory="unlisted"), 400,
+                                creation_key=secrets.token_hex(16))
+                assert "no category unlisted" in failure["detail"]
+            if kind == "api":
+                owner("/libraries", "POST", definition, 201, creation_key=secrets.token_hex(16))
+    elif action == "verify":
+        for definition in definitions():
+            key = definition["kind"]
+            saved = owner("/libraries/" + (STATE / ("library-" + key)).read_text())
+            assert saved["revision"] == 1
+            for field in ("kind", "plexSource", "choices", "destinations", "downloadCategory"):
+                assert saved["definition"][field] == definition[field], (key, field)
+    elif action == "protocols":
+        eventually("workspace readiness", lambda: ready("workspace"))
+
+        def check(torrent, usenet):
+            for medium in TITLES:
+                library = (STATE / ("library-" + medium)).read_text()
+                row = owner(f"/libraries/{library}/routes?revision=1")["library"]
+                assert row["definitionId"] == library
+                for protocol, expected in (("torrent", torrent), ("usenet", usenet)):
+                    step = row["submission"][protocol]
+                    assert step["state"] == ("ready" if expected == "ready" else "blocked"), (medium, protocol, step["reason"])
+                    assert expected == "ready" or step["reason"] == expected, (medium, protocol, step["reason"])
+                if kind == "absent":
+                    assert row["import"]["reason"] == "workerMissing", row["import"]["reason"]
+
+        if kind == "torrent":
+            check("ready", "clientMissing")
+        elif kind == "absent":
+            check("clientMissing", "clientMissing")
+        elif kind == "usenet":
+            check("clientMissing", "clientReadOnly")
+            owner("/integrations/sabnzbd", "PATCH", {"actions": {"grab": "act"}})
+            check("clientMissing", "ready")
+        else:
+            raise ValueError(kind)
     elif action == "submit":
         eventually("portal readiness", lambda: ready("portal"))
         body = {} if kind == "movie" else {"seasons": 1, "episode": 1, "episode_id": 81}
@@ -97,6 +142,9 @@ def exercise(action, kind=None, identity=None, state=None):
     elif action == "subtitles":
         placed, = owner(f"/metadata/titles/{kind}/{TITLES[kind]}")["placedFiles"]
         assert placed["library"] == ("Films" if kind == "movie" else "Series")
+        row, = owner(f"/activity/deliveries?act={placed['deliveryAct']}")["items"]
+        assert row["intent"] == int(identity) and row["placedAt"] and not row["availableAt"]
+        assert row["kind"] == kind and not row["conflict"]
         if kind == "show":
             assert placed["season"] == 1 and placed["episodes"] == [1]
         track, = placed["sidecars"]["tracks"]
@@ -125,6 +173,10 @@ def seed(token):
         doc = json.dumps(metadata("/3" + path))
         statements.append(f"""INSERT INTO metadata_cache(key,fetched_at,body)
             VALUES ('{path}',now(),$fixture${doc}$fixture$) ON CONFLICT(key) DO NOTHING;""")
+    return "\n".join(statements + ["COMMIT;"])
+
+
+def definitions():
     for kind, name, category, profile, section in (
         ("movie", "Films", "movies", "movies-hd", "1"), ("show", "Series", "tv", "shows-hd", "2")
     ):
@@ -134,12 +186,10 @@ def seed(token):
                                   "profile": profile, "visible": True},
                       "destinations": [{"root": root, "relative": name, "plexFolder": root + "/" + name}],
                       "plexSource": {"source": "plex", "machine": "delivery-fixture", "section": section, "kind": kind}}
-        statements.append(f"""INSERT INTO defined_libraries(id,creation_key,definition)
-            VALUES ('{name.lower()}','{name.lower()}',$fixture${json.dumps(definition)}$fixture$);""")
-    return "\n".join(statements + ["COMMIT;"])
+        yield definition
 
 
-def identity_check(sql, kind, identity):
+def identity_check(sql, kind, identity, library):
     # A failed add still owns a grab. Check every row, including those which
     # could have lost their request id.
     count = 2 if kind == "movie" else 1
@@ -177,12 +227,12 @@ def identity_check(sql, kind, identity):
     assert chain == "t", f"Broken {kind} decision, delivery or listing chain"
     if kind == "movie":
         edition = sql(f"""SELECT
-          (SELECT approved_edition='Extended' AND library_id='films'
+          (SELECT approved_edition='Extended' AND library_id='{library}'
              FROM native_requests WHERE intent_id={identity})
           AND (SELECT count(*)=2 FROM native_grabs WHERE intent_id={identity} AND edition='Extended'
-               AND library_id='films' AND library_revision=1)
+               AND library_id='{library}' AND library_revision=1)
           AND (SELECT count(*)=1 FROM native_imports i JOIN native_import_files f ON i.id=f.import_id
-               WHERE i.intent_id={identity} AND i.edition='Extended' AND i.library_id='films'
+               WHERE i.intent_id={identity} AND i.edition='Extended' AND i.library_id='{library}'
                  AND i.library_revision=1 AND f.kind='video' AND f.cut_label='Extended'
                  AND f.plex_edition='Extended')""")
         assert edition == "t", "Lost the selected movie edition or library revision"
@@ -192,7 +242,7 @@ def identity_check(sql, kind, identity):
              AND g.client=i.client AND g.download_id=i.download_id
              AND g.library_id=i.library_id AND g.library_revision=i.library_revision
             JOIN native_import_files f ON f.import_id=i.id AND f.kind='video'
-            WHERE i.intent_id={identity} AND i.library_id='series' AND i.library_revision=1
+            WHERE i.intent_id={identity} AND i.library_id='{library}' AND i.library_revision=1
              AND i.season=1 AND i.episodes=ARRAY[1] AND f.season=1 AND f.episodes=ARRAY[1]
              AND f.placed_at IS NOT NULL AND f.in_server_at IS NOT NULL""")
         assert episode == "t", "Lost the episode, library, download or placement evidence"
@@ -205,7 +255,7 @@ def run(image, folder):
     storage, ipc, config, data, staging, setup = (label + s for s in (
         "-storage", "-ipc", "-config", "-data", "-staging", "-setup"))
     credentials = {k: secrets.token_hex(32) for k in (
-        "DATABASE", "PORTAL", "VIEWER", "OWNER_EDGE", "SESSION", "PLEX_FIXTURE", "TMDB_FIXTURE")}
+        "DATABASE", "PORTAL", "VIEWER", "OWNER_EDGE", "SESSION", "PLEX_FIXTURE", "TMDB_FIXTURE", "SAB_FIXTURE")}
 
     def docker(*args, check=True, source=None):
         result = subprocess.run(["docker", *map(str, args)], input=source, capture_output=True, text=True)
@@ -232,6 +282,15 @@ def run(image, folder):
     def phase(*args):
         docker("exec", services, "python", SERVICE, "--exercise", *args)
 
+    browser = os.environ.get("SMOKE_BROWSER_IMAGE")
+
+    def desktop(action):
+        script = Path(__file__).with_name("smoke_delivery_desktop.py")
+        output = docker("run", "--rm", "-i", "--name", label + "-desktop", "--network", "container:" + services,
+                        "-e", "OWNER_EDGE=" + credentials["OWNER_EDGE"], "--entrypoint", "python", browser,
+                        "-", action, source=script.read_text())
+        print(output, flush=True)
+
     def receipt(kind, identity, status):
         phase("read", kind, identity, status)
         print(f"Owner and viewer both read {kind} {identity} as {status}", flush=True)
@@ -243,8 +302,12 @@ def run(image, folder):
     for seconds, clip in enumerate(clips, 1):
         with clip.open("wb") as output:
             subprocess.run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh", image, "-ec",
+                            'printf "1\\n00:00:00,000 --> 00:00:00,750\\nEmbedded\\n" > /tmp/inside.srt; '
                             'ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i testsrc2=size=192x108:rate=24 '
-                            '-t "$1" -c:v mpeg4 /tmp/test.mkv; '
+                            ' -f srt -i /tmp/inside.srt -map 0:v -map 1:s -metadata:s:s:0 language=eng '
+                            '-t "$1" -c:v mpeg4 -c:s srt /tmp/test.mkv; '
+                            'test "$(ffprobe -v error -select_streams s -show_entries stream=codec_name '
+                            '-of default=nw=1:nk=1 /tmp/test.mkv)" = subrip; '
                             'duration=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 /tmp/test.mkv); '
                             'case "$duration" in [1-9]*) cat /tmp/test.mkv ;; *) exit 1 ;; esac', "sh", str(seconds)],
                            check=True, stdout=output)
@@ -262,7 +325,7 @@ def run(image, folder):
         docker("create", "--network", label, "--network-alias", "plex", "--network-alias", "feed",
                "--network-alias", "downloads", "--network-alias", "api.themoviedb.org", "--name", services,
                "-v", storage + ":/library:ro", "-v", staging + f":{ROOT}:ro",
-               *env({k: credentials[k] for k in ("VIEWER", "OWNER_EDGE", "PLEX_FIXTURE", "TMDB_FIXTURE")}),
+               *env({k: credentials[k] for k in ("VIEWER", "OWNER_EDGE", "PLEX_FIXTURE", "TMDB_FIXTURE", "SAB_FIXTURE")}),
                PYTHON, "python", "/native_delivery_services.py")
         for script in ("native_delivery_services.py", "test_native_delivery.py", "test_episode_delivery.py", "test_plex_runtime.py"):
             docker("cp", Path(__file__).with_name(script), services + ":/" + script)
@@ -304,18 +367,21 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
         eventually("database", lambda: "accepting connections" in docker(
             "exec", pg, "pg_isready", "-h", "127.0.0.1", "-U", "singularr", check=False))
         shared = {"SINGULARR_TMDB_TOKEN": credentials["TMDB_FIXTURE"], "SSL_CERT_FILE": "/config/ca.crt"}
-        docker("run", "-d", "--network", label, "--network-alias", "workspace", "--name", app, "--read-only",
-               "--tmpfs", "/tmp", "--group-add", "12001", "-v", data + ":/data", "-v", config + ":/config:ro",
-               "-v", ipc + ":" + SOCKET, "-v", storage + ":/library:ro", "-v", staging + f":{ROOT}:ro",
-               *env({**shared, "DATABASE_URL": f"postgres://singularr:{credentials['DATABASE']}@db/singularr",
-                     "SINGULARR_REQUESTS_DB_PASSWORD": credentials["PORTAL"], "SINGULARR_TRUSTED_PROXY_IPS": peer,
-                     "SINGULARR_EDGE_TOKEN": credentials["OWNER_EDGE"], "SINGULARR_OWNER_EMAILS": "owner@example.com",
-                     "SINGULARR_SYNC_ENABLED": "true", "SINGULARR_SYNC_JITTER_SECS": "0", "SINGULARR_SYNC_DOWNLOADS_SECS": "10",
-                     "SINGULARR_GEOIP_DOWNLOAD": "off", "SINGULARR_GUIDES_DOWNLOAD": "off",
-                     "PLEX_URL": "http://plex:32400", "PLEX_TOKEN": credentials["PLEX_FIXTURE"],
-                     "QBIT_URL": "http://downloads:8080", "SINGULARR_NATIVE_MOVIE_ROOT": "/library/movies",
-                     "SINGULARR_NATIVE_SHOW_ROOT": "/library/shows", "SINGULARR_NATIVE_DOWNLOAD_ROOT": str(ROOT),
-                     "SINGULARR_PLACEMENT_SOCKET": SOCKET + "/worker.sock"}), image)
+        def workspace(options):
+            docker("run", "-d", "--network", label, "--network-alias", "workspace", "--name", app, "--read-only",
+                   "--tmpfs", "/tmp", "--group-add", "12001", "-v", data + ":/data", "-v", config + ":/config:ro",
+                   "-v", ipc + ":" + SOCKET, "-v", storage + ":/library:ro", "-v", staging + f":{ROOT}:ro",
+                   *env({**shared, "DATABASE_URL": f"postgres://singularr:{credentials['DATABASE']}@db/singularr",
+                         "SINGULARR_REQUESTS_DB_PASSWORD": credentials["PORTAL"], "SINGULARR_TRUSTED_PROXY_IPS": peer,
+                         "SINGULARR_EDGE_TOKEN": credentials["OWNER_EDGE"], "SINGULARR_OWNER_EMAILS": "owner@example.com",
+                         "SINGULARR_SYNC_ENABLED": "true", "SINGULARR_SYNC_JITTER_SECS": "0", "SINGULARR_SYNC_DOWNLOADS_SECS": "10",
+                         "SINGULARR_GEOIP_DOWNLOAD": "off", "SINGULARR_GUIDES_DOWNLOAD": "off",
+                         "PLEX_URL": "http://plex:32400", "PLEX_TOKEN": credentials["PLEX_FIXTURE"],
+                         "SINGULARR_NATIVE_MOVIE_ROOT": "/library/movies",
+                         "SINGULARR_NATIVE_SHOW_ROOT": "/library/shows", "SINGULARR_NATIVE_DOWNLOAD_ROOT": str(ROOT),
+                         **options}), image)
+
+        workspace({"QBIT_URL": "http://downloads:8080", "SINGULARR_PLACEMENT_SOCKET": SOCKET + "/worker.sock"})
         # Only the neighboring episode exists at intake. The scenario must
         # never silently pick up titles managed by an external Arr instance.
         docker("exec", services, "python", "-c",
@@ -323,16 +389,31 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
                "assert list(LIBRARY.rglob('*.mkv')) == [NEIGHBOR]")
         phase("configure")
         sql(seed(credentials["VIEWER"]))
+        assert sql("SELECT count(*) FROM defined_libraries") == "0"
+        phase("discover", "desktop" if browser else "api")
+        if browser:
+            desktop("setup")
+        libraries = {}
+        for kind in TITLES:
+            library = sql(f"SELECT id FROM defined_libraries WHERE definition->>'kind'='{kind}'")
+            assert re.fullmatch(r"lib-[0-9a-f-]{36}", library), kind
+            libraries[kind] = library
+            docker("exec", "-i", services, "python", "-c",
+                   "from pathlib import Path; import sys; Path(sys.argv[1]).write_text(sys.stdin.read())",
+                   STATE / ("library-" + kind), source=library)
+        phase("verify")
+        phase("protocols", "torrent")
+        print("Verified owner choices for both Plex sections and refused a wrong category.", flush=True)
         # Let the server pass start with a linked section. A show that was
         # never indexed would turn a partial season into an empty library.
         docker("restart", "--time", "20", app)
         def partial():
-            return sql("""SELECT count(*)=1 AND bool_and(c.season_number=1 AND c.episode_numbers='{2}'
+            return sql(f"""SELECT count(*)=1 AND bool_and(c.season_number=1 AND c.episode_numbers='{{2}}'
                     AND s.listed_episodes IS NOT DISTINCT FROM 1)
                 FROM copies c JOIN defined_plex_sections d ON d.library=c.library_id AND d.source=c.engine
                 JOIN titles t ON t.id=c.title_id
                 JOIN title_server s ON s.title_id=t.id AND s.server=d.source AND s.library_id=d.library
-                WHERE d.id='series' AND t.kind='show' AND t.tmdb_id=42""") == "t"
+                WHERE d.id='{libraries["show"]}' AND t.kind='show' AND t.tmdb_id=42""") == "t"
         eventually("Verified Plex inventory of only episode 2 before viewer intake", partial)
         # Both owner choices were made before restart. Do not repeat the
         # writes here: startup must retain them for the scheduled import.
@@ -416,7 +497,9 @@ video, = [p for p in Path("/library", sys.argv[1]).rglob("*.mkv") if p != Path(s
 video.with_suffix(".en.forced.sdh.srt").write_text("1\\n00:00:00,000 --> 00:00:01,000\\nFixture\\n")
 video.with_name("Another cut.en.srt").write_text("other")
 """, kind + "s", NEIGHBOR)
-            phase("subtitles", kind)
+            phase("subtitles", kind, identity)
+            if browser:
+                desktop(kind)
             receipt(kind, identity, "importing")
             phase("list", kind)
             if kind == "movie":
@@ -430,7 +513,7 @@ video.with_name("Another cut.en.srt").write_text("other")
                                AND body->>'intent_id'='{identity}' AND body->>'to'='available'""") == "0"
                 phase("match")
             receipt(kind, identity, "available")
-            identity_check(sql, kind, identity)
+            identity_check(sql, kind, identity, libraries[kind])
             assert receipts[kind] == receipt_identity(identity, True), "Original placement changed"
         assert sql("SELECT count(*) FROM title_engines") == "0"
         assert sql("SELECT count(*) FROM engine_state WHERE kind IN ('radarr','sonarr')") == "0"
@@ -438,12 +521,27 @@ video.with_name("Another cut.en.srt").write_text("other")
         assert sql("SELECT count(*) FROM native_grabs") == "3"
         assert sql("SELECT count(*) FROM native_imports") == "2"
         assert sql("SELECT count(*) FROM events WHERE kind='search_decided'") == "3"
-        assert sql("SELECT season,episode,monitored FROM native_monitoring WHERE tmdb_id=42") == "1|1|t"
+        assert sql("SELECT library_id,season,episode,monitored FROM native_monitoring WHERE kind='movie' AND tmdb_id=603") == (
+            libraries["movie"] + "|||t")
+        assert sql("SELECT library_id,season,episode,monitored FROM native_monitoring WHERE kind='show' AND tmdb_id=42") == (
+            libraries["show"] + "|1|1|t")
+        print("Verified monitoring for one movie and only S01E01 in their receiving libraries.", flush=True)
         assert sql("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE usename='singularr_requests')") == "t"
         docker("restart", "--time", "20", app)
+        # The confirmation checks the exact file. Subtitle metadata arrives
+        # on a separate catalog pass, triggered by this workspace restart.
+        def both_tracks():
+            return sql("""SELECT count(DISTINCT t.kind) FROM copies c JOIN titles t ON t.id=c.title_id
+                      WHERE (t.kind='movie' AND t.tmdb_id=603 OR
+                             t.kind='show' AND t.tmdb_id=42 AND c.episode_numbers='{1}')
+                        AND c.media_info->'subtitleTracks' @>
+                          '[{"language":"English","codec":"srt","external":false}]'::jsonb""") == "2"
+
+        eventually("catalog pass with both embedded tracks", both_tracks, seconds=90)
+        print("Both catalog copies have an embedded English SRT track.", flush=True)
         for kind, identity in seen.items():
             receipt(kind, identity, "available")
-            identity_check(sql, kind, identity)
+            identity_check(sql, kind, identity, libraries[kind])
             assert receipts[kind] == receipt_identity(identity, True), "Original placement changed"
             keys = sql(f"""SELECT i.id,e.body->'explanation'->>'id'
                 FROM native_imports i JOIN events e ON e.kind='search_decided'
@@ -476,11 +574,26 @@ print(json.dumps(paths))
             assert int(frames) == seconds * 24, "Unexpected frame count after placement"
             docker("exec", app, "ffmpeg", "-nostdin", "-v", "error", "-xerror",
                    "-i", path, "-map", "0:v:0", "-f", "null", "-")
+        # The same inventory must be readable without an acquisition client.
+        # Restart only the disposable workspace, keeping its database and mounts.
+        docker("stop", "--time", "20", app)
+        docker("rm", app)
+        workspace({})
+        phase("protocols", "absent")
+        if browser:
+            desktop("absent")
+        docker("stop", "--time", "20", app)
+        docker("rm", app)
+        workspace({"SABNZBD_URL": "http://downloads:8081", "SABNZBD_API_KEY": credentials["SAB_FIXTURE"]})
+        phase("protocols", "usenet")
+        assert sql("SELECT count(*) FROM native_grabs") == "3"
+        assert docker("exec", services, "cat", ADDS).splitlines() == ["1", "2", "3"]
+        print("Verified qBittorrent alone, neither client, missing placement, read-only SABnzbd and Usenet only.")
         print("Both placed files decoded in full from the read-only library with no Arr manager.")
         print("Native delivery passed Extended retry, wrong edition hold, episode isolation, placement, both receipts and Plex availability.")
         print("Reboots preserved both placement receipts, delivery histories, decisions and original file hashes.")
     finally:
-        docker("rm", "-fv", portal, app, worker, services, setup, pg, check=False)
+        docker("rm", "-fv", label + "-desktop", portal, app, worker, services, setup, pg, check=False)
         docker("volume", "rm", storage, ipc, config, data, staging, check=False)
         docker("network", "rm", label, check=False)
 

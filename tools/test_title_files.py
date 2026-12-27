@@ -262,11 +262,14 @@ def check(browser, base, width, observe=None):
         page.keyboard.press("Escape")
         media = record["library"]["editions"][0]["files"][0]["media"]
         media["sidecars"] = dict(tracks=[dict(language="spa", codec="ass", forced=True, sdh=True)])
-        record["placedFiles"] = [dict(library="Cinema", fileName="Next.Extended.mkv",
+        record["placedFiles"] = [dict(library="Cinema", fileName="Next.Extended.mkv", deliveryAct=38,
                                                  edition="Extended", sidecars=media["sidecars"])]
         page.reload()
         pending = page.get_by_role("region", name="Placed files")
         expect(pending).to_contain_text("Awaiting server confirmation")
+        expect(pending).to_contain_text("Plex must confirm the same file")
+        expect(pending.get_by_role("link", name="Download history · #38")).to_have_attribute(
+            "href", "/activity#tab=history&delivery=38")
         expect(pending).to_contain_text("Spanish · ASS · Forced · SDH")
         expect(pending.get_by_role("button", name="Copy file name")).to_have_attribute("data-copy", "Next.Extended.mkv")
         expect(pending).to_contain_text("Next.Extended.mkv")
@@ -275,10 +278,12 @@ def check(browser, base, width, observe=None):
         expect(drawer.get_by_text("Spanish · ASS · Forced · SDH", exact=True)).to_have_count(1)
         expect(drawer).to_contain_text("1 matching subtitle file")
         page.keyboard.press("Escape")
+        record["placedFiles"][0].pop("deliveryAct")
         held = record.pop("library")
         page.reload()
         expect(pending).to_contain_text("Next.Extended.mkv")
         expect(page.locator(".mq-files-empty")).to_have_count(0)
+        expect(pending.get_by_role("link")).to_have_count(0)
         record["library"] = held
         record.pop("placedFiles")
         media["sidecars"] = dict(tracks=[dict(language="spa", codec="ass", forced=False, sdh=False)])

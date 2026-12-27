@@ -808,12 +808,16 @@
     if (!t.placedFiles?.length || !matchMedia('(min-width: 901px)').matches) return '';
     return html`<section class="mq-panel mq-placed-files" aria-label="Placed files">
       <h3>On disk · Awaiting server confirmation</h3>
+      <p class="muted">The file is in its library folder. Plex must confirm the same file before Singularr marks it available.</p>
       ${t.placedFiles.map(file => {
         const episodes = file.season == null ? '' : (file.episodes || []).map(n => 'S' + String(file.season).padStart(2,'0') + 'E' + String(n).padStart(2,'0')).join(', ');
         const tracks = file.sidecars?.tracks;
+        const history = MQ.live && MQ.caller?.kind === 'owner' && Number.isSafeInteger(file.deliveryAct) && file.deliveryAct > 0
+          ? MQ.to('activity', null, {tab:'history', delivery:file.deliveryAct}) : '';
         return html`<div><strong>${MQ.join([file.library, file.edition, episodes].filter(Boolean), ' · ')}</strong>
           ${copyableName(file.fileName, html`<span class="mono mq-copy-filename" title="${file.fileName}">${filenameText(file.fileName)}</span>`)}
-          <span>Separate subtitles · ${tracks?.length ? tracks.map(trackWords).join(' / ') : 'None found'}</span></div>`;
+          <span>Separate subtitles · ${Array.isArray(tracks) ? tracks.length ? tracks.map(trackWords).join(' / ') : 'None found' : 'Not checked'}</span>
+          ${history ? html`<a class="mq-link" href="${history}">Download history · #${file.deliveryAct}</a>` : ''}</div>`;
       })}
     </section>`;
   }

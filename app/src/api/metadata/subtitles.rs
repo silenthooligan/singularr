@@ -240,6 +240,7 @@ pub(crate) async fn inspect(root: &str, videos: Vec<Video>) -> HashMap<String, S
 // marks the request available while a media server has yet to confirm the file.
 #[derive(sqlx::FromRow)]
 struct Pending {
+    delivery_act: Option<i64>,
     destination: String,
     size_bytes: i64,
     print: String,
@@ -254,12 +255,19 @@ pub(crate) async fn placed(
     root: &str,
     tmdb: i64,
     kind: &str,
+    can_read_delivery: bool,
 ) -> Result<Vec<crate::metadata::record::PlacedVideo>, sqlx::Error> {
     let rows=sqlx::query_as::<_,Pending>(
-        "SELECT DISTINCT ON (f.destination) f.destination,f.size_bytes,f.print,
+        "SELECT DISTINCT ON (f.destination) f.destination,f.size_bytes,f.print,g.act_id AS delivery_act,
              d.definition->'choices'->>'displayName' AS library,f.season,f.episodes,coalesce(f.cut_label,i.edition) AS edition
          FROM native_import_files f JOIN native_imports i ON i.id=f.import_id
          JOIN defined_libraries d ON d.id=i.library_id AND NOT d.archived AND d.revision=i.library_revision
+         LEFT JOIN native_grabs g ON $4 AND g.act_id=i.grab_act_id
+            AND g.client=i.client AND g.download_id=i.download_id AND g.protocol=i.protocol
+            AND g.library_id=i.library_id AND g.library_revision=i.library_revision
+            AND g.kind=i.kind AND g.tmdb_id=i.tmdb_id AND g.release=i.release
+            AND g.intent_id IS NOT DISTINCT FROM i.intent_id AND g.edition IS NOT DISTINCT FROM i.edition
+            AND g.season IS NOT DISTINCT FROM i.season AND g.episodes=i.episodes
          WHERE i.tmdb_id=$1 AND (i.title_id IS NULL OR EXISTS(
               SELECT FROM titles t WHERE t.id=i.title_id AND t.kind=i.kind AND t.tmdb_id=i.tmdb_id))
            AND (SELECT count(*) FROM titles t WHERE t.kind=i.kind AND t.tmdb_id=i.tmdb_id)<=1
@@ -274,7 +282,7 @@ pub(crate) async fn placed(
                WHERE dst->>'root'=$3 AND starts_with(f.destination, rtrim($3,'/')||'/'||
                  CASE WHEN coalesce(dst->>'relative','')='' THEN '' ELSE (dst->>'relative')||'/' END))
          ORDER BY f.destination,f.placed_at DESC LIMIT 12")
-        .bind(tmdb).bind(kind).bind(root).fetch_all(pool).await?;
+        .bind(tmdb).bind(kind).bind(root).bind(can_read_delivery).fetch_all(pool).await?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -294,6 +302,7 @@ pub(crate) async fn placed(
             // Never display a stale receipt as a video that is still present.
             scan.tracks.as_ref()?;
             Some(crate::metadata::record::PlacedVideo {
+                delivery_act: r.delivery_act,
                 file_name: Path::new(&r.destination).file_name()?.to_str()?.to_owned(),
                 library: r.library,
                 edition: r.edition,

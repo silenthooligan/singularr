@@ -1082,7 +1082,14 @@ async fn title_record(
             roots.shows.as_deref()
         };
         if let Some(root) = root {
-            r.placed_files = subtitles::placed(pool, root, tmdb, kind.as_str()).await?;
+            r.placed_files = subtitles::placed(
+                pool,
+                root,
+                tmdb,
+                kind.as_str(),
+                super::gates::decide(&caller, "get", Some("/activity/deliveries")).is_ok(),
+            )
+            .await?;
         }
     }
     if let Some(id) = catalog_id {

@@ -314,7 +314,7 @@ async fn a_movie_and_one_episode_of_a_season_pack_are_copied_into_empty_slots() 
         return;
     };
     switch_on(&fx).await;
-    feature_download(&fx, "films", "PAPA1").await;
+    let movie_act = feature_download(&fx, "films", "PAPA1").await;
     library(&fx, "series", "show", "Series", true).await;
     for n in 1..=3 {
         video(&fx.downloads.join(SHOW).join(format!(
@@ -326,7 +326,7 @@ async fn a_movie_and_one_episode_of_a_season_pack_are_copied_into_empty_slots() 
         .join("Series/Fixture Show (2001) {tvdb-74343}/Season 01");
     let neighbor = season.join("Fixture Show (2001) - S01E01 - Episode 1 [WEBDL-1080p]-OLD.mkv");
     video(&neighbor);
-    grab(&fx, &show_grab("PAPA2"), "confirmed", true).await;
+    let episode_act = grab(&fx, &show_grab("PAPA2"), "confirmed", true).await;
     download(&fx, "PAPA2", &fx.content(SHOW), 1.0).await;
     let (downloads, held) = (
         entries(&fx.downloads),
@@ -393,13 +393,34 @@ async fn a_movie_and_one_episode_of_a_season_pack_are_copied_into_empty_slots() 
     assert_eq!(titles, 0);
     let app = routes::router(fx.st.clone());
     let (reader, _) = granted(&fx.st, "Library only", vec![Grant::whole(Area::Library)]).await;
-    for (kind, tmdb, destination) in [("movie", 4242, &files[0].0), ("show", 4343, &files[1].0)] {
+    let (operator, _) = granted(
+        &fx.st,
+        "Library and downloads",
+        vec![Grant::whole(Area::Library), Grant::whole(Area::Acquire)],
+    )
+    .await;
+    for (kind, tmdb, destination, act) in [
+        ("movie", 4242, &files[0].0, movie_act),
+        ("show", 4343, &files[1].0, episode_act),
+    ] {
         let path = format!("/api/v1/metadata/titles/{kind}/{tmdb}");
         let caption = Path::new(destination).with_extension("en.forced.sdh.srt");
         std::fs::write(&caption, b"fixture").unwrap();
         let answer = super::get_ok(&app, &path).await;
         let placed = &answer["placedFiles"];
         assert_eq!(placed.as_array().map(Vec::len), Some(1), "{answer}");
+        assert_eq!(placed[0]["deliveryAct"], act);
+        let (status, _, limited) = call(
+            &app,
+            "GET",
+            &path,
+            &[("authorization", operator.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(limited["placedFiles"][0]["fileName"], placed[0]["fileName"]);
+        assert!(limited["placedFiles"][0].get("deliveryAct").is_none());
         assert_eq!(
             placed[0]["sidecars"]["tracks"],
             json!([{"language":"en","codec":"srt","forced":true,"sdh":true}])

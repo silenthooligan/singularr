@@ -284,6 +284,9 @@ pub struct SidecarScan {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct PlacedVideo {
+    /// The owner can follow this exact download while waiting for the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_act: Option<i64>,
     pub file_name: String,
     pub library: String,
     pub edition: Option<String>,

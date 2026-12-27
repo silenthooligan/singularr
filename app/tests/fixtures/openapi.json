@@ -39852,6 +39852,14 @@
           "sidecars"
         ],
         "properties": {
+          "deliveryAct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The owner can follow this exact download while waiting for the server."
+          },
           "edition": {
             "type": [
               "string",
