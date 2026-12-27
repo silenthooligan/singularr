@@ -98,23 +98,63 @@ pub(crate) async fn scopes(s: &impl Runtime, row: &NativeRow) -> Option<Vec<Epis
     }
     let mut out = Vec::new();
     let records = s.metadata().records(s.pool());
+    // Do not settle on a truncated season page. A previously cached show
+    // may be stale even when the smaller season response is fresh.
+    use crate::metadata::{records as metadata, store as cache};
+    records.title(TitleKind::Show, row.tmdb_id).await.ok()?;
+    let key = metadata::localized(
+        &metadata::title_path(TitleKind::Show, row.tmdb_id),
+        &records.language,
+    );
+    let display = cache::get(s.pool(), &key).await.ok()??;
     let now = Utc::now();
+    let body = display.body?;
+    if !metadata::fresh_record(display.fetched_at, now) || body["id"].as_i64() != Some(row.tmdb_id)
+    {
+        return None;
+    }
+    let summary = body["seasons"].as_array()?;
     for season in &row.seasons {
-        let numbers: Vec<i32> = match row.episode {
-            Some(e) => vec![e],
-            None => match records.season(row.tmdb_id, *season).await {
-                Ok(record) => record
+        let checked = match records.checked_season(row.tmdb_id, *season).await {
+            Ok(confirmed) => confirmed.record,
+            Err(e) => {
+                tracing::warn!(request=row.intent_id,error=%e,"a requested season could not be confirmed");
+                return None;
+            }
+        };
+        let mut matches = summary
+            .iter()
+            .filter(|r| r["season_number"].as_i64() == Some(i64::from(*season)));
+        if matches.next()?["episode_count"].as_i64() != Some(i64::from(checked.total))
+            || matches.next().is_some()
+        {
+            return None;
+        }
+        let numbers: Vec<_> = if let Some(number) = row.episode {
+            let saved: Option<i64> =
+                sqlx::query_scalar("SELECT episode_tmdb_id FROM request_intents WHERE id=$1")
+                    .bind(row.intent_id)
+                    .fetch_one(s.pool())
+                    .await
+                    .ok()?;
+            if saved.is_none()
+                || checked
                     .episodes
                     .iter()
-                    .filter(|e| e.number > 0 && aired(e.air_date.as_deref(), now))
-                    .map(|e| e.number)
-                    .collect(),
-                Err(e) => {
-                    tracing::warn!(request = row.intent_id, error = %e,
-                        "a requested season's record could not be read: the request waits");
-                    return None;
-                }
-            },
+                    .find(|e| e.number == number)
+                    .and_then(|e| e.tmdb_episode_id)
+                    != saved
+            {
+                return None;
+            }
+            vec![number]
+        } else {
+            checked
+                .episodes
+                .iter()
+                .filter(|e| aired(e.air_date.as_deref(), now))
+                .map(|e| e.number)
+                .collect()
         };
         out.extend(numbers.into_iter().map(|number| Some((*season, number))));
     }
@@ -127,6 +167,16 @@ pub(crate) async fn read_parts(
     scopes: &[Episode],
 ) -> Result<Vec<Part>, sqlx::Error> {
     let mut out = Vec::with_capacity(scopes.len());
+    // Earlier seasons can already be complete when a viewer also requested
+    // a future season. Its empty list must not disappear from the receipt.
+    if row.kind == "show"
+        && row
+            .seasons
+            .iter()
+            .any(|s| !scopes.iter().flatten().any(|(n, _)| n == s))
+    {
+        out.push(Part::Waiting);
+    }
     if let Some(library) = row.library_id.as_deref() {
         for episode in scopes {
             out.push(

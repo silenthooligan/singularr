@@ -135,8 +135,8 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
         // Even a failure before the first section was listed invalidates
         // the previous proof of absence. Never discard a known copy.
         let mut tx = deps.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE title_server SET listed_episodes=NULL, readable_movie_parts=NULL
-                     WHERE server=$1 AND (listed_episodes IS NOT NULL OR readable_movie_parts IS NOT NULL)")
+        sqlx::query("UPDATE title_server SET listed_episodes=NULL, readable_movie_parts=NULL, readable_episode_parts=NULL
+                     WHERE server=$1 AND (listed_episodes IS NOT NULL OR readable_movie_parts IS NOT NULL OR readable_episode_parts IS NOT NULL)")
             .bind(server.id())
             .execute(&mut *tx)
             .await

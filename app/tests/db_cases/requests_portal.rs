@@ -240,6 +240,18 @@ pub(super) async fn the_face_role_holds(t: TestDb, journal: &Journal, recorded: 
             .any(|r| r.source == "seerr" && r.title.as_deref() == Some("Breaking Bad"))
     );
     assert!(mine.iter().all(|r| r.tmdb_id != Some(999_001)));
+    // This exercise also runs after a real backup and restore.
+    let (history, more) = rs::face_history(&face, &token, 1).await.unwrap();
+    assert!(!more);
+    assert_eq!(history.len(), mine.len());
+    assert!(history.iter().all(|r| r.tmdb_id != Some(999_001)));
+    assert!(
+        rs::face_history(&face, &stranger, 1)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
 
     // The full process records what it would send, and never calls Seerr.
     let rules = request_rules();

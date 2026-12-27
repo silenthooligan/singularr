@@ -233,6 +233,39 @@ async fn bodies(pool: &PgPool, kind: &str) -> Vec<Value> {
         .unwrap()
 }
 
+async fn readable(pool: &PgPool, tmdb: i64, parts: &[i64]) {
+    sqlx::query("INSERT INTO title_server(server,rating_key,title_id,library_id,seen_at,readable_movie_parts)
+        SELECT 'plex-a',id::text,id,'s1',now(),$2 FROM titles WHERE tmdb_id=$1
+        ON CONFLICT(server,rating_key) DO UPDATE SET seen_at=now(),readable_movie_parts=excluded.readable_movie_parts")
+        .bind(tmdb).bind(parts).execute(pool).await.unwrap();
+}
+
+async fn visible_episodes(pool: &PgPool, tmdb: i64, parts: &[i64]) {
+    sqlx::query("INSERT INTO title_server(server,rating_key,title_id,library_id,seen_at,readable_episode_parts)
+        SELECT 'plex-a',id::text,id,'s2',now(),$2 FROM titles WHERE tmdb_id=$1
+        ON CONFLICT(server,rating_key) DO UPDATE SET seen_at=now(),readable_episode_parts=excluded.readable_episode_parts")
+        .bind(tmdb).bind(parts).execute(pool).await.unwrap();
+}
+
+async fn fixture_summary(st: &AppState, pool: &PgPool, second: i32) {
+    use singularr::metadata::{records, store as cache};
+    let mut raw: Value = serde_json::from_str(&fixture("tmdb_tv_1396.json")).unwrap();
+    for (season, total) in [(1, 3), (2, second)] {
+        let row = raw["seasons"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["season_number"] == season)
+            .unwrap();
+        row["episode_count"] = json!(total);
+    }
+    let key = records::localized(
+        &records::title_path(singularr::catalog::model::TitleKind::Show, 1396),
+        &st.metadata.records(pool).language,
+    );
+    cache::put(pool, &key, Some(&raw)).await.unwrap();
+}
+
 /// A title the catalog holds before any request.
 async fn title(pool: &PgPool, kind: &str, tmdb: i64, tvdb: Option<i64>, name: &str) {
     sqlx::query(
@@ -463,6 +496,10 @@ async fn a_catalog_copy_fulfills_the_unrestricted_request_but_not_the_specific_c
         "Fixture.Second.1999.720p.WEB-DL.x265-GRP",
     )
     .await;
+    readable(pool, 605, &[]).await;
+    pass(&fx.st).await;
+    assert_ne!(portal.both(&fx.app, &second, any).await, "available");
+    readable(pool, 605, &[9605]).await;
     pass(&fx.st).await;
     assert_eq!(portal.both(&fx.app, &first, cut).await, "importing");
     assert_eq!(portal.both(&fx.app, &second, any).await, "available");
@@ -568,6 +605,7 @@ async fn available_waits_for_the_media_server_s_listing() {
         "Fixture.Second.1999.1080p.WEB-DL.x265-GRP",
     )
     .await;
+    readable(pool, 605, &[9605]).await;
     pass(&fx.st).await;
     assert_eq!(portal.both(&fx.app, &token, id).await, "available");
     let moves = bodies(pool, "request_status_changed").await;
@@ -602,6 +640,7 @@ async fn an_already_held_title_is_available_with_no_grab() {
         "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
     )
     .await;
+    readable(pool, 603, &[9603]).await;
     let token = portal.viewer(pool, 5001, "First Viewer", false).await;
     let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
     approve(&fx.app, id).await;
@@ -629,6 +668,7 @@ async fn a_season_is_available_only_when_every_aired_episode_is() {
     };
     let portal = Portal::open(&fx.t).await;
     let pool = &fx.t.pool;
+    fixture_summary(&fx.st, pool, 2).await;
     title(pool, "show", 1396, Some(81189), "Breaking Bad").await;
     let token = portal.viewer(pool, 5001, "First Viewer", false).await;
     let id = portal.ask(&fx.st, &token, "show", 1396, &[1], None).await;
@@ -642,6 +682,21 @@ async fn a_season_is_available_only_when_every_aired_episode_is() {
         "Show.S01E01.1080p.WEB-DL.x265-GRP",
     )
     .await;
+    // A partial provider response cannot turn the one file into a
+    // complete season, even though every episode on that page is held.
+    use singularr::metadata::{records, store as cache};
+    let key = records::localized(
+        &records::season_path(1396, 1),
+        &fx.st.metadata.records(pool).language,
+    );
+    let full: Value = serde_json::from_str(&fixture("tmdb_tv_1396_season_1.json")).unwrap();
+    let mut short = full.clone();
+    short["episodes"].as_array_mut().unwrap().truncate(1);
+    cache::put(pool, &key, Some(&short)).await.unwrap();
+    visible_episodes(pool, 1396, &[9101]).await;
+    pass(&fx.st).await;
+    assert_ne!(portal.both(&fx.app, &token, id).await, "available");
+    cache::put(pool, &key, Some(&full)).await.unwrap();
     pass(&fx.st).await;
     assert_ne!(portal.both(&fx.app, &token, id).await, "available");
     // Episode 3 has no air date: once episodes 1 and 2 are listed, the season is.
@@ -654,6 +709,7 @@ async fn a_season_is_available_only_when_every_aired_episode_is() {
         "Show.S01E02.1080p.WEB-DL.x265-GRP",
     )
     .await;
+    visible_episodes(pool, 1396, &[9101, 9102]).await;
     pass(&fx.st).await;
     assert_eq!(portal.both(&fx.app, &token, id).await, "available");
     portal.close(fx.t).await;
@@ -673,6 +729,20 @@ async fn a_declined_request_s_reason_reaches_both_sides() {
     let id = portal.ask(&fx.st, &token, "movie", 606, &[], None).await;
     let (status, refused) = act(&fx.app, id, "decline", Some(json!({"reason": " "}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    for why in [
+        "Radarr error",
+        "Client secret: PRIVATE",
+        "Auth: PRIVATE",
+        "NZBGet failed",
+        "Cannot import Movies/PRIVATE/movie.mkv",
+        "/private/show",
+        "https://test.invalid/?token=PRIVATE",
+        "name@example.org",
+    ] {
+        let (status, body) = act(&fx.app, id, "decline", Some(json!({"reason":why}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(!body.to_string().contains(why));
+    }
     let why = "Already on another server";
     let (status, answer) = act(&fx.app, id, "decline", Some(json!({"reason": why}))).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -1187,6 +1257,7 @@ async fn approval_keeps_two_viewers_distinct_before_the_first_grab() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     approve(&fx.app, any).await;
     file(pool, 603, "s1", 9603, None, WEB_DL).await;
+    readable(pool, 603, &[9603]).await;
     pass(&fx.st).await;
     assert_eq!(portal.both(&fx.app, &other, any).await, "available");
     assert!(decided_for(pool, any).await.is_empty());
@@ -1201,7 +1272,8 @@ async fn approval_keeps_two_viewers_distinct_before_the_first_grab() {
     sqlx::query(
         "INSERT INTO title_server (server, rating_key, title_id, library_id, edition, seen_at, readable_movie_parts)
          SELECT 'plex-a', id::text, id, 's1', 'Extended', now() - interval '1 day', ARRAY[9603]::bigint[]
-         FROM titles WHERE tmdb_id=603",
+         FROM titles WHERE tmdb_id=603 ON CONFLICT(server,rating_key)
+         DO UPDATE SET edition=excluded.edition,seen_at=excluded.seen_at,readable_movie_parts=excluded.readable_movie_parts",
     )
     .execute(pool)
     .await
@@ -2303,6 +2375,7 @@ async fn a_trimmed_request_reads_its_approved_seasons_and_why_on_both_sides() {
     };
     let portal = Portal::open(&fx.t).await;
     let pool = &fx.t.pool;
+    fixture_summary(&fx.st, pool, 2).await;
     title(pool, "show", 1396, Some(81189), "Breaking Bad").await;
     let token = portal.viewer(pool, 5001, "First Viewer", false).await;
     let id = portal
@@ -2339,6 +2412,7 @@ async fn a_trimmed_request_reads_its_approved_seasons_and_why_on_both_sides() {
         )
         .await;
     }
+    visible_episodes(pool, 1396, &[9200, 9201, 9202, 9203]).await;
     pass(&fx.st).await;
     let mine = portal.mine(&token, id).await;
     assert_eq!(
@@ -2762,5 +2836,167 @@ async fn retry_keeps_the_failure_while_the_season_is_unavailable() {
     .await
     .unwrap();
     assert_eq!(row, ("failed".into(), Some("Import failed".into()), true));
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn a_future_season_keeps_its_own_viewer_waiting_after_partial_delivery() {
+    let Some(fx) = monitoring::setup("request_future").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    fixture_summary(&fx.st, pool, 1).await;
+    let portal = Portal::open(&fx.t).await;
+    let a = portal.viewer(pool, 5101, "Same name", false).await;
+    let b = portal.viewer(pool, 5102, "Same name", false).await;
+    title(pool, "show", 1396, Some(81189), "Fixture").await;
+    let source = fx.st.metadata.records(pool);
+    use singularr::metadata::{records, store as cache};
+    let key = records::localized(&records::season_path(1396, 2), &source.language);
+    let date = |n: i64| (Utc::now().date_naive() + chrono::TimeDelta::days(n)).to_string();
+    let mut later = json!({"season_number":2,"episodes":[{"season_number":2,"episode_number":1,"id":60201,"air_date":date(60)}]});
+    cache::put(pool, &key, Some(&later)).await.unwrap();
+    let single = portal.ask(&fx.st, &a, "show", 1396, &[1], None).await;
+    let both = portal.ask(&fx.st, &b, "show", 1396, &[1, 2], None).await;
+    approve(&fx.app, single).await;
+    approve(&fx.app, both).await;
+    for n in [1, 2] {
+        file(
+            pool,
+            1396,
+            "s2",
+            9250 + i64::from(n),
+            Some((1, n)),
+            &format!("Show.S01E{n:02}.1080p.WEB-DL.x265-GRP"),
+        )
+        .await;
+    }
+    visible_episodes(pool, 1396, &[9251, 9252]).await;
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &a, single).await, "available");
+    assert_ne!(portal.both(&fx.app, &b, both).await, "available");
+    assert!(
+        rs::face_history(&portal.face, &a, 1)
+            .await
+            .unwrap()
+            .0
+            .iter()
+            .all(|r| r.id == single)
+    );
+    assert!(
+        rs::face_history(&portal.face, &b, 1)
+            .await
+            .unwrap()
+            .0
+            .iter()
+            .all(|r| r.id == both)
+    );
+    later["episodes"][0]["air_date"] = json!(date(-2));
+    cache::put(pool, &key, Some(&later)).await.unwrap();
+    pass(&fx.st).await;
+    assert_ne!(portal.both(&fx.app, &b, both).await, "available");
+    file(
+        pool,
+        1396,
+        "s2",
+        9301,
+        Some((2, 1)),
+        "Show.S02E01.1080p.WEB-DL.x265-GRP",
+    )
+    .await;
+    visible_episodes(pool, 1396, &[9251, 9252, 9301]).await;
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, &b, both).await, "available");
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn overlapping_episodes_share_only_verified_delivery() {
+    let Some(fx) = auto::setup("request_shared_episode").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let portal = Portal::open(&fx.t).await;
+    sqlx::raw_sql(
+        r#"INSERT INTO engine_state (engine, kind) VALUES ('plex-a','plex');
+          INSERT INTO libraries (id,name,kind,integration,section_key,machine_id)
+          VALUES ('s2','Television','show','plex-a','2','m1');
+          UPDATE defined_libraries SET revision=revision+1,definition=jsonb_set(definition,'{plexSource}',
+          '{"source":"plex-a","machine":"m1","section":"2","kind":"show"}') WHERE id='series';"#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    fixture_summary(&fx.st, pool, 1).await;
+    let calendar = json!({"season_number":2,"episodes":[{"id":60201,"season_number":2,"episode_number":1,"air_date":"2009-03-08"}]});
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{TMDB}/tv/1396/season/2"),
+        200,
+        &calendar.to_string(),
+    );
+    auto::found(
+        &fx,
+        vec![auto::offer(
+            "shared",
+            "Breaking.Bad.S02E01.1080p.WEB-DL.x265-GRP",
+            None,
+            Some(auto::SHOW_TVDB),
+        )],
+    )
+    .await;
+    let a = portal.viewer(pool, 5201, "Alex", false).await;
+    let b = portal.viewer(pool, 5202, "Alex", false).await;
+    let one = portal.ask(&fx.st, &a, "show", 1396, &[2], Some(1)).await;
+    let two = portal.ask(&fx.st, &b, "show", 1396, &[2], Some(1)).await;
+    for id in [one, two] {
+        approve(&fx.app, id).await;
+    }
+    let run = acts_runtime(&fx.st);
+    pass(&fx.st).await;
+    super::acts_rest(pool).await;
+    run.stop().await;
+    let grabs: Vec<(i64, i64)> = sqlx::query_as("SELECT act_id,intent_id FROM native_grabs")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(grabs.len(), 1, "{grabs:?}");
+    let (act, owner) = grabs[0];
+    let (token, other, peer) = if owner == one {
+        (&a, &b, two)
+    } else {
+        (&b, &a, one)
+    };
+    auto::confirm(&fx, act, HASH_1).await;
+    pass(&fx.st).await;
+    assert_eq!(portal.both(&fx.app, token, owner).await, "downloading");
+    assert_eq!(portal.both(&fx.app, other, peer).await, "approved");
+    file(
+        pool,
+        1396,
+        "s2",
+        9301,
+        Some((2, 1)),
+        "Breaking.Bad.S02E01.1080p.WEB-DL.x265-GRP",
+    )
+    .await;
+    visible_episodes(pool, 1396, &[]).await;
+    pass(&fx.st).await;
+    assert_ne!(portal.both(&fx.app, token, owner).await, "available");
+    assert_ne!(portal.both(&fx.app, other, peer).await, "available");
+    file(
+        pool,
+        1396,
+        "s2",
+        9302,
+        Some((2, 1)),
+        "Breaking.Bad.S02E01.1080p.WEB-DL.x265-ALT",
+    )
+    .await;
+    visible_episodes(pool, 1396, &[9302]).await;
+    pass(&fx.st).await;
+    for (token, id) in [(&a, one), (&b, two)] {
+        assert_eq!(portal.both(&fx.app, token, id).await, "available");
+    }
     portal.close(fx.t).await;
 }

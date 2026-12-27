@@ -593,10 +593,12 @@ pub fn add_episode_files(
                         || held.season != file.season
                         || held.path != file.path
                     {
+                        held.readable = false;
                         unread.insert(held.item_key.clone());
                         unread.insert(file.item_key);
                         continue;
                     }
+                    held.readable &= file.readable;
                     for e in file.episodes {
                         if !held.episodes.contains(&e) {
                             held.episodes.push(e);

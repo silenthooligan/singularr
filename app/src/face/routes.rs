@@ -1022,25 +1022,6 @@ async fn request_title(
         )
         .await;
     }
-    let mine = match requests_store::face_my_requests(&state.pool, token).await {
-        Ok(rows) => rows,
-        Err(e) => return failed(e, "the person's requests could not be read"),
-    };
-    let hour_ago = Utc::now() - chrono::Duration::hours(1);
-    let recent = mine
-        .iter()
-        .filter(|r| r.source == "intent" && r.asked_at > hour_ago)
-        .count();
-    if !reconfirm && recent >= REQUESTS_PER_HOUR {
-        return title_page(
-            state,
-            headers,
-            kind,
-            tmdb_id,
-            Some("Too many requests in the last hour. Try again later."),
-        )
-        .await;
-    }
     let write = requests_store::IntentWrite {
         episode_tmdb_id: provider_ids.map(|(id, _)| id),
         episode_tvdb_id: provider_ids.and_then(|(_, id)| id),
@@ -1051,16 +1032,33 @@ async fn request_title(
         title: Some(&t.title),
         year: t.year,
     };
-    if let Err(e) = requests_store::insert_intent(&state.pool, token, &write).await {
-        tracing::warn!(error = %e, person = me.plex_account_id, "an intent was refused");
-        return title_page(
-            state,
-            headers,
-            kind,
-            tmdb_id,
-            Some("Couldn't record the request. Try again later."),
-        )
-        .await;
+    use requests_store::Submitted;
+    match requests_store::submit_intent(&state.pool, token, &write, REQUESTS_PER_HOUR as i64).await
+    {
+        Ok(Submitted::Recorded) => {}
+        Ok(Submitted::Unchanged) if reconfirm => {}
+        Ok(Submitted::Unchanged) => return see_other("/requests", &[]),
+        Ok(Submitted::HourlyLimit) => {
+            return title_page(
+                state,
+                headers,
+                kind,
+                tmdb_id,
+                Some("Too many requests in the last hour. Try again later."),
+            )
+            .await;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, person = me.plex_account_id, "an intent was refused");
+            return title_page(
+                state,
+                headers,
+                kind,
+                tmdb_id,
+                Some("Couldn't record the request. Try again later."),
+            )
+            .await;
+        }
     }
     let destination = match (seasons.as_slice(), episode_number) {
         ([season], Some(episode)) => {
@@ -1131,15 +1129,20 @@ async fn my_requests(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let (me, token) = signed_in!(state, headers);
+    let page = q
+        .get("page")
+        .and_then(|n| n.parse::<u32>().ok())
+        .unwrap_or(1)
+        .max(1);
     let (rules, items) = tokio::join!(
         rules(&state),
-        requests_store::face_my_requests(&state.pool, &token)
+        requests_store::face_history(&state.pool, &token, page)
     );
-    let items = match items {
+    let (items, more) = match items {
         Ok(items) => items,
         Err(e) => return failed(e, "the person's requests could not be read"),
     };
-    let asked = q.contains_key("asked").then(|| {
+    let asked = (page == 1 && q.contains_key("asked")).then(|| {
         let episode = || {
             Some((
                 q.get("show")?.parse::<i64>().ok()?,
@@ -1168,10 +1171,12 @@ async fn my_requests(
     let message = asked.as_deref();
     html_response(
         StatusCode::OK,
-        html::my_requests(
+        html::history_page(
             &shell(&me, rules.as_ref(), Here::MyRequests),
             &items,
             message,
+            page,
+            more,
         ),
     )
 }

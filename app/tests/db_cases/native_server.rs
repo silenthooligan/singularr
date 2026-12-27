@@ -522,7 +522,18 @@ async fn a_placed_episode_read_back_from_plex_closes_imported_and_fulfills_its_e
         count(&fx, "SELECT count(*) FROM native_fulfillments WHERE reference = 'intent:7' AND scope = 's1e2'").await,
         1
     );
-    assert_eq!(request_state(&fx).await, "available");
+    // The receipt proves placement. A legacy intent without its provider id,
+    // or one pinned to a different episode, must still wait for review.
+    assert_eq!(request_state(&fx).await, "importing");
+    for (provider, state) in [(9003_i64, "importing"), (9002, "available")] {
+        sqlx::query("UPDATE request_intents SET episode_tmdb_id=$1 WHERE id=$2")
+            .bind(provider)
+            .bind(INTENT)
+            .execute(fx.pool())
+            .await
+            .unwrap();
+        assert_eq!(request_state(&fx).await, state);
+    }
     import::pass(&deps).await.unwrap();
     assert_eq!(kinds_after(fx.pool(), "request_fulfilled").await, 1);
     fx.db.drop_db().await;

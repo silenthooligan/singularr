@@ -128,6 +128,44 @@ pub fn label(state: &str) -> &'static str {
     }
 }
 
+/// A household message may describe the decision, never its transport or
+/// internal troubleshooting. Apply this before trimming and to older receipts.
+pub(crate) fn household_message(value: &str) -> bool {
+    let text = value.to_ascii_lowercase();
+    crate::core::safe_label(value)
+        && !text
+            .split_whitespace()
+            .any(|word| word != "/" && word.contains('/'))
+        && !text.contains(['@', '\\'])
+        && ![
+            "radarr",
+            "sonarr",
+            "seerr",
+            "prowlarr",
+            "bazarr",
+            "qbittorrent",
+            "sabnzbd",
+            "tdarr",
+            "api key",
+            "api_key",
+            "password",
+            "passphrase",
+            "authorization",
+            "secret",
+            "auth:",
+            "nzbget",
+            "deluge",
+            "transmission",
+            "bearer ",
+            "cookie",
+            "token",
+            "stack trace",
+            "sqlstate",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
+}
+
 /// A reason as it is kept: control characters gone, trimmed, cut to [`REASON_MAX`] characters.
 pub fn clean_reason(text: &str) -> Option<String> {
     let plain: String = text
@@ -887,8 +925,13 @@ pub async fn part<'e>(
                         JOIN defined_plex_sections p ON p.library = c.library_id AND p.source = c.engine
                         JOIN titles t ON t.id = c.title_id
                         WHERE p.id = $1 AND t.kind = $2 AND t.tmdb_id = $3
-                          AND (own.cut IS NULL OR
-                               (own.approved IS NOT NULL AND own.act_id IS NULL
+                          AND ((own.cut IS NULL AND EXISTS (
+                                   SELECT 1 FROM title_server ts
+                                   WHERE ts.server=c.engine AND ts.library_id=c.library_id AND ts.title_id=c.title_id
+                                     AND ts.rating_key=c.engine_title_id::text
+                                     AND CASE WHEN $2='movie' THEN c.engine_file_id=ANY(ts.readable_movie_parts)
+                                              ELSE c.engine_file_id=ANY(ts.readable_episode_parts) END))
+                               OR (own.approved IS NOT NULL AND own.act_id IS NULL
                                 AND lower(btrim(c.arr_edition)) = lower(own.cut)
                                 AND EXISTS (SELECT 1 FROM title_server ts
                                             WHERE ts.server = c.engine AND ts.library_id = c.library_id
@@ -927,8 +970,9 @@ pub async fn part<'e>(
                                     choice.approved) own
          LEFT JOIN LATERAL (SELECT g.act_id, g.intent_id FROM native_grabs g
                             WHERE g.library_id = $1 AND g.kind = $2 AND g.tmdb_id = $3
-                              AND ($2 <> 'movie' OR g.act_id = own.act_id OR
-                                   (own.cut IS NULL AND own.act_id IS NULL AND g.intent_id IS NULL))
+                              AND (($2 = 'show' AND g.intent_id = $7)
+                                   OR ($2 = 'movie' AND (g.act_id = own.act_id OR
+                                   (own.cut IS NULL AND own.act_id IS NULL AND g.intent_id IS NULL))))
                               AND ($4::integer IS NULL
                                    OR (g.season = $4 AND $5::integer = ANY (g.episodes)))
                             ORDER BY g.act_id DESC LIMIT 1) g ON true

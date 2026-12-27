@@ -305,14 +305,16 @@ pub async fn write_server_files(
         }
         // A listed part may be offline. Keep the readable ids from this
         // pass separate from the copies retained for catalog comparisons.
-        if section.kind == TitleKind::Movie && !files.is_empty() {
+        if !files.is_empty() {
             let (keys, parts): (Vec<_>, Vec<_>) = files
                 .iter()
                 .filter(|f| f.readable)
                 .map(|f| (f.item_key.clone(), f.id))
                 .unzip();
             sqlx::query(
-                "UPDATE title_server t SET readable_movie_parts = f.parts
+                "UPDATE title_server t SET
+                      readable_movie_parts = CASE WHEN $5='movie' THEN f.parts END,
+                      readable_episode_parts = CASE WHEN $5='show' THEN f.parts END
                  FROM (SELECT key, array_agg(part) AS parts
                        FROM unnest($3::text[], $4::bigint[]) AS listed(key, part)
                        GROUP BY key) f
@@ -322,6 +324,7 @@ pub async fn write_server_files(
             .bind(&section.library)
             .bind(keys)
             .bind(parts)
+            .bind(section.kind.as_str())
             .execute(&mut *conn)
             .await?;
         }

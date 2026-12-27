@@ -233,6 +233,12 @@ async fn separate_manager_and_section_evidence_and_score_only_the_requested_copy
     let conflict = get_ok(&app, &format!("{MOVIES}&titleId=1&copyId=41")).await;
     assert_eq!(conflict["titles"][0]["group"], "duplicate");
     assert!(conflict["scoring"].is_null());
+    sqlx::raw_sql(include_str!(
+        "../../rollback/0117_readable_episode_parts.sql"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0116_episode_identity.sql"))
         .execute(pool)
         .await
@@ -241,10 +247,7 @@ async fn separate_manager_and_section_evidence_and_score_only_the_requested_copy
         .execute(pool)
         .await
         .unwrap();
-    singularr::core::db::MIGRATOR
-        .run_to(115, pool)
-        .await
-        .unwrap();
+    singularr::core::db::MIGRATOR.run(pool).await.unwrap();
     let missing = get_ok(&app, MOVIES).await;
     assert_eq!(missing["listingComplete"], false);
     // A real Connected listing can include a previously unknown item. Keep

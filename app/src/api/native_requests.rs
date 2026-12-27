@@ -212,6 +212,11 @@ async fn decline(
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<DeclineBody>,
 ) -> AppResult<Response> {
+    if !native::household_message(&body.reason) {
+        return Err(AppError::bad_request(
+            "Give the viewer a reason without account, service or file details.",
+        ));
+    }
     let reason = native::clean_reason(&body.reason)
         .ok_or_else(|| AppError::bad_request("Reason required"))?;
     let mut tx = s.journal.begin(&s.pool).await?;

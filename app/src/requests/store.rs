@@ -1845,6 +1845,28 @@ pub async fn face_my_requests(
     Ok(rows)
 }
 
+/// Page only this session's history. A site request and an intent can have
+/// the same timestamp and id, so include the source as the last tie breaker.
+pub async fn face_history(
+    pool: &PgPool,
+    token: &str,
+    page: u32,
+) -> Result<(Vec<FaceMyRequest>, bool), sqlx::Error> {
+    const PAGE: i64 = 40;
+    let mut tx = as_session(pool, token).await?;
+    let mut rows = sqlx::query_as::<_, FaceMyRequest>(sqlx::AssertSqlSafe(
+        FACE_MY_REQUESTS.select("ORDER BY asked_at DESC, id DESC, source LIMIT $1 OFFSET $2"),
+    ))
+    .bind(PAGE + 1)
+    .bind(i64::from(page.saturating_sub(1)) * PAGE)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let more = rows.len() > PAGE as usize;
+    rows.truncate(PAGE as usize);
+    Ok((rows, more))
+}
+
 /// What the face asks for: kind, TMDB id, seasons, title and year. Who asks comes from the
 /// session of the token (a trigger), never from here.
 pub struct IntentWrite<'a> {
@@ -1864,9 +1886,50 @@ pub async fn insert_intent(
     w: &IntentWrite<'_>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
-    sqlx::query(sqlx::AssertSqlSafe(REQUEST_INTENTS.insert(
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
-    )))
+    record_intent(&mut tx, w).await?;
+    tx.commit().await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Submitted {
+    Recorded,
+    Unchanged,
+    HourlyLimit,
+}
+
+/// The existing database trigger serializes writes for each viewer. Count the
+/// viewer's own requests again while that lock is held, in a new statement
+/// that can see an earlier simultaneous submission. No session can observe
+/// an over-limit row. An identity confirmation updates an existing receipt.
+pub async fn submit_intent(
+    pool: &PgPool,
+    token: &str,
+    w: &IntentWrite<'_>,
+    limit: i64,
+) -> Result<Submitted, sqlx::Error> {
+    let mut tx = as_session(pool, token).await?;
+    if !record_intent(&mut tx, w).await? {
+        tx.commit().await?;
+        return Ok(Submitted::Unchanged);
+    }
+    let recent: i64 = sqlx::query_scalar(
+        "SELECT count(asked_at) FROM face_my_requests WHERE source='intent'
+         AND asked_at>statement_timestamp()-interval '1 hour'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if recent > limit {
+        tx.rollback().await?;
+        return Ok(Submitted::HourlyLimit);
+    }
+    tx.commit().await?;
+    Ok(Submitted::Recorded)
+}
+
+async fn record_intent(conn: &mut PgConnection, w: &IntentWrite<'_>) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(sqlx::AssertSqlSafe(
+        REQUEST_INTENTS.insert("VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING"),
+    ))
     .bind(w.kind)
     .bind(w.tmdb_id)
     .bind(w.seasons)
@@ -1875,9 +1938,9 @@ pub async fn insert_intent(
     .bind(w.episode_number)
     .bind(w.episode_tmdb_id)
     .bind(w.episode_tvdb_id)
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await
+    Ok(result.rows_affected() > 0)
 }
 
 // The portal's role, as the full process keeps it (requests::role) ------------------------------

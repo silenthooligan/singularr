@@ -58,7 +58,7 @@ ON CONFLICT (server,rating_key) DO UPDATE SET
     plays=EXCLUDED.plays, last_played=EXCLUDED.last_played, edition=EXCLUDED.edition,
     added_at=EXCLUDED.added_at, server_kind=EXCLUDED.server_kind,
     rating_sources=EXCLUDED.rating_sources, native_holding=EXCLUDED.native_holding,
-    listed_episodes=NULL, readable_movie_parts=NULL
+    listed_episodes=NULL, readable_movie_parts=NULL, readable_episode_parts=NULL
     RETURNING title_id
 )
 SELECT title_id, EXISTS (SELECT 1 FROM introduced), EXISTS (SELECT 1 FROM refreshed)

@@ -218,7 +218,11 @@ pub fn requested(items: &[FaceMyRequest]) -> Option<String> {
         .iter()
         .filter(|r| r.source == "intent")
         .max_by_key(|r| (r.asked_at, r.id))?;
-    let name = r.title.as_deref().unwrap_or("a title");
+    let name = r
+        .title
+        .as_deref()
+        .filter(|name| crate::core::safe_label(name))
+        .unwrap_or("a title");
     let scope = request_scope(r);
     let quality = if r.is_4k { " in 4K" } else { "" };
     Some(format!("You requested {name}{scope}{quality}"))
@@ -1027,13 +1031,50 @@ fn request_status(r: &FaceMyRequest) -> String {
             "declined" => "Declined".to_string(),
             "failed" => "Failed".to_string(),
             "removed" => "Removed".to_string(),
-            other => other.to_string(),
+            _ => "Awaiting an update".to_string(),
         },
+    }
+}
+
+fn next_step(r: &FaceMyRequest) -> &'static str {
+    if r.needs_identity
+        && matches!(r.status.as_str(), "requested" | "approved")
+        && r.gate.as_deref() != Some("decline")
+    {
+        return "Open the episode and check its title before confirming.";
+    }
+    if !r.native {
+        return "";
+    }
+    match r.status.as_str() {
+        "requested" => "The library owner will review this request.",
+        "approved" => "Waiting for a matching release.",
+        "downloading" => "Delivery is in progress.",
+        "importing" => "Waiting for the library to verify the files.",
+        "failed" => "The library owner can check this request. You do not need to send it again.",
+        "declined"
+            if r.gate_reason
+                .as_deref()
+                .is_none_or(|reason| !crate::requests::native::household_message(reason)) =>
+        {
+            "Ask the library owner about this decision."
+        }
+        _ => "",
     }
 }
 
 /// My requests: the person's own, newest first.
 pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&str>) -> String {
+    history_page(shell, items, message, 1, false)
+}
+
+pub(super) fn history_page(
+    shell: &Shell<'_>,
+    items: &[FaceMyRequest],
+    message: Option<&str>,
+    number: u32,
+    more: bool,
+) -> String {
     let note = message
         .map(|m| format!(r#"<p class="rq-note" role="status">{}</p>"#, esc(m)))
         .unwrap_or_default();
@@ -1044,7 +1085,11 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
             r#"<ul class="rq-list rq-my-requests" aria-label="Requests, newest first">"#,
         );
         for r in items {
-            let name = r.title.clone().unwrap_or_else(|| "A title".to_string());
+            let name = r
+                .title
+                .as_deref()
+                .filter(|name| crate::core::safe_label(name))
+                .unwrap_or("A title");
             let year = r.year.map(|y| format!(" ({y})")).unwrap_or_default();
             let seasons = request_scope(r);
             let quality = if r.is_4k { ", 4K" } else { "" };
@@ -1052,10 +1097,10 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
                 Some(id) => format!(
                     r#"<a href="{}">{}{}</a>"#,
                     title_href(&r.kind, id),
-                    esc(&name),
+                    esc(name),
                     esc(&year)
                 ),
-                None => format!("{}{}", esc(&name), esc(&year)),
+                None => format!("{}{}", esc(name), esc(&year)),
             };
             let episode_link = match (
                 r.kind.as_str(),
@@ -1081,29 +1126,63 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
             let reason = r
                 .gate_reason
                 .as_deref()
-                .filter(|_| {
+                .filter(|text| {
                     r.source == "intent"
-                        && (r.episode_number.is_none() || (r.native && r.status == "declined"))
+                        && crate::requests::native::household_message(text)
+                        && if r.native {
+                            r.status == "declined"
+                                || (r.gate.as_deref() == Some("trim") && r.status != "failed")
+                        } else {
+                            r.episode_number.is_none()
+                        }
                 })
                 .map(|g| format!(r#"<span class="rq-facts">{}</span>"#, esc(g)))
                 .unwrap_or_default();
+            let step = match next_step(r) {
+                "" => String::new(),
+                why => format!(r#"<span class="rq-facts">{why}</span>"#),
+            };
+            let status = r.status.strip_prefix("connected_").unwrap_or(&r.status);
+            let status = match status {
+                "requested" | "new" | "approved" | "pending" | "declined" | "removed"
+                | "available" | "processing" | "failed" | "queued" | "importing"
+                | "downloading" | "awaitingPlex" | "completed" | "shadow" | "checking"
+                | "not_sent" | "split" => status,
+                _ => "unknown",
+            };
             out.push_str(&format!(
-                r#"<li><div><strong>{link}</strong><span class="rq-facts">{}{}{} · {}</span>{episode_link}{reason}</div><span class="rq-request-status" data-status="{}">{}</span></li>"#,
+                r#"<li><div><strong>{link}</strong><span class="rq-facts">{}{}{} · {}</span>{episode_link}{reason}{step}</div><span class="rq-request-status" data-status="{}">{}</span></li>"#,
                 if r.kind == "show" { "Show" } else { "Movie" },
                 esc(&seasons),
                 quality,
                 r.asked_at.format("%-d %b %Y"),
-                esc(r.status.strip_prefix("connected_").unwrap_or(&r.status)),
+                status,
                 esc(&request_status(r))
             ));
         }
         out.push_str("</ul>");
         out
     };
+    let mut nav = String::new();
+    if number > 1 {
+        nav.push_str(&format!(
+            r#"<a rel="prev" href="/requests?page={}">Newer requests</a> "#,
+            number - 1
+        ));
+    }
+    if more && number < u32::MAX {
+        nav.push_str(&format!(
+            r#"<a rel="next" href="/requests?page={}">Older requests</a>"#,
+            number + 1
+        ));
+    }
+    if !nav.is_empty() {
+        nav = format!(r#"<nav aria-label="Request history">{nav}</nav>"#);
+    }
     page(
         shell,
         "My requests",
-        &format!("<h1>My requests</h1>{note}{list}"),
+        &format!("<h1>My requests</h1>{note}{list}{nav}"),
     )
 }
 
@@ -1568,6 +1647,34 @@ mod tests {
         item.gate_reason = Some("Not this one".into());
         let page = my_requests(&shell, std::slice::from_ref(&item), None);
         assert!(page.contains("Declined") && page.contains("Not this one"));
+        item.status = "approved".into();
+        item.gate = Some("trim".into());
+        item.gate_reason = Some("Season 1 approved / Season 2 declined".into());
+        let page = my_requests(&shell, std::slice::from_ref(&item), None);
+        assert!(page.contains("Season 1 approved / Season 2 declined"));
+        item.status = "declined".into();
+        item.gate = Some("decline".into());
+        for private in [
+            "Client secret: PRIVATE",
+            "Auth: PRIVATE",
+            "NZBGet failed",
+            "Cannot import Movies/PRIVATE/movie.mkv",
+            "Sonarr job 12",
+            "/media/PRIVATE/file.mkv",
+            "https://test.invalid/?token=PRIVATE",
+            "PRIVATE@example.org",
+        ] {
+            item.gate_reason = Some(private.into());
+            let page = history_page(&shell, std::slice::from_ref(&item), None, 2, true);
+            assert!(!page.contains(private) && page.contains("Ask the library owner"));
+            assert!(page.contains("/requests?page=1") && page.contains("/requests?page=3"));
+        }
+        item.status = "failed".into();
+        item.gate_reason = Some("PRIVATE worker error".into());
+        item.title = Some("https://test.invalid/?token=PRIVATE".into());
+        let page = history_page(&shell, std::slice::from_ref(&item), None, 1, false);
+        assert!(page.contains("library owner can check") && !page.contains("PRIVATE"));
+        assert!(!requested(&[item]).unwrap().contains("PRIVATE"));
     }
 
     #[test]

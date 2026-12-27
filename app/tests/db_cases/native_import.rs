@@ -168,6 +168,7 @@ pub(super) async fn fixture_with(name: &str, extra: &[(&str, &str)]) -> Option<F
         &format!("{tmdb}/tv/4343?"),
         200,
         &json!({"id": 4343, "name": "Fixture Show", "first_air_date": "2001-01-01",
+                "seasons": [{"season_number": 1, "episode_count": 10}],
                 "external_ids": {"tvdb_id": 74343}, "original_language": "en"})
         .to_string(),
     );

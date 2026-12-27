@@ -927,3 +927,39 @@ async fn episode_count_rollback_restores_the_previous_schema() {
     assert!(applied(p, 101).await);
     t.drop_db().await;
 }
+
+#[tokio::test]
+async fn only_a_readable_version_of_the_episode_proves_delivery() {
+    let Some((fx, server)) = plex_setup("plex_episode_parts").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    for alternative in [false, true, false] {
+        let mut listing: Value =
+            serde_json::from_str(&fixture("plex_native_episodes.json")).unwrap();
+        let media = &mut listing["MediaContainer"]["Metadata"][0]["Media"];
+        let part = &mut media[0]["Part"][0];
+        let original = part["id"].as_i64().unwrap();
+        part["exists"] = json!(true);
+        part["accessible"] = json!(false);
+        if alternative {
+            let mut alt = media[0].clone();
+            alt["Part"][0]["id"] = json!(989801);
+            alt["Part"][0]["file"] = json!("/data/Shows/Alternate.S01E01.mkv");
+            alt["Part"][0]["accessible"] = json!(true);
+            media.as_array_mut().unwrap().push(alt);
+        }
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}{EPISODES}"),
+            200,
+            &listing.to_string(),
+        );
+        plex_pass(pool, &server, true).await.unwrap();
+        let readable:Vec<i64>=sqlx::query_scalar("SELECT coalesce(readable_episode_parts,'{}') FROM title_server WHERE server='plex' AND rating_key='1396'")
+           .fetch_one(pool).await.unwrap();
+        assert!(!readable.contains(&original));
+        assert_eq!(readable.contains(&989801), alternative);
+    }
+    fx.t.drop_db().await;
+}

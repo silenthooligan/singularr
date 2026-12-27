@@ -499,3 +499,98 @@ async fn a_sign_in_and_a_request_wait_for_an_in_flight_revocation() {
     assert!(rs::new_intents(&t.pool, 1).await.unwrap().is_empty());
     drop_role(t, &role, face).await;
 }
+
+/// Independent tabs, then a fresh session, sharing only a Plex subject. The
+/// role receives no lock privilege and sees no other viewer's history.
+#[tokio::test]
+async fn household_limit_and_history_survive_parallel_tabs_and_a_new_session() {
+    use rs::Submitted::{HourlyLimit, Recorded};
+    let Some(t) = TestDb::new("request_limit").await else {
+        return;
+    };
+    let (role, face) = face_role(&t).await;
+    for id in [9091, 9092] {
+        rs::set_portal_viewer(&t.pool, id, "Same name", true)
+            .await
+            .unwrap();
+    }
+    let first = sign_viewer(&face, 9091).await.unwrap();
+    let other = sign_viewer(&face, 9092).await.unwrap();
+    let limit = singularr::face::routes::REQUESTS_PER_HOUR as i64;
+    let movie = |id| rs::IntentWrite {
+        kind: "movie",
+        tmdb_id: id,
+        seasons: &[],
+        episode_number: None,
+        episode_tmdb_id: None,
+        episode_tvdb_id: None,
+        title: Some("Film"),
+        year: Some(2000),
+    };
+    for n in 1..limit {
+        assert_eq!(
+            rs::submit_intent(&face, &first, &movie(n), limit)
+                .await
+                .unwrap(),
+            Recorded
+        );
+    }
+    let a = movie(100);
+    let b = movie(101);
+    let (left, right) = tokio::join!(
+        rs::submit_intent(&face, &first, &a, limit),
+        rs::submit_intent(&face, &first, &b, limit)
+    );
+    assert!(matches!(
+        (left.unwrap(), right.unwrap()),
+        (Recorded, HourlyLimit) | (HourlyLimit, Recorded)
+    ));
+    let again = sign_viewer(&face, 9091).await.unwrap();
+    assert_eq!(
+        rs::submit_intent(&face, &again, &movie(102), limit)
+            .await
+            .unwrap(),
+        HourlyLimit
+    );
+    assert_eq!(
+        rs::submit_intent(&face, &other, &movie(102), limit)
+            .await
+            .unwrap(),
+        Recorded
+    );
+    assert_eq!(
+        rs::face_history(&face, &again, 1).await.unwrap().0.len(),
+        limit as usize
+    );
+    for n in 200..235 {
+        sqlx::query("UPDATE request_intents SET created_at=now()-interval '2 hours' WHERE plex_account_id=9091").execute(&t.pool).await.unwrap();
+        assert_eq!(
+            rs::submit_intent(&face, &again, &movie(n), limit)
+                .await
+                .unwrap(),
+            Recorded
+        );
+    }
+    let (mut newest, more) = rs::face_history(&face, &again, 1).await.unwrap();
+    assert!(more);
+    let (older, end) = rs::face_history(&face, &again, 2).await.unwrap();
+    assert!(!end);
+    newest.extend(older);
+    let ids: std::collections::BTreeSet<_> = newest.iter().map(|r| r.tmdb_id.unwrap()).collect();
+    assert_eq!(ids.len(), limit as usize + 35);
+    assert!(!ids.contains(&102));
+    let mine = rs::face_history(&face, &other, 1).await.unwrap().0;
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].tmdb_id, Some(102));
+    rs::set_portal_viewer(&t.pool, 9091, "Same name", false)
+        .await
+        .unwrap();
+    assert!(
+        rs::face_history(&face, &again, 1)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    drop_role(t, &role, face).await;
+}
