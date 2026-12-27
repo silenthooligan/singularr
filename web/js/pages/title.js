@@ -737,16 +737,17 @@
     if (f.scorePending) return html`<h4>Score pending</h4><p>The rules changed. Check back after Singularr scores this file again.</p>`;
     if (f.score == null) return html`<h4>Unscored</h4><p>No Singularr score is available for this file.</p>`;
     const met = f.cutoffScore != null && f.score >= f.cutoffScore;
-    const target = Math.min(2147483647, f.score + f.upgradeStep);
+    const target = Math.max(f.minScore ?? -2147483648, Math.min(2147483647, f.score + f.upgradeStep));
     const profile = f.scoringProfile || f.scoringProfileId;
     return html`<h4>Singularr file score <span class="mq-file-score">${signed(f.score)}</span></h4>
       ${MQ.kv([['Scoring profile', profile], ['Minimum score', f.minScore == null ? '' : fmt.num(f.minScore)],
         ['Score cutoff', f.cutoffScore == null ? scoreStatus(f) : `${fmt.num(f.cutoffScore)} · ${scoreStatus(f)}`],
         ['Quality cutoff', f.cutoffQuality],
         ['Same quality rank', met ? 'Score cutoff met. No further score upgrades.' : f.upgradeStep == null ? 'Upgrade step unavailable'
-          : `Gain at least ${MQ.plural(f.upgradeStep, 'point')} (${signed(f.score)} to ${signed(target)}).`]])}
+          : `Gain at least ${MQ.plural(target - f.score, 'point')} (${signed(f.score)} to ${signed(target)}).`]])}
       <p class="mq-section-note">A candidate must pass the profile’s minimum and other rules. A higher quality rank can still win until both cutoffs are met.</p>
       <a class="mq-link" href="${MQ.to('rules', null, {tab:'scoring', scoring:f.scoringProfileId || null, held:f.score})}">How scoring works</a>
+      ${f.scoringProfileId && MQ.permits('rules') ? html`<a class="mq-link" href="${MQ.to('rules',null,{profile:f.scoringProfileId,title:id})}">Test this profile against ${show ? 'episodes' : 'this movie'}</a>` : ''}
       ${f.trace?.length ? html`<h4>Score breakdown</h4>${MQ.trace(f.trace, f.score)}` : ''}
     `;
   }

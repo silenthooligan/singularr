@@ -1,10 +1,18 @@
 # Quality profiles, lists and naming
 
-This document describes how a person states what they want from a file in Singularr. It replaces the long tables of scored rules on the Rules page. The scoring engine is unchanged (`singularr-core`). Traits score a release. Each verdict lists the reasons for its score. The change is in what a person edits and how Singularr stores it.
+## Try a decision before saving
 
-## Compare a Connected library with Native
+Open **Rules → Quality profiles** and choose a profile. Use **Try two examples** to start, or enter one release name per line. For an upgrade decision, choose a library title and paste a matching movie or single episode. The preview never downloads, imports or replaces a file.
 
-On desktop, the owner can open **Review management impact** in setup or in the management paths view of Integrations. Pick a manager library, choose **Compare with Native**, then choose the Plex section. The overview counts all server sections. The comparison checks only the selected one. A stale read cannot prove absence. Select a count to inspect its titles. **Simulate manager removal** checks whether another catalog source would retain the title. This preview leaves files, jobs, settings and permissions unchanged.
+1. Check eligibility. The release must have an allowed quality, meet the minimum and clear any missing facts that could put it below the minimum. A configured size restriction needs size evidence.
+2. Compare quality steps. A lower step number wins. Within one step, add matching points and account for possible penalties. A release scoring 125 with 30 points at risk ranks behind a known 110. Open **Score and reasons** to reach the contributing preference.
+3. Check the current file. A score of 115 with a 25 point upgrade step needs at least 140 at the same rank, or more if the minimum is higher. The score cutoff stops further score upgrades. With a quality cutoff too, reaching both stops a better quality. A different cut, unknown identity or protection can still prevent replacement.
+
+Use **Edit score limits** or **Custom formats and editions** to change a draft. Clear a fixed point value to use the preference again. A preference included in the cutoff helps set the score target. Other matches may also reach that target. A list groups names, and ranking it in a profile gives matching names a weight. Saved and draft values use the same release evidence. A sample illustrates the effect on those files only.
+
+## Compare a manager with Singularr
+
+On desktop, the owner can open **Review management impact** in setup or in the management paths view of Integrations. Pick a manager library, choose **Compare with Singularr**, then choose the Plex section. The overview counts all server sections. The comparison checks only the selected one. A stale read cannot prove absence. Select a count to inspect its titles. **Simulate manager removal** checks whether another catalog source would retain the title. This preview leaves files, jobs, settings and permissions unchanged.
 
 Expand **Monitoring and files** on a title. A missing explicit choice may inherit a broader one. Verify manager exclusions and exceptions separately. A profile link requires one explicit binding to this manager. Review it in **Rules**, then use Back to return. Matching names alone do not establish equivalent rules.
 
@@ -12,7 +20,7 @@ For an identified movie file or single episode with a bound profile, choose **Co
 
 ## Rehearse a return to the previous manager
 
-Under **Compare with Native**, select one Plex section and open **Monitoring transfer**. Read the workflow checks for the saved mode. A successful search says nothing about download, import or playback. Missing credentials, unreadable files and delegated steps need separate attention. Counts in this panel describe the current selection on this page. A single matching identifier is only a starting point.
+Under **Compare with Singularr**, select one Plex section and open **Monitoring transfer**. Read the workflow checks for the saved mode. A successful search says nothing about download, import or playback. Missing credentials, unreadable files and delegated steps need separate attention. Counts in this panel describe the current selection on this page. A single matching identifier is only a starting point.
 
 **Rehearse transfer** uses a fictional library. Try movies and series separately. Observe the original monitoring settings, watch list entries, exclusions and history. A manager-only record can disappear with its source even though the file remains on disk. **Rehearse return** recovers the original choices in the exercise. **Simulate a later edit** shows why returning becomes unsafe when someone changes monitoring in Native. Review the changed choice, restore it in the example and check the return again. Resetting or closing the comparison discards the exercise.
 

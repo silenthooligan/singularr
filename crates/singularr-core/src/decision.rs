@@ -451,6 +451,26 @@ pub struct Scored {
 }
 
 impl Scored {
+    /// Profile checks shared by the draft preview and the acquisition decision.
+    /// A missing size cannot clear a size rule. Other missing facts can stop
+    /// eligibility when their penalties together would cross the minimum.
+    pub fn profile_issues(
+        &self,
+        lane: &Lane,
+        parsed: &ParsedRelease,
+        parts: &mut Vec<Part>,
+    ) -> Vec<Reason> {
+        let mut issues = profile_reasons(lane, parsed, &self.verdict);
+        let under = self.floor() < lane.min_score;
+        not_passed(
+            Kind::Profile,
+            self.undecided.iter().filter(|u| under || u.size),
+            &mut issues,
+            parts,
+        );
+        issues
+    }
+
     /// The score with every undecided rule against the release held: the least it may be worth.
     pub fn floor(&self) -> i32 {
         self.undecided.iter().fold(self.verdict.score, |score, u| {
@@ -809,17 +829,8 @@ fn assess_in(
     }
     let scored = score(policy, lane, &c.parsed, &c.ctx);
     let floor = scored.floor();
-    let mut refused = profile_reasons(lane, &c.parsed, &scored.verdict);
     c.parts.clone_from(&scored.parts);
-    // The undecided rules together could put the release under the minimum: none is passed. A
-    // size range never is.
-    let under = floor < lane.min_score;
-    not_passed(
-        Kind::Profile,
-        scored.undecided.iter().filter(|u| under || u.size),
-        &mut refused,
-        &mut c.parts,
-    );
+    let mut refused = scored.profile_issues(lane, &c.parsed, &mut c.parts);
     if offer.minimum_seeders > 0 {
         match offer.seeders {
             Some(n) if n < offer.minimum_seeders => refused.push(

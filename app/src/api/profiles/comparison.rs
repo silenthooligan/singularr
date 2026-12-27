@@ -68,6 +68,12 @@ impl Preview<'_> {
         if parsed.quality().is_none() {
             return unknown("Current quality unknown");
         }
+        let held = singularr_core::policy::evaluate(self.policy, self.lane, &parsed, &ctx);
+        let next = (held.rank.is_some() && held.score < self.lane.cutoff_score).then(|| {
+            held.score
+                .saturating_add(self.lane.upgrade_step)
+                .max(self.lane.min_score)
+        });
         let name = file_name(&file.relative_path);
         let holding = Holding::Files(vec![decision::HeldFile {
             name: name.clone(),
@@ -114,6 +120,10 @@ impl Preview<'_> {
         };
         json!({
             "file": name,
+            "score": held.score,
+            "rank": held.rank,
+            "quality": held.quality,
+            "sameRankTarget": next,
             "decision": decision,
             "reason": reason.label,
             "detail": reason.detail,

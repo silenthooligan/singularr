@@ -31,6 +31,7 @@ use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use singularr_core::decision;
 use singularr_core::policy::{EvalContext, Lane, Policy, evaluate};
 use singularr_core::profile::{
     self, Group, List, ListKind, Model, Profile, Rule, STRIP, Stance, slug, source_label, unique_id,
@@ -597,7 +598,78 @@ struct Ranked {
     file: Option<String>,
     size: Option<i64>,
     release: ParsedRelease,
+    evaluation: Evaluation,
+    saved: Option<Value>,
+}
+
+struct Evaluation {
     verdict: singularr_core::Verdict,
+    floor: i32,
+    why: Option<String>,
+    uncertain: Vec<Value>,
+}
+
+impl Evaluation {
+    fn eligible(&self) -> bool {
+        self.why.is_none()
+    }
+    fn summary(&self) -> Value {
+        json!({"score": self.verdict.score, "floor":self.floor,
+               "accepted": self.eligible(), "rank":self.verdict.rank, "why":self.why})
+    }
+}
+
+// Offers must clear the same missing-evidence checks as interactive search.
+// Held files keep the observed score used by the replacement decision.
+fn preview_score(
+    policy: &Policy,
+    lane: &Lane,
+    release: &ParsedRelease,
+    ctx: &EvalContext,
+    offer: bool,
+) -> Evaluation {
+    if !offer {
+        let verdict = evaluate(policy, lane, release, ctx);
+        let why = if verdict.quality.is_none() {
+            Some("Quality unknown".into())
+        } else if verdict.rank.is_none() {
+            Some("Not in quality profile".into())
+        } else if verdict.score < lane.min_score {
+            Some("Below minimum score".into())
+        } else {
+            None
+        };
+        return Evaluation {
+            floor: verdict.score,
+            verdict,
+            why,
+            uncertain: Vec::new(),
+        };
+    }
+    let scored = decision::score(policy, lane, release, ctx);
+    let why = scored
+        .profile_issues(lane, release, &mut Vec::new())
+        .into_iter()
+        .next()
+        .map(|r| r.label);
+    let uncertain = scored
+        .undecided
+        .iter()
+        .map(|u| json!({"label":u.label,"points":u.points}))
+        .chain(
+            scored
+                .parts
+                .iter()
+                .filter(|p| !p.counted)
+                .map(|p| json!({"label":p.label,"points":p.points})),
+        )
+        .collect();
+    Evaluation {
+        floor: scored.floor(),
+        verdict: scored.verdict,
+        why,
+        uncertain,
+    }
 }
 
 /// The catalog's number of a title: `movie-603`, `show-1396` or the number itself.
@@ -657,6 +729,15 @@ async fn profiles_preview(
     ApiJson(req): ApiJson<PreviewRequest>,
 ) -> Answer {
     let cur = current(&state).await?;
+    // The saved side must use the saved lists too. Never borrow another
+    // profile with a similar display name when previewing a new profile.
+    let original = cur.model.profile(&req.profile.id);
+    let different_kind = original.is_some_and(|saved| saved.target.kind != req.profile.target.kind);
+    let baseline = original.filter(|_| !different_kind).and_then(|saved| {
+        let mut prior = cur.model.clone();
+        prior.profiles = vec![saved.clone()];
+        profile::compile(&prior, "saved").ok()
+    });
     let mut model = cur.model;
     for list in req.lists {
         match model.lists.iter_mut().find(|l| l.id == list.id) {
@@ -697,7 +778,13 @@ async fn profiles_preview(
         context.title_tags = super::native_search::title_tags(&state.pool, id)
             .await
             .map_err(fail)?;
-        let mut files = catalog_store::held_files_of_title(&state.pool, id, limit)
+        let evidence_limit =
+            if p.target.kind == profile::TitleKind::Movie && !req.releases.is_empty() {
+                51
+            } else {
+                limit
+            };
+        let mut files = catalog_store::held_files_of_title(&state.pool, id, evidence_limit)
             .await
             .map_err(fail)?;
         for file in &mut files {
@@ -718,9 +805,12 @@ async fn profiles_preview(
         Vec::new()
     };
     let mut items: Vec<Ranked> = Vec::new();
-    let score = |release: ParsedRelease, ctx: &EvalContext| {
-        let verdict = evaluate(&policy, lane, &release, ctx);
-        (release, verdict)
+    let score = |release: &ParsedRelease, ctx: &EvalContext, offer: bool| {
+        let saved = baseline.as_ref().and_then(|old| {
+            old.lane(&p.id)
+                .map(|prior| preview_score(old, prior, release, ctx, offer).summary())
+        });
+        (preview_score(&policy, lane, release, ctx, offer), saved)
     };
     for (index, name) in req
         .releases
@@ -730,7 +820,8 @@ async fn profiles_preview(
         .take(200)
         .enumerate()
     {
-        let (release, verdict) = score(release::parse(name), &context);
+        let release = release::parse(name);
+        let (evaluation, saved) = score(&release, &context, true);
         items.push(Ranked {
             input: Some(index + 1),
             current: None,
@@ -738,7 +829,8 @@ async fn profiles_preview(
             file: None,
             size: None,
             release,
-            verdict,
+            evaluation,
+            saved,
         });
     }
     // Compare only the first two pasted releases, before sorting. Never use the sample
@@ -752,23 +844,57 @@ async fn profiles_preview(
         };
         let editions = crate::policy::load_editions(&state.config.editions_path);
         for item in items.iter_mut().take(2) {
-            item.current = Some(match &editions {
+            let show = p.target.kind == profile::TitleKind::Show;
+            let mut episode_files;
+            let evidence = match (
+                show,
+                files.first(),
+                item.release.season,
+                item.release.episodes.as_slice(),
+            ) {
+                (true, Some(first), Some(season), [episode]) => {
+                    episode_files = catalog_store::preview_episode_files(
+                        &state.pool,
+                        first.title_id,
+                        i32::from(season),
+                        i32::from(*episode),
+                    )
+                    .await
+                    .map_err(fail)?;
+                    for f in &mut episode_files {
+                        f.tags.clone_from(&context.title_tags);
+                        f.original_language.clone_from(&context.original_language);
+                    }
+                    &episode_files
+                }
+                _ => &files,
+            };
+            let check = |policy: &Policy, lane: &Lane| match &editions {
+                _ if !show && evidence.len() > 50 => {
+                    json!({"decision":"unknown","reason":"Too many movie copies to verify a unique cut"})
+                }
                 Ok((editions, _)) => comparison::Preview {
-                    policy: &policy,
+                    policy,
                     lane,
                     editions: &editions.list,
-                    files: &files,
+                    files: evidence,
                     namesakes: namesakes.clone(),
-                    show: p.target.kind == profile::TitleKind::Show,
+                    show,
                 }
                 .current(&item.release),
                 Err(_) => json!({"decision": "unknown", "reason": "Edition list unavailable"}),
-            });
+            };
+            item.current = Some(check(&policy, lane));
+            if let (Some(old), Some(saved)) = (&baseline, &mut item.saved)
+                && let Some(previous) = old.lane(&p.id)
+            {
+                saved["current"] = check(old, previous);
+            }
         }
     }
-    for f in &files {
+    for f in files.iter().take(limit as usize) {
         let (release, ctx) = held_release(f);
-        let (release, verdict) = score(release, &ctx);
+        let (evaluation, saved) = score(&release, &ctx, false);
         items.push(Ranked {
             input: None,
             current: None,
@@ -776,32 +902,30 @@ async fn profiles_preview(
             file: Some(file_name(&f.relative_path)),
             size: Some(f.size_bytes),
             release,
-            verdict,
+            evaluation,
+            saved,
         });
     }
-    let accepted = |v: &singularr_core::Verdict| v.rank.is_some() && v.score >= lane.min_score;
     items.sort_by(|a, b| {
-        accepted(&b.verdict)
-            .cmp(&accepted(&a.verdict))
+        let left = &a.evaluation;
+        let right = &b.evaluation;
+        right
+            .eligible()
+            .cmp(&left.eligible())
             .then_with(|| {
-                a.verdict
-                    .rank
-                    .unwrap_or(usize::MAX)
-                    .cmp(&b.verdict.rank.unwrap_or(usize::MAX))
+                if left.eligible() && right.eligible() {
+                    left.verdict.rank.cmp(&right.verdict.rank)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
             })
-            .then_with(|| b.verdict.score.cmp(&a.verdict.score))
+            .then_with(|| right.floor.cmp(&left.floor))
+            .then_with(|| a.release.raw.cmp(&b.release.raw))
     });
     let ranking: Vec<Value> = items
         .iter()
         .map(|r| {
-            let ok = accepted(&r.verdict);
-            let why = if ok {
-                None
-            } else if r.verdict.rank.is_none() {
-                Some("Not on the source strip")
-            } else {
-                Some("Below minimum score")
-            };
+            let verdict = &r.evaluation.verdict;
             json!({
                 "name": r.release.raw,
                 "from": r.from,
@@ -809,12 +933,15 @@ async fn profiles_preview(
                 "current": r.current,
                 "file": r.file,
                 "size": r.size,
-                "quality": r.verdict.quality,
-                "score": r.verdict.score,
-                "rank": r.verdict.rank,
-                "accepted": ok,
-                "why": why,
-                "reasons": profile::explain(&model, p, &r.verdict.trace),
+                "quality": verdict.quality,
+                "score": verdict.score,
+                "floor": r.evaluation.floor,
+                "uncertain": r.evaluation.uncertain,
+                "saved": r.saved,
+                "rank": verdict.rank,
+                "accepted": r.evaluation.eligible(),
+                "why": r.evaluation.why,
+                "reasons": profile::explain(&model, p, &verdict.trace),
             })
         })
         .collect();
@@ -823,6 +950,7 @@ async fn profiles_preview(
         "summary": p.summary(&model),
         "compiled": lane_json(&policy, lane),
         "ranking": ranking,
+        "differentKind": different_kind,
         "sample": sample,
     }))
     .into_response())

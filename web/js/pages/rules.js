@@ -22,9 +22,10 @@
       const legacy = MQ.hash.get('open');
       if (legacy?.startsWith('profile:')) MQ.hash.set({ open: null, profile: legacy.slice('profile:'.length) });
 
-      const [profiles, lists] = await Promise.all([MQ.data('profiles.json'), MQ.maybe('lists.json')]);
+      const [profiles, lists, inventory] = await Promise.all([MQ.data('profiles.json'), MQ.maybe('lists.json'),
+        MQ.live && MQ.permits('library') ? MQ.api('/libraries') : null]);
       const ctx = {
-        profiles, lists: lists || { lists: [] },
+        profiles, lists: lists || { lists: [] }, libraries: inventory?.libraries,
         source: profiles.source || {},
         editable: profiles.editable === true && MQ.live && !MQ.sampled.has('profiles.json'),
         /** Reads the records again after a change. */
@@ -342,6 +343,7 @@
       const DRAW = {
         profiles: () => MQ.profiles.draw(view, ctx),
         scoring: () => MQ.profiles.scoring(view, ctx),
+        formats: () => MQ.profiles.formats(view, ctx),
         lists: () => MQ.lists.draw(view, ctx),
         naming: () => MQ.naming.draw(view, ctx),
         guides: () => MQ.guides.draw(view, ctx),
@@ -359,9 +361,10 @@
         view = next;
         DRAW[tab]?.();
       };
+      MQ.profiles.protectNavigation();
       const tabs = MQ.tabs.mount($('#tabs', root), [
         { id: 'profiles', label: 'Quality profiles', count: (ctx.profiles.profiles || []).length },
-        ...(matchMedia('(min-width: 901px)').matches ? [{ id: 'scoring', label: 'How scoring works' }] : []),
+        ...(matchMedia('(min-width: 901px)').matches ? [{ id:'formats', label:'Custom formats' }, { id: 'scoring', label: 'How scoring works' }] : []),
         { id: 'lists', label: 'Lists', count: (ctx.lists.lists || []).length },
         { id: 'naming', label: 'Naming' },
         { id: 'guides', label: 'Guides' },

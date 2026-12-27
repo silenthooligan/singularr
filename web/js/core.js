@@ -1196,7 +1196,7 @@
           : [sub('Runs'), sub('Flows', { tab: 'flows' }), sub('Worker', { tab: 'worker' }), sub('Libraries', { tab: 'libraries' }), sub('Rules', { tab: 'rules' })] }] : []),
       ...(!desktop ? watching : []),
       ...(!desktop ? [{ group: 'Automate' }] : []),
-      { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), ...(desktop ? [sub('How scoring works', { tab: 'scoring' })] : []), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('Guides', { tab: 'guides' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
+      { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), ...(desktop ? [sub('Custom formats', {tab:'formats'}), sub('How scoring works', { tab: 'scoring' })] : []), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('Guides', { tab: 'guides' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
       { group: 'System' },
       { id: 'journal', label: 'Journal', icon: 'journal', page: 'journal' },
       { id: 'settings', label: 'Settings', icon: 'settings', page: 'settings', children: settings.map(([id, label], n) => sub(label, desktop || n ? { tab: id } : {})) },

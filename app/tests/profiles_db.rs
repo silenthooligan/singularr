@@ -1035,12 +1035,29 @@ async fn profile_comparison_keeps_ranking_separate_from_replacement() {
     let Some(t) = TestDb::new("profiles_compare").await else {
         return;
     };
-    let app = routes::router(app_state(
+    let recorded = Recorded::new();
+    let out = Outbound::with_transport(Allowlist::with_metadata_providers(), recorded.clone());
+    let app = routes::router(app_state_over(
         &t.pool,
         Journal::new(),
-        &[("SINGULARR_POLICY", product_policy())],
+        &[
+            ("SINGULARR_POLICY", product_policy()),
+            ("SINGULARR_TMDB_TOKEN", "fixture"),
+        ],
+        &out,
     ));
     seed_library(&t.pool, 1, 1, 2, 0).await;
+    let (status, selected, _) = call(
+        &app,
+        "GET",
+        "/api/v1/titles?kind=movie&q=Movie&per_page=6",
+        &[OWNER_HEADER],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(selected["items"][0]["id"].is_number(), "{selected}");
+    assert!(recorded.urls_seen().is_empty());
     let (_, saved, _) = call(&app, "GET", "/api/v1/profiles", &[OWNER_HEADER], None).await;
     let profiles = saved["profiles"].as_array().unwrap();
     let profile = |id: &str| profiles.iter().find(|p| p["id"] == id).unwrap();
@@ -1056,6 +1073,58 @@ async fn profile_comparison_keeps_ranking_separate_from_replacement() {
     let plain = compare_profile(&app, movie, None, &names).await;
     assert_eq!(plain["sample"], false);
     assert!(input(&plain, 1)["current"].is_null());
+    let original = input(&plain, 1);
+    assert_eq!(original["saved"]["score"], original["score"]);
+    let mut changed = movie.clone();
+    let minimum = original["floor"].as_i64().unwrap();
+    changed["scores"]["minimum"] = json!(minimum);
+    let boundary =
+        compare_profile(&app, &changed, None, &[names[0], names[0], "Unidentified"]).await;
+    assert_eq!(input(&boundary, 1)["accepted"], true, "{boundary}");
+    assert_eq!(input(&boundary, 2)["floor"], json!(minimum));
+    assert_eq!(input(&boundary, 3)["why"], "Quality unknown");
+    assert!(input(&boundary, 3)["rank"].is_null());
+    changed["scores"]["minimum"] = json!(minimum + 1);
+    let rejected = compare_profile(&app, &changed, None, &names).await;
+    assert_eq!(input(&rejected, 1)["accepted"], false);
+    assert_eq!(input(&rejected, 1)["saved"]["accepted"], true);
+    assert_eq!(input(&rejected, 1)["saved"]["score"], original["score"]);
+
+    // A name without audio evidence cannot outrank an otherwise equal
+    // release by dodging a format penalty. No preference changes are saved.
+    let mut risk = movie.clone();
+    risk["sound"]["formats"] = json!([{"key":"aac","stance":"avoid","points":-75}]);
+    risk["scores"]["minimum"] = json!(-500_000);
+    let audio = compare_profile(
+        &app,
+        &risk,
+        None,
+        &[
+            "Movie.1.1951.1080p.WEB-DL.x264-GRP",
+            "Movie.1.1951.1080p.WEB-DL.DTS.x264-GRP",
+            "Movie.1.1951.1080p.WEB-DL.AAC.x264-GRP",
+        ],
+    )
+    .await;
+    let unknown = input(&audio, 1);
+    assert!(
+        unknown["uncertain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["points"] == -75),
+        "{unknown}"
+    );
+    assert!(unknown["floor"].as_i64().unwrap() <= unknown["score"].as_i64().unwrap() - 75);
+    assert!(
+        input(&audio, 3)["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["points"] == -75)
+    );
+    assert!(input(&audio, 2)["floor"].as_i64() > unknown["floor"].as_i64());
+
     let ranked = compare_profile(&app, movie, title, &names).await;
     assert_eq!(ranked["ranking"][0]["input"], 2, "{ranked}");
     let first = &input(&ranked, 1)["current"];
@@ -1063,6 +1132,8 @@ async fn profile_comparison_keeps_ranking_separate_from_replacement() {
     assert_eq!(first["reason"], "Lower quality", "{first}");
     let second = &input(&ranked, 2)["current"];
     assert_eq!(second["decision"], "upgrade", "{second}");
+    assert!(second["score"].is_number());
+    assert!(second["quality"].is_string());
     assert!(second["file"].as_str().unwrap().ends_with(".mkv"));
 
     // A better source still ranks first when the held file has reached both cutoffs.
@@ -1073,6 +1144,7 @@ async fn profile_comparison_keeps_ranking_separate_from_replacement() {
     assert_eq!(ranked["ranking"][0]["input"], 2);
     assert_eq!(input(&ranked, 2)["current"]["decision"], "keep", "{ranked}");
     assert_eq!(input(&ranked, 2)["current"]["reason"], "Cutoff met");
+    assert_eq!(input(&ranked, 2)["saved"]["current"]["decision"], "upgrade");
 
     let wrong = compare_profile(
         &app,
@@ -1114,6 +1186,30 @@ async fn profile_comparison_keeps_ranking_separate_from_replacement() {
         "Show.1.1991.S01E02.1080p.BluRay.x265-GRP",
         "Show.1.1991.S01E08.1080p.BluRay.x265-GRP",
     ];
+    // A change of media type has no saved decision for the new kind of file.
+    let mut switched = show.clone();
+    switched["id"] = movie["id"].clone();
+    let cross = compare_profile(&app, &switched, Some("show-500001"), &episodes).await;
+    assert_eq!(cross["differentKind"], true);
+    assert_eq!(input(&cross, 1)["current"]["decision"], "upgrade");
+    assert!(
+        cross["ranking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["saved"].is_null())
+    );
+    let narrow = json!({"profile":show,"title":"show-500001","limit":1,"releases":episodes});
+    let (_, later, _) = call(
+        &app,
+        "POST",
+        "/api/v1/profiles/preview",
+        &[OWNER_HEADER],
+        Some(narrow.clone()),
+    )
+    .await;
+    assert_eq!(later["ranking"].as_array().unwrap().len(), 3);
+    assert_eq!(input(&later, 1)["current"]["decision"], "upgrade");
     let ranked = compare_profile(&app, show, Some("show-500001"), &episodes).await;
     let current = &input(&ranked, 1)["current"];
     assert_eq!(current["decision"], "upgrade", "{current}");
@@ -1131,6 +1227,20 @@ async fn profile_comparison_keeps_ranking_separate_from_replacement() {
     assert_eq!(
         input(&shared, 1)["current"]["reason"],
         "Shared episode file"
+    );
+    sqlx::query("UPDATE copies SET episode_numbers = ARRAY[2] WHERE engine = 'sonarr' AND season_number = 1")
+        .execute(&t.pool).await.unwrap();
+    let (_, duplicate, _) = call(
+        &app,
+        "POST",
+        "/api/v1/profiles/preview",
+        &[OWNER_HEADER],
+        Some(narrow),
+    )
+    .await;
+    assert_eq!(
+        input(&duplicate, 1)["current"]["reason"],
+        "Multiple matching files"
     );
     let (_, after, _) = call(&app, "GET", "/api/v1/profiles", &[OWNER_HEADER], None).await;
     assert_eq!(after["profiles"], saved["profiles"]);

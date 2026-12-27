@@ -918,6 +918,30 @@ pub async fn title_file_inventory(
     title_id: i64,
     limit: i64,
 ) -> Result<Vec<RenameFile>, sqlx::Error> {
+    scoped_files(pool, title_id, limit, None).await
+}
+
+/// Read enough copies to prove whether one episode has a unique holding.
+/// The displayed page can end anywhere in the episode list.
+pub async fn preview_episode_files(
+    pool: &PgPool,
+    title_id: i64,
+    season: i32,
+    episode: i32,
+) -> Result<Vec<HeldFile>, sqlx::Error> {
+    Ok(scoped_files(pool, title_id, 2, Some((season, episode)))
+        .await?
+        .into_iter()
+        .map(|row| row.file)
+        .collect())
+}
+
+async fn scoped_files(
+    pool: &PgPool,
+    title_id: i64,
+    limit: i64,
+    episode: Option<(i32, i32)>,
+) -> Result<Vec<RenameFile>, sqlx::Error> {
     sqlx::query_as::<_, RenameFile>(
         "SELECT c.library_id, c.engine, te.title_id IS NOT NULL AS managed,
                 (l.integration IS NOT DISTINCT FROM c.engine AND l.section_key IS NOT NULL) AS native,
@@ -937,11 +961,14 @@ pub async fn title_file_inventory(
                 ON e.title_id = c.title_id AND e.season_number = c.season_number
                AND e.episode_number = c.episode_numbers[1]
          WHERE c.title_id = $1
+           AND ($3::integer IS NULL OR (c.season_number = $3 AND $4::integer = ANY(c.episode_numbers)))
          ORDER BY c.season_number NULLS FIRST, c.episode_numbers, c.id
          LIMIT $2",
     )
     .bind(title_id)
     .bind(limit)
+    .bind(episode.map(|e|e.0))
+    .bind(episode.map(|e|e.1))
     .fetch_all(pool)
     .await
 }
