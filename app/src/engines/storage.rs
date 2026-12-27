@@ -475,3 +475,165 @@ mod tests {
         );
     }
 }
+
+/// Last owner preflight for this process. Retain no addresses, account names,
+/// provider messages or credentials. Paths are for matching only. A restart
+/// intentionally discards all evidence. A slower old read cannot replace a newer one.
+#[derive(Default)]
+pub(crate) struct LastPreflight(std::sync::RwLock<Option<std::sync::Arc<Preflight>>>);
+
+pub(crate) struct Preflight {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub folders: Vec<FolderSample>,
+}
+
+pub(crate) struct FolderSample {
+    pub path_reported: bool,
+    pub service: String,
+    pub purpose: StoragePurpose,
+    pub path: Option<String>,
+    pub visible: Option<bool>,
+    pub available_bytes: Option<u64>,
+}
+
+impl LastPreflight {
+    pub fn record(
+        &self,
+        at: chrono::DateTime<chrono::Utc>,
+        workspace: &[StorageObservation],
+        connected: &[StorageObservation],
+    ) {
+        let folders = workspace
+            .iter()
+            .chain(connected)
+            .filter(|row| {
+                row.purpose == StoragePurpose::Downloads
+                    || (row.observer == crate::core::storage::WORKSPACE
+                        && row.purpose == StoragePurpose::Library)
+            })
+            .filter(|row| {
+                !matches!(
+                    row.download_evidence,
+                    Some(DownloadEvidence::Mapping { .. })
+                )
+            })
+            .map(|row| FolderSample {
+                service: row.observer.clone(),
+                purpose: row.purpose,
+                path_reported: row.path.is_some(),
+                path: if row.observer == crate::core::storage::WORKSPACE {
+                    row.path.clone()
+                } else {
+                    None
+                },
+                visible: row.visible,
+                available_bytes: row.available_bytes,
+            })
+            .collect();
+        let mut last = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.as_ref().is_none_or(|p| p.at <= at) {
+            *last = Some(std::sync::Arc::new(Preflight { at, folders }));
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<std::sync::Arc<Preflight>> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// A reconciled row can survive omission from a short or paged listing. Only
+/// the committed client read proves membership. Drop proof on restart, on
+/// the next poll or if an inventory would exceed the per-client bound.
+#[derive(Default)]
+pub(crate) struct ListingProofs(std::sync::Mutex<std::collections::HashMap<String, Listing>>);
+struct Listing {
+    at: chrono::DateTime<chrono::Utc>,
+    members: Option<std::collections::HashSet<String>>,
+    settled: bool,
+}
+
+impl ListingProofs {
+    pub(crate) fn begin(&self, client: &str, at: chrono::DateTime<chrono::Utc>) {
+        let mut rows = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if rows.get(client).is_none_or(|r| r.at < at) {
+            rows.insert(
+                client.into(),
+                Listing {
+                    at,
+                    members: None,
+                    settled: false,
+                },
+            );
+        }
+    }
+    pub(crate) fn committed(
+        &self,
+        client: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        ids: Vec<String>,
+        settled: bool,
+    ) {
+        if ids.len() > 4096 || ids.iter().any(|id| id.len() > 256) {
+            return;
+        }
+        let members = ids.into_iter().collect();
+        let mut rows = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(row) = rows.get_mut(client).filter(|row| row.at == at) {
+            row.members = Some(members);
+            row.settled = settled;
+        }
+    }
+    pub(crate) fn observed(
+        &self,
+        client: &str,
+        id: &str,
+    ) -> Option<(chrono::DateTime<chrono::Utc>, bool, bool)> {
+        let rows = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = rows.get(client)?;
+        Some((row.at, row.members.as_ref()?.contains(id), row.settled))
+    }
+}
+
+#[cfg(test)]
+mod membership_tests {
+    use super::*;
+    #[test]
+    fn short_unsettled_and_superseded_reads_cannot_prove_membership() {
+        let readings = ListingProofs::default();
+        let first = chrono::Utc::now();
+        let later = first + chrono::Duration::seconds(1);
+        readings.begin("client", first);
+        readings.committed("client", first, vec!["wanted".into()], true);
+        assert_eq!(
+            readings.observed("client", "wanted"),
+            Some((first, true, true))
+        );
+        readings.begin("client", later);
+        assert_eq!(readings.observed("client", "wanted"), None);
+        readings.committed("client", later, vec!["unrelated".into()], false);
+        readings.committed("client", first, vec!["wanted".into()], true);
+        assert_eq!(
+            readings.observed("client", "wanted"),
+            Some((later, false, false))
+        );
+        assert_eq!(
+            readings.observed("client", "unrelated"),
+            Some((later, true, false))
+        );
+    }
+}

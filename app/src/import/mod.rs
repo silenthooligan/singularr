@@ -31,6 +31,7 @@
 //!   version at each pass: a download that changed is examined again.
 
 pub mod decide;
+pub mod evidence;
 pub mod examine;
 pub mod matching;
 pub mod model;
@@ -611,7 +612,11 @@ async fn fulfill(
 
 /// Where a download's content lies below the download root: the root, and the path below it.
 fn mapped(deps: &ImportDeps, content: Option<&str>) -> Option<(String, String)> {
-    let root = deps.downloads.as_deref()?;
+    mapped_content(deps.downloads.as_deref(), content)
+}
+
+fn mapped_content(root: Option<&str>, content: Option<&str>) -> Option<(String, String)> {
+    let root = root?;
     let content = content?.trim_end_matches('/');
     let below = content.strip_prefix(root)?.strip_prefix('/')?;
     (!below.is_empty() && folders::valid_relative(below))
@@ -646,7 +651,27 @@ async fn hold(
     listed: Option<&store::Listed>,
     content: Option<&str>,
 ) -> Result<Result<LibraryDefinition, Wait>, sqlx::Error> {
-    let mut conn = deps.pool.acquire().await?;
+    route_hold(
+        &deps.pool,
+        deps.downloads.as_deref(),
+        &deps.names,
+        row,
+        listed,
+        content,
+    )
+    .await
+}
+
+/// This is also the read-only rehearsal. No file, connector or worker call belongs here.
+async fn route_hold(
+    pool: &PgPool,
+    downloads: Option<&str>,
+    names: &HashMap<String, String>,
+    row: &ImportRow,
+    listed: Option<&store::Listed>,
+    content: Option<&str>,
+) -> Result<Result<LibraryDefinition, Wait>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
     let Some(now) = defined::read(&mut conn, &row.library_id)
         .await?
         .filter(|l| !l.archived)
@@ -665,7 +690,7 @@ async fn hold(
     }
     if let Some(l) = listed {
         if let Some(owner) = &l.owner {
-            let name = deps.names.get(owner).unwrap_or(owner);
+            let name = names.get(owner).unwrap_or(owner);
             return Ok(Err(Wait {
                 class: "claimed",
                 reason: format!("Claimed by {name}"),
@@ -681,7 +706,7 @@ async fn hold(
         }
     }
     let Some(content) = content
-        .filter(|_| mapped(deps, content).is_some())
+        .filter(|_| mapped_content(downloads, content).is_some())
         .map(|c| c.trim_end_matches('/'))
     else {
         return Ok(Err(Wait::of("not_mapped", NOT_MAPPED)));
@@ -694,7 +719,7 @@ async fn hold(
     if row.protocol == "torrent" && saved == Some(content) {
         return Ok(Err(Wait::of("no_own_folder", NO_OWN_FOLDER)));
     }
-    if store::shared(&deps.pool, row, content).await? {
+    if store::shared(pool, row, content).await? {
         return Ok(Err(Wait::of("shared_folder", SHARED)));
     }
     if at

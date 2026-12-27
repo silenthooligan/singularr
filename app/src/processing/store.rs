@@ -2645,3 +2645,12 @@ pub async fn steps_of(pool: &PgPool, run: &str) -> Result<Vec<StepRow>, sqlx::Er
     .fetch_all(pool)
     .await
 }
+
+/// Last time the processing history actually listed an imported output.
+/// A queue or a worker heartbeat alone never contributes to this observation.
+pub(crate) async fn last_outputs(
+    pool: &PgPool,
+) -> Result<Vec<(String, DateTime<Utc>)>, sqlx::Error> {
+    sqlx::query_as("SELECT integration,max(last_seen_at) FROM processing_runs WHERE state='imported' AND nullif(result_path,'') IS NOT NULL GROUP BY integration")
+        .fetch_all(pool).await
+}

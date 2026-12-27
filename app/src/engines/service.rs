@@ -69,6 +69,8 @@ pub struct EngineSet {
     /// The play history plays are imported from (Tautulli), when it is configured.
     pub play_history: Option<Arc<dyn PlayHistory>>,
     pub feeds: super::feeds::Sources,
+    pub(crate) preflight: super::storage::LastPreflight,
+    pub(crate) listings: super::storage::ListingProofs,
     /// The key the links of releases are sealed with.
     pub sealer: super::feeds::Sealer,
     pub indexers: Vec<Arc<dyn singularr_sdk::indexers::IndexerSource>>,
@@ -441,6 +443,8 @@ impl EngineSet {
             play_history: None,
             indexers: Vec::new(),
             feeds: Default::default(),
+            preflight: Default::default(),
+            listings: Default::default(),
             sealer: Default::default(),
             slots,
             access: AccessBook::default(),

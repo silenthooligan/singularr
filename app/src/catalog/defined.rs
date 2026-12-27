@@ -226,6 +226,7 @@ pub(crate) struct ObservedSection {
 pub(crate) struct Observation {
     pub integration: String,
     pub ok: bool,
+    pub last_run_at: chrono::DateTime<chrono::Utc>,
     pub last_ok_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -261,7 +262,7 @@ pub(crate) async fn inventory(pool: &PgPool) -> Result<Inventory, sqlx::Error> {
         WHERE l.kind IN ('movie','show','music','homevideo') ORDER BY l.id"
     ).fetch_all(&mut *tx).await?;
     let observations = sqlx::query_as(
-        "SELECT integration, ok, last_ok_at FROM integration_health WHERE pass = 'server'",
+        "SELECT integration, ok, last_run_at, last_ok_at FROM integration_health WHERE pass = 'server'",
     )
     .fetch_all(&mut *tx)
     .await?;

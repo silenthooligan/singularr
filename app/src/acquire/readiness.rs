@@ -652,7 +652,11 @@ impl Context<'_> {
                     "Wait for the next server sync.",
                 )
             };
-        result.observed_at = section.map(|row| row.observed_at);
+        result.observed_at = if result.evidence == "serverPass" {
+            pass.map(|o| o.last_run_at)
+        } else {
+            section.map(|row| row.observed_at)
+        };
         result
     }
 }

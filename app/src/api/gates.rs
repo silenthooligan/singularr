@@ -421,6 +421,7 @@ pub const GATES: &[Gate] = &[
         LIBRARY,
         Does::Change("configuration"),
     ),
+    gate_of("get", "/libraries/{id}/routes", LIBRARY, Does::Read),
     gate_of("get", "/libraries/{id}/configuration", LIBRARY, Does::Read),
     gate_of(
         "post",

@@ -1506,6 +1506,10 @@ pub fn router() -> Router<AppState> {
                 .delete(super::defined_libraries::archive_library),
         )
         .route(
+            "/libraries/{id}/routes",
+            get(super::library_routes::library_routes),
+        )
+        .route(
             "/libraries/{id}/configuration",
             get(super::library_configuration::read).patch(super::library_configuration::update),
         )
@@ -1530,6 +1534,7 @@ pub fn router() -> Router<AppState> {
     super::library_readiness::library_readiness,
     super::library_configuration::read,
     super::library_configuration::update,
+    super::library_routes::library_routes,
     people
 ))]
 struct ConfigDoc;

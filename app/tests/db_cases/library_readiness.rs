@@ -189,7 +189,15 @@ async fn a_section_choice_is_not_a_definition_and_never_grants_authority() {
         .execute(pool)
         .await
         .unwrap();
-    sqlx::raw_sql("UPDATE integration_health SET last_run_at=now()-interval '7 days', last_ok_at=now()-interval '7 days';
+    sqlx::query("UPDATE integration_health SET ok=false,last_run_at='2025-04-05T06:07:08Z'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let failed = get_ok(&app, ROUTE).await;
+    let discovery = &record(&failed, "first")["discovery"];
+    assert_eq!(discovery["reason"], "serverReadFailed");
+    assert_eq!(discovery["observedAt"], "2025-04-05T06:07:08Z");
+    sqlx::raw_sql("UPDATE integration_health SET ok=true,last_run_at=now()-interval '7 days', last_ok_at=now()-interval '7 days';
         UPDATE libraries SET name='New name' WHERE id='plex-1';").execute(pool).await.unwrap();
     let renamed = get_ok(&app, ROUTE).await;
     assert_eq!(

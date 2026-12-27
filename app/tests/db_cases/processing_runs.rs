@@ -272,9 +272,14 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     // The worker has no history to read: its pass says how it is, and reads its own records
     // for the pages: its libraries and flows with the whole read, its totals with every pass.
     assert!(worker.setup().is_none() && worker.totals().is_none());
+    let before_nodes = chrono::Utc::now();
     let idle = processing::pass(&t.pool, &worker, processing::Read::Whole)
         .await
         .unwrap();
+    let after_nodes = chrono::Utc::now();
+    let observed: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(idle.ok.counts["nodes_observed_at"].clone()).unwrap();
+    assert!((before_nodes..=after_nodes).contains(&observed));
     assert_eq!(read(&idle), (processing::Read::Whole, 0, 0, 0));
     assert_eq!(idle.detail, "1 node, 0 busy");
     assert_eq!(idle.unread, None);
@@ -335,7 +340,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     assert_eq!(idle.ok.version.as_deref(), Some("3.09.00"));
     assert_eq!(
         idle.ok.counts,
-        serde_json::json!({"nodes": 1, "workers_busy": 0})
+        serde_json::json!({"nodes": 1, "workers_busy": 0, "nodes_observed_at": observed})
     );
     st.engines
         .report(&t.pool, &journal, "tdarr", processing::PASS, Ok(idle.ok))

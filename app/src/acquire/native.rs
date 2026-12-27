@@ -28,7 +28,7 @@ use utoipa::ToSchema;
 
 const PER_SOURCE: usize = 50;
 const OVERALL: usize = 60;
-const SOURCE_LIMIT: usize = 24;
+pub(crate) const SOURCE_LIMIT: usize = 24;
 /// The id of Prowlarr's integration: its indexers are set for interactive and automatic search.
 const PROWLARR: &str = "prowlarr";
 /// Why the automatic search does not ask an indexer, and why its choice holds when every offer

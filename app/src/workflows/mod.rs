@@ -6,6 +6,7 @@ pub mod automatic;
 pub mod fulfillment;
 pub(crate) mod grab;
 pub mod recovery;
+pub(crate) mod routes;
 pub mod search;
 
 use crate::core::config::Config;

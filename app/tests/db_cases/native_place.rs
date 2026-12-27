@@ -1500,6 +1500,18 @@ async fn recording_permissions_survive_conflicting_owners() {
         assert_eq!(joined.is_ok(), compatible);
     }
     drop(active);
+    // Dropping a dedicated connection closes its socket. PostgreSQL releases
+    // the session locks when it processes that close. Wait for the same
+    // request lock used by lifecycle::store::request_run before changing roles.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(0x5350470052455153_i64)
+            .execute(&db.pool),
+    )
+    .await
+    .expect("previous owner leases did not release the request lock")
+    .unwrap();
     let mut next = Lease::acquire(&gone, 0).await.unwrap();
     next.start_requests(
         &EngineSet::from_config(&gone, &out),

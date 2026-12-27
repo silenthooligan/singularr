@@ -25,6 +25,12 @@ pub const TOO_LONG: &str = "Name too long";
 /// The room a destination keeps beyond the file.
 const SPARE: u64 = 1 << 30;
 
+/// Required when selecting a destination for a new title folder. A title
+/// with an existing folder already has its destination.
+pub(crate) fn new_title_bytes(size: u64) -> u64 {
+    size.saturating_add(SPARE)
+}
+
 /// The title as its record names it, for names.
 #[derive(Debug, Clone, Default)]
 pub struct Record {
@@ -238,7 +244,7 @@ pub(super) async fn target(file: &FileRow, ctx: &Context<'_>, original: Option<&
                 if page
                     .facts
                     .available_bytes
-                    .is_some_and(|n| n >= size.saturating_add(SPARE))
+                    .is_some_and(|n| n >= new_title_bytes(size))
                 {
                     chosen = Some(d);
                     break;
@@ -246,7 +252,7 @@ pub(super) async fn target(file: &FileRow, ctx: &Context<'_>, original: Option<&
             }
             let Some(d) = chosen else {
                 return if visible {
-                    let need = i64::try_from(size.saturating_add(SPARE)).unwrap_or(i64::MAX);
+                    let need = i64::try_from(new_title_bytes(size)).unwrap_or(i64::MAX);
                     Naming::Wait(
                         "no_room",
                         format!("{NO_ROOM}, {} needed", crate::core::units::size(need)),

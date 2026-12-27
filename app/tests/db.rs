@@ -93,6 +93,8 @@ mod library_configuration;
 mod library_folders;
 #[path = "db_cases/library_readiness.rs"]
 mod library_readiness;
+#[path = "db_cases/library_routes.rs"]
+mod library_routes;
 #[path = "db_cases/library_types.rs"]
 mod library_types;
 #[path = "db_cases/manager_acts.rs"]

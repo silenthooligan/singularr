@@ -138,7 +138,7 @@ impl Saved {
             .transpose()
     }
 }
-fn address(config: &Config, input: &str) -> AppResult<reqwest::Url> {
+pub(crate) fn address(config: &Config, input: &str) -> AppResult<reqwest::Url> {
     let invalid = || {
         AppError::bad_request(
             "Enter the full HTTP or HTTPS API endpoint. Enter the API key in its own field.",
@@ -167,6 +167,19 @@ fn address(config: &Config, input: &str) -> AppResult<reqwest::Url> {
     }
     Ok(url)
 }
+/// Eligibility of a direct source for a live query of the requested media type.
+pub(crate) fn live_block(preferences: &IndexerPreferences, movie: bool) -> Option<&'static str> {
+    if !preferences.interactive {
+        Some("Live search disabled")
+    } else if movie && !preferences.movies {
+        Some("Movie search disabled")
+    } else if !movie && !preferences.episodes {
+        Some("Episode search disabled")
+    } else {
+        None
+    }
+}
+
 pub async fn list(pool: &PgPool) -> AppResult<Vec<Saved>> {
     Ok(sqlx::query_as("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences FROM native_indexers ORDER BY lower(name),id")
         .fetch_all(pool)
@@ -456,15 +469,7 @@ impl Sources {
         let mut sources = Vec::new();
         let mut errors = Vec::new();
         for r in rows.into_iter().filter(|r| r.enabled) {
-            let reason = if !r.preferences.interactive {
-                Some("Live search disabled")
-            } else if movie && !r.preferences.movies {
-                Some("Movie search disabled")
-            } else if !movie && !r.preferences.episodes {
-                Some("Episode search disabled")
-            } else {
-                None
-            };
+            let reason = live_block(&r.preferences, movie);
             if let Some(reason) = reason {
                 errors.push((format!("feed-{}", r.id), r.name, reason));
                 continue;

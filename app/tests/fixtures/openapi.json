@@ -5897,6 +5897,121 @@
         }
       }
     },
+    "/api/v1/libraries/{id}/routes": {
+      "get": {
+        "tags": [
+          "catalog"
+        ],
+        "summary": "Rehearse one library's Native routes from recorded evidence. Requires library,\nsettings and acquire read access. Processing also needs processing read access.\nNo check starts a download, scans a folder or probes a service.",
+        "description": "**Grant:** `library`, whole or narrowed.",
+        "operationId": "library_routes",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "importId",
+            "in": "query",
+            "description": "Inspect a delivery in this library. Owner only.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "processing",
+            "in": "query",
+            "description": "Include cached observations for optional external processors.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "requiredBytes",
+            "in": "query",
+            "description": "File size. For a new title folder, allow the importer an additional 1 GiB.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouteEvidence"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/library/movies": {
       "get": {
         "tags": [
@@ -22332,6 +22447,48 @@
           }
         }
       },
+      "ClientEvidence": {
+        "type": "object",
+        "required": [
+          "client",
+          "protocol",
+          "adds",
+          "selected",
+          "callerGranted",
+          "serviceGranted"
+        ],
+        "properties": {
+          "adds": {
+            "type": "boolean"
+          },
+          "callerGranted": {
+            "type": "boolean"
+          },
+          "client": {
+            "$ref": "#/components/schemas/ServiceObservation"
+          },
+          "completedRoot": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RootObservation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "selected": {
+            "type": "boolean",
+            "description": "Selection precedes permission checks. Another instance never inherits this send."
+          },
+          "serviceGranted": {
+            "type": "boolean"
+          }
+        }
+      },
       "CodeBody": {
         "type": "object",
         "description": "A code from the authenticator app.",
@@ -24235,6 +24392,47 @@
           }
         }
       },
+      "DestinationEvidence": {
+        "type": "object",
+        "description": "A configured mount cannot establish whether a worker can write.",
+        "required": [
+          "position",
+          "mountMatches",
+          "overlapsDownloads",
+          "competingLibrary"
+        ],
+        "properties": {
+          "competingLibrary": {
+            "type": "boolean"
+          },
+          "mountMatches": {
+            "type": "boolean"
+          },
+          "overlapsDownloads": {
+            "type": "boolean"
+          },
+          "position": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "storageBlock": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspaceMount": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RootObservation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "DiffCounts": {
         "type": "object",
         "description": "How many copies differ from the arr's reading, by kind of difference.",
@@ -26105,6 +26303,48 @@
           "withheld": {
             "type": "boolean",
             "description": "The value is not shown to this caller (it needs the `settings` grant)."
+          }
+        }
+      },
+      "FileEvidence": {
+        "type": "object",
+        "required": [
+          "ordinal",
+          "sourceRead",
+          "workerReceipt"
+        ],
+        "properties": {
+          "ordinal": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "placementAct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "placementVerifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "serverVerifiedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "sourceRead": {
+            "type": "boolean",
+            "description": "The workspace has read the source version, independent of the path mapping."
+          },
+          "workerReceipt": {
+            "type": "boolean"
           }
         }
       },
@@ -29155,6 +29395,98 @@
           },
           "source": {
             "$ref": "#/components/schemas/SourceView"
+          }
+        }
+      },
+      "ImportEvidence": {
+        "type": "object",
+        "required": [
+          "importId",
+          "revision",
+          "libraryRevision",
+          "updatedAt",
+          "client",
+          "protocol",
+          "cachedListing",
+          "observation",
+          "clientReportedContent",
+          "mappedToWorkspace",
+          "files"
+        ],
+        "properties": {
+          "cachedListing": {
+            "type": "boolean",
+            "description": "An older cached row may survive a short or partial listing."
+          },
+          "categoryKept": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "claimedByManager": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "client": {
+            "type": "string"
+          },
+          "clientReportedContent": {
+            "type": "boolean"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileEvidence"
+            }
+          },
+          "importId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "libraryRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mappedToWorkspace": {
+            "type": "boolean",
+            "description": "Lexical path mapping only. It grants no permission and does not check the disk."
+          },
+          "observation": {
+            "$ref": "#/components/schemas/ListingRead"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "recordedWait": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "routeBlock": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A conflict in the saved route or an unverified listing blocks the rehearsal."
+          },
+          "sameDownload": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Recorded identity, category, content and path mapping from the cache."
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },
@@ -32247,6 +32579,43 @@
           }
         }
       },
+      "ListingRead": {
+        "type": "object",
+        "properties": {
+          "block": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastPassAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "listed": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "observedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "ownershipSettled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
       "Listing_ApiKeyInfo": {
         "type": "object",
         "description": "A whole list that is short enough to need no paging: the libraries, the API keys, the\nmetadata providers. It has the same `items` and `total` as a page.",
@@ -34013,6 +34382,67 @@
           "state": {
             "type": "string",
             "description": "`requested`, `approved`, `downloading`, `importing`, `available`, `declined` or `failed`."
+          }
+        }
+      },
+      "NativeRouteEvidence": {
+        "type": "object",
+        "required": [
+          "sources",
+          "clients",
+          "categorySet",
+          "downloadRootConfigured",
+          "workerConfigured",
+          "placementGranted",
+          "destinations"
+        ],
+        "properties": {
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only the owner sees the category. It is mandatory for Usenet."
+          },
+          "categorySet": {
+            "type": "boolean"
+          },
+          "clients": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ClientEvidence"
+            }
+          },
+          "destinations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DestinationEvidence"
+            }
+          },
+          "downloadRootConfigured": {
+            "type": "boolean"
+          },
+          "placementGranted": {
+            "type": "boolean"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceRoute"
+            }
+          },
+          "workerConfigured": {
+            "type": "boolean"
+          },
+          "workspaceDownloads": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RootObservation"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -37039,6 +37469,15 @@
           }
         }
       },
+      "PassState": {
+        "type": "string",
+        "enum": [
+          "unknown",
+          "stale",
+          "unavailable",
+          "observed"
+        ]
+      },
       "PasswordBody": {
         "type": "object",
         "description": "The password, to confirm a change.",
@@ -38769,6 +39208,54 @@
           "type": {
             "type": "string",
             "description": "Always `about:blank`."
+          }
+        }
+      },
+      "ProcessingEvidence": {
+        "type": "object",
+        "required": [
+          "processor"
+        ],
+        "properties": {
+          "nodes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Last reported count. Absence is unknown, zero is a reported lack of nodes."
+          },
+          "nodesAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "outputObservedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Most recent recorded output of this service, unrelated to Plex availability."
+          },
+          "processor": {
+            "$ref": "#/components/schemas/ServiceObservation"
+          },
+          "queueCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "queueReadAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
           }
         }
       },
@@ -41912,6 +42399,45 @@
           }
         }
       },
+      "RootObservation": {
+        "type": "object",
+        "description": "Observed by the named process during the last owner storage check. Folder\nvisibility is not evidence of another process's access or a placement receipt.",
+        "required": [
+          "observer",
+          "observedAt",
+          "stale",
+          "pathReported"
+        ],
+        "properties": {
+          "availableBytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "observer": {
+            "type": "string"
+          },
+          "pathReported": {
+            "type": "boolean"
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "visible": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
       "RootView": {
         "type": "object",
         "description": "A queue root, as the controller file names it.",
@@ -41963,6 +42489,53 @@
               "null"
             ],
             "description": "`rottentomatoes://image.rating.ripe`, `.rotten`."
+          }
+        }
+      },
+      "RouteEvidence": {
+        "type": "object",
+        "required": [
+          "evaluatedAt",
+          "library"
+        ],
+        "properties": {
+          "delivery": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "evaluatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "library": {
+            "$ref": "#/components/schemas/LibraryReadiness"
+          },
+          "native": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NativeRouteEvidence",
+                "description": "A Connected, catalog or ambiguous definition has no Native sender."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "processing": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ProcessingEvidence"
+            },
+            "description": "Optional external services. A missing worker never changes Native placement."
           }
         }
       },
@@ -44113,6 +44686,28 @@
           }
         }
       },
+      "ServiceObservation": {
+        "type": "object",
+        "required": [
+          "service",
+          "state"
+        ],
+        "properties": {
+          "observedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "service": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PassState"
+          }
+        }
+      },
       "ServiceView": {
         "type": "object",
         "description": "A platform service Singularr uses.",
@@ -45110,6 +45705,90 @@
             "minimum": 0
           },
           "status": {
+            "type": "string"
+          }
+        }
+      },
+      "SourceRoute": {
+        "type": "object",
+        "description": "Direct source facts. Budget, collection and live searches are independent.\nA successful collection does not prove the provider will accept a live search.",
+        "required": [
+          "source",
+          "revision",
+          "protocol",
+          "enabled",
+          "acceptsKind",
+          "configuredForSearch",
+          "searchJobLimit",
+          "collection"
+        ],
+        "properties": {
+          "acceptsKind": {
+            "type": "boolean"
+          },
+          "backgroundBudget": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "collection": {
+            "type": "string"
+          },
+          "collectionGap": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "configuredForSearch": {
+            "type": "boolean",
+            "description": "Configuration, media choice, endpoint and remaining account budget only."
+          },
+          "cooldownUntil": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "lastCollection": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "liveBlock": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "liveSearch": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "False when blocked. Without a fresh capability read and a slot the result is unknown."
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "searchJobLimit": {
+            "type": "integer",
+            "description": "Limit across all sources. A rehearsal does not claim a slot.",
+            "minimum": 0
+          },
+          "source": {
             "type": "string"
           }
         }

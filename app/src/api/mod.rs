@@ -38,6 +38,7 @@ pub mod journal;
 mod library_configuration;
 #[cfg(feature = "ssr")]
 mod library_readiness;
+mod library_routes;
 pub mod manager_connection;
 #[cfg(feature = "ssr")]
 pub mod metadata;

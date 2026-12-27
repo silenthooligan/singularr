@@ -892,6 +892,9 @@ impl Handler for DownloadsJob {
         // The listing can wait on several other reads before storage. It cannot
         // establish what remained after a later removal.
         let observed_at = Utc::now();
+        let proofs = &sync.deps.engines.listings;
+        proofs.begin(&id, observed_at);
+        let mut proof = None;
         let outcome = match client.listing().await {
             Ok(listing) => {
                 let latency = started.elapsed();
@@ -943,10 +946,13 @@ impl Handler for DownloadsJob {
                 )
                 .await
                 {
-                    Ok(r) => Ok(PassOk::new(
-                        latency,
-                        downloads_counts(client.protocol(), r.listed, settled),
-                    )),
+                    Ok(r) => {
+                        proof = Some((listed, settled));
+                        Ok(PassOk::new(
+                            latency,
+                            downloads_counts(client.protocol(), r.listed, settled),
+                        ))
+                    }
                     Err(e) => Err(format!("the downloads could not be stored: {e}")),
                 }
             }
@@ -958,7 +964,14 @@ impl Handler for DownloadsJob {
             engine: &id,
             pass: "downloads",
         };
-        sync.end(&run, started, outcome, Last::Nothing).await.1
+        let (committed, result) = sync.end(&run, started, outcome, Last::Nothing).await;
+        if committed
+            && result.is_ok()
+            && let Some((listed, settled)) = proof
+        {
+            proofs.committed(&id, observed_at, listed, settled);
+        }
+        result
     }
 }
 
