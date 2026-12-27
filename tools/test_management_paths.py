@@ -35,6 +35,68 @@ class QuietServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
+def check_rehearsal(page):
+    """No calls to either manager, no saving a hypothetical plan."""
+    result = page.evaluate("""() => {
+      const {sample,forward,reverse}=MQ.monitoringExample;
+      const copy=structuredClone;
+      const movie=sample('movie'), series=sample('show');
+      series.native['example/show/2010/season/1/episode/3']=true;
+      series.native['example/show/201/season/1/episode/2']=true;
+      const a=forward(movie), b=forward(series);
+      const current=copy(b.after);
+      const restored=reverse(b,current);
+      const change=fn=>{
+        const now=copy(b.after);
+        fn(now);
+        return !!reverse(b,now).blocked;
+      };
+      const reject=(fn,initial=movie)=>{
+        const spec=copy(initial);
+        fn(spec);
+        return !!forward(spec).blocked;
+      };
+      return {
+        exactReturn:JSON.stringify(restored.restored)===JSON.stringify(series),
+        sourceUnchanged:JSON.stringify(movie)===JSON.stringify(sample('movie')),
+        bindings:a.bindings,versions:a.versions,choices:b.choices,episodes:b.episodes,
+        watch:a.watch,retained:a.retained,lost:a.lost,history:a.after.history,
+        held:[
+          reject(m=>m.claims.push({...m.claims[0],owner:'other',folder:'/different'})),
+          reject(m=>m.claims.push({...m.claims[0],owner:'other',folder:m.folder+'/nested',category:'new'})),
+          reject(m=>m.claims.push({...m.claims[0],folder:'/examples',category:'new'})),
+          reject(m=>m.claims=[]),reject(m=>m.claims[0].owner='native'),reject(m=>m.folder=''),
+          reject(m=>m.category=''),reject(m=>m.pending=2),reject(m=>m.paused=false),
+          reject(m=>m.complete=false),reject(m=>m.list=null),reject(m=>m.excluded=null),
+          reject(m=>m.history[0].managerId=55),reject(m=>m.titles[1].tmdb=201),
+          reject(m=>m.titles[1].managerId=7),reject(m=>m.titles[1].tmdb=null),
+          reject(m=>m.titles[0].cuts[1].edition='theatrical'),
+          reject(m=>m.titles[0].cuts[1].file=72),reject(m=>m.titles[0].monitored=null),
+          reject(m=>m.native['example/movie/201']=false),
+          reject(m=>m.native['example/show/201/season/1/episode/3']=true,series),
+          reject(m=>m.native['example/show/201/season/2']=false,series),
+          reject(m=>m.titles[0].overrides[2].providerId=null,series),
+          reject(m=>m.titles[0].overrides.push({season:2,episode:3,monitored:true,providerId:9002}),series),
+          change(m=>m.history.push({managerId:8,event:'grab'})),change(m=>m.pending++),
+          change(m=>m.native['example/show/202']=true),change(m=>m.list.push(205)),
+          change(m=>m.excluded.push(202)),change(m=>m.library='other'),
+          change(m=>m.titles[0].overrides[2].providerId++),change(m=>m.claims[0].owner='previous')
+        ]
+      };
+    }""")
+    assert result["exactReturn"] and result["sourceUnchanged"]
+    assert result["bindings"]["previous/sample/movie/7"] == "example/movie/201"
+    assert set(result["versions"].values()) == {"example/movie/201/cut/"+c for c in ["extended","theatrical"]}
+    assert result["choices"] == {"example/show/201": True, "example/show/201/season/0": False,
+        "example/show/201/season/1": False, "example/show/201/season/1/episode/2": True,
+        "example/show/202": False, "example/show/203": True}
+    assert result["episodes"] == {"example/show/201/season/1/episode/2": 9002}
+    assert result["watch"] == result["lost"] == ["example/movie/202", "example/movie/203"]
+    assert result["retained"] == ["example/movie/201"]
+    assert result["history"] == [{"managerId": 7, "event": "import"}]
+    assert all(result["held"]), [i for i, v in enumerate(result["held"]) if not v]
+
+
 def check(browser, base, width, locked):
     page = browser.new_page(viewport={"width": width, "height": 850})
     errors = []
@@ -139,6 +201,27 @@ def check(browser, base, width, locked):
             pane.locator("[data-compare-section]").select_option("theater")
             pane.locator('[data-compare-group="managerOnly"]').click()
             expect(pane.locator('[data-compare-group="managerOnly"]')).to_have_attribute("aria-pressed", "true")
+            report=pane.locator("[data-rehearsal]")
+            report.locator("summary").first.click()
+            expect(report).to_contain_text("1 disagree with Native")
+            expect(report).to_contain_text("Check queued work")
+            report.locator("[data-practice=start]").click()
+            expect(report).to_contain_text("1 of 2 records visible")
+            report.locator("[data-practice=return]").click()
+            expect(report).to_contain_text("Sample restored")
+            report.locator("[data-practice=switch]").click()
+            expect(report).to_contain_text("S01E02 on")
+            report.locator("[data-practice=start]").click()
+            report.locator("[data-practice=change]").click()
+            report.locator("[data-practice=return]").click()
+            expect(report).to_contain_text("Reconcile changes")
+            expect(report).to_contain_text("Native owns the sample folder")
+            assert pane.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+            report.locator("[data-practice=resolve]").click()
+            report.locator("[data-practice=return]").click()
+            expect(report).to_contain_text("Sample restored")
+            report.locator("summary").first.click()
+            check_rehearsal(page)
             pane.locator("[data-loss]").check()
             expect(pane).to_contain_text("At risk of leaving the catalog")
             expect(pane).to_contain_text("Sample <movie>")

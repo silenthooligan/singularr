@@ -200,6 +200,7 @@
         ${section && !r.listingComplete ? html`<p class="pi-loss">Incomplete Plex coverage. Counts are observations only. A missing link cannot prove absence. Refresh the listing and check unidentified items.</p>` : ''}
         ${r.nativeProfile ? html`<p>Destination profile · <a data-compare-rules class="mq-link" href="${MQ.to('rules', null, { tab: 'profiles', profile: r.nativeProfile })}">${r.nativeProfile}</a></p>` : ''}
         ${section?.manager && section.manager !== r.manager ? html`<p class="pi-loss">Section assigned to ${section.manager}. Review ownership.</p>` : ''}
+        ${MQ.monitoringRehearsal.assessment(r,section)}
         ${risks(r)}
         <div class="pi-counts" role="group" aria-label="Title comparison">
           ${Object.entries(groups).map(([key, label]) => html`<button type="button" data-compare-group="${key}"
@@ -217,6 +218,7 @@
           ${r.page < last ? html`<button class="mq-btn mq-btn--sm" type="button" data-compare-page="${r.page + 1}">Next</button>` : ''}</div>`}
         <div class="pi-list">${r.titles.map(t => evidence(r, t, loss, selection.titleId))}</div>
         ${r.scoring ? scoreView(r.scoring, r.nativeProfile) : selection.copyId ? html`<p>No reliable comparison. Check identity, edition and profile binding.</p>` : ''}`);
+      MQ.monitoringRehearsal.exercise($('[data-exercise]',main),r.section?.kind==='show'?'show':'movie');
       const select = $('[data-compare-section]', main);
       select.value = selection.section || '';
       select.onchange = () => load(select.value ? { section: select.value } : {});

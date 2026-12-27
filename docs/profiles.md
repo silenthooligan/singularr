@@ -10,6 +10,39 @@ Expand **Monitoring and files** on a title. A missing explicit choice may inheri
 
 For an identified movie file or single episode with a bound profile, choose **Compare scores**. The manager supplies totals, formats and rejection reasons. Native uses the destination's configured profile when available. Without a selected Native destination, only a simulation under an explicit manager profile binding is shown. A missing or incomplete Plex snapshot cannot prove a title is absent. An accepted listing keeps up to 5,000 unlinked observations per section outside the catalog. To supply candidates, run an interactive search in Connected for that file and scope first. The preview reuses up to 20 recent results for 30 minutes, skips unsafe response text and never searches or sends a grab. A restart clears the sample. Review competing queue claims, active schedules, category and destination ownership before changing anything.
 
+## Rehearse a return to the previous manager
+
+Under **Compare with Native**, select one Plex section and open **Monitoring transfer**. Read the workflow checks for the saved mode. A successful search says nothing about download, import or playback. Missing credentials, unreadable files and delegated steps need separate attention. Counts in this panel describe the current selection on this page. A single matching identifier is only a starting point.
+
+**Rehearse transfer** uses a fictional library. Try movies and series separately. Observe the original monitoring settings, watch list entries, exclusions and history. A manager-only record can disappear with its source even though the file remains on disk. **Rehearse return** recovers the original choices in the exercise. **Simulate a later edit** shows why returning becomes unsafe when someone changes monitoring in Native. Review the changed choice, restore it in the example and check the return again. Resetting or closing the comparison discards the exercise.
+
+There is no live cutover here. To decide whether you could move one library, check these items first.
+
+| Check | Evidence to keep | What still needs a person |
+| --- | --- | --- |
+| Identity | Manager instance, library and title identifiers, media kind, TMDB identity and destination library | Resolve duplicate titles, conflicting provider numbers and unmatched catalog entries. Never match by name alone. |
+| Movies | Each physical file and edition, including same-year versions | Verify every cut and compare profile rules, minimum gain, cutoff and score. Two files with the same edition need individual review. |
+| Series | The full series choice, season overrides, episode numbers and provider episode identities | Obtain episode overrides from the manager. Check Specials and numbering changes. Preserve explicit off choices and monitor upcoming titles even before Plex sees a file. |
+| Lists and exclusions | Separate exports of list membership, subscriptions and do-not-add exclusions | Deduplicate by stable identity. Keep exclusions separate from an unmonitored title. Native list preview does not subscribe to the old lists. |
+| Ownership | Mount identity, destination folders, client identity, download category, current jobs and history | A matching path string cannot prove shared storage. Resolve aliases and nested roots. A folder and each client category must have a single importer. |
+| Return | Prior manager settings, independent backups, Native choices before the move, a time-stamped ledger of newer events | Compare new arrivals, failed releases, later edits, upgrades, exclusions and cancellations. Preserve both histories. Resolve differences before any change in ownership. |
+
+For a real return plan, account for all work in flight, pause new decisions and drain both sides before changing the importer. Re-read the client and Plex. Reconcile each file against the saved identities, including unexpected new files. Confirm the old manager would see the same content and resume only its intended scopes. Keep both sides paused when observations conflict. The rehearsal cannot authorize or perform any of these operations.
+
+### What happens after a title is monitored
+
+| Situation | Native behavior | Check next |
+| --- | --- | --- |
+| A movie releases or an episode airs | Saved choices and dated metadata feed Wanted and the calendar. Explicit overrides take precedence. | Check the exact episode and season, especially after delays or a numbering change. |
+| A feed stops or a provider limits requests | Polling and searches share the configured provider budget. A missed window can leave a gap. | Check the account, wait for recovery and run a targeted search for missed titles. A feed entry alone proves no grab. |
+| Several offers describe the same work | A decision can reject an offer. Native checks existing work before submitting to the external client. | Inspect source, release, selected route, rejection and client evidence before retrying. |
+| A better copy appears | Replacement of held media stays subject to permissions, file protections and owner confirmation. | Review the same cut or exact episode. Verify the replacement and keep the original available for manual recovery. |
+| A client response or Plex listing is late | Missing confirmation stays pending. Recovery rechecks recorded work after a restart. | Reconcile the client identity, import receipt, disk and readable Plex part. Avoid a second submission. |
+| A household member requested the title | Approval and fulfillment use the selected scope. A sibling episode cannot prove delivery. | Verify access and the viewer's own receipt. Prior request history is separate. |
+| A language is missing | [Subtitle inventory](native-subtitles.md) checks track evidence and previews sample matches. | Actual acquisition, alignment and placement are outside the preview. Keep any required subtitle workflow available. |
+
+Download clients and Plex stay external. Processing depends on a separately installed worker when used. None of these checks requires disconnecting a working manager.
+
 ## Add TRaSH Guides to a quality profile
 
 Open **Rules → Guides** and choose **Movies** or **Shows**. Under **Custom formats**, check one or more rows, choose a score set, then select **Add selected**. The **Add to** menu lets you create reusable rules or attach the selection to an existing profile. Review the points and confirm. The selection can span table pages. Repeating the same import leaves matching rules and scores in place.
