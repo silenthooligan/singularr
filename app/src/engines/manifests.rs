@@ -62,6 +62,24 @@ pub const MANIFESTS: Manifests = Manifests(IntegrationType::manifest);
 /// The configuration with the table of this version: the constructors the program and its tests
 /// call. The parsing is `core::config`'s.
 impl Config {
+    /// Which sources would be kept at startup, optionally after dropping one
+    /// manager. Empty and indexer-only configurations preserve the catalog.
+    pub(crate) fn catalog_keep(&self, omit: Option<&str>) -> Option<Vec<String>> {
+        let remaining = self
+            .integrations
+            .iter()
+            .filter(|i| Some(i.id.as_str()) != omit);
+        remaining
+            .clone()
+            .any(|i| {
+                !matches!(
+                    i.kind.manifest().kinds,
+                    [singularr_sdk::manifest::Kind::Indexer]
+                )
+            })
+            .then(|| remaining.map(|i| i.id.clone()).collect())
+    }
+
     pub fn from_env() -> Result<Config, ConfigError> {
         Config::from(&ProcessEnv)
     }

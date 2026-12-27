@@ -7,7 +7,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -72,6 +72,31 @@ def check(browser, base, width, locked):
                                     "types": types, "editable": False,
                                     "groups": [{"id": "manager", "label": "Managers"}, {"id": "worker", "label": "Workers"}, {"id":"playback","label":"Playback"}, {"id":"indexers","label":"Indexers"}]}}
         replies.update(libraries={"libraries":[]}, people={"people":[],"roles":[]}, rules={"profiles":[]})
+        if path == "setup/comparison":
+            assert route.request.method == "GET" and locked
+            q = parse_qs(urlsplit(route.request.url).query)
+            assert q["manager"] == q["library"] == ["movies"]
+            selected = q.get("section") == ["theater"]
+            report = {
+                "manager":"movies","library":"movies","managerCurrent":True,"nativeProfile":"movies-uhd","listingComplete":True,"pruneOnRemoval":True,"page":1,"pageSize":25,
+                "sections":[{"library":"theater","name":"Cinema"}],
+                "section":{"discovery":{"state":"ready"}} if selected else None,
+                "roots":["/movies"],"destinations":[],"mapping":[],"schedules":[],"recovery":[],
+                "queue":[{"title":"Conflict","competing":True}],
+                "counts":[{"group":"managerOnly" if selected else "unverified","count":1}],
+                "titles":[{"title":"Sample <movie>","id":2,"tmdbId":310,"managerIds":[5],"editions":[],
+                    "group":"managerOnly" if selected else "unverified","binding":"movies-hd","profile":"HD","retained":False}],
+                "scopes":[{"titleId":2,"manager":False,"native":True}],
+                "files":[{"titleId":2,"engine":"movies","id":12,"arrScore":15,"arrCustomFormats":["Sound"]}],
+            }
+            if q.get("copyId") == ["12"]:
+                assert q["titleId"] == ["2"] and selected
+                report["scoring"]={"managerScore":15,"managerFormats":[],"heldPoints":[],"searchAgeSeconds":45,
+                    "managerOffers":[{"approved":False,"score":40,"reasons":["Manager cutoff met"],"formats":[]}],
+                    "native":{"profile":"movies-uhd","files":[{"name":"sample.mkv","score":35}],"minimumGain":10,"minimumScore":20,"cutoffScore":70,
+                        "decision":{"action":"take","reason":{"label":"Better quality"}},
+                        "offers":[{"name":"Sample.1080p","score":55,"accepted":True,"reasons":[],"parts":[]}]}}
+            return route.fulfill(json=report)
         if path == "setup/impact" and state["impact_down"]:
             state["impact_down"] = False
             return route.fulfill(status=503, json={})
@@ -110,6 +135,28 @@ def check(browser, base, width, locked):
             expect(pane).to_contain_text("3 also in Plex")
             expect(pane).to_contain_text("2 only here")
             expect(pane).to_contain_text("Possible folder overlap")
+            pane.get_by_role("button", name="Compare with Native").click()
+            pane.locator("[data-compare-section]").select_option("theater")
+            pane.locator('[data-compare-group="managerOnly"]').click()
+            expect(pane.locator('[data-compare-group="managerOnly"]')).to_have_attribute("aria-pressed", "true")
+            pane.locator("[data-loss]").check()
+            expect(pane).to_contain_text("At risk of leaving the catalog")
+            expect(pane).to_contain_text("Sample <movie>")
+            pane.get_by_text("Monitoring and files",exact=True).click()
+            pane.get_by_role("button",name="Compare scores").click()
+            expect(pane).to_contain_text("Manager cutoff met")
+            expect(pane).to_contain_text("Native would take")
+            expect(pane).to_contain_text("+35 points")
+            assert pane.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+            rules = pane.get_by_role("link",name="movies-hd in Rules")
+            expect(rules).to_have_attribute("href",re.compile("profile=movies-hd"))
+            page.route("**/rules.html*", lambda route:route.fulfill(content_type="text/html", body="Rules"))
+            rules.click()
+            page.go_back()
+            expect(pane).to_contain_text("Manager cutoff met")
+            expect(pane.locator("[data-loss]")).to_be_checked()
+            pane.get_by_role("button", name="Back to results").click()
+            expect(pane.locator('[data-compare-group="managerOnly"]')).to_have_attribute("aria-pressed","true")
         else:
             expect(pane).to_contain_text("No configured manager")
         expect(pane.get_by_role("button", name="Switch path")).to_have_count(0)

@@ -1609,6 +1609,27 @@
   .mq-release-current { color: var(--accent); margin-block-end: var(--s1); }
   .mq-release-chips { flex-wrap: wrap; }
   .pi-body { overflow-wrap: anywhere; }
+  .pi-compare:not(:empty) { padding: var(--s3); border: 1px solid var(--line-2); border-radius: var(--r); background: var(--panel); }
+  .pi-compare label { display: flex; align-items: center; gap: var(--s2); }
+  .pi-compare select { inline-size: 21rem; }
+  .pi-compare label:has(select) { display: grid; grid-template-columns: 8rem minmax(0, 1fr); }
+  .pi-tools { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--s2); margin-block: var(--s2); }
+  .pi-compare summary { padding-block: var(--s2); cursor: pointer; font-weight: 600; }
+  .pi-counts { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--s1); margin-block: var(--s3); }
+  .pi-counts button { background: var(--bg); color: var(--text-2); border: 1px solid var(--line-2); border-radius: var(--r); padding: var(--s2); cursor: pointer; }
+  .pi-counts b { display: block; font-size: 1.3rem; font-variant-numeric: tabular-nums; color: var(--text); }
+  .pi-counts button:is(:hover, [aria-pressed="true"]) { color: var(--accent); border-color: currentColor; }
+  .pi-evidence, .pi-score article { padding: var(--s3); margin-block: var(--s2); background: var(--bg); border: 1px solid var(--line); border-radius: var(--r); }
+  .pi-evidence small { display: block; }
+  .pi-facts { margin: var(--s2) 0; font-size: var(--fs-sm); }
+  .pi-facts > div { display: grid; grid-template-columns: 10rem minmax(0, 1fr); gap: var(--s2); padding-block: var(--s1); }
+  .pi-facts dt { color: var(--text-2); }
+  .pi-facts dd { margin: 0; }
+  .pi-compare table { inline-size: 100%; text-align: start; margin-block: var(--s2); }
+  .pi-compare th { text-align: start; }
+  .pi-file { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s2); align-items: center; border-block-start: 1px solid var(--line); padding-block: var(--s2); }
+  .pi-loss { color: var(--warn); }
+  .pi-score b { color: var(--accent); }
   .pi-body p { margin: var(--s1) 0 var(--s2); }
   .pi-body h3 { margin: var(--s4) 0 var(--s2); }
   .pi-body small { color: var(--text-2); }

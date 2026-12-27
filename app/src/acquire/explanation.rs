@@ -150,7 +150,7 @@ struct DecisionFile {
 /// Offer numbers always refer to the original order, including in a preview.
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-struct DecisionAssessment {
+pub(crate) struct DecisionAssessment {
     policy_hash: String,
     profile: String,
     minimum_score: i32,
@@ -163,7 +163,11 @@ struct DecisionAssessment {
     decision: DecisionView,
 }
 
-fn assessment(judge: &Judge<'_>, results: &Results, decision: DecisionView) -> DecisionAssessment {
+pub(crate) fn assessment(
+    judge: &Judge<'_>,
+    results: &Results,
+    decision: DecisionView,
+) -> DecisionAssessment {
     let lane = judge.lane;
     let (holding, files) = match judge.holding {
         Holding::Nothing => ("none", vec![]),
@@ -274,54 +278,8 @@ impl Snapshot {
 
 // Even a typed title or flag can be an upstream URL. Reject the whole input,
 // since editing text could change a rule match. Check object keys as well as values.
-fn safe(value: &serde_json::Value) -> bool {
-    fn text(s: &str) -> bool {
-        let lower = s.to_ascii_lowercase();
-        let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-        !s.contains('\0')
-            && !s.contains(":/")
-            && !s.contains(":\\")
-            && !s.contains("\\\\")
-            && !s
-                .split(|c: char| c.is_whitespace() || "([{'\"=".contains(c))
-                .any(|word| word.starts_with('/') && word.len() > 1)
-            && !s.split_once('?').is_some_and(|(_, q)| q.contains('='))
-            && ![
-                "://",
-                "magnet:",
-                "%2f",
-                "%3a",
-                "bearer ",
-                "token=",
-                "token:",
-                "passwd",
-                "x-api-key",
-                "key=",
-                "signed=",
-                "sig=",
-                "basic ",
-                "oauth ",
-                "cookie=",
-                "session=",
-                "sessionid=",
-                "auth=",
-                "jwt=",
-                "apikey",
-                "api_key",
-                "api-key",
-                "password",
-                "passkey",
-                "authorization",
-                "secret=",
-                "signature=",
-                "cookie:",
-                "x-amz-",
-                "access_token",
-                "private key",
-            ]
-            .iter()
-            .any(|part| lower.contains(part) || compact.contains(part))
-    }
+pub(crate) fn safe(value: &serde_json::Value) -> bool {
+    use crate::core::safe_label as text;
     match value {
         serde_json::Value::String(s) => text(s),
         serde_json::Value::Array(a) => a.iter().all(safe),

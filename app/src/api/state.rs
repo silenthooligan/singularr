@@ -353,15 +353,9 @@ pub async fn prune_unconfigured(
     journal: &Journal,
     config: &Config,
 ) -> Result<PruneReport, sqlx::Error> {
-    if config.integrations.iter().all(|i| {
-        matches!(
-            i.kind.manifest().kinds,
-            [singularr_sdk::manifest::Kind::Indexer]
-        )
-    }) {
+    let Some(keep) = config.catalog_keep(None) else {
         return prune_worker_access(pool, journal, config).await;
-    }
-    let keep = config.integration_ids();
+    };
     let mut tx = journal.begin(pool).await?;
     let mut report = PruneReport {
         catalog: catalog_store::prune_engines(tx.conn(), &keep).await?,

@@ -2,6 +2,14 @@
 
 This document describes how a person states what they want from a file in Singularr. It replaces the long tables of scored rules on the Rules page. The scoring engine is unchanged (`singularr-core`). Traits score a release. Each verdict lists the reasons for its score. The change is in what a person edits and how Singularr stores it.
 
+## Compare a Connected library with Native
+
+On desktop, the owner can open **Review management impact** in setup or in the management paths view of Integrations. Pick a manager library, choose **Compare with Native**, then choose the Plex section. The overview counts all server sections. The comparison checks only the selected one. A stale read cannot prove absence. Select a count to inspect its titles. **Simulate manager removal** checks whether another catalog source would retain the title. This preview leaves files, jobs, settings and permissions unchanged.
+
+Expand **Monitoring and files** on a title. A missing explicit choice may inherit a broader one. Verify manager exclusions and exceptions separately. A profile link requires one explicit binding to this manager. Review it in **Rules**, then use Back to return. Matching names alone do not establish equivalent rules.
+
+For an identified movie file or single episode with a bound profile, choose **Compare scores**. The manager supplies totals, formats and rejection reasons. Native uses the destination's configured profile when available. Without a selected Native destination, only a simulation under an explicit manager profile binding is shown. A missing or incomplete Plex snapshot cannot prove a title is absent. An accepted listing keeps up to 5,000 unlinked observations per section outside the catalog. To supply candidates, run an interactive search in Connected for that file and scope first. The preview reuses up to 20 recent results for 30 minutes, skips unsafe response text and never searches or sends a grab. A restart clears the sample. Review competing queue claims, active schedules, category and destination ownership before changing anything.
+
 ## Add TRaSH Guides to a quality profile
 
 Open **Rules → Guides** and choose **Movies** or **Shows**. Under **Custom formats**, check one or more rows, choose a score set, then select **Add selected**. The **Add to** menu lets you create reusable rules or attach the selection to an existing profile. Review the points and confirm. The selection can span table pages. Repeating the same import leaves matching rules and scores in place.

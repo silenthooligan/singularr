@@ -1,7 +1,8 @@
 //! Read-only evidence for an owner's management decision. Never contact a manager,
-//! schedule work or return title names, queue identifiers or credentials.
-use super::state::AppState;
+//! schedule work or return queue identifiers or credentials.
+use super::{routes::ApiQuery, state::AppState};
 use crate::core::{auth::Caller, error::AppResult, schema::ProblemDoc};
+use crate::workflows::comparison::{self, ComparisonQuery, LibraryComparison};
 use axum::{Extension, Json, Router, extract::State, routing::get};
 use serde::Serialize;
 use utoipa::{OpenApi, ToSchema};
@@ -128,13 +129,59 @@ async fn impact(
     }))
 }
 
+/// Compare a single manager library with an optional server section. Owner session only.
+#[utoipa::path(get,path="/api/v1/setup/comparison",tag="settings",params(ComparisonQuery),responses(
+    (status=200,body=LibraryComparison),(status=400,body=ProblemDoc),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn compare(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiQuery(query): ApiQuery<ComparisonQuery>,
+) -> AppResult<impl axum::response::IntoResponse> {
+    let report = comparison::compare(&state, &caller, query).await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(display_report(serde_json::json!(report))),
+    ))
+}
+
+// Upstream text can include an address or signed link even in a format name
+// or queue status. Keep paths only in the two intentional owner folder fields.
+fn display_report(mut value: serde_json::Value) -> serde_json::Value {
+    use serde_json::{Value, json};
+    fn clean(value: &mut Value, folder: bool) {
+        match value {
+            Value::Object(map) => map.values_mut().for_each(|v| clean(v, false)),
+            Value::Array(items) => items.iter_mut().for_each(|v| clean(v, folder)),
+            Value::String(label) => {
+                let ok = if folder && !label.contains("://") {
+                    crate::acquire::explanation::safe(&json!(label.replace(['/', '\\'], " ")))
+                } else {
+                    crate::acquire::explanation::safe(&json!(label))
+                };
+                if !ok {
+                    *label = "Hidden".into();
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(map) = value.as_object_mut() {
+        for (name, item) in map {
+            clean(item, matches!(name.as_str(), "roots" | "destinations"));
+        }
+    }
+    value
+}
+
 pub fn router() -> Router<AppState> {
-    Router::new().route("/setup/impact", get(impact))
+    Router::new()
+        .route("/setup/impact", get(impact))
+        .route("/setup/comparison", get(compare))
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(impact),
+    paths(impact, compare),
     components(schemas(PathImpact, IdentityCounts, PendingWork, LocalSchedule, ManagerClaims))
 )]
 struct ImpactApi;

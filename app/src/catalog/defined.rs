@@ -237,10 +237,17 @@ pub(crate) async fn inventory(pool: &PgPool) -> Result<Inventory, sqlx::Error> {
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
+    let data = inventory_in(&mut tx).await?;
+    tx.commit().await?;
+    Ok(data)
+}
+
+/// Use the caller's snapshot for a comparison that also reads title and queue evidence.
+pub(crate) async fn inventory_in(conn: &mut PgConnection) -> Result<Inventory, sqlx::Error> {
     let definitions = sqlx::query_as(
         "SELECT id, revision, archived, definition FROM defined_libraries ORDER BY id",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     // The server writes all listed sections with the same transaction timestamp.
     // An older section can remain while copies still refer to it. Include incomplete
@@ -260,14 +267,13 @@ pub(crate) async fn inventory(pool: &PgPool) -> Result<Inventory, sqlx::Error> {
         LEFT JOIN owner_library_configurations c ON (c.source,c.machine,c.section,c.kind)
           =(l.integration,l.machine_id,l.section_key,l.kind)
         WHERE l.kind IN ('movie','show','music','homevideo') ORDER BY l.id"
-    ).fetch_all(&mut *tx).await?;
+    ).fetch_all(&mut *conn).await?;
     let observations = sqlx::query_as(
         "SELECT integration, ok, last_run_at, last_ok_at FROM integration_health WHERE pass = 'server'",
     )
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
-    let held = crate::core::hold::held(&mut *tx).await?.is_some();
-    tx.commit().await?;
+    let held = crate::core::hold::held(&mut *conn).await?.is_some();
     Ok(Inventory {
         definitions,
         sections,

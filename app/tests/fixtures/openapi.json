@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.3.8-dev.1"
+    "version": "0.3.9-dev.1"
   },
   "paths": {
     "/api/v1/account": {
@@ -15677,6 +15677,135 @@
         }
       }
     },
+    "/api/v1/setup/comparison": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Compare a single manager library with an optional server section. Owner session only.",
+        "description": "**Grant:** the owner's alone. The owner controls installation setup.",
+        "operationId": "compare",
+        "parameters": [
+          {
+            "name": "manager",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "library",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "section",
+            "in": "query",
+            "description": "A media server library id, selected separately from the manager library.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "titleId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "copyId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "season",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "episode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryComparison"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/setup/impact": {
       "get": {
         "tags": [
@@ -22919,6 +23048,287 @@
           }
         }
       },
+      "ComparisonCount": {
+        "type": "object",
+        "required": [
+          "group",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "group": {
+            "type": "string"
+          }
+        }
+      },
+      "ComparisonFile": {
+        "type": "object",
+        "required": [
+          "id",
+          "titleId",
+          "engine",
+          "episodeNumbers",
+          "editionLabel",
+          "editionMarked",
+          "arrCustomFormats",
+          "updatedAt"
+        ],
+        "properties": {
+          "arrCustomFormats": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "arrScore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "editionLabel": {
+            "type": "string"
+          },
+          "editionMarked": {
+            "type": "boolean"
+          },
+          "engine": {
+            "type": "string"
+          },
+          "episodeNumbers": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "seasonNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "titleId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ComparisonSchedule": {
+        "type": "object",
+        "required": [
+          "key",
+          "enabled",
+          "pending"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          },
+          "nextRunAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "pending": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ComparisonScope": {
+        "type": "object",
+        "required": [
+          "titleId"
+        ],
+        "properties": {
+          "episode": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "manager": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "native": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "setAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "titleId": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ComparisonSection": {
+        "type": "object",
+        "required": [
+          "library",
+          "name",
+          "observedAt"
+        ],
+        "properties": {
+          "definition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "library": {
+            "type": "string"
+          },
+          "manager": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "ComparisonTitle": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "group",
+          "managerIds",
+          "editions",
+          "retained"
+        ],
+        "properties": {
+          "binding": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "editions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "group": {
+            "type": "string"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A negative number is a temporary row in this listing only, never a catalog id."
+          },
+          "imdbId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "managerAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "managerIds": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          "originalLanguage": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retained": {
+            "type": "boolean"
+          },
+          "serverAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "tvdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
       "Concurrent": {
         "type": "object",
         "required": [
@@ -29238,6 +29648,30 @@
           }
         }
       },
+      "HeldPoint": {
+        "type": "object",
+        "required": [
+          "rule",
+          "label",
+          "points",
+          "why"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "points": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        }
+      },
       "HeldScore": {
         "type": "object",
         "required": [
@@ -31613,6 +32047,181 @@
           }
         }
       },
+      "LibraryComparison": {
+        "type": "object",
+        "required": [
+          "observedAt",
+          "managerCurrent",
+          "listingComplete",
+          "pruneOnRemoval",
+          "manager",
+          "library",
+          "policyHash",
+          "sections",
+          "roots",
+          "destinations",
+          "counts",
+          "page",
+          "pageSize",
+          "titles",
+          "files",
+          "filesTruncated",
+          "scopes",
+          "scopesTruncated",
+          "queue",
+          "queueTruncated",
+          "schedules",
+          "mapping",
+          "recovery"
+        ],
+        "properties": {
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "counts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComparisonCount"
+            }
+          },
+          "destinations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComparisonFile"
+            }
+          },
+          "filesTruncated": {
+            "type": "boolean"
+          },
+          "library": {
+            "type": "string"
+          },
+          "listingComplete": {
+            "type": "boolean"
+          },
+          "manager": {
+            "type": "string"
+          },
+          "managerCurrent": {
+            "type": "boolean"
+          },
+          "mapping": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MappingReview"
+            }
+          },
+          "nativeProfile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "pageSize": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "policyHash": {
+            "type": "string"
+          },
+          "pruneOnRemoval": {
+            "type": "boolean"
+          },
+          "queue": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueRisk"
+            }
+          },
+          "queueTruncated": {
+            "type": "boolean"
+          },
+          "recovery": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "schedules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComparisonSchedule"
+            }
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComparisonScope"
+            }
+          },
+          "scopesTruncated": {
+            "type": "boolean"
+          },
+          "scoring": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ScoreComparison"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "section": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryReadiness"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComparisonSection"
+            }
+          },
+          "titles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComparisonTitle"
+            }
+          },
+          "titlesAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
       "LibraryCreationOptions": {
         "type": "object",
         "required": [
@@ -33502,6 +34111,60 @@
           }
         }
       },
+      "ManagerFormat": {
+        "type": "object",
+        "required": [
+          "name",
+          "bindings"
+        ],
+        "properties": {
+          "bindings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "ManagerOffer": {
+        "type": "object",
+        "required": [
+          "approved",
+          "temporary",
+          "reasons",
+          "formats"
+        ],
+        "properties": {
+          "approved": {
+            "type": "boolean"
+          },
+          "formats": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManagerFormat"
+            }
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "score": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "temporary": {
+            "type": "boolean"
+          }
+        }
+      },
       "ManagerRead": {
         "type": "object",
         "description": "A catalog read belongs to one instance. Queue, history and connection\nchecks never advance its timestamp. Counts can survive a failed refresh.",
@@ -33676,6 +34339,25 @@
           "ambiguousClient",
           "uncomparablePath"
         ]
+      },
+      "MappingReview": {
+        "type": "object",
+        "required": [
+          "subject",
+          "state",
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        }
       },
       "MatchView": {
         "type": "object",
@@ -40513,6 +41195,54 @@
           "stillListed"
         ]
       },
+      "QueueRisk": {
+        "type": "object",
+        "required": [
+          "observedAt",
+          "competing",
+          "unresolved",
+          "native"
+        ],
+        "properties": {
+          "category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "competing": {
+            "type": "boolean"
+          },
+          "native": {
+            "type": "boolean"
+          },
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unresolved": {
+            "type": "boolean"
+          }
+        }
+      },
       "QueueRow": {
         "type": "object",
         "description": "One download the server tracks.",
@@ -44086,6 +44816,58 @@
               "null"
             ],
             "format": "int64"
+          }
+        }
+      },
+      "ScoreComparison": {
+        "type": "object",
+        "required": [
+          "copyId",
+          "managerFormats",
+          "heldPoints",
+          "managerOffers",
+          "native"
+        ],
+        "properties": {
+          "copyId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "heldPoints": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HeldPoint"
+            }
+          },
+          "managerFormats": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManagerFormat"
+            }
+          },
+          "managerOffers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManagerOffer"
+            }
+          },
+          "managerScore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "native": {
+            "$ref": "#/components/schemas/DecisionAssessment"
+          },
+          "searchAgeSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
           }
         }
       },

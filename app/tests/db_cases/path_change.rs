@@ -1180,7 +1180,7 @@ async fn an_empty_listing_after_a_new_plex_credential_keeps_the_titles_plex_hold
     t.drop_db().await;
 }
 
-async fn job_and_permission_snapshot(p: &PgPool) -> serde_json::Value {
+pub(super) async fn job_and_permission_snapshot(p: &PgPool) -> serde_json::Value {
     sqlx::query_scalar("SELECT jsonb_build_object(
         'permissions',(SELECT jsonb_agg(jsonb_build_array(id, grants, revoked_at) ORDER BY id) FROM api_keys),
         'schedules',(SELECT jsonb_agg(jsonb_build_array(key, integration, enabled) ORDER BY key) FROM job_schedules),
@@ -1254,5 +1254,27 @@ async fn preview_uses_exact_title_identity_and_leaves_the_installation_alone() {
     assert_eq!(active["work"][0]["activeDownloads"], 1);
     assert_eq!(active["work"][0]["imports"], 0);
     assert_eq!(active["work"][0]["unsettledGrabs"], 0);
+    sqlx::query("UPDATE download_claims SET seen_at='2022-01-01 00:00:00+00' WHERE source='queue'")
+        .execute(p)
+        .await
+        .unwrap();
+    let connected = state_on(
+        p,
+        Journal::new(),
+        &[
+            PLEX_VARS[0],
+            PLEX_VARS[1],
+            ("RADARR_URL", RADARR),
+            ("RADARR_API_KEY", "fixture"),
+        ],
+        Recorded::new(),
+    );
+    let report = get_ok(
+        &routes::router(connected),
+        "/api/v1/setup/comparison?manager=radarr&library=radarr",
+    )
+    .await;
+    assert_eq!(report["queue"][0]["competing"], true, "{report}");
+    assert_eq!(report["queue"][0]["observedAt"], "2022-01-01T00:00:00Z");
     t.drop_db().await;
 }

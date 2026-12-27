@@ -95,7 +95,7 @@ pub fn released(dates: &Dates, now: DateTime<Utc>) -> bool {
 
 /// A held file as a decision reads it: its name, its edition, the release as held, and what is
 /// known of it beyond its name, read with the title's tags.
-fn held_file(row: store::CopyRow, editions: &EditionList, tags: &[String]) -> HeldFile {
+pub(crate) fn held_file(row: store::CopyRow, editions: &EditionList, tags: &[String]) -> HeldFile {
     let parsed = row.held();
     HeldFile {
         name: row

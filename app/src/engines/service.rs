@@ -96,7 +96,14 @@ pub const FOUND_KEPT: Duration = Duration::from_secs(30 * 60);
 #[derive(Debug, Default)]
 pub struct Searches {
     held: Mutex<HashSet<String>>,
-    found: Mutex<HashMap<String, (Instant, Vec<FoundRelease>)>>,
+    found: Mutex<HashMap<String, LastSearch>>,
+}
+
+#[derive(Debug)]
+struct LastSearch {
+    at: Instant,
+    scope: (Option<i32>, Option<i32>),
+    releases: Vec<FoundRelease>,
 }
 
 /// The titles of one search, held until it is dropped.
@@ -132,20 +139,53 @@ impl Searches {
     /// Keep what a search of a title found, in place of what the one before found. Searches
     /// older than [`FOUND_KEPT`] are let go.
     pub fn keep(&self, key: &str, found: Vec<FoundRelease>) {
+        self.keep_scope(key, (None, None), found);
+    }
+
+    pub(crate) fn keep_scope(
+        &self,
+        key: &str,
+        scope: (Option<i32>, Option<i32>),
+        releases: Vec<FoundRelease>,
+    ) {
         let mut kept = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.retain(|_, (at, _)| at.elapsed() < FOUND_KEPT);
-        kept.insert(key.to_string(), (Instant::now(), found));
+        kept.retain(|_, last| last.at.elapsed() < FOUND_KEPT);
+        kept.insert(
+            key.to_string(),
+            LastSearch {
+                at: Instant::now(),
+                scope,
+                releases,
+            },
+        );
+    }
+
+    /// Read the bounded comparison sample without extending the grab window.
+    pub(crate) fn sample(
+        &self,
+        key: &str,
+        scope: (Option<i32>, Option<i32>),
+    ) -> Option<(u64, Vec<FoundRelease>)> {
+        let kept = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = kept.get(key)?;
+        let age = last.at.elapsed();
+        (last.scope == scope && age < FOUND_KEPT).then(|| {
+            (
+                age.as_secs(),
+                last.releases.iter().take(20).cloned().collect(),
+            )
+        })
     }
 
     /// The release the last search of a title found under this guid and indexer, while it is
     /// kept.
     pub fn found(&self, key: &str, guid: &str, indexer_id: i64) -> Option<FoundRelease> {
         let kept = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-        let (at, found) = kept.get(key)?;
-        if at.elapsed() >= FOUND_KEPT {
+        let last = kept.get(key)?;
+        if last.at.elapsed() >= FOUND_KEPT {
             return None;
         }
-        found
+        last.releases
             .iter()
             .find(|r| r.guid == guid && r.indexer_id == indexer_id)
             .cloned()

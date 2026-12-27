@@ -3,6 +3,7 @@
 //! approvals, failures and file receipts remain in their existing durable stores.
 
 pub mod automatic;
+pub(crate) mod comparison;
 pub mod fulfillment;
 pub(crate) mod grab;
 pub mod recovery;

@@ -84,14 +84,17 @@ pub struct Target {
     pub original_language: Option<String>,
 }
 
+pub(crate) fn releases_key(title: i64, manager: &str, remote: i64, copy: i64) -> String {
+    format!("{title}:{manager}:{remote}:{copy}")
+}
+
 impl Target {
     fn releases_key(&self) -> String {
-        format!(
-            "{}:{}:{}:{}",
+        releases_key(
             self.title_id,
-            self.manager,
+            &self.manager,
             self.engine_title_id,
-            self.selected_copy.as_ref().map_or(0, |c| c.id)
+            self.selected_copy.as_ref().map_or(0, |c| c.id),
         )
     }
 
@@ -494,7 +497,9 @@ impl<'a> Asker<'a> {
             episode,
         };
         let releases = judge.all(&found);
-        self.engines.searches.keep(&t.releases_key(), found);
+        self.engines
+            .searches
+            .keep_scope(&t.releases_key(), (season, episode), found);
         Ok(ReleaseList {
             title: t.card.clone(),
             manager: self.manager_view(&t.manager),
