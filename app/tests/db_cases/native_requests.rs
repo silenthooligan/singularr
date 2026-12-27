@@ -787,6 +787,8 @@ async fn check_replacement(name: &str, held: RetryCut) {
     let first = bodies(pool, "search_decided").await;
     assert_eq!(first.len(), 1);
     assert_eq!(first[0]["request"], id);
+    let replay = super::native_decision::history(pool, &first[0]["explanation"], "request").await;
+    assert_eq!(replay["decision"]["action"], first[0]["action"]);
     let grab = first[0]["act"].as_i64().unwrap();
     auto::confirm(&fx, grab, HASH_1).await;
     fx.recorded.answer(

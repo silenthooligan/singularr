@@ -86,7 +86,7 @@ pub struct Results {
 }
 
 /// Why an offer is or is not taken, in a few words.
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ReasonView {
     /// `identity` (the title, the episode, the cut), `profile`, `source` or `current` (the
@@ -99,7 +99,7 @@ pub struct ReasonView {
 }
 
 /// One part of an offer's score.
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PartView {
     /// The rule of the quality profile: `Picture: Dolby Vision`.
@@ -199,7 +199,7 @@ impl Verdict {
 }
 
 /// The automatic choice among the offers.
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionView {
     /// `take` or `hold`.
@@ -255,7 +255,7 @@ pub fn reason_view(r: &decision::Reason) -> ReasonView {
     }
 }
 
-fn offer_view(f: &Found) -> Offer {
+pub(super) fn offer_view(f: &Found) -> Offer {
     let c = &f.candidate;
     let edition = &c.identity.edition;
     Offer {
@@ -388,10 +388,19 @@ pub fn decide(
             // client before (`acquire::failed`): the hold names that release and where it failed.
             let failed = (reason.code == "none_accepted")
                 .then(|| {
-                    places.iter().copied().find(|i| {
-                        let reasons = &results.offers[*i].candidate.reasons;
-                        reasons.len() == 1 && reasons[0].code == super::failed::CODE
-                    })
+                    places
+                        .iter()
+                        .copied()
+                        .filter(|i| {
+                            let reasons = &results.offers[*i].candidate.reasons;
+                            reasons.len() == 1 && reasons[0].code == super::failed::CODE
+                        })
+                        .min_by(|a, b| {
+                            decision::prefer(
+                                &results.offers[*a].candidate,
+                                &results.offers[*b].candidate,
+                            )
+                        })
                 })
                 .flatten();
             match failed {

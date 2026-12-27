@@ -1822,6 +1822,17 @@ async fn a_failure_searches_its_scope_again_three_times_a_day_at_most() {
         .filter(|(_, body)| body["failure"].is_i64())
         .collect();
     assert_eq!(by_failure.len(), 3, "{decided:?}");
+    for (_, body) in &by_failure {
+        let replay = super::native_decision::history(pool, &body["explanation"], "retry").await;
+        assert_eq!(replay["decision"]["action"], body["action"]);
+        assert!(
+            replay["offers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["reasons"][0]["code"] == "failed_download")
+        );
+    }
     assert!(
         by_failure
             .iter()

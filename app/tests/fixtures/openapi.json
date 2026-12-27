@@ -484,6 +484,75 @@
         }
       }
     },
+    "/api/v1/acquire/decisions/{id}/replay": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Replay a Native choice with frozen offers and files. Owner only. Never searches or sends.",
+        "description": "**Grant:** only the owner may replay a Native decision.",
+        "operationId": "replay_decision",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Decision reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompareDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Replay"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/activity/deliveries": {
       "get": {
         "tags": [
@@ -21117,12 +21186,16 @@
         "description": "What the decision made of one search's offers.",
         "required": [
           "action",
-          "reason"
+          "reason",
+          "explanation"
         ],
         "properties": {
           "action": {
             "type": "string",
             "description": "`take` or `hold`."
+          },
+          "explanation": {
+            "$ref": "#/components/schemas/Explanation"
           },
           "reason": {
             "$ref": "#/components/schemas/AutoReason"
@@ -22743,6 +22816,19 @@
           }
         }
       },
+      "CompareDecision": {
+        "type": "object",
+        "properties": {
+          "proposedPolicy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional policy TOML. The active policy and historical decision stay unchanged."
+          }
+        },
+        "additionalProperties": false
+      },
       "CompareResponse": {
         "type": "object",
         "required": [
@@ -23897,6 +23983,221 @@
               "type": "string"
             },
             "description": "Plain sentences, most important first."
+          }
+        }
+      },
+      "DecisionAssessment": {
+        "type": "object",
+        "description": "Offer numbers always refer to the original order, including in a preview.",
+        "required": [
+          "policyHash",
+          "profile",
+          "minimumScore",
+          "minimumGain",
+          "cutoffScore",
+          "holding",
+          "files",
+          "offers",
+          "decision"
+        ],
+        "properties": {
+          "cutoffQuality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cutoffScore": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "decision": {
+            "$ref": "#/components/schemas/DecisionView"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DecisionFile"
+            }
+          },
+          "holding": {
+            "type": "string"
+          },
+          "minimumGain": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "minimumScore": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "offers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DecisionOffer"
+            }
+          },
+          "policyHash": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          }
+        }
+      },
+      "DecisionFile": {
+        "type": "object",
+        "required": [
+          "name",
+          "edition",
+          "score"
+        ],
+        "properties": {
+          "edition": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "quality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "score": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "DecisionOffer": {
+        "type": "object",
+        "required": [
+          "name",
+          "source",
+          "automatic",
+          "priority",
+          "minimumSeeders",
+          "identity",
+          "parts",
+          "reasons",
+          "accepted"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "automatic": {
+            "type": "boolean"
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "floor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "minimumSeeders": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "outcome": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReasonView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PartView"
+            }
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "quality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rank": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReasonView"
+            }
+          },
+          "score": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "seeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "DecisionSource": {
+        "type": "object",
+        "description": "Search coverage uses local outcome labels and counts. No transport ids or error bodies.",
+        "required": [
+          "name",
+          "status",
+          "returned",
+          "omitted"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "omitted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "returned": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string"
           }
         }
       },
@@ -25940,6 +26241,36 @@
           },
           "label": {
             "type": "string"
+          }
+        }
+      },
+      "Explanation": {
+        "type": "object",
+        "description": "A small reference for the interactive list, background run and journal.",
+        "required": [
+          "version",
+          "trigger"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger": {
+            "type": "string"
+          },
+          "unavailable": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         }
       },
@@ -34456,6 +34787,7 @@
           "policyHash",
           "current",
           "decision",
+          "explanation",
           "results",
           "grab"
         ],
@@ -34489,6 +34821,9 @@
               "null"
             ],
             "format": "int32"
+          },
+          "explanation": {
+            "$ref": "#/components/schemas/Explanation"
           },
           "grab": {
             "$ref": "#/components/schemas/GrabOptions",
@@ -41538,6 +41873,141 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "Replay": {
+        "type": "object",
+        "required": [
+          "version",
+          "sources"
+        ],
+        "properties": {
+          "checkedPolicyHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkedProfile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episode": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "excludedByClient": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "historical": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DecisionAssessment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "holdingChanged": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "library": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preview": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DecisionAssessment"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "previewUnavailable": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DecisionSource"
+            }
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unavailable": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         }
       },

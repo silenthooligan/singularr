@@ -1,10 +1,11 @@
 //! Interactive Native search. The application operation is shared with scheduled work.
 use super::{
     config::conflict_of,
-    routes::{ApiPath, ApiQuery},
+    routes::{ApiJson, ApiPath, ApiQuery},
     state::AppState,
 };
 use crate::acquire::eligibility::Block;
+use crate::acquire::explanation::{Replay, replay};
 use crate::core::error::{AppError, AppResult};
 use crate::core::schema::ProblemDoc;
 pub(super) use crate::workflows::search::title_tags;
@@ -16,7 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
-use utoipa::IntoParams;
+use utoipa::{IntoParams, ToSchema};
 
 /// Keep the same HTTP contract for interactive search, automatic search and grab.
 pub(super) fn ineligible(block: Block) -> AppResult<Response> {
@@ -83,4 +84,27 @@ pub(super) async fn releases(
             &format!("{}.", super::processing::SYNC_OFF),
         )),
     }
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct CompareDecision {
+    /// Optional policy TOML. The active policy and historical decision stay unchanged.
+    proposed_policy: Option<String>,
+}
+
+/// Replay a Native choice with frozen offers and files. Owner only. Never searches or sends.
+#[utoipa::path(post,path="/api/v1/acquire/decisions/{id}/replay",tag="acquire",
+params(("id"=String,Path,description="Decision reference")),request_body=CompareDecision,
+responses((status=200,body=Replay),(status=400,body=ProblemDoc),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+pub(super) async fn replay_decision(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(q): ApiJson<CompareDecision>,
+) -> AppResult<Response> {
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(replay(&s.pool, &id, q.proposed_policy.as_deref()).await?),
+    )
+        .into_response())
 }

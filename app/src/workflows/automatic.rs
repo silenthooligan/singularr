@@ -6,6 +6,7 @@ use super::grab::{
 use super::search::{Found, Search, discover, target};
 use super::{Runtime, SEND_WAIT};
 use crate::acquire::eligibility::{self, Block};
+use crate::acquire::explanation;
 use crate::acquire::failed::{self, Retry, RetryCheck};
 use crate::acquire::grabs::{self, GRAB, scope_of};
 use crate::acquire::native::{self, Asked, DecisionView, Results};
@@ -103,11 +104,13 @@ pub(super) struct AutoDecision {
     /// `take` or `hold`.
     action: String,
     reason: AutoReason,
+    explanation: explanation::Explanation,
 }
 
 impl AutoDecision {
-    fn of(d: &DecisionView) -> AutoDecision {
+    fn of(d: &DecisionView, explanation: explanation::Explanation) -> AutoDecision {
         AutoDecision {
+            explanation,
             action: d.action.clone(),
             reason: AutoReason {
                 kind: d.reason.kind.clone(),
@@ -849,6 +852,13 @@ async fn one(
     episode: Option<(i32, i32)>,
     wait: Duration,
 ) -> AppResult<AutoSearch> {
+    let trigger = if ask.retry.is_some() {
+        "retry"
+    } else if ask.request.is_some() {
+        "request"
+    } else {
+        "automatic"
+    };
     let mut out = AutoSearch::of(episode);
     // An episode not aired yet, by the rule a season's follow: nothing is searched.
     if let Some(at) = episode
@@ -878,13 +888,16 @@ async fn one(
         // The profile left the policy since the press: the decision holds on it.
         let (wanted, title_id) =
             target(s, ask.kind, ask.tmdb, episode, ask.edition.clone()).await?;
-        let decision = AutoDecision::of(&native::decide(
-            &Results::default(),
-            None,
-            &Holding::Nothing,
-            searched,
-            searched,
-        ));
+        let decision = AutoDecision::of(
+            &native::decide(
+                &Results::default(),
+                None,
+                &Holding::Nothing,
+                searched,
+                searched,
+            ),
+            explanation::Explanation::missing(trigger, "profileUnavailable"),
+        );
         record(s, caller, ask, &wanted.title, title_id, &out, &decision).await?;
         out.decision = Some(decision);
         return Ok(out);
@@ -899,7 +912,7 @@ async fn one(
     let Found {
         wanted,
         title_id,
-        held: _,
+        held: held_at_search,
         editions,
         mut results,
     } = discover(
@@ -958,6 +971,7 @@ async fn one(
         &mut results,
     )
     .await?;
+    let unfiltered = results.offers.len();
     if let Some(only) = ask
         .retry
         .as_ref()
@@ -1012,7 +1026,34 @@ async fn one(
             Err(not) => out.not_sent = Some(not),
         }
     }
-    let decision = AutoDecision::of(&decision);
+    let explanation = explanation::remember(
+        s.pool(),
+        explanation::Search {
+            trigger,
+            source: &ask.source,
+            excluded_by_client: unfiltered - results.offers.len(),
+            library: &library.id,
+            revision: searched,
+            checked_revision: revision_now,
+            judge: native::Judge {
+                wanted: &wanted,
+                policy: &policy.policy,
+                policy_hash: &policy.hash,
+                lane,
+                editions: &editions,
+                holding: &held_at_search,
+            },
+            checked_profile: lane_now.map(|lane| Profile {
+                lane,
+                policy: &policy_now.hash,
+            }),
+            checked: &held_now,
+            results: &results,
+            decision: &decision,
+        },
+    )
+    .await;
+    let decision = AutoDecision::of(&decision, explanation);
     record(s, caller, ask, &wanted.title, title_id, &out, &decision).await?;
     out.decision = Some(decision);
     Ok(out)
@@ -1112,7 +1153,7 @@ async fn record(
     out: &AutoSearch,
     decision: &AutoDecision,
 ) -> AppResult<()> {
-    let body = json!({
+    let mut body = json!({
         "title_id": title_id,
         "title": title,
         "kind": ask.k(),
@@ -1125,6 +1166,7 @@ async fn record(
         "source": ask.source,
         "candidates": out.candidates,
         "action": decision.action,
+        "explanation": decision.explanation,
         "reason": {
             "code": decision.reason.code,
             "label": decision.reason.label,
@@ -1138,6 +1180,7 @@ async fn record(
         "request": ask.request,
         "failure": ask.retry.as_ref().map(|retry| retry.failure),
     });
+    explanation::protect_journal(&mut body);
     let actor = caller.actor();
     let e = match title_id {
         Some(id) => event("search_decided", "title", id, &actor, body),

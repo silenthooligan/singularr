@@ -219,6 +219,10 @@ async fn owner_can_rotate_only_a_provisioned_key_on_its_exact_manager() {
     let leaked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM events e WHERE e::text LIKE '%primary-key%' OR e::text LIKE '%rotated-key%')").fetch_one(&t.pool).await.unwrap();
     assert!(!leaked);
     let mut db = t.pool.acquire().await.unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0114_native_decisions.sql"))
+        .execute(&mut *db)
+        .await
+        .unwrap();
     let error = sqlx::raw_sql(include_str!("../../rollback/0113_manager_connections.sql"))
         .execute(&mut *db)
         .await

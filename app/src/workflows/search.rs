@@ -5,6 +5,7 @@ use crate::core::model::{Area, Need};
 use crate::{
     acquire::{
         eligibility::{self, Block},
+        explanation,
         native::{self, DecisionView, Judge, ResultsView, Target},
         wanted::holding,
     },
@@ -76,6 +77,7 @@ pub struct NativeSearch {
     current: Current,
     /// The automatic choice: the offer it takes, or a hold and its reason.
     decision: DecisionView,
+    explanation: explanation::Explanation,
     results: ResultsView,
     /// Where the offers can be grabbed: the client of each protocol, why not, the open grab.
     grab: grab::GrabOptions,
@@ -370,7 +372,7 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
         Err(block) => return Ok(Discovery::Ineligible(block)),
     };
     // The slots this process's Native searches share (`automatic::Running`).
-    let _permit = match s.native_searches().slots.try_acquire() {
+    let permit = match s.native_searches().slots.try_acquire() {
         Ok(p) => p,
         Err(_) => {
             return Ok(Discovery::Busy);
@@ -417,6 +419,31 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
         policy: &policy.hash,
     };
     let decision = native::decide(&results, Some(profile), &held_now, q.revision, revision_now);
+    drop(permit);
+    let explanation = explanation::remember(
+        s.pool(),
+        explanation::Search {
+            trigger: "interactive",
+            excluded_by_client: 0,
+            source: q.source.as_deref().unwrap_or("collected"),
+            library: &q.library,
+            revision: q.revision,
+            checked_revision: revision_now,
+            judge: Judge {
+                wanted: &wanted,
+                policy: &policy.policy,
+                policy_hash: &policy.hash,
+                lane,
+                editions: &editions,
+                holding: &held,
+            },
+            checked_profile: Some(profile),
+            checked: &held_now,
+            results: &results,
+            decision: &decision,
+        },
+    )
+    .await;
     let cut = crate::acquire::grabs::cut_of(&editions, edition.as_deref());
     let grab = grab::options(
         s,
@@ -452,6 +479,7 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
         edition,
         current: current(&held, &policy.policy, lane),
         decision,
+        explanation,
         results: results.view(),
         grab,
     })))

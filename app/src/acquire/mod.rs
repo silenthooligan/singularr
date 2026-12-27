@@ -17,6 +17,7 @@
 pub mod acts;
 pub mod eligibility;
 pub mod episode;
+pub mod explanation;
 pub mod failed;
 pub mod grabs;
 pub mod inbox;

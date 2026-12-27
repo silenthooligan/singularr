@@ -1330,10 +1330,13 @@ async fn overlapping_demand_reports_make_one_signed_event_and_no_processing_work
         .unwrap();
     assert_eq!(send(report.clone()).await.0, StatusCode::UNAUTHORIZED);
     let mut conn = t.pool.acquire().await.unwrap();
-    sqlx::raw_sql(include_str!("../rollback/0113_manager_connections.sql"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
+    sqlx::raw_sql(concat!(
+        include_str!("../rollback/0114_native_decisions.sql"),
+        include_str!("../rollback/0113_manager_connections.sql")
+    ))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
     let err = sqlx::raw_sql(include_str!("../rollback/0112_demand_events.sql"))
         .execute(&mut *conn)
         .await
@@ -1593,10 +1596,13 @@ async fn replay_cannot_outlive_a_subscription_or_restart_a_retry_cycle() {
     .unwrap();
     {
         let mut conn = t.pool.acquire().await.unwrap();
-        sqlx::raw_sql(include_str!("../rollback/0113_manager_connections.sql"))
-            .execute(&mut *conn)
-            .await
-            .unwrap();
+        sqlx::raw_sql(concat!(
+            include_str!("../rollback/0114_native_decisions.sql"),
+            include_str!("../rollback/0113_manager_connections.sql")
+        ))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
         let err = sqlx::raw_sql(include_str!("../rollback/0112_demand_events.sql"))
             .execute(&mut *conn)
             .await

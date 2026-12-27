@@ -426,6 +426,21 @@ pub(crate) async fn take(
                     )));
                 }
             }
+            // Replays keep their original act. A new act must still have the
+            // exact library and policy used to assess it, even after waiting
+            // for the journal. Hold the library row through commit.
+            let revision: Option<i64> = sqlx::query_scalar(
+                "SELECT revision FROM defined_libraries WHERE id=$1 AND NOT archived FOR SHARE",
+            )
+            .bind(&library.id)
+            .fetch_optional(tx.conn())
+            .await?;
+            if revision != Some(library.revision) || s.policy().current().hash != policy {
+                return Ok(Taken::Refused(conflict(
+                    "Search again",
+                    "Verdict out of date. Search again.",
+                )));
+            }
             grabs::store::insert(tx.conn(), act.id, &g).await?;
             if let Some(intent) = intent {
                 grabs::store::serves(tx.conn(), act.id, intent).await?;

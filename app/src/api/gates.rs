@@ -552,6 +552,7 @@ pub const PLAIN: &[(&str, &str)] = &[
 /// Installation setup and API key administration are the owner's alone. Who the owners are is
 /// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
 pub const OWNER_ONLY: &[(&str, &str)] = &[
+    ("post", "/acquire/decisions/{id}/replay"),
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
@@ -843,6 +844,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner can replace an imported file.".into())
             });
         }
+        if path == "/acquire/decisions/{id}/replay" {
+            return caller.owner_only("Native decision history");
+        }
         if path == "/activity/deliveries" {
             return caller.owner_only("Delivery history");
         }
@@ -982,6 +986,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     }
     if path == "/imports/{id}/upgrade" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Confirmation needs both placement actions, place and replace-import.".into();
+    }
+    if path == "/acquire/decisions/{id}/replay" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** only the owner may replay a Native decision.".to_owned();
     }
     if path == "/activity/deliveries" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** only the owner may read delivery history.".to_string();

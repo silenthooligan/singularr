@@ -564,6 +564,17 @@ async fn search_folders_belong_to_the_selected_revision_and_the_owner() {
     assert!(limited.get("destinations").is_none());
     assert!(!limited.to_string().contains("/media/"));
     assert_eq!(limited["decision"], answer["decision"]);
+    let id = answer["explanation"]["id"].as_str().unwrap();
+    let uri = format!("/api/v1/acquire/decisions/{id}/replay");
+    let (status, _, _) = call(
+        &fx.app,
+        "POST",
+        &uri,
+        &[("authorization", key.as_str())],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(grabs(pool).await, 0);
     fx.t.drop_db().await;
 }
@@ -628,6 +639,10 @@ async fn a_movie_s_automatic_search_takes_the_choice_and_sends_it() {
     assert_eq!(answer["source"], "collected");
     let one = only(&answer);
     assert_eq!(one["candidates"], 2, "{answer}");
+    let first = super::native_decision::history(pool, &listed["explanation"], "interactive").await;
+    let second =
+        super::native_decision::history(pool, &one["decision"]["explanation"], "automatic").await;
+    assert_eq!(first, second);
     assert_eq!(one["decision"]["action"], "take");
     assert_eq!(
         one["decision"]["reason"]["code"],
@@ -698,6 +713,111 @@ async fn a_movie_s_automatic_search_takes_the_choice_and_sends_it() {
     fx.t.drop_db().await;
 }
 
+#[tokio::test]
+async fn a_busy_history_store_cannot_block_a_grab_or_its_journal() {
+    let Some(fx) = setup("native_busy_history").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![offer(
+            "rel-1",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('native_decisions'))")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let running = acts_runtime(&fx.st);
+    let (status, answer) = tokio::time::timeout(
+        Duration::from_secs(10),
+        press(&fx, "movie-603", json!({"library":"films","revision":1})),
+    )
+    .await
+    .unwrap();
+    lock.rollback().await.unwrap();
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let one = only(&answer);
+    assert_eq!(one["grab"]["state"], "sent", "{answer}");
+    assert_eq!(
+        one["decision"]["explanation"]["unavailable"],
+        "storageUnavailable"
+    );
+    assert_eq!((grabs(pool).await, decided(pool).await.len()), (1, 1));
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn settings_changed_while_enqueuing_cancel_the_private_send() {
+    let Some(fx) = setup("native_grab_revision").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![offer(
+            "rel-1",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE acts IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let edit = async {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_locks
+                    WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                      AND relation='acts'::regclass AND mode='RowExclusiveLock' AND NOT granted)",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the grab never reached the outbox");
+        sqlx::query("UPDATE defined_libraries SET revision=revision+1 WHERE id='films'")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        lock.commit().await.unwrap();
+    };
+    let ((), (status, answer)) = tokio::join!(
+        edit,
+        press(&fx, "movie-603", json!({"library":"films","revision":1}))
+    );
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let one = only(&answer);
+    assert_eq!(one["notSent"]["reason"], "Verdict out of date", "{answer}");
+    assert_eq!(grabs(pool).await, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM acts")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        0
+    );
+    fx.t.drop_db().await;
+}
+
 /// A Native episode: the search of that one episode, its release taken and sent under the show
 /// library's category. A season's wanted episodes (aired, without a file in the library) are
 /// searched one at a time, each sent; the episode that has not aired is not searched, and the one
@@ -737,6 +857,10 @@ async fn an_episode_and_a_season_s_wanted_episodes_are_taken_and_sent() {
     let one = only(&answer);
     assert_eq!((&one["season"], &one["episode"]), (&json!(1), &json!(2)));
     assert_eq!(one["decision"]["action"], "take", "{answer}");
+    let history =
+        super::native_decision::history(&fx.t.pool, &one["decision"]["explanation"], "automatic")
+            .await;
+    assert_eq!(history["decision"]["action"], "take");
     // The offer of the other episode is no candidate of this one.
     assert_eq!(one["candidates"], 1, "{answer}");
     assert_eq!(one["release"]["key"], "ep-2");

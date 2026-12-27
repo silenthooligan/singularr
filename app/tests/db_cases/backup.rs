@@ -427,6 +427,7 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
     assert!(!documents.is_empty());
     let plays_before = rows_of(&source.pool, "plays", "true").await;
 
+    let (reference, historical) = super::native_decision::seed_history(&source.pool).await;
     let tools = Tools::new("bkwhole-tools", Some(AFTER_SNAPSHOT));
     let out = Folder::new("bkwhole-out");
     let setup = setup_for(url_of(&source.name), &out, &tools, &keys, KEY);
@@ -527,6 +528,10 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
     eprintln!("{}", restored.lines.join("\n"));
     assert!(restored.verified);
     assert_eq!(restored.acts.len(), 2);
+    assert_eq!(
+        super::native_decision::history(&target.pool, &reference, "interactive").await,
+        historical
+    );
     let tables = tables_of(&source.pool).await;
     assert_eq!(tables, tables_of(&target.pool).await);
     let events_at_backup: i64 = sqlx::query_scalar("SELECT max(id) FROM events")

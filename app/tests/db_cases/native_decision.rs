@@ -23,6 +23,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const OWNER: &[(&str, &str)] = &[("x-auth-request-email", "owner@example.com")];
 const GB: u64 = 1 << 30;
 
+pub(super) async fn history(pool: &PgPool, reference: &Value, trigger: &str) -> Value {
+    assert_eq!(reference["version"], 1, "{reference}");
+    assert_eq!(reference["trigger"], trigger);
+    assert!(reference["id"].is_string(), "{reference}");
+    let replay =
+        singularr::acquire::explanation::replay(pool, reference["id"].as_str().unwrap(), None)
+            .await
+            .unwrap();
+    let answer = serde_json::to_value(replay).unwrap();
+    assert_eq!(answer["unavailable"], Value::Null, "{answer}");
+    assert_eq!(answer["trigger"], trigger);
+    answer["historical"].clone()
+}
+
 async fn source(pool: &PgPool, name: &str, endpoint: &str, priority: u8) -> String {
     sqlx::query_scalar(
         "INSERT INTO native_indexers(name,protocol,endpoint,preferences) VALUES($1,'torznab',$2,$3) RETURNING id::text",
@@ -142,6 +156,74 @@ async fn the_interactive_list_and_the_automatic_choice_read_the_same_candidates(
     assert_eq!(offers.len(), 5, "{answer}");
     assert_eq!(answer["current"]["state"], "none");
     let decision = &answer["decision"];
+    let reference = &answer["explanation"];
+    let before = history(pool, reference, "interactive").await;
+    assert_eq!(before["decision"], *decision);
+    assert_eq!(before["minimumGain"], 50);
+    assert_eq!(before["minimumScore"], -1000);
+    for (i, offer) in offers.iter().enumerate() {
+        for field in [
+            "score", "parts", "reasons", "outcome", "accepted", "source", "identity",
+        ] {
+            assert_eq!(before["offers"][i][field], offer[field], "{field}");
+        }
+    }
+    let id = reference["id"].as_str().unwrap();
+    let uri = format!("/api/v1/acquire/decisions/{id}/replay");
+    let proposed = BUILTIN.replacen("min_score = -1000", "min_score = 100000", 1);
+    let (status, _, comparison) = call(
+        &app,
+        "POST",
+        &uri,
+        OWNER,
+        Some(&json!({"proposedPolicy":proposed}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{comparison}");
+    assert_eq!(comparison["historical"], before);
+    assert_eq!(comparison["excludedByClient"], 0);
+    let sources = comparison["sources"].as_array().unwrap();
+    assert_eq!(sources.len(), 2);
+    assert!(
+        sources
+            .iter()
+            .all(|s| s["status"] == "Answered" && s.get("connector").is_none())
+    );
+    assert_eq!(comparison["preview"]["minimumScore"], 100000);
+    assert_eq!(comparison["preview"]["decision"]["action"], "hold");
+    assert_ne!(comparison["preview"]["policyHash"], before["policyHash"]);
+    assert_eq!(
+        comparison["preview"]["offers"][0]["score"],
+        before["offers"][0]["score"]
+    );
+    let raw: String = sqlx::query_scalar("SELECT evidence FROM native_decisions WHERE id=$1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    for excluded in [
+        "item_key",
+        "https://",
+        "release_observations",
+        "\"a1\"",
+        "\"b1\"",
+    ] {
+        assert!(!raw.contains(excluded), "{excluded}");
+    }
+    sqlx::query("UPDATE native_decisions SET evidence='{}' WHERE id=$1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (_, _, tampered) = call(&app, "POST", &uri, OWNER, Some("{}")).await;
+    assert_eq!(tampered["unavailable"], "changedEvidence");
+    assert!(tampered["historical"].is_null());
+    sqlx::query("UPDATE native_decisions SET evidence=$2 WHERE id=$1")
+        .bind(id)
+        .bind(&raw)
+        .execute(pool)
+        .await
+        .unwrap();
     assert_eq!(decision["action"], "take", "{decision}");
     assert_eq!(decision["reason"]["code"], "no_file");
     let taken = &offers[decision["offer"].as_u64().unwrap() as usize];
@@ -205,6 +287,15 @@ async fn the_interactive_list_and_the_automatic_choice_read_the_same_candidates(
     .await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["edition"], "Director's Cut");
+    let cut_history = history(pool, &answer["explanation"], "interactive").await;
+    assert_eq!(cut_history["decision"], answer["decision"]);
+    assert!(
+        cut_history["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["reasons"][0]["code"] == "other_edition")
+    );
     let offers = answer["results"]["offers"].as_array().unwrap();
     let taken = &offers[answer["decision"]["offer"].as_u64().unwrap() as usize];
     assert_eq!(taken["name"], cut);
@@ -220,6 +311,10 @@ async fn the_interactive_list_and_the_automatic_choice_read_the_same_candidates(
     assert_eq!(answer["current"]["state"], "unread");
     assert_eq!(answer["decision"]["action"], "hold");
     assert_eq!(answer["decision"]["reason"]["code"], "current_unknown");
+    assert_eq!(
+        history(pool, &answer["explanation"], "interactive").await["holding"],
+        "unread"
+    );
     assert_eq!(answer["decision"]["offer"], Value::Null);
 
     // A changed library revision: the search is refused before anything is chosen.
@@ -233,6 +328,31 @@ async fn the_interactive_list_and_the_automatic_choice_read_the_same_candidates(
     let (status, _, answer) = call(&app, "GET", &path("films", 1, ""), OWNER, None).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(answer["title"], "Library changed");
+    assert_eq!(history(pool, reference, "interactive").await, before);
+    sqlx::query("UPDATE native_decisions SET recorded_at=now()-interval '31 days' WHERE id=$1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (status, _, missing) = call(&app, "POST", &uri, OWNER, Some("{}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing["unavailable"], "missingOrExpired");
+    sqlx::query(
+        "INSERT INTO native_decisions (id,evidence)
+        SELECT lpad(i::text,64,'0'),'{}' FROM generate_series(1,260) i",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let (_, _, after) = call(&app, "GET", &path("films", 2, ""), OWNER, None).await;
+    assert!(after["explanation"]["id"].is_string(), "{after}");
+    let size: i64 = sqlx::query_scalar("SELECT count(*) FROM native_decisions")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(size, 256);
+    let (_, _, missing) = call(&app, "POST", &uri, OWNER, Some("{}")).await;
+    assert_eq!(missing["unavailable"], "missingOrExpired");
     db.drop_db().await;
 }
 
@@ -309,6 +429,10 @@ async fn the_held_file_and_the_title_s_tags_decide_the_native_choice() {
     assert_eq!(answer["decision"]["action"], "take", "{answer}");
     assert_eq!(answer["decision"]["reason"]["code"], "better_quality");
 
+    let held_ref = answer["explanation"].clone();
+    let historical = history(pool, &held_ref, "interactive").await;
+    assert_eq!(historical["files"][0]["score"], 100);
+    assert_eq!(historical["minimumGain"], 50);
     // The title's tag in its manager protects that file, as in the Connected decision.
     sqlx::query(
         "INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,tags)
@@ -324,6 +448,9 @@ async fn the_held_file_and_the_title_s_tags_decide_the_native_choice() {
     assert_eq!(offer["reasons"][0]["code"], "protected", "{offer}");
     assert_eq!(answer["decision"]["action"], "hold");
     assert_eq!(answer["decision"]["reason"]["code"], "protected");
+    let veto = history(pool, &answer["explanation"], "interactive").await;
+    assert_eq!(veto["decision"]["reason"]["code"], "protected");
+    assert_eq!(history(pool, &held_ref, "interactive").await, historical);
     db.drop_db().await;
 }
 
@@ -502,4 +629,84 @@ async fn changed_holding(name: &str, automatic: bool) {
         "{answer}"
     );
     db.drop_db().await;
+}
+
+/// Materialize a real comparison for the restore rehearsal. Use a catalog title already
+/// present in its snapshot so no metadata service or credentials are required.
+pub(super) async fn seed_history(pool: &PgPool) -> (Value, Value) {
+    let tmdb: i64 = sqlx::query_scalar(
+        "SELECT tmdb_id FROM titles WHERE kind='movie' AND tmdb_id IS NOT NULL ORDER BY id LIMIT 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO defined_libraries(id,creation_key,definition) VALUES ('replay','replay',$1)",
+    )
+    .bind(library(false))
+    .execute(pool)
+    .await
+    .unwrap();
+    let app = routes::router(state_on(pool, Journal::new(), &[], Recorded::new()));
+    let (status, _, answer) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/titles/movie-{tmdb}/native-releases?library=replay&revision=1"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reference = answer["explanation"].clone();
+    let before = history(pool, &reference, "interactive").await;
+    (reference, before)
+}
+
+#[tokio::test]
+async fn the_history_cache_alone_is_discarded_on_rollback() {
+    let Some(db) = TestDb::new("decision_rollback").await else {
+        return;
+    };
+    sqlx::query("INSERT INTO native_decisions(id,evidence) VALUES(repeat('a',64),'{}')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0114_native_decisions.sql"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let dropped:bool=sqlx::query_scalar("SELECT to_regclass('native_decisions') IS NULL AND (SELECT max(version) FROM _sqlx_migrations)=113")
+        .fetch_one(&db.pool).await.unwrap();
+    assert!(dropped);
+    singularr::core::db::MIGRATOR
+        .run_to(114, &db.pool)
+        .await
+        .unwrap();
+    let size: i64 = sqlx::query_scalar("SELECT count(*) FROM native_decisions")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(size, 0);
+    db.drop_db().await;
+}
+
+#[test]
+fn decision_offers_use_their_own_openapi_schema() {
+    let doc: Value = serde_json::to_value(routes::openapi()).unwrap();
+    let defs = &doc["components"]["schemas"];
+    let reference = defs["DecisionAssessment"]["properties"]["offers"]["items"]["$ref"]
+        .as_str()
+        .unwrap();
+    let fields = &doc.pointer(reference.strip_prefix('#').unwrap()).unwrap()["properties"];
+    for key in [
+        "automatic",
+        "score",
+        "parts",
+        "reasons",
+        "identity",
+        "floor",
+        "accepted",
+    ] {
+        assert!(fields.get(key).is_some(), "{key}");
+    }
 }

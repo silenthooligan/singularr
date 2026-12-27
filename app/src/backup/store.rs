@@ -564,6 +564,10 @@ END $$;"#,
     ),
     (89, &[r#"REVOKE ALL ON native_fulfillments FROM PUBLIC;"#]),
     (
+        114,
+        &[r#"REVOKE ALL ON TABLE native_decisions FROM PUBLIC;"#],
+    ),
+    (
         113,
         &[r#"REVOKE ALL ON TABLE manager_connections FROM PUBLIC;"#],
     ),
@@ -584,6 +588,7 @@ pub async fn set_privileges(conn: &mut PgConnection, versions: &[i64]) -> Result
 
 /// The relations the migrations take every privilege of from PUBLIC.
 const CLOSED_RELATIONS: &[&str] = &[
+    "native_decisions",
     "manager_connections",
     "plex_connection",
     "episode_fulfillments",

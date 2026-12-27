@@ -18,12 +18,12 @@ use crate::policy::{
     Action, Decision, EvalContext, Fact, Lane, MediaInfo, Policy, Truth, Verdict, compare, evaluate,
 };
 use crate::release::{self, EpisodeCoverage, MediaKind, ParsedRelease};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 /// What a search is for.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Wanted {
     pub title: String,
     pub year: Option<i32>,
@@ -57,7 +57,7 @@ impl Wanted {
 }
 
 /// One release as one source offers it.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
     pub name: String,
     pub size: Option<u64>,
@@ -76,7 +76,7 @@ pub struct Offer {
 }
 
 /// A file the library holds for what is searched, and what is known of it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeldFile {
     pub name: String,
     /// The release as held: the record first, the name for the rest.
@@ -87,7 +87,7 @@ pub struct HeldFile {
 }
 
 /// What the library holds for what is searched.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Holding {
     /// Nothing.
     Nothing,
@@ -143,7 +143,7 @@ pub struct Profile<'a> {
 }
 
 /// What a reason is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     /// The title, the episode or the cut.
@@ -157,7 +157,7 @@ pub enum Kind {
 }
 
 /// Why a release is or is not taken, in a few words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reason {
     pub kind: Kind,
     pub code: String,

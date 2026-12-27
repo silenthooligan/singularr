@@ -927,6 +927,10 @@ pub fn router() -> Router<AppState> {
             get(super::direct_indexers::test),
         )
         .route(
+            "/acquire/decisions/{id}/replay",
+            post(super::native_search::replay_decision),
+        )
+        .route(
             "/titles/{id}/native-releases",
             get(super::native_search::releases),
         )
@@ -956,7 +960,7 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(super::direct_indexers::browse,super::direct_indexers::collectors,super::direct_indexers::configure_collector,super::direct_indexers::changes,super::provider_accounts::list,super::provider_accounts::save,super::provider_accounts::test,super::direct_indexers::list,super::direct_indexers::create,super::direct_indexers::update,super::direct_indexers::remove,super::direct_indexers::test,super::direct_indexers::test_edit,super::native_search::releases,super::native_grab::native_grab,super::native_auto::native_search,super::native_auto::native_search_run,title_releases, title_grab, title_search, movie_import_options, queue_import, queue_remove, search_many),
+    paths(super::direct_indexers::browse,super::direct_indexers::collectors,super::direct_indexers::configure_collector,super::direct_indexers::changes,super::provider_accounts::list,super::provider_accounts::save,super::provider_accounts::test,super::direct_indexers::list,super::direct_indexers::create,super::direct_indexers::update,super::direct_indexers::remove,super::direct_indexers::test,super::direct_indexers::test_edit,super::native_search::replay_decision,super::native_search::releases,super::native_grab::native_grab,super::native_auto::native_search,super::native_auto::native_search_run,title_releases, title_grab, title_search, movie_import_options, queue_import, queue_remove, search_many),
     tags((name = "acquire", description = "Search, grab and import through the managers: the releases of a search with Singularr's verdict beside the manager's, and the acts, each by permission"))
 )]
 struct AcquireDoc;
