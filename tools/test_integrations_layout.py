@@ -112,7 +112,8 @@ def check(browser, base, width):
     expect(main.get_by_role("heading", name="Download clients")).to_be_visible()
     capture("downloads")
     page.reload()
-    expect(nav.locator("[data-role-nav=downloads]")).to_have_attribute("aria-current", "page")
+    current = page.locator('[data-nav="clients"] > .mq-nav-row a') if width > 900 else nav.locator("[data-role-nav=downloads]")
+    expect(current).to_have_attribute("aria-current", "page")
     service = next(i for i in answers["integrations"]["integrations"] if i["group"] == "downloads" and i["configured"])
     name, ident = service["name"], service["id"]
     main.get_by_role("button", name=f"Test {name}", exact=True).press("Enter")
@@ -124,7 +125,7 @@ def check(browser, base, width):
     capture("drawer")
     page.keyboard.press("Escape")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    page.get_by_role("button", name="Add integration").press("Enter")
+    page.get_by_role("button", name="Connect existing client" if width >= 901 else "Add integration").press("Enter")
     expect(page.get_by_role("dialog")).to_contain_text("qBittorrent")
     expect(page.get_by_role("dialog")).not_to_contain_text("Radarr")
     page.keyboard.press("Escape")
@@ -204,7 +205,8 @@ def check(browser, base, width):
     expect(account).not_to_be_visible()
     assert not provider["credentialSet"]
     page.go_back()
-    expect(nav.locator("[data-role-nav=downloads]")).to_have_attribute("aria-current", "page")
+    current = page.locator('[data-nav="clients"] > .mq-nav-row a') if width > 900 else nav.locator("[data-role-nav=downloads]")
+    expect(current).to_have_attribute("aria-current", "page")
     page.goto(base + f"/settings#tab=integrations&role=downloads&open={ident}")
     expect(page.get_by_role("dialog")).to_contain_text(name)
     # A configured Prowlarr can be used with Native. Exercise a real drawer with a synthetic inventory.

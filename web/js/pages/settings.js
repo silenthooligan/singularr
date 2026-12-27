@@ -60,6 +60,9 @@
       for (const f of allFields()) if (f.source === 'file' && f.key.startsWith('integrations.processing.')) f.fileLabel = 'the flows folder';
       const order = (MQ.SETTINGS || []).map(x => x[0]);
       sections.sort((a, b) => (order.indexOf(a.id) + 1 || 99) - (order.indexOf(b.id) + 1 || 99));
+      if (MQ.librarySetup.desktop() && MQ.permits('settings') && !sampledSettings && !sections.some(s => s.id === 'indexers')) {
+        sections.push({id:'indexers', label:'Indexers', groups:[], panels:['native-indexers']});
+      }
       MQ.setSettingsSections(sections);
       if (MQ.librarySetup.desktop() && MQ.folderRoutes()) {
         sections.push({id:'folders', label:'Library folders', groups:[], panels:['folders']});
@@ -500,7 +503,13 @@
           /* Adding is the page's one primary action, but not where Singularr fills the role, nor where every type
              that would fill it selects the Connected stack (Import on Native). */
           const add = body?.querySelector('[data-add-integration]');
-          if (add) { add.dataset.addIntegration = id; add.classList.toggle('mq-btn--primary', !r?.builtIn && !r?.leavesNative); }
+          if (add) {
+            add.dataset.addIntegration = id;
+            add.classList.toggle('mq-btn--primary', !r?.builtIn && !r?.leavesNative);
+            const clients = desktop && id === 'downloads';
+            add.innerHTML = String(html`${icon('plus', 'mq-icon--sm')}${clients ? 'Connect existing client' : 'Add integration'}`);
+            add.disabled = !!clients && !typesOf(d, r).some(t => t.available !== false);
+          }
           $$('[data-role-nav]', slot).forEach(a => {
             if (mode === 'roles' && a.dataset.roleNav === id) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
           });
@@ -515,6 +524,11 @@
             </div>` : ''}
             ${r?.builtIn ? selfBlock(r) : ''}<div data-role-table></div>${r ? addBlock(r) : ''}`);
           const host = $('[data-role-table]', section);
+          if (desktop && MQ.live && id === 'downloads') {
+            const overview = document.createElement('div');
+            host.before(overview);
+            MQ.acquisitionRoutes(overview, 'clients', d);
+          }
           if (!r) {
             MQ.table(host, { id: 'integration-roles', rows: roles, noun: 'role', pageSize: 0, api: 'GET /api/v1/integrations',
               searchPlaceholder: 'Filter roles or services', search: x => [x.label, x.line, fillWords(x)].join(' '),
@@ -651,13 +665,20 @@
       async function openIntegration(id) {
         const read = ++detailRead;
         const linked = MQ.hash.get('open') === id;
-        const d = await integrationsData();
+        const stale = () => read !== detailRead || drawn !== 'integrations' || (linked && MQ.hash.get('open') !== id);
+        let d = await integrationsData();
+        if (stale()) return;
+        // A route recheck can discover a service added since Settings opened.
+        if (MQ.live && matchMedia('(min-width: 901px)').matches && !d.integrations.some(i => i.id === id)) {
+          cache.delete('integrations.json');
+          d = await integrationsData();
+          if (stale()) return;
+        }
         if (d.unavailable) return;
         const base = d.integrations.find(i => i.id === id);
         if (!base) { MQ.toast(`Integration ${id} not found`, 'warn'); MQ.hash.set({ open: null }); return; }
         const det = (await integrationDetail(id)) || {};
         const desktop = matchMedia('(min-width: 901px)').matches;
-        const stale = () => read !== detailRead || drawn !== 'integrations' || (linked && MQ.hash.get('open') !== id);
         if (stale()) return;
         const onClose = () => { MQ.table.unmark(); if (MQ.hash.get('open') === id) MQ.hash.set({ open: null }); };
         if (desktop && MQ.live && (!Array.isArray(det.settings) || det.id !== id || det.type !== base.type)) {
@@ -909,7 +930,7 @@
           ? MQ.callout('Connect a service', 'Choose a connector for its configuration and restart instructions.', 'info') : '';
         const dlg = MQ.dialog({
           title: 'Add integration', wide: true,
-          body: html`${pinnedNote}<div class="st-catalog">${groups.map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${need(g)}${MQ.live && g.id === 'indexers' ? html`<button type="button" class="st-cat" data-direct-indexer><span class="st-mono">${icon('search', 'mq-icon--sm')}</span><span><b>Direct indexer</b><small>Choose a provider or enter a Newznab or Torznab endpoint</small></span></button>` : ''}${types.filter(t => t.group === g.id).map(t => typeButton(d, t))}</div>`)}</div>`,
+          body: html`${pinnedNote}<div class="st-catalog">${groups.map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${need(g)}${MQ.live && g.id === 'indexers' && (!MQ.librarySetup.desktop() || MQ.permits('settings','singularr','indexers')) ? html`<button type="button" class="st-cat" data-direct-indexer><span class="st-mono">${icon('search', 'mq-icon--sm')}</span><span><b>Direct indexer</b><small>Choose a provider or enter a Newznab or Torznab endpoint</small></span></button>` : ''}${types.filter(t => t.group === g.id).map(t => typeButton(d, t))}</div>`)}</div>`,
           foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button>`,
         });
         dlg.el.querySelector('[data-direct-indexer]')?.addEventListener('click', () => {

@@ -1163,7 +1163,8 @@
       { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
       { id: 'stats', label: desktop ? 'Playback' : 'Statistics', icon: 'play', page: 'stats', children: [...(MQ.live ? [sub('Now playing'), sub('Overview', { tab: 'overview' })] : [sub('Overview')]), sub(desktop ? 'Watch history' : 'History', { tab: 'history' }), sub('Users', { tab: 'users' }), sub('Libraries', { tab: 'libraries' }), sub('Players', { tab: 'players' }), sub('Graphs', { tab: 'graphs' })] },
     ];
-    const settings = desktop && settingsSections ? settingsSections : MQ.SETTINGS;
+    const acquisition = desktop && MQ.face === 'workspace' && MQ.permits('settings');
+    const settings = (desktop && settingsSections ? settingsSections : MQ.SETTINGS).filter(([id]) => !acquisition || id !== 'indexers');
     return [
       { id: 'home', label: 'Home', icon: 'home', page: 'index' },
       { id: 'discover', label: 'Discover', icon: 'discover', page: 'discover', children: kinds },
@@ -1184,6 +1185,10 @@
       ...(desktop ? watching : []),
       { group: desktop ? 'Acquire' : 'Manage' },
       { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' }), ...(desktop && MQ.live && MQ.caller?.kind === 'owner' ? [sub('Viewer access', { tab: 'viewers' })] : [])] },
+      ...(acquisition ? [
+        {id:'indexers', label:'Indexers', icon:'search', page:'settings', hash:{tab:'indexers'}},
+        {id:'clients', label:'Download clients', icon:'download', page:'settings', hash:{tab:'integrations', role:'downloads'}},
+      ] : []),
       { id: 'activity', label: desktop ? 'Downloads' : 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [...activity, ...kinds] : kinds },
       ...(desktop ? [{ group: 'Automate' }] : []),
       ...((desktop && (!MQ.live || MQ.permits('processing'))) || (ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',
@@ -1281,10 +1286,12 @@
   /* Which sub-page the address is on: the child whose hash keys all match; a child without keys stands for "none of them set". */
   function paintNav() {
     const h = readHash(); const here = herePage();
-    if (here === 'settings' && desktopNav?.matches && MQ.folderRoutes()) {
-      for (const id of ['folders', 'settings']) {
+    const destination = h.tab === 'folders' && MQ.folderRoutes() ? 'folders' :
+      h.tab === 'indexers' ? 'indexers' : h.tab === 'integrations' && h.role === 'downloads' ? 'clients' : 'settings';
+    if (here === 'settings' && desktopNav?.matches && MQ.permits('settings')) {
+      for (const id of ['folders', 'indexers', 'clients', 'settings']) {
         const a = $('.mq-nav-group[data-nav="' + id + '"] .mq-nav-item');
-        if (id === (h.tab === 'folders' ? 'folders' : 'settings')) a?.setAttribute('aria-current','page');
+        if (id === destination) a?.setAttribute('aria-current','page');
         else a?.removeAttribute('aria-current');
       }
     }
@@ -1296,7 +1303,7 @@
       const state = { ...h };
       if (here === 'stats' && MQ.live && h.tab === 'now') delete state.tab;
       if (here === 'activity' && !h.tab && !h.kind) state.tab = 'queue';
-      if (here === 'settings' && g.dataset.nav === 'settings' && desktopNav?.matches && h.tab !== 'folders' && !subs.some(a => JSON.parse(a.dataset.hash).tab === h.tab)) {
+      if (here === 'settings' && g.dataset.nav === 'settings' && desktopNav?.matches && destination === 'settings' && !subs.some(a => JSON.parse(a.dataset.hash).tab === h.tab)) {
         state.tab = JSON.parse(subs[0].dataset.hash).tab;
       }
       let best = null; let most = -1;
@@ -1314,7 +1321,8 @@
         for (const a of $$('.mq-nav-nested', branch)) {
           if (a.dataset.destination === destination) {
             if (a.dataset.roleNav || destination === 'roles') expandBranch($('[data-branch="Integration roles"]', branch), true);
-            a.setAttribute('aria-current', a.dataset.roleNav ? 'page' : 'true');
+            if (destination === 'downloads' && MQ.permits('settings')) a.removeAttribute('aria-current');
+            else a.setAttribute('aria-current', a.dataset.roleNav ? 'page' : 'true');
             best = null;
           } else a.removeAttribute('aria-current');
         }
@@ -1465,7 +1473,7 @@
     paintNav(); paintRail();
     addEventListener('mq:hash', () => {
       paintNav();
-      if (herePage() === 'settings' && MQ.hash.get('tab') === 'integrations') reveal($('[data-nav="settings"]', nav));
+      if (herePage() === 'settings' && MQ.hash.get('tab') === 'integrations' && MQ.hash.get('role') !== 'downloads') reveal($('[data-nav="settings"]', nav));
     });
     /* On a phone the sidebar is a sheet over the page. */
     $('[data-nav-open]')?.addEventListener('click', () => { app.dataset.nav = '1'; });

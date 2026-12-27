@@ -116,7 +116,7 @@
       if (r.id === 'downloads' && path === 'native' && working.length) {
         const able = working.filter(grab);
         const acting = able.filter(i => grab(i).access === 'act');
-        line = acting.length ? `Grabs sent to ${names(acting)}` : able.length ? 'Grabs need write access' : takers.length ? `Grabs need ${takers.join(' or ')}` : '';
+        line = acting.length ? (typeof matchMedia === 'function' && matchMedia('(min-width: 901px)').matches ? `Send access · ${names(acting)}` : `Grabs sent to ${names(acting)}`) : able.length ? 'Grabs need write access' : takers.length ? `Grabs need ${takers.join(' or ')}` : '';
         if (!able.length && state === 'ok') state = 'gap';
       }
       /* Native imports nothing until the server does: a completed download stays where the client put it. */
