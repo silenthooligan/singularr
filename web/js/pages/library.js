@@ -287,9 +287,11 @@
 
   /* ------------------------------------------------------------------ views */
   let paint = () => {};
+  const inventory=MQ.param('workspace')==='subtitles' && matchMedia('(min-width: 901px)').matches;
   MQ.page({
-    id: 'library:' + libId, title: 'Library',
+    id: inventory?'subtitles':'library:' + libId, title: inventory?'Subtitles':'Library',
     async render(root, ws) {
+      if (inventory && MQ.live) return MQ.subtitleWorkspace(root);
       /* Without an id, the first plain video library of the server. */
       if (!libId) libId = (ws.libraries || []).find(l => l.kind === 'homevideo')?.id || '';
       lib = (ws.libraries || []).find(l => l.id === libId);

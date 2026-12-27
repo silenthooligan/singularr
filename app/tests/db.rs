@@ -197,6 +197,8 @@ mod restore_hold;
 mod settings;
 #[path = "db_cases/show_browse.rs"]
 mod show_browse;
+#[path = "db_cases/subtitle_library.rs"]
+mod subtitle_library;
 #[path = "db_cases/support.rs"]
 mod support;
 #[path = "db_cases/title_history.rs"]

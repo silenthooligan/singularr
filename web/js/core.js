@@ -1174,6 +1174,8 @@
         return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l,
           children: views(l.kind) };
       }),
+      ...(desktop && MQ.live && MQ.face==='workspace' && MQ.permits('library') ? [{ id:'subtitles', label:'Subtitles', icon:'subtitles', page:'library', query:{workspace:'subtitles',library:MQ.param('workspace')==='subtitles'?MQ.param('library'):null},
+        children:[sub('Inventory'),sub('Preferences',{tab:'preferences'}),sub('Provider preview',{tab:'preview'})] }] : []),
       ...(desktop ? watching : []),
       { group: desktop ? 'Acquire' : 'Manage' },
       { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' }), ...(desktop && MQ.live && MQ.caller?.kind === 'owner' ? [sub('Viewer access', { tab: 'viewers' })] : [])] },

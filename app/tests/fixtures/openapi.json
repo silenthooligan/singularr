@@ -6730,6 +6730,100 @@
         }
       }
     },
+    "/api/v1/library/subtitles": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "description": "**Grant:** `library`, whole or narrowed.",
+        "operationId": "inventory",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "copy",
+            "in": "query",
+            "description": "Exact catalog copy in the selected library.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "stamp",
+            "in": "query",
+            "description": "Identity of the version seen when the link was created.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleInventory"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/library/videos": {
       "get": {
         "tags": [
@@ -48339,6 +48433,66 @@
           }
         }
       },
+      "SubtitleInventory": {
+        "type": "object",
+        "required": [
+          "libraries",
+          "page",
+          "more",
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtitleVideo"
+            }
+          },
+          "libraries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtitleSection"
+            }
+          },
+          "library": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "more": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "SubtitleSection": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "linked"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "linked": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "SubtitleTrack": {
         "type": "object",
         "description": "Only the subtitle facts needed by the library. Never retain the server's stream URL.",
@@ -48367,6 +48521,88 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "SubtitleVideo": {
+        "type": "object",
+        "required": [
+          "copy",
+          "stamp",
+          "title",
+          "file",
+          "episodes",
+          "size",
+          "readable"
+        ],
+        "properties": {
+          "copy": {
+            "type": "string"
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "file": {
+            "type": "string"
+          },
+          "folder": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SidecarScan",
+                "description": "Absent without an assigned root. Missing tracks indicate an unverifiable scan."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "readable": {
+            "type": "boolean",
+            "description": "Plex explicitly confirmed the complete version on its last pass."
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "server": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/SubtitleTrack"
+            },
+            "description": "None is unknown. An empty vector is an explicit server report."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "stamp": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           }
         }
       },

@@ -1,0 +1,184 @@
+/* Native subtitle inventory. Preview settings stay in this desktop tab. */
+(() => {
+  'use strict';
+  const { html, fmt, $ } = MQ;
+  const codes = ['en','es','fr','de','it','pt','pt-BR','pt-PT','nl','sv','da','no','fi','pl','ru','uk','ja','ko','zh','ar','hi'];
+  function language(code) {
+    if (!code) return 'Unknown';
+    try { return new Intl.DisplayNames(['en'], { type:'language' }).of(code); }
+    catch { return fmt.lang(code); }
+  }
+  const kindOf = t => t.external === false ? 'Embedded' : t.disk ? 'Separate file' :
+    t.external === true ? 'Server report' : 'Origin unknown';
+  const flags = t => [t.forced && 'Forced', t.sdh && 'SDH'].filter(Boolean);
+  const scope = f => f.season == null ? f.edition || 'No cut listed' :
+    f.episodes.map(n=>fmt.ep(f.season,n)).join(', ') || 'Episode unknown';
+  const phrase = prefs => [language(prefs.lang), ...flags(prefs)].join(' · ');
+  function matches(code, wanted) {
+    if (!code || !wanted) return false;
+    const norm = s => String(s).trim().replaceAll('_','-').toLowerCase();
+    const name = s => norm(language(s) || s);
+    const lc = norm(code), target = name(wanted);
+    return lc === target || name(lc) === target ||
+      (!wanted.includes('-') && name(lc.split('-')[0]) === target);
+  }
+  function assess(file, prefs) {
+    const checked = Array.isArray(file.folder?.tracks);
+    const reported = file.readable && Array.isArray(file.server);
+    const local = (file.folder?.tracks || []).map(t=>({...t,disk:true,external:true}));
+    const tracks = [...local,...(file.server || []).filter(t=>t.external!==true)];
+    const external = (file.server || []).filter(t=>t.external===true);
+    const all = [...tracks,...external];
+    const known = tracks.filter(t=>t.disk || file.readable && t.external===false);
+    const unused = local.slice();
+    const unconfirmed = external.some(r=>{
+      const at=unused.findIndex(t=>matches(t.language,r.language)
+        && r.codec && r.codec.toLowerCase()===t.codec?.toLowerCase() && (r.forced==null || r.forced===t.forced));
+      if(at<0) return true;
+      unused.splice(at,1);
+      return false;
+    });
+    const preferred = known.some(t=>matches(t.language,prefs.lang) && t.forced===prefs.forced
+      && (!prefs.sdh || t.sdh===true));
+    const unsure = known.some(t=>!t.language || ['und','mul','mis'].includes(t.language) || (matches(t.language,prefs.lang)
+      && (prefs.sdh && t.sdh==null || t.forced==null)));
+    const state = preferred ? 'Preferred' : file.folder && !checked ? 'Unreadable' :
+      unconfirmed || unsure || tracks.some(t=>t.external==null) ? 'Unknown' :
+      known.length ? 'Present' : checked && reported ? 'Missing' : 'Unknown';
+    const reason = {Preferred:'Matches this preview',Present:'Other tracks found',Unknown:'More evidence needed',
+      Missing:'No tracks or sidecars',Unreadable:'Folder check failed'}[state];
+    return {all,known,state,reason,checked,reported,unconfirmed};
+  }
+
+  MQ.subtitleWorkspace = async function(root) {
+    const q = MQ.param('q') || '';
+    const page = Number(MQ.param('page') || 1);
+    const copy = MQ.param('copy');
+    const args = new URLSearchParams();
+    for (const key of ['library','page','copy','stamp','q']) if (MQ.param(key)) args.set(key,MQ.param(key));
+    const answer = await MQ.send('GET','/library/subtitles?' + args,undefined,undefined,{cache:'no-store'});
+    const link = (library, tab, extra={})=>MQ.to('library',{workspace:'subtitles',library,...extra},{tab});
+    const data=answer.data;
+    const lib=data?.libraries?.find(l=>l.id===data.library);
+    if (!answer.ok || !lib) {
+      root.innerHTML=String(html`<div class="mq-wrap">${MQ.head({title:'Subtitles'})}
+        ${MQ.empty(!answer.ok ? 'Could not open this inventory' : 'No Native libraries',
+        !answer.ok ? 'This file may have changed. Check your access or choose the file again from the inventory.' : 'Connect a movie or series library to its Plex section to review tracks.',
+        'subtitles',html`<a class="mq-btn" href="${!answer.ok?link(null):MQ.to('settings',null,{tab:'libraries'})}">${!answer.ok?'All libraries':'Library settings'}</a>`)}</div>`);
+      return;
+    }
+    const prefKey='mq:subtitle-preview:'+lib.id;
+    const prefs={lang:'en',forced:false,sdh:false};
+    try {
+      const old=JSON.parse(sessionStorage.getItem(prefKey));
+      if (codes.includes(old?.lang)) Object.assign(prefs,{lang:old.lang,forced:old.forced===true,sdh:old.sdh===true});
+    } catch {}
+    root.innerHTML=String(html`<div class="mq-wrap sub-work">${MQ.head({title:'Subtitles'})}
+      <div class="sub-bar"><label>Native library <select class="mq-select" data-library>
+        ${data.libraries.map(l=>html`<option value="${l.id}">${l.name.toLowerCase()===(l.kind==='show'?'series':'movies')?l.name:l.name+' · '+(l.kind==='show'?'Series':'Movies')}</option>`)}</select></label>
+        <span class="muted">Read-only · Last Plex listing and matching files on disk</span></div>
+      <div data-tabs></div><section data-body></section></div>`);
+    const choice=$('[data-library]',root), body=$('[data-body]',root);
+    choice.value=lib.id;
+    choice.onchange=()=>location.assign(link(choice.value,MQ.hash.get('tab')));
+    const policy=()=>html`<span class="mq-tag">${phrase(prefs)}</span>`;
+    let filter='All';
+    const facts = f => html`<div class="sub-name"><strong>${f.title}</strong><span>${scope(f)}</span>
+      <small title="${f.file}">${f.file}</small></div>`;
+    const fileLink=(f,tab)=>link(lib.id,tab,{copy:f.copy,stamp:f.stamp});
+    const titleLink=f=>MQ.to('title',{id:lib.kind+'-'+f.tmdb,library:lib.id},
+      {tab:lib.kind==='movie'?'files':'episodes',season:f.season,copy:f.copy,stamp:f.stamp,episode:f.episodes[0]});
+    function inventory(){
+      if (!lib.linked) {
+        body.innerHTML=String(MQ.empty('Plex section required','Link this Native library to the matching Plex section before checking its files.','plug'));
+        return;
+      }
+      const rows=data.files.map(f=>({f,...assess(f,prefs)}));
+      const filters=['All','Preferred','Present','Missing','Forced','SDH','Unreadable','Unknown'];
+      const has=(r,key)=>key==='All'||r.state===key||r.known.some(t=>flags(t).includes(key));
+      const visible=rows.filter(r=>has(r,filter));
+      const back=link(lib.id);
+      const go=n=>link(lib.id,null,{q,page:n});
+      body.innerHTML=String(html`<div class="sub-bar">
+        ${copy ? html`<a class="mq-link" href="${back}">All files in ${lib.name}</a>` :
+          html`<form class="mq-row" data-search><input type="search" value="${q}" class="mq-input" aria-label="Title" placeholder="Find a title"><button class="mq-btn">Search</button></form>`}
+        <div class="mq-row">Preview ${policy()} <a class="mq-link" href="#tab=preferences">Change</a></div></div>
+        <div class="mq-row sub-filters" aria-label="Filter this page">${filters.map(k=>html`<button class="mq-btn mq-btn--sm" data-filter="${k}" aria-pressed="${k===filter}">${k} <span>${rows.filter(r=>has(r,k)).length}</span></button>`)}</div>
+        <div class="sub-bar muted"><span>${visible.length} of ${rows.length} files on this page</span>
+        <div class="mq-row">${page>1?html`<a class="mq-link" href="${go(page-1)}">Previous</a>`:''}${!copy?'Page '+page:''}
+        ${data.more?html`<a class="mq-link" href="${go(page+1)}">Next</a>`:''}</div></div>
+        ${!visible.length?MQ.empty('No files in this view','Change the filter or search another title.','subtitles'):
+          html`<div class="mq-panel sub-list"><div class="sub-line sub-label"><span>Title and file</span><span>Subtitle tracks</span><span>Preference check</span><span>Review</span></div>
+            ${visible.map(r=>html`<div class="sub-line">
+              ${facts(r.f)}
+              <div>${r.known.length?r.known.map(t=>html`<div>${language(t.language)} ${flags(t).join(' · ')} <small>${kindOf(t)}</small></div>`):
+                html`<span class="muted">${r.all.length?'Reported only':'No confirmed tracks'}</span>`}</div>
+              <div><strong class="mq-row"><i class="mq-dot" data-tone="${r.state==='Preferred'?'ok':r.state==='Present'?'quiet':'warn'}"></i>${r.state}</strong><small>${r.reason}</small></div>
+              <div class="mq-stack"><a class="mq-link" href="${fileLink(r.f,'preview')}">Details</a>
+                ${r.f.tmdb?html`<a class="mq-link" href="${titleLink(r.f)}">Open title</a>`:''}</div>
+            </div>`)}</div>`}
+        <p class="muted">Missing requires both an empty server track list and a checked folder. A file name alone cannot verify subtitle timing.</p>`);
+      const form=$('[data-search]',body);
+      if(form)form.onsubmit=e=>{e.preventDefault();location.assign(link(lib.id,null,{q:$('input',form).value.trim()}));};
+      body.querySelectorAll('[data-filter]').forEach(btn=>btn.onclick=()=>{filter=btn.dataset.filter;inventory();$('[data-filter][aria-pressed=true]',body).focus();});
+    }
+
+    function preferences(){
+      body.innerHTML=String(html`<div class="sub-split">
+        <form class="mq-panel mq-stack"><h2>Preferences for ${lib.name}</h2>
+        <label class="mq-field">Language or dialect<select name="lang" class="mq-select">${codes.map(c=>html`<option value="${c}">${language(c)}</option>`)}</select></label>
+        <label><input name="forced" type="checkbox"> Require forced dialogue</label>
+        <label><input name="sdh" type="checkbox"> Require SDH captions for deaf and hard of hearing viewers</label>
+        <p class="muted">Preview only in this desktop tab. No files, provider settings or automation rules change.</p>
+        <button class="mq-btn mq-btn--primary">Preview inventory</button></form>
+        <div class="mq-panel mq-stack"><h2>Match rules</h2>
+        <p>Standard dialogue excludes forced-only tracks. A language accepts its regional dialects. A specific dialect needs the same region. When both flags are checked, one track must meet both.</p>
+        <p>Embedded tracks come from Plex. Separate files come from a matching video and folder on disk. An unconfirmed report stays visible in Details.</p>
+        <p data-estimate role="status"></p></div></div>`);
+      const form=$('form',body),fields=form.elements;
+      fields.lang.value=prefs.lang; fields.forced.checked=prefs.forced; fields.sdh.checked=prefs.sdh;
+      const next=()=>({lang:fields.lang.value,forced:fields.forced.checked,sdh:fields.sdh.checked});
+      form.oninput=()=>{ const p=next(); $('[data-estimate]',body).textContent=phrase(p)+' matches '+data.files.filter(f=>assess(f,p).state==='Preferred').length+' of '+data.files.length+' files on this page.'; };
+      form.oninput();
+      form.onsubmit=e=>{
+        e.preventDefault(); Object.assign(prefs,next());
+        try{sessionStorage.setItem(prefKey,JSON.stringify(prefs));}catch{}
+        filter='All';MQ.hash.set({tab:null});
+      };
+    }
+    function preview(){
+      if (!data.files.length) { body.innerHTML=String(MQ.empty('No files listed','Check the library link or clear the search.','subtitles',html`<a class="mq-link" href="${link(lib.id)}">Inventory</a>`));return; }
+      if (!copy) {
+        body.innerHTML=String(html`<h2>Choose a file to review</h2><p class="muted">Preview example matches against one edition or episode. No subtitle providers are contacted.</p>
+          <div class="mq-panel sub-list">${data.files.map(f=>html`<a class="sub-choose" href="${fileLink(f,'preview')}">${facts(f)} ${MQ.icon('right')}</a>`)}</div>
+          ${data.more?html`<a class="mq-link" href="${link(lib.id,'preview',{q,page:page+1})}">Next page</a>`:''}`);
+        return;
+      }
+      const file=data.files[0], r=assess(file,prefs);
+      body.innerHTML=String(html`<div class="sub-bar"><a class="mq-link" href="${link(lib.id)}">All files in ${lib.name}</a>
+        ${file.tmdb?html`<a class="mq-link" href="${titleLink(file)}">Open title</a>`:''}</div>
+        <div class="sub-split">
+          <div class="mq-panel mq-stack">${facts(file)}
+            <span class="muted">${fmt.size(file.size)} · Copy ${file.copy}</span>
+            <h2>${r.state}</h2><p>${r.reason} · ${phrase(prefs)}</p>
+            <h3>Track evidence</h3>
+            ${r.all.map(t=>html`<div class="sub-evidence"><strong>${language(t.language)} · ${t.codec||'Format unknown'} ${flags(t).join(' · ')}</strong>
+              <small>${kindOf(t)}${t.sdh==null?' · SDH unknown':''}${t.forced==null?' · Forced status unknown':''}</small></div>`)}
+            <p class="muted">${!file.readable?'Plex has not confirmed a readable video. Server tracks are unverified.':r.reported?'Plex supplied a track list.':'Plex did not report tracks.'}
+              ${r.checked?'Checked the video folder.':file.folder?'Could not verify the video or its folder.':'No local root configured.'}
+              ${r.unconfirmed?'A reported external track could not be matched on disk.':''}</p>
+          </div><div class="mq-panel mq-stack" data-comparison>
+            <h2>Provider preview</h2>
+            <p>Example results for ${phrase(prefs)}. No provider is connected. Downloading and placement are unavailable.</p>
+            <div class="sub-evidence"><strong>Exact edition or episode</strong><small>Example A · Available · 2 queries left</small>
+            Same release and duration. Timing still needs verification.</div>
+            <div class="sub-evidence"><strong>Ambiguous version</strong><small>Example B · Rate limited</small>
+            A matching title alone cannot identify this copy. Hold for review.</div>
+          </div>
+        </div>`);
+      MQ.subtitleComparison?.($('[data-comparison]',body),file,prefs,lib);
+    }
+    MQ.tabs.mount($('[data-tabs]',root),[{id:'inventory',label:'Inventory'},{id:'preferences',label:'Preferences'},{id:'preview',label:'Provider preview'}],
+      id=>({inventory,preferences,preview})[id]());
+  };
+})();

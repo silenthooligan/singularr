@@ -11,6 +11,7 @@
 //! catalog's copies. Every route needs a caller with `read`.
 
 mod native_history;
+mod subtitle_library;
 mod subtitles;
 pub(super) mod title_art;
 
@@ -1621,6 +1622,7 @@ async fn browse_list(
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/library/subtitles", get(subtitle_library::inventory))
         .route("/metadata/titles/{kind}/{tmdb}", get(title_record))
         .route(
             "/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}",
@@ -1642,6 +1644,7 @@ pub fn router() -> Router<AppState> {
 #[derive(OpenApi)]
 #[openapi(paths(
     title_record,
+    subtitle_library::inventory,
     title_art::get_image,
     title_credits,
     movie_companions,

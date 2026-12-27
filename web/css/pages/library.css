@@ -62,3 +62,27 @@
     .lv-chapter .mq-btn { font-size: 0; gap: 0; inline-size: 28px; padding: 0; }
   }
 }
+
+@layer pages {
+  .sub-work [data-body] { padding-top:var(--s4); }
+  .sub-work .sub-bar, .sub-work .sub-choose { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:var(--s4); }
+  .sub-work .sub-bar label, .sub-work .sub-filters { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+  .sub-work form[data-search] { flex-wrap:nowrap; width:min(460px,52%); }
+  .sub-work form[data-search] input { flex:1; min-width:0; }
+  .sub-work .sub-filters { margin-bottom:var(--s3); gap:6px; }
+  .sub-work .sub-filters button { box-shadow:none; }
+  .sub-work .sub-filters button span { border-radius:5px; min-width:1.5em; background:var(--raised-2); text-align:center; font-variant-numeric:tabular-nums; }
+  .sub-work .sub-line .mq-stack { gap:5px; }
+  .sub-work .sub-filters button[aria-pressed=true] { color:var(--accent-text); border-color:currentColor; }
+  .sub-work .sub-line { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(0,1fr) minmax(0,1fr) 92px; gap:16px; align-items:center; }
+  .sub-work .sub-line, .sub-work .sub-choose { padding:var(--s4); overflow-wrap:anywhere; border-bottom:1px solid var(--line); margin:0; }
+  .sub-work .sub-label { color:var(--text-2); font-size:var(--fs-sm); font-weight:600; }
+  .sub-work small { display:block; color:var(--text-2); }
+  .sub-work .sub-name { min-width:0; flex:1 1 0; display:grid; gap:3px; overflow-wrap:anywhere; }
+  .sub-work .sub-name small { font-family:var(--mono); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .sub-work .sub-list { padding:0; margin-bottom:var(--s4); }
+  .sub-work .sub-split { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--s4); align-items:start; }
+  .sub-work .sub-split .mq-panel { padding:var(--s5); overflow-wrap:anywhere; }
+  .sub-work h2 { font-size:var(--fs-lg); }
+  .sub-work .sub-evidence { padding-top:var(--s3); border-top:1px solid var(--line); }
+}

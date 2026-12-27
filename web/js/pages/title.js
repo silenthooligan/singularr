@@ -8,6 +8,9 @@
   const show = id.startsWith('show-');
   const kind = show ? 'show' : 'movie';
   const chosen = matchMedia('(min-width: 901px)').matches ? MQ.param('library') : null;
+  let subtitleFile;
+  // An episode summary can only show one version. Keep a route to the selected one.
+  const subtitleBack = () => MQ.to('library',{workspace:'subtitles',library:chosen,copy:subtitleFile.copy,stamp:subtitleFile.stamp},{tab:'preview'});
   const fileSource = f => {
     if (!f.manager) return f.library || '';
     const services = MQ.workspace?.integrations || [];
@@ -1063,6 +1066,11 @@
       $('table', table).setAttribute('aria-label', 'Movie files');
     }
     wireCompanions(t, root);
+    const requestedCopy = subtitleFile?.copy;
+    if (requestedCopy && matchMedia('(min-width: 901px)').matches) {
+      const row = $$('[data-file]',host).find(el=>String(byId(el.dataset.file)?.copyId)===requestedCopy);
+      if (row && /^[1-9][0-9]*$/.test(requestedCopy)) details(row);
+    }
     /* The details button stays bound to its copy when the table is sorted. */
     host.addEventListener('click', e => {
       const el = e.target.closest('[data-file], .mq-file--run'); if (!el) return;
@@ -1220,12 +1228,19 @@
       if (box && !box.hidden) F.keepFocus(box, () => { box.innerHTML = String(F.panel(efacets, all, ch, fmore)); });
     }
     /* A season the record lists only by count gets its episodes from the server when it is opened. */
+    let reveal = subtitleFile?.copy;
+    const openSelection = s => {
+      if (!reveal || !host.isConnected || !matchMedia('(min-width: 901px)').matches ||
+          String(s?.number)!==wanted || !/^[1-9][0-9]*$/.test(reveal)) return;
+      const ep=s.eps.find(e=>String(e.file?.copyId)===reveal && String(e.number)===MQ.hash.get('episode'));
+      if (ep) {reveal=null;episodeDrawer(t,s,ep,stateOfEp);}
+    };
     const fill = async s => {
-      if (!s || s.asked || s.episodes?.length) return;
+      if (!s || s.asked || s.episodes?.length) { if (s) openSelection(s); return; }
       s.asked = true;
       const r = await MQ.season(id, s.number);
       const eps = r?.episodes || (Array.isArray(r) ? r : null);
-      if (eps?.length) { s.eps = eps; s.episodes = eps; s.listed = true; paint(); }
+      if (eps?.length) { s.eps = eps; s.episodes = eps; s.listed = true; paint(); openSelection(s); }
       else if (MQ.live) {
         s.asked = false;
         s.eps.forEach(e => { e.waiting = 'Episode details unavailable. Reopen the season to retry.'; });
@@ -1555,6 +1570,19 @@
   MQ.page({
     id: show ? 'shows' : 'movies', title: 'Title', flush: true,
     async render(root) {
+      const copy=MQ.hash.get('copy'), stamp=MQ.hash.get('stamp');
+      if (chosen && (stamp || copy)) {
+        const params=new URLSearchParams({library:chosen,copy,stamp});
+        const result=await MQ.send('GET','/library/subtitles?'+params,undefined,undefined,{cache:'no-store'});
+        const f=result.data?.files?.[0];
+        if (!result.ok || !f || f.stamp!==stamp || f.copy!==copy || kind+'-'+f.tmdb!==id ||
+            (show && (String(f.season)!==MQ.hash.get('season') || !f.episodes.some(n=>String(n)===MQ.hash.get('episode'))))) {
+          root.innerHTML=String(MQ.empty('File selection changed','Choose a file again from Subtitles.','subtitles',
+            html`<a class="mq-btn" href="${MQ.to('library',{workspace:'subtitles',library:chosen})}">Subtitle inventory</a>`));
+          return;
+        }
+        subtitleFile=f;
+      }
       const t = id ? await MQ.title(id) : null;
       if (!t) {
         root.classList.remove('mq-page--flush');
@@ -1569,7 +1597,10 @@
         document.head.append(flags);
       }
       document.title = `${t.title} · ${MQ.workspace?.name || 'Singularr'}`;
-      root.innerHTML = String(html`${hero(t)}<nav class="mq-secnav" id="secnav" aria-label="Sections"></nav>
+      root.innerHTML = String(html`${hero(t)}
+        ${subtitleFile?html`<div class="mq-wrap mq-row" data-selected-subtitle><a class="mq-link" href="${subtitleBack()}">Review subtitles for copy ${subtitleFile.copy}</a>
+          <span class="muted">The title may list a different version. This link keeps your selected file.</span></div>`:''}
+        <nav class="mq-secnav" id="secnav" aria-label="Sections"></nav>
         ${show ? seasonsBand(t) : filesBand(t)}${overviewBand(t)}${castBand(t)}${crewBand(t)}${videosBand(t)}${relatedBand(t)}${historyBand(t)}`);
       if (t.processing && MQ.proc) MQ.proc.summary();
       show ? wireSeasons(t, root) : wireFiles(t, root);
