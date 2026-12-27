@@ -1488,6 +1488,10 @@ pub fn router() -> Router<AppState> {
             get(libraries).post(super::defined_libraries::create_library),
         )
         .route(
+            "/libraries/readiness",
+            get(super::library_readiness::library_readiness),
+        )
+        .route(
             "/libraries/options",
             get(super::defined_libraries::library_editor_options),
         )
@@ -1523,6 +1527,7 @@ pub fn router() -> Router<AppState> {
     super::defined_libraries::apply_scan,
     super::defined_libraries::library_editor_options,
     super::defined_libraries::library_folders,
+    super::library_readiness::library_readiness,
     super::library_configuration::read,
     super::library_configuration::update,
     people

@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.3.7-dev.1"
+    "version": "0.3.8-dev.1"
   },
   "paths": {
     "/api/v1/account": {
@@ -5526,6 +5526,84 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/LibraryCreationOptions"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/libraries/readiness": {
+      "get": {
+        "tags": [
+          "catalog"
+        ],
+        "summary": "Current library identity and readiness for this caller. Reading this report\nneither contacts a service nor authorizes a command. Each step stands alone.",
+        "description": "**Grant:** `library`, whole or narrowed.",
+        "operationId": "library_readiness",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "query",
+            "description": "Select one definition, including a missing or retired one.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "description": "Compare the revision a client last saw. Requires a definition ID.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryReadinessReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -31441,6 +31519,16 @@
           }
         }
       },
+      "LibraryIdentity": {
+        "type": "string",
+        "enum": [
+          "active",
+          "archived",
+          "sectionOnly",
+          "missing",
+          "changed"
+        ]
+      },
       "LibraryManagementOptions": {
         "type": "object",
         "required": [
@@ -31860,6 +31948,124 @@
           "unexplained": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "LibraryReadiness": {
+        "type": "object",
+        "required": [
+          "identity",
+          "link",
+          "monitoring",
+          "search",
+          "submission",
+          "import",
+          "discovery",
+          "playback",
+          "processing"
+        ],
+        "properties": {
+          "definitionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A discovered section does not have a definition ID or revision."
+          },
+          "discovery": {
+            "$ref": "#/components/schemas/ReadinessStep"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/LibraryIdentity"
+          },
+          "import": {
+            "$ref": "#/components/schemas/ReadinessStep"
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "link": {
+            "$ref": "#/components/schemas/SectionLink"
+          },
+          "manager": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The selected manager of a Connected library. Never inferred from its name."
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Mode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "monitoring": {
+            "$ref": "#/components/schemas/ReadinessStep"
+          },
+          "observed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Binding",
+                "description": "Server identity and section are visible only with settings access."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "playback": {
+            "$ref": "#/components/schemas/ReadinessStep"
+          },
+          "processing": {
+            "$ref": "#/components/schemas/ReadinessStep"
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "search": {
+            "$ref": "#/components/schemas/ReadinessStep"
+          },
+          "sourceLibrary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The observed row. Definitions receive this ID only for a unique match."
+          },
+          "submission": {
+            "$ref": "#/components/schemas/SubmissionRoutes"
+          }
+        }
+      },
+      "LibraryReadinessReport": {
+        "type": "object",
+        "required": [
+          "evaluatedAt",
+          "records"
+        ],
+        "properties": {
+          "evaluatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Evaluation time, never substituted for an observation time."
+          },
+          "records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibraryReadiness"
+            }
           }
         }
       },
@@ -40052,6 +40258,50 @@
           }
         }
       },
+      "ReadinessState": {
+        "type": "string",
+        "enum": [
+          "ready",
+          "blocked",
+          "restricted",
+          "unknown",
+          "stale",
+          "disabled",
+          "delegated"
+        ]
+      },
+      "ReadinessStep": {
+        "type": "object",
+        "description": "Ready means that this step's library-level prerequisites are met. No step\nproves availability of a particular release, device, file or title.",
+        "required": [
+          "state",
+          "reason",
+          "evidence",
+          "next"
+        ],
+        "properties": {
+          "evidence": {
+            "type": "string"
+          },
+          "next": {
+            "type": "string"
+          },
+          "observedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Time of the underlying observation. Absent for configuration and grants."
+          },
+          "reason": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReadinessState"
+          }
+        }
+      },
       "ReasonView": {
         "type": "object",
         "description": "Why an offer is or is not taken, in a few words.",
@@ -43514,6 +43764,16 @@
           }
         }
       },
+      "SectionLink": {
+        "type": "string",
+        "enum": [
+          "unbound",
+          "unverified",
+          "matched",
+          "ambiguous",
+          "missing"
+        ]
+      },
       "SectionView": {
         "type": "object",
         "required": [
@@ -45450,6 +45710,21 @@
           "unknown",
           "optional"
         ]
+      },
+      "SubmissionRoutes": {
+        "type": "object",
+        "required": [
+          "torrent",
+          "usenet"
+        ],
+        "properties": {
+          "torrent": {
+            "$ref": "#/components/schemas/ReadinessStep"
+          },
+          "usenet": {
+            "$ref": "#/components/schemas/ReadinessStep"
+          }
+        }
       },
       "SubtitleTrack": {
         "type": "object",

@@ -91,6 +91,8 @@ mod import_receipts_down;
 mod library_configuration;
 #[path = "db_cases/library_folders.rs"]
 mod library_folders;
+#[path = "db_cases/library_readiness.rs"]
+mod library_readiness;
 #[path = "db_cases/library_types.rs"]
 mod library_types;
 #[path = "db_cases/manager_acts.rs"]
