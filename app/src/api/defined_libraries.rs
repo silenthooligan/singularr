@@ -418,6 +418,10 @@ fn visible_definition(caller: &Caller, mut record: DefinedLibrary) -> DefinedLib
     if !caller.allows(Need::read(Area::Settings)) {
         record.definition.destinations.clear();
     }
+    // A read-only route check exposes only whether the editor set a category.
+    if !caller.allows(Need::change(Area::Library, "configuration")) {
+        record.definition.download_category = None;
+    }
     record
 }
 

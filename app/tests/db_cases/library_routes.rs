@@ -132,6 +132,20 @@ async fn protocol_selection_does_not_fall_back_to_a_different_client() {
         "restricted"
     );
     assert!(key["native"].get("category").is_none());
+    assert_eq!(key["native"]["categorySet"], true);
+    let definition = "/api/v1/libraries/films";
+    assert_eq!(
+        get_ok(&app, definition).await["definition"]["downloadCategory"],
+        "movies"
+    );
+    for reader in [&read_key, &limited] {
+        for path in [definition, "/api/v1/libraries/films?revision=1"] {
+            let (status, _, data) =
+                call(&app, "GET", path, &[("authorization", reader)], None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(data["definition"].get("downloadCategory").is_none());
+        }
+    }
     assert_eq!(
         call(&app, "GET", PATH, &[("authorization", &limited)], None)
             .await

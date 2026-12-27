@@ -116,6 +116,9 @@ def check(browser, base, width):
     expect(row.filter(has_text="/media/shows")).to_contain_text("Free space in the Shows library.")
     expect(row.filter(has_text="/media/shows")).to_contain_text("Blocked")
     assert reads[-1] == int(gib*2.5)
+    if width >= 901:
+        folders = panel.locator("[data-storage-route]")
+        expect(folders).to_have_attribute("href", "/settings#tab=folders&requiredBytes=" + str(int(gib*2.5)))
     layout("activity")
     if width <= 720:
         panel.get_by_role("combobox",name="Sort by").select_option("availableBytes")
@@ -149,6 +152,8 @@ def check(browser, base, width):
     size.fill("")
     refresh.press("Enter")
     expect(panel).to_contain_text("No storage folders reported")
+    if width >= 901:
+        expect(folders).to_have_attribute("href", "/settings#tab=folders")
     state["reply"] = "ok"
     refresh.press("Enter")
     expect(row.filter(has_text="/media/shows")).to_contain_text("Ready")
@@ -163,6 +168,14 @@ def check(browser, base, width):
     link.press("Enter")
     expect(row.filter(has_text="/media/shows")).to_contain_text("Blocked")
     assert reads[-1] == download["size"]
+    if width >= 901:
+        expect(folders).to_have_attribute("href", "/settings#tab=folders&requiredBytes=" + str(download["size"]))
+        size.fill("4.5")
+        size.press("Enter")
+        expect(folders).to_have_attribute("href", "/settings#tab=folders&requiredBytes=" + str(int(gib*4.5)))
+        expect(refresh).to_be_enabled()
+        folders.press("Enter")
+        expect(page).to_have_url(base + "/settings#tab=folders&requiredBytes=" + str(int(gib*4.5)))
     expect(page.get_by_role("dialog")).to_have_count(0)
     count = len(reads)
     state["kind"] = "key"

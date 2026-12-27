@@ -61,6 +61,9 @@
       const order = (MQ.SETTINGS || []).map(x => x[0]);
       sections.sort((a, b) => (order.indexOf(a.id) + 1 || 99) - (order.indexOf(b.id) + 1 || 99));
       MQ.setSettingsSections(sections);
+      if (MQ.librarySetup.desktop() && MQ.folderRoutes()) {
+        sections.push({id:'folders', label:'Library folders', groups:[], panels:['folders']});
+      }
       const iconOf = id => (MQ.SETTINGS || []).find(x => x[0] === id)?.[2] || 'settings';
       const current = () => (sections.some(s => s.id === MQ.hash.get('tab')) ? MQ.hash.get('tab') : sections[0]?.id);
 
@@ -988,6 +991,11 @@
       }
 
       /* --------------------------------------------------------- libraries */
+      PANELS.folders = slot => {
+        const view = MQ.libraryRoutes(slot, ws);
+        openers.folders = view.select;
+        releaseView = view.release;
+      };
       PANELS.libraries = async slot => {
         const inventory = await get('libraries.json');
         const libs = inventory?.libraries || [];
@@ -1007,6 +1015,7 @@
         const sectionKind = k => (k === 'video' ? 'homevideo' : k);
         const setup = MQ.librarySetup;
         const canGuide = l => setup.canGuide(l, inventory);
+        const foldersLink = l => setup.media(l) && MQ.folderRoutes() ? html`<a class="mq-btn mq-btn--sm" data-library-route href="#tab=folders&library=${encodeURIComponent(l.id)}">Folders</a>` : '';
         const guideButton = l => canGuide(l) ? html`<button type="button" class="mq-btn mq-btn--sm" data-native-library="${l.id}">${setup.label(l)}</button>` : '';
         const mounts = inventory?.mounts || [];
         const mountOf = (kind, purpose = 'library') => mounts.find(m => m.kind === kind && m.purpose === purpose);
@@ -1025,7 +1034,7 @@
                 ${l.ownerDefined ? html`<small>${setup.media(l) ? 'Import destination' : 'Read from'}</small>${l.roots?.length ? l.roots.map(p => html`<code>${p}</code>`) : 'None assigned'}`
                   : html`<small>${l.plexKey ? 'Plex catalog' : 'Catalog'}</small>${(l.locations || []).map(p => html`<code>${p}</code>`)}${setup.media(l) ? 'No Native destination' : ''}`}</span>` },
               { key:'setup', label:'Setup', sort:false, always:true, render:l => html`<div class="st-folder-actions">
-                <button type="button" class="mq-btn mq-btn--sm" data-folders-library="${l.id}">Folders</button>${guideButton(l)}</div>` },
+                ${foldersLink(l)}${guideButton(l)}<button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-folders-library="${l.id}">Details</button></div>` },
             ] : [
             { key: 'manager', label: 'Management', m: 'sub', value: l => l.manager ? intName(l.manager) : l.management || '', render: l => l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : l.management === 'native' ? 'Singularr Native' : l.management === 'catalog' ? 'Catalog only' : html`<span class="muted">Unassigned</span>` },
             { key: 'profile', label: 'Quality profile', m: 'hide', cls: 'hide-lg', value: l => (l.profile ? profName(l.profile) : ''), render: l => (l.profile ? profName(l.profile) : l.management === 'catalog' ? '' : html`<span class="faint">None</span>`) },
@@ -1365,7 +1374,7 @@
             title: l.name, sub: `${KIND[l.kind] || humanize(l.kind)}${l.plexKey ? ` · Section ${l.plexKey}` : ''}`, wide: true, cls: 'st-drawer',
             art: html`<span class="st-mono st-mono--lg">${icon(l.kind)}</span>`,
             body: html`${setup.media(l) ? html`<div class="st-folder-actions"><b>${setup.owner(l, intName)}</b>
-                <button type="button" class="mq-btn mq-btn--sm" data-library-map>Folders</button>${guideButton(l)}</div>
+                ${foldersLink(l)}${guideButton(l)}</div>
               <div class="st-library-checks" data-library-checks aria-live="polite"></div>` : ''}
               <h4 data-folder-title tabindex="-1">${!l.ownerDefined ? 'Plex folders' : reads ? 'Folders' : 'Destination folders'}</h4>
               ${l.wholeSectionScan && l.canConfigure ? html`<p class="st-fine" data-whole-section>At least one destination has no Plex folder. Imports there ask Plex to scan the whole section. Choose Edit configuration to set its Plex folder.</p>` : ''}
@@ -1390,7 +1399,6 @@
           $('[data-apply-scan]', drawer.el)?.addEventListener('click', () => applyScan(l));
           $('[data-edit-library]', drawer.el)?.addEventListener('click', () => configure(l));
           $('[data-native-library]', drawer.el)?.addEventListener('click', () => startNative(l.id));
-          $('[data-library-map]', drawer.el)?.addEventListener('click', () => $('[data-folder-title]', drawer.el).focus());
           if (setup.media(l)) setup.checks($('[data-library-checks]', drawer.el), l, intName);
           if (MQ.hash.get('open') !== id) MQ.hash.set({ open: id });
         }
@@ -1796,6 +1804,7 @@
 
       /* ------------------------------------------------------------ page events */
       function openFromHash() {
+        if (drawn === 'folders') { openers.folders?.(); return; }
         if (drawn === 'integrations' && !openers.integration) return;
         if (drawn === 'libraries' && openers.library && MQ.librarySetup.desktop()) {
           const native = MQ.hash.get('native');

@@ -1144,6 +1144,7 @@
   };
   const libPage = l => ({ movie: ['movies'], show: ['shows'], music: ['music'] }[l.kind] || ['library', { id: l.id }]);
   const libKey = l => ({ movie: 'movies', show: 'shows', music: 'music' }[l.kind] || 'library:' + l.id);
+  MQ.folderRoutes = () => ['workspace', 'setup'].includes(MQ.face) && MQ.permits('settings') && MQ.permits('library');
   function navTree(ws, desktop = true) {
     const c = ws.counts || {};
     const sub = (label, hash) => ({ label, hash: hash || {} });
@@ -1173,11 +1174,12 @@
         const twins = (ws.libraries || []).filter(x => x.kind === l.kind);
         const scoped = (twins.length > 1 || l.ownerDefined) && ['movie', 'show'].includes(l.kind);
         return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l,
-          children: [...views(l.kind), ...(desktop && MQ.face === 'workspace' && MQ.permits('settings') && MQ.permits('library') && ['movie','show'].includes(l.kind)
-            ? [{label: 'Folders', page: 'settings', hash: {tab:'libraries', open:l.id}},
+          children: [...views(l.kind), ...(desktop && MQ.folderRoutes() && ['movie','show'].includes(l.kind)
+            ? [{label: 'Folders', page: 'settings', hash: {tab:'folders', library:l.id}},
               ...((l.ownerDefined || l.plexKey) && MQ.permits('library', 'singularr', 'configuration')
                 ? [{label: l.ownerDefined && l.management === 'native' ? 'Edit Native' : 'Set up Native', page:'settings', hash:{tab:'libraries', native:l.id}}] : [])] : [])] };
       }),
+      ...(desktop && MQ.folderRoutes() ? [{id:'folders', label:'Library folders', icon:'disk', page:'settings', hash:{tab:'folders'}}] : []),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.permits('library') ? [{ id:'subtitles', label:'Subtitles', icon:'subtitles', page:'library', query:{workspace:'subtitles',library:MQ.param('workspace')==='subtitles'?MQ.param('library'):null},
         children:[sub('Inventory'),sub('Preferences',{tab:'preferences'}),sub('Provider preview',{tab:'preview'})] }] : []),
       ...(desktop ? watching : []),
@@ -1260,7 +1262,7 @@
       const saved = stored('mq:nav:' + key);
       const open = kids.length && (saved === '1' || (cur && (desktopNav?.matches || saved !== '0')));
       return html`<div class="mq-nav-group" data-nav="${key}"${raw(open ? ' data-open="1"' : '')}>
-        <div class="mq-nav-row"><a class="mq-nav-item${kids.length ? ' mq-nav-item--parent' : ''}" href="${MQ.to(it.page, it.query)}"${raw(cur ? ' aria-current="page"' : '')} aria-label="${it.label}" data-tip-rail="${it.label}">${icon(it.icon)}<span>${it.label}</span>${it.count ? html`<span class="mq-nav-count"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}>${fmtNum(it.count)}</span>` : ''}</a>
+        <div class="mq-nav-row"><a class="mq-nav-item${kids.length ? ' mq-nav-item--parent' : ''}" href="${MQ.to(it.page, it.query, it.hash)}"${raw(cur ? ' aria-current="page"' : '')} aria-label="${it.label}" data-tip-rail="${it.label}">${icon(it.icon)}<span>${it.label}</span>${it.count ? html`<span class="mq-nav-count"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}>${fmtNum(it.count)}</span>` : ''}</a>
         ${kids.length ? html`<button type="button" class="mq-nav-caret" data-nav-toggle="${key}" aria-label="${it.label} pages" aria-expanded="${open ? 'true' : 'false'}">${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
         ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => child(it, k))}</div>` : ''}</div>`;
     };
@@ -1280,6 +1282,13 @@
   /* Which sub-page the address is on: the child whose hash keys all match; a child without keys stands for "none of them set". */
   function paintNav() {
     const h = readHash(); const here = herePage();
+    if (here === 'settings' && desktopNav?.matches && MQ.folderRoutes()) {
+      for (const id of ['folders', 'settings']) {
+        const a = $('.mq-nav-group[data-nav="' + id + '"] .mq-nav-item');
+        if (id === (h.tab === 'folders' ? 'folders' : 'settings')) a?.setAttribute('aria-current','page');
+        else a?.removeAttribute('aria-current');
+      }
+    }
     $$('.mq-nav-group').forEach(g => {
       const subs = $$('.mq-nav-subitem', g); if (!subs.length) return;
       const keys = new Set(subs.flatMap(a => Object.keys(JSON.parse(a.dataset.hash))));
@@ -1288,7 +1297,7 @@
       const state = { ...h };
       if (here === 'stats' && MQ.live && h.tab === 'now') delete state.tab;
       if (here === 'activity' && !h.tab && !h.kind) state.tab = 'queue';
-      if (here === 'settings' && desktopNav?.matches && !subs.some(a => JSON.parse(a.dataset.hash).tab === h.tab)) {
+      if (here === 'settings' && g.dataset.nav === 'settings' && desktopNav?.matches && h.tab !== 'folders' && !subs.some(a => JSON.parse(a.dataset.hash).tab === h.tab)) {
         state.tab = JSON.parse(subs[0].dataset.hash).tab;
       }
       let best = null; let most = -1;
@@ -1622,7 +1631,7 @@
     let rows = null; let hits = []; let at = -1; let seq = 0; let timer;
     const KIND = { library: 'In the library', movie: 'Movies', show: 'Shows', title: 'Movies and shows', person: 'People', collection: 'Collections', album: 'Albums', artist: 'Artists', page: 'Pages' };
     const ORDER = ['library', 'movie', 'show', 'title', 'person', 'collection', 'album', 'artist', 'page'];
-    const pages = navTree(ws).filter(it => !it.group).flatMap(it => [{ label: it.label, href: MQ.to(it.page, it.query), icon: it.icon }, ...(it.children || []).map(k => ({ child: true, label: `${it.label}: ${k.label}`, href: childHref(it, k), icon: it.icon }))]);
+    const pages = navTree(ws).filter(it => !it.group).flatMap(it => [{ label: it.label, href: MQ.to(it.page, it.query, it.hash), icon: it.icon }, ...(it.children || []).map(k => ({ child: true, label: `${it.label}: ${k.label}`, href: childHref(it, k), icon: it.icon }))]);
     const all = () => MQ.to('search', { q: input.value.trim() });
     paletteSource.pages = () => pages.map(p => ({ kind: 'page', ...p }));
     /* The palette finds titles, people and collections the way this field does: the server's search, or the sample's index. */
