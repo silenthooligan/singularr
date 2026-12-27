@@ -27,7 +27,7 @@ wasm-bindgen = { version = "=0.2.130", optional = true }
 
 [dev-dependencies]
 # The render's tests run on Tokio, as the server does.
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
 [features]
 # No feature by default: the server takes `ssr`, cargo leptos builds the browser's side with

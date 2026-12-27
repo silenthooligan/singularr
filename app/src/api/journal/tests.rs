@@ -261,6 +261,20 @@ fn every_kind() -> Vec<Event> {
             act_body("pending", None),
         ),
         ev(
+            "processing_protection_set",
+            "title",
+            "7",
+            "user:owner@example.org",
+            json!({"kind":"movie","tmdb_id":603}),
+        ),
+        ev(
+            "processing_protection_cleared",
+            "title",
+            "7",
+            "user:owner@example.org",
+            json!({"kind":"movie","tmdb_id":603}),
+        ),
+        ev(
             "processing_rule_saved",
             "rule",
             "3",
@@ -357,6 +371,83 @@ fn every_kind() -> Vec<Event> {
             "2",
             "user:owner@example.org",
             json!({"version": 2, "previous": 1, "action": "list_saved", "subject": "list:tier-1", "hash": "abc", "profiles": 4, "lists": 1, "rules": 0}),
+        ),
+        ev(
+            "owner_setup_code_made",
+            "owner_account",
+            "1",
+            "console",
+            json!({}),
+        ),
+        ev(
+            "owner_reset_code_made",
+            "owner_account",
+            "1",
+            "console",
+            json!({}),
+        ),
+        ev(
+            "owner_account_created",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({}),
+        ),
+        ev(
+            "owner_signed_in",
+            "owner_session",
+            "1",
+            "user:owner@example.org",
+            json!({"how":"password"}),
+        ),
+        ev(
+            "owner_signed_out",
+            "owner_session",
+            "1",
+            "user:owner@example.org",
+            json!({}),
+        ),
+        ev(
+            "owner_session_ended",
+            "owner_session",
+            "1",
+            "user:owner@example.org",
+            json!({}),
+        ),
+        ev(
+            "owner_password_reset",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({"sessions_ended":2,"second_factor_removed":true}),
+        ),
+        ev(
+            "owner_password_changed",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({"sessions_ended":1}),
+        ),
+        ev(
+            "owner_second_factor_on",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({"recovery_codes":8}),
+        ),
+        ev(
+            "owner_second_factor_off",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({}),
+        ),
+        ev(
+            "owner_recovery_codes_made",
+            "owner_account",
+            "1",
+            "user:owner@example.org",
+            json!({"recovery_codes":8}),
         ),
         ev(
             "key_created",
@@ -513,6 +604,20 @@ fn every_kind() -> Vec<Event> {
             "3",
             "user:owner@example.org",
             json!({"channel_id": 3, "name": "Ops", "type": "slack", "enabled": false, "events": [], "kinds": [], "changed": []}),
+        ),
+        ev(
+            "demand_reported",
+            "title",
+            "7",
+            "key:8:Reporter",
+            json!({"title_id":7,"kind":"show","tmdb_id":42,"title":"Original title","observed_at":"2026-12-20T20:00:00Z"}),
+        ),
+        ev(
+            "notification_delivery_requeued",
+            "notification_channel",
+            "3",
+            "user:owner@example.com",
+            json!({"name":"Ops","delivery_id":"7","event_id":"e-12","previous_attempts":3,"previous_state":"failed"}),
         ),
         ev(
             "notification_channel_tested",
@@ -835,6 +940,14 @@ fn runs_and_channels_read_in_words() {
         "Changed: disabled and url"
     );
     assert_eq!(by("notification_channel_removed").summary, "Deleted");
+    let report = by("demand_reported");
+    assert_eq!(report.kind, "demand.reported");
+    assert_eq!(report.subject.id, "show-42");
+    assert_eq!(report.subject.label, "Original title");
+    let replay = by("notification_delivery_requeued");
+    assert_eq!(replay.kind, "notification.delivery_requeued");
+    assert_eq!(replay.subject.label, "Ops");
+    assert_eq!(replay.summary, "Queued a webhook replay");
     let tested = by("notification_channel_tested");
     assert_eq!(tested.kind, "notification.tested");
     assert_eq!(tested.summary, "Slack test to hooks.slack.com failed");
@@ -852,6 +965,24 @@ fn runs_and_channels_read_in_words() {
         (guides.actor.kind.as_str(), guides.actor.name.as_str()),
         ("system", "Guide catalog")
     );
+}
+
+#[test]
+fn a_protection_keeps_the_original_title_after_a_catalog_correction() {
+    let mut names = names();
+    for action in ["processing_protection_set", "processing_protection_cleared"] {
+        let entry = ev(
+            action,
+            "title",
+            "7",
+            "user:owner@example.org",
+            json!({"kind":"show","tmdb_id":1396,"title":"Original title"}),
+        );
+        names.titles.get_mut(&7).unwrap().tmdb_id = Some(999);
+        let subject = journal_event(&entry, &names).subject;
+        assert_eq!(subject.id, "show-1396");
+        assert_eq!(subject.label, "Original title");
+    }
 }
 
 #[test]
@@ -887,6 +1018,20 @@ fn every_kind_the_server_writes_has_a_line_in_words() {
         );
         assert_eq!(j.code, e.kind);
     }
+}
+
+#[test]
+fn journal_distinguishes_a_new_delivery_from_a_preview() {
+    let mut item = ev(
+        "request_intent_shadowed",
+        "request_intent",
+        "2",
+        "requests:shadow",
+        json!({"requested_by":"Viewer","gate":"approve","seasons":[1]}),
+    );
+    assert!(summary(&item, &names()).starts_with("Recorded, not sent"));
+    item.body["queued"] = json!(true);
+    assert!(summary(&item, &names()).starts_with("Queued for delivery"));
 }
 
 #[test]
@@ -1364,5 +1509,125 @@ fn the_upgrade_reads_as_a_plain_word() {
     assert_eq!(
         (actor.kind.as_str(), actor.id.as_str(), actor.name.as_str()),
         ("system", "upgrade:0067", "Upgrade")
+    );
+}
+
+#[test]
+fn queue_root_changes_name_the_folder_and_the_cache() {
+    let key = crate::processing::setup::ROOTS;
+    let root =
+        |id: &str| json!({"id":id,"path":format!("/queue/{id}"),"cache":format!("/cache/{id}")});
+    let change = |from: Value, to: Value, reset: bool| {
+        let event = ev(
+            "setting_changed",
+            "setting",
+            key,
+            "owner",
+            json!({"key":key,"scope":"instance","from":from,"to":to,"reset":reset}),
+        );
+        journal_event(&event, &names()).summary
+    };
+    assert_eq!(
+        change(json!([]), json!([root("media"), root("tv")]), false),
+        "Changed from none to media at /queue/media (cache /cache/media), tv at /queue/tv (cache /cache/tv)"
+    );
+    assert_eq!(
+        change(json!([root("media")]), json!([root("tv")]), false),
+        "Changed from media at /queue/media (cache /cache/media) to tv at /queue/tv (cache /cache/tv)"
+    );
+    assert_eq!(
+        change(json!([root("tv")]), json!([]), true),
+        "Reset to default: none"
+    );
+}
+
+#[test]
+fn every_owner_event_written_by_sign_in_is_in_the_journal_table() {
+    let source = include_str!("../../../../crates/singularr-platform/src/signin/mod.rs");
+    let mut emitted = BTreeSet::new();
+    // The two console commands share one event writer. Follow its callers
+    // as well as the literal event names, and flag a new shape for review.
+    for call in source.split("journal::event(").skip(1) {
+        let arg = call.trim_start();
+        if arg.starts_with(r#"&format!("owner_{kind}_code_made")"#) {
+            let mut found = false;
+            for site in source.split(".new_code(").skip(1) {
+                let kind = site.split(',').nth(1).unwrap().trim().trim_matches('"');
+                emitted.insert(format!("owner_{kind}_code_made"));
+                found = true;
+            }
+            assert!(found);
+        } else {
+            assert!(
+                arg.starts_with("\"owner_"),
+                "check the new sign-in event writer"
+            );
+            emitted.insert(arg.split('"').nth(1).unwrap().to_string());
+        }
+    }
+    let mapped: BTreeSet<String> = KINDS
+        .iter()
+        .filter(|(_, word)| word.starts_with("signin."))
+        .map(|(stored, _)| stored.to_string())
+        .collect();
+    assert!(!emitted.is_empty());
+    assert_eq!(emitted, mapped);
+    for event in every_kind().iter().filter(|e| emitted.contains(&e.kind)) {
+        assert!(
+            singularr_platform::store::OWNER_ONLY_SUBJECTS.contains(&event.subject_type.as_str())
+        );
+        let rendered = journal_event(event, &names());
+        assert!(rendered.kind.starts_with("signin."));
+        assert_eq!(rendered.subject.kind, "signin");
+    }
+}
+
+#[test]
+fn sign_in_history_names_the_effect_and_withholds_unexpected_fields() {
+    let owner = |kind: &str, body| {
+        journal_event(&ev(kind, "owner_account", "1", "console", body), &names())
+    };
+    let reset = owner(
+        "owner_password_reset",
+        json!({
+            "sessions_ended": 2, "second_factor_removed": true, "password": "withhold-this"
+        }),
+    );
+    assert!(reset.summary.contains("2 sessions"));
+    assert!(reset.summary.contains("two-factor authentication"));
+    assert!(
+        !serde_json::to_string(&reset)
+            .unwrap()
+            .contains("withhold-this")
+    );
+    let signed = owner(
+        "owner_signed_in",
+        json!({"how":"withhold-this","token":"withhold-this"}),
+    );
+    assert!(
+        !serde_json::to_string(&signed)
+            .unwrap()
+            .contains("withhold-this")
+    );
+    let codes = owner(
+        "owner_recovery_codes_made",
+        json!({"recovery_codes":["withhold-this"]}),
+    );
+    assert!(
+        !serde_json::to_string(&codes)
+            .unwrap()
+            .contains("withhold-this")
+    );
+    assert_eq!(
+        owner("owner_password_changed", json!({"sessions_ended":1})).summary,
+        "Changed the owner password and ended 1 session"
+    );
+    assert_eq!(
+        owner("owner_password_changed", json!({})).summary,
+        "Changed the owner password"
+    );
+    assert_eq!(
+        owner("owner_signed_in", json!({"how":"setup"})).summary,
+        "Signed in after setup"
     );
 }

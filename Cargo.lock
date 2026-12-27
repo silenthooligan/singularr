@@ -372,9 +372,9 @@ dependencies = [
 
 [[package]]
 name = "brotli"
-version = "9.1.5"
+version = "9.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
+checksum = "3f0a0059e8bade81e72d4f7f1c4a13f23b8463f325e2c847b0eb144fd795d8d2"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -863,9 +863,9 @@ dependencies = [
 
 [[package]]
 name = "fancy-regex"
-version = "0.21.0"
+version = "0.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
+checksum = "1996b6de38a7c9efb92dddfc0f5da1a909aa1bee8a91641da1372caa861157b7"
 dependencies = [
  "bit-set",
  "regex-automata",
@@ -1919,17 +1919,18 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libmimalloc-sys"
-version = "0.1.49"
+version = "3.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+checksum = "0c332fe7553efa50a4235f786c4d1c4f84c7d22ad125e0d5eeaaaf2bea28bbd2"
 dependencies = [
  "cc",
+ "rustversion",
 ]
 
 [[package]]
@@ -2037,9 +2038,9 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "maxminddb"
-version = "0.34.0"
+version = "0.34.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c9e49a0173dbb414d493b4120723a2a833829d7f8bf71fd80b0466fdcd17a16"
+checksum = "50e2112ecc37812c977be0f9312bd570335b8b933497d2d6a1f35e51ffd63f0c"
 dependencies = [
  "ipnetwork",
  "memchr",
@@ -2107,11 +2108,12 @@ dependencies = [
 
 [[package]]
 name = "mimalloc"
-version = "0.1.52"
+version = "3.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+checksum = "e946aba5f3f43cc5637f603fb533f7506a17908d3a0a23a9c034892fb6602217"
 dependencies = [
  "libmimalloc-sys",
+ "rustversion",
 ]
 
 [[package]]
@@ -2764,9 +2766,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags",
  "errno",
@@ -3150,7 +3152,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "singularr"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3173,7 +3175,14 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "singularr-api",
+ "singularr-connector-downloads",
+ "singularr-connector-managers",
+ "singularr-connector-metadata",
+ "singularr-connector-notifications",
+ "singularr-connector-processing",
  "singularr-connector-prowlarr",
+ "singularr-connector-requests",
+ "singularr-connector-servers",
  "singularr-connector-tautulli",
  "singularr-connector-znab",
  "singularr-core",
@@ -3196,7 +3205,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-api"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3205,8 +3214,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "singularr-connector-downloads"
+version = "0.4.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "singularr-sdk",
+ "tokio",
+]
+
+[[package]]
+name = "singularr-connector-managers"
+version = "0.4.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "singularr-core",
+ "singularr-sdk",
+ "tokio",
+]
+
+[[package]]
+name = "singularr-connector-metadata"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "singularr-sdk",
+ "tokio",
+]
+
+[[package]]
+name = "singularr-connector-notifications"
+version = "0.4.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "url",
+ "utoipa",
+]
+
+[[package]]
+name = "singularr-connector-processing"
+version = "0.4.0"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "singularr-core",
+ "singularr-sdk",
+ "tokio",
+]
+
+[[package]]
 name = "singularr-connector-prowlarr"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "serde",
@@ -3217,8 +3281,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "singularr-connector-requests"
+version = "0.4.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "singularr-sdk",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "singularr-connector-servers"
+version = "0.4.0"
+dependencies = [
+ "chrono",
+ "image",
+ "serde_json",
+ "singularr-sdk",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "singularr-connector-tautulli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "singularr-sdk",
  "tokio",
@@ -3226,7 +3314,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-connector-znab"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "hex",
  "roxmltree",
@@ -3237,7 +3325,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "fancy-regex",
@@ -3251,7 +3339,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-platform"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "async-stream",
@@ -3290,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3304,7 +3392,7 @@ dependencies = [
 
 [[package]]
 name = "singularr-ui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "any_spawner",
  "axum",
@@ -3662,18 +3750,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3717,9 +3805,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -3728,7 +3816,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -4082,9 +4170,9 @@ dependencies = [
 
 [[package]]
 name = "uuid"
-version = "1.29.3"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",

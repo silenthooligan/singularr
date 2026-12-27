@@ -17,7 +17,7 @@
 #![forbid(unsafe_code)]
 
 use singularr_sdk::error::OutboundError;
-use singularr_sdk::http::{Calls, HttpProfile, QueryEndpoint, encode_component};
+use singularr_sdk::http::{Calls, HttpProfile, QueryEndpoint};
 use singularr_sdk::kinds::{
     EngineError, EngineInfo, HistoryPage, HistoryPlay, HistoryUser, PlayHistory,
 };
@@ -101,10 +101,25 @@ pub fn calls() -> Calls {
     Calls::default().get_when(API_PATH, "cmd", &commands)
 }
 
+/// The host authenticates the fixed read endpoint and removes key material from errors.
+pub trait Endpoint: QueryEndpoint {
+    fn scrubbed(&self, text: &str) -> String;
+}
+
+pub struct Registration {
+    pub manifest: &'static Manifest,
+    pub calls: fn() -> Calls,
+    pub connect: fn(String, Arc<dyn Endpoint>) -> Tautulli,
+}
+pub const REGISTRATION: Registration = Registration {
+    manifest: &MANIFEST,
+    calls,
+    connect: Tautulli::new,
+};
+
 pub struct Tautulli {
     id: String,
-    key: String,
-    endpoint: Arc<dyn QueryEndpoint>,
+    endpoint: Arc<dyn Endpoint>,
 }
 
 fn text(v: &Value, key: &str) -> Option<String> {
@@ -233,18 +248,12 @@ pub fn users(v: &Value) -> Vec<HistoryUser> {
 }
 
 impl Tautulli {
-    /// Use the integration's id, key and configured Tautulli endpoint.
-    pub fn new(id: String, key: String, endpoint: Arc<dyn QueryEndpoint>) -> Self {
-        Self { id, key, endpoint }
+    pub fn new(id: String, endpoint: Arc<dyn Endpoint>) -> Self {
+        Self { id, endpoint }
     }
 
-    /// Text with the key replaced, as it is written and as it travels.
     pub fn scrubbed(&self, text: &str) -> String {
-        if self.key.is_empty() {
-            return text.to_string();
-        }
-        text.replace(&encode_component(&self.key), "***")
-            .replace(&self.key, "***")
+        self.endpoint.scrubbed(text)
     }
 
     /// An error of a call with every text in it scrubbed.
@@ -313,10 +322,7 @@ impl Tautulli {
         command: Command,
         params: &[(&str, String)],
     ) -> Result<Value, EngineError> {
-        let mut query = vec![
-            ("apikey", self.key.clone()),
-            ("cmd", command.name().to_string()),
-        ];
+        let mut query = vec![("cmd", command.name().to_string())];
         query.extend_from_slice(params);
         let res = self.endpoint.get(&query).await.map_err(|e| self.clean(e))?;
         let v: Value = res.json().map_err(|e| EngineError::Decode {

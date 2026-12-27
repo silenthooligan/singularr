@@ -1,0 +1,18 @@
+.mf {display:grid; gap:14px; overflow-wrap:anywhere}
+.mf h3, .mf h4, .mf p {margin:0; line-height:1.45}
+.mf-header, .mf-row, .mf-actions, .mf-title {display:flex; align-items:center; gap:12px}
+.mf-header, .mf-row, .mf-title {justify-content:space-between}
+.mf-title {margin-bottom:12px; padding:14px; background:var(--panel); border:1px solid var(--line); border-radius:var(--r)}
+.mf-actions {flex-wrap:wrap}
+.mf-actions input {flex:1 1 200px; min-width:0}
+.mf-list {border:1px solid var(--line); border-radius:var(--r); max-height:38vh;overflow:auto}
+.mf-list p,.mf-row {padding:12px 16px}
+.mf-row {width:100%; text-align:left; background:none; color:inherit; border:0}
+.mf-row + .mf-row {border-top:1px solid var(--line)}
+button.mf-row {cursor:pointer}
+button.mf-row:hover,button.mf-row:focus-visible {background:var(--head)}
+button.mf-row code {flex:1}
+.mf small,.mf-note {display:block;color:var(--text-2); font-size:var(--fs-sm)}
+.mf code {font-size:var(--fs-sm); white-space:normal; overflow-wrap:anywhere}
+.mf > code,.mf-note {padding:12px; border-radius:var(--r); background:var(--head)}
+.mf [hidden] {display:none}

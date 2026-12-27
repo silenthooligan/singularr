@@ -40,6 +40,9 @@
   .st-src .mq-icon { color: var(--text-3); inline-size: 13px; block-size: 13px; }
   .st-src code { padding: 0 5px; border-radius: 3px; background: var(--raised); color: var(--text); font-size: var(--fs-xs); line-height: 18px; }
   .st-src[data-src="saved"] .mq-icon { color: var(--ok); }
+  @media (min-width: 721px) {
+    .st-row[data-dirty] .st-src[data-src="saved"] { display: none; }
+  }
   .st-src[data-src="environment"] .mq-icon, .st-src[data-src="file"] .mq-icon { color: var(--info); }
   .st-why { display: inline-flex; align-items: flex-start; gap: 6px; color: var(--text-2); font-size: var(--fs-sm); }
   .st-why .mq-icon { inline-size: 13px; block-size: 13px; margin-block-start: 2px; flex: none; color: var(--info); }
@@ -54,6 +57,9 @@
   .st-ro .mq-tag { block-size: 22px; }
   .st-set { display: inline-flex; align-items: center; gap: 6px; }
   .st-set .mq-icon { color: var(--text-3); }
+  .st-credential { display: flex; width: 100%; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .st-credential code { flex: 1 1 110px; min-width: 0; user-select: all; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .st-credential[aria-busy] { cursor: progress; opacity: .72; }
 
   /* Controls. */
   .st-num { display: inline-flex; align-items: center; gap: 10px; }
@@ -83,6 +89,14 @@
   /* A `rows` field: a header line, one line of inputs per row, and Add. On a phone each row is a card. */
   .st-rowsedit { display: grid; gap: 6px; }
   .st-rowshead, .st-rowsitem { display: grid; grid-template-columns: minmax(72px, 0.5fr) minmax(0, 1.25fr) minmax(0, 1.25fr) 30px; gap: 6px; align-items: center; }
+  @media (min-width: 721px) {
+    [data-group="movieImports"] :is(.st-rowshead, .st-rowsitem) {
+      grid-template-columns: repeat(2, minmax(0, 1fr)) 30px;
+    }
+    [data-key="integrations.movieImports.approval4k"] :is(.st-rowshead, .st-rowsitem) {
+      grid-template-columns: minmax(72px, 0.7fr) minmax(0, 1fr) minmax(0, 1.3fr) 30px;
+    }
+  }
   .st-rowshead span { color: var(--text-2); font-size: var(--fs-sm); font-weight: 550; }
   .st-cell { display: grid; min-inline-size: 0; }
   .st-cell > span { display: none; color: var(--text-2); font-size: var(--fs-sm); }

@@ -27,6 +27,8 @@ pub mod deluge;
 pub mod feeds;
 #[cfg(feature = "ssr")]
 pub mod hush;
+#[cfg(feature = "ssr")]
+pub mod manager_connection;
 pub(crate) mod provider_accounts;
 // The processing bridge's worker flows, read for the parity of the controller's flows. Its
 // file is this repository's own: a build without `bridge-parity` has no worker flows to compare.
@@ -44,6 +46,8 @@ pub mod manifests;
 pub mod nzbget;
 #[cfg(feature = "ssr")]
 pub mod plex;
+#[cfg(feature = "ssr")]
+pub(crate) mod processors;
 #[cfg(feature = "ssr")]
 pub mod qbit;
 #[cfg(feature = "ssr")]
@@ -68,10 +72,8 @@ pub mod transmission;
 #[cfg(feature = "ssr")]
 pub use singularr_sdk::kinds::*;
 
-/// The name Singularr gives a service for itself when it hands a file over, so the
-/// service's own record of the job says who asked.
 #[cfg(feature = "ssr")]
-pub const SENDER: &str = "singularr";
+pub use singularr_connector_processing::SENDER;
 
 /// The names this product sent under before, which a service's records still hold.
 #[cfg(feature = "ssr")]

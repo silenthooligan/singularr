@@ -18,6 +18,54 @@ fn allow() -> Allowlist {
 }
 
 #[test]
+fn a_second_named_permission_is_required_in_the_same_grant() {
+    let switch = AccessSwitch::default();
+    let pair = ["edit", "import-edit"];
+    assert!(!switch.allows_all(&[]));
+    assert!(!switch.allows_all(&pair));
+    switch.set(Access::Act);
+    assert!(switch.allows("edit"));
+    assert!(!switch.allows_all(&pair));
+    switch.set_actions(["import-edit"]);
+    assert!(!switch.allows_all(&pair));
+    switch.set_actions(pair);
+    assert!(switch.allows_all(&pair));
+    switch.set_actions(["edit"]);
+    assert!(!switch.allows_all(&pair));
+}
+
+#[test]
+fn repeated_labels_have_independent_switches_at_their_registered_bases() {
+    let mut allow = Allowlist::default();
+    let films = "https://manager.example.test/films";
+    let second = "https://manager.example.test/films/second";
+    for base in [films, second] {
+        let calls = Calls::default().act_record("delete-file", Method::Delete, "/api/v3/moviefile");
+        allow.allow_integration("films", base, calls).unwrap();
+    }
+    let first = allow.switch_at("films", films).unwrap();
+    let selected = allow.switch_at("films", &format!("{second}/")).unwrap();
+    let pair = ["edit", "import-edit"];
+    first.set_actions(pair);
+    assert!(first.allows_all(&pair));
+    assert!(!selected.allows("edit"));
+    selected.set_actions(pair);
+    let live = allow.switch_at("films", second).unwrap();
+    assert!(live.allows_all(&pair));
+    selected.set_actions(["edit"]);
+    assert!(!live.allows_all(&pair));
+    assert!(first.allows_all(&pair));
+    assert!(allow.switch_at("other", second).is_none());
+    assert!(
+        allow
+            .switch_at("films", &format!("{films}/missing"))
+            .is_none()
+    );
+    allow.allow_service("films", second).unwrap();
+    assert!(allow.switch_at("films", second).is_none());
+}
+
+#[test]
 fn a_get_to_a_listed_engine_passes() {
     let a = allow();
     let (url, rule) = a
@@ -1404,4 +1452,51 @@ fn each_action_has_its_own_switch() {
     assert_eq!(listed.as_text(), "grab,search");
     assert_eq!(Grant::parse("grab; remove"), None);
     assert_eq!(Grant::parse(" , "), None);
+}
+
+#[test]
+fn record_calls_require_one_canonical_id_without_options_or_body() {
+    let mut allow = Allowlist::default();
+    let base = "http://192.0.2.50:7878/films";
+    let calls = Calls::default().act_record("delete-file", Method::Delete, "/api/v3/moviefile");
+    allow.allow_integration("films", base, calls).unwrap();
+    let access = allow.switch("films").unwrap();
+    let check = |id: &str, body: &Body| {
+        allow
+            .check_call(
+                Method::Delete,
+                &format!("{base}/api/v3/moviefile/{id}"),
+                body,
+            )
+            .is_ok()
+    };
+    assert!(!check("1", &Body::None));
+    access.set(Access::Act);
+    assert!(!check("1", &Body::None));
+    access.set_actions(["delete-file"]);
+    assert!(check("1", &Body::None));
+    assert!(check("2147483647", &Body::None));
+    for bad in [
+        "0",
+        "-1",
+        "01",
+        "2147483648",
+        "7/8",
+        "%37",
+        "7?",
+        "7?force=true",
+        "7#test",
+        "+7",
+        "bulk",
+        "editor",
+    ] {
+        assert!(!check(bad, &Body::None), "{bad}");
+    }
+    for body in [
+        Body::Json("{}".into()),
+        Body::Form(vec![]),
+        Body::Multipart(vec![]),
+    ] {
+        assert!(!check("7", &body));
+    }
 }

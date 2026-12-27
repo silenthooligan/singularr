@@ -413,6 +413,7 @@
     return new Map(choices.map(flow => [flow.key === 'health-quick' ? ':health' : ':' + flow.key, flow]));
   }
 
+  const variantKey = key => /-v[0-9a-f]{8}$/.test(key);
   /* New flow: a name, its key, and what it starts from: a video step, or a copy of a flow. */
   function newFlow(rows, controller, reload) {
     const keys = new Set(rows.map(f => f.key));
@@ -468,7 +469,7 @@
     make.addEventListener('click', async () => {
       if (make.disabled) return;
       const err = $('.fl-err', dlg.el); const n = name.value.trim(); const k = key.value.trim();
-      const why = !n ? 'Name required' : !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(k) ? 'Key: lowercase letters, digits and hyphens' : keys.has(k) || ['import', 'schema'].includes(k) ? 'Key already in use' : '';
+      const why = !n ? 'Name required' : !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(k) ? 'Key: lowercase letters, digits and hyphens' : variantKey(k) ? 'Choose a different key. This ending is reserved for worker variants.' : [...keys].some(old => variantKey(old) && old.slice(0, -10) === k) ? 'Choose a different key. An older flow uses this name with a variant ending.' : keys.has(k) || ['import', 'schema'].includes(k) ? 'Key already in use' : '';
       if (why) { err.textContent = why; return; }
       err.textContent = '';
       const from = starter.value;
@@ -577,6 +578,7 @@
         <span class="fl-version">${MQ.join([st.f.version != null ? `Version ${st.f.version}` : '', n ? MQ.plural(n, 'change') : ''], ' · ')}</span>
         <span class="mq-spacer"></span>${save}
         <button type="button" class="mq-btn" data-fmore aria-haspopup="menu">More${icon('down', 'mq-icon--sm')}</button></div>
+      ${variantKey(st.f.key) ? html`<p class="fl-pinned" role="alert">This key is reserved for worker variants. ${st.pinned ? 'Copy the file under a new name and use that name as the key.' : 'Use New flow and select this flow under Start from. Choose a new key instead of dropping the variant ending.'} Check the new flow before retiring the old one.</p>` : ''}
       ${st.pinned ? html`<p class="fl-pinned">Pinned by the flows folder <code>${st.src.folder || ''}</code></p>` : !st.editable && MQ.live ? html`<p class="fl-pinned">Read-only</p>` : ''}`);
     host.onclick = async e => {
       /* Back to the table with changes not saved asks first. */

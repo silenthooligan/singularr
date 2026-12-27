@@ -1,16 +1,65 @@
 # Quality profiles, lists and naming
 
-This document describes how a person states what they want from a file in Singularr. It replaces the long tables of scored rules on the Rules page. The scoring engine is unchanged (`singularr-core`). Traits score a release. Each verdict lists the reasons for its score. The change is in what a person edits and how Singularr stores it.
+## Try a decision before saving
+
+Open **Rules → Quality profiles** and choose a profile. Use **Try two examples** to start, or enter one release name per line. For an upgrade decision, choose a library title and paste a matching movie or single episode. The preview never downloads, imports or replaces a file.
+
+1. Check eligibility. The release must have an allowed quality, meet the minimum and clear any missing facts that could put it below the minimum. A configured size restriction needs size evidence.
+2. Compare quality steps. A lower step number wins. Within one step, add matching points and account for possible penalties. A release scoring 125 with 30 points at risk ranks behind a known 110. Open **Score and reasons** to reach the contributing preference.
+3. Check the current file. A score of 115 with a 25 point upgrade step needs at least 140 at the same rank, or more if the minimum is higher. The score cutoff stops further score upgrades. With a quality cutoff too, reaching both stops a better quality. A different cut, unknown identity or protection can still prevent replacement.
+
+Use **Edit score limits** or **Custom formats and editions** to change a draft. Clear a fixed point value to use the preference again. A preference included in the cutoff helps set the score target. Other matches may also reach that target. A list groups names, and ranking it in a profile gives matching names a weight. Saved and draft values use the same release evidence. A sample illustrates the effect on those files only.
+
+## Compare a manager with Singularr
+
+On desktop, the owner can open **Review management impact** in setup or in the management paths view of Integrations. Pick a manager library, choose **Compare with Singularr**, then choose the Plex section. The overview counts all server sections. The comparison checks only the selected one. A stale read cannot prove absence. Select a count to inspect its titles. **Simulate manager removal** checks whether another catalog source would retain the title. This preview leaves files, jobs, settings and permissions unchanged.
+
+Expand **Monitoring and files** on a title. A missing explicit choice may inherit a broader one. Verify manager exclusions and exceptions separately. A profile link requires one explicit binding to this manager. Review it in **Rules**, then use Back to return. Matching names alone do not establish equivalent rules.
+
+For an identified movie file or single episode with a bound profile, choose **Compare scores**. The manager supplies totals, formats and rejection reasons. Singularr uses the destination's configured profile when available. Without a selected Singularr destination, only a simulation under an explicit manager profile binding is shown. A missing or incomplete Plex snapshot cannot prove a title is absent. An accepted listing keeps up to 5,000 unlinked observations per section outside the catalog. To supply candidates, run an interactive search with the external manager for that file and scope first. The preview reuses up to 20 recent results for 30 minutes, skips unsafe response text and never searches or sends a grab. A restart clears the sample. Review competing queue claims, active schedules, category and destination ownership before changing anything.
+
+## Rehearse a return to the previous manager
+
+Under **Compare with Singularr**, select one Plex section and open **Monitoring transfer**. Read the workflow checks for the saved mode. A successful search says nothing about download, import or playback. Missing credentials, unreadable files and delegated steps need separate attention. Counts in this panel describe the current selection on this page. A single matching identifier is only a starting point.
+
+**Rehearse transfer** uses a fictional library. Try movies and series separately. Observe the original monitoring settings, watch list entries, exclusions and history. A manager-only record can disappear with its source even though the file remains on disk. **Rehearse return** recovers the original choices in the exercise. **Simulate a later edit** shows why returning becomes unsafe when someone changes monitoring in Singularr. Review the changed choice, restore it in the example and check the return again. Resetting or closing the comparison discards the exercise.
+
+There is no live cutover here. To decide whether you could move one library, check these items first.
+
+| Check | Evidence to keep | What still needs a person |
+| --- | --- | --- |
+| Identity | Manager instance, library and title identifiers, media kind, TMDB identity and destination library | Resolve duplicate titles, conflicting provider numbers and unmatched catalog entries. Never match by name alone. |
+| Movies | Each physical file and edition, including same-year versions | Verify every cut and compare profile rules, minimum gain, cutoff and score. Two files with the same edition need individual review. |
+| Series | The full series choice, season overrides, episode numbers and provider episode identities | Obtain episode overrides from the manager. Check Specials and numbering changes. Preserve explicit off choices and monitor upcoming titles even before Plex sees a file. |
+| Lists and exclusions | Separate exports of list membership, subscriptions and do-not-add exclusions | Deduplicate by stable identity. Keep exclusions separate from an unmonitored title. Singularr list preview does not subscribe to the old lists. |
+| Ownership | Mount identity, destination folders, client identity, download category, current jobs and history | A matching path string cannot prove shared storage. Resolve aliases and nested roots. A folder and each client category must have a single importer. |
+| Return | Prior manager settings, independent backups, Singularr choices before the move, a time-stamped ledger of newer events | Compare new arrivals, failed releases, later edits, upgrades, exclusions and cancellations. Preserve both histories. Resolve differences before any change in ownership. |
+
+For a real return plan, account for all work in flight, pause new decisions and drain both sides before changing the importer. Re-read the client and Plex. Reconcile each file against the saved identities, including unexpected new files. Confirm the old manager would see the same content and resume only its intended scopes. Keep both sides paused when observations conflict. The rehearsal cannot authorize or perform any of these operations.
+
+### What happens after a title is monitored
+
+| Situation | Singularr behavior | Check next |
+| --- | --- | --- |
+| A movie releases or an episode airs | Saved choices and dated metadata feed Wanted and the calendar. Explicit overrides take precedence. | Check the exact episode and season, especially after delays or a numbering change. |
+| A feed stops or a provider limits requests | Polling and searches share the configured provider budget. A missed window can leave a gap. | Check the account, wait for recovery and run a targeted search for missed titles. A feed entry alone proves no grab. |
+| Several offers describe the same work | A decision can reject an offer. Singularr checks existing work before submitting to the external client. | Inspect source, release, selected route, rejection and client evidence before retrying. |
+| A better copy appears | Replacement of held media stays subject to permissions, file protections and owner confirmation. | Review the same cut or exact episode. Verify the replacement and keep the original available for manual recovery. |
+| A client response or Plex listing is late | Missing confirmation stays pending. Recovery rechecks recorded work after a restart. | Reconcile the client identity, import receipt, disk and readable Plex part. Avoid a second submission. |
+| A household member requested the title | Approval and fulfillment use the selected scope. A sibling episode cannot prove delivery. | Verify access and the viewer's own receipt. Prior request history is separate. |
+| A language is missing | [Subtitle inventory](native-subtitles.md) checks track evidence and previews sample matches. | Actual acquisition, alignment and placement are outside the preview. Keep any required subtitle workflow available. |
+
+Download clients and Plex stay external. Processing depends on a separately installed worker when used. None of these checks requires disconnecting a working manager.
 
 ## Add TRaSH Guides to a quality profile
 
 Open **Rules → Guides** and choose **Movies** or **Shows**. Under **Custom formats**, check one or more rows, choose a score set, then select **Add selected**. The **Add to** menu lets you create reusable rules or attach the selection to an existing profile. Review the points and confirm. The selection can span table pages. Repeating the same import leaves matching rules and scores in place.
 
-For an owner-defined Native movie or show library, open a title and choose **Native interactive search**. Select the library and, for a show, one episode. An optional movie edition restricts which cuts are taken; without one, a release must be the cut of the current file. Each release shows its match (by provider ID or by name), the episode and cut its name gives with the words that name them, its score in the selected profile with every part named, and every reason it is refused. The release the automatic search would take is marked; when it would take none, the reason stands above the list. Open a release for its details. Open the source summary to see empty responses, unavailable sources and result limits.
+For an owner-defined Singularr movie or show library, open a title and choose **Search with Singularr**. Select the library and, for a show, one episode. An optional movie edition restricts which cuts are taken; without one, a release must be the cut of the current file. Each release shows its match (by provider ID or by name), the episode and cut its name gives with the words that name them, its score in the selected profile with every part named, and every reason it is refused. The release the automatic search would take is marked; when it would take none, the reason stands above the list. Open a release for its details. Open the source summary to see empty responses, unavailable sources and result limits.
 
-Scripts can make the same read with `GET /api/v1/titles/{id}/native-releases`. Supply `library` and its `nativeSearchRevision` from `GET /api/v1/workspace` as `revision`. Include `season` and `episode` for a show, or optionally `edition` for a movie. A changed library requires a new revision. Direct download submission is still in development.
+Scripts can make the same read with `GET /api/v1/titles/{id}/native-releases`. Supply `library` and its `nativeSearchRevision` from `GET /api/v1/workspace` as `revision`. Include `season` and `episode` for a show, or optionally `edition` for a movie. A changed library requires a new revision. Use **Grab** to submit an eligible release to a supported external download client when its permissions allow it.
 
-The answer carries each offer's `accepted`, `reasons`, `parts` and `outcome`, the library's `current` file, and the automatic `decision`: `take` with the offer's place in `results.offers`, or `hold` with its reason. Among the accepted releases the automatic search takes the one the profile ranks first: its quality step, then its score with the penalties its name leaves open counted against it, then the source's priority and the seeders. It takes none while the quality profile is unavailable or was edited since the search, the library or its current file changed, the current file was not read, a protection keeps the current file (the title's tags in its managers apply, as for a Connected library), or the first release's episode, cut or title is not confirmed. A release matched by name needs its year, a show's too; a provider ID from another source that offers the same release confirms it. A fact a release name does not state, such as its codec or size, earns no points, and a rule that refuses a codec, a source or a size refuses such a release; small penalties a name leaves open count together, against the minimum and against the margin over the current file. A name that states no language is read as no dub, and one with no HDR word as SDR.
+The answer carries each offer's `accepted`, `reasons`, `parts` and `outcome`, the library's `current` file, and the automatic `decision`: `take` with the offer's place in `results.offers`, or `hold` with its reason. Among the accepted releases the automatic search takes the one the profile ranks first: its quality step, then its score with the penalties its name leaves open counted against it, then the source's priority and the seeders. It takes none while the quality profile is unavailable or was edited since the search, the library or its current file changed, the current file was not read, a protection keeps the current file (the title's tags in its managers apply, as for a library managed by Radarr or Sonarr), or the first release's episode, cut or title is not confirmed. A release matched by name needs its year, a show's too; a provider ID from another source that offers the same release confirms it. A fact a release name does not state, such as its codec or size, earns no points, and a rule that refuses a codec, a source or a size refuses such a release; small penalties a name leaves open count together, against the minimum and against the margin over the current file. A name that states no language is read as no dub, and one with no HDR word as SDR.
 
 **FreeLeech** and **P2P Internal** use the flags reported by the indexer. The movie format **126811** also checks the group and release name. In **Interactive search**, open a release to see its flags or filter the list by a flag name. A missing report earns no flag points. Existing library copies use the flags supplied during manager sync.
 
@@ -53,7 +102,10 @@ A profile has a one-line summary made from these answers. Its card shows the sum
 
 A **naming convention** has a template for each named thing: movie folder, movie file, series folder, season folder and episode file. A template is built from tokens picked from a list (title, year, edition, quality, dynamic range, audio, codec, release group, the ids), with literal text between them.
 
-- The preview is live and uses real files from the library. It shows the current name beside the template's name for a handful of titles. The titles can be changed.
+- On a movie or show, open **Files** and choose **Preview names**. Select all files, one season or one file. The preview uses the saved local file rule. Without one, it identifies the Detailed preset as an example. It never reads a manager's settings. A rule that needs manager format settings shows why the file was skipped. Files found by a folder scan count toward conflicts and appear as Untracked.
+- Each row shows a file's current and proposed names without its folder. Shared episode files appear once with all episode numbers. Movie editions and file extensions stay in the name. Conflicts include another catalog file in the same folder on that title or two files that would get the same name, even outside the selection.
+- **Copy name** copies a changed name. **Cancel** closes the preview. Neither action moves a file or saves a rule. The preview checks up to 2,000 catalog files for this title. If the list is incomplete, it marks changed names as skipped. Files outside the title or absent from the catalog are outside this check.
+- The preview in Rules is live and uses real files from the library. It shows the current name beside the template's name for a handful of titles. The titles can be changed.
 - A preview reads at most 2,000 of the library's names. A larger library is checked on a sample spread over it; **Check all** checks the whole library a part at a time, each part after the last file read. One preview per template is asked at a time, and at most six run at once on the server; a template is at most 1,024 characters.
 - A library with no file of a kind previews sample titles that ship with the product, and says so.
 - A preview that cannot answer says why under its field: a token that does not exist, a library that could not be read, a manager whose custom formats could not be read, a server busy with other previews, no answer in time, or a session that expired. A manager's naming and its custom formats are asked apart, each with a 3 second limit, and at most once every 10 seconds whoever asks; an answer that comes later is kept for the next preview. An answer serves a minute without asking again; after that, while the manager does not answer, its last answer is used however old, and the page says when it was read.
@@ -63,7 +115,8 @@ A **naming convention** has a template for each named thing: movie folder, movie
 
 ## Explanations
 
-- **Live ranking.** A sample of releases sits beside the editor: the candidates the manager last saw for a chosen title, or the files in the library. The profile ranks the sample while it is edited. Each release shows its reasons in words. Moving a list or changing a stance reorders the sample at once.
+- **Live ranking.** Paste one release name per line in Ranking. Compare the first two side by side. A quality step takes priority over points. On the same step, the higher score wins. Equal scores on the same step give a tie. Expand Score and reasons for the points behind each result.
+- **Current file.** Enter a title such as `movie-603` to check the first two releases against its files. If two titles share a provider ID, enter the local title number. Include the release year and, for a show, one season and episode. A cutoff or protection can keep the current file even when a release ranks first. The preview checks up to 12 files in the editor. A missing match, multiple matching files or a shared episode file leaves the upgrade uncertain. With both fields empty, Ranking shows sample files. A preview never saves a draft or asks a manager to change a file.
 - **Verdict traces.** A verdict names the answer that earned or cost a release its place ("Release groups: Remux, tier 1", "Picture: Dolby Vision preferred"). Trait ids and numbers appear on request.
 - **Advanced rules.** A condition outside the five questions (the engine's full condition language) can be written as a rule with a stance under More. On import, the unusual traits of an existing policy become advanced rules. Most profiles have none.
 
@@ -85,28 +138,44 @@ The authoring model compiles to the engine's policy. Scoring, verdict traces and
 
 ## Effects
 
-- Singularr's own verdicts and the "can be upgraded" marks change at once.
-- The managers, while they still grab and name files: with write access to a manager, **Apply to the manager** writes the profile as the manager's quality profile and custom formats. It writes the naming convention as the manager's naming settings. It shows the difference before writing. Without write access the page shows what would change and sends nothing.
-- Later, Singularr's own search and import (stage 2 of the roadmap) use the profiles with no manager in between.
+- A preview tests a draft without changing a library. Saving changes the profile in Singularr. A library that uses the profile applies it to subsequent decisions. Saving alone does not grab a release or replace a file.
+- Radarr and Sonarr retain their quality profiles, format scores and naming settings. Compare the same releases with their results before switching managers.
 
 ## API
 
 - `GET /api/v1/profiles`, `POST`, `GET /{id}`, `PUT /{id}`, `DELETE /{id}`, `POST /{id}/duplicate`. A profile's body is the five answers plus More and advanced rules.
 - `GET /api/v1/lists`, `POST`, `PUT /{id}`, `DELETE /{id}`; `GET /api/v1/lists/unlisted` (groups and services seen and in no list, with counts).
+- `GET /api/v1/titles/{id}/rename-preview` returns the rule source, number checked, whether the result is partial and the file names with their status.
 - `GET /api/v1/naming`, `PUT /api/v1/naming/{kind}`; `POST /api/v1/naming/preview` (a template, titles, `after` to check the whole library a part at a time, and `fresh` to ask the managers again; returns the current and resulting names, the count of names that differ among those checked, and whether the managers' custom formats were read); `GET /api/v1/naming/presets`.
 - `POST /api/v1/profiles/preview`: a draft profile and a title (or a set of release names). Returns the ranking with reasons without saving.
 - `GET /api/v1/policy` returns the compiled policy and its source (file, or saved with its version).
 - `POST /api/v1/policy/import` (the pinned file into the model) and `GET /api/v1/policy/export`.
-- `POST /api/v1/profiles/{id}/apply` and `POST /api/v1/naming/apply` with `dryRun`: the difference to a manager and, with write access, the write.
 
 ## Pages
 
-Rules has five tabs in place of the long tables: **Quality profiles** (cards; a profile opens as the five-question editor with the live ranking beside it), **Lists** (cards of chips; Unlisted), **Naming** (templates with the token picker and the live preview), **Guides** (the TRaSH Guides catalog for Radarr and Sonarr, read: custom formats, quality profiles, size tables and naming templates; `.agent/topics/guides-import.md`) and **More** (editions, protections, request rules, the compiled policy). Retention, processing rules and download cleanup get their own tabs when they are built.
+In **Rules**, open **Quality profiles** to test a profile and **Custom formats** to inspect the matches. **How scoring works** explains the quality order, minimum and upgrade rules. **Lists** groups services and release groups. **Naming** previews file names. **Guides** lets you review supported TRaSH Guides imports. **More** includes editions, protections, request rules and the compiled policy.
 
-## Native interactive search
+## Search with Singularr
 
-In Settings → Integrations → Indexers, choose **Add indexer**. Enter the provider's Newznab (Usenet) or Torznab (torrents) API endpoint and its key if required. Use **Test** to see whether it supports movies and individual episodes. You can pause a source from **Edit**. Register the provider's actual feed URL. A tracker website or a Prowlarr indexer definition needs its own compatible API or a provider-specific adapter.
+In **Indexers**, choose **Add indexer**. Enter the provider's Newznab (Usenet) or Torznab (torrents) API endpoint and its key if required. Use **Test** to see whether it supports movies and individual episodes. You can pause a source from **Edit**. Register the provider's actual feed URL. A tracker website or a Prowlarr indexer definition needs its own compatible API or a provider-specific adapter.
 
-On a title, choose **Native interactive search**, select a Native library with a quality profile, and choose an edition or a single episode as appropriate. Singularr queries enabled direct providers, displays which ones answered, and scores candidates against the selected library profile. A configured Prowlarr connection is an optional choice in **Search with**. This search is read-only.
+On a title, choose **Search with Singularr**, select a Singularr library with a quality profile, and choose an edition or a single episode as appropriate. Singularr queries enabled direct providers, displays which ones answered, and scores candidates against the selected library profile. A configured Prowlarr connection is an optional choice in **Search with**. This search is read-only.
 
-API clients can manage sources at `/api/v1/indexers` and test a saved source at `/api/v1/indexers/{id}/capabilities`. Use the returned revision when updating or removing a source. Omit `apiKey` on an edit to keep the current key, or supply an empty value to clear it. Changing a credentialed endpoint requires an explicit key decision. Native release lookup defaults to `source=direct` and accepts `source=prowlarr` for connected installations.
+API clients can manage sources at `/api/v1/indexers` and test a saved source at `/api/v1/indexers/{id}/capabilities`. Use the returned revision when updating or removing a source. Omit `apiKey` on an edit to keep the current key, or supply an empty value to clear it. Changing a credentialed endpoint requires an explicit key decision. Singularr release lookup defaults to `source=direct` and accepts `source=prowlarr` for connected installations.
+
+## Following a series without Sonarr
+
+On desktop, open **Downloads → Wanted → Shows**. Pick the Singularr library, series and season. A series choice covers later regular seasons. Specials start off. A season choice overrides the series and an episode choice overrides both. Changing a broader choice replaces the narrower choices beneath it, so review exceptions before changing a whole season.
+
+**Open series** shows the Singularr monitoring controls for the selected library. A Radarr or Sonarr badge summarizes monitoring by that service. Use the season on the series page to refresh episode details, then refresh Wanted. Wanted reads saved observations only. If the schedule is stale or the episode count changed, check the series page before searching.
+
+| What you see | What to do |
+| --- | --- |
+| Missing | An aired episode has no known file here. After a feed gap, review direct search on the exact episode or search the season's missing episodes. Automatic search can send a release to the external client. |
+| Upcoming or unscheduled | Wait for an air date and refresh. A delay or hiatus leaves your saved choices in place. |
+| Check Plex files | Read the library again. A show listing with incomplete file evidence cannot establish which episodes are missing. |
+| Review episode order | Compare the current episode and its original provider identity. Confirm the intended overrides again. A saved override stays on its numbered slot. Automatic episode search holds a conflicting order. |
+| Below target | A file is present. Review the individual release, score and protections. Season catch-up skips held files. |
+| Upgrade held | Review the exact episode in Imports. Replacement needs owner confirmation and permission. Keep the original and verify the new item in Plex. |
+
+A file covering two episodes counts once for each named episode. The pack title alone proves no coverage. Review failures separately from successful siblings in Activity. A failed download can retry its own scope. An existing verified file prevents automatic failure recovery from replacing it. A shared file, ambiguous numbering and an absolute number without a verified season mapping need manual review. Singularr does not convert alternate numbering schemes. Restoring a retained original is a manual operation. Keep both files until readback is verified.

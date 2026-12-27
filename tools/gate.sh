@@ -237,9 +237,25 @@ fi
 # The SDK alone, with no feature: what a connector built on it compiles against. Each connector
 # alone, with its own features.
 tests "singularr-sdk, no features" -p singularr-sdk
-for connector in znab prowlarr tautulli; do
+# Check that each connector's normal dependency tree stays clear of
+# the application, the host's platform, the database and HTTP clients.
+connector_dependencies() {
+  local tree
+  tree="$(cargo tree --locked -p "singularr-connector-$1" --all-features --edges normal --prefix none)" || return 1
+  if grep -E '^(singularr|singularr-platform|sqlx|sqlx-core|reqwest|hyper|ureq) v' <<<"$tree"; then
+    echo "The $1 connector depends on the host or a network or database client" >&2
+    return 1
+  fi
+}
+for connector in znab prowlarr tautulli processing requests metadata downloads servers managers notifications; do
+  step other "$connector connector dependency check" connector_dependencies "$connector"
+done
+for connector in znab prowlarr tautulli processing requests metadata downloads servers managers notifications; do
   tests "singularr-connector-$connector alone" -p "singularr-connector-$connector"
 done
+# The default contract above rejects omitted adapters. Exercise the optional
+# registrations independently, without changing the installed feature set.
+tests "media servers with alternate adapters" -p singularr-connector-servers --features alternate-media-servers
 # The platform alone, against the same server: its database tests (keys, the journal, the
 # migration runner, the settings, the access book, the job runtime) build and pass without the
 # app. Its test kit (`testkit`) holds what only tests call.

@@ -61,6 +61,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod recording;
+pub(crate) use recording::{is_recording, recording_action, recording_allowed};
+
 /// The kind of integration these acts are for: the managers'.
 pub const KIND: &str = "manager";
 /// The actions this delivery sends.
@@ -1038,7 +1041,22 @@ pub async fn pass(deps: &RunsDeps, worker: &str) -> Result<usize, String> {
     }
     let mut moved = 0;
     for run in store::controller_open(&deps.pool).await.map_err(db)? {
-        if run.integration != worker || run.state != HANDING_BACK {
+        if run.integration != worker {
+            continue;
+        }
+        if run.trial {
+            if run.state == super::model::VERIFYING {
+                match finish_trial(deps, &run).await {
+                    Ok(true) => moved += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(run = %run.id, error = %e, "trial verification failed")
+                    }
+                }
+            }
+            continue;
+        }
+        if run.state != HANDING_BACK {
             continue;
         }
         let r = match (run.act_id, run.cancel_asked_at) {
@@ -1168,7 +1186,142 @@ async fn hand_back(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
     {
         return fail(deps, run, &p.hb, CONFIRM, "A previous processing node handled placement. Inspect the retained files and review a new plan.").await;
     }
+    if p.frame.get("recording").is_some() {
+        return Box::pin(recording::place(deps, run, &mut p)).await;
+    }
     to_manager(deps, run, &mut p).await
+}
+
+/// A trial can only verify the native output beside its own queue file. Never resolve
+/// a manager path, rename the output, or reuse the outcome of a previous attempt.
+async fn trial_evidence(
+    deps: &RunsDeps,
+    run: &Run,
+    checks: &mut Vec<StepCheck>,
+) -> Result<Value, Unverified> {
+    let p = papers(&deps.pool, &run.id)
+        .await?
+        .ok_or("Missing trial plan")?;
+    if !p.plan.native
+        || p.frame["native"] != true
+        || p.result["form"] != "native"
+        || p.result["ok"] != true
+        || !p.result["placed"].is_null()
+        || p.run_json["trial"] != true
+        || p.run_json["run"] != run.job_id
+        || p.plan.output.to == To::CheckOnly
+        || runs::placement_plan_issue(&p.plan).is_some()
+    {
+        return Err("Incomplete native trial evidence".into());
+    }
+    let roots = deps.roots().await;
+    let root = roots
+        .iter()
+        .find(|r| Some(r.id.as_str()) == run.root.as_deref())
+        .ok_or("Trial queue root unavailable")?;
+    if !owned_run_folder(run, &root.path) {
+        return Err("Trial folder outside the queue root".into());
+    }
+    let input = Path::new(
+        run.queue_path
+            .as_deref()
+            .ok_or("Missing trial queue file")?,
+    );
+    let container = runs::native_container(&json!(p.plan));
+    let expected = runs::native_output(input, &container).ok_or("Unknown trial container")?;
+    let path = p.result["output"]["path"]
+        .as_str()
+        .ok_or("Missing trial output")?;
+    let (file, size) =
+        output_at(run, path).ok_or("Trial output is missing or outside its folder")?;
+    if file != expected
+        || file.parent() != run.run_folder.as_deref().map(Path::new)
+        || run.output_path.as_deref() != Some(path)
+        || run.output_size != Some(size)
+        || p.result["output"]["size"].as_i64() != Some(size)
+    {
+        return Err("Trial output differs from the worker result".into());
+    }
+    let before = &p.result["output"]["version"];
+    if before["file"]["size"].as_i64() != Some(size) {
+        return Err("Trial output size differs from the file observed after encoding".into());
+    }
+    let verified = verify_media(deps, run, &p, &file, checks).await?;
+    let final_name = open_trial(deps, run, &file).await?;
+    let current = final_name.metadata().map_err(|e| e.to_string())?;
+    if &trial_version(&current).map_err(|e| e.to_string())? != before {
+        return Err("Trial output changed during verification".into());
+    }
+    Ok(
+        json!({"file":before["file"], "content":verified.content, "at":Utc::now(),
+              "video_seconds":verified.seconds, "tracks":verified.tracks, "bytes":size}),
+    )
+}
+
+/// Verification may take time. Re-read the run under lock before recording any outcome
+/// so cancellation or a second scheduler cannot close the same trial twice.
+async fn finish_trial(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
+    use super::model::{CHECKED, VERIFYING};
+    let mut checks = Vec::new();
+    let evidence = if run.cancel_asked_at.is_some() {
+        None
+    } else {
+        Some(trial_evidence(deps, run, &mut checks).await)
+    };
+    let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    let current = store::run_for_update(tx.conn(), &run.id)
+        .await
+        .map_err(db)?;
+    if !current.is_some_and(|r| {
+        r.trial
+            && r.state == VERIFYING
+            && r.cancel_asked_at == run.cancel_asked_at
+            && r.updated_at == run.updated_at
+    }) {
+        return Ok(false);
+    }
+    for check in checks {
+        store::set_step_handback(tx.conn(), &run.id, check.step, check.failed, &check.record)
+            .await
+            .map_err(db)?;
+    }
+    let closed = match evidence {
+        None => store::move_run(tx.conn(), &run.id, &[VERIFYING], RUN_CANCELLED, None)
+            .await
+            .map_err(db)?,
+        Some(Ok(verified)) => {
+            let hb = Handback {
+                verified: Some(verified),
+                kept: Some(json!({"folder":run.run_folder, "output":run.output_path})),
+                ..Handback::default()
+            };
+            store::set_handback(tx.conn(), &run.id, &hb.value())
+                .await
+                .map_err(db)?;
+            store::move_run(
+                tx.conn(),
+                &run.id,
+                &[VERIFYING],
+                CHECKED,
+                Some("Trial output verified"),
+            )
+            .await
+            .map_err(db)?
+        }
+        Some(Err(problem)) => {
+            store::fail_run(tx.conn(), &run.id, problem.step, VERIFY, &problem.why)
+                .await
+                .map_err(db)?
+        }
+    };
+    let Some(closed) = closed else {
+        return Ok(false);
+    };
+    tx.append_one(run_event(CLOSED, &closed, "sync", json!({})))
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(true)
 }
 
 /// The output as the hand-back renamed it, else as result.json names it, when it lies in the run's
@@ -1331,7 +1484,38 @@ async fn recover_missing(
 
 /// The output's file as its verification read it: device, inode, length and modification time.
 fn file_version(path: &Path) -> std::io::Result<Value> {
-    let m = std::fs::metadata(path)?;
+    version_of(&std::fs::metadata(path)?)
+}
+
+async fn open_trial(deps: &RunsDeps, run: &Run, path: &Path) -> Result<std::fs::File, Unverified> {
+    let name = path
+        .file_name()
+        .ok_or("Missing trial file name")?
+        .to_owned();
+    runs::native_job(&deps.roots().await, run, move |dir, _| {
+        singularr_platform::queue_directory::trial_output(dir, &name)
+    })
+    .await
+    .map_err(Unverified::from)
+}
+
+pub(super) fn trial_version(m: &std::fs::Metadata) -> std::io::Result<Value> {
+    let version = version_of(m)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !m.is_file() || m.nlink() != 1 {
+            return Err(std::io::Error::other(
+                "Expected an independent trial output",
+            ));
+        }
+        Ok(json!({"file":version, "changed":[m.ctime(),m.ctime_nsec()]}))
+    }
+    #[cfg(not(unix))]
+    Ok(json!({"file":version}))
+}
+
+fn version_of(m: &std::fs::Metadata) -> std::io::Result<Value> {
     let modified = m
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)
@@ -1366,7 +1550,14 @@ async fn verified_output(
     {
         return Ok(content);
     }
-    let content = verify_media(deps, run, p, path).await?;
+    let mut checks = Vec::new();
+    let verification = verify_media(deps, run, p, path, &mut checks).await;
+    for check in checks {
+        store::set_step_handback(&deps.pool, &run.id, check.step, check.failed, &check.record)
+            .await
+            .map_err(db)?;
+    }
+    let content = verification?.content;
     p.hb.verified = Some(json!({"file": file, "content": &content, "at": Utc::now()}));
     Ok(content)
 }
@@ -1390,10 +1581,22 @@ impl From<&str> for Unverified {
     }
 }
 
-/// The video and audio tracks of a probe, as the hand-back's checks compare them: each with its
-/// language and its length (the container's `DURATION` tag, else the stream's own duration). A
-/// cover picture is no track.
+/// Read only declared lengths from a probe when comparing its tags with packet timing.
 pub fn tracks_of(probe: &crate::core::media::Probe) -> Vec<verify::Track> {
+    read_tracks(probe, None)
+}
+
+/// Use the packet measurement of the primary video and every audio track. A missing
+/// audio measurement must remain unknown even when its duration tag looks complete.
+pub(super) fn measured_tracks(m: &crate::core::media::MeasuredTracks) -> Vec<verify::Track> {
+    read_tracks(&m.probe, Some(m))
+}
+
+fn read_tracks(
+    probe: &crate::core::media::Probe,
+    measured: Option<&crate::core::media::MeasuredTracks>,
+) -> Vec<verify::Track> {
+    let primary = probe.primary_video().map(|s| s.index);
     probe
         .streams
         .iter()
@@ -1420,6 +1623,13 @@ pub fn tracks_of(probe: &crate::core::media::Probe) -> Vec<verify::Track> {
             let seconds = tagged
                 .or_else(|| s.duration.as_deref().and_then(|d| d.trim().parse().ok()))
                 .filter(|n: &f64| n.is_finite() && *n > 0.0);
+            let seconds = match measured {
+                Some(m) if kind == verify::TrackKind::Audio => {
+                    m.audio_seconds.get(&s.index).copied()
+                }
+                Some(m) if Some(s.index) == primary => Some(m.video_seconds),
+                _ => seconds,
+            };
             let language = s
                 .tags
                 .iter()
@@ -1458,14 +1668,32 @@ fn node_passed(e: &store::StepRow, given_nothing: bool) -> bool {
     if e.kind != "verify" {
         return false;
     }
-    if given_nothing {
-        return record
-            .and_then(|r| r.get("ok"))
-            .is_none_or(|ok| ok.as_bool() == Some(true));
-    }
-    record.and_then(|r| r["ok"].as_bool()) == Some(true)
+    let Some(record) = record else {
+        return given_nothing && e.state != "failed";
+    };
+    let Some(fields) = record.as_object() else {
+        return false;
+    };
+    // A controller-only step has no worker verdict even after a retry. Only the
+    // controller's own complete evidence can stand alone in place of an absent record.
+    let checked = fields
+        .get("handback")
+        .is_some_and(|h| h["ok"].is_boolean() && h["checks"].is_array() && h["at"].is_string());
+    let passed = match fields.get("ok") {
+        Some(ok) => ok.as_bool() == Some(true),
+        None => given_nothing && checked && fields.len() == 1,
+    };
+    passed
         && (e.state == "done"
-            || (e.state == "failed" && record.is_some_and(|r| r.get("handback").is_some())))
+            || (given_nothing && e.state == "skipped")
+            || (e.state == "failed" && checked && record["handback"]["ok"] == false))
+}
+
+/// Keep the evidence of the same opened file that passed verification.
+struct VerifiedMedia {
+    content: singularr_platform::placement::Content,
+    seconds: f64,
+    tracks: Option<Vec<verify::Track>>,
 }
 
 async fn verify_media(
@@ -1473,7 +1701,8 @@ async fn verify_media(
     run: &Run,
     p: &Papers,
     path: &Path,
-) -> Result<singularr_platform::placement::Content, Unverified> {
+    checks: &mut Vec<StepCheck>,
+) -> Result<VerifiedMedia, Unverified> {
     let verifications: Vec<_> = p
         .plan
         .steps
@@ -1483,7 +1712,7 @@ async fn verify_media(
     let evidence = store::steps_of(&deps.pool, &run.id).await.map_err(db)?;
     if verifications.is_empty()
         || verifications.iter().any(|v| {
-            let given_nothing = flow_run::node_given_nothing(&p.run_json, v.index);
+            let given_nothing = !run.trial && flow_run::node_given_nothing(&p.run_json, v.index);
             !evidence
                 .iter()
                 .any(|e| e.index == v.index as i32 && node_passed(e, given_nothing))
@@ -1570,18 +1799,27 @@ async fn verify_media(
             seconds
         }
     };
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file = if run.trial {
+        open_trial(deps, run, path).await?
+    } else {
+        std::fs::File::open(path).map_err(|e| e.to_string())?
+    };
     let before = file.metadata().map_err(|e| e.to_string())?;
-    let measured = crate::core::media::measure_video(&file, path).await.ok();
+    if run.trial
+        && trial_version(&before).map_err(|e| e.to_string())? != p.result["output"]["version"]
+    {
+        return Err("Trial output changed after encoding".into());
+    }
+    let measured = crate::core::media::measure_tracks(&file, path).await.ok();
     // The flow's own checks first, each into its step's evidence: an output that cannot be
     // measured fails them with nothing measured.
     let output = verify::Probed {
-        tracks: measured.as_ref().map(|(probe, _)| tracks_of(probe)),
-        video_seconds: measured.as_ref().map(|(_, seconds)| *seconds),
+        tracks: measured.as_ref().map(measured_tracks),
+        video_seconds: measured.as_ref().map(|m| m.video_seconds),
         bytes: Some(before.len()),
     };
-    let failed = flow_checks(deps, run, p, &verifications, src, &output).await?;
-    let Some((_, seconds)) = measured else {
+    let failed = flow_checks(run, p, &verifications, src, &output, checks);
+    let Some(seconds) = output.video_seconds else {
         return Err(Unverified {
             step: failed.and_then(|f| f.step),
             why: "Output video could not be measured".into(),
@@ -1603,7 +1841,7 @@ async fn verify_media(
     if seconds < floor || seconds > src + slack {
         return Err("Output running time differs from the source".into());
     }
-    tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+    let content = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         use singularr_platform::placement::{Content, same_version};
         let content = Content::read(&file)?;
         if !same_version(&before, &file.metadata()?)? {
@@ -1615,27 +1853,39 @@ async fn verify_media(
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string().into())
+    .map_err(|e| e.to_string())?;
+    Ok(VerifiedMedia {
+        content,
+        seconds,
+        tracks: output.tracks,
+    })
+}
+
+/// A trial commits these records with its final state after checking the attempt under lock.
+struct StepCheck {
+    step: i32,
+    failed: bool,
+    record: Value,
 }
 
 /// The checks of the flow's verify steps that Singularr makes at the hand-back (tracks agree, video
 /// coverage, size share: [`verify`]), each step's into its evidence. The first that failed, with
 /// its step. A run staged before Singularr made them had its node check them: that verdict holds
 /// ([`flow_run::node_checked`]), and they are not made again.
-async fn flow_checks(
-    deps: &RunsDeps,
+fn flow_checks(
     run: &Run,
     p: &Papers,
     verifications: &[&singularr_core::flow::run::PlannedStep],
     source_seconds: f64,
     output: &verify::Probed,
-) -> Result<Option<Unverified>, Unverified> {
+    checks: &mut Vec<StepCheck>,
+) -> Option<Unverified> {
     let source = verify::Probed {
         tracks: serde_json::from_value(p.frame["source_tracks"].clone()).ok(),
         video_seconds: Some(source_seconds),
         bytes: run.source_size.and_then(|b| u64::try_from(b).ok()),
     };
-    let makes = verify::Makes::of(p.plan.steps.iter().map(|s| s.kind));
+    let original = p.frame["original_language"].as_str();
     let mut first = None;
     for v in verifications {
         if flow_run::node_checked(&p.run_json, v.index) {
@@ -1644,14 +1894,18 @@ async fn flow_checks(
         let step = v.index as i32;
         let measures =
             match serde_json::from_value::<singularr_core::flow::Verify>(v.settings.clone()) {
-                Ok(settings) => verify::checks(&settings, &source, output, makes),
+                Ok(settings) => {
+                    verify::checks_for_plan(&settings, &source, output, &p.plan.steps, original)
+                }
                 // A stored step that does not read fails rather than passes.
                 Err(_) => {
                     let record = json!({"ok": false, "at": Utc::now(), "checks": [],
                                     "detail": "The step's settings do not read"});
-                    store::set_step_handback(&deps.pool, &run.id, step, true, &record)
-                        .await
-                        .map_err(db)?;
+                    checks.push(StepCheck {
+                        step,
+                        failed: true,
+                        record,
+                    });
                     if first.is_none() {
                         first = Some(Unverified {
                             step: Some(step),
@@ -1668,9 +1922,11 @@ async fn flow_checks(
         }
         let failed = measures.iter().find(|m| !m.ok);
         let record = json!({"ok": failed.is_none(), "at": Utc::now(), "checks": measures});
-        store::set_step_handback(&deps.pool, &run.id, step, failed.is_some(), &record)
-            .await
-            .map_err(db)?;
+        checks.push(StepCheck {
+            step,
+            failed: failed.is_some(),
+            record,
+        });
         if let Some(m) = failed
             && first.is_none()
         {
@@ -1680,7 +1936,7 @@ async fn flow_checks(
             });
         }
     }
-    Ok(first)
+    first
 }
 
 async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, String> {
@@ -2465,7 +2721,7 @@ async fn read_again(deps: &RunsDeps, run: &Run, act_id: i64) -> Result<bool, Str
     // An earlier hand-back's import is read at every pass, sent or unknown: it is withdrawn at
     // the first pass after the upgrade, not at the end of its reads.
     let earlier = act.action == IMPORT_FILE && act.request.get("phase").is_none();
-    if !ACTIONS.contains(&act.action.as_str())
+    if !(ACTIONS.contains(&act.action.as_str()) || is_recording(&act))
         || !(act.state == outbox::UNKNOWN || (earlier && act.state == outbox::SENT))
         || act.request["run"].as_str() != Some(run.id.as_str())
     {
@@ -2703,6 +2959,11 @@ async fn release_one(
     {
         return Ok(Release::Held(INCOMPLETE.into()));
     }
+    if is_recording(&act) {
+        return Ok(Release::Held(
+            "A recording keeps its original for recovery".into(),
+        ));
+    }
     if placement.mode == singularr_platform::placement::Destination::MoveToFolder {
         return Ok(Release::Held("A folder move keeps its original".into()));
     }
@@ -2825,6 +3086,7 @@ pub async fn retry(deps: &RunsDeps, run: &Run, actor: &str) -> Result<Run, runs:
         }
         Err(e) => return Err(e.into()),
     };
+    runs::finish_retry(&mut tx, deps, &again).await?;
     store::set_handback(tx.conn(), &run.id, &hb.value()).await?;
     tx.append_one(run_event(CHANGED, &again, actor, json!({"retry": true})))
         .await?;
@@ -2849,6 +3111,10 @@ pub fn with(outbox: Outbox, pool: &PgPool, engines: &Arc<EngineSet>, sync: bool)
         engines: engines.clone(),
         sync,
     });
+    use crate::engines::access::{EXPORT_RECORDING, PLACEMENT, REPLACE_RECORDING};
+    let outbox = outbox
+        .deliver(PLACEMENT, EXPORT_RECORDING, delivery.clone())
+        .deliver(PLACEMENT, REPLACE_RECORDING, delivery.clone());
     ACTIONS.iter().fold(outbox, |outbox, action| {
         outbox.deliver(KIND, action, delivery.clone())
     })
@@ -3027,11 +3293,19 @@ impl HandbackActs {
         {
             tokio::task::spawn_blocking(move || {
                 use singularr_platform::placement::socket as writer;
-                if submit {
-                    writer::submit(&socket, &intent).map(Some)
+                let found = if submit {
+                    Some(writer::submit(&socket, &intent)?)
                 } else {
-                    writer::receipt(&socket, &intent)
+                    writer::receipt(&socket, &intent)?
+                };
+                if let Some(receipt) = &found
+                    && (receipt.id != intent.id
+                        || receipt.path != intent.destination
+                        || receipt.output != intent.output)
+                {
+                    return Err(Error::other("Waiting for a matching placement receipt"));
                 }
+                Ok(found)
             })
             .await
             .map_err(Error::other)?
@@ -3151,10 +3425,13 @@ impl HandbackActs {
                     json!({"file":{"path":receipt.path,"size":receipt.output.bytes},"by":"placement-worker"}),
                 ));
             }
+            // A completed rescan can still report the previous file at the
+            // same path. Wait for its size as well before checking the bytes.
             if records.is_empty()
-                || records
-                    .iter()
-                    .any(|r| r["path"].as_str().map(Path::new) != Some(receipt.path.as_path()))
+                || records.iter().any(|r| {
+                    r["path"].as_str().map(Path::new) != Some(receipt.path.as_path())
+                        || r["size"].as_i64() != Some(print.size)
+                })
             {
                 return Ok(Confirmation::NotYet);
             }
@@ -3415,7 +3692,8 @@ impl Deliver for HandbackActs {
     }
 
     fn held(&self, act: &Act) -> Option<Held> {
-        if !self.engines.access.allows(&act.integration, &act.action) {
+        // A recording checks the latest saved permission under the delivery lock.
+        if !is_recording(act) && !self.engines.access.allows(&act.integration, &act.action) {
             return Some(Held::new("Read-only", ACCESS));
         }
         (!self.sync).then(|| Held::new(SYNC_IS_OFF, NO_SYNC))
@@ -3424,11 +3702,11 @@ impl Deliver for HandbackActs {
     /// A hand-back import is settled by its reads alone: the file's size and fingerprint on the
     /// title, or a command that ended. A person's word settles neither way.
     fn accepts_manual_confirmation(&self, act: &Act) -> bool {
-        act.action != IMPORT_FILE
+        act.action != IMPORT_FILE && !is_recording(act)
     }
 
     fn accepts_manual_failure(&self, act: &Act) -> bool {
-        act.action != IMPORT_FILE
+        act.action != IMPORT_FILE && !is_recording(act)
     }
 
     /// A profile change waits for its own reads before a person settles it.
@@ -3437,6 +3715,9 @@ impl Deliver for HandbackActs {
     }
 
     async fn send(&self, act: &Act) -> Delivered {
+        if is_recording(act) {
+            return self.send_recording(act).await;
+        }
         let Some(engine) = self.engines.arr(&act.integration).cloned() else {
             return no("Not configured", UNAVAILABLE);
         };
@@ -3516,9 +3797,6 @@ impl Deliver for HandbackActs {
     }
 
     async fn confirm(&self, act: &Act) -> Result<Confirmation, String> {
-        let Some(engine) = self.engines.arr(&act.integration).cloned() else {
-            return Err(format!("{} is not configured", act.integration));
-        };
         if act.request["phase"] == "place"
             && !act.result.as_ref().is_some_and(|r| r["sent"] == false)
         {
@@ -3531,6 +3809,9 @@ impl Deliver for HandbackActs {
                 Ok(None) | Err(_) => Ok(Confirmation::NotYet),
             };
         }
+        let Some(engine) = self.engines.arr(&act.integration).cloned() else {
+            return Err(format!("{} is not configured", act.integration));
+        };
         if act.action == EDIT {
             self.changed_movie(&engine, act).await
         } else {
@@ -3553,16 +3834,20 @@ impl Deliver for HandbackActs {
                 out.insert(key.to_string(), v.clone());
             }
         }
-        if let Some(n) = r["name"].as_str() {
-            out.insert("file".to_string(), json!(n));
+        if !is_recording(act) {
+            if let Some(n) = r["name"].as_str() {
+                out.insert("file".to_string(), json!(n));
+            }
+            out.insert("manager".to_string(), json!(act.integration));
         }
-        out.insert("manager".to_string(), json!(act.integration));
         out.insert("label".to_string(), json!(label(act)));
         out
     }
 
     fn not_done(&self, act: &Act) -> String {
-        if act.action == EDIT {
+        if is_recording(act) {
+            "Not placed"
+        } else if act.action == EDIT {
             "Not changed"
         } else {
             "Not imported"
@@ -3577,6 +3862,13 @@ impl Deliver for HandbackActs {
 
 /// What an act does, as a label: `Import of <name>`, `Profile change to HD-1080p`.
 pub fn label(act: &Act) -> String {
+    if is_recording(act) {
+        return if act.action == crate::engines::access::EXPORT_RECORDING {
+            "Recording export".to_owned()
+        } else {
+            "Recording replacement".to_owned()
+        };
+    }
     let r = &act.request;
     if act.action == EDIT {
         format!(
@@ -3644,6 +3936,14 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
                 && let Some(bytes) = writer["expected"]["bytes"].as_u64()
             {
                 hb.retained = Some(json!({"bytes": bytes}));
+            }
+            if is_recording(act) {
+                let receipt = &found["writer"];
+                hb.placed = Some(
+                    json!({"path":receipt["path"],"size":receipt["output"]["bytes"],"by":"placement-worker","name":act.request["name"]}),
+                );
+                store::set_handback(tx.conn(), id, &hb.value()).await?;
+                return close_in(tx, &run, PLACED, &hb, plan.as_ref()).await;
             }
             store::set_handback(tx.conn(), id, &hb.value()).await?;
             store::note_run(

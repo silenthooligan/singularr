@@ -22,9 +22,10 @@
       const legacy = MQ.hash.get('open');
       if (legacy?.startsWith('profile:')) MQ.hash.set({ open: null, profile: legacy.slice('profile:'.length) });
 
-      const [profiles, lists] = await Promise.all([MQ.data('profiles.json'), MQ.maybe('lists.json')]);
+      const [profiles, lists, inventory] = await Promise.all([MQ.data('profiles.json'), MQ.maybe('lists.json'),
+        MQ.live && MQ.permits('library') ? MQ.api('/libraries') : null]);
       const ctx = {
-        profiles, lists: lists || { lists: [] },
+        profiles, lists: lists || { lists: [] }, libraries: inventory?.libraries,
         source: profiles.source || {},
         editable: profiles.editable === true && MQ.live && !MQ.sampled.has('profiles.json'),
         /** Reads the records again after a change. */
@@ -143,6 +144,163 @@
       }
 
       /* ============================================================ More */
+      function importHistory(previews) {
+        if (!previews.length) return '';
+        const checks = [['Length', 'runtime'], ['Folder', 'folder'], ['Tags', 'tags'], ['4K approvals', 'approval4k']];
+        const dated = previews.map(([event]) => event)
+          .filter(e => typeof e.at === 'string' && Number.isFinite(Date.parse(e.at)))
+          .sort((a, b) => Date.parse(b.at) - Date.parse(a.at) || b.seq - a.seq);
+        const when = e => html`<a href="${MQ.to('journal', null, { ev: e.id })}"><time datetime="${e.at}">${MQ.fmt.datetime(e.at)}</time></a>`;
+        return html`<details class="mq-import-history">
+          <summary>When did each check run?</summary>
+          <p>Only dated previews in these events count. They can span different settings and libraries. They cannot confirm a continuous week of checks.</p>
+          <table aria-label="Recorded movie import checks">
+            <thead><tr><th scope="col">Check</th><th scope="col">Previews</th><th scope="col">Oldest</th><th scope="col">Newest</th></tr></thead>
+            <tbody>${checks.map(([label, key]) => {
+              const items = dated.filter(e => key === 'approval4k' ? e.body.approval4k : e.body.movieImport?.[key]);
+              return html`<tr><th scope="row">${label}</th><td>${items.length}</td>
+                ${items.length > 1 ? html`<td>${when(items.at(-1))}</td><td>${when(items[0])}</td>` :
+                  html`<td colspan="2">${items.length ? when(items[0]) : 'No dated previews'}</td>`}</tr>`;
+            })}</tbody>
+          </table>
+        </details>`;
+      }
+      const checkLabels = {
+        runtime: ['Length', 'Check movie length'], folder: ['Folder', 'Profile folders'],
+        tags: ['Tags', 'Release group tags / Edition tags'], approval4k: ['4K approvals', '4K movie approvals'],
+      };
+      const notices = {
+        off: 'Off', invalidSettings: 'Invalid settings', missingRadarr: 'Radarr not configured',
+        missingSeerr: 'Seerr not configured', movieInventory: 'Waiting for movie inventory',
+        requestInventory: 'Waiting for request inventory', movieScheduleMissing: 'No movie schedule',
+        requestScheduleMissing: 'No request schedule', movieSchedulePaused: 'Movie schedule paused',
+        requestSchedulePaused: 'Request schedule paused', movieReadFailed: 'Movie read failed',
+        requestReadFailed: 'Request read failed', requestReadIncomplete: 'Incomplete request list',
+      };
+      function interval(seconds) {
+        if (!Number.isFinite(seconds) || seconds < 0) return 'Unavailable';
+        if (seconds >= 86400) return `${Math.floor(seconds / 86400)} d ${Math.floor(seconds / 3600) % 24} h`;
+        if (seconds >= 3600) return `${Math.floor(seconds / 3600)} h ${Math.floor(seconds / 60) % 60} min`;
+        if (seconds >= 60) return `${Math.floor(seconds / 60)} min`;
+        return `${Math.floor(seconds)} s`;
+      }
+      function completeCheck(c) {
+        if (!Object.hasOwn(checkLabels, c?.rule) || !Array.isArray(c.notices)) return false;
+        const r = c.observation;
+        if (r === null) return c.notices.length > 0;
+        if (r?.rule !== c.rule || typeof r.source !== 'string' || typeof r.manager !== 'string') return false;
+        if (![r.passes, r.previews, r.largestGapSeconds].every(n => Number.isSafeInteger(n) && n >= 0)) return false;
+        if (!r.passes) return r.firstAt === null && r.lastAt === null && r.previews === 0;
+        return Date.parse(r.lastAt) >= Date.parse(r.firstAt);
+      }
+      function reviewTable({ checks, asOf }) {
+        const inactive = checks.filter(c => !c.observation);
+        const active = checks.filter(c => c.observation);
+        const issues = c => c.notices.map(n => html`<span class="mq-state" data-tone="${n === 'off' ? 'mute' : 'warn'}"><span class="mq-dot"></span>${notices[n] || 'Unavailable'}</span>`);
+        const jobs = checks.some(c => c.notices.some(n =>
+          n.includes('Schedule') || n.endsWith('Failed') || n === 'requestReadIncomplete'));
+        const time = value => html`<time datetime="${value}">${fmt.datetime(value)}</time>`;
+        return html`${active.length ? html`<table aria-label="Automatic movie checks" class="mq-import-counts">
+          <thead><tr><th scope="col">Check and source</th><th scope="col">Reads</th><th scope="col">Previews</th>
+            <th scope="col">First read</th><th scope="col">Latest read</th><th scope="col">Read span</th><th scope="col">Longest gap</th>
+          </tr></thead><tbody>${active.map(c => {
+            const r = c.observation;
+            // Measure only the interval between completed reads. An idle service adds no time.
+            const span = (Date.parse(r.lastAt) - Date.parse(r.firstAt)) / 1000;
+            const age = (Date.parse(asOf) - Date.parse(r.lastAt)) / 1000;
+            return html`<tr>
+              <th scope="row">${checkLabels[c.rule][0]}<small>${r.source}${r.manager !== r.source ? ' to ' + r.manager : ''}</small>
+                ${c.notices.length ? html`<div class="mq-import-notices">${issues(c)}</div>` : ''}</th>
+              <td>${fmt.num(r.passes)}</td><td>${fmt.num(r.previews)}</td>
+              ${r.passes ? html`<td>${time(r.firstAt)}</td><td>${time(r.lastAt)}
+                <small>${age < 0 ? 'Unavailable' : interval(age) + ' ago'}</small></td>
+                ${r.passes > 1 ? html`<td>${interval(span)}</td><td>${interval(r.largestGapSeconds)}</td>`
+                  : html`<td colspan="2">One read</td>`}`
+                : html`<td colspan="4" class="muted">${c.notices.length ? 'No automatic reads' : 'Waiting for first read'}</td>`}
+            </tr>`;
+          })}</tbody></table>` : ''}
+          ${inactive.length ? html`<table aria-label="Inactive movie checks" class="mq-import-inactive">
+            <thead><tr><th scope="col">Check</th><th scope="col">Preview setting</th><th scope="col">Status</th></tr></thead>
+            <tbody>${inactive.map(c => html`<tr><th scope="row">${checkLabels[c.rule][0]}</th>
+              <td>${checkLabels[c.rule][1]}</td><td><div class="mq-import-notices">${issues(c)}</div></td></tr>`)}</tbody></table>` : ''}
+          <div class="mq-import-stamp"><span>As of ${time(asOf)}</span>
+            ${jobs ? html`<a href="${MQ.to('settings', null, { tab: 'jobs' })}">View jobs</a>` : ''}</div>`;
+      }
+      function observations(host) {
+        const body = $('[data-import-observations]', host);
+        if (!body || MQ.caller?.kind !== 'owner') return;
+        body.innerHTML = String(html`<div class="mq-import-heading"><h4>Automatic checks with current settings</h4>
+          <span class="mq-badge mq-badge--plain">Read-only</span><span class="muted">7-day review</span>
+          <button type="button" class="mq-btn mq-btn--sm" data-read-checks>Refresh</button></div>
+          <div data-check-results aria-live="polite"></div>`);
+        const button = $('[data-read-checks]', body);
+        const results = $('[data-check-results]', body);
+        const read = async () => {
+          if (button.hasAttribute('aria-disabled')) return;
+          button.setAttribute('aria-disabled', 'true');
+          results.textContent = 'Loading checks…';
+          try {
+            const data = await MQ.fetchJson('/processing/rules/movie-review', { cache: 'no-store' });
+            if (!body.isConnected) return;
+            if (!Array.isArray(data?.checks) || !Number.isFinite(Date.parse(data.asOf)) ||
+                !data.checks.every(completeCheck) ||
+                !Object.keys(checkLabels).every(key => data.checks.some(c => c.rule === key))) {
+              throw new Error('Incomplete review');
+            }
+            results.innerHTML = String(reviewTable(data));
+            button.textContent = 'Refresh';
+          } catch {
+            results.textContent = "Couldn't load checks";
+            button.textContent = 'Retry';
+          } finally {
+            button.removeAttribute('aria-disabled');
+          }
+        };
+        button.addEventListener('click', read);
+        read();
+      }
+      function importsSection(pane) {
+        if (!MQ.live || !matchMedia('(min-width: 721px)').matches) return;
+        const host = $('#more-imports', pane);
+        if (!host) return;
+        observations(host);
+        const body = $('[data-import-previews]', host);
+        const read = async () => {
+          body.textContent = 'Reading import previews…';
+          // Journal limits the stored rows before it separates approvals from
+          // other status changes. Even an empty page may have a continuation.
+          const events = [];
+          let before = '';
+          let failed = false;
+          while (events.length < 100) {
+            const cursor = before ? '&before=' + encodeURIComponent(before) : '';
+            const page = await MQ.api('/journal?limit=100&kind=file.added,file.upgraded,file.replaced,request.created,request.approved' + cursor).catch(() => null);
+            if (!body.isConnected) return;
+            if (!Array.isArray(page?.events)) { failed = true; break; }
+            events.push(...page.events.slice(0, 100 - events.length));
+            if (!page.next || events.length === 100) break;
+            if (!/^e-[1-9][0-9]*$/.test(page.next) || (before && BigInt(page.next.slice(2)) >= BigInt(before.slice(2)))) {
+              failed = true;
+              break;
+            }
+            before = page.next;
+          }
+          if (failed) {
+            body.innerHTML = String(html`<p class="muted">Could not read Journal</p><button type="button" class="mq-btn" data-retry-previews>Try again</button>`);
+            $('[data-retry-previews]', body).addEventListener('click', read);
+            return;
+          }
+          const previews = events.map(e => [e, MQ.moviePreview(e)]).filter(([, preview]) => preview);
+          const recent = previews.slice(0, 5);
+          body.innerHTML = String(html`<p class="muted">Up to 5 previews from the latest 100 file additions, replacements, new requests and approvals. These checks send no changes or searches to Radarr.</p>
+            ${importHistory(previews)}
+            ${recent.length ? recent.map(([e, preview]) => html`<article>
+              <h4><a href="${MQ.to('journal', null, { ev: e.id })}">${e.body.title || e.subject?.label || 'Movie import'}</a></h4>
+              <small>${MQ.fmt.datetime(e.at)}</small>${preview}
+            </article>`) : html`<p>No previews in these events.</p>`}`);
+        };
+        read();
+      }
       async function drawMore() {
         /* This draw's own view: after the reads below, `view` may be another tab's. */
         const pane = view;
@@ -163,21 +321,37 @@
           <section class="mq-panel" id="more-policy"><div class="mq-panel-head"><h3>Compiled policy</h3></div>
             <div class="mq-panel-body">${policy ? html`${MQ.kv([['Name', policy.name], ['Version', policy.version], ['Source', policy.source], ['Hash', html`<code>${String(policy.hash || '').slice(0, 16)}</code>`], ['Traits', fmt.num((policy.policy?.traits || []).length)], ['Quality profiles', fmt.num((policy.policy?.lanes || []).length)]])}
               <details class="rl-text"><summary>Policy file form</summary><pre class="mq-code">${policy.text || ''}</pre></details>` : html`<p class="muted">Not available</p>`}</div></section>
+          ${MQ.live && matchMedia('(min-width: 721px)').matches ? html`<section class="mq-panel" id="more-imports">
+            <div class="mq-panel-head"><h3>Movie import checks</h3><a class="mq-btn mq-btn--sm" href="${MQ.to('settings', null, { tab: 'integrations', panel: 'movieImports' })}">Settings</a></div>
+            <div class="mq-panel-body">
+              <details>
+                <summary>What can these checks change?</summary>
+                <p>These checks only record previews in Journal. Even with Radarr write access, files, folders and tags stay unchanged. A short runtime cannot mark a download as failed or start a search. A 4K preview compares the catalog with the chosen profile and folder. It cannot verify that Radarr still offers them.</p>
+              </details>
+              <div data-import-observations></div>
+              <div class="mt-3" data-import-previews></div>
+            </div>
+          </section>` : ''}
         </div>`);
+        importsSection(pane);
         const section = MQ.hash.get('section');
-        const at = { editions: 'more-editions', protections: 'more-protections', requests: 'more-requests', traits: 'more-policy' }[section];
+        const at = { imports: 'more-imports', editions: 'more-editions', protections: 'more-protections', requests: 'more-requests', traits: 'more-policy' }[section];
         if (at) $(`#${at}`, pane)?.scrollIntoView({ block: 'start' });
       }
 
       /* ============================================================ tabs */
       const DRAW = {
         profiles: () => MQ.profiles.draw(view, ctx),
+        scoring: () => MQ.profiles.scoring(view, ctx),
+        formats: () => MQ.profiles.formats(view, ctx),
         lists: () => MQ.lists.draw(view, ctx),
         naming: () => MQ.naming.draw(view, ctx),
         guides: () => MQ.guides.draw(view, ctx),
         more: drawMore,
       };
+      let shownProfile = null;
       const show = tab => {
+        if (tab === 'profiles') shownProfile = MQ.hash.get('profile') || null;
         MQ.drawer.current?.close();
         /* Each draw of a tab gets a view of its own and wires it itself. The view of the draw before leaves the
            page with everything on it: an answer that comes late is written to a view nobody sees. */
@@ -187,18 +361,19 @@
         view = next;
         DRAW[tab]?.();
       };
+      MQ.profiles.protectNavigation();
       const tabs = MQ.tabs.mount($('#tabs', root), [
         { id: 'profiles', label: 'Quality profiles', count: (ctx.profiles.profiles || []).length },
+        ...(matchMedia('(min-width: 901px)').matches ? [{ id:'formats', label:'Custom formats' }, { id: 'scoring', label: 'How scoring works' }] : []),
         { id: 'lists', label: 'Lists', count: (ctx.lists.lists || []).length },
         { id: 'naming', label: 'Naming' },
         { id: 'guides', label: 'Guides' },
         { id: 'more', label: 'More' },
       ], show);
       /* Opening or closing a profile is a change of the address within the tab. */
-      let shownProfile = MQ.hash.get('profile') || null;
       addEventListener('mq:hash', () => {
         const p = MQ.hash.get('profile') || null;
-        if (p !== shownProfile && tabs.current() === 'profiles') { shownProfile = p; show('profiles'); }
+        if (p !== shownProfile && tabs.current() === 'profiles') show('profiles');
       });
       addEventListener('beforeunload', e => { if (MQ.profiles.dirty()) { e.preventDefault(); e.returnValue = ''; } });
     },

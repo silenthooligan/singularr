@@ -14,11 +14,12 @@
 //! from its first page alone. A start whose last full file pass is recent makes none.
 
 use super::claims;
-use super::downloads::{DownloadsReport, reconcile};
+use super::downloads::{DownloadsReport, reconcile_at};
 use super::formats;
 use crate::catalog::ingest::Assess;
+use crate::catalog::movie_imports::observations::Pass as MovieChecks;
 use crate::catalog::store as catalog_store;
-use crate::catalog::sync::{ApplyReport, apply_files, apply_titles, reassess};
+use crate::catalog::sync::{ApplyReport, apply_files, apply_titles_with_rules, reassess};
 use crate::core::checks::{self, Check};
 use crate::core::config::SyncConfig;
 use crate::core::journal::Journal;
@@ -32,7 +33,7 @@ use crate::engines::{
 };
 use crate::requests::discover;
 use crate::requests::rules::Rules;
-use crate::requests::sync::{PassConfig, discover_pass, requests_pass, users_pass};
+use crate::requests::sync::{PassConfig, discover_pass, requests_pass_with_settings, users_pass};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::{FutureExt, StreamExt};
@@ -230,12 +231,40 @@ pub async fn titles_pass_with(
     full_files: bool,
     book: &FormatBook,
 ) -> Result<(PassOk, ApplyReport, FormatChanges), String> {
+    titles_pass_since(deps, engine, full_files, book, None).await
+}
+
+/// A manager pass after the last completed inventory, if any. Only then can
+/// a new file count as an import candidate. Manual inventories stay quiet.
+pub async fn titles_pass_since(
+    deps: &SyncDeps,
+    engine: &Arc<dyn LibraryEngine>,
+    full_files: bool,
+    book: &FormatBook,
+    last_inventory: Option<DateTime<Utc>>,
+) -> Result<(PassOk, ApplyReport, FormatChanges), String> {
     let started = Instant::now();
     let me = engine.engine().clone();
     let info = engine.status().await.map_err(|e| e.to_string())?;
     // The status call is small and constant: its round trip is the engine's latency.
     let latency = started.elapsed();
-    let (titles, formats) = engine.titles_with(book).await.map_err(|e| e.to_string())?;
+    let previews = if last_inventory.is_some() && me.kind == crate::catalog::model::TitleKind::Movie
+    {
+        deps.settings
+            .with_fresh_instance(&deps.pool, crate::catalog::movie_imports::configured)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        None
+    };
+    let mut previews = previews.map(|rules| crate::catalog::movie_imports::Checks {
+        rules,
+        labels: Default::default(),
+    });
+    let (titles, formats) = engine
+        .titles_with_labels(book, previews.as_mut().map(|checks| &mut checks.labels))
+        .await
+        .map_err(|e| e.to_string())?;
     let listed = titles.len();
     let shows = titles.iter().any(|t| t.files.is_none());
     // The configured Plex servers: a title one of them lists stays when the manager drops it.
@@ -246,13 +275,14 @@ pub async fn titles_pass_with(
         .filter(|s| s.kind() == "plex")
         .map(|s| s.id().to_string())
         .collect();
-    let mut total = apply_titles(
+    let mut total = apply_titles_with_rules(
         &deps.pool,
         &deps.journal,
         &me,
         titles,
         deps.assess.clone(),
         &servers,
+        previews,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -444,13 +474,14 @@ pub fn downloads_counts(protocol: Protocol, listed: usize, settled: bool) -> ser
 }
 
 /// Judge one client's listing by what the arrs and the native grabs claim of the ids it holds,
-/// then store it ([`reconcile`]). `unnamed`: a grab of the client is not named yet. The grabs
+/// then store it ([`reconcile_at`]). `unnamed`: a grab of the client is not named yet. The grabs
 /// whose downloads it lists are listed from now on.
 async fn store_listing(
     deps: &SyncDeps,
     journal: &Journal,
     client: &str,
     listing: ClientListing,
+    observed_at: DateTime<Utc>,
     settled: bool,
     unnamed: bool,
 ) -> Result<DownloadsReport, sqlx::Error> {
@@ -471,7 +502,7 @@ async fn store_listing(
         crate::acquire::grabs::store::claimed(&deps.pool, client, &ids).await?,
     );
     claims.unnamed_grab = unnamed;
-    let report = reconcile(&deps.pool, journal, client, listing, &claims).await?;
+    let report = reconcile_at(&deps.pool, journal, client, listing, &claims, observed_at).await?;
     let grabbed: Vec<String> = claims.grabbed.keys().cloned().collect();
     let mut conn = deps.pool.acquire().await?;
     crate::acquire::grabs::store::listed(&mut conn, client, &grabbed).await?;
@@ -491,7 +522,9 @@ pub(crate) enum Last {
     Titles {
         full_at: Option<DateTime<Utc>>,
         formats: FormatChanges,
+        checks: Option<MovieChecks>,
     },
+    Approvals(MovieChecks),
 }
 
 /// One run of a pass: its job, the journal its writes go through, the integration it reads and
@@ -668,12 +701,17 @@ async fn write_end(
                     claims::mark(tx.conn(), run.engine, name, Utc::now()).await?;
                 }
             }
+            Last::Approvals(checks) => checks.finish(tx.conn()).await?,
             Last::Titles {
                 full_at,
                 formats: changes,
+                checks,
             } => {
                 if let Some(at) = full_at {
                     claims::mark(tx.conn(), run.engine, claims::FILES_FULL_AT, at).await?;
+                }
+                if let Some(checks) = checks {
+                    checks.finish(tx.conn()).await?;
                 }
                 formats::write(tx.conn(), run.engine, &changes).await?;
             }
@@ -720,12 +758,30 @@ impl Handler for TitlesJob {
             .await
             .map_err(|e| Failed::from(format!("the format book could not be read: {e}")))?;
         let (started, at) = (Instant::now(), Utc::now());
-        let (outcome, last) = match titles_pass_with(&deps, &engine, full, &book).await {
-            Ok((ok, _, formats)) => (
+        let checks = if engine.engine().kind == crate::catalog::model::TitleKind::Movie {
+            MovieChecks::start(
+                &deps.pool,
+                &deps.settings,
+                cx.job.id,
+                &id,
+                false,
+                full_at.is_some(),
+            )
+            .await
+            .map_err(|e| Failed::from(e.to_string()))?
+        } else {
+            None
+        };
+        let (outcome, last) = match titles_pass_since(&deps, &engine, full, &book, full_at).await {
+            Ok((ok, report, formats)) => (
                 Ok(ok),
                 Last::Titles {
                     full_at: full.then_some(at),
                     formats,
+                    checks: checks.map(|mut c| {
+                        c.previews = report.copies_added + report.copies_replaced;
+                        c
+                    }),
                 },
             ),
             Err(e) => (Err(e), Last::Nothing),
@@ -833,6 +889,12 @@ impl Handler for DownloadsJob {
         let id = client.id().to_string();
         let journal = sync.deps.journal.fenced(Arc::new(cx.lease.clone()));
         let started = Instant::now();
+        // The listing can wait on several other reads before storage. It cannot
+        // establish what remained after a later removal.
+        let observed_at = Utc::now();
+        let proofs = &sync.deps.engines.listings;
+        proofs.begin(&id, observed_at);
+        let mut proof = None;
         let outcome = match client.listing().await {
             Ok(listing) => {
                 let latency = started.elapsed();
@@ -873,11 +935,24 @@ impl Handler for DownloadsJob {
                 {
                     tracing::warn!(client = %id, error = %e, "the failed downloads of a client could not be read");
                 }
-                match store_listing(&sync.deps, &journal, &id, listing, settled, unnamed).await {
-                    Ok(r) => Ok(PassOk::new(
-                        latency,
-                        downloads_counts(client.protocol(), r.listed, settled),
-                    )),
+                match store_listing(
+                    &sync.deps,
+                    &journal,
+                    &id,
+                    listing,
+                    observed_at,
+                    settled,
+                    unnamed,
+                )
+                .await
+                {
+                    Ok(r) => {
+                        proof = Some((listed, settled));
+                        Ok(PassOk::new(
+                            latency,
+                            downloads_counts(client.protocol(), r.listed, settled),
+                        ))
+                    }
                     Err(e) => Err(format!("the downloads could not be stored: {e}")),
                 }
             }
@@ -889,7 +964,14 @@ impl Handler for DownloadsJob {
             engine: &id,
             pass: "downloads",
         };
-        sync.end(&run, started, outcome, Last::Nothing).await.1
+        let (committed, result) = sync.end(&run, started, outcome, Last::Nothing).await;
+        if committed
+            && result.is_ok()
+            && let Some((listed, settled)) = proof
+        {
+            proofs.committed(&id, observed_at, listed, settled);
+        }
+        result
     }
 }
 
@@ -916,7 +998,7 @@ impl Handler for ServerJob {
     }
 }
 
-/// `requests.pass`: one read of a Seerr site's requests ([`requests_pass`]). Its writes go
+/// `requests.pass`: one read of a Seerr site's requests ([`requests_pass_with_settings`]). Its writes go
 /// through a journal fenced by the run's lease. Its line names what it could not read and the
 /// removals it holds.
 pub struct RequestsJob(pub Arc<SyncJobs>);
@@ -929,8 +1011,36 @@ impl Handler for RequestsJob {
         let id = site.id().to_string();
         let journal = sync.deps.journal.fenced(Arc::new(cx.lease.clone()));
         let started = Instant::now();
-        let outcome = requests_pass(&sync.deps.pool, &journal, &site, PassConfig::default()).await;
+        let checks = MovieChecks::start(
+            &sync.deps.pool,
+            &sync.deps.settings,
+            cx.job.id,
+            &id,
+            true,
+            true,
+        )
+        .await
+        .map_err(|e| Failed::from(e.to_string()))?;
+        let outcome = requests_pass_with_settings(
+            &sync.deps.pool,
+            &journal,
+            &site,
+            PassConfig::default(),
+            Some(&sync.deps.settings),
+        )
+        .await;
         let line = outcome.as_ref().ok().map(|(ok, report)| report.line(ok));
+        let last = match (
+            checks,
+            outcome.as_ref().ok().and_then(|(_, r)| r.approval_checks),
+        ) {
+            (Some(mut c), Some(read)) => {
+                c.initial = read.initial;
+                c.previews = read.previews;
+                Last::Approvals(c)
+            }
+            _ => Last::Nothing,
+        };
         let run = Run {
             cx: &cx,
             journal: &journal,
@@ -944,7 +1054,7 @@ impl Handler for RequestsJob {
             started,
             outcome.map(|(ok, _)| ok),
             line,
-            Last::Nothing,
+            last,
         )
         .await
         .1

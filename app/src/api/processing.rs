@@ -808,12 +808,62 @@ fn flow_view(f: FlowSummary) -> FlowView {
     }
 }
 
-async fn page(state: &AppState) -> AppResult<ProcessingPage> {
+impl WorkerQueueView {
+    pub(super) fn hide_recordings(&mut self, private: &store::RecordingFiles, service: &str) {
+        let before = self.files.len();
+        self.files
+            .retain(|f| !private.private(service, Some(&f.path)));
+        self.total = (self.total - (before - self.files.len()) as i64).max(0);
+    }
+}
+
+async fn page(state: &AppState, caller: &Caller) -> AppResult<ProcessingPage> {
     let pool = &state.pool;
     let live = live(state).await;
     let reading = reading(state, &live);
-    let open = store::open(pool).await?;
-    let recent = store::recent_closed(pool, RECENT).await?;
+    let mut open = store::open(pool).await?;
+    let mut recent = store::recent_closed(pool, RECENT).await?;
+    let hide = matches!(caller, Caller::Key { .. });
+    let mut services = services(state, &live).await?;
+    let private = if hide {
+        let paths = services
+            .iter()
+            .filter_map(|s| s.queue.as_ref())
+            .flat_map(|q| q.files.iter().map(|f| f.path.as_str()))
+            .chain(live.workers.iter().filter_map(|w| w.worker.file.as_deref()))
+            .collect();
+        let snapshot = services
+            .iter()
+            .filter_map(|s| s.queue.as_ref().map(|q| q.read_at))
+            .chain(live.at)
+            .min();
+        let private = store::recording_files(pool, paths, snapshot).await?;
+        for service in &mut services {
+            if let Some(q) = &mut service.queue {
+                q.hide_recordings(&private, &service.id);
+            }
+        }
+        private
+    } else {
+        store::RecordingFiles::default()
+    };
+    let workers = live
+        .workers
+        .iter()
+        .filter(|w| {
+            !hide
+                || (!private.private_worker(&w.service, &w.worker, &live.files)
+                    && !run_of(w, &open, &live.files).is_some_and(|r| r.recording))
+        })
+        .map(|w| WorkerView {
+            worker: run_worker(w),
+            run: run_of(w, &open, &live.files).map(|r| r.id.clone()),
+        })
+        .collect();
+    if hide {
+        open.retain(|r| !r.recording);
+        recent.retain(|r| !r.recording);
+    }
     let stored = store::counts(pool).await?;
     let (integrations, modes, flows) = processing::flow_groups(&state.engines);
     let stats = store::flow_stats(pool, &integrations, &modes, &flows).await?;
@@ -826,15 +876,8 @@ async fn page(state: &AppState) -> AppResult<ProcessingPage> {
     let verifying = open.iter().filter(|r| r.state == VERIFYING).count() as i64;
     let stuck = open.iter().filter(|r| reading.is_stuck(r)).count() as i64;
     Ok(ProcessingPage {
-        services: services(state, &live).await?,
-        workers: live
-            .workers
-            .iter()
-            .map(|w| WorkerView {
-                worker: run_worker(w),
-                run: run_of(w, &open, &live.files).map(|r| r.id.clone()),
-            })
-            .collect(),
+        services,
+        workers,
         counts: CountsView {
             open: open.len() as i64,
             working,
@@ -878,7 +921,7 @@ fn number(v: &Option<String>, name: &str, default: i64) -> AppResult<i64> {
 }
 
 /// The catalog titles a title id names: `movie-603`, `show-1396`.
-async fn title_ids(state: &AppState, id: &str) -> AppResult<Vec<i64>> {
+pub(super) async fn title_ids(state: &AppState, id: &str) -> AppResult<Vec<i64>> {
     let named = id.split_once('-').and_then(|(kind, tmdb)| {
         let tmdb = tmdb.parse::<i64>().ok().filter(|n| *n > 0)?;
         matches!(kind, "movie" | "show").then_some((kind, tmdb))
@@ -896,7 +939,7 @@ async fn title_ids(state: &AppState, id: &str) -> AppResult<Vec<i64>> {
         .collect())
 }
 
-async fn list(state: &AppState, q: &RunsQuery) -> AppResult<RunList> {
+async fn list(state: &AppState, caller: &Caller, q: &RunsQuery) -> AppResult<RunList> {
     let limit = number(&q.limit, "limit", LIMIT_DEFAULT)?.clamp(1, LIMIT_MAX);
     let offset = number(&q.offset, "offset", 0)?.max(0);
     let service = word(&q.service);
@@ -909,6 +952,7 @@ async fn list(state: &AppState, q: &RunsQuery) -> AppResult<RunList> {
         })?),
     };
     let filter = RunFilter {
+        hide_recordings: matches!(caller, Caller::Key { .. }),
         flows: word(&q.flow).map(|f| flow_modes(&state.engines, service.as_deref(), &f)),
         integration: service,
         titles: match word(&q.title) {
@@ -954,18 +998,28 @@ async fn list(state: &AppState, q: &RunsQuery) -> AppResult<RunList> {
     })
 }
 
-async fn one(state: &AppState, id: &str) -> AppResult<RunDetail> {
+async fn one(state: &AppState, caller: &Caller, id: &str) -> AppResult<RunDetail> {
     let missing = || AppError::not_found(format!("There is no run `{id}`."));
     let run = store::one(&state.pool, id).await?.ok_or_else(missing)?;
+    if run.recording {
+        caller.owner_only("Reading a recording run")?;
+    }
+    if run.trial {
+        super::processing_runs::trial_access(caller)?;
+    }
     let raw = store::raw(&state.pool, id).await?.ok_or_else(missing)?;
-    let live = live_for(state, std::slice::from_ref(&run)).await;
+    let live = if run.trial {
+        Arc::new(Live::default())
+    } else {
+        live_for(state, std::slice::from_ref(&run)).await
+    };
     let reading = reading(state, &live);
     let mut view = Titles::of(state, &[&run]).await?.view(&reading, &run);
     // The one place a run is read by its id: what its flow is for, and its steps, and the
     // reports the worker keeps of its file. A worker that does not say costs the answer its
     // reports, not the answer.
     view.run.in_worker = reading.in_worker(&run, true);
-    let reports = if state.config.sync.enabled {
+    let reports = if !run.trial && state.config.sync.enabled {
         match processing::run_reports(&reading, &run).await {
             Ok(found) => found.as_ref().map(reports_view),
             Err(e) => {
@@ -976,7 +1030,7 @@ async fn one(state: &AppState, id: &str) -> AppResult<RunDetail> {
     } else {
         None
     };
-    let controller = super::processing_runs::detail(state, &run).await?;
+    let controller = super::processing_runs::detail(state, caller, &run).await?;
     Ok(RunDetail {
         run: view.run,
         title: view.title,
@@ -988,10 +1042,23 @@ async fn one(state: &AppState, id: &str) -> AppResult<RunDetail> {
 
 /// One report of a run's file, with its text: asked of the worker now, and only for a report
 /// it lists for that file.
-async fn report_text(state: &AppState, id: &str, report: &str) -> AppResult<ReportTextView> {
+async fn report_text(
+    state: &AppState,
+    caller: &Caller,
+    id: &str,
+    report: &str,
+) -> AppResult<ReportTextView> {
     let run = store::one(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no run `{id}`.")))?;
+    if run.recording {
+        caller.owner_only("Reading a recording report")?;
+    }
+    if run.trial {
+        return Err(AppError::not_found(
+            "A trial uses its saved verification evidence.",
+        ));
+    }
     let missing = || AppError::not_found(format!("There is no report `{report}` of this run."));
     if !state.config.sync.enabled {
         return Err(missing());
@@ -1041,6 +1108,9 @@ const READ_ONLY: &str = "Read-only";
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct OptionsQuery {
+    /// Optional catalog copy selected on this title. A stale selection is refused.
+    #[serde(rename = "copyId")]
+    pub copy_id: Option<i64>,
     /// The title's id: `movie-603`, `show-1396`.
     pub title: Option<String>,
     /// The name of one of the title's files, as the title's record lists it. Never a path:
@@ -1174,6 +1244,12 @@ pub struct SendOptions {
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendRequest {
+    /// Optional catalog copy selected on this title. A stale selection is refused.
+    #[serde(rename = "copyId")]
+    pub copy_id: Option<i64>,
+    /// Owner action. Retain a manual native conversion without handing it back.
+    #[serde(default)]
+    pub trial: bool,
     /// The title's id: `movie-603`.
     pub title: String,
     /// The name of one of the title's files. Never a path.
@@ -1208,8 +1284,23 @@ pub struct SendAnswer {
     pub act: i64,
 }
 
+/// A manual controller start, including a retained trial.
+#[derive(Serialize, ToSchema)]
+pub struct ControllerStart {
+    pub run: super::processing_runs::ControllerRunView,
+    pub plan: super::processing_runs::PlanView,
+}
+
+/// The controller queues a run. A bridge confirms a send.
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum StartAnswer {
+    Controller(Box<ControllerStart>),
+    Bridge(Box<SendAnswer>),
+}
+
 /// How long a send waits for its act to rest before it answers `202 Accepted`.
-pub const SEND_WAIT: Duration = Duration::from_secs(30);
+pub const SEND_WAIT: Duration = crate::workflows::SEND_WAIT;
 /// How long a send the service took waits for the read that stores its run.
 pub const READ_WAIT: Duration = Duration::from_secs(5);
 
@@ -1296,28 +1387,108 @@ fn sender(state: &AppState, asked: Option<&str>) -> AppResult<(Arc<dyn Processor
     Ok((processor, name))
 }
 
+/// Compare catalog paths without changing the name sent to a manager.
+/// Treat both separator styles alike. A parent step or a relative path
+/// does not establish a distinct source when a filename is shared.
+fn source_name(path: &str) -> Option<String> {
+    let slash = path.replace('\\', "/");
+    let drive = slash.as_bytes().get(1..3) == Some(b":/");
+    if !drive && !slash.starts_with('/') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in slash.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            name => parts.push(name),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// A path may be remote to the bridge. On mounted storage also compare
+/// the underlying file so local aliases cannot become separate sends.
+async fn separate_sources(first: &str, second: &str) -> bool {
+    let (Some(a), Some(b)) = (source_name(first), source_name(second)) else {
+        return false;
+    };
+    if a.eq_ignore_ascii_case(&b) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a), Ok(b)) = (
+            tokio::fs::metadata(first).await,
+            tokio::fs::metadata(second).await,
+        ) {
+            return (a.dev(), a.ino()) != (b.dev(), b.ino());
+        }
+    }
+    #[cfg(not(unix))]
+    if let (Ok(a), Ok(b)) = (
+        tokio::fs::canonicalize(first).await,
+        tokio::fs::canonicalize(second).await,
+    ) {
+        return a != b;
+    }
+    true
+}
+
 /// One file of a title, by the title's id and the file's name: the title, the file as the
 /// catalog holds it, and where it lies. The path never comes from the caller.
 pub(super) async fn title_file(
     state: &AppState,
     title: &str,
     file: &str,
+    copy_id: Option<i64>,
 ) -> AppResult<(TitleRef, TitleFile, String)> {
     let unknown = || AppError::not_found(format!("There is no title `{title}` in the library."));
-    let id = title_ids(state, title)
-        .await?
-        .first()
-        .copied()
-        .ok_or_else(unknown)?;
+    let ids = title_ids(state, title).await?;
+    let ambiguous = || {
+        AppError::bad_request(
+            "More than one library entry matches this title and file. Review the copies before processing.",
+        )
+    };
+    let id = match ids.as_slice() {
+        [] => return Err(unknown()),
+        [id] => *id,
+        _ => return Err(ambiguous()),
+    };
     let title_ref = catalog_store::title_refs(&state.pool, &[id])
         .await?
         .into_iter()
         .next()
         .ok_or_else(unknown)?;
-    let found = catalog_store::title_files_named(&state.pool, id, file)
-        .await?
-        .into_iter()
-        .find_map(|f| f.full_path().map(|path| (f, path)));
+    let mut files = catalog_store::title_files_named(&state.pool, id, file).await?;
+    if let Some(copy_id) = copy_id {
+        let changed = || {
+            AppError::bad_request(
+                "The selected library copy changed. Reopen the title and select the file again.",
+            )
+        };
+        let selected = files
+            .iter()
+            .find(|f| f.copy_id == Some(copy_id))
+            .ok_or_else(changed)?;
+        let path = selected.full_path().ok_or_else(changed)?;
+        // The choice can resolve equal filenames in separate folders,
+        // never competing claims to the same physical path.
+        for other in files.iter().filter(|f| f.copy_id != Some(copy_id)) {
+            let competing = other.full_path().ok_or_else(ambiguous)?;
+            if !separate_sources(&path, &competing).await {
+                return Err(ambiguous());
+            }
+        }
+        files.retain(|f| f.copy_id == Some(copy_id));
+    }
+    if files.len() > 1 {
+        return Err(ambiguous());
+    }
+    let found = files
+        .pop()
+        .and_then(|f| f.full_path().map(|path| (f, path)));
     let Some((held, path)) = found else {
         return Err(AppError::not_found(format!(
             "`{file}` is not a file of {}.",
@@ -1394,18 +1565,22 @@ async fn options(state: &AppState, q: &OptionsQuery) -> AppResult<SendOptions> {
     let title = word(&q.title).ok_or_else(|| {
         AppError::bad_request("`title` is missing: a title id such as movie-603 or show-1396.")
     })?;
-    let file = word(&q.file).ok_or_else(|| {
-        AppError::bad_request("`file` is missing: the name of one of the title's files.")
-    })?;
+    let file = q
+        .file
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| {
+            AppError::bad_request("`file` is missing: the name of one of the title's files.")
+        })?;
     // The worker the processing controller writes to: the controller's flows in force.
     if let Some(worker) = word(&q.service)
         .and_then(|id| state.engines.processor(&id).cloned())
         .filter(|p| p.kind() == crate::processing::controller::WORKER)
     {
-        return super::processing_runs::options(state, &title, &file, &worker).await;
+        return super::processing_runs::options(state, &title, &file, q.copy_id, &worker).await;
     }
     let (processor, name) = sender(state, word(&q.service).as_deref())?;
-    let (title_ref, held, path) = title_file(state, &title, &file).await?;
+    let (title_ref, held, path) = title_file(state, &title, &file, q.copy_id).await?;
     let service = processor.id().to_string();
     let access = state.engines.access.of(&service).of("send");
     let (lines, codec) = file_facts(state, &held).await?;
@@ -1647,14 +1822,14 @@ async fn taken(state: &AppState, act: &Act) -> AppResult<Response> {
     };
     Ok((
         StatusCode::CREATED,
-        Json(SendAnswer {
+        Json(StartAnswer::Bridge(Box::new(SendAnswer {
             sent: true,
             service: act.integration.clone(),
             flow: act.asked("flow").unwrap_or_default().to_string(),
             mode: act.answered("mode").map(str::to_string),
             run,
             act: act.id,
-        }),
+        }))),
     )
         .into_response())
 }
@@ -1670,12 +1845,20 @@ async fn send(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if body.trial {
+        super::processing_runs::trial_access(caller)?;
+    }
     // The worker the processing controller writes to: a run of the controller's.
     if let Some(worker) = asked
         .and_then(|id| state.engines.processor(id))
         .filter(|p| p.kind() == crate::processing::controller::WORKER)
     {
         return super::processing_runs::start(state, caller, body, worker.clone()).await;
+    }
+    if body.trial {
+        return Err(AppError::bad_request(
+            "Select a controller worker for a trial.",
+        ));
     }
     if body.settings.is_some() {
         return Err(AppError::bad_request(
@@ -1687,9 +1870,12 @@ async fn send(
     caller.may(Need::act(Area::Processing, processor.id(), sends::ACTION))?;
     // A key that names a send already is that send as it stands, however the files moved on.
     let actor = caller.actor();
-    let identity = serde_json::json!({
-        "title": body.title.trim(), "file": body.file.trim(), "flow": body.flow.trim()
+    let mut identity = serde_json::json!({
+        "title": body.title.trim(), "file": body.file, "flow": body.flow.trim()
     });
+    if let Some(copy) = body.copy_id {
+        identity["copyId"] = serde_json::json!(copy);
+    }
     match super::acts::named_by_key(state, headers, &actor, None).await {
         Err(r) => return Ok(*r),
         Ok(Some(act)) if !super::acts::same_ask(&act, processor.id(), sends::ACTION, &identity) => {
@@ -1705,7 +1891,8 @@ async fn send(
         }
         Ok(None) => {}
     }
-    let (title_ref, held, path) = title_file(state, body.title.trim(), body.file.trim()).await?;
+    let (title_ref, held, path) =
+        title_file(state, body.title.trim(), &body.file, body.copy_id).await?;
     let wanted = body.flow.trim();
     let offered = processor.flows();
     let Some(flow) = offered.iter().find(|f| f.id == wanted) else {
@@ -1916,6 +2103,7 @@ pub(super) struct RunAlert {
     pub detail: String,
     /// `warn` for a stuck run, `bad` for one that failed or was refused.
     pub tone: &'static str,
+    pub hold_until: Option<DateTime<Utc>>,
     /// A stuck run's start; for the others, when they closed.
     pub since: Option<DateTime<Utc>>,
 }
@@ -1938,6 +2126,7 @@ fn alert(
     title: Option<&RunTitle>,
     stuck: bool,
     why: Option<&str>,
+    hold_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> RunAlert {
     let name = match title {
@@ -1984,6 +2173,7 @@ fn alert(
         id: run.id.clone(),
         title: name,
         detail,
+        hold_until,
         tone,
         since,
     }
@@ -1991,7 +2181,7 @@ fn alert(
 
 /// The runs that need attention now: every stuck run, and the runs that failed or were
 /// refused in the last [`ALERT_DAYS`] days. None without a processing integration.
-pub(super) async fn alerts(state: &AppState) -> AppResult<Vec<RunAlert>> {
+pub(super) async fn alerts(state: &AppState, caller: &Caller) -> AppResult<Vec<RunAlert>> {
     if state.config.processors.is_empty() {
         return Ok(Vec::new());
     }
@@ -2023,19 +2213,32 @@ pub(super) async fn alerts(state: &AppState) -> AppResult<Vec<RunAlert>> {
         ALERT_MAX,
     )
     .await?;
+    let recordings = caller.owner_only("Recording alerts").is_ok();
     let listed: Vec<(&Run, bool)> = old
         .iter()
         .filter(|r| reading.is_stuck(r))
         .map(|r| (r, true))
         .chain(closed.iter().map(|r| (r, false)))
+        .filter(|(r, _)| recordings || !r.recording)
         .collect();
     let runs: Vec<&Run> = listed.iter().map(|(r, _)| *r).collect();
     let titles = Titles::of(state, &runs).await?;
     Ok(listed
         .into_iter()
         .map(|(run, stuck)| {
-            let why = if stuck { reading.stuck_why(run) } else { None };
-            alert(run, titles.of_run(run).as_ref(), stuck, why.as_deref(), now)
+            let (why, hold_until) = if stuck {
+                reading.stuck_status(run)
+            } else {
+                (None, None)
+            };
+            alert(
+                run,
+                titles.of_run(run).as_ref(),
+                stuck,
+                why.as_deref(),
+                hold_until,
+                now,
+            )
         })
         .collect())
 }
@@ -2048,8 +2251,11 @@ pub(super) async fn alerts(state: &AppState) -> AppResult<Vec<RunAlert>> {
 /// answered from what is stored either way.
 #[utoipa::path(get, path = "/api/v1/processing", tag = "processing",
     responses((status = 200, body = ProcessingPage), (status = 401, body = ProblemDoc)))]
-async fn processing_page(State(state): State<AppState>) -> ApiResult<ProcessingPage> {
-    Ok(Json(page(&state).await?))
+async fn processing_page(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> ApiResult<ProcessingPage> {
+    Ok(Json(page(&state, &caller).await?))
 }
 
 /// The runs, newest first, filtered and paged. `total` counts every run that matches.
@@ -2057,20 +2263,22 @@ async fn processing_page(State(state): State<AppState>) -> ApiResult<ProcessingP
     responses((status = 200, body = RunList), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn processing_runs(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<RunsQuery>,
 ) -> ApiResult<RunList> {
-    Ok(Json(list(&state, &q).await?))
+    Ok(Json(list(&state, &caller, &q).await?))
 }
 
 /// One run, with the job exactly as its service gave it (`raw`).
 #[utoipa::path(get, path = "/api/v1/processing/runs/{id}", tag = "processing",
     params(("id" = String, Path, description = "The run's id: the integration id, a colon, and the service's id of the job")),
-    responses((status = 200, body = RunDetail), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+    responses((status = 200, body = RunDetail), (status = 403, description = "Only the owner can review a trial or recording", body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn processing_run(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<RunDetail> {
-    Ok(Json(one(&state, &id).await?))
+    Ok(Json(one(&state, &caller, &id).await?))
 }
 
 /// One report the worker keeps of a job it ran on a run's file, with its text, as the run's
@@ -2080,13 +2288,14 @@ async fn processing_run(
         ("id" = String, Path, description = "The run's id"),
         ("report" = String, Path, description = "The report's id, as the run's `reports` lists it")
     ),
-    responses((status = 200, body = ReportTextView), (status = 404, body = ProblemDoc),
+    responses((status = 200, body = ReportTextView), (status=403,body=ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 502, description = "The worker did not answer", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn processing_report(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath((id, report)): ApiPath<(String, String)>,
 ) -> ApiResult<ReportTextView> {
-    Ok(Json(report_text(&state, &id, &report).await?))
+    Ok(Json(report_text(&state, &caller, &id, &report).await?))
 }
 
 /// What handing one file of a title to a service would do, flow by flow, before anything is
@@ -2095,6 +2304,7 @@ async fn processing_report(
 /// and the flow's runs so far. `canSend` and `why` say whether Singularr would send at all.
 /// With the controller's worker as `service`: every flow in force with the plan's verdict for
 /// the file (one probe, no manager asked) and whether a run of it would start now.
+/// An ambiguous title or file name returns 400 before the service is asked.
 #[utoipa::path(get, path = "/api/v1/processing/options", tag = "processing", params(OptionsQuery),
     responses((status = 200, body = SendOptions), (status = 400, body = ProblemDoc), (status = 404, description = "No such title, no such file of it, or no service that takes a file", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn processing_options(
@@ -2104,17 +2314,20 @@ async fn processing_options(
     Ok(Json(options(&state, &q).await?))
 }
 
-/// Send one file of a title to a flow: `{"title": "movie-603", "file": "<its name>", "flow":
-/// "hevc"}`. While the service's `send` has write access. The send is an act
-/// of the outbox, sent once, its key the caller's `Idempotency-Key` header (else the request's
-/// hash and its 5 min bucket). The run is stored before the answer when the service names its
-/// job. Each confirmed send is a `processing_sent` event. Every answer names its act.
+/// Send one file of a title to a flow. The title and file name must identify a single
+/// library file. Ambiguous matches return 400.
+///
+/// A bridge with write access sends an outbox act once per Idempotency-Key or request hash
+/// in a five minute window. A controller start checks for an open run on the source and
+/// returns the queued run and plan. It does not use the bridge idempotency key.
+/// An owner can request a trial with an explicit worker and `"trial": true`. An eligible
+/// native conversion keeps the trial output in the run folder. The library stays unchanged.
 #[utoipa::path(post, path = "/api/v1/processing/runs", tag = "processing", request_body = SendRequest,
-    params(("Idempotency-Key" = Option<String>, Header, description = "The act's key: the same key is the same send. 1 to 255 visible ASCII characters")),
-    responses((status = 201, body = SendAnswer),
+    params(("Idempotency-Key" = Option<String>, Header, description = "Bridge sends only. The same key is the same send. 1 to 255 visible ASCII characters")),
+    responses((status = 201, body = StartAnswer),
         (status = 202, description = "The service has not answered within 30 s: the act goes on (`GET /api/v1/acts/{id}`)", body = super::acts::ActView),
         (status = 400, body = ProblemDoc),
-        (status = 403, description = "`singularr.forbidden`: a key whose grants leave the service's `send` (a run of the processing controller: `runs`) out; `singularr.not_allowed`: Singularr may only read the service, or the title is protected in its manager", body = ProblemDoc),
+        (status = 403, description = "The key lacks a required grant, the service is read-only, the title is protected in Singularr or its manager, or a non-owner requested a trial", body = ProblemDoc),
         (status = 404, description = "No such title or file", body = ProblemDoc),
         (status = 409, description = "`singularr.already_staged`: the service has the file already; `singularr.not_offered`: it takes no file on demand", body = ProblemDoc),
         (status = 422, description = "`singularr.refused`: the service refused, in its own words; `singularr.idempotency_mismatch`: the key was sent with another request", body = ProblemDoc),
@@ -2198,7 +2411,11 @@ mod tests {
             .iter()
             .map(|p| p["name"].as_str().unwrap())
             .collect();
-        assert_eq!(asked, vec!["title", "file", "service"]);
+        assert_eq!(asked, vec!["copyId", "title", "file", "service"]);
+        let copy = &paths["/api/v1/processing/options"]["get"]["parameters"][0];
+        assert_eq!(copy["in"], "query");
+        assert_eq!(copy["required"], false);
+        assert_eq!(copy["schema"]["format"], "int64");
         let schemas = doc["components"]["schemas"].as_object().unwrap();
         for name in [
             "ProcessingPage",
@@ -2414,20 +2631,21 @@ mod tests {
         // A stuck run: how long it has waited, in days from two days on, since its start.
         let staged = &runs[6];
         let movie = title("movie", "Kingdom of Heaven");
-        let stuck = alert(staged, Some(&movie), true, None, seen);
+        let stuck = alert(staged, Some(&movie), true, None, None, seen);
         assert_eq!(
             stuck,
             RunAlert {
                 id: "hush:20261115T001015Z-cb34e7ec".to_string(),
                 title: "Kingdom of Heaven".to_string(),
                 detail: "Stuck 8 d, no worker".to_string(),
+                hold_until: None,
                 tone: "warn",
                 since: Some("2026-11-15T00:10:15Z".parse().unwrap()),
             }
         );
         let soon = staged.created_at + chrono::Duration::hours(30);
         assert_eq!(
-            alert(staged, Some(&movie), true, None, soon).detail,
+            alert(staged, Some(&movie), true, None, None, soon).detail,
             "Stuck 30 h, no worker"
         );
         // What the worker's own records say of a stuck run is said in its place.
@@ -2437,6 +2655,7 @@ mod tests {
                 Some(&movie),
                 true,
                 Some("Not in worker queue"),
+                None,
                 seen
             )
             .detail,
@@ -2447,15 +2666,15 @@ mod tests {
         // A run of a show names its episode; a run no title holds is named by its file.
         let show = title("show", "Shoresy");
         assert_eq!(
-            alert(&runs[7], Some(&show), true, None, seen).title,
+            alert(&runs[7], Some(&show), true, None, None, seen).title,
             "Shoresy S01 E03"
         );
         assert_eq!(
-            alert(&runs[7], None, true, None, seen).title,
+            alert(&runs[7], None, true, None, None, seen).title,
             "Shoresy (2022) - S01E03 - Know Your Role [HDTV-1080p][EAC3 5.1][h264].mkv"
         );
         // A run that failed or was refused: what the service said, since it closed.
-        let failed = alert(&runs[9], None, false, None, seen);
+        let failed = alert(&runs[9], None, false, None, None, seen);
         assert_eq!(
             (failed.detail.as_str(), failed.tone, failed.since),
             (
@@ -2465,7 +2684,7 @@ mod tests {
             )
         );
         assert!(failed.since.is_some());
-        let refused = alert(&runs[11], Some(&show), false, None, seen);
+        let refused = alert(&runs[11], Some(&show), false, None, None, seen);
         assert!(
             refused.detail.starts_with("Refused: the arr now holds"),
             "{}",
@@ -2473,7 +2692,10 @@ mod tests {
         );
         let mut silent = runs[9].clone();
         silent.detail = None;
-        assert_eq!(alert(&silent, None, false, None, seen).detail, "Failed");
+        assert_eq!(
+            alert(&silent, None, false, None, None, seen).detail,
+            "Failed"
+        );
     }
 
     #[test]

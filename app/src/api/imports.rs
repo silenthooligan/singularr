@@ -2,9 +2,11 @@
 //! the owner can do with it. Retry, Cancel import and Use current settings are Singularr's own
 //! changes (`acquire`, narrowed to `imports`), taken from the owner's workspace alone when a
 //! browser sends them; a Retry that can lead to a placement needs `placement: place` too. None
-//! of them writes a file or asks a service anything.
+//! of them writes a file or asks a service anything. The separate owner-only upgrade route
+//! previews or queues one verified replacement with a recovery copy.
 
-use super::routes::{ApiPath, ApiQuery};
+mod delivery;
+use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
@@ -12,12 +14,14 @@ use crate::core::model::{Area, Need, Page, Paging};
 use crate::core::schema::ProblemDoc;
 use crate::engines::access::{PLACE, PLACEMENT};
 use crate::import::model::{ImportQuery, ImportView};
+use crate::import::upgrade::{UpgradeAsk, UpgradeReview};
 use crate::import::{self, Asked, store};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use delivery::{Delivery, Step, deliveries};
 use utoipa::OpenApi;
 
 /// The Native imports, newest first: each with its files, its library and what it waits for.
@@ -50,9 +54,23 @@ async fn one(state: &AppState, id: i64) -> AppResult<ImportView> {
         (status = 401, body = ProblemDoc)))]
 async fn import_get(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Json<ImportView>> {
-    Ok(Json(one(&state, id).await?))
+    let mut view = one(&state, id).await?;
+    if caller.owner_only("Native file recovery").is_ok()
+        && view
+            .files
+            .iter()
+            .any(|f| f.mode.as_deref() == Some("Replace"))
+    {
+        for file in store::files(&state.pool, id).await? {
+            if let Some(item) = view.files.iter_mut().find(|i| i.ordinal == file.ordinal) {
+                item.recovery(&file);
+            }
+        }
+    }
+    Ok(Json(view))
 }
 
 /// The answer to an owner's change: the import as it stands, or why it cannot be done.
@@ -70,6 +88,13 @@ async fn answered(state: &AppState, asked: Asked, id: i64) -> AppResult<Response
     }
 }
 
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct ImportGuard {
+    /// If supplied, refuse a change to a newer revision.
+    revision: Option<i64>,
+}
+
 /// Retry: an import that closed refused, failed, not needed or canceled, or that needs a match,
 /// is examined again from the start; any other open one is looked at now. A file placed before
 /// stays as it is. A canceled import is opened again by the owner alone, and a Retry asked again
@@ -77,7 +102,7 @@ async fn answered(state: &AppState, asked: Asked, id: i64) -> AppResult<Response
 /// one) needs the `acquire` grant to cover `placement: place` too. Nothing is written outside
 /// the database.
 #[utoipa::path(post, path = "/api/v1/imports/{id}/retry", tag = "acquire",
-    params(("id" = i64, Path, description = "The import's id")),
+    params(ImportGuard, ("id" = i64, Path, description = "The import's id")),
     responses((status = 200, body = ImportView), (status = 404, body = ProblemDoc),
         (status = 409, description = "The import is imported, or a Retry was asked moments ago", body = ProblemDoc),
         (status = 403, description = "A key's Retry of a canceled import, a key's Retry that can lead to a placement without `placement: place`, or a change from another site", body = ProblemDoc),
@@ -86,6 +111,7 @@ async fn import_retry(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
+    ApiQuery(guard): ApiQuery<ImportGuard>,
 ) -> AppResult<Response> {
     // Reopening a canceled import is the owner's alone: the import says whether it is one.
     let owner = caller.owner_only("Reopening a canceled import").is_ok();
@@ -98,6 +124,7 @@ async fn import_retry(
         &caller.actor(),
         owner,
         places,
+        guard.revision,
     )
     .await?;
     answered(&state, asked, id).await
@@ -106,7 +133,7 @@ async fn import_retry(
 /// Cancel import: an open import closes canceled before any placement is asked. One placing or
 /// placed goes on.
 #[utoipa::path(post, path = "/api/v1/imports/{id}/cancel", tag = "acquire",
-    params(("id" = i64, Path, description = "The import's id")),
+    params(ImportGuard, ("id" = i64, Path, description = "The import's id")),
     responses((status = 200, body = ImportView), (status = 404, body = ProblemDoc),
         (status = 409, description = "The import is closed, placing or placed", body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
@@ -114,8 +141,16 @@ async fn import_cancel(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
+    ApiQuery(guard): ApiQuery<ImportGuard>,
 ) -> AppResult<Response> {
-    let asked = import::cancel(&state.pool, &state.journal, id, &caller.actor()).await?;
+    let asked = import::cancel(
+        &state.pool,
+        &state.journal,
+        id,
+        &caller.actor(),
+        guard.revision,
+    )
+    .await?;
     answered(&state, asked, id).await
 }
 
@@ -182,11 +217,47 @@ async fn import_check(
     answered(&state, asked, id).await
 }
 
+/// Review one held Native upgrade. Send its unchanged review back in confirm to
+/// request placement. An ordinary Retry cannot authorize a replacement.
+#[utoipa::path(post, path = "/api/v1/imports/{id}/upgrade", tag = "acquire",
+    params(("id" = i64, Path, description = "The import's id")), request_body = UpgradeAsk,
+    responses((status = 200, body = UpgradeReview), (status = 404, body = ProblemDoc),
+        (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn import_upgrade(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(ask): ApiJson<UpgradeAsk>,
+) -> AppResult<Json<UpgradeReview>> {
+    caller.owner_only("Native replacements")?;
+    if !state.config.sync.enabled {
+        return Err(AppError::bad_request(
+            "Sync is off. The original stays in place.",
+        ));
+    }
+    let (editions, _) = crate::policy::load_editions(&state.config.editions_path)
+        .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
+    let deps = import::ImportDeps::of(
+        &state.config,
+        state.pool.clone(),
+        state.journal.clone(),
+        state.policy.clone(),
+        std::sync::Arc::new(editions.list),
+        state.metadata.clone(),
+    )
+    .with_media(state.engines.clone());
+    Ok(Json(
+        import::upgrade::review(&deps, id, ask, &caller.actor()).await?,
+    ))
+}
+
 /// The import routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/activity/deliveries", get(deliveries))
         .route("/imports", get(imports_list))
         .route("/imports/{id}", get(import_get))
+        .route("/imports/{id}/upgrade", post(import_upgrade))
         .route("/imports/{id}/retry", post(import_retry))
         .route("/imports/{id}/cancel", post(import_cancel))
         .route("/imports/{id}/use-current", post(import_use_current))
@@ -197,8 +268,10 @@ pub fn router() -> Router<AppState> {
 #[derive(OpenApi)]
 #[openapi(
     paths(
+        delivery::deliveries,
         imports_list,
         import_get,
+        import_upgrade,
         import_retry,
         import_cancel,
         import_use_current,
@@ -206,6 +279,10 @@ pub fn router() -> Router<AppState> {
         import_check
     ),
     components(schemas(
+        UpgradeAsk,
+        UpgradeReview,
+        Delivery,
+        Step,
         ImportView,
         crate::import::model::ImportFileView,
         crate::import::model::ImportReceipt,

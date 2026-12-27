@@ -141,6 +141,25 @@ fn signatures_cover_the_wire_bytes_and_the_retry_identity() {
 }
 
 #[test]
+fn webhook_origin_is_exact_and_absent_for_test_or_unidentified_notices() {
+    let mut n = notice();
+    n.seq = Some(i64::MAX);
+    n.journal = json!({"seq": i64::MAX, "id":"e-9223372036854775807"});
+    let document = webhook(&n);
+    assert_eq!(document["schemaVersion"], 1);
+    assert_eq!(document["eventId"], "e-9223372036854775807");
+    assert_eq!(document["eventId"], document["journal"]["id"]);
+
+    // A test never identifies a real event, even if a fixture supplies a sequence.
+    n.test = true;
+    assert_eq!(webhook(&n).get("eventId"), Some(&Value::Null));
+    n.test = false;
+    n.seq = None;
+    n.journal = Value::Null;
+    assert_eq!(webhook(&n).get("eventId"), Some(&Value::Null));
+}
+
+#[test]
 fn a_webhook_gets_the_journal_event_and_the_title_card() {
     let url = "https://example.com/hooks/singularr";
     let (to, headers, body) = post(
@@ -160,6 +179,8 @@ fn a_webhook_gets_the_journal_event_and_the_title_card() {
     assert_eq!(
         body,
         json!({
+            "schemaVersion": 1,
+            "eventId": "e-42",
             "event": "file.upgraded",
             "label": "File upgraded",
             "group": "library",
@@ -178,6 +199,13 @@ fn a_webhook_gets_the_journal_event_and_the_title_card() {
             "journal": notice().journal,
         })
     );
+    let (_, other_headers, other_body) = post(
+        ChannelType::Webhook,
+        json!({"url":"https://another.example.org/hook"}),
+        Some(8),
+    );
+    assert!(other_headers.contains(&header("Singularr-Delivery", "8")));
+    assert_eq!(body["eventId"], other_body["eventId"]);
     // Without a secret there is no Authorization header.
     let (_, headers, _) = post(ChannelType::Webhook, json!({"url": url}), None);
     assert_eq!(headers, [header("Singularr-Event", "file.upgraded")]);

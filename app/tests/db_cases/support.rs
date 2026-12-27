@@ -1,6 +1,17 @@
 //! The helpers the test modules share: recorded engines, states and routers, acts, the portal's role.
 use super::*;
 
+/// Undo later changes before exercising rollback 0110 and its predecessors.
+pub(super) const BACK_TO_0110: &str = concat!(
+    include_str!("../../rollback/0117_readable_episode_parts.sql"),
+    include_str!("../../rollback/0116_episode_identity.sql"),
+    include_str!("../../rollback/0115_section_evidence.sql"),
+    include_str!("../../rollback/0114_native_decisions.sql"),
+    include_str!("../../rollback/0113_manager_connections.sql"),
+    include_str!("../../rollback/0112_demand_events.sql"),
+    include_str!("../../rollback/0111_webhook_replays.sql")
+);
+
 /// Every area but these, whole: a key that may do everything else.
 pub(super) fn all_but(areas: &[Area]) -> Vec<Grant> {
     Area::EACH
@@ -58,7 +69,7 @@ pub(super) fn arr(
         url: Some(url.to_string()),
         api_key: Some("test-key".to_string()),
     };
-    ArrClient::new(&config, out.clone()).unwrap()
+    singularr::engines::arr::connect(&config, out.clone()).unwrap()
 }
 
 /// Record the answers of one Radarr at `base`: the movie list, and the file records with
@@ -357,6 +368,16 @@ pub(super) fn state_over(
     extra: &[(&str, &str)],
     out: &Outbound,
 ) -> AppState {
+    state_with_instance(pool, journal, extra, out, None)
+}
+
+pub(super) fn state_with_instance(
+    pool: &PgPool,
+    journal: Journal,
+    extra: &[(&str, &str)],
+    out: &Outbound,
+    instance: Option<&str>,
+) -> AppState {
     let mut env = BTreeMap::from([
         ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
         ("SINGULARR_OWNER_EMAILS", "owner@example.com"),
@@ -367,10 +388,15 @@ pub(super) fn state_over(
         ("SEERR_URL", SEERR),
     ]);
     env.extend(extra.iter().copied());
-    let config = Config::from(&env).unwrap();
+    let config = match instance {
+        Some(file) => Config::with_instance(&env, Some(("test.toml", file))),
+        None => Config::from(&env),
+    }
+    .unwrap();
+    let settings = Arc::new(singularr::settings::Settings::new(&config, &env, instance));
     AppState::new(Inner {
         engines: Arc::new(EngineSet::from_config(&config, out)),
-        metadata: Arc::new(ProviderSet::from_config(&config, out)),
+        metadata: Arc::new(ProviderSet::from_config(&config, out).with_locale(settings.locale())),
         owners: singularr::core::identity::Allowlist::parse(&config.bootstrap.owner_emails),
         requests: Arc::new(Requests::new(&config.request_rules)),
         music: Arc::new(MusicLibrary::new(&config.music.root)),
@@ -378,7 +404,7 @@ pub(super) fn state_over(
             &config.home_movies.root,
             &config.videos.root,
         )),
-        settings: Arc::new(singularr::settings::Settings::new(&config, &env, None)),
+        settings,
         pages: Default::default(),
         native_searches: Default::default(),
         guides: Default::default(),
@@ -531,7 +557,7 @@ pub(super) fn seerr_site(out: &Outbound) -> Arc<dyn RequestSite> {
         url: SEERR.to_string(),
         api_key: Some("test-key".to_string()),
     };
-    Arc::new(Seerr::new(&config, out.clone()).unwrap())
+    singularr::engines::seerr::connect(&config, out.clone()).unwrap()
 }
 
 /// The catalog of the recorded Radarr and Sonarr: 10 Cloverfield Lane and Prisoner of Azkaban
@@ -1502,6 +1528,15 @@ pub(super) async fn acting_managers(
 /// The refused download of 24 Nov in the queue as the downloads pass stores it: Radarr's, for
 /// Damsel. Radarr's queue lists it.
 pub(super) async fn refused_in_queue(t: &TestDb, journal: &Journal, recorded: &Recorded) {
+    refused_in_queue_at(t, journal, recorded, chrono::Utc::now()).await;
+}
+
+pub(super) async fn refused_in_queue_at(
+    t: &TestDb,
+    journal: &Journal,
+    recorded: &Recorded,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) {
     let torrent = singularr::engines::ClientDownload {
         id: REFUSED_HASH.to_ascii_lowercase(),
         download_id: REFUSED_HASH.to_string(),
@@ -1541,9 +1576,16 @@ pub(super) async fn refused_in_queue(t: &TestDb, journal: &Journal, recorded: &R
             indexer: Some("TorrentDownload (Prowlarr)".to_string()),
         }],
     );
-    reconcile(&t.pool, journal, "qbittorrent", vec![torrent], &claims)
-        .await
-        .unwrap();
+    singularr::lifecycle::downloads::reconcile_at(
+        &t.pool,
+        journal,
+        "qbittorrent",
+        vec![torrent],
+        &claims,
+        observed_at,
+    )
+    .await
+    .unwrap();
     let queue = format!(
         r#"{{"page": 1, "pageSize": 500, "totalRecords": 1, "records": {}}}"#,
         fixture("radarr_queue_import_refused.json")

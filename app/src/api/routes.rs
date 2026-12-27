@@ -300,12 +300,16 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
         .merge_from(super::metadata::openapi())
         .merge_from(super::server::openapi())
         .merge_from(super::config::openapi())
+        .merge_from(super::impact::openapi())
         .merge_from(super::setup::openapi())
         .merge_from(super::connection::openapi())
+        .merge_from(super::manager_connection::openapi())
+        .merge_from(super::manager_folders::openapi())
         .merge_from(super::rules::openapi())
         .merge_from(super::journal::openapi())
         .merge_from(super::pages::openapi())
         .merge_from(super::search::openapi())
+        .merge_from(super::demand::openapi())
         .merge_from(super::processing::openapi())
         .merge_from(super::notifications::openapi())
         .merge_from(super::stats::openapi())
@@ -377,12 +381,16 @@ pub fn router_with_plex_authority(
         .merge(super::metadata::router())
         .merge(super::server::router())
         .merge(super::config::router())
+        .merge(super::impact::router())
         .merge(super::setup::router())
         .merge(super::connection::router())
+        .merge(super::manager_connection::router())
+        .merge(super::manager_folders::router())
         .merge(super::rules::router())
         .merge(super::journal::router())
         .merge(super::pages::router())
         .merge(super::search::router())
+        .merge(super::demand::router())
         .merge(super::processing::router())
         .merge(super::notifications::router())
         .merge(super::stats::router())
@@ -444,7 +452,7 @@ async fn admit_plex_view(
     next: axum::middleware::Next,
 ) -> Response {
     let path = req.uri().path();
-    let poster = path.starts_with("/library/posters/");
+    let poster = path.starts_with("/library/posters/") || path.starts_with("/server/sessions/");
     let live_view = matches!(path, "/server/sessions" | "/music" | "/library/videos")
         || path.starts_with("/music/")
         || path.starts_with("/library/videos/")
@@ -973,9 +981,10 @@ mod tests {
     /// The OpenAPI document as `/api/v1/openapi.json` serves it, pretty-printed (one member or
     /// item per line, maps in the serializer's sorted order) with a final newline, is
     /// `tests/fixtures/openapi.json` byte for byte. A route added changes the file at its path
-    /// and its schemas, so two branches that change different routes merge. A move of types
-    /// between crates leaves it as it was. The failure names each path and component that
-    /// differs and how to write the new file; with SINGULARR_OPENAPI_OUT set to a file (a
+    /// and its schemas. Edits to different routes can still conflict when their additions
+    /// sort next to each other. Resolve the code first, then regenerate the document.
+    /// Moving types between crates leaves it unchanged. The failure names the differences.
+    /// With SINGULARR_OPENAPI_OUT set to a file (a
     /// relative name from the workspace's root), the test writes the new document there.
     #[test]
     fn the_openapi_document_is_the_pinned_one() {
@@ -1011,9 +1020,8 @@ mod tests {
         };
         panic!(
             "the OpenAPI document is not the committed one ({OPENAPI_FILE}): {changes}\n\
-             If the change is meant, write the new document from the clone's root and commit \
-             it: `bash tools/warm.sh pin` on the warm workspace writes it into the working copy; \
-             with cargo, `{OPENAPI_WRITE}`.{written}"
+             To accept this change, run `{OPENAPI_WRITE}` from the workspace root and commit \
+             the new document. In the private workspace you can also run `bash tools/warm.sh pin`.{written}"
         );
     }
 

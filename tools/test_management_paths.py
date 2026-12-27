@@ -1,12 +1,13 @@
 """Check both setup paths against the workspace HTTP API contract in Chromium."""
 from copy import deepcopy
+import json
 import os
 import re
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -34,13 +35,75 @@ class QuietServer(ThreadingHTTPServer):
     request_queue_size = 128
 
 
+def check_rehearsal(page):
+    """No calls to either manager, no saving a hypothetical plan."""
+    result = page.evaluate("""() => {
+      const {sample,forward,reverse}=MQ.monitoringExample;
+      const copy=structuredClone;
+      const movie=sample('movie'), series=sample('show');
+      series.native['example/show/2010/season/1/episode/3']=true;
+      series.native['example/show/201/season/1/episode/2']=true;
+      const a=forward(movie), b=forward(series);
+      const current=copy(b.after);
+      const restored=reverse(b,current);
+      const change=fn=>{
+        const now=copy(b.after);
+        fn(now);
+        return !!reverse(b,now).blocked;
+      };
+      const reject=(fn,initial=movie)=>{
+        const spec=copy(initial);
+        fn(spec);
+        return !!forward(spec).blocked;
+      };
+      return {
+        exactReturn:JSON.stringify(restored.restored)===JSON.stringify(series),
+        sourceUnchanged:JSON.stringify(movie)===JSON.stringify(sample('movie')),
+        bindings:a.bindings,versions:a.versions,choices:b.choices,episodes:b.episodes,
+        watch:a.watch,retained:a.retained,lost:a.lost,history:a.after.history,
+        held:[
+          reject(m=>m.claims.push({...m.claims[0],owner:'other',folder:'/different'})),
+          reject(m=>m.claims.push({...m.claims[0],owner:'other',folder:m.folder+'/nested',category:'new'})),
+          reject(m=>m.claims.push({...m.claims[0],folder:'/examples',category:'new'})),
+          reject(m=>m.claims=[]),reject(m=>m.claims[0].owner='native'),reject(m=>m.folder=''),
+          reject(m=>m.category=''),reject(m=>m.pending=2),reject(m=>m.paused=false),
+          reject(m=>m.complete=false),reject(m=>m.list=null),reject(m=>m.excluded=null),
+          reject(m=>m.history[0].managerId=55),reject(m=>m.titles[1].tmdb=201),
+          reject(m=>m.titles[1].managerId=7),reject(m=>m.titles[1].tmdb=null),
+          reject(m=>m.titles[0].cuts[1].edition='theatrical'),
+          reject(m=>m.titles[0].cuts[1].file=72),reject(m=>m.titles[0].monitored=null),
+          reject(m=>m.native['example/movie/201']=false),
+          reject(m=>m.native['example/show/201/season/1/episode/3']=true,series),
+          reject(m=>m.native['example/show/201/season/2']=false,series),
+          reject(m=>m.titles[0].overrides[2].providerId=null,series),
+          reject(m=>m.titles[0].overrides.push({season:2,episode:3,monitored:true,providerId:9002}),series),
+          change(m=>m.history.push({managerId:8,event:'grab'})),change(m=>m.pending++),
+          change(m=>m.native['example/show/202']=true),change(m=>m.list.push(205)),
+          change(m=>m.excluded.push(202)),change(m=>m.library='other'),
+          change(m=>m.titles[0].overrides[2].providerId++),change(m=>m.claims[0].owner='previous')
+        ]
+      };
+    }""")
+    assert result["exactReturn"] and result["sourceUnchanged"]
+    assert result["bindings"]["previous/sample/movie/7"] == "example/movie/201"
+    assert set(result["versions"].values()) == {"example/movie/201/cut/"+c for c in ["extended","theatrical"]}
+    assert result["choices"] == {"example/show/201": True, "example/show/201/season/0": False,
+        "example/show/201/season/1": False, "example/show/201/season/1/episode/2": True,
+        "example/show/202": False, "example/show/203": True}
+    assert result["episodes"] == {"example/show/201/season/1/episode/2": 9002}
+    assert result["watch"] == result["lost"] == ["example/movie/202", "example/movie/203"]
+    assert result["retained"] == ["example/movie/201"]
+    assert result["history"] == [{"managerId": 7, "event": "import"}]
+    assert all(result["held"]), [i for i, v in enumerate(result["held"]) if not v]
+
+
 def check(browser, base, width, locked):
     page = browser.new_page(viewport={"width": width, "height": 850})
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     # Locked: a configured Radarr selects the Connected stack. Open: a Connected stack saved before a manager was
     # required, with none configured.
-    state = {"value": "connected"}
+    state = {"value": "connected", "impact_down": True}
     writes = []
     types = [
         {"type": "radarr", "label": "Radarr", "group": "manager", "selectsConnected": True},
@@ -71,18 +134,152 @@ def check(browser, base, width, locked):
                                     "types": types, "editable": False,
                                     "groups": [{"id": "manager", "label": "Managers"}, {"id": "worker", "label": "Workers"}, {"id":"playback","label":"Playback"}, {"id":"indexers","label":"Indexers"}]}}
         replies.update(libraries={"libraries":[]}, people={"people":[],"roles":[]}, rules={"profiles":[]})
-        route.fulfill(json=replies.get(path, {}))
+        if path == "setup/comparison":
+            assert route.request.method == "GET" and locked
+            q = parse_qs(urlsplit(route.request.url).query)
+            assert q["manager"] == q["library"] == ["movies"]
+            selected = q.get("section") == ["theater"]
+            report = {
+                "manager":"movies","library":"movies","managerCurrent":True,"nativeProfile":"movies-uhd","listingComplete":True,"pruneOnRemoval":True,"page":1,"pageSize":25,
+                "sections":[{"library":"theater","name":"Cinema"}],
+                "section":{"discovery":{"state":"ready"}} if selected else None,
+                "roots":["/movies"],"destinations":[],"mapping":[],"schedules":[],"recovery":[],
+                "queue":[{"title":"Conflict","competing":True}],
+                "counts":[{"group":"managerOnly" if selected else "unverified","count":1}],
+                "titles":[{"title":"Sample <movie>","id":2,"tmdbId":310,"managerIds":[5],"editions":[],
+                    "group":"managerOnly" if selected else "unverified","binding":"movies-hd","profile":"HD","retained":False}],
+                "scopes":[{"titleId":2,"manager":False,"native":True}],
+                "files":[{"titleId":2,"engine":"movies","id":12,"arrScore":15,"arrCustomFormats":["Sound"]}],
+            }
+            if q.get("copyId") == ["12"]:
+                assert q["titleId"] == ["2"] and selected
+                report["scoring"]={"managerScore":15,"managerFormats":[],"heldPoints":[],"searchAgeSeconds":45,
+                    "managerOffers":[{"approved":False,"score":40,"reasons":["Manager cutoff met"],"formats":[]}],
+                    "native":{"profile":"movies-uhd","files":[{"name":"sample.mkv","score":35}],"minimumGain":10,"minimumScore":20,"cutoffScore":70,
+                        "decision":{"action":"take","reason":{"label":"Better quality"}},
+                        "offers":[{"name":"Sample.1080p","score":55,"accepted":True,"reasons":[],"parts":[]}]}}
+            return route.fulfill(json=report)
+        if path == "setup/impact" and state["impact_down"]:
+            state["impact_down"] = False
+            return route.fulfill(status=503, json={})
+        replies["setup/impact"] = {
+            "work":[{"library":"native", "imports":2, "unsettledGrabs":1, "activeDownloads":3}],
+            "claims":[{"manager":"movies", "claims":2, "overlapping":1}],
+            "identities":[{"manager":"movies", "library":"movies", "onServer":3, "exclusive":2, "shared":1}],
+            "schedules":[{"key":"movies:titles", "integration":"movies", "enabled":True, "pending":True}]}
+        replies["setup/managers"] = [{"manager":"movies", "kind":"movie", "library":"movies",
+            "profiles":["HD","High"], "mappings":{"HD":"Movies","High":None}, "lastTitlesAt":"2026-12-03T13:00:00Z", "ok":True,
+            "roots":["/data/movies"], "unmapped":1, "unmatched":0}] if locked else []
+        replies["libraries"] = {"libraries":[{"id":"native", "name":"Local films", "kind":"movie",
+            "management":"native", "roots":["/data/movies/hd"], "profile":"local-hd"}]}
+        route.fulfill(content_type="application/json", body=json.dumps(replies.get(path, {})))
 
     page.route("**/api/v1/**", api)
     page.goto(base + "/setup.html")
-    native = page.get_by_role("radio", name="Singularr Native", exact=False)
-    connected = page.get_by_role("radio", name="Connected stack", exact=False)
+    native = page.get_by_role("radio", name="Manage with Singularr", exact=False)
+    connected = page.get_by_role("radio", name="Keep Radarr or Sonarr", exact=False)
     go = page.get_by_role("button", name="Continue")
+
+    if width > 900:
+        page.locator("[data-impact]").click()
+        pane = page.get_by_role("dialog", name="Management impact")
+        expect(pane).to_contain_text("Inventory unavailable")
+        pane.get_by_role("button", name="Retry").click()
+        expect(pane).to_contain_text("2 open imports")
+        expect(pane).to_contain_text("3 active downloads")
+        expect(pane).to_contain_text("1 overlapping download claim.")
+        expect(pane.locator(".pi-warnings dt")).to_contain_text(["Singularr work", "Queue"])
+        expect(pane).to_contain_text("movies:titles")
+        expect(pane).to_contain_text("Work pending")
+        if locked:
+            expect(pane).to_contain_text("HD → Movies")
+            expect(pane).to_contain_text("High → Unmapped")
+            expect(pane).to_contain_text("3 also in Plex")
+            expect(pane).to_contain_text("2 only here")
+            expect(pane).to_contain_text("Possible folder overlap")
+            pane.get_by_role("button", name="Compare with Singularr").click()
+            pane.locator("[data-compare-section]").select_option("theater")
+            pane.locator('[data-compare-group="managerOnly"]').click()
+            expect(pane.locator('[data-compare-group="managerOnly"]')).to_have_attribute("aria-pressed", "true")
+            report=pane.locator("[data-rehearsal]")
+            report.locator("summary").first.click()
+            expect(report).to_contain_text("1 disagree with Singularr")
+            expect(report).to_contain_text("Check queued work")
+            report.locator("[data-practice=start]").click()
+            expect(report).to_contain_text("1 of 2 records visible")
+            report.locator("[data-practice=return]").click()
+            expect(report).to_contain_text("Sample restored")
+            report.locator("[data-practice=switch]").click()
+            expect(report).to_contain_text("S01E02 on")
+            report.locator("[data-practice=start]").click()
+            report.locator("[data-practice=change]").click()
+            report.locator("[data-practice=return]").click()
+            expect(report).to_contain_text("Reconcile changes")
+            expect(report).to_contain_text("Singularr owns the sample folder")
+            assert pane.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+            report.locator("[data-practice=resolve]").click()
+            report.locator("[data-practice=return]").click()
+            expect(report).to_contain_text("Sample restored")
+            report.locator("summary").first.click()
+            check_rehearsal(page)
+            pane.locator("[data-loss]").check()
+            expect(pane).to_contain_text("At risk of leaving the catalog")
+            expect(pane).to_contain_text("Sample <movie>")
+            pane.get_by_text("Monitoring and files",exact=True).click()
+            pane.get_by_role("button",name="Compare scores").click()
+            expect(pane).to_contain_text("Manager cutoff met")
+            expect(pane).to_contain_text("Singularr would take")
+            expect(pane).to_contain_text("+35 points")
+            assert pane.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+            rules = pane.get_by_role("link",name="movies-hd in Rules")
+            expect(rules).to_have_attribute("href",re.compile("profile=movies-hd"))
+            page.route("**/rules.html*", lambda route:route.fulfill(content_type="text/html", body="Rules"))
+            rules.click()
+            page.go_back()
+            expect(pane).to_contain_text("Manager cutoff met")
+            expect(pane.locator("[data-loss]")).to_be_checked()
+            pane.get_by_role("button", name="Back to results").click()
+            expect(pane.locator('[data-compare-group="managerOnly"]')).to_have_attribute("aria-pressed","true")
+        else:
+            expect(pane).to_contain_text("No configured manager")
+        expect(pane.get_by_role("button", name="Switch path")).to_have_count(0)
+        page.keyboard.press("Escape")
+        assert not writes
+
+    def check_scope():
+        writes_seen = []
+
+        def record(request):
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                writes_seen.append(request.method)
+
+        page.on("request", record)
+        summary = page.get_by_text("Music, subtitles, retention and cleanup", exact=True)
+        expect(summary).to_be_visible()
+        summary.press("Enter")
+        details = page.locator("details").filter(has=summary)
+        expect(details.locator("p").first).to_be_visible()
+        expect(details).to_contain_text("browse the music in Plex")
+        expect(details).to_contain_text("download new albums")
+        expect(details).to_contain_text("find subtitles")
+        expect(details).to_contain_text("retention rules")
+        expect(details).to_contain_text("clean up downloads")
+        expect(details).to_contain_text("write access unchanged")
+        expect(details).to_contain_text("Settings")
+        expect(details).to_contain_text("Integrations")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        summary.press("Space")
+        expect(summary).to_be_focused()
+        expect(details.locator("p").first).to_be_hidden()
+        page.remove_listener("request", record)
+        assert not writes_seen, writes_seen
+
+    check_scope()
     if locked:
         expect(connected).to_be_checked()
         native.check()
         expect(go).to_be_disabled()
-        expect(page.get_by_text("Configured services:", exact=False)).to_contain_text("Movies service")
+        expect(page.get_by_text("Installed managers ·", exact=False)).to_contain_text("Movies service")
         connected.check()
         go.press("Enter")
         assert not writes
@@ -94,8 +291,10 @@ def check(browser, base, width, locked):
         connected.focus()
         page.keyboard.press("ArrowLeft")
         expect(native).to_be_checked()
+        check_scope()
+        expect(native).to_be_checked()
         go.press("Enter")
-        page.get_by_role("dialog", name="Switch to Singularr Native?").get_by_role("button", name="Cancel").click()
+        page.get_by_role("dialog", name="Use Singularr by default?").get_by_role("button", name="Cancel").click()
         native.focus()
         page.keyboard.press("ArrowRight")
         expect(connected).to_be_checked()
@@ -118,7 +317,7 @@ def check(browser, base, width, locked):
         page.goto(base + "/setup.html")
         expect(connected).to_be_checked()
         native.check()
-        switch = page.get_by_role("dialog", name="Switch to Singularr Native?").get_by_role("button", name="Switch path")
+        switch = page.get_by_role("dialog", name="Use Singularr by default?").get_by_role("button", name="Switch path")
         go.click()
         switch.click()
         expect(page.get_by_role("alert")).to_have_text("Please retry")
@@ -126,7 +325,7 @@ def check(browser, base, width, locked):
         switch.click()
         expect(heading).to_be_focused()
         assert writes == [{"general.managementPath": "native"}] * 2
-        # Native asks for what Singularr cannot do by itself: no manager, and no optional service, in its steps.
+        # Singularr asks for what Singularr cannot do by itself: no manager, and no optional service, in its steps.
         expect(page.get_by_role("link", name="Managers", exact=True)).to_have_count(0)
         page.get_by_role("link", name="Indexers", exact=True).click()
         expect(page.get_by_role("heading", name="Add indexers")).to_be_visible()
@@ -135,13 +334,13 @@ def check(browser, base, width, locked):
         expect(page.get_by_role("link", name="Tautulli", exact=True)).to_have_count(0)
         expect(page.get_by_text("Indexer helpers", exact=True)).to_be_visible()
         expect(page.get_by_role("link", name="Prowlarr", exact=True)).to_have_attribute("href", "/settings?from=setup&step=indexers#tab=integrations&configure=prowlarr")
-        # Native saved, the Connected stack needs a configured manager first.
+        # Singularr saved, the Connected stack needs a configured manager first.
         page.goto(base + "/setup.html")
         expect(native).to_be_checked()
         connected.check()
         expect(go).to_have_attribute("aria-disabled", "true")
         go.press("Enter")
-        expect(page.get_by_role("heading", name="Choose the management path")).to_be_visible()
+        expect(page.get_by_role("heading", name="Who manages your libraries?")).to_be_visible()
         assert len(writes) == 2, writes
     assert not errors, errors
     page.close()
@@ -160,7 +359,7 @@ def library_editor(browser, base, width):
         name = urlsplit(route.request.url).path.removeprefix("/api/v1/")
         lib = dict(id="cinema", name=choices["displayName"] or "Cinema", kind="movie", plexKey="2",
                    roots=[], locations=[], canConfigure=True, configured=revision>0, management=choices["mode"],
-                   sidebarHidden=not choices["visible"])
+                   manager=choices["manager"], sidebarHidden=not choices["visible"])
         if name == "libraries/cinema/configuration":
             if route.request.method == "PATCH":
                 body = route.request.post_data_json
@@ -183,24 +382,36 @@ def library_editor(browser, base, width):
     page.route("**/api/v1/**", api)
     page.goto(base + "/settings.html#tab=libraries")
     table = page.locator("[data-libs]")
-    table.get_by_text("Cinema", exact=True).click()
+    if width >= 901:
+        table.locator('[data-folders-library="cinema"]').click()
+    else:
+        table.get_by_text("Cinema", exact=True).click()
     page.get_by_role("button", name="Configure library", exact=True).click()
     form = page.locator("#library-configuration")
-    form.get_by_label("Management", exact=True).select_option("connected")
+    form.get_by_label("Managed by", exact=True).select_option("connected")
     form.get_by_label("Manager", exact=True).select_option("radarr")
     form.get_by_label("Default quality profile").select_option("hd")
-    page.get_by_role("button", name="Save library").click()
+    page.locator("[data-save-library]").click()
     expect(form.get_by_role("alert")).to_contain_text("Library changed")
     page.get_by_role("button", name="Reload configuration").click()
-    form.get_by_label("Management", exact=True).select_option("native")
-    form.get_by_label("Default quality profile").select_option("film")
+    if width >= 901:
+        assert form.locator('[name="mode"] option[value="native"]').evaluate("option => option.disabled")
+        form.get_by_label("Managed by", exact=True).select_option("connected")
+        form.get_by_label("Manager", exact=True).select_option("radarr")
+        form.get_by_label("Default quality profile").select_option("hd")
+    else:
+        form.get_by_label("Managed by", exact=True).select_option("native")
+        form.get_by_label("Default quality profile").select_option("film")
     form.get_by_label("Display name", exact=False).fill("Weekend movies")
     form.get_by_label("Show in the workspace sidebar").uncheck()
-    page.get_by_role("button", name="Save library").click()
+    page.locator("[data-save-library]").click()
     expect(table.get_by_text("Weekend movies", exact=True)).to_be_visible()
-    expect(table.get_by_text("Singularr Native", exact=True)).to_be_visible()
+    expect(table.get_by_text("Radarr" if width >= 901 else "Singularr Native", exact=True)).to_be_visible()
     expect(page.locator(".mq-nav a").filter(has_text="Weekend movies")).to_have_count(0)
-    assert choices == dict(displayName="Weekend movies",mode="native",profile="film",manager=None,visible=False)
+    if width >= 901:
+        assert choices == dict(displayName="Weekend movies",mode="connected",profile="hd",manager="radarr",visible=False)
+    else:
+        assert choices == dict(displayName="Weekend movies",mode="native",profile="film",manager=None,visible=False)
     assert len(writes) == 2 and not errors, errors
     page.close()
 
@@ -222,8 +433,8 @@ def exercise_defined_library(page, base, retry=False):
         expect(source.get_by_role("option", name="Archive · plex · Section 3 (already linked)")).to_have_js_property("disabled", True)
         source.select_option(label="Films · plex · Section 1")
     form.get_by_label("Display name").fill("Fixture collection")
-    form.get_by_label("Management", exact=True).select_option("catalog")
-    form.get_by_label("Subfolder", exact=True).select_option("Family")
+    form.get_by_label("Managed by", exact=True).select_option("catalog")
+    form.get_by_label("Browse folders", exact=True).select_option("Family")
     pick = form.get_by_role("button", name="Use this folder")
     paths = form.locator("[data-destinations] li code")
     note = form.locator("[data-order-note]")
@@ -252,14 +463,14 @@ def exercise_defined_library(page, base, retry=False):
     expect(pick).to_be_focused()
     expect(note).to_contain_text("0 remaining.")
     pick.press("Enter")
-    form.get_by_label("Subfolder", exact=True).select_option("Family")
+    form.get_by_label("Browse folders", exact=True).select_option("Family")
     expect(pick).to_be_enabled()
     pick.press("Enter")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    page.get_by_role("button", name="Create library", exact=True).click()
+    page.locator("[data-save-library]").click()
     if retry:
         expect(form.get_by_role("alert")).to_contain_text("Retry")
-        page.get_by_role("button", name="Create library", exact=True).click()
+        page.locator("[data-save-library]").click()
     edit = page.get_by_role("button", name="Edit configuration", exact=True)
     expect(edit).to_be_visible()
     edit.click()
@@ -269,7 +480,7 @@ def exercise_defined_library(page, base, retry=False):
         expect(source.locator("option:checked")).to_have_text("Films · plex · Section 1")
         source.select_option("")
     form.get_by_label("Display name").fill("Family archive fixture")
-    page.get_by_role("button", name="Save library", exact=True).click()
+    page.locator("[data-save-library]").click()
     expect(page.get_by_role("heading", name="Family archive fixture", exact=True)).to_be_visible()
     page.get_by_role("button", name="Archive library", exact=True).click()
     dialog = page.get_by_role("dialog", name="Archive Family archive fixture?")
@@ -428,26 +639,26 @@ def onboarding(browser, base, width):
                           localStorage.setItem('mq:ws',JSON.stringify({name:'Old',libraries:[]}));""")
     page.goto(base + '/')
     expect(page).to_have_url(re.compile(r"/setup#step=path$"))
-    expect(page.get_by_role("heading",name="Choose the management path")).to_be_visible()
+    expect(page.get_by_role("heading",name="Who manages your libraries?")).to_be_visible()
     stale_choice=ctx.new_page()
     stale_choice.goto(base+"/setup")
-    expect(stale_choice.get_by_role("heading",name="Choose the management path")).to_be_visible()
+    expect(stale_choice.get_by_role("heading",name="Who manages your libraries?")).to_be_visible()
     page.bring_to_front()
-    page.get_by_role("radio",name="Connected stack",exact=False).check()
+    page.get_by_role("radio",name="Keep Radarr or Sonarr",exact=False).check()
     state["fail"] = True
-    switch = page.get_by_role("dialog",name="Switch to the Connected stack?").get_by_role("button",name="Switch path")
+    switch = page.get_by_role("dialog",name="Use Radarr or Sonarr by default?").get_by_role("button",name="Switch path")
     page.get_by_role("button",name="Continue").click()
     switch.click()
     expect(page.get_by_role("status")).to_contain_text("Could not save")
     assert state["step"] == "path"
-    expect(page.get_by_role("radio",name="Connected stack",exact=False)).to_be_checked()
+    expect(page.get_by_role("radio",name="Keep Radarr or Sonarr",exact=False)).to_be_checked()
     assert writes[-1] == {"from":"path","step":"server","managementPath":"connected"}
     assert ("PATCH", "settings") not in reads
     state["pinned"] = True
     page.get_by_role("button",name="Continue").click()
     switch.click()
     expect(page.get_by_role("alert")).to_have_text("This deployment fixes the path")
-    expect(page.get_by_role("radio",name="Connected stack",exact=False)).to_be_checked()
+    expect(page.get_by_role("radio",name="Keep Radarr or Sonarr",exact=False)).to_be_checked()
     assert state["step"] == "path" and ("PATCH","settings") not in reads
     page.get_by_role("button",name="Continue").click()
     switch.click()
@@ -514,7 +725,7 @@ def onboarding(browser, base, width):
     state["fail_integrations"] = False
     state["path"] = "native"  # A settings edit from another process during this visit.
     page.get_by_role("button",name="Retry review").click()
-    expect(page.locator(".su-summary dt",has_text="Management path").locator("..").locator("dd")).to_have_text("Singularr Native")
+    expect(page.locator(".su-summary dt",has_text="Management path").locator("..").locator("dd")).to_have_text("Manage with Singularr")
     expect(page.get_by_role("heading",name="Review the setup")).to_be_visible()
     expect(page.get_by_text("Plex failed the connection test",exact=True)).to_be_visible()
     expect(page.locator(".su-done")).to_have_attribute("data-tone","bad")
@@ -544,8 +755,8 @@ def onboarding(browser, base, width):
     expect(page.get_by_text("Plex connection still needed",exact=True)).to_be_visible()
     expect(page.locator(".su-done")).to_have_attribute("data-tone","info")
     expect(page.get_by_text("No libraries discovered",exact=True)).to_be_visible()
-    # The path is Native by now: the review names what it needs from outside.
-    expect(page.locator(".su-summary > div").filter(has_text="Download client")).to_contain_text("Not configured")
+    # The path is Singularr by now: the review names what it needs from outside.
+    expect(page.locator(".su-summary > div").filter(has=page.locator("dt").filter(has_text=re.compile("^Download client$")))).to_contain_text("Not configured")
     page.get_by_role("button",name="Skip setup",exact=True).click()
     chooser = page.get_by_role("dialog")
     chooser.get_by_role("button",name="Cancel").click()
@@ -601,7 +812,7 @@ def run(browser):
     with QuietServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(folder))) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
-            for width in (390, 1440):
+            for width in map(int, os.getenv("WIDTHS", "390,1440").split(",")):
                 library_creation(browser, f"http://127.0.0.1:{server.server_port}", width)
                 library_editor(browser, f"http://127.0.0.1:{server.server_port}", width)
                 onboarding(browser, f"http://127.0.0.1:{server.server_port}", width)
@@ -617,4 +828,4 @@ if __name__ == "__main__":
         browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
         run(browser)
         browser.close()
-    print("Management paths verified on phone and desktop")
+    print("Management paths verified")

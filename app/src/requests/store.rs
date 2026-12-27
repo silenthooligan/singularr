@@ -300,28 +300,35 @@ pub async fn directory(
     episodes_visible: bool,
     person: Option<i64>,
 ) -> Result<Vec<(i64, String, bool, i64)>, sqlx::Error> {
-    sqlx::query_as(
-        "WITH recent AS (
-             SELECT requested_by_id, requested_by, requested_at, id FROM requests
+    sqlx::query_as(concat!(
+        include_str!("connected/inbox.sql"),
+        ", recent AS (
+             SELECT requested_by_id, requested_by, requested_at, r.id FROM requests r
+             WHERE NOT EXISTS (SELECT FROM connected c WHERE c.synced_id=r.id)
+             UNION ALL
+             SELECT person_id,person,at,-id FROM connected
              UNION ALL
              SELECT i.seerr_user_id,i.display_name,i.created_at,-i.id FROM request_intents i
-             JOIN episode_fulfillment_facts f ON f.id=i.id
-             WHERE $2 AND i.tmdb_id>0 AND i.episode_number>0 AND i.seasons[1]>=0
+             WHERE $1 AND i.tmdb_id>0 AND i.seerr_user_id IS NOT NULL
+               AND ((i.episode_number>0 AND i.seasons[1]>=0
+                     AND EXISTS (SELECT FROM episode_fulfillment_facts f WHERE f.id=i.id))
+                    OR (i.kind IN ('movie','show') AND EXISTS
+                        (SELECT FROM native_request_states n WHERE n.id=i.id)))
          ), counts AS (
              SELECT requested_by_id AS id, count(*) AS total,
                     (array_agg(requested_by ORDER BY requested_at DESC, id DESC))[1] AS name
              FROM recent WHERE requested_by_id IS NOT NULL
                AND ($3::bigint IS NULL OR requested_by_id=$3) GROUP BY requested_by_id
          ), accounts AS (
-             SELECT seerr_user_id, display_name, is_owner FROM seerr_users WHERE site=$1
+             SELECT seerr_user_id, display_name, is_owner FROM seerr_users WHERE site=$2
                AND ($3::bigint IS NULL OR seerr_user_id=$3)
          )
          SELECT COALESCE(a.seerr_user_id,c.id), COALESCE(a.display_name,c.name),
                 COALESCE(a.is_owner,false), COALESCE(c.total,0)
          FROM accounts a FULL JOIN counts c ON a.seerr_user_id=c.id
          ORDER BY COALESCE(c.total,0) DESC, lower(COALESCE(a.display_name,c.name)), COALESCE(a.seerr_user_id,c.id)"
-    )
-    .bind(site).bind(episodes_visible).bind(person).fetch_all(pool).await
+    ))
+    .bind(episodes_visible).bind(site).bind(person).fetch_all(pool).await
 }
 
 /// The accounts of a request site, by name.
@@ -548,6 +555,20 @@ pub async fn write_seerr_users(
     let (mut written, mut skipped) = (0, 0);
     for u in users {
         let mut point = conn.begin().await?;
+        // The removal trigger locks the previous viewer. A new or
+        // reassigned account must also wait for that viewer's submission.
+        if site == "plex"
+            && let Some(viewer) = u.plex_id.filter(|id| *id > 0)
+        {
+            sqlx::query(
+                "SELECT lock_request_viewer($1) WHERE NOT EXISTS
+                 (SELECT FROM seerr_users WHERE site='plex' AND plex_id=$1 AND seerr_user_id=$2)",
+            )
+            .bind(viewer)
+            .bind(u.seerr_user_id)
+            .execute(&mut *point)
+            .await?;
+        }
         let upsert = sqlx::query(
             "INSERT INTO seerr_users (site, seerr_user_id, display_name, plex_id, plex_username,
                                       user_type, is_owner, synced_at)
@@ -764,7 +785,9 @@ pub async fn write_face_settings(
 }
 
 const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind,
-        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, outcome, (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state,
+        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at,
+        CASE WHEN jsonb_typeof(outcome) = 'object' THEN outcome - '_delivery' ELSE outcome END AS outcome,
+        (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state,
         (SELECT m.status FROM native_request_states m WHERE m.id=request_intents.id) AS native_state,
         (SELECT m.reason FROM native_request_states m WHERE m.id=request_intents.id) AS native_reason,
         (SELECT m.seasons FROM native_request_states m WHERE m.id=request_intents.id) AS native_seasons
@@ -796,16 +819,20 @@ pub async fn new_intents(pool: &PgPool, limit: i64) -> Result<Vec<RequestIntent>
 
 /// The intents not picked up yet after `after`, oldest first: each id with its viewer's Plex
 /// account. Each is read on its own ([`intent`]), so one that cannot be read stops no other.
-pub async fn new_intent_ids(
+pub(super) async fn new_intent_ids(
     pool: &PgPool,
-    after: i64,
+    after: Option<(DateTime<Utc>, i64)>,
     limit: i64,
-) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+) -> Result<Vec<(i64, i64, DateTime<Utc>)>, sqlx::Error> {
+    // Sequence values are allocated before the viewer lock, so an
+    // earlier receipt can have a higher id. Use the trigger's ordering.
     sqlx::query_as(
-        "SELECT id, plex_account_id FROM request_intents WHERE state = 'new' AND id > $1
-         ORDER BY id LIMIT $2",
+        "SELECT id, plex_account_id, created_at FROM request_intents
+         WHERE state='new' AND ($1::timestamptz IS NULL OR (created_at,id)>($1,$2))
+         ORDER BY created_at,id LIMIT $3",
     )
-    .bind(after)
+    .bind(after.map(|p| p.0))
+    .bind(after.map(|p| p.1))
     .bind(limit)
     .fetch_all(pool)
     .await
@@ -843,6 +870,36 @@ pub async fn fail_intent(
     .await?
     .rows_affected()
         == 1)
+}
+
+/// Compare the original requester with the portal's current account selection.
+/// This is a preview at intake, never permission to dispatch a request later.
+pub(super) async fn connected_requester_matches(
+    conn: &mut PgConnection,
+    intent: &RequestIntent,
+) -> Result<bool, sqlx::Error> {
+    // Show intake already holds this viewer lock. Take it for movies too,
+    // then read admission in a fresh statement after any pending change.
+    if intent.kind != "show" {
+        sqlx::query(
+            "SELECT lock_request_viewer(plex_account_id) FROM request_intents WHERE id = $1",
+        )
+        .bind(intent.id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM request_intents i
+            JOIN request_viewer_access a USING (plex_account_id)
+            WHERE i.id = $1 AND i.site = 'plex' AND a.allowed
+              AND i.seerr_user_id = $2 AND a.seerr_user_id = i.seerr_user_id
+        )",
+    )
+    .bind(intent.id)
+    .bind(intent.seerr_user_id)
+    .fetch_one(conn)
+    .await
 }
 
 /// Settle a viewer's outstanding receipts for this show through the selected one. Both
@@ -919,6 +976,7 @@ pub async fn list_intents(
     pool: &PgPool,
     state: Option<&str>,
     scope: Option<&str>,
+    id: Option<i64>,
     paging: Paging,
 ) -> Result<(Vec<RequestIntent>, i64), sqlx::Error> {
     // `episode`: individual episodes; `native`: the requests fulfilled by Singularr Native.
@@ -928,13 +986,18 @@ pub async fn list_intents(
         _ => "true",
     };
     let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM request_intents WHERE ($1::text IS NULL OR state = $1) AND {scoped}"
+        "SELECT count(*) FROM request_intents WHERE ($1::text IS NULL OR state = $1) AND {scoped} AND ($2::bigint IS NULL OR id = $2)"
     )))
     .bind(state)
+    .bind(id)
     .fetch_one(pool)
     .await?;
     let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
-    qb.push(" WHERE ").push(scoped).push(" AND (");
+    qb.push(" WHERE ").push(scoped);
+    if let Some(id) = id {
+        qb.push(" AND id = ").push_bind(id);
+    }
+    qb.push(" AND (");
     qb.push_bind(state.map(str::to_string))
         .push("::text IS NULL OR state = ")
         .push_bind(state.map(str::to_string))
@@ -995,7 +1058,7 @@ pub const FACE_EPISODES: FaceGrant = FaceGrant {
 };
 pub const FACE_DISCOVER: FaceGrant = FaceGrant {
     relation: "face_discover",
-    columns: "list, position, kind, tmdb_id, title, year, overview, rating, poster_path, backdrop_path, fetched_at",
+    columns: "list, position, kind, tmdb_id, title, year, overview, rating, poster_path, backdrop_path, fetched_at, poster_hash, backdrop_hash",
 };
 pub const FACE_RATING_SOURCES: FaceGrant = FaceGrant {
     relation: "face_rating_sources",
@@ -1434,6 +1497,46 @@ pub async fn face_ratings(
     Ok(result)
 }
 
+/// One bounded read for the page. Never project private title metadata,
+/// manager ids or file locations into the Requests service.
+pub async fn face_artwork(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<crate::metadata::tmdb::ViewerArtwork, sqlx::Error> {
+    use crate::metadata::tmdb::ViewerArtwork;
+    if ids.is_empty() || ids.len() > 250 {
+        return Ok(ViewerArtwork::default());
+    }
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
+        "SELECT DISTINCT kind, tmdb_id, poster_path, poster_hash, backdrop_path, backdrop_hash
+         FROM face_discover WHERE tmdb_id=ANY($1) AND tmdb_id>0
+          AND (poster_hash IS NOT NULL OR backdrop_hash IS NOT NULL) LIMIT 250",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let mut images = ViewerArtwork::default();
+    for (kind, id, poster, small, backdrop, wide) in rows {
+        if let Some((path, hash)) = poster.zip(small) {
+            images.posters.insert((kind.clone(), id, path), hash);
+        }
+        if let Some((path, hash)) = backdrop.zip(wide) {
+            images.backdrops.insert((kind, id, path), hash);
+        }
+    }
+    Ok(images)
+}
+
 /// Every stored discover list, in order.
 pub async fn face_discover(pool: &PgPool) -> Result<Vec<FaceDiscoverItem>, sqlx::Error> {
     let mut items = sqlx::query_as::<_, FaceDiscoverItem>(sqlx::AssertSqlSafe(
@@ -1742,6 +1845,28 @@ pub async fn face_my_requests(
     Ok(rows)
 }
 
+/// Page only this session's history. A site request and an intent can have
+/// the same timestamp and id, so include the source as the last tie breaker.
+pub async fn face_history(
+    pool: &PgPool,
+    token: &str,
+    page: u32,
+) -> Result<(Vec<FaceMyRequest>, bool), sqlx::Error> {
+    const PAGE: i64 = 40;
+    let mut tx = as_session(pool, token).await?;
+    let mut rows = sqlx::query_as::<_, FaceMyRequest>(sqlx::AssertSqlSafe(
+        FACE_MY_REQUESTS.select("ORDER BY asked_at DESC, id DESC, source LIMIT $1 OFFSET $2"),
+    ))
+    .bind(PAGE + 1)
+    .bind(i64::from(page.saturating_sub(1)) * PAGE)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let more = rows.len() > PAGE as usize;
+    rows.truncate(PAGE as usize);
+    Ok((rows, more))
+}
+
 /// What the face asks for: kind, TMDB id, seasons, title and year. Who asks comes from the
 /// session of the token (a trigger), never from here.
 pub struct IntentWrite<'a> {
@@ -1761,9 +1886,50 @@ pub async fn insert_intent(
     w: &IntentWrite<'_>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
-    sqlx::query(sqlx::AssertSqlSafe(REQUEST_INTENTS.insert(
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
-    )))
+    record_intent(&mut tx, w).await?;
+    tx.commit().await
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Submitted {
+    Recorded,
+    Unchanged,
+    HourlyLimit,
+}
+
+/// The existing database trigger serializes writes for each viewer. Count the
+/// viewer's own requests again while that lock is held, in a new statement
+/// that can see an earlier simultaneous submission. No session can observe
+/// an over-limit row. An identity confirmation updates an existing receipt.
+pub async fn submit_intent(
+    pool: &PgPool,
+    token: &str,
+    w: &IntentWrite<'_>,
+    limit: i64,
+) -> Result<Submitted, sqlx::Error> {
+    let mut tx = as_session(pool, token).await?;
+    if !record_intent(&mut tx, w).await? {
+        tx.commit().await?;
+        return Ok(Submitted::Unchanged);
+    }
+    let recent: i64 = sqlx::query_scalar(
+        "SELECT count(asked_at) FROM face_my_requests WHERE source='intent'
+         AND asked_at>statement_timestamp()-interval '1 hour'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if recent > limit {
+        tx.rollback().await?;
+        return Ok(Submitted::HourlyLimit);
+    }
+    tx.commit().await?;
+    Ok(Submitted::Recorded)
+}
+
+async fn record_intent(conn: &mut PgConnection, w: &IntentWrite<'_>) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(sqlx::AssertSqlSafe(
+        REQUEST_INTENTS.insert("VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING"),
+    ))
     .bind(w.kind)
     .bind(w.tmdb_id)
     .bind(w.seasons)
@@ -1772,9 +1938,9 @@ pub async fn insert_intent(
     .bind(w.episode_number)
     .bind(w.episode_tmdb_id)
     .bind(w.episode_tvdb_id)
-    .execute(&mut *tx)
+    .execute(conn)
     .await?;
-    tx.commit().await
+    Ok(result.rows_affected() > 0)
 }
 
 // The portal's role, as the full process keeps it (requests::role) ------------------------------

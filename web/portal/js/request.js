@@ -47,9 +47,12 @@
       const has = e => (target === '4K' ? e.file?.resolution >= 2160 : e.state === 'available');
       const open = e => (target === '4K' ? !has(e) : !e.state || ['missing', 'unaired', 'unverified'].includes(e.state));
       const lacks = e => open(e) && !['unaired', 'unverified'].includes(e.state) && aired(e);
+      const fullSeason = (p, can) => can.length > 0 && p.size === can.length && can.every(e => p.has(e.number));
       const picked = new Map(seasons.map(s => [s.number, new Set()]));
       const expanded = new Set();
       const seasonSelection = new Set(opts.wholeSeasons || []);
+      // All missing can be a subset, even when it touches one season.
+      const explicitSeasons = new Set(seasonSelection);
       for (const [n, list] of Object.entries(opts.preset || {})) { const s = picked.get(Number(n)); if (s) { list.forEach(x => s.add(x)); expanded.add(Number(n)); } }
 
       const what = () => {
@@ -67,23 +70,41 @@
         let anchor = '';
         let subject = rec.title;
         if (show) {
-          if (blind || seasonSelection.size || count() !== 1) return { note: 'To continue in Requests, choose one individual HD episode. Whole seasons and multiple episodes stay in this dialog.' };
-          const season = seasons.find(s => picked.get(s.number).size);
-          const [episode] = picked.get(season.number);
-          if (!season.known) return { note: 'Open the season to verify this episode and its availability.' };
-          if (!Number.isSafeInteger(season.number) || season.number < 0 || !Number.isSafeInteger(episode) || episode < 1
-              || !season.episodes.some(e => e.number === episode && open(e))) {
-            return { note: 'This episode is unavailable to request in HD. Choose another listed episode.' };
+          if (blind) return { note: 'Choose a listed season or episode to review in Requests.' };
+          const choose = 'Choose one HD season or one HD episode to review in Requests.';
+          if (seasonSelection.size) {
+            const [number] = seasonSelection;
+            const season = seasons.find(s => s.number === number);
+            const selected = picked.get(number);
+            if (seasonSelection.size !== 1 || !explicitSeasons.has(number) || !season ||
+                !Number.isSafeInteger(number) || number < 1 || !count() || selected.size !== count() ||
+                !fullSeason(selected, season.episodes.filter(open))) {
+              return { note: choose };
+            }
+            path = `show/${rec.tmdb}`;
+            anchor = `?season=${number}`;
+            subject = `${rec.title} Season ${number}`;
+          } else {
+            if (count() !== 1) return { note: choose };
+            const season = seasons.find(s => picked.get(s.number).size);
+            const [episode] = picked.get(season.number);
+            if (!season.known) return { note: 'Open the season to verify this episode and its availability.' };
+            if (!Number.isSafeInteger(season.number) || season.number < 0 || !Number.isSafeInteger(episode) || episode < 1
+                || !season.episodes.some(e => e.number === episode && open(e))) {
+              return { note: 'This episode is unavailable to request in HD. Choose another listed episode.' };
+            }
+            path = `show/${rec.tmdb}/season/${season.number}`;
+            subject = `${rec.title} ${fmt.ep(season.number, episode)}`;
+            anchor = `#episode-${episode}`;
           }
-          path = `show/${rec.tmdb}/season/${season.number}`;
-          subject = `${rec.title} ${fmt.ep(season.number, episode)}`;
-          anchor = `#episode-${episode}`;
         } else if (rec.kind !== 'movie') {
-          return { note: 'Requests supports movies and individual show episodes here.' };
+          return { note: 'Requests supports movies, seasons and individual episodes here.' };
         }
         const base = portalPage(MQ.workspace?.portal?.url, path);
         if (!base) return { note: 'Set a valid Requests portal address in Settings → Portal to continue.' };
-        return { url: base + anchor, note: `Review ${subject} in HD in a new tab. Confirm there to record your request. ${show ? 'The owner can review the episode and track its availability in Plex.' : 'Automatic fulfillment is planned.'} If prompted to sign in with Plex, return here and open the link again.` };
+        const signIn = 'If prompted to sign in with Plex, return here and open the link again.';
+        const note = `Review ${subject} in HD and confirm in the new tab. ${signIn}`;
+        return { url: base + anchor, note };
       }
       /* The send button names the action and its scope. */
       const sendLabel = () => {
@@ -101,7 +122,7 @@
       const body = () => html`
         ${targets.length > 1 ? html`<div class="mq-row mb-3"><span class="mq-label">Quality</span><span id="rq-target"></span></div>` : ''}
         ${opts.note ? html`<div class="mb-3">${opts.note}</div>` : ''}
-        ${!show ? html`<div class="mq-list-row" style="grid-template-columns:auto minmax(0,1fr);border:1px solid var(--line);border-radius:6px">${MQ.art(rec.poster, 'w92', rec.title, 'mq-thumb')}<div><b>${rec.title} ${rec.year ? html`<span class="muted" style="font-weight:400">${rec.year}</span>` : ''}</b><small>${[rec.certification, fmt.dur(rec.runtime), (rec.genres || []).slice(0, 3).join(', ')].filter(Boolean).join(' · ')}</small></div></div>
+        ${!show ? html`<div class="mq-list-row" style="grid-template-columns:auto minmax(0,1fr);border:1px solid var(--line);border-radius:6px">${MQ.art(rec.poster, 'w92', '', 'mq-thumb', rec.posterHash)}<div><b>${rec.title} ${rec.year ? html`<span class="muted" style="font-weight:400">${rec.year}</span>` : ''}</b><small>${[rec.certification, fmt.dur(rec.runtime), (rec.genres || []).slice(0, 3).join(', ')].filter(Boolean).join(' · ')}</small></div></div>
           ${rec.library?.state === 'available' ? html`<p class="muted mt-3">In the library${target === '4K' ? '. Adds a 4K file' : ''}</p>` : ''}`
         : blind ? html`<div class="mq-rq-seasons">${[['all', 'All seasons', 'Includes new episodes'], ['first', 'First season', ''], ['latest', 'Latest season', 'Includes new episodes']].map(([k, t, d]) => html`<label class="mq-season mq-rq-choice"><input type="radio" name="rq-blind" value="${k}"${raw(blindPick === k ? ' checked' : '')}><span><b>${t}</b>${d ? html`<small>${d}</small>` : ''}</span></label>`)}</div>`
         : html`
@@ -109,7 +130,7 @@
           ${unverified ? '' : html`<button class="mq-chip" data-pick="missing">All missing</button>`}<button class="mq-chip" data-pick="latest">Latest season</button><button class="mq-chip" data-pick="first">First season</button><button class="mq-chip" data-pick="all">All seasons</button><button class="mq-chip" data-pick="none">Clear</button></div>
         <div class="mq-rq-seasons">${seasons.map(s => {
           const p = picked.get(s.number); const can = s.episodes.filter(open); const have = s.episodes.filter(has).length;
-          const full = can.length && p.size === can.length;
+          const full = fullSeason(p, can);
           return html`<div class="mq-season" data-s="${s.number}"${raw(expanded.has(s.number) ? ' data-open="1"' : '')}>
             <div class="mq-season-head mq-rq-head" data-toggle>
               ${s.number === 0 ? '' : html`<input type="checkbox" class="mq-check" data-season aria-label="${s.name}"${raw(full ? ' checked' : '')}${raw(!can.length ? ' disabled' : '')}${raw(p.size && !full ? ' data-some="1"' : '')}>`}
@@ -170,7 +191,7 @@
         root.innerHTML = String(body());
         $$('[data-some]', root).forEach(c => (c.indeterminate = true));
         const tg = $('#rq-target', root); if (tg) tg.replaceWith(MQ.seg(targets.map(t => ({ id: t, label: t })), target, v => { target = v;
-          if (!MQ.live) { picked.forEach(x => x.clear()); seasonSelection.clear(); }
+          if (!MQ.live) { picked.forEach(x => x.clear()); seasonSelection.clear(); explicitSeasons.clear(); }
           paint(); }, 'Quality'));
         updateActions();
         if (focus) {
@@ -183,7 +204,7 @@
       root.addEventListener('click', e => {
         const pick = e.target.closest('[data-pick]');
         if (pick) {
-          picked.forEach(s => s.clear()); seasonSelection.clear();
+          picked.forEach(s => s.clear()); seasonSelection.clear(); explicitSeasons.clear();
           const fill = (s, test = open) => s.episodes.filter(test).forEach(x => picked.get(s.number).add(x.number));
           const k = pick.dataset.pick; const withOpen = seasons.filter(s => s.number > 0 && s.episodes.some(open));
           if (k === 'all') withOpen.forEach(s => fill(s));
@@ -191,7 +212,10 @@
           if (k === 'latest' && withOpen.length) fill(withOpen[withOpen.length - 1]);
           if (k === 'first' && withOpen.length) fill(withOpen[0]);
           if (k !== 'none') {
-            for (const [n, selected] of picked) if (selected.size) seasonSelection.add(n);
+            for (const [n, selected] of picked) if (selected.size) {
+              seasonSelection.add(n);
+              if (k !== 'missing') explicitSeasons.add(n);
+            }
             for (const s of seasons) if (expanded.has(s.number)) loadSeason(s);
           }
           paint(); return;
@@ -200,16 +224,18 @@
         const s = seasons.find(x => x.number === Number(box.dataset.s)); const p = picked.get(s.number);
         if (e.target.matches('[data-season]')) {
           const can = s.episodes.filter(open);
-          if (p.size === can.length) {
-            p.clear(); seasonSelection.delete(s.number);
+          if (fullSeason(p, can)) {
+            p.clear(); seasonSelection.delete(s.number); explicitSeasons.delete(s.number);
           } else {
-            can.forEach(x => p.add(x.number)); seasonSelection.add(s.number);
+            // A previous quality may have allowed different episodes.
+            p.clear();
+            can.forEach(x => p.add(x.number)); seasonSelection.add(s.number); explicitSeasons.add(s.number);
           }
           paint(); return;
         }
         if (e.target.matches('[data-ep]')) {
           const n = Number(e.target.dataset.ep);
-          seasonSelection.delete(s.number);
+          seasonSelection.delete(s.number); explicitSeasons.delete(s.number);
           if (e.target.checked) p.add(n); else p.delete(n);
           paint(); return;
         }

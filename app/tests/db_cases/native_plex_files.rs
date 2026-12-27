@@ -9,7 +9,6 @@ use super::{EngineSet, Journal, Method, PLEX, PassOk, Recorded, deps_on, fixture
 use serde_json::{Value, json};
 use singularr::core::config::{MediaServerConfig, MediaServerKind};
 use singularr::engines::MediaServer;
-use singularr::engines::plex::Plex;
 use singularr::policy::ActivePolicy;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -22,8 +21,12 @@ const EPISODES: &str = "/library/sections/2/all?type=4";
 
 /// The Plex server `plex` of the tests, read through its adapter from `recorded`.
 pub(super) fn plex_server(recorded: &Arc<Recorded>) -> Arc<dyn MediaServer> {
+    plex_through(super::outbound(recorded.clone()))
+}
+
+pub(super) fn plex_through(outbound: super::Outbound) -> Arc<dyn MediaServer> {
     Arc::new(
-        Plex::new(
+        singularr::engines::plex::connect(
             &MediaServerConfig {
                 id: "plex".to_string(),
                 kind: MediaServerKind::Plex,
@@ -31,7 +34,7 @@ pub(super) fn plex_server(recorded: &Arc<Recorded>) -> Arc<dyn MediaServer> {
                 secret: Some("plex-token".to_string()),
                 web_url: None,
             },
-            super::outbound(recorded.clone()),
+            outbound,
         )
         .unwrap(),
     )
@@ -170,6 +173,42 @@ fn monitor() -> Value {
     json!({"library": "films", "changes": [{"monitored": true}]})
 }
 
+#[tokio::test]
+async fn only_the_current_accessible_plex_movie_parts_prove_an_edition() {
+    let Some((fx, server)) = plex_setup("plex_movie_availability").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    for (exists, accessible, readable) in [
+        (true, Some(true), true),
+        (true, Some(false), false),
+        (false, Some(true), false),
+        (true, None, false),
+    ] {
+        let mut listing: Value = serde_json::from_str(&fixture("plex_native_movies.json")).unwrap();
+        let part = &mut listing["MediaContainer"]["Metadata"][0]["Media"][0]["Part"][0];
+        part["exists"] = json!(exists);
+        if let Some(flag) = accessible {
+            part["accessible"] = json!(flag);
+        }
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}{MOVIES}"),
+            200,
+            &listing.to_string(),
+        );
+        plex_pass(pool, &server, true).await.unwrap();
+        let parts: Option<Vec<i64>> = sqlx::query_scalar(
+            "SELECT readable_movie_parts FROM title_server WHERE server='plex' AND rating_key='1603'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(parts, readable.then_some(vec![26031]));
+    }
+    fx.t.drop_db().await;
+}
+
 /// A movie Plex holds that Singularr never imported reads Available or Can be upgraded by the file
 /// Plex lists, not In Plex; its file is on the title page with its name, size, quality and
 /// edition (Plex's edition title). A movie Plex lists with no part still reads In Plex, its
@@ -193,6 +232,20 @@ async fn a_movie_plex_holds_reads_by_the_file_plex_lists() {
         [(Some("available"), None), (Some("upgrade"), None)],
         "the x265 file meets the cutoff of 100, the x264 file does not: {film} {second}"
     );
+    let backlog = get_ok(&fx.app, "/api/v1/acquire/backlog?library=films").await;
+    let entry = |id: i64| {
+        backlog["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["tmdb"] == id)
+            .unwrap()
+    };
+    assert_eq!(entry(603)["state"], "available");
+    assert_eq!(entry(605)["state"], "upgrade");
+    assert_eq!(entry(606)["state"], "inPlex");
+    assert!(entry(603)["files"][0]["score"].as_i64().unwrap() >= 100);
+    assert!(entry(605)["files"][0]["score"].as_i64().unwrap() < 100);
     let unread = view(&fx.app, "movie-606", "").await;
     assert_eq!(
         state_of(first(&unread)),
@@ -548,5 +601,365 @@ async fn a_connected_installation_reads_no_file_of_plex() {
     assert_eq!(asked(&fx.recorded), before, "no episode listing is asked");
     assert_eq!(plex_files(pool).await, vec![]);
     assert_eq!(managers().await, 1);
+    fx.t.drop_db().await;
+}
+
+/// A full listing of a partially held season proves one episode is missing.
+/// Two other episodes can share a part, so count episodes, not files.
+#[tokio::test]
+async fn a_partially_held_season_needs_a_complete_episode_listing() {
+    let Some((fx, server)) = plex_setup("plex_partial_season").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let mut shows: Value = serde_json::from_str(&fixture("plex_native_shows.json")).unwrap();
+    let mut episodes: Value = serde_json::from_str(&fixture("plex_native_episodes.json")).unwrap();
+    let listing = &mut episodes["MediaContainer"];
+    let rows = listing["Metadata"].as_array_mut().unwrap();
+    rows.remove(1);
+    rows[0]["index"] = json!(2);
+    rows[0]["Media"][0]["Part"][0]["file"] =
+        json!("/data/tv/Fixture Show/Season 01/Fixture.Show.S01E02.1080p.WEB-DL.x265-GRP.mkv");
+    listing["totalSize"] = json!(3);
+    listing["size"] = json!(3);
+    let answer = |path: &str, data: &Value| {
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}{path}"),
+            200,
+            &data.to_string(),
+        );
+    };
+    answer(EPISODES, &episodes);
+    plex_pass(pool, &server, true).await.unwrap();
+    put_ok(
+        &fx,
+        "show-1396",
+        json!({"library": "series", "changes": [{"season": 1, "monitored": true}]}),
+    )
+    .await;
+    let read = || async {
+        let show = view(&fx.app, "show-1396", "?season=1").await;
+        episode_states(&show, 1)
+    };
+    let unknown = (1, Some("unverified".to_string()), Some(UNKNOWN.to_string()));
+    // The original show still says four episodes. Only three were readable.
+    assert_eq!(read().await[0], unknown);
+    shows["MediaContainer"]["Metadata"][0]["leafCount"] = json!(3);
+    answer(SHOWS, &shows);
+    plex_pass(pool, &server, true).await.unwrap();
+    let states = read().await;
+    assert_eq!(states[0], (1, Some("missing".to_string()), None));
+    assert_eq!(states[1], (2, Some("available".to_string()), None));
+    // A refresh between reading the pages and checking coverage can change
+    // which episodes are present without changing how many there are.
+    let title: i64 = sqlx::query_scalar("SELECT id FROM titles WHERE kind='show' AND tmdb_id=1396")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let previous = [(1, 1), (2, 1), (2, 2)];
+    assert!(
+        singularr::catalog::store::episode_unknown(pool, "series", title, None, Some(&previous))
+            .await
+            .unwrap(),
+        "a different set of three episodes certified a gap"
+    );
+    // A failed read keeps the neighbor, but it cannot prove a gap.
+    fx.recorded
+        .answer(Method::Get, &format!("{PLEX}{EPISODES}"), 500, "");
+    plex_pass(pool, &server, true).await.unwrap();
+    let after = read().await;
+    assert_eq!(after[0], unknown);
+    assert_eq!(after[1], states[1]);
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_collected_offer_can_fill_only_a_verified_gap() {
+    use super::native_auto_search as auto;
+    let Some(fx) = auto::setup("plex_partial_search").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    over_plex(pool, "series", "2", "show").await;
+    record_plex(&fx.recorded);
+    let server = plex_server(&fx.recorded);
+    auto::found(
+        &fx,
+        vec![auto::offer(
+            "only-episode-two",
+            "Fixture.Show.S01E02.1080p.WEB-DL.x265-GRP",
+            Some(1396),
+            Some(auto::SHOW_TVDB),
+        )],
+    )
+    .await;
+    let path =
+        "/api/v1/titles/show-1396/native-releases?library=series&revision=2&season=1&episode=2";
+    let decision = || async { get_ok(&fx.app, path).await["decision"].clone() };
+    plex_pass(pool, &server, true).await.unwrap();
+    assert_eq!(decision().await["reason"]["code"], "current_unknown");
+    let mut shows: Value = serde_json::from_str(&fixture("plex_native_shows.json")).unwrap();
+    shows["MediaContainer"]["Metadata"][0]["leafCount"] = json!(3);
+    let mut episodes: Value = serde_json::from_str(&fixture("plex_native_episodes.json")).unwrap();
+    let listing = &mut episodes["MediaContainer"];
+    listing["Metadata"].as_array_mut().unwrap().remove(1);
+    listing["totalSize"] = json!(3);
+    listing["size"] = json!(3);
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{PLEX}{SHOWS}"),
+        200,
+        &shows.to_string(),
+    );
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{PLEX}{EPISODES}"),
+        200,
+        &episodes.to_string(),
+    );
+    plex_pass(pool, &server, true).await.unwrap();
+    let picked = decision().await;
+    assert_eq!(picked["action"], "take", "{picked}");
+    let answer = |path: &str, data: &Value| {
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}{path}"),
+            200,
+            &data.to_string(),
+        );
+    };
+    // An inaccessible part is still a known file. It cannot prove that the
+    // show's inventory is complete. Another complete version can.
+    let mut coverage = Vec::new();
+    for key in ["exists", "accessible"] {
+        let mut blocked = episodes.clone();
+        let media = &mut blocked["MediaContainer"]["Metadata"][0]["Media"];
+        media[0]["Part"][0][key] = json!(false);
+        answer(EPISODES, &blocked);
+        plex_pass(pool, &server, true).await.unwrap();
+        coverage.push(decision().await["reason"]["code"].clone());
+        assert!(plex_files(pool).await.iter().any(|f| f.0 == 239611));
+    }
+    let mut split = episodes.clone();
+    let parts = split["MediaContainer"]["Metadata"][0]["Media"][0]["Part"]
+        .as_array_mut()
+        .unwrap();
+    parts.push(json!({"id": 799992, "file": "/shows/Fixture/second.mkv", "accessible": 0}));
+    answer(EPISODES, &split);
+    plex_pass(pool, &server, true).await.unwrap();
+    coverage.push(decision().await["reason"]["code"].clone());
+    let mut alternate = episodes.clone();
+    let versions = alternate["MediaContainer"]["Metadata"][0]["Media"]
+        .as_array_mut()
+        .unwrap();
+    let mut extra = versions[0].clone();
+    versions[0]["Part"][0]["accessible"] = json!("0");
+    extra["Part"][0]["id"] = json!(799991);
+    extra["Part"][0]["file"] = json!("/shows/Fixture/alternate.mkv");
+    extra["Part"][0]["exists"] = json!(true);
+    extra["Part"][0]["accessible"] = json!(1);
+    versions.push(extra);
+    answer(EPISODES, &alternate);
+    plex_pass(pool, &server, true).await.unwrap();
+    assert_eq!(decision().await["action"], "take");
+
+    answer(EPISODES, &episodes);
+    // A failed pass can invalidate evidence only while it owns the lease.
+    fx.recorded
+        .answer(Method::Get, &format!("{PLEX}{SHOWS}"), 500, "");
+    struct Lost;
+    #[async_trait::async_trait]
+    impl singularr::core::journal::Fence for Lost {
+        async fn check(&self, _: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+            Err(sqlx::Error::Protocol("lease lost".into()))
+        }
+    }
+    let policy = Arc::new(ActivePolicy::builtin());
+    let engines = Arc::new(EngineSet::new(Vec::new(), None, Vec::new()));
+    let journal = Journal::new().fenced(Arc::new(Lost));
+    let deps = deps_on(pool, &journal, engines, &policy, "native");
+    let expired = singularr::lifecycle::server::server_pass(&deps, &server).await;
+    assert_eq!(
+        (coverage, decision().await["action"].clone()),
+        (vec![json!("current_unknown"); 3], json!("take")),
+        "availability flags and a rejected inventory lease"
+    );
+    assert!(matches!(expired, Err(reason) if reason.contains("lease lost")));
+    assert!(plex_pass(pool, &server, true).await.is_err());
+    let stale = decision().await;
+    assert!(plex_files(pool).await.iter().any(|f| f.0 == 239611));
+
+    // A merged title may have just one catalog match.
+    let mut merged = shows.clone();
+    merged["MediaContainer"]["Metadata"][0]["Guid"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "tmdb://99991"}));
+    answer(SHOWS, &merged);
+    plex_pass(pool, &server, true).await.unwrap();
+    let mixed = decision().await;
+
+    // Three readable episodes and a fourth row without a file. A count
+    // that happens to agree with the three files proves nothing here.
+    answer(SHOWS, &shows);
+    answer(
+        EPISODES,
+        &serde_json::from_str(&fixture("plex_native_episodes.json")).unwrap(),
+    );
+    plex_pass(pool, &server, true).await.unwrap();
+    let unread = decision().await;
+
+    // A shared part across seasons cannot be represented under one season.
+    let mut crossed = episodes.clone();
+    crossed["MediaContainer"]["Metadata"][2]["parentIndex"] = json!(3);
+    answer(EPISODES, &crossed);
+    plex_pass(pool, &server, true).await.unwrap();
+    let conflict = decision().await;
+
+    // A section named by the response must agree with the request.
+    let mut wrong_page = episodes.clone();
+    wrong_page["MediaContainer"]["librarySectionID"] = json!(99);
+    answer(EPISODES, &wrong_page);
+    plex_pass(pool, &server, true).await.unwrap();
+    let section = decision().await;
+
+    let mut wrong_show = shows.clone();
+    wrong_show["MediaContainer"]["Metadata"][0]["librarySectionID"] = json!("99");
+    answer(SHOWS, &wrong_show);
+    answer(EPISODES, &episodes);
+    let failed = plex_pass(pool, &server, true).await.is_err();
+    let show = decision().await;
+    answer(SHOWS, &shows);
+
+    // Season zero can contain specials. Episode zero cannot be counted.
+    let mut bad_number = episodes.clone();
+    let listing = &mut bad_number["MediaContainer"];
+    let mut extra = listing["Metadata"][0].clone();
+    extra["index"] = json!(0);
+    extra["ratingKey"] = json!("34567");
+    extra["Media"][0]["Part"][0]["id"] = json!(34567);
+    extra["Media"][0]["Part"][0]["file"] = json!("/shows/Fixture/zero.mkv");
+    listing["Metadata"].as_array_mut().unwrap().push(extra);
+    listing["size"] = json!(4);
+    listing["totalSize"] = json!(4);
+    answer(EPISODES, &bad_number);
+    plex_pass(pool, &server, true).await.unwrap();
+    let zero = decision().await;
+
+    let mut wrong_type = episodes.clone();
+    wrong_type["MediaContainer"]["Metadata"][0]["type"] = json!("movie");
+    answer(EPISODES, &wrong_type);
+    plex_pass(pool, &server, true).await.unwrap();
+    let other = decision().await;
+
+    answer(EPISODES, &episodes);
+    plex_pass(pool, &server, true).await.unwrap();
+    assert_eq!(decision().await["action"], "take");
+    assert_eq!(
+        [stale, mixed, unread, conflict, section, show, zero, other]
+            .map(|d| d["reason"]["code"].clone()),
+        std::array::from_fn::<_, 8, _>(|_| json!("current_unknown"))
+    );
+    assert!(failed);
+    fx.recorded
+        .answer(Method::Get, &format!("{PLEX}{EPISODES}"), 500, "");
+    plex_pass(pool, &server, true).await.unwrap();
+    assert_eq!(decision().await["reason"]["code"], "current_unknown");
+
+    // Current files beyond the first page must still stop an automatic
+    // replacement. Many versions of episode 1 are still only one episode.
+    let mut full = episodes.clone();
+    let rows = full["MediaContainer"]["Metadata"].as_array_mut().unwrap();
+    let mut two = rows[0].clone();
+    two["index"] = json!(2);
+    two["ratingKey"] = json!("13962");
+    two["Media"][0]["Part"][0]["id"] = json!(339612);
+    two["Media"][0]["Part"][0]["file"] =
+        json!("/data/tv/Fixture Show/Season 01/Fixture.Show.S01E02.1080p.WEB-DL.x265-GRP.mkv");
+    for id in 1..=200 {
+        let mut version = rows[0]["Media"][0].clone();
+        version["Part"][0]["id"] = json!(500000 + id);
+        version["Part"][0]["file"] = json!(format!("/data/tv/v{id}/Fixture.Show.S01E01.mkv"));
+        rows[0]["Media"].as_array_mut().unwrap().push(version);
+    }
+    rows.push(two);
+    full["MediaContainer"]["totalSize"] = json!(4);
+    full["MediaContainer"]["size"] = json!(4);
+    shows["MediaContainer"]["Metadata"][0]["leafCount"] = json!(4);
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{PLEX}{SHOWS}"),
+        200,
+        &shows.to_string(),
+    );
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{PLEX}{EPISODES}"),
+        200,
+        &full.to_string(),
+    );
+    plex_pass(pool, &server, true).await.unwrap();
+    assert!(plex_files(pool).await.len() > 200);
+    let held = get_ok(&fx.app, path).await;
+    assert_eq!(held["current"]["state"], "files");
+    assert_ne!(held["decision"]["action"], "take");
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn episode_count_rollback_restores_the_previous_schema() {
+    use super::native_monitoring_down::{applied, schema};
+    let Some(t) = super::TestDb::bare("episode_count_down").await else {
+        return;
+    };
+    let p = &t.pool;
+    super::db::MIGRATOR.run_to(100, p).await.unwrap();
+    let before = schema(p).await;
+    super::db::MIGRATOR.run_to(101, p).await.unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0101_plex_episode_counts.sql"))
+        .execute(p)
+        .await
+        .unwrap();
+    assert!(!applied(p, 101).await);
+    assert_eq!(schema(p).await, before);
+    super::db::MIGRATOR.run_to(101, p).await.unwrap();
+    assert!(applied(p, 101).await);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn only_a_readable_version_of_the_episode_proves_delivery() {
+    let Some((fx, server)) = plex_setup("plex_episode_parts").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    for alternative in [false, true, false] {
+        let mut listing: Value =
+            serde_json::from_str(&fixture("plex_native_episodes.json")).unwrap();
+        let media = &mut listing["MediaContainer"]["Metadata"][0]["Media"];
+        let part = &mut media[0]["Part"][0];
+        let original = part["id"].as_i64().unwrap();
+        part["exists"] = json!(true);
+        part["accessible"] = json!(false);
+        if alternative {
+            let mut alt = media[0].clone();
+            alt["Part"][0]["id"] = json!(989801);
+            alt["Part"][0]["file"] = json!("/data/Shows/Alternate.S01E01.mkv");
+            alt["Part"][0]["accessible"] = json!(true);
+            media.as_array_mut().unwrap().push(alt);
+        }
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}{EPISODES}"),
+            200,
+            &listing.to_string(),
+        );
+        plex_pass(pool, &server, true).await.unwrap();
+        let readable:Vec<i64>=sqlx::query_scalar("SELECT coalesce(readable_episode_parts,'{}') FROM title_server WHERE server='plex' AND rating_key='1396'")
+           .fetch_one(pool).await.unwrap();
+        assert!(!readable.contains(&original));
+        assert_eq!(readable.contains(&989801), alternative);
+    }
     fx.t.drop_db().await;
 }

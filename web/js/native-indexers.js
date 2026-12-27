@@ -215,12 +215,18 @@
       <label class="mq-field"><span>Hourly query cap</span><input class="mq-input" name="hourlyLimit" type="number" min="1" max="100000" value="${settings.hourlyLimit || ''}" placeholder="No hourly cap"><small>Counts live searches and collection across the account group.</small></label>
       <label class="mq-field"><span>Queries reserved for manual use</span><input class="mq-input" name="manualReserve" type="number" required min="0" value="${settings.manualReserve}"></label>
       <label class="mq-field" data-interval><span>Minimum polling interval (minutes)</span><input class="mq-input" name="intervalMinutes" type="number" required min="1" max="1440" value="${settings.intervalMinutes}"></label>
-      <p data-info></p><p role="status" aria-live="polite"></p></form>`,
+      <p data-info></p><p data-reserve></p><p role="status" aria-live="polite"></p></form>`,
       foot:html`<button type="button" data-close class="mq-btn">Cancel</button><button type="submit" form="feed-collection" class="mq-btn mq-btn--primary">Save collection</button>`});
     const form=$('form',dlg.el), fields=form.elements;
     fields.mode.value=settings.mode;
     function explain() {
       fields.manualReserve.max=String(Number(fields.dailyLimit.value)-1);
+      const hourly=fields.hourlyLimit.valueAsNumber, reserved=fields.manualReserve.valueAsNumber;
+      const cap=Math.min(hourly||Infinity,fields.dailyLimit.valueAsNumber);
+      $('[data-reserve]',form).textContent=cap<2 ? 'A fresh search needs two queries for capabilities and a title. Raise the daily or hourly cap.' :
+        reserved===0 ? 'Without a reserve, polling can use the full account allowance.' :
+        cap===2 ? 'Both queries are reserved for live use. Raise the cap to allow polling.' :
+        'Polling leaves at least two queries for live use. A fresh connection needs one for capabilities and one for the title.';
       $('[data-interval]',form).hidden=fields.mode.value!=='recent';
       $('[data-info]',form).textContent=fields.mode.value==='announce' ? 'Listen on Rizon through the acquisition VPN. Interruptions appear in coverage.' :
         fields.mode.value==='recent' ? 'Use a newest-first feed that supports recent releases. Reads share this account’s allowance.' :
@@ -262,28 +268,38 @@
   }
 
   async function mount(host, onRows) {
-    host.innerHTML = String(html`<div class="mq-section-head"><h3>Direct indexers</h3><div class="mq-row"><button class="mq-btn mq-btn--sm" type="button" data-browse>Collected releases</button><button type="button" class="mq-btn mq-btn--sm" data-add>Add indexer</button></div></div>
-      <p class="mq-section-note">Native search queries these providers directly for movies and individual episodes.</p>
-      <div data-table></div><p role="status" aria-live="polite"></p>`);
+    const desktop = MQ.acquisitionRoutes && MQ.live && matchMedia('(min-width: 901px)').matches;
+    const editable = !desktop || MQ.permits('settings', 'singularr', 'indexers');
+    host.innerHTML = String(html`<div class="mq-section-head"><h3>Direct indexers</h3><div class="mq-row">${!desktop || MQ.permits('acquire') ? html`<button class="mq-btn mq-btn--sm" type="button" data-browse>Collected releases</button>` : ''}${editable ? html`<button type="button" class="mq-btn mq-btn--sm" data-add disabled>Add indexer</button>` : 'Read-only'}</div></div>
+      <p class="mq-section-note">Singularr search queries these providers directly for movies and individual episodes.</p>
+      ${desktop ? html`<div data-sources></div>` : ''}<div data-table></div><p role="status" aria-live="polite"></p>`);
     const message = $('[role=status]',host);
     const refresh = () => mount(host, onRows);
-    $('[data-browse]',host).onclick=browseReleases;
+    $('[data-browse]',host)?.addEventListener('click', browseReleases);
     const [result, catalog, sync] = await Promise.all(['/indexers',accountsPath,'/release-inbox/sources'].map(path=>MQ.send('GET',path,undefined,undefined,{cache:'no-store'})));
     if (!host.isConnected || !message.isConnected) return;
-    if (!result.ok) { message.textContent = reason(result); return; }
+    if (!result.ok) {
+      message.textContent = reason(result);
+      const retry = MQ.el(html`<button type="button" class="mq-btn mq-btn--sm">Retry indexers</button>`);
+      retry.onclick = refresh;
+      message.append(' ', retry);
+      return;
+    }
     const rows = result.data;
     if (!Array.isArray(rows)) { message.textContent='Could not read the direct indexer list.'; return; }
     const providers = Array.isArray(catalog.data) ? catalog.data : [];
     const collectors = new Map((Array.isArray(sync.data) ? sync.data : []).map(s=>[s.id,s]));
     const byEndpoint = new Map(providers.map(p=>[p.endpoint,p]));
     const choices = availableChoices(providers,rows);
-    $('[data-add]',host).onclick = () => edit(null, refresh, null, choices);
+    const add = $('[data-add]', host);
+    if (add) { add.disabled = false; add.onclick = () => edit(null, refresh, null, choices); }
+    if (desktop) MQ.acquisitionRoutes($('[data-sources]',host), 'sources', {});
     if (!catalog.ok) message.textContent = 'Provider account settings are unavailable. Check the acquisition worker connection.';
     onRows?.(rows);
     const table = $('[data-table]',host);
     MQ.table(table,{id:'direct-indexers',rows,pageSize:10,search:r=>[r.name,r.protocol,r.endpoint,...(r.preferences?.tags||[])].join(' '),searchPlaceholder:'Filter direct indexers',
       columns:[
-        {key:'name',label:'Indexer',always:true,render:r=>html`<div class="mq-cell-two"><button type="button" class="mq-link ix-name" data-action="Edit" data-feed="${r.id}">${r.name}</button><small>${r.preferences?.tags?.length?r.preferences.tags.join(' · '):r.endpoint}</small></div>`},
+        {key:'name',label:'Indexer',always:true,render:r=>html`<div class="mq-cell-two">${editable ? html`<button type="button" class="mq-link ix-name" data-action="Edit" data-feed="${r.id}">${r.name}</button>` : r.name}<small>${r.preferences?.tags?.length?r.preferences.tags.join(' · '):r.endpoint}</small></div>`},
         {key:'protocol',label:'Protocol',m:'sub',render:r=>r.protocol === 'torznab' ? 'Torznab · Torrents' : 'Newznab · Usenet'},
         {key:'authentication',label:'Account',m:'sub',value:r=>{const p=byEndpoint.get(r.endpoint);return p?.authentication==='sessionCookie' ? (p.credentialSet?'Session saved':'Session required') : r.keySet?'API key saved':p?'Public':'No API key';}},
         {key:'collection',label:'Collection',m:'sub',sort:false,render:r=>{
@@ -291,13 +307,15 @@
           if(!s) return 'Unavailable';
           const capability=byEndpoint.get(r.endpoint);
           const desc=s.mode==='off'?(capability?.supportsAnnounce?'IRC available':capability?.supportsRecent?'Recent feed available':'Search only'):s.coverage;
-          return html`<div class="mq-cell-two"><button type="button" class="mq-btn mq-btn--sm" data-action="Collection" data-feed="${r.id}" aria-label="Collection settings for ${r.name}">${desc}</button>
+          return html`<div class="mq-cell-two">${editable ? html`<button type="button" class="mq-btn mq-btn--sm" data-action="Collection" data-feed="${r.id}" aria-label="Collection settings for ${r.name}">${desc}</button>` : desc}
             ${s.revision?html`<small>${s.used}/${s.dailyLimit} daily${s.hourlyLimit?' · '+s.hourlyUsed+'/'+s.hourlyLimit+' hourly':''}</small>`:''}
+            ${s.liveRemaining!=null?html`<small>${s.cooldownUntil?'Rate limited until '+new Date(s.cooldownUntil).toLocaleString():
+              s.liveRemaining+(s.liveRemaining===1?' query':' queries')+' left now'+(s.mode!=='off'?', up to '+s.collectionRemaining+' for polling':'')}</small>`:''}
             ${s.mode!=='off'?html`<small>${s.lastSuccess?'Checked '+new Date(s.lastSuccess).toLocaleTimeString():'Awaiting first check'}</small><small>${s.gapSince?'Coverage gap since '+new Date(s.gapSince).toLocaleString():'Next check '+new Date(s.nextCheck).toLocaleTimeString()}</small>`:''}</div>`;
         }},
         {key:'priority',label:'Priority',m:'sub',value:r=>r.preferences?.priority??25},
         {key:'enabled',label:'Live search',m:'side',render:r=>!r.enabled?'Paused':r.preferences?.interactive===false?'Off':'Enabled'},
-        {key:'actions',label:'Actions',m:'sub',sort:false,render:r=>html`<div class="mq-row">${['Test','Edit','Remove'].map(a=>html`<button type="button" class="mq-btn mq-btn--sm" data-feed="${r.id}" data-action="${a}" aria-label="${a} ${r.name}">${a}</button>`)}</div>`},
+        {key:'actions',label:'Actions',m:'sub',sort:false,render:r=>html`<div class="mq-row">${(editable ? ['Test','Edit','Remove'] : []).map(a=>html`<button type="button" class="mq-btn mq-btn--sm" data-feed="${r.id}" data-action="${a}" aria-label="${a} ${r.name}">${a}</button>`)}</div>`},
       ],empty:{title:'No direct indexers',sub:'Add a Newznab or Torznab API endpoint to search from Singularr.'}});
     table.onclick = async ev => {
       const btn = ev.target.closest('[data-feed]'); if (!btn) return;

@@ -47,6 +47,23 @@
   .rq-access-id { display: none; }
 
   /* the drawer */
+  @media (min-width: 901px) {
+    .rq-views, .rq-controls { flex-wrap: wrap; }
+    .rq-native { overflow-wrap: anywhere; }
+    .rq-native > header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; padding-block: 14px; }
+    .rq-native > header h3 { font-size: var(--fs-xl); }
+    .rq-native > header a { margin-inline-start: auto; }
+    .rq-native-state { display: flex; align-items: baseline; gap: 12px; padding-block-end: 8px; }
+    .rq-native-state > p { min-inline-size: 0; color: var(--text-2); }
+    .rq-native-acts { display: flex; gap: 10px; flex-wrap: wrap; margin-block-start: 14px; }
+    .rq-guidance { display: grid; grid-template-columns: max-content 1fr; gap: 10px 16px;
+      border-top: 1px solid var(--line); padding-top: 16px; margin-top: 20px; }
+    .rq-guidance dt { font-weight: 600; }
+    .rq-guidance dd { color: var(--text-2); }
+    .rq-native [data-native-note]:not(:empty) { margin-block-start: 14px; }
+  }
+  .rq-edition { display: grid; gap: 6px; margin-block: 16px; min-inline-size: 0; overflow-wrap: anywhere; }
+  .rq-edition .mq-input { width: 100%; min-inline-size: 0; }
   .rq-box { padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r-lg); }
   .rq-box > b { font-weight: 600; }
   .rq-release { margin-inline-start: 6px; font-size: var(--fs-xs); color: var(--text-2); overflow-wrap: anywhere; }

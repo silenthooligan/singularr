@@ -36,8 +36,8 @@ pub use singularr_sdk::http::{
     Access, AccessSwitch, ActCall, Allowlist, Body, BodyRule, BodyTest, Breaker, CallKind, Calls,
     Class, Expect, GetCall, Grant, HostRule, HttpProfile, Method, OutRequest, OutResponse,
     PLEX_PIN_PATH, PLEX_SIGN_OUT_PATH, PLEX_TV_HOST, Part, QueryRule, QueryValue, Rate, ReadCall,
-    Retry, SendCheck, TARGET_ADDRESS, TMDB_HOST, TVDB_HOST, TVMAZE_HOST, Target, Targets,
-    Transport, multipart, retry_after,
+    Retry, SendCheck, TARGET_ADDRESS, TMDB_HOST, TMDB_IMAGE_HOST, TVDB_HOST, TVMAZE_HOST, Target,
+    Targets, Transport, multipart, retry_after,
 };
 /// The recorded transport of the SDK's test kit, at its old path.
 pub use singularr_sdk::testkit as recorded;
@@ -285,7 +285,11 @@ pub fn basic_auth(user: &str, password: &str) -> String {
 pub use singularr_sdk::http::encode_component;
 
 enum BoundKey {
-    Header(String),
+    Header {
+        id: String,
+        base: String,
+        key: String,
+    },
     Query(Option<String>),
 }
 
@@ -313,6 +317,9 @@ impl BoundQuery {
     ) -> Result<OutResponse, OutboundError> {
         let mut url = self.endpoint.clone();
         for (index, (key, value)) in params.iter().enumerate() {
+            if self.api_key.is_some() && key.eq_ignore_ascii_case("apikey") {
+                return Err(OutboundError::AuthorityUnavailable);
+            }
             url.push(if index == 0 { '?' } else { '&' });
             url.push_str(&encode_component(key));
             url.push('=');
@@ -330,10 +337,15 @@ impl BoundQuery {
                 .send_with_retries(request, 4 * 1024 * 1024, false, None)
                 .await;
         }
-        let reply = if let Some(BoundKey::Header(key)) = &self.api_key {
+        let reply = if let Some(BoundKey::Header { id, base, key }) = &self.api_key {
             self.outbound
+                .admit_integration(&request, id, base, Some(Class::Read))?;
+            let mut response = self
+                .outbound
                 .send_limited(request.header("X-Api-Key", key), 8 * 1024 * 1024)
-                .await?
+                .await?;
+            response.headers.clear();
+            response
         } else if matches!(self.api_key, Some(BoundKey::Query(_))) {
             self.outbound.send_limited(request, 4 * 1024 * 1024).await?
         } else {
@@ -626,12 +638,18 @@ impl Outbound {
     /// A fixed, allowlisted read endpoint with a host-owned API key sent in a header.
     pub fn api_key_endpoint(
         &self,
-        endpoint: String,
+        id: &str,
+        base: &str,
+        path: &str,
         key: &str,
     ) -> Arc<dyn singularr_sdk::http::QueryEndpoint> {
         Arc::new(BoundQuery {
-            endpoint,
-            api_key: Some(BoundKey::Header(key.to_owned())),
+            endpoint: format!("{}{path}", base.trim_end_matches('/')),
+            api_key: Some(BoundKey::Header {
+                id: id.to_string(),
+                base: base.to_string(),
+                key: key.to_owned(),
+            }),
             outbound: self.clone(),
         })
     }
@@ -895,6 +913,7 @@ impl Outbound {
                     Sink::Capped(pin),
                     max_body.min(guard.profile.max_body),
                     attempt,
+                    None,
                 )
                 .await;
             drop(permit);
@@ -949,6 +968,7 @@ impl Outbound {
                 Sink::Capped(None),
                 guard.profile.max_body,
                 0,
+                Some(check),
             )
             .await;
         drop(permit);
@@ -978,7 +998,7 @@ impl Outbound {
         let trial = if breaks { guard.admit(req.kind)? } else { None };
         let permit = guard.permits.acquire().await.ok();
         let result = self
-            .dispatch(&req, &checked, Sink::Into(sink), usize::MAX, 0)
+            .dispatch(&req, &checked, Sink::Into(sink), usize::MAX, 0, None)
             .await;
         drop(permit);
         let host = checked.url.host_str().unwrap_or_default();
@@ -1014,14 +1034,56 @@ impl Outbound {
         }
     }
 
-    /// A call checked (as the target under `key`, when one is named), or refused: a refusal is
-    /// logged and counted.
+    /// Bind a credential to the configured integration before attaching it.
+    /// A matching label alone can name another path or an unrestricted service.
+    /// The sender checks access again after any wait and at dispatch.
+    pub fn admit_integration(
+        &self,
+        req: &OutRequest,
+        integration: &str,
+        base: &str,
+        expected: Option<Class>,
+    ) -> Result<(), OutboundError> {
+        self.allow
+            .classify(req.method, &req.url, &req.body)
+            .and_then(|(_, rule, class)| {
+                if class != Class::Own
+                    && expected.is_none_or(|required| class == required)
+                    && rule.label == integration
+                    && self.allow.registered_at(base, rule)
+                {
+                    Ok(())
+                } else {
+                    Err(OutboundError::AuthorityUnavailable)
+                }
+            })
+            .inspect_err(|e| Self::refused(req.method, e))
+    }
+
+    /// Metadata credentials are limited to built-in provider reads. Reject a
+    /// more specific integration path even if it uses the same label.
+    pub fn admit_provider(&self, req: &OutRequest, id: &str) -> Result<(), OutboundError> {
+        self.allow
+            .classify(req.method, &req.url, &req.body)
+            .and_then(|(_, rule, class)| {
+                if class == Class::Read && rule.is_provider(id) {
+                    Ok(())
+                } else {
+                    Err(OutboundError::AuthorityUnavailable)
+                }
+            })
+            .inspect_err(|e| Self::refused(req.method, e))
+    }
+
+    fn refused(method: Method, error: &OutboundError) {
+        tracing::warn!(target: "singularr::outbound", method = method.as_str(), error = %error, "refused");
+        metrics::counter!("singularr_outbound_refused_total").increment(1);
+    }
+
+    /// Check the call against a named target when supplied. Count each refusal once.
     fn admit(&self, req: &OutRequest, key: Option<&str>) -> Result<Checked, OutboundError> {
         self.check_under(req.method, &req.url, &req.body, key)
-            .inspect_err(|e| {
-            tracing::warn!(target: "singularr::outbound", method = req.method.as_str(), error = %e, "refused");
-            metrics::counter!("singularr_outbound_refused_total").increment(1);
-        })
+            .inspect_err(|e| Self::refused(req.method, e))
     }
 
     /// Send a checked call, then log and count what came back.
@@ -1032,6 +1094,7 @@ impl Outbound {
         sink: Sink<'_>,
         max_body: usize,
         attempt: u32,
+        check: Option<&dyn SendCheck>,
     ) -> Result<OutResponse, OutboundError> {
         let host = checked.url.host_str().unwrap_or_default().to_string();
         let path = if checked.target {
@@ -1049,6 +1112,16 @@ impl Outbound {
             ),
             _ => None,
         };
+        // Caller validation and dispatch admission can both wait. Recheck
+        // the live grant on the exact route after both, before handing an
+        // action to the transport. Reads and notification targets have no
+        // action grant.
+        if matches!(checked.class, Class::Act(_)) {
+            self.admit(req, None)?;
+        }
+        if check.is_some_and(|caller| !caller.granted_at_dispatch()) {
+            return Err(OutboundError::AuthorityUnavailable);
+        }
         let transport = match &self.direct_integration {
             Some((id, direct)) if !checked.target && id == &label => direct,
             _ => &self.transport,
@@ -1155,6 +1228,33 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering::SeqCst;
+
+    #[tokio::test]
+    async fn registered_indexers_cannot_supply_their_own_credentials() {
+        let mut allow = Allowlist::default();
+        let base = "https://feeds.invalid";
+        allow
+            .allow_integration("indexer", base, Calls::default().get("/api"))
+            .unwrap();
+        let recorded = Recorded::new();
+        let out = Outbound::with_transport(allow, recorded.clone());
+        for reader in [
+            out.api_key_endpoint("indexer", base, "/api", "host"),
+            out.feed_endpoint(format!("{base}/api"), Some("host".into())),
+            out.feed_endpoint(format!("{base}/api"), None),
+        ] {
+            let params = [("ApiKey", "adapter".to_string())];
+            assert!(matches!(
+                reader.get(&params).await,
+                Err(OutboundError::AuthorityUnavailable)
+            ));
+            assert!(matches!(
+                reader.once(&params).await,
+                Err(OutboundError::AuthorityUnavailable)
+            ));
+        }
+        assert!(recorded.calls_sent().is_empty());
+    }
 
     #[tokio::test]
     async fn only_the_selected_integration_uses_the_direct_resolver() {
@@ -1454,6 +1554,33 @@ mod tests {
         assert!(matches!(refused, Err(OutboundError::NotAllowed { .. })));
         assert_eq!(yes.asked.lock().unwrap().len(), 2);
         assert_eq!(recorded.calls_sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_revocation_during_dispatch_admission_keeps_the_action_local() {
+        struct Revoke(AccessSwitch);
+        #[async_trait]
+        impl DispatchAdmission for Revoke {
+            async fn acquire(&self) -> Option<Box<dyn Send>> {
+                self.0.set(Access::Read);
+                Some(Box::new(()))
+            }
+        }
+        let recorded = Recorded::new();
+        let allow = integrations();
+        let switch = allow.switch("bridge").unwrap();
+        switch.set(Access::Act);
+        let out = Outbound::with_transport(allow, recorded.clone())
+            .with_admission("bridge", Arc::new(Revoke(switch)));
+        let stage = OutRequest::post(
+            format!("{BRIDGE}/stage"),
+            json(r#"{"path": "/library/a.mkv", "flow": "convert"}"#),
+        );
+        assert!(matches!(
+            out.send(stage).await,
+            Err(OutboundError::NotAllowed { .. })
+        ));
+        assert!(recorded.calls_sent().is_empty());
     }
 
     #[tokio::test]
@@ -2091,6 +2218,68 @@ mod tests {
             "{still}"
         );
         assert_eq!(recorded.urls_seen().len(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_ratings_trial_excludes_only_ratings_and_can_fail_or_be_dropped() {
+        struct DelayedRatings(Arc<Recorded>);
+        #[async_trait]
+        impl Transport for DelayedRatings {
+            async fn send(&self, url: Url, req: &OutRequest) -> Result<OutResponse, String> {
+                if req.kind == CallKind::Ratings {
+                    tokio::task::yield_now().await;
+                }
+                self.0.send(url, req).await
+            }
+        }
+        let recorded = Recorded::new();
+        for _ in 0..6 {
+            recorded.answer_once(Method::Get, "/ratingscombined", 503, "", &[]);
+        }
+        recorded.answer(Method::Get, "/ratingscombined", 200, "{}");
+        recorded.answer(Method::Get, "/api/v1/request", 200, "{}");
+        let out = Outbound::with_transport(seerr(), Arc::new(DelayedRatings(recorded.clone())));
+        let guard = out.guard("seerr");
+        // End only an existing pause, without racing a short wall clock interval.
+        let expire = || {
+            let mut state = guard.state();
+            let until = state
+                .kind(CallKind::Ratings)
+                .open_until
+                .as_mut()
+                .expect("ratings paused");
+            *until = Instant::now();
+        };
+        for tmdb in 1..=5 {
+            assert_eq!(out.send(rating(tmdb)).await.unwrap().status, 503);
+        }
+        expire();
+        let mut trial = Box::pin(out.send(rating(6)));
+        assert!(futures::poll!(&mut trial).is_pending());
+        assert!(matches!(
+            out.send(rating(7)).await,
+            Err(OutboundError::CircuitOpen {
+                kind: CallKind::Ratings,
+                ..
+            })
+        ));
+        assert_eq!(out.send(request_page()).await.unwrap().status, 200);
+        assert_eq!(trial.await.unwrap().status, 503);
+        assert!(matches!(
+            out.send(rating(8)).await,
+            Err(OutboundError::CircuitOpen {
+                kind: CallKind::Ratings,
+                ..
+            })
+        ));
+        assert_eq!(out.send(request_page()).await.unwrap().status, 200);
+        expire();
+        let mut canceled = Box::pin(out.send(rating(9)));
+        assert!(futures::poll!(&mut canceled).is_pending());
+        drop(canceled);
+        assert_eq!(out.send(rating(10)).await.unwrap().status, 200);
+        assert!(guard.state().kind(CallKind::Ratings).open_until.is_none());
+        assert_eq!(recorded.calls_sent().len(), 9);
     }
 
     /// The other way round: request reads that fail past the limit pause the site's calls, and

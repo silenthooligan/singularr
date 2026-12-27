@@ -3,7 +3,7 @@
 
    A field is the settings contract's: {key, label, type, value, default, source, env, file, editable,
    restart, scope, help, options, columns, min, max, step, unit, placeholder, pattern}. A secret has
-   `set` instead of a value; its value is never sent to the browser. A `rows` field holds a list of
+   `set` instead of a value. Service keys require a separate owner action. A `rows` field holds a list of
    objects, one value per column ({key, label, type}), `max` rows at most.
 
    Saving: live, PATCH /api/v1/settings {values} (200 {saved, restart}, 422 {errors}). In the demo the
@@ -14,6 +14,73 @@
 (() => {
   'use strict';
   const { html, raw, icon, fmt, $, $$ } = MQ;
+
+  // A single owner action reads one service token. Never put it in the settings model,
+  // form values, attributes or browser storage. Masked copies bypass the DOM.
+  const desktopKeys = matchMedia('(min-width: 901px)');
+  const serviceKey = f => desktopKeys.matches && MQ.live && MQ.face === 'workspace' && MQ.caller?.kind === 'owner'
+    && !MQ.sampled.has('settings.json') && f.set && !f.withheld && f.source !== 'saved'
+    && (/^integrations\.(?:tmdbToken|tvdbKey)$/.test(f.key)
+      || (f.key === 'integrations.tmdb.token' && f.env === 'SINGULARR_TMDB_TOKEN')
+      || (f.key === 'integrations.tvdb.key' && (!f.env || f.env === 'SINGULARR_TVDB_KEY'))
+      || (/^integrations\.[a-z0-9-]+\.(?:apiKey|token)$/.test(f.key) && !/^(SINGULARR_|DATABASE_URL$)/.test(f.env || '')));
+  const mask = '••••••••••••';
+  let conceal;
+  desktopKeys.addEventListener('change', () => conceal?.());
+  function credentialControls(f) {
+    return html`<span class="st-credential">
+      <code data-secret-value>${mask}</code>
+      <button type="button" class="mq-btn mq-btn--sm" data-credential="show" aria-label="Show ${f.label}">Show</button>
+      <button type="button" class="mq-btn mq-btn--sm" data-credential="copy" aria-label="Copy ${f.label}">${icon('copy', 'mq-icon--sm')}Copy</button>
+    </span>`;
+  }
+  async function credentialAction(button, f) {
+    const box = button.closest('.st-credential');
+    const output = $('[data-secret-value]', box);
+    const show = $('[data-credential="show"]', box);
+    const copy = button.dataset.credential === 'copy';
+    if (!serviceKey(f) || !box.getClientRects().length || document.hidden || box.hasAttribute('aria-busy')) return;
+    if (show.getAttribute('aria-pressed') === 'true') {
+      if (!copy) { conceal?.(); return; }
+      await copyCredential(output.textContent);
+      return;
+    }
+    conceal?.();
+    const request = new AbortController();
+    const clear = () => {
+      request.abort();
+      clearTimeout(timeout);
+      output.textContent = mask;
+      show.textContent = 'Show';
+      show.setAttribute('aria-label', 'Show ' + f.label);
+      show.removeAttribute('aria-pressed');
+      box.removeAttribute('aria-busy');
+      if (conceal === clear) conceal = null;
+    };
+    conceal = clear;
+    const timeout = setTimeout(clear, 30000);
+    box.setAttribute('aria-busy', 'true');
+    const r = await MQ.send('POST', '/settings/credential', f.key, request.signal, {
+      cache: 'no-store', redirect: 'error', mode: 'same-origin',
+    });
+    if (request.signal.aborted) return;
+    box.removeAttribute('aria-busy');
+    if (!serviceKey(f) || !box.isConnected || !box.getClientRects().length || document.hidden) { clear(); return; }
+    if (!r.ok || typeof r.data !== 'string' || !r.data) {
+      clear(); MQ.toast('Could not read this service key. Check owner access and the connection.', 'warn'); return;
+    }
+    if (copy) { clear(); await copyCredential(r.data); return; }
+    output.textContent = r.data;
+    show.textContent = 'Hide';
+    show.setAttribute('aria-label', 'Hide ' + f.label);
+    show.setAttribute('aria-pressed', 'true');
+  }
+  async function copyCredential(value) {
+    try { await navigator.clipboard.writeText(value); MQ.toast('Service key copied', 'ok'); }
+    catch { MQ.toast('Clipboard unavailable. Use Show to select the value.', 'warn'); }
+  }
+  for (const event of ['blur', 'pagehide', 'mq:hash']) addEventListener(event, () => conceal?.());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) conceal?.(); });
 
   /* ------------------------------------------------------------ durations */
   const UNITS = [['d', 86400, 'days'], ['h', 3600, 'hours'], ['min', 60, 'minutes'], ['s', 1, 'seconds']];
@@ -128,7 +195,7 @@
     return html`<select class="mq-select" id="${id}"${dis(off)} aria-label="${label}">${list.map(o => html`<option value="${o.value}"${raw(String(o.value) === String(value) ? ' selected' : '')}>${o.label ?? o.value}</option>`)}</select>`;
   };
   /* A `rows` field: one line of inputs per row, each input labeled (the label shows above it on a phone), Remove on each. */
-  const rowItem = (f, r = {}) => html`<div class="st-rowsitem" data-rowitem>${(f.columns || []).map(c => html`<label class="st-cell"><span>${c.label}</span><input class="mq-input${c.type === 'path' ? ' mono' : ''}" type="text" data-col="${c.key}" value="${r[c.key] ?? ''}" spellcheck="false" autocomplete="off"></label>`)}<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-droprow aria-label="Remove row" data-tip="Remove">${icon('x', 'mq-icon--sm')}</button></div>`;
+  const rowItem = (f, r = {}) => html`<div class="st-rowsitem" data-rowitem>${(f.columns || []).map(c => html`<div class="st-cell"><span>${c.label}</span><input aria-label="${c.label}" class="mq-input${c.type === 'path' ? ' mono' : ''}" type="text" data-col="${c.key}" value="${r[c.key] ?? ''}" spellcheck="false" autocomplete="off">${c.type === 'path' && MQ.live && MQ.caller?.kind === 'owner' && MQ.pickSettingFolder ? html`<button type="button" class="mq-btn mq-btn--sm" data-pick-setting>Browse</button>` : ''}</div>`)}<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-droprow aria-label="Remove row" data-tip="Remove">${icon('x', 'mq-icon--sm')}</button></div>`;
   const fullRows = (f, n) => f.max != null && n >= f.max;
   /* Each type: draw(field, value, id, off) returns the control; read(row) returns the value it holds; show(field, value) is the read-only form. */
   const TYPES = {
@@ -150,7 +217,7 @@
       draw: (f, v, id, off) => html`<span class="st-secret"><input class="mq-input mono" id="${id}" type="password" value="" autocomplete="new-password" spellcheck="false" placeholder="${f.set ? 'Set, type to replace' : f.placeholder || 'Not set'}"${dis(off)}><button type="button" class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-reveal aria-label="Show value" data-tip="Show value"${dis(off)}>${icon('eye', 'mq-icon--sm')}</button></span>`,
       read: row => $('input', row).value,
       blank: () => '',
-      show: f => (f.set ? html`<span class="st-set">${icon('lock', 'mq-icon--sm')}Set</span>` : html`<span class="faint">Not set</span>`),
+      show: f => serviceKey(f) ? credentialControls(f) : (f.set ? html`<span class="st-set">${icon('lock', 'mq-icon--sm')}Set</span>` : html`<span class="faint">Not set</span>`),
     },
     number: {
       draw: (f, v, id, off) => html`<span class="st-num"><input class="mq-input num" id="${id}" type="number" inputmode="decimal" value="${v ?? ''}"${raw(f.min != null ? ` min="${f.min}"` : '')}${raw(f.max != null ? ` max="${f.max}"` : '')} step="${f.step ?? 1}"${attrs(f)}${dis(off)}>${f.unit ? html`<span class="st-unit">${f.unit}</span>` : ''}</span>`,
@@ -247,6 +314,10 @@
   let seq = 0;
   /** One field as a row: label and help on the left, the control, its source and its error on the right. */
   function row(f, opts = {}) {
+    if (f.key === 'general.managementPath') {
+      f = {...f, label:'Workspace default', help:'Choose who manages individual libraries in Settings → Libraries.',
+        options:f.options?.map(o=>({...o,label: o.value === 'native' ? 'Singularr' : o.value === 'connected' ? 'Radarr or Sonarr' : o.label}))};
+    }
     const id = `st-${++seq}`;
     const off = !f.editable || opts.locked || f.withheld;
     const t = typeOf(f);
@@ -266,6 +337,7 @@
   }
 
   /* -------------------------------------------------------------- a group */
+  const barNote = opts => opts.note ?? (MQ.live ? '' : 'Saved in this browser');
   /** A group of fields as a panel with its Save and Discard bar. opts: locked (every field read-only), note (markup in the bar), flush. */
   function group(g, opts = {}) {
     const fields = g.fields || [];
@@ -274,7 +346,7 @@
     return html`<section class="mq-panel st-group${opts.flush ? ' st-group--flush' : ''}" data-group="${g.id}" id="group-${g.id}">
       ${g.label ? html`<header class="st-ghead"><div><h3>${g.label}</h3>${g.help ? html`<p>${g.help}</p>` : ''}</div>${opts.tools || ''}${allOff && fields.length ? html`<span class="st-ghead-lock" data-tip="Set outside the interface">${icon('lock', 'mq-icon--sm')}Read-only</span>` : ''}</header>` : ''}
       <div class="st-rows">${fields.length ? fields.map(f => row(f, { ...opts, values, solo: fields.length === 1 && f.label === g.label })) : html`<p class="st-none">No settings</p>`}</div>
-      ${opts.bar === false ? '' : html`<footer class="st-bar" hidden><span class="st-bar-count"></span><span class="st-bar-note">${opts.note ?? (MQ.live ? '' : 'Saved in this browser')}</span><span class="mq-spacer"></span>
+      ${opts.bar === false ? '' : html`<footer class="st-bar" hidden><span class="st-bar-count"></span><span class="st-bar-note">${barNote(opts)}</span><span class="mq-spacer"></span>
         <button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-discard>Discard</button><button type="button" class="mq-btn mq-btn--primary mq-btn--sm" data-save>${icon('check', 'mq-icon--sm')}Save</button></footer>`}</section>`;
   }
 
@@ -305,10 +377,24 @@
       }
       return dirty;
     };
+    function invalidCount(el) {
+      const count = $$('.st-row[data-invalid]', el).length;
+      const note = $('.st-bar-note', el);
+      if (!note) return;
+      if (count) {
+        note.dataset.localErrors = '1';
+        note.textContent = MQ.plural(count, 'invalid value');
+      } else {
+        note.innerHTML = String(html`${barNote(opts)}`);
+        delete note.dataset.localErrors;
+        delete note.dataset.tone;
+      }
+    }
     const changed = e => {
       const r = e.target.closest('.st-row'); const el = e.target.closest('.st-group');
       if (!r || !el || !r._f || !byId.has(el.dataset.group)) return;
       $('.st-err', r).textContent = ''; r.removeAttribute('data-invalid');
+      if ($('.st-bar-note[data-local-errors]', el)) invalidCount(el);
       if (r._f.type === 'color') { const [pick, text] = $$('input', r); if (e.target === pick) text.value = pick.value; else if (/^#[0-9a-f]{6}$/i.test(text.value)) pick.value = text.value; }
       opts.onChange?.(r._f, valueOf(r), r);
       for (const dep of $$('.st-row', el).filter(x => x._f?.when)) {
@@ -335,8 +421,19 @@
     });
     host.addEventListener('click', async e => {
       const t = e.target;
+      const credential = t.closest('[data-credential]');
+      if (credential) {
+        const field = credential.closest('.st-row')?._f;
+        if (e.isTrusted && field?.type === 'secret') await credentialAction(credential, field);
+        return;
+      }
       const drop = t.closest('[data-drop]');
       if (drop && drop.closest('[data-list]')) { const list = drop.closest('[data-list]'); drop.closest('[data-item]').remove(); changed({ target: list }); return; }
+      const browse = t.closest('[data-pick-setting]');
+      if (browse) {
+        MQ.pickSettingFolder(browse.previousElementSibling);
+        return;
+      }
       const addRow = t.closest('[data-addrow]');
       const dropRow = t.closest('[data-droprow]');
       if (addRow || dropRow) {
@@ -345,7 +442,15 @@
         else dropRow.closest('[data-rowitem]').remove();
         $('[data-addrow]', box).hidden = fullRows(f, $$('[data-rowitem]', box).length);
         changed({ target: box });
-        if (addRow) $$('[data-rowitem]', box).pop()?.querySelector('input')?.focus();
+        if (addRow) {
+          const input = $$('[data-rowitem]', box).pop()?.querySelector('input');
+          input?.focus();
+          const bar = box.closest('[data-group="movieImports"]')?.querySelector('.st-bar');
+          if (input && bar && !bar.hidden && matchMedia('(min-width: 721px)').matches
+            && input.getBoundingClientRect().bottom > bar.getBoundingClientRect().top) {
+            input.scrollIntoView({ block: 'center' });
+          }
+        }
         return;
       }
       const chip = t.closest('.st-chips [data-v]');
@@ -371,17 +476,18 @@
     /* A save that did not happen: each field's reason under it, the message in the bar. */
     function refused(el, res) {
       for (const [k, why] of Object.entries(res.errors || {})) { const r = $$('.st-row', el).find(x => x.dataset.key === k); if (r) { $('.st-err', r).textContent = why; r.dataset.invalid = '1'; } }
-      const note = $('.st-bar-note', el); note.textContent = res.message || ''; note.dataset.tone = 'bad';
+      const note = $('.st-bar-note', el); delete note.dataset.localErrors;
+      note.textContent = res.message || ''; note.dataset.tone = 'bad';
     }
     async function commit(el, g, btn) {
       const dirty = refresh(el);
-      const values = {}; let bad = 0;
+      const values = {}; let bad = false;
       for (const r of dirty) {
         const v = valueOf(r); const why = check(r._f, v);
-        if (why) { $('.st-err', r).textContent = why; r.dataset.invalid = '1'; bad++; continue; }
+        if (why) { $('.st-err', r).textContent = why; r.dataset.invalid = '1'; bad = true; continue; }
         values[r._f.key] = v;
       }
-      if (bad) { $('.st-bar-note', el).textContent = MQ.plural(bad, 'invalid value'); return; }
+      if (bad) { invalidCount(el); return; }
       const asked = opts.confirm ? await opts.confirm(values, g) : true;
       if (asked !== true) { if (asked) refused(el, asked); return; }
       btn.disabled = true; btn.innerHTML = String(html`${icon('refresh', 'mq-icon--sm')}Saving`);

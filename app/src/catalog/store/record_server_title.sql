@@ -48,7 +48,7 @@ WITH candidates AS MATERIALIZED (
 ), written AS (
 INSERT INTO title_server(server,rating_key,title_id,library_id,critic_rating,critic_image,
     audience_rating,audience_image,plays,last_played,edition,added_at,seen_at,server_kind,rating_sources,native_holding)
-SELECT $1,$2,id,$3,$4,$5,$6,$7,$8,$9,$10,$11,clock_timestamp(),$16,$17,
+SELECT $1,$2,id,$3,$4,$5,$6,$7,$8,$9,$10,$11,coalesce($26::timestamptz,clock_timestamp()),$16,$17,
     $18 OR ($22 AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=resolved.id))
 FROM resolved
 ON CONFLICT (server,rating_key) DO UPDATE SET
@@ -57,7 +57,8 @@ ON CONFLICT (server,rating_key) DO UPDATE SET
     audience_rating=EXCLUDED.audience_rating, audience_image=EXCLUDED.audience_image,
     plays=EXCLUDED.plays, last_played=EXCLUDED.last_played, edition=EXCLUDED.edition,
     added_at=EXCLUDED.added_at, server_kind=EXCLUDED.server_kind,
-    rating_sources=EXCLUDED.rating_sources, native_holding=EXCLUDED.native_holding
+    rating_sources=EXCLUDED.rating_sources, native_holding=EXCLUDED.native_holding,
+    listed_episodes=NULL, readable_movie_parts=NULL, readable_episode_parts=NULL
     RETURNING title_id
 )
 SELECT title_id, EXISTS (SELECT 1 FROM introduced), EXISTS (SELECT 1 FROM refreshed)

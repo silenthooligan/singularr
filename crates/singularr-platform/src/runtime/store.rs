@@ -182,8 +182,8 @@ pub async fn queue_due(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
              FOR UPDATE SKIP LOCKED
              LIMIT 100
          ), queued AS (
-             INSERT INTO jobs (kind, queue, schedule_key, integration, state, run_at)
-             SELECT s.kind, s.queue, s.key, s.integration, 'queued', now()
+             INSERT INTO jobs (kind, queue, schedule_key, integration, state, run_at, automatic)
+             SELECT s.kind, s.queue, s.key, s.integration, 'queued', now(), true
              FROM job_schedules s JOIN due USING (key)
              ON CONFLICT (schedule_key) WHERE state IN ('queued', 'running') DO NOTHING
              RETURNING queue

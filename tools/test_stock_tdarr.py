@@ -72,10 +72,10 @@ def settings_setup(owner, inside, app):
     key = "integrations.processing.queueRoots"
     roots = [{"id": "media", "path": "/stock/queue", "cache": "/stock/cache"}]
 
-    def field():
+    def field(name=key):
         view = owner("settings")
         return next(f for s in view["sections"] for g in s.get("groups", []) for f in g.get("fields", [])
-                    if f["key"] == key)
+                    if f["key"] == name)
 
     def doctor():
         return docker("exec", app, "/app/singularrd", "doctor", check=False, timeout=120)
@@ -92,11 +92,24 @@ def settings_setup(owner, inside, app):
             assert why in str(err), (why, str(err))
         else:
             raise AssertionError(f"saved {rows}")
+    containers = "integrations.processing.containers"
+    assert field(containers)["value"] == ["mkv"]
+    try:
+        owner("settings", {"values": {containers: [f"v{i}" for i in range(65)]}}, "PATCH")
+    except RuntimeError as err:
+        assert "at most 64" in str(err), str(err)
+    else:
+        raise AssertionError("Accepted more than 64 containers")
+    assert field(containers)["value"] == ["mkv"]
     saved = field()
     assert saved["source"] == "saved" and saved["editable"] and saved["value"] == roots, saved
     report = doctor()
     assert f"Queue root media: /stock/queue, writable ({key})" in report, report
-    print("PASS processing setup in Settings: roots saved, refused at the field and checked", flush=True)
+    offline = docker("exec", "-e", "DATABASE_URL=postgres://test@127.0.0.1:1/test", app,
+                     "/app/singularrd", "doctor", check=False, timeout=120)
+    assert "The saved queue roots could not be read" in offline, offline
+    assert "None set in " + key not in offline, offline
+    print("PASS processing settings, container limit and queue diagnostics with and without a database", flush=True)
 
 
 # The native runs' library: one folder per title, as Radarr keeps them, beside the queue on the
@@ -248,6 +261,12 @@ def bitmap_subtitle():
     ])
 
 
+def fixture_library(sql):
+    # A start without the fixture manager can prune its unconfigured library.
+    # Each catalog fixture supplies its own parent row.
+    sql("INSERT INTO libraries (id,name) VALUES ('radarr','Movies') ON CONFLICT DO NOTHING;")
+
+
 def native_setup(inside, sql, td):
     """The native runs' titles: each file in its folder of the library, owned by the placement
     worker's account (a replacement keeps the original's owner), and a catalog row as if read
@@ -269,6 +288,7 @@ def native_setup(inside, sql, td):
                "-c:a", "aac", t["folder"] + "/" + t["name"])
     inside("chown", "-R", "10001:10001", LIBRARY)
     inside("chmod", "-R", "u=rwX,g=rwX,o=rX", LIBRARY)
+    fixture_library(sql)
     # The rows as Radarr's sync writes them (a movie's key is movie:tmdb:<id>), so the sync from
     # the fixture Radarr updates these rows and makes no second title of the same movie.
     for t in NATIVE_TITLES:
@@ -563,8 +583,8 @@ def check(image):
         stage[0] = "Singularr's start"
         start_app()
         # Supply a fixture catalog row as if read from a manager. The test runs no manager.
+        fixture_library(sql)
         sql(f"""
-            INSERT INTO libraries (id,name) VALUES ('radarr','Movies') ON CONFLICT DO NOTHING;
             INSERT INTO titles (ext_key,kind,tmdb_id,title,sort_title,year,original_language)
               VALUES ('movie:603','movie',603,'Fixture','fixture',2001,'English');
             INSERT INTO title_engines (engine,engine_title_id,title_id,library_id,path)
@@ -578,7 +598,7 @@ def check(image):
         # No flows folder: the queue root and the library defaults are set in Settings alone.
         owner("settings", {"values": {
             "integrations.processing.queueRoots": [{"id": "media", "path": "/stock/queue", "cache": "/stock/cache"}],
-            "integrations.processing.containers": ["mkv"], "integrations.processing.scanThreads": 1}}, "PATCH")
+            "integrations.processing.containers": [".MKV", "mkv"], "integrations.processing.scanThreads": 1}}, "PATCH")
         for mode in ("quick", "thorough"):
             key = "health-" + mode
             stage[0] = "the health check " + mode
@@ -595,6 +615,8 @@ def check(image):
             assert nodes[1]["inputsDB"] == {"type": mode, "gpuAcceleration": "none"}
             applied = owner(at + "/apply", {"hash": card["apply"]["hash"]}, "POST")
             assert applied["state"] == "available", applied
+            live, = owner(at + "/tdarr")["live"]["libraries"]
+            assert live["document"]["containerFilter"] == "mkv", live
             # Tdarr scans queues which Singularr creates on the shared mount at stage time.
             ask = {"service": "tdarr", "flow": key, "title": "movie-603", "file": MOVIE}
             plan = owner("processing/plans", ask, "POST")
@@ -752,10 +774,34 @@ assert result.returncode != 0, "fixture was still decodable"
         print("PASS stock Tdarr retried the damaged file once and preserved both source files", flush=True)
         stage[0] = "the Settings checks"
         settings_setup(owner, inside, app)
+        # Existing installations can supply their own controller and library template.
+        stage[0] = "the pinned controller"
+        inside("mkdir", "-p", "/stock/flows", "/stock/pinned-queue", "/stock/pinned-cache")
+        inside("chmod", "0777", "/stock/pinned-queue", "/stock/pinned-cache")
+        inside("tee", "/stock/flows/_controller.toml", stdin=(
+            'library_template = "_library.json"\n[[root]]\nid = "archive"\n'
+            'path = "/stock/pinned-queue"\ncache = "/stock/pinned-cache"\n'))
+        inside("tee", "/stock/flows/_library.json", stdin=json.dumps({
+            "containerFilter": "mkv,mp4", "scannerThreadCount": 1, "priority": 1,
+            "exifToolScan": True, "mediaInfoScan": True, "scanButtons": True}))
+        docker("rm", "-f", app)
+        start_app("-e", "SINGULARR_FLOWS=/stock/flows", "-e", "SINGULARR_FLOWS_SOURCE=saved")
+        at = "processing/flows/health-pinned"
+        owner(at, {"key": "health-pinned", "name": "Pinned health", "steps": [{"kind": "verify", "health": "quick"}],
+                   "output": {"to": "check_only"}}, "PUT")
+        preview = owner(at + "/tdarr")
+        assert preview["apply"]["enabled"], preview["apply"]
+        applied = owner(at + "/apply", {"hash": preview["apply"]["hash"]}, "POST")
+        assert applied["state"] == "available", applied
+        live, = owner(at + "/tdarr")["live"]["libraries"]
+        assert live["root"] == "archive" and live["document"]["containerFilter"] == "mkv,mp4", live
+        assert live["document"]["folder"] == "/stock/pinned-queue/health-pinned", live
+        print("PASS stock Tdarr pinned controller and library template", flush=True)
         stage[0] = "the native runs' setup"
         # The native runs hand back to a manager and are placed by the placement worker: the
         # fixture Radarr, the worker with the library and the queue as its roots, and Singularr
         # again with both (its database and settings stay).
+        docker("rm", "-f", app)
         native_setup(inside, sql, td)
         inside("mkdir", "-p", "/stock/placement")
         inside("sh", "-c", "cat > /stock/placement/roots.json",
@@ -774,7 +820,6 @@ assert result.returncode != 0, "fixture was still decodable"
         except RuntimeError:
             print(docker("logs", "--tail", "40", writer, check=False), flush=True)
             raise
-        docker("rm", "-f", app)
         start_app("-v", ipc + ":/run/singularr-placement:ro",
                   "-e", "SINGULARR_PLACEMENT_SOCKET=/run/singularr-placement/worker.sock",
                   "-e", "RADARR_URL=http://127.0.0.1:7878", "-e", "RADARR_API_KEY=" + radarr_key,

@@ -17,6 +17,16 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+pub struct Registration {
+    pub calls: fn(&str) -> Calls,
+    pub connect: fn(String, String, bool, Arc<dyn QueryEndpoint>) -> Feed,
+}
+
+pub const REGISTRATION: Registration = Registration {
+    calls,
+    connect: Feed::new,
+};
+
 pub fn calls(path: &str) -> Calls {
     Calls::default()
         .get_only(path, "t", &["caps"], &["apikey"])
@@ -34,12 +44,12 @@ pub fn calls(path: &str) -> Calls {
 
 #[derive(Clone, Default)]
 struct Mode {
-    available: bool,
+    available: Option<bool>,
     params: Vec<String>,
 }
 impl Mode {
     fn has(&self, p: &str) -> bool {
-        self.available && self.params.iter().any(|a| a == p)
+        self.available == Some(true) && self.params.iter().any(|a| a == p)
     }
     fn identifier(&self, q: &IndexerQuery) -> Option<(&'static str, String)> {
         if self.has("tmdbid") {
@@ -73,13 +83,19 @@ struct Caps {
     max: usize,
 }
 impl Caps {
-    fn supports(&self, movie: bool) -> bool {
-        if movie {
-            self.movie.identity() || (self.generic.has("q") && self.movie_cat)
+    // A missing search declaration does not establish that the feed refuses
+    // the scope. A usable generic search can still establish support.
+    fn supports(&self, movie: bool) -> Option<bool> {
+        let (mode, category) = if movie {
+            (&self.movie, self.movie_cat)
         } else {
-            (self.tv.identity() && self.tv.has("season") && self.tv.has("ep"))
-                || (self.generic.has("q") && self.tv_cat)
+            (&self.tv, self.tv_cat)
+        };
+        if self.generic.has("q") && category {
+            return Some(true);
         }
+        mode.available
+            .map(|_| mode.identity() && (movie || (mode.has("season") && mode.has("ep"))))
     }
     fn params(&self, q: &IndexerQuery, prefer_ids: bool) -> Option<Vec<(&'static str, String)>> {
         let mode = if q.movie { &self.movie } else { &self.tv };
@@ -155,9 +171,11 @@ fn capabilities(body: &[u8]) -> Result<Caps, EngineError> {
         .ok_or_else(|| invalid("capabilities"))?;
     let mode = |tag| {
         child(searching, tag).map_or_else(Mode::default, |n| Mode {
-            available: n
-                .attribute("available")
-                .is_some_and(|v| v.eq_ignore_ascii_case("yes")),
+            available: match n.attribute("available") {
+                Some(v) if v.eq_ignore_ascii_case("yes") => Some(true),
+                Some(v) if v.eq_ignore_ascii_case("no") => Some(false),
+                _ => None,
+            },
             params: n
                 .attribute("supportedParams")
                 .unwrap_or("q")
@@ -459,9 +477,9 @@ impl IndexerSource for Feed {
                 protocol: Some(self.protocol.into()),
                 enabled: true,
                 profile_known: true,
-                movies: Some(c.supports(true)),
-                shows: Some(c.tv.available || c.supports(false)),
-                episodes: Some(c.supports(false)),
+                movies: c.supports(true),
+                shows: c.tv.available.filter(|v| *v).or_else(|| c.supports(false)),
+                episodes: c.supports(false),
                 unavailable_until: None,
                 interactive: Some(true),
                 automatic: Some(false),

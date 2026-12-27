@@ -16,13 +16,16 @@
 //!   source's own track of its kind was as short (the toolkit's rule, kept). The value is the
 //!   largest shortfall of a track against the longest, in seconds or as a share of the longest,
 //!   as the tolerance is written; the bound is the tolerance.
+//! - **Planned audio languages** ([`checks_for_plan`]) must be present in the output
+//!   when the source has a tagged track in the selected language. Older records may have
+//!   declared lengths. New audio and primary video measurements count packet intervals.
 //! - **Video coverage** ([`video_coverage`]): the output's video running time as a share of the
 //!   source's, both read from the packet timeline of the main video track. The bound is the
 //!   least share.
 //! - **Size share** ([`size_share`]): the output's size as a share of the source's. The bound is
 //!   the step's least and most shares.
 
-use super::{SizeShare, StepKind, Tolerance, Verify, languages, run, share};
+use super::{Languages, SizeShare, StepKind, Tolerance, Verify, languages, run, share};
 use serde::{Deserialize, Serialize};
 
 /// The most seconds a tolerance takes.
@@ -100,7 +103,7 @@ pub struct Track {
     /// untagged, or `und`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
-    /// Its length in seconds, as the container records it. `None`: no length recorded.
+    /// The covered seconds, or the declared duration for older records and secondary video.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f64>,
 }
@@ -121,14 +124,14 @@ impl Track {
 
 /// One language however a tag writes it, compared without case: the bibliographic (`fre`) and
 /// the terminology (`fra`) form of an ISO 639-2 code, which [`languages::LANGUAGES`] names alike,
-/// and a two-letter tag (`fr`, `fr-CA`) where [`run::language_code_of_tag`] knows it. The
+/// and a two-letter tag (`fr`, `fr-CA`) from the ISO 639-1 table. The
 /// language is the first code of the table with its name; a tag the table does not know is its
 /// primary subtag.
 fn one_language(tag: &str) -> String {
     let tag = tag.trim().to_ascii_lowercase();
     let primary = tag.split(['-', '_']).next().unwrap_or_default();
     let code = if primary.len() == 2 {
-        run::language_code_of_tag(primary).unwrap_or(primary)
+        languages::terminology(primary).unwrap_or(primary)
     } else {
         primary
     };
@@ -269,6 +272,77 @@ impl Measure {
     }
 }
 
+/// Apply the file's resolved audio choices only where the owner asked for track checks.
+/// The source must actually have a tagged track in each language we require. Unknown
+/// source tags cannot prove a selection was available.
+pub fn checks_for_plan(
+    v: &Verify,
+    source: &Probed,
+    output: &Probed,
+    steps: &[run::PlannedStep],
+    original: Option<&str>,
+) -> Vec<Measure> {
+    let makes = Makes::of(steps.iter().map(|s| s.kind));
+    let mut measures = checks(v, source, output, makes);
+    if let Some(tracks) = measures
+        .iter_mut()
+        .find(|m| m.check == Check::TracksAgree && m.ok)
+        && let Some(reason) = missing_language(
+            source.tracks.as_deref().unwrap_or_default(),
+            output.tracks.as_deref().unwrap_or_default(),
+            steps,
+            original,
+        )
+    {
+        tracks.ok = false;
+        tracks.detail = reason;
+    }
+    measures
+}
+
+fn missing_language(
+    source: &[Track],
+    output: &[Track],
+    steps: &[run::PlannedStep],
+    original: Option<&str>,
+) -> Option<String> {
+    let mut selected = std::collections::BTreeSet::new();
+    for step in steps.iter().filter(|s| s.kind == StepKind::Audio) {
+        let Some(setting) = step.settings.get("languages") else {
+            continue;
+        };
+        let Ok(choice) = serde_json::from_value::<Languages>(setting.clone()) else {
+            return Some("The audio language selection could not be read".into());
+        };
+        if let Some(tag) = original {
+            selected.insert(one_language(tag));
+        }
+        if let Languages::OriginalAnd(tags) = choice {
+            if tags.is_empty() || super::check_languages(&tags, "original_and").is_err() {
+                return Some("The audio language selection could not be read".into());
+            }
+            selected.extend(tags.iter().map(|tag| one_language(tag)));
+        }
+    }
+    if selected.is_empty() {
+        return None;
+    }
+    let audio = |tracks: &[Track]| {
+        tracks
+            .iter()
+            .filter(|t| t.kind == TrackKind::Audio)
+            .filter_map(Track::language)
+            .map(|(_, one)| one)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let available = audio(source);
+    let kept = audio(output);
+    selected
+        .intersection(&available)
+        .find(|tag| !kept.contains(*tag))
+        .map(|tag| format!("The output lacks the selected {tag} audio track"))
+}
+
 /// Every check the step sets, in the order the step lists them: tracks agree, video coverage,
 /// size share. None for a step with only a health check.
 pub fn checks(v: &Verify, source: &Probed, output: &Probed, makes: Makes) -> Vec<Measure> {
@@ -322,6 +396,14 @@ pub fn tracks_agree(
     let Some(output) = output else {
         return fail(None, "Output tracks could not be read");
     };
+    // A missing time could hide the longest soundtrack and let a shorter one supply
+    // the inherited allowance for the entire file.
+    if source
+        .iter()
+        .any(|t| t.kind == TrackKind::Audio && t.length().is_none())
+    {
+        return fail(None, "Source audio timing could not be measured");
+    }
     let mut lengths = Vec::with_capacity(output.len());
     for t in output {
         let Some(s) = t.length() else {
@@ -515,6 +597,61 @@ mod tests {
     }
 
     #[test]
+    fn selected_audio_languages_must_survive_when_present_in_the_source() {
+        use serde_json::json;
+        let src = [
+            t(V, None, 60.0),
+            t(A, Some("en-US"), 60.0),
+            t(A, Some("fre"), 60.0),
+            t(A, None, 60.0),
+        ];
+        let en = [t(V, None, 60.0), t(A, Some("eng"), 60.0)];
+        let fr = [t(V, None, 60.0), t(A, Some("fr-CA"), 60.0)];
+        let both = [
+            t(V, None, 60.0),
+            t(A, Some("eng"), 60.0),
+            t(A, Some("fra"), 60.0),
+        ];
+        let unknown = [t(V, None, 60.0), t(A, Some("und"), 60.0)];
+        let verify = Verify {
+            tracks_agree: Some(Tolerance::Seconds(0.5)),
+            ..Default::default()
+        };
+        let check = |settings, original: Option<&str>, out: &[Track]| {
+            let step = run::PlannedStep {
+                index: 1,
+                kind: StepKind::Audio,
+                settings,
+                verdict: None,
+                note: None,
+            };
+            let probe = |tracks: &[Track]| Probed {
+                tracks: Some(tracks.to_vec()),
+                ..Default::default()
+            };
+            let c = checks_for_plan(&verify, &probe(&src), &probe(out), &[step], original);
+            assert_eq!(c.len(), 1);
+            c[0].clone()
+        };
+        let original = json!({"languages":"original"});
+        let dual = json!({"languages":{"original_and":["fra","fre","eng","jpn"]}});
+        assert!(check(original.clone(), Some("fra"), &fr).ok);
+        assert!(!check(original.clone(), Some("fra"), &en).ok);
+        assert!(!check(original.clone(), Some("en"), &unknown).ok);
+        assert!(check(original.clone(), None, &en).ok);
+        assert!(check(original, Some("ita"), &en).ok);
+        assert!(check(dual.clone(), Some("en"), &both).ok);
+        assert!(!check(dual.clone(), Some("en"), &fr).ok);
+        assert!(!check(dual, None, &en).ok);
+        assert!(check(json!({}), Some("fr"), &en).ok);
+        assert!(!check(json!({"languages":42}), None, &en).ok);
+        assert!(!check(json!({"languages":{"original_and":[]}}), None, &en).ok);
+        assert!(!check(json!({"languages":{"original_and":["bogus"]}}), None, &en).ok);
+        assert_eq!(missing_language(&src, &en, &[], Some("fr")), None);
+        assert_eq!(missing_language(&unknown, &en, &[], None), None);
+    }
+
+    #[test]
     fn tracks_that_end_together_agree() {
         let out = vec![t(V, None, 60.0), t(A, Some("eng"), 59.8)];
         let m = agree(Tolerance::Seconds(0.5), &source(), &out, BOTH);
@@ -656,6 +793,50 @@ mod tests {
         // A tag the table does not know is its own.
         assert_eq!(one_language("xx"), "xx");
         assert_eq!(one_language("UND"), "und");
+    }
+
+    #[test]
+    fn missing_source_audio_time_cannot_excuse_a_shorter_output() {
+        let mut src = vec![t(V, None, 100.0), t(A, Some("eng"), 100.0)];
+        src[1].seconds = None;
+        let mut out = vec![t(V, None, 100.0), t(A, Some("eng"), 100.0)];
+        let limit = Tolerance::Seconds(0.1);
+        assert!(!agree(limit, &src, &out, BOTH).ok);
+        src.push(t(A, Some("fra"), 93.0));
+        out[1].seconds = Some(93.0);
+        let m = agree(limit, &src, &out, BOTH);
+        assert!(!m.ok && m.value.is_none());
+        assert_eq!(m.detail, "Source audio timing could not be measured");
+    }
+
+    #[test]
+    fn the_source_and_the_plan_can_use_different_codes_for_welsh() {
+        let mut src = source();
+        src.push(t(A, Some("cy-GB"), 60.0));
+        let step = run::PlannedStep {
+            index: 0,
+            kind: StepKind::Audio,
+            settings: serde_json::json!({"languages":{"original_and":["wel"]}}),
+            verdict: None,
+            note: None,
+        };
+        let steps = [step];
+        assert!(missing_language(&src, &source(), &steps, Some("eng")).is_some());
+        let mut out = source();
+        out.push(t(A, Some("cym"), 60.0));
+        assert_eq!(missing_language(&src, &out, &steps, Some("eng")), None);
+        assert_eq!(missing_language(&out, &src, &steps, Some("eng")), None);
+        assert_eq!(one_language("CY"), one_language("wel"));
+        let mut count = 0;
+        for a in 'a'..='z' {
+            for b in 'a'..='z' {
+                if let Some(c) = languages::terminology(&format!("{a}{b}")) {
+                    assert!(languages::is_code(c));
+                    count += 1;
+                }
+            }
+        }
+        assert_eq!(count, 184);
     }
 
     #[test]

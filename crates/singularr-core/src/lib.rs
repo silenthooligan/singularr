@@ -31,6 +31,7 @@ pub mod naming;
 pub mod policy;
 pub mod profile;
 pub mod release;
+pub mod units;
 
 pub use edition::{Edition, EditionList, EditionRead};
 pub use policy::{

@@ -195,9 +195,13 @@ pub fn wanted_ask(items: &[crate::acquire::service::WantedItem]) -> Value {
         .collect::<Vec<_>>()})
 }
 
-/// What a removal asks: the download and the blocklist.
-pub fn remove_ask(hash: &str, blocklist: bool) -> Value {
-    json!({"download": hash.to_ascii_uppercase(), "blocklist": blocklist})
+/// Leave old keyed requests intact when the caller did not supply a precondition.
+pub fn remove_ask(hash: &str, blocklist: bool, instance: Option<&str>) -> Value {
+    let mut ask = json!({"download": hash.to_ascii_uppercase(), "blocklist": blocklist});
+    if let Some(instance) = instance {
+        ask["instance"] = instance.into();
+    }
+    ask
 }
 
 /// A grab of a release a search found. Its key comes from the caller.
@@ -565,7 +569,7 @@ pub fn remove(
         kind: KIND.to_string(),
         action: REMOVE.to_string(),
         key: String::new(),
-        ask: Some(remove_ask(download.hash, blocklist)),
+        ask: Some(remove_ask(download.hash, blocklist, None)),
         open_key: Some(format!("remove:{manager}:{}", download.hash)),
         request: json!({
             "download": {"hash": download.hash, "name": download.name},
@@ -669,12 +673,19 @@ pub fn label(act: &Act) -> String {
 pub const ACQUIRE_ACTIONS: [&str; 4] = [SEARCH, GRAB, IMPORT, REMOVE];
 
 /// The area of an act of the outbox: a manager's search, grab, import or removal is acquire's,
-/// and so are a download client's grab and a Plex server's `scan` (an import's). Every other act
+/// and so are a download client's grab, placement and a Plex server's scan. A viewer request belongs to the library. Every other act
 /// is processing's (a send, the worker's actions, a run's hand-back).
 pub fn area_of_act(kind: &str, action: &str) -> crate::core::model::Area {
     use crate::core::model::Area;
-    if (kind == KIND && ACQUIRE_ACTIONS.contains(&action))
+    if kind == crate::requests::connected::KIND {
+        Area::Library
+    } else if (kind == KIND && ACQUIRE_ACTIONS.contains(&action))
         || (kind == super::grabs::KIND && action == super::grabs::GRAB)
+        || (kind == crate::engines::access::PLACEMENT
+            && matches!(
+                action,
+                crate::engines::access::PLACE | crate::engines::access::REPLACE_IMPORT
+            ))
         || (kind == crate::engines::plex::KIND && action == crate::engines::plex::SCAN)
     {
         Area::Acquire

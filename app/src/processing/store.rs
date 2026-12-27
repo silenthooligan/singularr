@@ -17,10 +17,11 @@ const SELECT: &str = "SELECT r.id, r.integration, r.job_id, r.flow, r.trigger_te
         r.created_at, r.updated_at, r.finished_at, r.queue_path, r.source_path, r.source_size,
         r.output_path, r.output_size, r.result_path, r.result_size, r.manager_file_id,
         r.replaced, r.detail, r.events, r.title_id, r.season_number, r.episode_number,
-        r.first_seen_at, r.last_seen_at, r.controller, r.flow_key, r.flow_name, r.flow_version, r.class,
+        r.first_seen_at, r.last_seen_at, r.controller, r.trial, r.flow_key, r.flow_name, r.flow_version, r.class,
         r.run_folder, r.root, r.library, r.requested_by, r.handed_at, r.seen_in_tdarr_at,
         r.failed_step, r.failure, r.act_id, r.cancel_asked_at, r.folder_removed_at,
-        r.record_removed_at, r.record_first
+        r.record_removed_at, r.record_first,
+        r.plan #> '{frame,recording}' IS NOT NULL AS recording
      FROM processing_runs r";
 
 fn open_states() -> Vec<String> {
@@ -149,6 +150,9 @@ fn like(word: &str) -> String {
 
 fn filters(qb: &mut QueryBuilder<Postgres>, f: &RunFilter, moment: &Moment) {
     qb.push(" WHERE true");
+    if f.hide_recordings {
+        qb.push(" AND r.plan #> '{frame,recording}' IS NULL");
+    }
     match &f.state {
         None => {}
         Some(StateFilter::Open) => {
@@ -253,6 +257,90 @@ pub async fn list(
         .push_bind(offset);
     let rows = list.build_query_as::<Run>().fetch_all(pool).await?;
     Ok((rows, total))
+}
+
+/// Keep the worker's projections of the queue private too. A worker can
+/// report a path before a pass has linked it to a run or after it closes.
+#[derive(Default)]
+pub struct RecordingFiles {
+    paths: std::collections::HashSet<String>,
+    // Tdarr can give the working copy in its cache. Its basename is
+    // sufficient to hide a possible match, never to authorize a change.
+    recent: std::collections::HashMap<String, Vec<String>>,
+}
+impl RecordingFiles {
+    pub fn private(&self, service: &str, path: Option<&str>) -> bool {
+        let recent = self.recent.get(service);
+        match path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) if std::path::Path::new(p).is_absolute() => {
+                self.paths.contains(p)
+                    || recent.is_some_and(|paths| {
+                        paths
+                            .iter()
+                            .any(|q| super::model::file_name(q) == super::model::file_name(p))
+                    })
+            }
+            _ => recent.is_some(),
+        }
+    }
+
+    /// A cache path and container can both change. Unless the worker's
+    /// records distinguish these jobs, the key cannot see a busy worker.
+    pub fn private_worker(
+        &self,
+        service: &str,
+        worker: &crate::engines::ProcessorWorker,
+        files: &[super::model::LiveFile],
+    ) -> bool {
+        if self.private(service, worker.file.as_deref()) {
+            return true;
+        }
+        self.recent.get(service).is_some_and(|paths| {
+            paths.iter().any(|q| {
+                let known = files
+                    .iter()
+                    .find(|f| f.service == service && f.path == *q)
+                    .and_then(|f| f.file.as_ref())
+                    .and_then(|f| f.footprint.as_deref());
+                !matches!((known,worker.footprint.as_deref()),(Some(a),Some(b)) if a!=b)
+            })
+        })
+    }
+    pub fn recent(&self, service: &str) -> &[String] {
+        self.recent
+            .get(service)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+pub async fn recording_files(
+    pool: &PgPool,
+    paths: Vec<&str>,
+    snapshot: Option<DateTime<Utc>>,
+) -> Result<RecordingFiles, sqlx::Error> {
+    let mut files = RecordingFiles::default();
+    // Include every run that could be in the oldest supplied snapshot.
+    // Allow a minute for a final delayed worker report and clock skew.
+    for (service,path,recent) in sqlx::query_as::<_,(String,String,bool)>(
+        "SELECT integration,queue_path,recent FROM (
+           SELECT integration,queue_path,state=ANY($1) OR finished_at IS NULL OR
+              finished_at >= LEAST(now(),$3::timestamptz) - interval '1 minute' AS recent
+           FROM processing_runs WHERE queue_path IS NOT NULL AND plan #> '{frame,recording}' IS NOT NULL
+         ) recordings WHERE recent OR queue_path=ANY($2)",
+    )
+    .bind(open_states())
+    .bind(paths.into_iter().map(str::trim).collect::<Vec<_>>())
+    .bind(snapshot)
+    .fetch_all(pool)
+    .await?
+    {
+        if recent{
+            files.recent.entry(service).or_default().push(path.clone());
+        }
+        files.paths.insert(path);
+    }
+    Ok(files)
 }
 
 /// Every open run, oldest first.
@@ -654,8 +742,8 @@ pub async fn insert_log(conn: &mut PgConnection, entries: &[NewLog]) -> Result<u
         written += sqlx::query(
             "INSERT INTO processing_rule_log
                  (rule_id, rule_version, event_id, title_id, copy_id, path, service, flow,
-                  outcome, detail, evidence, run_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                  outcome, detail, evidence, run_id, import_identity)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT DO NOTHING",
         )
         .bind(e.rule_id)
@@ -670,6 +758,7 @@ pub async fn insert_log(conn: &mut PgConnection, entries: &[NewLog]) -> Result<u
         .bind(&e.detail)
         .bind(&e.evidence)
         .bind(&e.run_id)
+        .bind(&e.import_identity)
         .execute(&mut *conn)
         .await?
         .rows_affected();
@@ -677,22 +766,102 @@ pub async fn insert_log(conn: &mut PgConnection, entries: &[NewLog]) -> Result<u
     Ok(written)
 }
 
+/// Recheck both a saved edit and its actual worker documents under the flow lock.
+pub async fn same_worker_apply(
+    conn: &mut PgConnection,
+    key: &str,
+    version: i32,
+    worker: &str,
+    apply: i64,
+) -> Result<bool, sqlx::Error> {
+    lock_flow(conn, key).await?;
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM processing_flows WHERE key=$1 AND current_version=$2 AND removed_at IS NULL)
+         AND EXISTS (SELECT FROM processing_flow_applies WHERE key=$1 AND id=$3 AND integration=$4 AND state='applied')
+         AND NOT EXISTS (SELECT FROM processing_flow_applies WHERE key=$1 AND (id>$3 OR state='pending'))"
+    ).bind(key).bind(version).bind(apply).bind(worker).fetch_one(conn).await
+}
+
+/// The original import receipt. A retry cannot choose its own title, path or copy.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct HeldImport {
+    pub id: i64,
+    pub import_identity: serde_json::Value,
+    pub event_id: i64,
+    pub title_id: i64,
+    pub copy_id: i64,
+    pub path: String,
+}
+
+/// Only the newest decision for this rule and copy can be retried. The caller
+/// supplies the ids of a page of log entries or of a single entry to recheck.
+pub async fn held_imports(
+    conn: &mut PgConnection,
+    rule: &RuleRow,
+    entries: &[i64],
+) -> Result<Vec<HeldImport>, sqlx::Error> {
+    if entries.is_empty()
+        || !rule.enabled
+        || rule.run_on != super::rules::ON_IMPORT
+        || !super::triggers::names_a_flow(rule)
+    {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as::<_, HeldImport>(
+        "SELECT l.id, l.event_id, l.title_id, l.copy_id, l.path, l.import_identity
+         FROM processing_rule_log l
+         JOIN copies c ON c.id=l.copy_id AND c.title_id=l.title_id
+         JOIN titles t ON t.id=c.title_id
+         WHERE l.id = ANY($1) AND l.rule_id = $2 AND l.rule_version = $3
+           AND l.import_identity = jsonb_build_array(c.engine,c.engine_title_id,c.engine_file_id,t.kind,t.tmdb_id)
+           AND l.service = $4 AND l.flow = $5
+           AND l.event_id IS NOT NULL AND l.title_id IS NOT NULL AND l.copy_id IS NOT NULL
+           AND l.path <> '' AND l.run_id IS NULL AND l.act_id IS NULL
+           AND (l.outcome = 'held' OR (l.outcome = 'skipped' AND l.detail = $6))
+           AND NOT EXISTS (SELECT FROM processing_rule_log newer
+                  WHERE newer.rule_id=l.rule_id AND newer.copy_id=l.copy_id
+                    AND newer.event_id IS NOT NULL AND newer.id > l.id)
+           AND NOT EXISTS (SELECT FROM processing_rule_log claimed
+                  WHERE claimed.path=l.path AND claimed.outcome IN ('sending', 'sent', 'queued'))",
+    )
+    .bind(entries)
+    .bind(rule.id)
+    .bind(rule.version)
+    .bind(&rule.service)
+    .bind(&rule.flow)
+    .bind(super::rules::OPEN_RUN)
+    .fetch_all(conn)
+    .await
+}
+
 /// A rule's log, the newest first, at most `limit` entries. A claim needs a look while its act is
 /// unknown: its send got no clear answer. No read found the run it opened. A claim whose act the
 /// owner marked not sent is failed: its file can be sent again.
 pub async fn rule_log(pool: &PgPool, rule: i64, limit: i64) -> Result<Vec<LogRow>, sqlx::Error> {
+    rule_log_before(pool, rule, limit, None).await
+}
+
+/// Keep the existing time and id order even when more imports arrive.
+pub async fn rule_log_before(
+    pool: &PgPool,
+    rule: i64,
+    limit: i64,
+    before: Option<i64>,
+) -> Result<Vec<LogRow>, sqlx::Error> {
     sqlx::query_as::<_, LogRow>(
         "SELECT l.id, l.rule_id, l.rule_version, l.at, l.event_id, l.title_id, l.copy_id, l.path,
                 l.service, l.flow, l.outcome, l.detail, l.evidence, l.run_id, l.act_id,
                 COALESCE(l.outcome = 'sending' AND a.state = 'unknown', false) AS attention,
                 COALESCE(a.state = 'failed' AND a.error_class = $3, false) AS marked_not_sent
          FROM processing_rule_log l LEFT JOIN acts a ON a.id = l.act_id
-         WHERE l.rule_id = $1
+         WHERE l.rule_id = $1 AND ($4::bigint IS NULL OR (l.at,l.id) <
+             (SELECT at,id FROM processing_rule_log WHERE rule_id=$1 AND id=$4))
          ORDER BY l.at DESC, l.id DESC LIMIT $2",
     )
     .bind(rule)
     .bind(limit)
     .bind(crate::core::outbox::BY_HAND)
+    .bind(before)
     .fetch_all(pool)
     .await
 }
@@ -848,6 +1017,17 @@ pub async fn claim_send(
     .await
 }
 
+/// A competing claim can block the insert. Keep the evidence observed after
+/// winning it, before an act or run is attached to this transaction's row.
+pub async fn claim_evidence(
+    conn: &mut PgConnection,
+    claim: i64,
+    evidence: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE processing_rule_log SET evidence=$2 WHERE id=$1 AND act_id IS NULL AND run_id IS NULL")
+        .bind(claim).bind(evidence).execute(conn).await.map(|_| ())
+}
+
 /// Another open act already owns the send. Drop only this transaction's tentative claim.
 pub async fn release_unqueued_claim(
     conn: &mut PgConnection,
@@ -892,7 +1072,7 @@ pub async fn claim_run(
     .await
 }
 
-/// A rule's claim of a run that was not stored (the source changed, another run holds it):
+/// A rule's claim when another run holds the file or the check-only graph changed:
 /// dropped, so the entry the caller writes says why.
 pub async fn release_run_claim(conn: &mut PgConnection, claim: i64) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -1408,6 +1588,58 @@ pub async fn last_apply(pool: &PgPool, key: &str) -> Result<Option<FlowApply>, s
     .await
 }
 
+/// A removal pass can be resumed after the owner has saved the key again.
+pub async fn still_removed(conn: &mut PgConnection, key: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM processing_flows WHERE key=$1 AND removed_at IS NOT NULL)",
+    )
+    .bind(key)
+    .fetch_one(conn)
+    .await
+}
+
+/// The last successful write on this worker. Another worker can have a
+/// newer apply without changing the documents in use here.
+pub async fn worker_apply(
+    pool: &PgPool,
+    key: &str,
+    service: &str,
+) -> Result<Option<FlowApply>, sqlx::Error> {
+    sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
+        "{APPLY} WHERE key = $1 AND integration = $2 AND state = 'applied' ORDER BY applied_at DESC, id DESC LIMIT 1"
+    )))
+    .bind(key).bind(service).fetch_optional(pool).await
+}
+
+/// A pre-variant literal key can own the same documents as a parent's variant.
+/// Protect the literal while active, even if a new parent would see it only
+/// during cleanup. In the other direction a retired literal must never clean
+/// a variant the active parent has written. Include pending and partial writes.
+pub async fn overlapping_flow(
+    conn: &mut PgConnection,
+    key: &str,
+    service: &str,
+) -> Result<bool, sqlx::Error> {
+    use singularr_core::flow::compile::{flow_id, flow_variant};
+    let id = flow_id(key);
+    let parent = key
+        .rsplit_once('-')
+        .map(|(k, _)| k)
+        .filter(|k| matches!(flow_variant(k, &id), Some(Some(_))));
+    let others = sqlx::query_scalar::<_,String>(
+        "SELECT f.key FROM processing_flows f
+         WHERE f.removed_at IS NULL AND (starts_with(f.key, $1 || '-') OR f.key = $2)
+           AND EXISTS (SELECT FROM processing_flow_applies a
+                   WHERE a.key=f.key AND a.integration=$3
+                     AND (f.key <> $2 OR $2 IS NULL OR a.flow->>'_id'=$4
+                          OR a.more_flows @> jsonb_build_array(jsonb_build_object('_id',$4::text))))"
+    ).bind(key).bind(parent).bind(service).bind(&id).fetch_all(conn).await?;
+    Ok(others.iter().any(|other| {
+        parent == Some(other.as_str())
+            || matches!(flow_variant(key, &flow_id(other)), Some(Some(_)))
+    }))
+}
+
 /// The apply of a flow whose acts are on their way, when there is one.
 pub async fn open_apply(pool: &PgPool, key: &str) -> Result<Option<FlowApply>, sqlx::Error> {
     sqlx::query_as::<_, FlowApply>(sqlx::AssertSqlSafe(format!(
@@ -1633,6 +1865,7 @@ pub struct NewControllerRun<'a> {
     pub flow_name: &'a str,
     pub flow_version: i32,
     pub class: &'a str,
+    pub trial: bool,
     pub plan: &'a serde_json::Value,
     pub chosen: &'a serde_json::Value,
     pub source_path: &'a str,
@@ -1661,9 +1894,9 @@ pub async fn insert_controller_run(
                                       source_size, raw, title_id, season_number,
                                       episode_number, controller, flow_key, flow_version,
                                       class, plan, chosen, run_folder, root, library,
-                                      requested_by, flow_name, variant)
+                                      requested_by, flow_name, variant, trial)
          VALUES ($1, $2, $3, $4, $6, 'queued', now(), now(), $5, $7, $8, '{}', $9, $10, $11,
-                 true, $12, $13, $6, $14, $15, $16, $17, $18, $19, $20, $21)
+                 true, $12, $13, $6, $14, $15, $16, $17, $18, $19, $20, $21, $22)
          ON CONFLICT DO NOTHING
          RETURNING id",
     )
@@ -1688,6 +1921,7 @@ pub async fn insert_controller_run(
     .bind(r.requested_by)
     .bind(r.flow_name)
     .bind(r.variant)
+    .bind(r.trial)
     .fetch_optional(conn)
     .await?;
     Ok(stored.is_some())
@@ -1720,7 +1954,7 @@ pub async fn controller_open(pool: &PgPool) -> Result<Vec<Run>, sqlx::Error> {
 
 // Cleanup and its scheduler share this predicate. Older runs may record the recovery
 // output only in a JSON document. Retention expiry never releases that output.
-const CLEANABLE: &str = "r.controller AND NOT (r.state = ANY($1))
+const CLEANABLE: &str = "r.controller AND NOT r.trial AND NOT (r.state = ANY($1))
     AND r.failure IS DISTINCT FROM 'place'
     AND NOT (r.state = 'imported' AND COALESCE(r.plan #>> '{output,to}', 'manager') = 'manager'
              AND jsonb_typeof(r.handback #> '{import,file}') IS DISTINCT FROM 'object'
@@ -1731,7 +1965,7 @@ const CLEANABLE: &str = "r.controller AND NOT (r.state = ANY($1))
          OR r.result #>> '{output,path}' IS NOT NULL
          OR r.handback #>> '{output,path}' IS NOT NULL
          OR r.handback #>> '{import,act}' IS NOT NULL
-         OR COALESCE(r.failure IN ('identity', 'import', 'confirm', 'after'), false)))";
+         OR COALESCE(r.failure IN ('identity', 'import', 'verify', 'confirm', 'after'), false)))";
 
 /// Re-read eligibility under a lock held until removal and its journal update finish.
 pub async fn lock_cleanup(conn: &mut PgConnection, id: &str) -> Result<Option<Run>, sqlx::Error> {
@@ -1841,7 +2075,8 @@ pub async fn kept_outputs(pool: &PgPool) -> Result<(i64, i64), sqlx::Error> {
         "SELECT count(*), COALESCE(sum(COALESCE(r.output_size,
                     (r.result #>> '{output,size}')::bigint, 0)), 0)::bigint
            FROM processing_runs r
-          WHERE r.controller AND r.state IN ('failed', 'refused', 'cancelled')
+          WHERE r.controller AND (r.state IN ('failed', 'refused', 'cancelled')
+                                 OR (r.trial AND r.state = 'checked'))
             AND r.folder_removed_at IS NULL
             AND (r.output_path IS NOT NULL OR r.result #>> '{output,path}' IS NOT NULL
                  OR r.handback #>> '{output,path}' IS NOT NULL)",
@@ -2001,6 +2236,29 @@ pub async fn refuse_run(
     }))
 }
 
+/// Reopen just the verification of a retained output. Keep the evidence and worker record.
+pub async fn retry_trial(
+    conn: &mut PgConnection,
+    id: &str,
+    actor: &str,
+) -> Result<Option<Run>, sqlx::Error> {
+    sqlx::query_as::<_, Run>(sqlx::AssertSqlSafe(format!(
+        "WITH moved AS (
+             UPDATE processing_runs
+             SET state = 'verifying', updated_at = now(), finished_at = NULL, requested_by = $2,
+                 failed_step = NULL, failure = NULL, detail = NULL
+             WHERE id = $1 AND trial AND state = 'failed' AND failure = 'verify'
+               AND cancel_asked_at IS NULL AND act_id IS NULL
+             RETURNING *
+         ) {}",
+        SELECT.replace("FROM processing_runs r", "FROM moved r")
+    )))
+    .bind(id)
+    .bind(actor)
+    .fetch_optional(conn)
+    .await
+}
+
 /// A run whose hand-back failed, handing back again for a retry: open once more, its failure
 /// cleared; its folder, its steps and Tdarr's record kept, no new encode. A unique violation is
 /// another open run of its file, started since.
@@ -2151,8 +2409,8 @@ pub async fn set_source_tracks(
 /// node's own record, if any. The step fails when one of them failed, and is done once they pass:
 /// again after a retry of the hand-back, and also when the node was given nothing of the step and
 /// left it waiting or skipped. A step its node failed stays failed.
-pub async fn set_step_handback(
-    pool: &PgPool,
+pub async fn set_step_handback<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
     run: &str,
     index: i32,
     failed: bool,
@@ -2386,4 +2644,13 @@ pub async fn steps_of(pool: &PgPool, run: &str) -> Result<Vec<StepRow>, sqlx::Er
     .bind(run)
     .fetch_all(pool)
     .await
+}
+
+/// Last time the processing history actually listed an imported output.
+/// A queue or a worker heartbeat alone never contributes to this observation.
+pub(crate) async fn last_outputs(
+    pool: &PgPool,
+) -> Result<Vec<(String, DateTime<Utc>)>, sqlx::Error> {
+    sqlx::query_as("SELECT integration,max(last_seen_at) FROM processing_runs WHERE state='imported' AND nullif(result_path,'') IS NOT NULL GROUP BY integration")
+        .fetch_all(pool).await
 }

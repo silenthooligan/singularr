@@ -448,6 +448,7 @@ async fn discover(State(state): State<FaceState>, headers: HeaderMap) -> Respons
                     ratings: &i.rating_sources,
                     year: i.year,
                     poster_path: i.poster_path.as_deref(),
+                    poster_hash: i.poster_hash.as_deref(),
                     state: marks.get(&(i.kind.clone(), i.tmdb_id)).map(String::as_str),
                 })
                 .collect();
@@ -502,7 +503,11 @@ async fn search(
         .iter()
         .map(|r| (r.kind.as_str().to_string(), r.tmdb_id))
         .collect();
-    let mut readings = cached_ratings(&state, &keys).await;
+    let (mut readings, artwork) = tokio::join!(
+        cached_ratings(&state, &keys),
+        requests_store::face_artwork(&state.pool, &ids)
+    );
+    let artwork = artwork.unwrap_or_default();
     for (key, r) in keys.iter().zip(&found) {
         RatingSource::prefer_tmdb(
             readings.entry(key.clone()).or_default(),
@@ -521,6 +526,7 @@ async fn search(
                 ratings: readings.get(key).map(Vec::as_slice).unwrap_or_default(),
                 year: r.year,
                 poster_path: r.poster_path.as_deref(),
+                poster_hash: artwork.poster(kind, r.tmdb_id, r.poster_path.as_deref()),
                 state: marks.get(key).map(String::as_str),
             }
         })
@@ -537,6 +543,17 @@ async fn title_page(
     kind: TitleKind,
     tmdb_id: i64,
     message: Option<&str>,
+) -> Response {
+    title_page_with_selection(state, headers, kind, tmdb_id, message, None).await
+}
+
+async fn title_page_with_selection(
+    state: &FaceState,
+    headers: &HeaderMap,
+    kind: TitleKind,
+    tmdb_id: i64,
+    message: Option<&str>,
+    selection: Option<&[i32]>,
 ) -> Response {
     let (me, _) = signed_in!(state, headers);
     let rules = rules(state).await;
@@ -576,7 +593,12 @@ async fn title_page(
             .filter_map(|card| card.key()),
     );
     let ids: Vec<_> = keys.iter().map(|(_, id)| *id).collect();
-    let (marks, mut cached) = tokio::join!(states(state, &ids), cached_ratings(state, &keys));
+    let (marks, mut cached, art) = tokio::join!(
+        states(state, &ids),
+        cached_ratings(state, &keys),
+        requests_store::face_artwork(&state.pool, &ids)
+    );
+    t.details.artwork = art.unwrap_or_default();
     let title_state = marks.get(&key).cloned();
     for card in t
         .details
@@ -618,8 +640,24 @@ async fn title_page(
             name: s.name.as_deref(),
             episodes: s.episodes,
             state: season_states.get(&s.number).map(String::as_str),
+            selected: selection.map(|numbers| numbers.contains(&s.number)),
         })
         .collect();
+    // A link from the workspace only proposes a season. Use the same
+    // availability rules as the form and leave confirmation to the viewer.
+    let message = message.or_else(|| {
+        selection.map(|_| {
+            if seasons.iter().any(|s| {
+                s.selected == Some(true)
+                    && s.number > 0
+                    && matches!(s.state, None | Some("partial"))
+            }) {
+                "Review the selected season before sending your request."
+            } else {
+                "That season cannot be requested. Nothing was sent."
+            }
+        })
+    });
     html_response(
         StatusCode::OK,
         html::title(
@@ -646,8 +684,27 @@ async fn show_page(
     State(state): State<FaceState>,
     headers: HeaderMap,
     Path(tmdb): Path<i64>,
+    Query(query): Query<Vec<(String, String)>>,
 ) -> Response {
-    title_page(&state, &headers, TitleKind::Show, tmdb, None).await
+    // Only a single season parameter can propose a whole HD season.
+    // An ambiguous link must also suppress the single-season default.
+    let season = match query.as_slice() {
+        [] => return title_page(&state, &headers, TitleKind::Show, tmdb, None).await,
+        [(key, value)] if key == "season" => value
+            .parse::<i32>()
+            .ok()
+            .filter(|n| *n > 0 && n.to_string() == *value),
+        _ => None,
+    };
+    title_page_with_selection(
+        &state,
+        &headers,
+        TitleKind::Show,
+        tmdb,
+        None,
+        Some(season.as_slice()),
+    )
+    .await
 }
 
 async fn season_metadata(
@@ -876,25 +933,44 @@ async fn request_title(
                 Ok(rows) => rows.into_iter().collect(),
                 Err(e) => return failed(e, "the season availability could not be read"),
             };
-        seasons = pairs
-            .iter()
-            .filter(|(k, _)| k == "seasons")
-            .filter_map(|(_, v)| v.trim().parse::<i32>().ok())
-            .filter(|n| {
+        let mut changed = false;
+        for (_, value) in pairs.iter().filter(|(key, _)| key == "seasons") {
+            let number = value.trim().parse::<i32>().ok().filter(|n| {
                 listed.contains(n)
                     && (episode_number.is_some()
                         || matches!(taken.get(n).map(String::as_str), None | Some("partial")))
-            })
-            .collect();
+            });
+            if let Some(n) = number {
+                seasons.push(n);
+            } else {
+                changed = true;
+            }
+        }
         seasons.sort_unstable();
         seasons.dedup();
+        // Season availability can change after the viewer opens the
+        // form. Never turn a selection into a smaller request silently.
+        if changed && episode_number.is_none() {
+            return title_page_with_selection(
+                state,
+                headers,
+                kind,
+                tmdb_id,
+                Some(
+                    "Some seasons could not be requested. Review your selection. Nothing was sent.",
+                ),
+                Some(&seasons),
+            )
+            .await;
+        }
         if seasons.is_empty() {
-            return title_page(
+            return title_page_with_selection(
                 state,
                 headers,
                 kind,
                 tmdb_id,
                 Some("Choose a season that is not available or requested."),
+                Some(&seasons),
             )
             .await;
         }
@@ -946,25 +1022,6 @@ async fn request_title(
         )
         .await;
     }
-    let mine = match requests_store::face_my_requests(&state.pool, token).await {
-        Ok(rows) => rows,
-        Err(e) => return failed(e, "the person's requests could not be read"),
-    };
-    let hour_ago = Utc::now() - chrono::Duration::hours(1);
-    let recent = mine
-        .iter()
-        .filter(|r| r.source == "intent" && r.asked_at > hour_ago)
-        .count();
-    if !reconfirm && recent >= REQUESTS_PER_HOUR {
-        return title_page(
-            state,
-            headers,
-            kind,
-            tmdb_id,
-            Some("Too many requests in the last hour. Try again later."),
-        )
-        .await;
-    }
     let write = requests_store::IntentWrite {
         episode_tmdb_id: provider_ids.map(|(id, _)| id),
         episode_tvdb_id: provider_ids.and_then(|(_, id)| id),
@@ -975,16 +1032,33 @@ async fn request_title(
         title: Some(&t.title),
         year: t.year,
     };
-    if let Err(e) = requests_store::insert_intent(&state.pool, token, &write).await {
-        tracing::warn!(error = %e, person = me.plex_account_id, "an intent was refused");
-        return title_page(
-            state,
-            headers,
-            kind,
-            tmdb_id,
-            Some("Couldn't record the request. Try again later."),
-        )
-        .await;
+    use requests_store::Submitted;
+    match requests_store::submit_intent(&state.pool, token, &write, REQUESTS_PER_HOUR as i64).await
+    {
+        Ok(Submitted::Recorded) => {}
+        Ok(Submitted::Unchanged) if reconfirm => {}
+        Ok(Submitted::Unchanged) => return see_other("/requests", &[]),
+        Ok(Submitted::HourlyLimit) => {
+            return title_page(
+                state,
+                headers,
+                kind,
+                tmdb_id,
+                Some("Too many requests in the last hour. Try again later."),
+            )
+            .await;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, person = me.plex_account_id, "an intent was refused");
+            return title_page(
+                state,
+                headers,
+                kind,
+                tmdb_id,
+                Some("Couldn't record the request. Try again later."),
+            )
+            .await;
+        }
     }
     let destination = match (seasons.as_slice(), episode_number) {
         ([season], Some(episode)) => {
@@ -1055,15 +1129,20 @@ async fn my_requests(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let (me, token) = signed_in!(state, headers);
+    let page = q
+        .get("page")
+        .and_then(|n| n.parse::<u32>().ok())
+        .unwrap_or(1)
+        .max(1);
     let (rules, items) = tokio::join!(
         rules(&state),
-        requests_store::face_my_requests(&state.pool, &token)
+        requests_store::face_history(&state.pool, &token, page)
     );
-    let items = match items {
+    let (items, more) = match items {
         Ok(items) => items,
         Err(e) => return failed(e, "the person's requests could not be read"),
     };
-    let asked = q.contains_key("asked").then(|| {
+    let asked = (page == 1 && q.contains_key("asked")).then(|| {
         let episode = || {
             Some((
                 q.get("show")?.parse::<i64>().ok()?,
@@ -1086,16 +1165,18 @@ async fn my_requests(
                 .unwrap_or_else(|| "Your episode requests appear below.".to_string());
         }
         html::requested(&items)
-            .map(|words| format!("{words}. Test run: nothing is sent."))
-            .unwrap_or_else(|| "Recorded. Test run: nothing is sent.".to_string())
+            .map(|words| format!("{words}. Check the status below."))
+            .unwrap_or_else(|| "Check your requests below.".to_string())
     });
     let message = asked.as_deref();
     html_response(
         StatusCode::OK,
-        html::my_requests(
+        html::history_page(
             &shell(&me, rules.as_ref(), Here::MyRequests),
             &items,
             message,
+            page,
+            more,
         ),
     )
 }
@@ -1123,6 +1204,10 @@ pub fn brand_file(name: &str) -> Option<(&'static [u8], &'static str)> {
         ),
         "publisher-marks.svg" => (
             include_bytes!("../../../web/brand/publisher-marks.svg").as_slice(),
+            "image/svg+xml",
+        ),
+        "requests-light.svg" => (
+            include_bytes!("../../../web/brand/requests-light.svg").as_slice(),
             "image/svg+xml",
         ),
         "requests-dark.svg" => (
@@ -2384,6 +2469,7 @@ connection: close
         let app = app();
         for (path, kind) in [
             ("/brand/requests-dark.svg", "image/svg+xml"),
+            ("/brand/requests-light.svg", "image/svg+xml"),
             ("/brand/publisher-marks.svg", "image/svg+xml"),
             ("/brand/favicon.ico", "image/x-icon"),
             ("/brand/favicon.svg", "image/svg+xml"),

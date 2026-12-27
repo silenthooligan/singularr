@@ -282,6 +282,46 @@ fn films(fx: &Fx, items: Vec<Value>) {
     );
 }
 
+/// An operator has manually restored the original on the disposable volume.
+/// Verify through the Plex adapter with a deliberately wrong item beside it.
+pub(super) async fn restored_movie(fx: &Fx, original: &std::path::Path) {
+    use singularr::core::config::{MediaServerConfig, MediaServerKind};
+    use singularr::engines::plex::{PlacedFile, Shown, connect};
+    let plex = connect(
+        &MediaServerConfig {
+            id: "plex".into(),
+            kind: MediaServerKind::Plex,
+            url: Some(PLEX.into()),
+            secret: Some("fixture".into()),
+            web_url: None,
+        },
+        super::outbound(fx.recorded.clone()),
+    )
+    .unwrap();
+    let size = original.metadata().unwrap().len() as i64;
+    let name = original.file_name().unwrap().to_str().unwrap();
+    let path = original.to_str().unwrap();
+    films(
+        fx,
+        vec![
+            movie("501", 1111, None, path, size),
+            movie("502", 4242, None, path, size),
+        ],
+    );
+    let shown = plex
+        .movie_shown("1", 4242, PlacedFile { name, size })
+        .await
+        .unwrap();
+    assert_eq!(
+        shown,
+        Shown::Held {
+            item: "502".to_owned(),
+            part: "601".to_owned(),
+            edition: None
+        }
+    );
+}
+
 /// What Plex was sent: method and address of every call to it.
 fn sent_to_plex(fx: &Fx) -> Vec<String> {
     fx.recorded
@@ -359,6 +399,9 @@ async fn a_placed_movie_read_back_from_plex_closes_imported_and_fulfills_its_req
     );
     assert_eq!(kinds_after(fx.pool(), "request_fulfilled").await, 1);
     assert_eq!(request_state(&fx).await, "available");
+    let delivery = attempt(&fx).await;
+    assert!(delivery["availableAt"].is_string());
+    assert_eq!(delivery["kind"], "movie");
     // Again: a second pass, Retry, Check again and Scan again write nothing more.
     import::pass(&deps).await.unwrap();
     let app = routes::router(fx.st.clone());
@@ -400,6 +443,15 @@ async fn a_placed_movie_read_back_from_plex_closes_imported_and_fulfills_its_req
     fx.db.drop_db().await;
 }
 
+#[test]
+fn area_of_act_keeps_placement_with_acquire() {
+    use singularr::acquire::acts::area_of_act;
+
+    assert_eq!(area_of_act("placement", "place"), Area::Acquire);
+    assert_eq!(area_of_act("worker", "place"), Area::Processing);
+    assert_eq!(area_of_act("placement", "send"), Area::Processing);
+}
+
 /// A placed episode read back: the episode of the show with the TMDB guid lists the file.
 #[tokio::test]
 async fn a_placed_episode_read_back_from_plex_closes_imported_and_fulfills_its_episode_once() {
@@ -407,6 +459,16 @@ async fn a_placed_episode_read_back_from_plex_closes_imported_and_fulfills_its_e
         return;
     };
     placed_episode(&fx, "SRVE1").await;
+    let app = routes::router(fx.st.clone());
+    let (status, _, page) = call(&app, "GET", "/api/v1/libraries", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let native = page["libraries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["ownerDefined"] == true)
+        .unwrap();
+    assert!(native.get("wholeSectionScan").is_none());
     let (_, path, bytes) = placed_file(&fx).await;
     sections(&fx);
     let episode = json!({"ratingKey": "702", "type": "episode", "grandparentRatingKey": "700",
@@ -424,7 +486,7 @@ async fn a_placed_episode_read_back_from_plex_closes_imported_and_fulfills_its_e
     );
     fx.recorded.answer(
         Method::Get,
-        &format!("{PLEX}/library/sections/2/all?includeGuids=1&type=4"),
+        &format!("{PLEX}/library/metadata/700/allLeaves?includeGuids=1"),
         200,
         &container(vec![episode.clone()]),
     );
@@ -437,11 +499,41 @@ async fn a_placed_episode_read_back_from_plex_closes_imported_and_fulfills_its_e
     started_ago(&fx, 20).await;
     import::pass(&deps).await.unwrap();
     assert_eq!(states(&fx).await, ["imported:skipped,in_server,skipped"]);
+    let delivery = attempt(&fx).await;
+    assert!(delivery["availableAt"].is_string());
+    assert_eq!(delivery["kind"], "show");
+    assert_eq!(delivery["episodes"], json!([2]));
+    let app = routes::router(fx.st.clone());
+    sqlx::query("UPDATE native_requests SET seasons=ARRAY[2]")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let (_, _, page) = call(&app, "GET", "/api/v1/activity/deliveries", OWNER, None).await;
+    let conflict = &page["items"][0];
+    assert_eq!(conflict["conflict"], true);
+    assert!(conflict["intent"].is_null());
+    assert!(conflict["importId"].is_null());
+    assert!(conflict["availableAt"].is_null());
+    sqlx::query("UPDATE native_requests SET seasons=ARRAY[1]")
+        .execute(fx.pool())
+        .await
+        .unwrap();
     assert_eq!(
         count(&fx, "SELECT count(*) FROM native_fulfillments WHERE reference = 'intent:7' AND scope = 's1e2'").await,
         1
     );
-    assert_eq!(request_state(&fx).await, "available");
+    // The receipt proves placement. A legacy intent without its provider id,
+    // or one pinned to a different episode, must still wait for review.
+    assert_eq!(request_state(&fx).await, "importing");
+    for (provider, state) in [(9003_i64, "importing"), (9002, "available")] {
+        sqlx::query("UPDATE request_intents SET episode_tmdb_id=$1 WHERE id=$2")
+            .bind(provider)
+            .bind(INTENT)
+            .execute(fx.pool())
+            .await
+            .unwrap();
+        assert_eq!(request_state(&fx).await, state);
+    }
     import::pass(&deps).await.unwrap();
     assert_eq!(kinds_after(fx.pool(), "request_fulfilled").await, 1);
     fx.db.drop_db().await;
@@ -1140,7 +1232,7 @@ fn series(fx: &Fx, episodes: &[Value]) {
     );
     fx.recorded.answer(
         Method::Get,
-        &format!("{PLEX}/library/sections/2/all?includeGuids=1&type=4"),
+        &format!("{PLEX}/library/metadata/700/allLeaves?includeGuids=1"),
         200,
         &container(episodes.to_vec()),
     );
@@ -1186,13 +1278,173 @@ async fn a_season_pack_reads_each_listing_once_per_read_back() {
         ["imported:in_server,in_server,in_server"]
     );
     let sent = sent_to_plex(&fx);
-    for listing in ["type=2", "type=4"] {
+    assert!(!sent.iter().any(|c| c.contains("type=4")), "{sent:?}");
+    for listing in ["type=2", "/metadata/700/allLeaves"] {
         assert_eq!(
             sent.iter().filter(|c| c.contains(listing)).count(),
             1,
             "{listing}: {sent:?}"
         );
     }
+    fx.db.drop_db().await;
+}
+
+/// The section can change between listing the episodes and opening one.
+#[tokio::test]
+async fn a_moved_episode_waits_for_consistent_plex_records() {
+    let Some((fx, _top, _worker, deps)) = with_plex("server_moved_episode").await else {
+        return;
+    };
+    placed_pack(&fx, "SRVX8", &[1, 2, 3]).await;
+    sections(&fx);
+    let mut listed: Vec<Value> = placed_files(&fx)
+        .await
+        .iter()
+        .map(|(n, _, path, bytes)| episode(&format!("70{n}"), *n, path, *bytes))
+        .collect();
+    series(&fx, &listed);
+    for item in &mut listed {
+        item["grandparentRatingKey"] = json!("880");
+        let key = item["ratingKey"].as_str().unwrap();
+        fx.recorded.answer_once(
+            Method::Get,
+            &format!("{PLEX}/library/metadata/{key}?"),
+            200,
+            &container(vec![item.clone()]),
+            &[],
+        );
+    }
+    started_ago(&fx, 20).await;
+    import::pass(&deps).await.unwrap();
+    assert_eq!(states(&fx).await, ["placed:placed,placed,placed"]);
+    assert_eq!(
+        count(&fx, "SELECT count(*) FROM native_imports WHERE state = 'placed' AND wait_class = 'plex_unavailable'").await,
+        1
+    );
+    fx.db.drop_db().await;
+}
+
+/// Whichever file is missing from the show, the section must replace the
+/// listing for the entire pack before any episode is confirmed.
+#[tokio::test]
+async fn mixed_pack_uses_one_listing_in_both_file_orders() {
+    for (name, moved, missing) in [("pack_late", 0, 1), ("pack_early", 1, 0)] {
+        let Some((fx, _top, _worker, deps)) = with_plex(name).await else {
+            return;
+        };
+        placed_pack(&fx, "SRVX7", &[1, 2, 3]).await;
+        sections(&fx);
+        let mut section: Vec<_> = placed_files(&fx)
+            .await
+            .iter()
+            .map(|(n, _, path, bytes)| episode(&format!("70{n}"), *n, path, *bytes))
+            .collect();
+        let mut show = section.clone();
+        let absent = show.remove(missing);
+        series(&fx, &show);
+        let key = absent["ratingKey"].as_str().unwrap();
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}/library/metadata/{key}?"),
+            200,
+            &container(vec![absent.clone()]),
+        );
+        let old_key = section[moved]["ratingKey"].as_str().unwrap().to_string();
+        section[moved]["grandparentRatingKey"] = json!("880");
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}/library/sections/2/all?includeGuids=1&type=4"),
+            200,
+            &container(section),
+        );
+        started_ago(&fx, 20).await;
+        import::pass(&deps).await.unwrap();
+        assert_eq!(
+            count(&fx, "SELECT count(*) FROM native_imports WHERE state = 'placed' AND wait_class = 'plex_other_title'").await,
+            1, "{name}"
+        );
+        assert_eq!(
+            count(
+                &fx,
+                "SELECT count(*) FROM native_import_files WHERE state = 'in_server'"
+            )
+            .await,
+            2
+        );
+        let sent = sent_to_plex(&fx);
+        assert!(
+            !sent
+                .iter()
+                .any(|c| c.contains(&format!("/metadata/{old_key}?"))),
+            "{sent:?}"
+        );
+        for listing in ["/metadata/700/allLeaves", "type=4"] {
+            assert_eq!(
+                sent.iter().filter(|c| c.contains(listing)).count(),
+                1,
+                "{sent:?}"
+            );
+        }
+        fx.db.drop_db().await;
+    }
+}
+
+/// A show listing alone cannot distinguish a missing file from a file
+/// indexed under a different title. Look outside the show only once.
+#[tokio::test]
+async fn a_missing_part_still_finds_a_file_under_another_show() {
+    let Some((fx, _top, _worker, deps)) = with_plex("server_other_show").await else {
+        return;
+    };
+    placed_pack(&fx, "SRVX9", &[1, 2, 3]).await;
+    sections(&fx);
+    series(&fx, &[]);
+    let files = placed_files(&fx).await;
+    let (n, _, path, bytes) = &files[0];
+    let mut other = episode("890", *n, path, *bytes);
+    other["grandparentRatingKey"] = json!("880");
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/library/sections/2/all?includeGuids=1&type=4"),
+        200,
+        &container(vec![other]),
+    );
+    started_ago(&fx, 20).await;
+    import::pass(&deps).await.unwrap();
+    let sent = sent_to_plex(&fx);
+    for listing in ["/metadata/700/allLeaves", "type=4"] {
+        assert_eq!(
+            sent.iter().filter(|c| c.contains(listing)).count(),
+            1,
+            "{sent:?}"
+        );
+    }
+    assert_eq!(
+        count(&fx, "SELECT count(*) FROM native_imports WHERE state = 'placed' AND wait_class = 'plex_other_title'").await,
+        1
+    );
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn the_placement_grant_agrees_with_its_act() {
+    let Some((fx, _top, _worker, _deps)) = with_plex("server_grant").await else {
+        return;
+    };
+    let grantable = singularr::api::gates::grantable(&fx.st);
+    let areas: Vec<_> = grantable
+        .iter()
+        .filter(|a| {
+            a.integrations
+                .iter()
+                .any(|i| i.id == "placement" && i.actions.iter().any(|act| act.id == "place"))
+        })
+        .map(|a| a.area)
+        .collect();
+    assert_eq!(
+        areas,
+        vec![singularr::acquire::acts::area_of_act("placement", "place")]
+    );
     fx.db.drop_db().await;
 }
 
@@ -1276,6 +1528,13 @@ async fn scans_of_the_series(fx: &Fx) {
         "",
     );
     series(fx, &[]);
+    // Plex has not filed these parts under another title either.
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/library/sections/2/all?includeGuids=1&type=4"),
+        200,
+        &container(Vec::new()),
+    );
 }
 
 /// Each scan still pending sent, as the outbox's job would; the acts after.
@@ -1426,6 +1685,89 @@ async fn a_folder_held_at_the_first_round_is_scanned_at_the_later_rounds_under_i
     fx.db.drop_db().await;
 }
 
+/// Keep the requested cut from grab to fulfillment, with a different
+/// edition already in the library and a later revision of its settings.
+#[tokio::test]
+async fn the_grabbed_edition_reaches_plex_before_the_request_is_fulfilled() {
+    let Some((fx, _top, _worker, deps)) = with_plex("server_requested_cut").await else {
+        return;
+    };
+    switch_on(&fx).await;
+    library(&fx, "films", "movie", "Films", "1").await;
+    let held = fx
+        .movies
+        .join("Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv");
+    video(&held);
+    let release = "Fixture.Film.1999.Extended.1080p.WEB-DL.DDP5.1.H.264-GRP";
+    video(&fx.downloads.join(release).join(format!("{release}.mkv")));
+    let mut g = film("films", "SRVE3");
+    g.edition = Some("Extended");
+    g.release = release;
+    grab(&fx, &g, "confirmed", true).await;
+    request(&fx, g.hash, "films", "movie", 4242, None).await;
+    download(&fx, g.hash, &fx.content(release), 1.0).await;
+    sqlx::query("UPDATE defined_libraries SET revision = revision + 1 WHERE id = 'films'")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    settle(&fx.deps).await;
+    let (row, files) = super::native_import::only(fx.pool()).await;
+    assert_eq!(row.library_revision, 1);
+    assert_eq!(row.intent_id, Some(INTENT));
+    assert_eq!(row.edition.as_deref(), Some("Extended"));
+    let file = files.iter().find(|f| f.kind == "video").unwrap();
+    assert_eq!(file.decided().unwrap().outcome, "edition_not_held");
+    let destination = file.destination.as_deref().unwrap();
+    assert!(destination.contains("{edition-Extended}"), "{destination}");
+    deliver(&fx).await;
+    settle(&fx.deps).await;
+    assert_eq!(states(&fx).await, ["placed:placed"]);
+    assert!(held.exists());
+    let (_, path, bytes) = placed_file(&fx).await;
+    assert_eq!(path, destination);
+    // A sync sees the original movie in this exact Plex section.
+    // The existing copy must not fulfill the request for a different cut.
+    sqlx::raw_sql(
+        "INSERT INTO engine_state (engine, kind) VALUES ('plex', 'plex') ON CONFLICT DO NOTHING;
+         INSERT INTO libraries (id, name, kind, integration, section_key, machine_id)
+         VALUES ('plex-1', 'Films', 'movie', 'plex', '1', 'm1');
+         INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, year)
+         SELECT 'movie:4242', 'movie', 4242, 'Fixture Film', 'fixture film', 1999
+         WHERE NOT EXISTS (SELECT FROM titles WHERE kind = 'movie' AND tmdb_id = 4242);
+         INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             episode_numbers, relative_path, release_name, name_source, size_bytes, parsed, held)
+         SELECT id, 'plex-1', 'plex', id, 902, '{}', 'Fixture Film (1999) [WEBDL-720p]-OLD.mkv',
+                'Fixture.Film.1999.720p.WEB-DL-OLD', 'scene', 4294967296, '{}', '{}'
+         FROM titles WHERE kind = 'movie' AND tmdb_id = 4242;",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    assert_eq!(count(&fx, "SELECT count(*) FROM copies c JOIN defined_plex_sections p ON p.library = c.library_id AND p.source = c.engine WHERE p.id = 'films'").await, 1);
+    assert_eq!(request_state(&fx).await, "importing");
+    sections(&fx);
+    films(&fx, vec![movie("501", 4242, None, &path, bytes)]);
+    started_ago(&fx, 20).await;
+    import::pass(&deps).await.unwrap();
+    assert_eq!(states(&fx).await, ["placed:placed"]);
+    assert_eq!(request_state(&fx).await, "importing");
+    assert_eq!(
+        count(&fx, "SELECT count(*) FROM native_fulfillments").await,
+        0
+    );
+
+    films(
+        &fx,
+        vec![movie("501", 4242, Some("Extended"), &path, bytes)],
+    );
+    started_ago(&fx, 30).await;
+    import::pass(&deps).await.unwrap();
+    assert_eq!(states(&fx).await, ["imported:in_server"]);
+    assert_eq!(request_state(&fx).await, "available");
+    assert_eq!(kinds_after(fx.pool(), "request_fulfilled").await, 1);
+    fx.db.drop_db().await;
+}
+
 /// Review 1, note 8: the edition compared with Plex's is the cut's label as the file name carries
 /// it: a `:` in the label is a `-` in the name.
 #[tokio::test]
@@ -1522,6 +1864,16 @@ async fn a_destination_without_a_plex_folder_has_the_whole_section_scanned() {
         return;
     };
     placed_movie_at(&fx, "SRVW1", PlexFolder::Unnamed).await;
+    let app = routes::router(fx.st.clone());
+    let (status, _, page) = call(&app, "GET", "/api/v1/libraries", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page["libraries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| { l["ownerDefined"] == true && l["wholeSectionScan"] == true })
+    );
     scan_on(&fx).await;
     sections(&fx);
     films(&fx, Vec::new());
@@ -1744,5 +2096,266 @@ async fn a_plex_folder_outside_the_section_s_folders_is_refused_at_save() {
         update(count(&fx, &revision_sql).await, outside("Elsewhere"), false).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "another folder: {problem}");
     assert!(problem.to_string().contains("unavailable"), "{problem}");
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn replacement_waits_for_the_new_file_before_fulfilling_the_request() {
+    use super::native_place::{allow_replacement, upgrade_act, upgrade_request};
+    let Some((fx, _top, _worker, deps)) = with_plex("server_upgrade").await else {
+        return;
+    };
+    allow_replacement(&fx, true).await;
+    library(&fx, "films", "movie", "Films", "1").await;
+    let old = fx
+        .movies
+        .join("Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv");
+    video(&old);
+    let mut bytes = std::fs::read(&old).unwrap();
+    bytes.extend_from_slice(&[0; 512]);
+    std::fs::write(&old, &bytes).unwrap();
+    video(&fx.downloads.join(FILM).join(format!("{FILM}.mkv")));
+    grab(&fx, &film("films", "SERVUP1"), "confirmed", true).await;
+    request(&fx, "SERVUP1", "films", "movie", 4242, None).await;
+    download(&fx, "SERVUP1", &fx.content(FILM), 1.0).await;
+    settle(&fx.deps).await;
+    let review = upgrade_request(&fx, Value::Null, StatusCode::OK).await;
+    upgrade_request(&fx, review, StatusCode::OK).await;
+    let id = upgrade_act(&fx).await;
+    deps.outbox.send(id).await.unwrap();
+    deps.outbox.confirm(id, 1, 1).await.unwrap();
+    settle(&fx.deps).await;
+    assert_eq!(states(&fx).await, ["placed:placed"]);
+    assert_eq!(request_state(&fx).await, "importing");
+    let (_, path, size) = placed_file(&fx).await;
+    sections(&fx);
+    films(
+        &fx,
+        vec![movie(
+            "501",
+            4242,
+            None,
+            old.to_str().unwrap(),
+            bytes.len() as i64,
+        )],
+    );
+    started_ago(&fx, 20).await;
+    import::pass(&deps).await.unwrap();
+    assert_eq!(states(&fx).await, ["placed:placed"]);
+    assert_eq!(request_state(&fx).await, "importing");
+    films(&fx, vec![movie("502", 4242, None, &path, size)]);
+    started_ago(&fx, 120).await;
+    import::pass(&deps).await.unwrap();
+    assert_eq!(states(&fx).await, ["imported:in_server"]);
+    assert_eq!(request_state(&fx).await, "available");
+    fx.db.drop_db().await;
+}
+
+async fn attempt(fx: &Fx) -> Value {
+    let app = routes::router(fx.st.clone());
+    let path = "/api/v1/activity/deliveries?intent=7";
+    let (status, _, data) = call(&app, "GET", path, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{data}");
+    assert_eq!(data["total"], 1);
+    let row = data["items"][0].clone();
+    assert_eq!(row["intent"], INTENT);
+    assert!(row["requestedAt"].is_string());
+    assert!(row["decidedAt"].is_string());
+    assert!(row["placedAt"].is_string());
+    assert!(row["events"].as_array().is_some_and(|v| !v.is_empty()));
+    let by_id = format!("/api/v1/activity/deliveries?import={}", row["importId"]);
+    let (_, _, same) = call(&app, "GET", &by_id, OWNER, None).await;
+    assert_eq!(same["items"][0], row);
+    let scoped = format!("{path}&library={}", row["libraryId"].as_str().unwrap());
+    let (_, _, selected) = call(&app, "GET", &scoped, OWNER, None).await;
+    assert_eq!(selected["total"], 1);
+    assert_eq!(selected["items"][0], row);
+    let (_, _, other) = call(
+        &app,
+        "GET",
+        &format!("{path}&library=other-library"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(other["total"], 0);
+    assert_eq!(other["items"], json!([]));
+    row
+}
+
+#[tokio::test]
+async fn delivery_keeps_the_attempt_when_a_job_disappears_or_is_reused() {
+    let Some((fx, _top, _worker, _deps)) = with_plex("delivery_attempt").await else {
+        return;
+    };
+    placed_movie(&fx, "SAME").await;
+    let app = routes::router(fx.st.clone());
+    let path = "/api/v1/activity/deliveries";
+    let (key, _) = granted(&fx.st, "other", vec![Grant::whole(Area::All)]).await;
+    let (status, _, data) = call(&app, "GET", path, &[("authorization", &key)], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{data}");
+    assert!(!data.to_string().contains("SAME"));
+    let (_, _, other) = call(
+        &app,
+        "GET",
+        "/api/v1/activity/deliveries?intent=8",
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(other["total"], 0);
+    let before = attempt(&fx).await;
+    assert_eq!(before["downloadId"], "SAME");
+    assert!(before["availableAt"].is_null());
+    assert_eq!(before["conflict"], false);
+    let events = before["events"].clone();
+    for change in [
+        "UPDATE native_requests SET library_id='other'",
+        "UPDATE native_requests SET library_id='films', approved_edition='Extended'",
+    ] {
+        sqlx::query(change).execute(fx.pool()).await.unwrap();
+        let (_, _, page) = call(&app, "GET", path, OWNER, None).await;
+        assert_eq!(page["items"][0]["conflict"], true);
+        assert!(page["items"][0]["intent"].is_null());
+        assert!(page["items"][0]["importId"].is_null());
+        let (_, _, jobs) = call(&app, "GET", "/api/v1/activity/queue", OWNER, None).await;
+        assert!(jobs["queue"][0]["import"].is_null());
+    }
+    sqlx::query("UPDATE native_requests SET approved_edition=NULL")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let (_, _, jobs) = call(&app, "GET", "/api/v1/activity/queue", OWNER, None).await;
+    assert_eq!(jobs["queue"][0]["deliveryAct"], before["act"]);
+    sqlx::query("UPDATE downloads SET added_at=now(), status='failed', stuck=true")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let after = attempt(&fx).await;
+    assert_eq!(after["conflict"], true);
+    assert!(after["clientState"].is_null());
+    assert_eq!(after["importId"], before["importId"]);
+    let (_, _, jobs) = call(&app, "GET", "/api/v1/activity/queue", OWNER, None).await;
+    assert!(jobs["queue"][0]["deliveryAct"].is_null());
+    assert!(jobs["queue"][0]["import"].is_null());
+    sqlx::query("UPDATE downloads SET client='second-client', added_at=NULL")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let absent = attempt(&fx).await;
+    assert!(absent["reportedAt"].is_null());
+    assert_eq!(absent["events"], events);
+    assert_eq!(absent["placedAt"], before["placedAt"]);
+    assert_eq!(absent["conflict"], false);
+    sqlx::query("UPDATE native_imports SET library_id='other'")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let (_, _, conflict) = call(&app, "GET", path, OWNER, None).await;
+    let bad = &conflict["items"][0];
+    assert_eq!(bad["conflict"], true);
+    assert!(bad["importId"].is_null());
+    assert!(bad["placedAt"].is_null());
+    assert_eq!(bad["events"], json!([]));
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_manual_resolution_does_not_prove_acceptance_or_remove_a_duplicate_claim() {
+    let Some((fx, _top, _worker, _deps)) = with_plex("delivery_duplicate").await else {
+        return;
+    };
+    placed_movie(&fx, "JOB").await;
+    let other = grab(&fx, &film("elsewhere", "MANUAL"), "confirmed", false).await;
+    sqlx::query("UPDATE acts SET error_class='done_by_hand', settled_at=now() WHERE id=$1")
+        .bind(other)
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let app = routes::router(fx.st.clone());
+    let path = format!("/api/v1/activity/deliveries?act={other}");
+    let (_, _, reply) = call(&app, "GET", &path, OWNER, None).await;
+    let row = &reply["items"][0];
+    assert_eq!(row["command"], "manual");
+    assert!(row["acceptedAt"].is_null());
+    assert!(row["settledAt"].is_string());
+    assert!(row["listedAt"].is_null());
+
+    // A second claim with the wrong library cannot disappear during approval checks.
+    sqlx::query("UPDATE native_grabs SET download_id='JOB', intent_id=7 WHERE act_id=$1")
+        .bind(other)
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    for state in ["confirmed", "failed", "cancelled"] {
+        sqlx::query("UPDATE acts SET state=$2 WHERE id=$1")
+            .bind(other)
+            .bind(state)
+            .execute(fx.pool())
+            .await
+            .unwrap();
+        let (_, _, history) = call(&app, "GET", "/api/v1/activity/deliveries", OWNER, None).await;
+        assert_eq!(history["total"], 2);
+        for row in history["items"].as_array().unwrap() {
+            assert_eq!(row["conflict"], true);
+        }
+        let (_, _, jobs) = call(&app, "GET", "/api/v1/activity/queue", OWNER, None).await;
+        assert_eq!(jobs["queue"].as_array().unwrap().len(), 1);
+        assert!(jobs["queue"][0]["deliveryAct"].is_null());
+        assert!(jobs["queue"][0]["import"].is_null());
+    }
+    // Both claims are durable even after the client drops the job.
+    sqlx::query("UPDATE downloads SET absent_since=now()")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let (_, _, history) = call(&app, "GET", "/api/v1/activity/deliveries", OWNER, None).await;
+    assert_eq!(history["total"], 2);
+    for row in history["items"].as_array().unwrap() {
+        assert_eq!(row["conflict"], true);
+        assert!(row["reportedAt"].is_null());
+    }
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn delivery_cannot_retry_over_a_later_cancellation() {
+    let Some((fx, _top, _worker, _deps)) = with_plex("delivery_revision").await else {
+        return;
+    };
+    placed_movie(&fx, "REVISION").await;
+    let app = routes::router(fx.st.clone());
+    let id = count(&fx, "SELECT max(id) FROM native_imports").await;
+    sqlx::query("UPDATE native_imports SET state='found'")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let path = format!("/api/v1/imports/{id}");
+    let (_, _, before) = call(&app, "GET", &path, OWNER, None).await;
+    let revision = before["revision"].as_i64().unwrap();
+    let (status, _, after) = call(
+        &app,
+        "POST",
+        &format!("{path}/cancel?revision={revision}"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after["state"], "cancelled");
+    for action in ["retry", "cancel"] {
+        let (status, _, _) = call(
+            &app,
+            "POST",
+            &format!("{path}/{action}?revision={revision}"),
+            OWNER,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    let (_, _, latest) = call(&app, "GET", &path, OWNER, None).await;
+    assert_eq!(latest["state"], "cancelled");
+    assert_eq!(latest["revision"], after["revision"]);
     fx.db.drop_db().await;
 }

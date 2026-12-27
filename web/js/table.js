@@ -5,9 +5,11 @@
    config:
      id         a short name; prefixes the address keys when a page holds several tables ('' for one)
      rows       array of objects
+     transitionId(row)  when ids can be reused, the identity for state changes and patches. Defaults to rowId.
      columns    [{ key, label, type, value(row), render(row), sortValue(row), sort: false, align: 'end'|'center',
                    cls: 'hide-lg', width: '120px', optional: true (hidden until chosen), always: true (cannot hide), tip,
-                   live: true (the cell is redrawn alone by patch(row), for values that change while the page is open),
+                   live: true (patch redraws live cells and status columns),
+                   stateValue(row)  the status to compare across draws, excluding progress. Defaults to value(row).
                    m: 'main' | 'side' | 'sub' | 'hide' }]   on a phone a row is stacked: 'main' (the first column unless one says so) is the main line, 'side' sits at its
                    right, 'sub' goes on a line below, the rest is left out. Without m, a column keyed stage, state, status or
                    event is 'side' and a progress column is 'sub'
@@ -51,7 +53,8 @@
                 was. A place past the end is the last item. A new search, view, filter or sort drops it
      remote     { page(state, signal), ids(state, signal), loaded(result) } for server-side
                 rows, totals, view and facet counts, available rating sources and selection by ID. A block is
-                page(state) with state.page and state.size set to the block's
+                page(state) with state.page and state.size set to the block's. After the initial read,
+                state.facets is false so the route can skip counts until the list restarts
      onSize     () -> page size changed, including while already on page one
      onShow     (rows) -> void, called after each draw with the rows now on screen (a page loads what only those rows need)
    returns { el, update(rows), patch(row), state, visible(), selected(), mode(), setMode(m) } */
@@ -67,8 +70,29 @@
   };
   let active = null; // the table the keyboard works on
   /* Virtual scrolling: lists longer than this draw a window; the margin drawn beyond the screen each way, in px; the
-     columns whose change of value is a change of state (a patched row settles). */
-  const VIRTUAL_MIN = 120; const MARGIN = 600; const STATEFUL = ['stage', 'state', 'status', 'event'];
+     columns whose change of value is a change of state. */
+  const VIRTUAL_MIN = 120; const MARGIN = 600; const STATEFUL = ['stage', 'state', 'status', 'event', 'lastResult'];
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  // Keep the value shown on the last draw, even if a caller mutates its rows.
+  // A status can include secondary details like a live percentage.
+  const transitionId = tr => tr.dataset.transitionId ?? tr.dataset.id;
+  const stateWords = tr => Array.from(tr.cells)
+    .filter(td => STATEFUL.includes(td.dataset.k))
+    .map(td => td.dataset.stateValue ?? td.textContent);
+  const settle = (tr, before) => {
+    if (!before?.length || motion.matches || tr.hasAttribute('data-settle')) return;
+    const after = stateWords(tr);
+    if (before.length !== after.length || before.every((word, i) => word === after[i])) return;
+    const done = e => {
+      if (e.animationName !== 'mq-settle' || e.target.parentElement !== tr) return;
+      tr.removeAttribute('data-settle');
+      tr.removeEventListener('animationend', done);
+      tr.removeEventListener('animationcancel', done);
+    };
+    tr.addEventListener('animationend', done);
+    tr.addEventListener('animationcancel', done);
+    tr.dataset.settle = '';
+  };
   const clearBtn = html`<button type="button" class="mq-btn mq-btn--sm" data-clear>${icon('x', 'mq-icon--sm')}Clear filters</button>`;
 
   /* ---- facets, shared with the lists a page draws itself (the episodes of a show) */
@@ -137,10 +161,17 @@
     const views = cfg.views || [];
     const rowId = cfg.rowId || (r => r.id);
     const val = (c, r) => (c.value ? c.value(r) : r[c.key]);
+    const cellBody = (c, r) => {
+      const body = c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r));
+      return html`${Array.isArray(body) ? body.join(', ') : body}`;
+    };
+    const stateValue = (c, r) => STATEFUL.includes(c.key)
+      ? (c.stateValue ? c.stateValue(r) : val(c, r)) : null;
     const mainKey = (cols.find(c => c.m === 'main') || cols[0]).key;
     const phone = c => (c.key === mainKey ? 'm-main' : c.m === 'hide' ? '' : c.m ? 'm-' + c.m : ['stage', 'state', 'status', 'event'].includes(c.key) ? 'm-side' : c.type === 'progress' ? 'm-sub' : '');
-    const store = k => { try { return JSON.parse(localStorage.getItem(`mq:table:${cfg.id || location.pathname}:${k}`)); } catch { return null; } };
-    const keep = (k, v) => { try { localStorage.setItem(`mq:table:${cfg.id || location.pathname}:${k}`, JSON.stringify(v)); } catch { /* private mode */ } };
+    const preference = cfg.libraryView && cfg.libraryView !== '*' ? location.pathname + '?library=' + encodeURIComponent(cfg.libraryView) : cfg.id || location.pathname;
+    const store = k => { try { return JSON.parse(localStorage.getItem(`mq:table:${preference}:${k}`)); } catch { return null; } };
+    const keep = (k, v) => { try { localStorage.setItem(`mq:table:${preference}:${k}`, JSON.stringify(v)); } catch { /* private mode */ } };
     let rows = cfg.rows || [];
     let hidden = new Set(store('hidden') || cols.filter(c => c.optional).map(c => c.key));
     /* Row height: this table's own choice, else the person's preference (Settings, Appearance), else comfortable. */
@@ -150,13 +181,13 @@
     const selected = new Set();
     const remote = cfg.remote;
     const virtual = !!cfg.virtual && !cfg.pageTotal && !cfg.pinnedRow;
-    /* A remote virtual list is read in blocks: each block's state by its number ('loading', 'failed' or 'done'; a block
-       not asked for is absent), each read row's place by its ID, how many blocks are being read, and the epoch the
-       reads belong to (a new query or a list read again starts one, and a read of an earlier epoch is dropped). */
+    /* A remote virtual list tracks completed and failed blocks, the place of each row by ID, and the
+       controller for each outstanding read. A canceled read may finish after its replacement. */
     const blocks = virtual && !!remote;
     const BLOCK = cfg.blockSize || 100;
     const blockState = new Map(); const placeOf = new Map();
-    let reading = 0; let epoch = 0; let blockQuery = null;
+    const reading = new Map();
+    let blockQuery = null;
     /* The place kept in the address ({i, px}), to go back to once the list is drawn; and the timer that writes the
        place once the screen rests. The browser does not put the screen back itself (scrollRestoration): it would do
        so before the list is drawn. */
@@ -169,6 +200,25 @@
     let result, metadata, readError, indexing = false;
     const available = field => !field.ratingSource || !remote || !metadata || metadata.sources.includes(field.ratingSource);
     let cursor = -1;
+    // Only the history entry that opened the title knows the row. Catalog ids
+    // distinguish copies whose links share an external title id.
+    let returning = cfg.libraryView && remote ? history.state?.libraryRow : null;
+    function rememberRow(row) {
+      if (!cfg.libraryView || !remote || !row?.dataset.id) return;
+      history.replaceState({ ...history.state, libraryRow: row.dataset.id }, '');
+    }
+    function returnToRow() {
+      if (!returning || !el.isConnected) return;
+      const row = $('[data-id="' + CSS.escape(returning) + '"]', inGrid() ? $('[data-grid]', el) : table);
+      if (!row) return;
+      returning = null;
+      history.replaceState({ ...history.state, libraryRow: null }, '');
+      const target = inGrid() ? $('.mq-card', row) : row;
+      if (target && (document.activeElement === document.body || document.activeElement === el)) {
+        cursor = indexOf(target);
+        target.focus({ preventScroll: true });
+      }
+    }
     let shown = [];
     /* Virtual scrolling's state: the window drawn ({grid, item, span, a, b}), the posters' measured lines, the items
        made by this draw (an item of an earlier draw is never kept), each row's measured height by its id (for one
@@ -238,12 +288,14 @@
       const query = JSON.stringify(s);
       if (query === queryKey) return;
       const criteria = JSON.stringify([s.q, s.view, s.f]);
-      if (criteria !== criteriaKey) { cancelSelectionRequest(); selected.clear(); }
+      /* Select all returns IDs in query order. A sort invalidates that read but keeps manual picks. */
+      if (blocks || criteria !== criteriaKey) cancelSelectionRequest();
+      if (criteria !== criteriaKey) selected.clear();
       const debounce = lastSearch != null && s.q !== lastSearch;
       /* A list read in blocks starts again at its top: the first block is what a new query reads. A kept place is
          dropped with it. The first query's first read is the block of the kept place. */
       if (blocks && queryKey != null && el.getBoundingClientRect().top < 0) scrollTo({ top: 0 });
-      if (queryKey != null && keepPlace) { restoring = null; dropPlace(); }
+      if (queryKey != null && keepPlace) { restoring = null; returning = null; dropPlace(); }
       const firstBlock = blocks && restoring ? Math.floor(restoring.i / BLOCK) : 0;
       queryKey = query;
       criteriaKey = criteria;
@@ -291,8 +343,12 @@
     }
 
     /* ---- a remote list read in blocks */
-    /** Forgets every block: a new query, or the list read again. Reads still on their way are dropped when they come. */
-    function dropBlocks() { blockState.clear(); placeOf.clear(); reading = 0; epoch += 1; }
+    function dropBlocks() {
+      for (const request of reading.values()) request.abort();
+      reading.clear();
+      blockState.clear();
+      placeOf.clear();
+    }
     /** Puts a block's rows in their places. False when the answer does not fit the list read so far: its total is
         another, it has fewer or more rows than its place, or one of its rows is already in another place (the library
         changed between two blocks). `fresh` puts it whatever the rest holds. */
@@ -304,29 +360,34 @@
       blockState.set(k, 'done');
       return true;
     }
-    /** Reads block k of the current query. An answer that does not fit the list starts it again from that answer: its
-        total, and its rows in their place; the screen stays where it is and the other blocks are read again. */
+    function restartBlocks() {
+      /* A changed list needs fresh counts and new choices. Read the visible block as a first page,
+         using the same position restore as Back, even when the list shrank past this place. */
+      if (selectionRequest || selected.size) {
+        cancelSelectionRequest();
+        selected.clear();
+        MQ.toast('The library changed. Your selection was cleared.');
+      }
+      const was = win && seen(placeBox(win.grid));
+      restoring = was && { i: was[0], px: Math.max(0, -was[1]) };
+      queryKey = null;
+      draw();
+    }
     async function readBlock(k) {
-      const request = pageRequest; const at = epoch;
-      blockState.set(k, 'loading'); reading += 1;
+      const request = new AbortController();
+      reading.set(k, request);
       let next = null;
       try {
-        next = await remote.page({ ...blockQuery, page: k + 1, size: BLOCK }, request.signal);
+        next = await remote.page({ ...blockQuery, page: k + 1, size: BLOCK, facets: false }, request.signal);
         if (next?.ready === false) throw new Error('The index is being prepared');
       } catch {
         next = null;
       }
-      if (at !== epoch || request !== pageRequest || request.signal.aborted || !el.isConnected) return;
-      reading -= 1;
+      if (reading.get(k) !== request || !el.isConnected) return;
+      reading.delete(k);
       if (!next) blockState.set(k, 'failed');
       else if (!place(k, next)) {
-        dropBlocks();
-        rows = new Array(next.total);
-        /* A block past the new end is answered with the last block. */
-        place(Math.min(k, Math.max(0, Math.ceil(next.total / BLOCK) - 1)), next, true);
-        result = metadata = next;
-        remote.loaded?.(next);
-        draw();
+        restartBlocks();
         return;
       }
       offsets = null;
@@ -340,9 +401,17 @@
       const hi = Math.floor((Math.min(rows.length, win.to + BLOCK / 4) - 1) / BLOCK);
       const mid = (win.from + win.to) / 2 / BLOCK;
       const missing = [];
-      for (let k = lo; k <= hi; k += 1) if (!blockState.has(k)) missing.push(k);
+      for (let k = lo; k <= hi; k += 1) if (!blockState.has(k) && !reading.has(k)) missing.push(k);
+      for (const [k, request] of reading) {
+        if (k >= lo && k <= hi) continue;
+        /* Row measurements can move the edge back across a block boundary. Let a neighboring read
+           finish if the window still has room for every missing block. */
+        if (k >= lo - 1 && k <= hi + 1 && reading.size + missing.length <= 2) continue;
+        reading.delete(k);
+        request.abort();
+      }
       missing.sort((x, y) => Math.abs(x + 0.5 - mid) - Math.abs(y + 0.5 - mid));
-      for (const k of missing) { if (reading >= 2) break; readBlock(k); }
+      for (const k of missing) { if (reading.size >= 2) break; readBlock(k); }
     }
     /** Of the items whose block failed, the first one wholly on screen (below the top bar and the table's head) shows
         the retry; the others stay blank. */
@@ -366,7 +435,7 @@
       const state = failed ? 'failed' : 'loading';
       const size = h > 0 ? raw(` style="block-size:${h}px"`) : '';
       const body = failed
-        ? html`<span class="mq-vfail">${icon('alert', 'mq-icon--sm')}<span>Couldn't load ${cfg.nouns || (cfg.noun ? cfg.noun + 's' : 'rows')}</span><button type="button" class="mq-btn mq-btn--sm" data-retry-blocks>${icon('refresh', 'mq-icon--sm')}Retry</button></span>`
+        ? html`<span class="mq-vfail">${icon('alert', 'mq-icon--sm')}<span>Couldn't load ${cfg.nouns || (cfg.noun ? cfg.noun + 's' : 'rows')}</span><button type="button" class="mq-btn mq-btn--sm" data-retry-blocks="${Math.floor(i / BLOCK)}">${icon('refresh', 'mq-icon--sm')}Retry</button></span>`
         : html`<span class="mq-skeleton mq-vpend-bar"></span>`;
       const busy = failed ? 'false' : 'true';
       if (!win.grid) return String(html`<tr data-i="${i}" data-pending="${state}" aria-rowindex="${i + 2}" tabindex="-1" aria-busy="${busy}"${size}><td class="m-main m-wide" colspan="${win.span}">${body}</td></tr>`);
@@ -382,6 +451,12 @@
         /* A list read in blocks asks for one row beside the IDs (a size the route takes). */
         const ids = await remote.ids(blocks ? { ...st(), page: 1, size: 1 } : st(), request.signal);
         if (request.signal.aborted || !el.isConnected) return;
+        /* The ID read can be the first to see a changed list, even when its total stayed the same.
+           The server returns IDs in the same order as the blocks. */
+        if (blocks) {
+          if (ids.length !== rows.length) return restartBlocks();
+          for (const [id, i] of placeOf) if (ids[i] !== id) return restartBlocks();
+        }
         selected.clear();
         ids.forEach(id => selected.add(id));
       } catch {
@@ -465,16 +540,16 @@
       const scoreShown = visible.includes(scoreOrder);
       const cells = r => visible.map((c, ci) => {
             const al = c.align || (['num', 'size'].includes(c.type) ? 'end' : '');
-            const body = c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r));
+            const state = stateValue(c, r);
             const metric = c.key === mainKey && scoreOrder && scoreOrder.value(r) != null
               ? html`<span class="mq-row-rating${scoreShown ? ' mq-row-rating--in-column' : ''}">${scoreOrder.label} ${scoreOrder.render(r)}</span>` : '';
-            return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}">${Array.isArray(body) ? body.join(', ') : body}${metric}</td>`;
+            return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}"${state == null ? '' : html` data-state-value="${String(state)}"`}>${cellBody(c, r)}${metric}</td>`;
           });
       const tb = $('tbody', table);
       const rowHtml = (r, i) => {
         const rid = rowId(r);
         const href = cfg.rowHref?.(r);
-        return String(html`<tr data-i="${i}" data-id="${rid}"${raw(win && !win.grid ? ` aria-rowindex="${i + 2}"` : '')}${raw(remote ? ' tabindex="-1"' : '')}${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${cells(r)}</tr>`);
+        return String(html`<tr data-i="${i}" data-id="${rid}"${cfg.transitionId ? html` data-transition-id="${cfg.transitionId(r)}"` : ''}${raw(win && !win.grid ? ` aria-rowindex="${i + 2}"` : '')}${raw(remote ? ' tabindex="-1"' : '')}${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${cells(r)}</tr>`);
       };
       /* A list read in blocks draws a window whenever a block is still to read. */
       const long = virtual && (shown.length > VIRTUAL_MIN || (blocks && shown.length > BLOCK));
@@ -548,6 +623,7 @@
       if (back) restoring = null;
       if (win) paint(true, back && shown.length ? Math.min(back.i, shown.length - 1) : undefined); else measured = null;
       if (back) goTo(back);
+      if (returning && result) requestAnimationFrame(returnToRow);
       if (keepPlace) placeSoon();
       cursor = Math.min(cursor, shown.length - 1);
       if (focusAttr && !focus.isConnected) {
@@ -611,6 +687,7 @@
       const at = cursor >= from && cursor < to ? itemAt(cursor) : null;
       if (at && !at.style.outline) markItem(at);
       if (refocus >= 0) itemAt(refocus)?.focus({ preventScroll: true });
+      if (returning) requestAnimationFrame(returnToRow);
     }
     /** The space the items not drawn stand for, above and below. A table's spacer rows stay while its window is
         drawn again (fill keeps them), so the list never stands shorter than it is and the browser never moves the
@@ -797,6 +874,11 @@
       };
       addEventListener('scroll', onPlace, { passive: true });
       addEventListener('click', onPlace, true);
+      if (cfg.libraryView && remote) el.addEventListener('click', e => {
+        if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.target.closest('a.mq-card, a.mq-cell-name')) {
+          rememberRow(e.target.closest('[data-id]'));
+        }
+      }, true);
       addEventListener('pagehide', onPlace);
     }
     if (virtual) {
@@ -811,7 +893,12 @@
       addEventListener('resize', onScroll);
       /* The focus on an item near the window's edge (Tab, the keyboard) draws the items beyond it at once, before the
          next key can ask for one of them. */
-      el.addEventListener('focusin', e => { if (!win) return; const i = indexOf(e.target.closest?.(win.grid ? '[data-grid] > [data-vi]' : 'tbody tr[data-i]')); if (i >= 0) paint(false, i); });
+      el.addEventListener('focusin', e => {
+        /* Retry is already on screen. Redrawing around it on focus can move it between press and release. */
+        if (!win || e.target.closest('[data-retry-blocks]')) return;
+        const i = indexOf(e.target.closest?.(win.grid ? '[data-grid] > [data-vi]' : 'tbody tr[data-i]'));
+        if (i >= 0) paint(false, i);
+      });
     }
 
     /* ---- events */
@@ -832,7 +919,12 @@
       if (t.closest('button[data-density]')) { density = density === 'compact' ? 'comfortable' : 'compact'; keep('density', density); draw(); return; }
       if (t.closest('button[data-api]')) { apiMenu(t.closest('button[data-api]')); return; }
       if (remote && t.closest('[data-retry]')) { queryKey = null; draw(); return; }
-      if (t.closest('[data-retry-blocks]')) { for (const [k, v] of blockState) if (v === 'failed') blockState.delete(k); paint(true); return; }
+      const retry = t.closest('[data-retry-blocks]');
+      if (retry) {
+        const k = Number(retry.dataset.retryBlocks);
+        if (blockState.get(k) === 'failed') { blockState.delete(k); paint(true); }
+        return;
+      }
       if (t.closest('[data-matches]')) { selectMatches(); return; }
       if (t.closest('[data-none]')) { cancelSelectionRequest(); selected.clear(); draw(); return; }
       const bk = t.closest('button[data-bulk]'); if (bk) { const b = cfg.bulk[bk.dataset.bulk]; const picked = remote ? [...selected] : rows.filter(r => selected.has(rowId(r))); if (!b.keepSelection) selected.clear(); (remote ? b.onIds : b.onClick)(picked); draw(); return; }
@@ -873,7 +965,7 @@
     el.addEventListener('keydown', e => { if (e.key === 'Escape' && panelOpen && e.target.closest('.mq-filterpanel')) { e.stopPropagation(); panelOpen = false; draw(); $('[data-filters]', el)?.focus(); } });
     function open(tr) {
       const r = shown[tr.dataset.i]; if (!r) return;
-      if (tr.dataset.href) { if (placeTimer) savePlace(); location.href = tr.dataset.href; return; }
+      if (tr.dataset.href) { if (placeTimer) savePlace(); rememberRow(tr); location.href = tr.dataset.href; return; }
       if (cfg.onRow) { $$('tr[data-open]', table).forEach(x => x.removeAttribute('data-open')); tr.dataset.open = '1'; cfg.onRow(r, tr); }
     }
     function columnMenu(btn, focusKey) {
@@ -941,19 +1033,29 @@
       el, state: st, visible: () => shown, selected: () => rows.filter(r => selected.has(rowId(r))), mode: () => mode, setMode(m) { if (cfg.grid && modeIn(m)) { mode = m; keep('mode', m); set({ mode: m }); } },
       /** Apply this table's search and facets to rows before a page's own switches narrow them. */
       matching(candidates) { return filtered(st(), candidates); },
-      update(next) { rows = next; selected.clear(); draw(); },
-      /** Redraws the live cells of one row in place; the rest of the table is not touched. */
-      patch(r) {
-        const tr = [...table.tBodies[0].rows].find(x => x.dataset.id === String(rowId(r))); if (!tr) return;
-        let moved = false;
-        for (const c of cols) {
-          if (!c.live) continue; const td = [...tr.cells].find(x => x.dataset.k === c.key); if (!td) continue;
-          const was = td.textContent;
-          td.innerHTML = String(c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r)));
-          if (STATEFUL.includes(c.key) && td.textContent !== was) moved = true;
+      update(next) {
+        const before = new Map();
+        const current = () => Array.from(table.tBodies[0].rows).filter(tr => tr.dataset.id != null);
+        if (!motion.matches && cols.some(c => STATEFUL.includes(c.key))) {
+          for (const tr of current()) before.set(transitionId(tr), stateWords(tr));
         }
-        /* A row whose state changed settles: its ground lights and fades (none under reduced motion). */
-        if (moved) { tr.dataset.settle = ''; tr.addEventListener('animationend', () => tr.removeAttribute('data-settle'), { once: true }); }
+        rows = next; selected.clear(); draw();
+        if (before.size) for (const tr of current()) settle(tr, before.get(transitionId(tr)));
+      },
+      /** Redraw the live cells and status of one row in place. */
+      patch(r) {
+        const id = String((cfg.transitionId || rowId)(r));
+        const tr = [...table.tBodies[0].rows].find(x => transitionId(x) === id); if (!tr) return;
+        const before = stateWords(tr);
+        for (const c of cols) {
+          if (!c.live && !STATEFUL.includes(c.key)) continue;
+          const td = [...tr.cells].find(x => x.dataset.k === c.key); if (!td) continue;
+          const state = stateValue(c, r);
+          if (state != null) td.dataset.stateValue = String(state);
+          else delete td.dataset.stateValue;
+          td.innerHTML = String(cellBody(c, r));
+        }
+        settle(tr, before);
       },
       key(e) {
         if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); move(1); }

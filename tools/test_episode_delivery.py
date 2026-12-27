@@ -26,10 +26,11 @@ def page(path, viewer="VIEWER", form=None):
         return res.url.split(":3000", 1)[1], res.read().decode()
 
 
-def owner(path, method="GET", body=None, expected=200):
+def owner(path, method="GET", body=None, expected=200, *, creation_key=None):
     req = Request("http://workspace:3000/api/v1" + path, method=method,
                   headers={"Content-Type": "application/json", "X-Edge-Token": os.environ["OWNER_EDGE"],
-                           "X-Auth-Request-Email": "owner@example.com"},
+                           "X-Auth-Request-Email": "owner@example.com",
+                           **({"Idempotency-Key": creation_key} if creation_key else {})},
                   data=json.dumps(body).encode() if body is not None else None)
     try:
         with urlopen(req, timeout=30) as res:

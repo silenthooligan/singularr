@@ -4,11 +4,14 @@ Singularr is built to manage a media library from one application. The public ed
 
 ## Two ways to run a library
 
-**Singularr Native** starts with Plex and the built-in library tools. On development builds, the first Plex sync populates Movies and Shows from identifiable titles and retains the sections that hold them. Native search, grab, import and request fulfillment are tracked separately from request intake. Owners can grant Requests access to individual Plex accounts on the development build. Native subtitle acquisition, retention and cleanup are later milestones. [Music acquisition without Lidarr](https://github.com/silenthooligan/singularr/issues/68) has its own acceptance criteria.
-
-**Connected stack** brings supported managers, clients and processing workers into the same workspace. Each service owns its files and exposes its supported actions. The same API powers both paths. [Setup and management paths](https://github.com/silenthooligan/singularr/issues/66)
+**Singularr** manages a movie or show library using Plex, indexers and external download clients. Automatic placement needs its own worker and permissions. **Radarr or Sonarr** can keep managing selected libraries. Review each assignment in **Settings → Libraries** before changing the service that acts.
 
 ## Releases
+
+### 0.4.0 beta
+
+The desktop library editor shows which service owns the work. Owners can browse destinations and review supported Radarr changes. The quality editor compares saved and draft rules against releases and held files. Contributions are welcome, especially real-world compatibility reports with private details removed.
+
 
 **[0.2.0](https://github.com/silenthooligan/singularr/milestone/3) beta**
 
@@ -81,32 +84,20 @@ The milestone also includes the existing processing, metadata and platform work.
 Singularr takes over each job separately. Run Singularr beside an existing setup and retire one app at
 a time.
 
-| Job | Done today by | 0.2.1 (beta) | Planned |
-|---|---|---|---|
-| Library: titles, editions, copies | Radarr, Sonarr | read from the managers and the media server | Singularr's own catalog (stage 3) |
-| Quality profiles, lists and naming ([profiles.md](profiles.md)) | custom formats, profiles, naming screens | Singularr's rules score every release; the managers apply their own; the TRaSH Guides read in Rules, Guides | the guide's items imported into Singularr's rules; Singularr's rules only (stage 3) |
-| Search and grab | Radarr, Sonarr | through the managers, with Singularr's verdict beside theirs | through indexers and download clients directly (stage 2) |
-| Import, renaming and upgrades | Radarr, Sonarr, import scripts | the managers | Singularr places, names, verifies and upgrades files (stage 2) |
-| Requests | Seerr | The portal records movies, seasons and individual episodes. Owners can import a matching Sonarr episode and confirm availability in Plex | Fulfillment from Singularr (stage 3) |
-| Play statistics | Tautulli | recorded from each media server's sessions, with a Tautulli import | |
-| Notifications | Notifiarr, Apprise | built in since 0.1 | |
-| Processing | import scripts, Tdarr's own screens | flows built in Singularr and run on Tdarr: Apply, runs started by hand, the output handed back through the managers. Rules send through the processing bridge | rules start runs, import checks as rules, every manager and plain folders, basic steps for a stock Tdarr (0.3.0) |
-| Subtitles | Bazarr | | stage 4 |
-| Retention | Maintainerr | | stage 4 |
-| Download cleanup | Cleanuparr | reported | acted on (stage 4) |
-| Collections and gaps | Gaps | | stage 4 |
-| Sign-in and first-run setup | an authenticating proxy | | built in (before 1.0) |
+| Job | Available in 0.4.0 | Next checks |
+|---|---|---|
+| Catalog and playback | Plex libraries, movie editions, episode files, sessions and play history | More layouts and media server adapters |
+| Quality | Profile editor, format and list weights, release comparison, file score and upgrade decision | Verify more release names against owner expectations |
+| Search and download | Direct indexers, supported external clients and optional managers | More provider and client combinations |
+| Import | Destination mapping, placement checks and recovery for supported movie and episode imports | Large libraries, path mapping and duplicate editions |
+| Requests | Viewer portal and optional Seerr | More episode requests and failed delivery recovery |
+| Subtitles | Embedded tracks, separate files and simulated provider results | Language coverage and provider workflows |
+| Processing | Manage supported workflows on a separate Tdarr server and node | Validate more worker environments and outputs |
+| Manager access | Per-action grants, manager roots and limited Radarr folder changes | Expand supported edits with review and verification |
 
 ## Services
 
-| Kind | Current beta | Next |
-|---|---|---|
-| Media servers and players | The published image ships Plex for libraries, items, sessions, plays, images and viewer sign-in. | Additional media servers can use the same port in separate distributions. |
-| Download clients | qBittorrent, Transmission, Deluge, SABnzbd, NZBGet (read only) | write actions for download cleanup (stage 4) |
-| Indexers | through the managers | Prowlarr, Jackett, Torznab and Newznab (stage 2) |
-| Transcoders | Tdarr: Singularr's own flows and libraries, runs, workers and libraries. Smart steps need the processing toolkit on the node | basic steps for a stock Tdarr (0.3.0); others on the same layer |
-| Requests | Seerr | Singularr (stage 3) |
-| Metadata | TMDB, TVDB | |
+Plex supplies media and playback. TMDB and TVDB can supply metadata. Use an external client such as qBittorrent for downloads. Direct Torznab and Newznab sources can run without Prowlarr. Radarr, Sonarr and Seerr remain optional. Tdarr is required only for Tdarr processing features.
 
 ## Features to match
 

@@ -25,6 +25,12 @@ pub const TOO_LONG: &str = "Name too long";
 /// The room a destination keeps beyond the file.
 const SPARE: u64 = 1 << 30;
 
+/// Required when selecting a destination for a new title folder. A title
+/// with an existing folder already has its destination.
+pub(crate) fn new_title_bytes(size: u64) -> u64 {
+    size.saturating_add(SPARE)
+}
+
 /// The title as its record names it, for names.
 #[derive(Debug, Clone, Default)]
 pub struct Record {
@@ -190,6 +196,10 @@ fn reads_back(name: &str, file: &FileRow, facts: &Facts, ctx: &Context<'_>) -> R
 
 /// The destination of one file: its folders below a destination's root and its name, checked.
 pub async fn name_file(file: &FileRow, ctx: &Context<'_>) -> Naming {
+    target(file, ctx, None).await
+}
+
+pub(super) async fn target(file: &FileRow, ctx: &Context<'_>, original: Option<&str>) -> Naming {
     let show = ctx.row.show();
     let facts = facts_of(file, ctx);
     let (folder_kind, file_kind) = if show {
@@ -234,7 +244,7 @@ pub async fn name_file(file: &FileRow, ctx: &Context<'_>) -> Naming {
                 if page
                     .facts
                     .available_bytes
-                    .is_some_and(|n| n >= size.saturating_add(SPARE))
+                    .is_some_and(|n| n >= new_title_bytes(size))
                 {
                     chosen = Some(d);
                     break;
@@ -242,7 +252,7 @@ pub async fn name_file(file: &FileRow, ctx: &Context<'_>) -> Naming {
             }
             let Some(d) = chosen else {
                 return if visible {
-                    let need = i64::try_from(size.saturating_add(SPARE)).unwrap_or(i64::MAX);
+                    let need = i64::try_from(new_title_bytes(size)).unwrap_or(i64::MAX);
                     Naming::Wait(
                         "no_room",
                         format!("{NO_ROOM}, {} needed", crate::core::units::size(need)),
@@ -320,6 +330,7 @@ pub async fn name_file(file: &FileRow, ctx: &Context<'_>) -> Naming {
     let (r, b) = (root.clone(), below.clone());
     match blocking(move || tree::stat(Path::new(&r), &b)).await {
         Ok(Ok(None)) => {}
+        Ok(Ok(Some(_))) if original == Some(format!("{root}/{below}").as_str()) => {}
         Ok(Ok(Some(_))) => return Naming::Wait("occupied", OCCUPIED.to_string()),
         _ => return Naming::Wait("folder_unavailable", UNAVAILABLE.to_string()),
     }

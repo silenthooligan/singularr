@@ -74,6 +74,9 @@
   /* ------------------------------------------------------- needs attention */
   /* Without the server's own list: the queue's items that need attention and, as the server lists them, the
      integrations whose calls fail. One that is not configured asks for nothing here. */
+  const serviceLink = (i, role) => MQ.to('settings', null, matchMedia('(min-width: 901px)').matches
+    ? { tab: 'integrations', service: i.id }
+    : { tab: 'integrations', role, open: i.id });
   function attentionFrom(d, ws) {
     const queue = d.queue.filter(q => q.attention).map(q => ({ kind: 'queue', id: q.id, title: q.title.title, reason: q.attention.reason, since: q.attention.since }));
     const integ = (ws.integrations || []).filter(i => i.state === 'down').map(i => ({ kind: 'integration', id: i.id, title: i.name, reason: i.detail || MQ.state(i.state).label, since: i.lastCheck }));
@@ -83,10 +86,19 @@
      of the stack that need attention (roleAttention), as the Integrations panel counts them. */
   function attentionPanel(host, d, ws) {
     const byQ = new Map(d.queue.map(q => [q.id, q]));
-    const list = d.real ? d.home.attention || [] : attentionFrom(d, ws);
+    let list = d.real ? d.home.attention || [] : attentionFrom(d, ws);
+    if (d.inventory) {
+      /* A manager can cover multiple roles. Keep the server's outage start and every non-service alert. */
+      const previous = new Map(list.filter(a => a.kind === 'integration').map(a => [a.id, a]));
+      const problems = d.inventory.issues.map(i => ({
+        kind: 'integration', id: i.id, title: i.name || i.id, detail: i.detail || MQ.state(i.state).label,
+        since: previous.get(i.id)?.since, service: i,
+      }));
+      list = [...list.filter(a => a.kind !== 'integration' || !d.inventory.services.some(i => i.id === a.id)), ...problems];
+    }
     const listed = list.filter(a => a.kind !== 'request').map(a => {
       const q = a.kind === 'queue' ? byQ.get(a.id) : null;
-      const integ = a.kind === 'integration' ? (ws.integrations || []).find(i => i.id === a.id) : null;
+      const integ = a.kind === 'integration' ? a.service || (ws.integrations || []).find(i => i.id === a.id) : null;
       const proc = a.kind === 'processing';
       /* An act leads to its title. An unconfirmed one carries the control that marks it not sent. A flow Degraded or
          Missing in its worker leads to its Tdarr card. Removals the request site's passes hold lead to Requests and
@@ -94,16 +106,16 @@
       const act = a.kind === 'act';
       const flow = a.kind === 'flow';
       const href = q ? MQ.to('activity', null, { state: 'attention', kind: kindOf(q), q: a.title })
-        : integ ? MQ.to('settings', null, { tab: 'integrations' })
+        : integ ? serviceLink(integ, integ.primary)
           : proc ? MQ.to('activity', null, { tab: 'processing', state: a.tone === 'bad' ? 'problem' : 'stuck' })
             : flow ? MQ.to('processing', null, { tab: 'flows', flow: String(a.id).replace(/^flow-/, '') })
               : act && a.page ? MQ.link(a.page)
                 : a.kind === 'removals' ? MQ.to('requests')
                   : MQ.to('activity', null, { state: 'attention', q: a.title });
-      return { ...a, reason: a.reason || a.detail, q, integ, proc, unconfirmed: act && !!a.act && a.tone === 'warn', href, fix: q?.attention?.fix || integ?.detail || '' };
+      return { ...a, reason: fmt.attention(a), q, integ, proc, unconfirmed: act && !!a.act && a.tone === 'warn', href, fix: q?.attention?.fix || integ?.roles?.map(id => MQ.stack.role(id).label).join(', ') || integ?.detail || '' };
     }).sort((a, b) => new Date(b.since) - new Date(a.since));
-    const rows = [...roleAttention(d.roles, d.types), ...listed];
-    host.innerHTML = String(panel('Needs attention', rows.length, headLink(MQ.to('activity', null, { state: 'attention' }), 'Open Activity'), html`<div data-t></div>`, 'home-tablepanel'));
+    const rows = [...roleAttention(d.inventory?.gaps || [], d.types), ...listed];
+    host.innerHTML = String(panel('Needs attention', rows.length, headLink(MQ.to('activity', null, { state: 'attention' }), 'Open ' + MQ.downloadsLabel()), html`<div data-t></div>`, 'home-tablepanel'));
     const what = r => {
       if (r.q) return MQ.titleCell(r.q.title, r.q.episode ? epText(r.q.episode) : r.q.pack ? `Season ${r.q.pack.season}` : r.q.edition && r.q.edition !== 'Theatrical' ? r.q.edition : 'Movie', { href: r.href });
       const role = r.kind === 'role';
@@ -116,7 +128,7 @@
         { key: 'reason', label: 'Reason', m: 'sub', sort: false, render: r => html`<span class="mq-cell-two home-why">${MQ.stateDot(r.kind === 'role' ? 'warn' : r.integ ? r.integ.state || 'warn' : (r.proc || r.kind === 'act' || r.kind === 'removals') && r.tone !== 'bad' ? 'requested' : 'attention', r.reason || '')}${r.fix && r.fix !== r.reason ? html`<small>${r.fix}</small>` : ''}${r.links?.length ? html`<span class="home-need-links">${r.links}</span>` : ''}</span>${r.unconfirmed ? html` <button type="button" class="mq-btn mq-btn--sm" data-done="${r.act}">Mark done</button> <button type="button" class="mq-btn mq-btn--sm" data-notsent="${r.act}">Mark not sent</button>` : ''}${r.kind === 'removals' ? html` <button type="button" class="mq-btn mq-btn--sm" data-removals>Remove</button>` : ''}` },
         { key: 'since', label: 'Since', m: 'side', sort: false, align: 'end', render: r => (r.since ? html`<span class="c-dim" data-tip="${fmt.datetime(r.since)}">${fmt.rel(r.since)}</span>` : '') },
       ],
-      empty: d.real || d.queueKnown
+      empty: !d.inventory && MQ.live ? { title: 'Integration status unavailable', icon: 'alert' } : d.real || d.queueKnown
         ? { title: 'Nothing needs attention', icon: 'check' }
         : { title: 'All integrations healthy', icon: 'check' },
     });
@@ -211,12 +223,12 @@
     const total = d.queueKnown || d.home.queue ? KINDS.reduce((n, [k]) => n + (count(k) || 0), 0) : d.ws.counts?.queue || 0;
     if (!d.queueKnown && !d.home.queue) {
       /* The queue is not read yet: the workspace's count, said once. */
-      host.innerHTML = String(panel('Queue', total || null, headLink(MQ.to('activity'), 'Open Activity'), html`<div class="mq-panel-body home-quiet">${icon('activity')}<span>${total ? `${fmt.num(total)} active` : "Couldn't load queue"}</span></div>`));
+      host.innerHTML = String(panel('Queue', total || null, headLink(MQ.to('activity'), 'Open ' + MQ.downloadsLabel()), html`<div class="mq-panel-body home-quiet">${icon('activity')}<span>${total ? `${fmt.num(total)} active` : "Couldn't load queue"}</span></div>`));
       return;
     }
     const second = q => (q.episode ? epText(q.episode) : q.pack ? `Season ${q.pack.season}` : MQ.join([q.edition && q.edition !== 'Theatrical' ? q.edition : '', [q.resolution >= 2160 ? '4K' : q.resolution ? q.resolution + 'p' : '', q.source].filter(Boolean).join(' ')], ' · '));
     kindBlocks(host, {
-      title: 'Queue', count: total, meta: speed ? fmt.speed(speed) : '', href: MQ.to('activity'), more: 'Open Activity',
+      title: 'Queue', count: total, meta: speed ? fmt.speed(speed) : '', href: MQ.to('activity'), more: 'Open ' + MQ.downloadsLabel(),
       blocks: KINDS.map(([k, label]) => {
         const all = of(k);
         const n = count(k);
@@ -224,7 +236,7 @@
         return {
           id: 'queue-' + k, kind: k, label, rows: all.sort((a, b) => new Date(b.added) - new Date(a.added)).slice(0, 5),
           meta: MQ.join([n ? `${fmt.num(n)} active` : '', bad ? `${fmt.num(bad)} ${bad === 1 ? 'needs' : 'need'} attention` : ''], ' · '),
-          href: MQ.to('activity', null, { kind: k }), more: n > 5 ? `All ${fmt.num(n)} in Activity` : 'Open in Activity',
+          href: MQ.to('activity', null, { kind: k }), more: n > 5 ? `All ${fmt.num(n)} in ${MQ.downloadsLabel()}` : 'Open in ' + MQ.downloadsLabel(),
           rowHref: q => MQ.to('activity', null, { kind: k, q: q.title.title }),
           columns: [
             { key: 'title', label: k === 'movie' ? 'Movie' : 'Show', always: true, sort: false, width: '46%', render: q => MQ.titleCell(q.title, second(q), q.attention ? { note: q.attention.reason } : {}) },
@@ -244,10 +256,27 @@
     return (r?.sessions || []).map((s, i) => ({
       id: 's-live-' + i, player: s.player || '', progress: s.progress ?? 0, paused: s.state === 'paused',
       stream: s.decision ? fmt.cap(s.decision) : '', user: s.person ? { name: s.person } : null,
-      title: { title: s.kind === 'episode' ? s.show || s.title : s.title, kind: s.kind === 'episode' ? 'show' : s.kind },
+      title: { poster: MQ.sessionPoster(s.poster), year: s.year, title: s.kind === 'episode' ? s.show || s.title : s.title, kind: s.kind === 'episode' ? 'show' : s.kind },
       episode: s.kind === 'episode' && s.season != null ? { season: s.season, number: s.episode, title: s.title } : null,
       track: s.kind === 'track',
     }));
+  }
+  /* A cached Home card may provide a title link. Only the live list decides who is
+     watching and what is playing. Avoid inferring a match between lookalike sessions. */
+  function liveRows(reading, cards) {
+    const rows = fromSessions(reading);
+    const same = (a, b) => a.title?.title && a.title.title === b.title?.title && a.title.kind === b.title.kind
+      && (a.player || '') === (b.player || '') && a.user?.name === b.user?.name
+      && a.episode?.season === b.episode?.season && a.episode?.number === b.episode?.number
+      // An episode's year may be much later than the series premiere.
+      && (a.title.kind !== 'movie' || !a.title.year || !b.title.year || a.title.year === b.title.year);
+    for (const row of rows) {
+      const matches = cards.filter(card => same(row, card));
+      if (matches.length !== 1 || rows.some(other => other !== row && same(row, other))) continue;
+      const title = matches[0].title;
+      row.title = { ...title, ...row.title, poster: row.title.poster || title.poster, year: row.title.year || title.year };
+    }
+    return rows;
   }
   function playingPanel(list, sampled) {
     const row = s => {
@@ -262,7 +291,7 @@
           <span class="home-play-meta">${MQ.join([personLink(s.user), s.player], dot)}</span>
           ${s.stream ? html`<span class="home-play-stream${transcode ? ' tone-warn' : ''}">${s.stream}</span>` : ''}</div></div>`;
     };
-    return panel('Playing now', list.length, sampled && list.length ? sampleMark('Sample sessions') : '',
+    return panel('Playing now', list.length, sampled && list.length ? sampleMark('Sample sessions') : MQ.live && matchMedia('(min-width: 901px)').matches ? headLink(MQ.to('stats'), 'Playback') : '',
       list.length ? html`<div class="home-play">${list.map(row)}</div>` : html`<div class="mq-panel-body home-quiet">${icon('play')}<span>Nothing playing</span></div>`, 'home-playing');
   }
 
@@ -311,24 +340,25 @@
      nothing in it. */
   const ONE = { downloads: 'Download client', indexers: 'Indexer manager', catalog: 'Manager' };
   const EMPTY = { downloads: 'Download client', catalog: 'Managers', search: 'Managers', import: 'Managers' };
-  const SHOWN = ['server', 'downloads', 'indexers', 'catalog', 'requests', 'playback', 'processing'];
+  const SHOWN = new Set([...Object.values(MQ.stack.PRIMARY), 'import']);
   /* A row's state that needs attention: what fails, and a required role with nothing in it. */
-  const asks = state => state === 'warn' || state === 'down';
-  function stackRows(roles) {
+  const asks = state => ['down', 'warn', 'unverified'].includes(state);
+  function stackRows(roles, inventory) {
     const rows = [];
-    for (const r of roles.filter(x => SHOWN.includes(x.id))) {
+    for (const r of roles.filter(x => SHOWN.has(x.id))) {
       const href = MQ.to('settings', null, { tab: 'integrations', role: r.id });
-      for (const i of r.services) {
+      for (const i of inventory.services.filter(i => i.primary === r.id)) {
+        if (i.state === 'off' && r.id === 'metadata') continue;
         /* A configured client that takes no grab asks for attention here as in Needs attention, with the role's
            line (Grabs need qBittorrent or SABnzbd). */
         const gap = r.state === 'gap' && i.configured !== false;
-        const state = gap ? 'warn' : MQ.stack.stateOf(r, i);
-        rows.push({ name: i.name || i.type, sub: gap ? r.line || r.word : asks(state) ? i.detail || '' : i.role || ONE[r.id] || r.label, state, href: MQ.to('settings', null, { tab: 'integrations', role: r.id, open: i.id }) });
+        const state = gap ? 'warn' : i.state;
+        rows.push({ service: true, name: i.name || i.type, sub: gap ? r.line || r.word : asks(state) ? i.detail || 'Unverified' : state === 'off' && r.required ? 'Not configured' : state === 'configured' ? 'Configured' : i.role || ONE[r.id] || r.label, state, href: serviceLink(i, r.id) });
       }
       /* The direct indexers have no status of their own (Settings shows none): no dot and no place in the counts,
          unless they are all paused. */
       if (r.feeds.length) rows.push({ name: r.label, sub: MQ.plural(r.feeds.length, 'direct indexer'), state: r.state === 'paused' ? 'warn' : 'feeds', href });
-      if (r.required && !r.services.length && !r.feeds.length && r.state !== 'unknown') rows.push({ name: EMPTY[r.id] || r.label, sub: 'Not configured', state: 'warn', href });
+      if (inventory.gaps.includes(r) && r.state === 'missing') rows.push({ name: EMPTY[r.id] || r.label, sub: 'Not configured', state: 'warn', href });
     }
     return rows;
   }
@@ -336,29 +366,35 @@
      (the server lists those): an empty role, a role whose clients take no grab, indexers all paused
      (MQ.stack.lacking). One row each, named as the Integrations panel names them. The Connected stack with no manager
      says what it needs, with the managers to add as Setup offers them (types: the integrations answer's). */
-  function roleAttention(roles, types) {
-    return MQ.stack.lacking(roles).filter(r => SHOWN.includes(r.id))
+  function roleAttention(gaps, types) {
+    return gaps
       .map(r => {
         const manager = r.id === 'catalog' && r.state === 'missing';
         return { kind: 'role', id: r.id, title: EMPTY[r.id] || r.label, reason: manager ? MQ.stack.NEEDS_MANAGER : r.state === 'gap' ? r.line || r.word : r.word,
           links: manager ? MQ.stack.managerLinks(types) : null, href: MQ.to('settings', null, { tab: 'integrations', role: r.id }) };
       });
   }
-  function integrationsPanel(ws, roles) {
+  function integrationsPanel(ws, roles, inventory) {
     const settings = MQ.to('settings', null, { tab: 'integrations' });
-    const rows = roles ? stackRows(roles) : (ws.integrations || []).map(i => ({ name: i.name || i.type || '', sub: i.state !== 'ok' ? i.detail || i.role || '' : i.role || '', state: i.state, href: settings }));
+    if (MQ.live && !inventory) return panel('Integrations', null, headLink(settings, 'Settings'),
+      html`<div class="mq-panel-body home-quiet">${icon('alert')}<span>Integration status unavailable</span></div>`);
+    const rows = roles ? stackRows(roles, inventory) : (ws.integrations || []).map(i => ({ name: i.name || i.type || '', sub: i.state !== 'ok' ? i.detail || i.role || '' : i.role || '', state: i.state, href: settings }));
     const ok = rows.filter(r => r.state === 'ok').length;
     const off = rows.filter(r => r.state === 'off').length;
-    const bad = rows.filter(r => r.state !== 'feeds').length - ok - off;
+    const bad = inventory ? inventory.issues.length + inventory.gaps.length : rows.length - ok - off;
     /* What needs attention first, then what is healthy (the direct indexers in their place), then what is off. */
-    const rank = r => (r.state === 'ok' || r.state === 'feeds' ? 1 : r.state === 'off' ? 2 : 0);
+    const rank = r => (['ok', 'feeds', 'configured'].includes(r.state) ? 1 : r.state === 'off' ? 2 : 0);
     const order = [...rows].sort((a, b) => rank(a) - rank(b));
-    const foot = bad ? `${fmt.num(ok)} healthy, ${fmt.num(bad)} ${bad === 1 ? 'needs' : 'need'} attention` : off ? `${fmt.num(ok)} healthy, ${fmt.num(off)} off` : 'All healthy';
-    const count = roles ? roles.filter(r => SHOWN.includes(r.id)).reduce((n, r) => n + r.services.length, 0) : rows.length;
+    const foot = bad ? `${fmt.num(ok)} healthy, ${fmt.num(bad)} ${bad === 1 ? 'needs' : 'need'} attention` : inventory?.unknown.length ? 'Incomplete status' : off ? `${fmt.num(ok)} healthy, ${fmt.num(off)} off` : rows.some(r => r.state === 'configured') ? `${fmt.num(ok)} healthy, ${fmt.num(rows.filter(r => r.state === 'configured').length)} configured` : 'All healthy';
+    // Keep optional metadata out of the attention list while accounting for every service in Settings.
+    const desktop = inventory && matchMedia('(min-width: 901px)').matches;
+    const omitted = desktop ? inventory.services.filter(i => i.primary === 'metadata' && i.state === 'off') : [];
+    const count = desktop ? inventory.services.length : roles ? rows.filter(r => r.service).length : rows.length;
+    const optional = omitted.length ? html`<div class="mq-panel-body"><a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations', role: 'metadata' })}">${MQ.plural(omitted.length, 'optional metadata provider')} off</a></div>` : '';
     const dot = r => (r.state === 'feeds' ? html`<span></span>` : html`<span data-tip="${MQ.state(r.state).label}">${MQ.stateDot(r.state, ' ')}</span>`);
     return panel('Integrations', count, headLink(settings, 'Settings'), rows.length ? html`<div class="home-int-list">${order.map(r => html`<a class="home-int-row${asks(r.state) ? ' home-int-row--warn' : ''}" href="${r.href}" data-tip="${r.sub || ''}"><b>${r.name}</b><span class="home-int-role">${r.sub}</span>${dot(r)}</a>`)}</div>
-      <div class="mq-panel-foot">${foot}</div>`
-      : html`<div class="mq-panel-body home-quiet">${icon('plug')}<span>No integrations</span></div>`);
+      ${optional}<div class="mq-panel-foot">${foot}</div>`
+      : optional || html`<div class="mq-panel-body home-quiet">${icon('plug')}<span>No integrations</span></div>`);
   }
 
   /* ------------------------------------------------------- recently added */
@@ -400,18 +436,13 @@
       const queue = act?.queue || [];
       const waitIds = new Set(home.requests || []);
       const d = {
-        home, queue, moving: queue.filter(q => !['seeding', 'completed', 'failed'].includes(q.stage)), real, ws, queueKnown: !!act, requestsKnown: !!req, roles, types: stackFacts?.types || [],
+        home, queue, moving: queue.filter(q => !['seeding', 'completed', 'failed'].includes(q.stage)), real, ws, queueKnown: !!act, requestsKnown: !!req, roles, inventory: roles ? MQ.stack.inventory(roles) : null, types: stackFacts?.types || [],
         waiting: (req?.requests || []).filter(r => r.title && (r.status === 'requested' || r.status === 'pending' || waitIds.has(r.id))).sort((a, b) => new Date(b.at) - new Date(a.at)),
       };
       /* Playing now: the server's sessions when live, the sample's in the demo. */
       const live = !!sessions && Array.isArray(sessions.sessions);
-      /* The home record's sessions carry each title's card, so a row links to its title and shows its poster; the
-         sessions route adds what moves (paused, how far). Without the home record the sessions stand alone. */
-      const carded = real && Array.isArray(home.nowPlaying) ? home.nowPlaying.map(n => {
-        const s = live ? sessions.sessions.find(x => x.player === n.player && [x.title, x.show].includes(n.title?.title)) : null;
-        return s ? { ...n, paused: s.state === 'paused', progress: s.progress ?? n.progress } : n;
-      }) : null;
-      const playing = carded && (!live || carded.length >= sessions.sessions.length) ? carded : live ? fromSessions(sessions) : MQ.live ? [] : home.nowPlaying || [];
+      const cards = Array.isArray(home.nowPlaying) ? home.nowPlaying : [];
+      const playing = live ? liveRows(sessions, cards) : cards;
       const statList = (real && Array.isArray(home.stats) ? home.stats : statsFromWorkspace(ws)).map(s => (s.id === 'playing' && live ? { ...s, value: playing.length, detail: '' } : s));
       const plex = MQ.mediaServer(ws.integrations);
       const version = String(ws.server?.version || plex?.version || '').split('-')[0];
@@ -420,12 +451,12 @@
         ${stats(statList, ws)}
         <div class="mq-grid-2 home-cols">
           <div class="mq-stack home-col"><div id="attention"></div><div id="waiting"></div><div id="queue"></div>${storagePanel(ws.storage || (real ? home.storage : null) || [])}</div>
-          <aside class="mq-stack home-col" id="playing">${playingPanel(playing, !live && !(real && MQ.live))}${weekPanel((real ? home.upcoming : null) || cal?.items || null)}${integrationsPanel(ws, roles)}</aside>
+          <aside class="mq-stack home-col" id="playing">${playingPanel(playing, !live && !(real && MQ.live))}${weekPanel((real ? home.upcoming : null) || cal?.items || null)}${integrationsPanel(ws, roles, d.inventory)}</aside>
         </div>
         ${real ? addedRows(home.added) : ''}</div>`);
       attentionPanel($('#attention', root), d, ws);
       /* The sidebar's Services line counts the roles Needs attention lists. */
-      MQ.servicesLine?.(ws, roleAttention(roles, stackFacts?.types).length);
+      MQ.servicesLine?.(ws, d.inventory || { unavailable: true, services: [], issues: [], gaps: [] });
       requestsPanel($('#waiting', root), d);
       queuePanel($('#queue', root), d);
     },

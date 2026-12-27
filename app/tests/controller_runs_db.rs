@@ -112,6 +112,8 @@ const FFMPEG: &str = "/usr/local/bin/ffmpeg";
 const FFPROBE: &str = "/usr/local/bin/ffprobe";
 const NAME: &str = "Film (2001) [Bluray-1080p][DTS 5.1][x264]-GRP.mkv";
 
+const SECOND_MOVIES: &str = "http://192.0.2.75:7878";
+const SECOND_SHOWS: &str = "http://192.0.2.76:8989";
 const RADARR: &str = "http://10.0.0.61:7878";
 const SONARR: &str = "http://10.0.0.61:8989";
 /// The movie and the series as the fake managers number them.
@@ -128,10 +130,12 @@ struct FakeTdarr {
     nodes: Mutex<Value>,
     /// The nodes cannot be read: the connection is refused.
     nodes_down: Mutex<bool>,
+    queue_rows: Mutex<Vec<Value>>,
     reports: Mutex<Value>,
     /// Tdarr answers a scan request but writes the file's record later, as the test says.
     late: Mutex<bool>,
     arr: FakeArr,
+    other_arr: FakeArr,
 }
 
 /// A Radarr (port 7878) and a Sonarr (port 8989): the file records of a title (none set: the
@@ -299,7 +303,12 @@ impl FakeArr {
                     answer["series"] = json!({"id": SERIES});
                     answer["parsedEpisodeInfo"] = json!({"quality": quality});
                 } else {
-                    answer["movie"] = json!({"id": MOVIE});
+                    let movie = if url.origin().ascii_serialization() == SECOND_MOVIES {
+                        124
+                    } else {
+                        MOVIE
+                    };
+                    answer["movie"] = json!({"id": movie});
                     answer["parsedMovieInfo"] = json!({"quality": quality});
                 }
                 ok(answer.to_string())
@@ -426,6 +435,12 @@ impl FakeTdarr {
 #[async_trait::async_trait]
 impl Transport for FakeTdarr {
     async fn send(&self, url: reqwest::Url, req: &OutRequest) -> Result<OutResponse, String> {
+        if matches!(
+            url.origin().ascii_serialization().as_str(),
+            SECOND_MOVIES | SECOND_SHOWS
+        ) {
+            return self.other_arr.send(&url, req);
+        }
         if matches!(url.port(), Some(7878 | 8989)) {
             return self.arr.send(&url, req);
         }
@@ -450,6 +465,13 @@ impl Transport for FakeTdarr {
             .push((path.clone(), body.clone()));
         let data = &body["data"];
         match path.as_str() {
+            "/api/v2/search-flow-plugins" => {
+                let plugins: Value =
+                    serde_json::from_str(include_str!("fixtures/stock_tdarr_plugins.json"))
+                        .unwrap();
+                let name = data["string"].as_str().unwrap_or_default();
+                ok(plugins[name].to_string())
+            }
             "/api/v2/cruddb" => {
                 let collection = data["collection"].as_str().unwrap_or_default().to_string();
                 let id = data["docID"].as_str().unwrap_or_default().to_string();
@@ -506,7 +528,10 @@ impl Transport for FakeTdarr {
             }
             "/api/v2/list-footprintId-reports" => ok(self.reports.lock().unwrap().to_string()),
             "/api/v2/cancel-worker-item" => ok("\"OK\""),
-            "/api/v2/client/status-tables" => ok(json!({"array": [], "totalCount": 0}).to_string()),
+            "/api/v2/client/status-tables" => {
+                let rows = self.queue_rows.lock().unwrap();
+                ok(json!({"array": *rows, "totalCount": rows.len()}).to_string())
+            }
             _ => Err(format!("no answer for POST {path}")),
         }
     }
@@ -516,14 +541,34 @@ impl Transport for FakeTdarr {
     }
 }
 
-/// The test's own folders: the library with the movie's folder, the queue root, the flows folder.
+/// Drop the second storage tree even if worker startup fails.
+struct SecondaryStorage(PathBuf);
+
+impl Drop for SecondaryStorage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+enum Storage {
+    Primary,
+    RecordingFolder,
+    SecondManager,
+}
+
+/// A primary movie library, queue and flows, with optional secondary storage.
 struct Place {
     top: PathBuf,
+    second: Option<SecondaryStorage>,
     worker: std::process::Child,
 }
 
 impl Place {
     fn new(test: &str) -> Place {
+        Self::with_storage(test, Storage::Primary)
+    }
+
+    fn with_storage(test: &str, storage: Storage) -> Place {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -540,10 +585,33 @@ impl Place {
         let ipc = top.join("ipc");
         std::fs::create_dir(&ipc).unwrap();
         let roots = top.join("roots.json");
-        let selected = json!({
-            "libraries": [top.join("media/movies"), top.join("media/shows")],
-            "staging": [top.join("media/hush/queue")],
+        let mut libraries = vec![top.join("media/movies"), top.join("media/shows")];
+        let mut staging = vec![top.join("media/hush/queue")];
+        // The recording mount is beside the flows folder. The second
+        // manager's movies, series and queue get a distinct filesystem on Linux.
+        let second = (!matches!(storage, Storage::Primary)).then(|| {
+            let dir = if cfg!(target_os = "linux") && matches!(storage, Storage::SecondManager) {
+                Path::new("/dev/shm").join(top.file_name().unwrap())
+            } else {
+                top.join("other")
+            };
+            let mut create = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                create.mode(0o700);
+            }
+            create.create(&dir).unwrap();
+            let root = SecondaryStorage(dir);
+            for child in ["movies", "shows", "queue"] {
+                std::fs::create_dir(root.0.join(child)).unwrap();
+            }
+            libraries.push(root.0.join("movies"));
+            libraries.push(root.0.join("shows"));
+            staging.push(root.0.join("queue"));
+            root
         });
+        let selected = json!({"libraries":libraries,"staging":staging});
         std::fs::write(&roots, selected.to_string()).unwrap();
         let socket = ipc.join("writer.sock");
         let mut worker = std::process::Command::new(env!("CARGO_BIN_EXE_singularrd"))
@@ -565,11 +633,19 @@ impl Place {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(socket.exists(), "placement worker socket");
-        Place { top, worker }
+        Place {
+            top,
+            second,
+            worker,
+        }
     }
 
     fn at(&self, rel: &str) -> String {
-        self.top.join(rel).to_string_lossy().into_owned()
+        let path = match (&self.second, Path::new(rel).strip_prefix("other")) {
+            (Some(root), Ok(item)) => root.0.join(item),
+            _ => self.top.join(rel),
+        };
+        path.to_string_lossy().into_owned()
     }
 
     fn movie_folder(&self) -> String {
@@ -705,6 +781,30 @@ fn state_with(
     tdarr: bool,
     worker: bool,
 ) -> AppState {
+    state_with_root(pool, journal, fake, flows, tdarr, worker, None)
+}
+
+fn state_with_root(
+    pool: &PgPool,
+    journal: Journal,
+    fake: &Arc<FakeTdarr>,
+    flows: &str,
+    tdarr: bool,
+    worker: bool,
+    movies: Option<String>,
+) -> AppState {
+    state_for_sources(pool, journal, fake, flows, (tdarr, worker), movies, false)
+}
+
+fn state_for_sources(
+    pool: &PgPool,
+    journal: Journal,
+    fake: &Arc<FakeTdarr>,
+    flows: &str,
+    (tdarr, worker): (bool, bool),
+    movies: Option<String>,
+    second: bool,
+) -> AppState {
     let flows: &'static str = Box::leak(flows.to_string().into_boxed_str());
     let mut env = BTreeMap::from([
         ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
@@ -719,6 +819,46 @@ fn state_with(
         env.insert("TDARR_URL", TDARR);
     }
     let mut config = Config::from(&env).unwrap();
+    let other = SECOND_MOVIES;
+    if second {
+        let mut manager = config.integration("radarr").unwrap().clone();
+        manager.id = "radarr-other".into();
+        manager.name = "Other movies".into();
+        manager.url = Some(other.into());
+        config.integrations.push(manager);
+        let mut arr = config
+            .arrs
+            .iter()
+            .find(|a| a.id == "radarr")
+            .unwrap()
+            .clone();
+        arr.id = "radarr-other".into();
+        arr.library = arr.id.clone();
+        arr.url = Some(other.into());
+        config.arrs.push(arr);
+        let mut shows = config.integration("sonarr").unwrap().clone();
+        shows.id = "sonarr-other".into();
+        shows.name = "Other shows".into();
+        shows.url = Some(SECOND_SHOWS.into());
+        config.integrations.push(shows);
+        let mut arr = config
+            .arrs
+            .iter()
+            .find(|a| a.id == "sonarr")
+            .unwrap()
+            .clone();
+        arr.id = "sonarr-other".into();
+        arr.library = arr.id.clone();
+        arr.url = Some(SECOND_SHOWS.into());
+        config.arrs.push(arr);
+    }
+    config.movie_folders.roots.extend(movies);
+    config.videos.root = Path::new(flows)
+        .parent()
+        .unwrap()
+        .join("other")
+        .to_string_lossy()
+        .into_owned();
     config.placement_socket = worker.then(|| {
         Path::new(flows)
             .parent()
@@ -728,6 +868,22 @@ fn state_with(
             .into_owned()
     });
     let mut allow = Allowlist::with_metadata_providers();
+    if second {
+        allow
+            .allow_integration(
+                "sonarr-other",
+                SECOND_SHOWS,
+                singularr::engines::arr::calls(singularr::core::config::ArrKind::Sonarr),
+            )
+            .unwrap();
+        allow
+            .allow_integration(
+                "radarr-other",
+                other,
+                singularr::engines::arr::calls(singularr::core::config::ArrKind::Radarr),
+            )
+            .unwrap();
+    }
     if tdarr {
         allow
             .allow_integration("tdarr", TDARR, singularr::engines::tdarr::calls())
@@ -1230,6 +1386,24 @@ async fn a_run_goes_from_process_to_its_hand_back_with_every_step_s_evidence() {
     assert!(detail["controller"]["plan"].get("frame").is_none());
     assert_eq!(detail["controller"]["result"]["ok"], json!(true));
     assert_eq!(detail["controller"]["canCancel"], json!(true));
+    {
+        use singularr::core::model::{Area, Grant, SINGULARR};
+        let limited = key_with(
+            &st,
+            "Runs without cancel",
+            vec![Grant::only(Area::Processing, &[(SINGULARR, &["runs"])])],
+        )
+        .await;
+        let (_, restricted) = call_as(
+            &app,
+            ("authorization", &limited),
+            "GET",
+            &format!("/api/v1/processing/runs/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(restricted["controller"]["canCancel"], false, "{restricted}");
+    }
 
     // Cancelling after a worker produced a file preserves the only available output.
     let (status, canceled) = call(
@@ -1370,6 +1544,53 @@ async fn a_failed_run_is_retried_a_cancelled_one_leaves_and_a_lost_one_fails() {
         Path::new(&folder).join("run.json").is_file(),
         "kept for a retry"
     );
+
+    // A plan saved before the launcher restriction cannot be sent on retry.
+    // The same resolved steps are supported by a native worker.
+    let original = store::papers(&st.pool, &id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap();
+    let mut legacy = original.clone();
+    legacy["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"audio","index":99,
+        "settings":{"codec":"copy","compat":{"codec":"aac"}}}));
+    let plan = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(runs::launcher_audio_issue(&plan, true).is_none());
+    assert!(runs::launcher_audio_issue(&plan, false).is_some());
+    sqlx::query("UPDATE processing_runs SET plan=$2 WHERE id=$1")
+        .bind(&id)
+        .bind(&legacy)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let (refused, why) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/processing/runs/{id}/retry"),
+        None,
+    )
+    .await;
+    assert_eq!(refused, StatusCode::CONFLICT, "{why}");
+    assert!(
+        why["detail"]
+            .as_str()
+            .unwrap()
+            .contains("compatibility track"),
+        "{why}"
+    );
+    assert_eq!(fake.paths("scan").len(), 1);
+    assert!(fake.paths("removeOne").is_empty());
+    sqlx::query("UPDATE processing_runs SET plan=$2 WHERE id=$1")
+        .bind(&id)
+        .bind(&original)
+        .execute(&st.pool)
+        .await
+        .unwrap();
 
     // Retry: the record goes, then the run is handed over again; the steps done stay done.
     let (status, retried) = call(
@@ -1846,8 +2067,6 @@ async fn a_rule_on_a_singularr_flow_shadows_then_queues_one_run_of_its_class() {
             Some(&starter as &dyn Starter),
         )
     };
-    // The first pass marks where the journal stands.
-    assert_eq!(pass().await.unwrap(), rules::ImportPassed::default());
     let rule = |name: &str, enabled: bool, flow: &str| RuleBody {
         name: name.to_string(),
         enabled,
@@ -1867,6 +2086,17 @@ async fn a_rule_on_a_singularr_flow_shadows_then_queues_one_run_of_its_class() {
         }
     };
     let watch = add(rule("Convert H.264", false, "convert-hevc")).await;
+    // A shadow rule needs the controller too. The first pass saves the
+    // boundary so that an import during startup cannot fall through.
+    let baseline = singularr::core::store::latest_event_id(&t.pool)
+        .await
+        .unwrap();
+    assert!(
+        rules::import_pass(&t.pool, &journal, &st.engines, &policy, true, &outbox)
+            .await
+            .is_err()
+    );
+    assert_eq!(store::rules_cursor(&t.pool).await.unwrap(), Some(baseline));
     let gone = add(rule("Gone", true, "no-such-flow")).await;
     let copy: i64 = sqlx::query_scalar("SELECT id FROM copies")
         .fetch_one(&t.pool)
@@ -1909,9 +2139,24 @@ async fn a_rule_on_a_singularr_flow_shadows_then_queues_one_run_of_its_class() {
         }
     };
 
-    // Before Apply the flow holds, and a flow not in force holds: each says why, nothing runs.
+    // An unbound starter cannot consume this import, including the shadow decision.
+    let before = store::rules_cursor(&t.pool).await.unwrap();
     import().await;
-    pass().await.unwrap();
+    let starting = rules::import_pass(&t.pool, &journal, &st.engines, &policy, true, &outbox)
+        .await
+        .expect_err("the controller is starting");
+    assert!(starting.contains("starting"));
+    assert_eq!(store::rules_cursor(&t.pool).await.unwrap(), before);
+    assert!(
+        store::rule_log(&t.pool, watch.id, 50)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(rule_runs().await, 0);
+    // Before Apply the flow holds, and a flow not in force holds: each says why, nothing runs.
+    assert_eq!(pass().await.unwrap().imports, 1);
+    assert_eq!(pass().await.unwrap().imports, 0);
     assert_eq!(
         newest(watch.id).await,
         ("held".to_string(), Some("Needs Apply".to_string()), None)
@@ -2053,6 +2298,22 @@ async fn a_rule_on_a_singularr_flow_shadows_then_queues_one_run_of_its_class() {
         (ACTOR, Some("Keep the remux"))
     );
 
+    // The protection does not cancel a queued rule run. If it later fails,
+    // it cannot be reopened while the same protection holds.
+    let queued = store::one(&t.pool, &run.id).await.unwrap().unwrap();
+    assert_eq!(queued.state, "queued");
+    sqlx::query("UPDATE processing_runs SET state='failed', failure='enqueue', finished_at=now() WHERE id=$1")
+        .bind(&run.id).execute(&t.pool).await.unwrap();
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/processing/runs/{}/retry", run.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["detail"], protections::PROTECTED);
+
     // Cleared, and the flow a draft (the controller without its launcher): the rules hold, with
     // the draft's words.
     let (status, _) = call(
@@ -2100,13 +2361,44 @@ struct Ruled {
 }
 
 async fn ruled(name: &str) -> Option<Ruled> {
+    ruled_sources(name, false).await
+}
+
+async fn ruled_sources(name: &str, second: bool) -> Option<Ruled> {
     let t = TestDb::new(name).await?;
-    let place = Place::new(name);
+    let place = Place::with_storage(
+        name,
+        if second {
+            Storage::SecondManager
+        } else {
+            Storage::Primary
+        },
+    );
     if !make_movie(&place.source()) {
         t.drop_db().await;
         return None;
     }
     write_flows(&place);
+    if second {
+        use std::io::Write;
+        let queue = place.at("other/queue");
+        let cache = place.at("other/cache");
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(place.at("flows/_controller.toml"))
+            .unwrap();
+        writeln!(
+            config,
+            r#"
+[[root]]
+id = "second"
+path = "{queue}"
+cache = "{cache}""#
+        )
+        .unwrap();
+    }
     catalog(&t.pool, &place).await;
     let fake = Arc::new(FakeTdarr::default());
     let size = std::fs::metadata(place.source()).unwrap().len();
@@ -2117,7 +2409,15 @@ async fn ruled(name: &str) -> Option<Ruled> {
         .insert(MOVIE, vec![source_record(&place.source(), size)]);
     fake.worker(None);
     let journal = Journal::new();
-    let st = state(&t.pool, journal.clone(), &fake, &place.at("flows"));
+    let st = state_for_sources(
+        &t.pool,
+        journal.clone(),
+        &fake,
+        &place.at("flows"),
+        (true, true),
+        None,
+        second,
+    );
     flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
         .await
         .unwrap();
@@ -2150,10 +2450,24 @@ impl Ruled {
     /// A second record of the movie under the same file name, in another library and folder:
     /// Radarr's movie 124 and its file 457. Its whole path.
     async fn second_copy(&self) -> String {
-        let folder = self.place.at("media/movies/Film (2001) Other");
+        let second = self.st.config.integration("radarr-other").is_some();
+        let folder = self.place.at(if second {
+            "other/movies/Film (2001) Other"
+        } else {
+            "media/movies/Film (2001) Other"
+        });
         std::fs::create_dir_all(&folder).unwrap();
         let path = format!("{folder}/{NAME}");
-        std::fs::copy(self.place.source(), &path).unwrap();
+        if second {
+            // A wrong source with the same file name must fail the byte check.
+            assert!(make_movie_with_picture(
+                &path,
+                "testsrc2=size=384x216:rate=25:duration=1"
+            ));
+        } else {
+            std::fs::copy(self.place.source(), &path).unwrap();
+        }
+        let size = std::fs::metadata(&path).unwrap().len();
         let pool = &self.t.pool;
         sqlx::query("INSERT INTO libraries (id, name) VALUES ('radarr-other', 'Other movies')")
             .execute(pool)
@@ -2171,21 +2485,21 @@ impl Ruled {
             "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
                                  relative_path, release_name, name_source, parsed, held, size_bytes)
              SELECT title_id, 'radarr-other', 'radarr', 124, 457, relative_path, release_name,
-                    name_source, parsed, held, size_bytes
+                    name_source, parsed, held, $1
              FROM copies WHERE engine_file_id = 456",
         )
+        .bind(size as i64)
         .execute(pool)
         .await
         .unwrap();
-        let size = std::fs::metadata(&path).unwrap().len();
         let mut record = source_record(&path, size);
         record["id"] = json!(457);
-        self.fake
-            .arr
-            .files
-            .lock()
-            .unwrap()
-            .insert(124, vec![record]);
+        let manager = if second {
+            &self.fake.other_arr
+        } else {
+            &self.fake.arr
+        };
+        manager.files.lock().unwrap().insert(124, vec![record]);
         path
     }
 
@@ -2263,6 +2577,953 @@ impl Ruled {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_recording_checks_only_the_chosen_output_on_the_placement_worker() {
+    use chrono::{DateTime, SubsecRound, Utc};
+    let Some(t) = TestDb::new("recording_placement").await else {
+        return;
+    };
+    let place = Place::with_storage("recording_placement", Storage::RecordingFolder);
+    let library = place.at("other/movies");
+    let source = place.at("other/movies/Visit.mkv");
+    if !make_movie(&source) {
+        t.drop_db().await;
+        return;
+    }
+    let original = std::fs::read(&source).unwrap();
+    write_flows(&place);
+    let other_queue = place.at("other/queue");
+    let cache = place.at("other/cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let controller = place.at("flows/_controller.toml");
+    let base = std::fs::read_to_string(&controller).unwrap();
+    std::fs::write(
+        &controller,
+        format!(
+            r#"{base}
+[[root]]
+id = "second"
+path = "{other_queue}"
+cache = "{cache}"
+"#
+        ),
+    )
+    .unwrap();
+    let export = place.at("other/movies/export");
+    std::fs::create_dir_all(&export).unwrap();
+    let flows = place.at("flows");
+    let library_id: String = sqlx::query_scalar(
+        "INSERT INTO defined_libraries (creation_key,definition) VALUES ('test:video:trip',$1) RETURNING id")
+        .bind(json!({"kind":"video","choices":{"displayName":"Trips","mode":"catalog","manager":null,"profile":null,"visible":true},
+             "destinations":[{"root":library,"relative":""}]}))
+        .fetch_one(&t.pool).await.unwrap();
+    let meta = std::fs::metadata(&source).unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO home_movies (library_id,root,path,size_bytes,modified_at,read_title)
+        VALUES ($1,$2,'Visit.mkv',$3,$4,'Visit') RETURNING id",
+    )
+    .bind(&library_id)
+    .bind(&library)
+    .bind(meta.len() as i64)
+    .bind(DateTime::<Utc>::from(meta.modified().unwrap()).trunc_subsecs(6))
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let fake = Arc::new(FakeTdarr::default());
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &flows);
+    let app = routes::router(st.clone());
+    st.engines
+        .access
+        .set(&st.pool, &journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let acts = acts_runtime(&st);
+    for (key, dest, expected) in [
+        (
+            "convert-hevc",
+            "to = \"in_place\"".to_owned(),
+            "paths_checked",
+        ),
+        (
+            "copy-visit",
+            format!(
+                r#"to = "folder"
+folder = "{export}""#
+            ),
+            "paths_checked",
+        ),
+        (
+            "move-visit",
+            format!(
+                r#"to = "folder"
+folder = "{export}"
+remove_source = true"#
+            ),
+            "paths_checked",
+        ),
+        (
+            "same-folder",
+            format!(
+                r#"to = "folder"
+folder = "{library}""#
+            ),
+            "destination_conflict",
+        ),
+        (
+            "no-export",
+            format!(
+                r#"to = "folder"
+folder = "{export}/missing""#
+            ),
+            "paths_unavailable",
+        ),
+    ] {
+        let (before, _) = FLOW.split_once("[output]").unwrap();
+        let text = format!("{before}[output]\n{dest}\n").replace("convert-hevc", key);
+        std::fs::write(place.at(&format!("flows/{key}.toml")), text).unwrap();
+        flows::record_pinned(&t.pool, &journal, &flows::read_folder(&flows))
+            .await
+            .unwrap();
+        let apply = format!("/api/v1/processing/flows/{key}/apply");
+        let (status, res) = call(&app, "POST", &apply, Some(json!({}))).await;
+        assert!(status.is_success(), "{res}");
+        let url = format!("/api/v1/home-movies/{id}/facts?checkFlow={key}");
+        let (status, view) = call(&app, "GET", &url, None).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        let rows = view["flows"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["key"] == key).unwrap();
+        assert_eq!(row["placement"], expected, "{view}");
+        assert!(!view.to_string().contains(&library));
+        assert!(
+            rows.iter()
+                .filter(|r| r["key"] != key)
+                .all(|r| r.get("placement").is_none())
+        );
+    }
+    // Move a reachable root, then only its cache. Its id, the chosen
+    // recording and the saved flow version stay the same in both cases.
+    let key = "copy-visit";
+    let url = format!("/api/v1/home-movies/{id}/facts?checkFlow={key}");
+    let moved = place.at("other/queue/new");
+    let scratch = place.at("other/cache/new");
+    std::fs::create_dir_all(&moved).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    for (from, to) in [(&other_queue, &moved), (&cache, &scratch)] {
+        let prior = std::fs::read_to_string(&controller).unwrap();
+        assert!(prior.contains(from));
+        std::fs::write(&controller, prior.replace(from, to)).unwrap();
+        for reapplied in [false, true] {
+            if reapplied {
+                let apply = format!("/api/v1/processing/flows/{key}/apply");
+                let (status, result) = call(&app, "POST", &apply, Some(json!({}))).await;
+                assert!(status.is_success(), "{result}");
+            }
+            let (status, view) = call(&app, "GET", &url, None).await;
+            assert_eq!(status, StatusCode::OK, "{view}");
+            let row = view["flows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["key"] == key)
+                .unwrap();
+            assert_eq!(
+                row["placement"],
+                if reapplied {
+                    "paths_checked"
+                } else {
+                    "not_applied"
+                },
+                "{row}"
+            );
+        }
+    }
+    assert!(std::fs::read_dir(&export).unwrap().next().is_none());
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM processing_runs")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    acts.stop().await;
+    t.drop_db().await;
+}
+
+#[cfg(target_os = "linux")]
+async fn encode_av1_for_run(
+    pool: &sqlx::PgPool,
+    id: &str,
+    folder: &str,
+    path: &str,
+    other: &str,
+) -> Vec<u8> {
+    let work = Path::new(folder).join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let output = work.join("Film (2001).mkv");
+    let encoded = std::process::Command::new(FFMPEG)
+        .args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-i",
+            path,
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-c:v",
+            "libaom-av1",
+            "-crf",
+            "23",
+            "-b:v",
+            "0",
+            "-cpu-used",
+            "8",
+            "-threads",
+            "2",
+            "-c:a",
+            "libopus",
+        ])
+        .arg(&output)
+        .status()
+        .unwrap();
+    assert!(encoded.success());
+    let check = std::process::Command::new(FFPROBE)
+        .args(["-v", "error", "-show_streams", "-of", "json"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(check.status.success());
+    let probe: Value = serde_json::from_slice(&check.stdout).unwrap();
+    let tracks = &probe["streams"];
+    assert_eq!(tracks[0]["codec_name"], "av1");
+    assert_eq!(tracks[0]["width"], 384);
+    assert_eq!(tracks[1]["codec_name"], "opus");
+    let bytes = std::fs::read(&output).unwrap();
+    assert_ne!(bytes, std::fs::read(other).unwrap());
+    for step in store::steps_of(pool, id).await.unwrap() {
+        evidence(folder, step.index as usize, &step.kind, true);
+    }
+    let streams:Vec<Value> = tracks.as_array().unwrap().iter().map(|s|json!({
+        "index":s["index"],"type":s["codec_type"],"codec":s["codec_name"],"width":s["width"],
+        "height":s["height"],"pix_fmt":s["pix_fmt"],"channels":s["channels"],"language":s["tags"]["language"]
+    })).collect();
+    std::fs::write(
+        Path::new(folder).join("result.json"),
+        json!({"ok":true,"not_needed":false,"reason":null,
+        "output":{"path":output,"size":bytes.len(),"streams":streams},
+        "toolkit":"test","node":"Test node","ended":chrono::Utc::now()})
+        .to_string(),
+    )
+    .unwrap();
+    bytes
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn recording_runs_export_and_replace_only_with_current_owner_approval() {
+    use chrono::{DateTime, SubsecRound, Utc};
+    async fn blocked_by(pool: &sqlx::PgPool, blocker: i32) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+                          AND $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(blocker)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected a blocked transaction");
+    }
+    let Some(t) = TestDb::new("recording_runs").await else {
+        return;
+    };
+    let place = Place::with_storage("recording_runs", Storage::RecordingFolder);
+    let library = place.at("other/movies");
+    let source = place.at("other/movies/Visit.mkv");
+    if !make_movie_with_picture(&source, "testsrc2=size=384x216:rate=25:duration=1") {
+        t.drop_db().await;
+        return;
+    }
+    let original = std::fs::read(&source).unwrap();
+    write_flows(&place);
+    let other_queue = place.at("other/queue");
+    let cache = place.at("other/cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let controller = place.at("flows/_controller.toml");
+    let base = std::fs::read_to_string(&controller).unwrap();
+    std::fs::write(
+        &controller,
+        format!(
+            r#"{base}
+[[root]]
+id = "second"
+path = "{other_queue}"
+cache = "{cache}"
+"#
+        ),
+    )
+    .unwrap();
+    let export = place.at("other/movies/export");
+    std::fs::create_dir_all(&export).unwrap();
+    let flows = place.at("flows");
+    let library_id: String = sqlx::query_scalar(
+        "INSERT INTO defined_libraries (creation_key,definition) VALUES ('test:video:trip',$1) RETURNING id")
+        .bind(json!({"kind":"video","choices":{"displayName":"Trips","mode":"catalog","manager":null,"profile":null,"visible":true},
+             "destinations":[{"root":library,"relative":""}]}))
+        .fetch_one(&t.pool).await.unwrap();
+    let meta = std::fs::metadata(&source).unwrap();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO home_movies (library_id,root,path,size_bytes,modified_at,read_title)
+        VALUES ($1,$2,'Visit.mkv',$3,$4,'Visit') RETURNING id",
+    )
+    .bind(&library_id)
+    .bind(&library)
+    .bind(meta.len() as i64)
+    .bind(DateTime::<Utc>::from(meta.modified().unwrap()).trunc_subsecs(6))
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let fake = Arc::new(FakeTdarr::default());
+    fake.worker(None);
+    let journal = Journal::new();
+    let st = state(&t.pool, journal.clone(), &fake, &flows);
+    let app = routes::router(st.clone());
+    st.engines
+        .access
+        .set(&st.pool, &journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let mut acts = acts_runtime(&st);
+
+    let pool = &t.pool;
+    let target = format!("/api/v1/home-movies/{id}/process");
+    let query = format!("/api/v1/home-movies/{id}/facts?checkFlow=convert-av1");
+    let deps = deps_of(&st, &place);
+    let tdarr = st.engines.processor("tdarr").unwrap().clone();
+    let token = key_with(
+        &st,
+        "processing",
+        vec![singularr::core::model::Grant::whole(
+            singularr::core::model::Area::Processing,
+        )],
+    )
+    .await;
+    let (before, _) = FLOW.split_once("[output]").unwrap();
+    let base = before
+        .replace("convert-hevc", "convert-av1")
+        .replace("HEVC", "AV1")
+        .replace("H265", "Av1")
+        .replace("hevc", "av1");
+    let file = place.at("flows/convert-av1.toml");
+    let apply = "/api/v1/processing/flows/convert-av1/apply";
+    let mut previous = None;
+    for (action, dest) in [
+        (
+            "export-recording",
+            format!("to = \"folder\"\nfolder = \"{export}\""),
+        ),
+        ("replace-recording", "to = \"in_place\"".to_owned()),
+    ] {
+        let permission = async |level| {
+            st.engines
+                .access
+                .set_actions(
+                    pool,
+                    &journal,
+                    ACTOR,
+                    "placement",
+                    &[(action.to_string(), level)],
+                )
+                .await
+                .unwrap();
+        };
+        std::fs::write(&file, format!("{base}[output]\n{dest}\n")).unwrap();
+        flows::record_pinned(pool, &journal, &flows::read_folder(&flows))
+            .await
+            .unwrap();
+        let (status, res) = call(&app, "POST", apply, Some(json!({}))).await;
+        assert!(status.is_success(), "{res}");
+        let choice = |data: Value| {
+            data["flows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["key"] == "convert-av1")
+                .unwrap()["confirmation"]
+                .clone()
+        };
+        let (status, view) = call(&app, "GET", &query, None).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        assert!(choice(view).is_null());
+        permission(Access::Act).await;
+        if let Some(old) = previous.take() {
+            assert_eq!(
+                call(&app, "POST", &target, Some(old)).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let (_, view) = call(&app, "GET", &query, None).await;
+        let confirmation = choice(view.clone());
+        assert!(confirmation.is_string(), "{view}");
+        let stale = json!({"flow":"convert-av1","confirmation":confirmation});
+        // A new directory entry with the same name, size and timestamp cannot
+        // reuse a destination check for the previous file.
+        let fresh = Path::new(&source).with_extension("new");
+        std::fs::write(&fresh, &original).unwrap();
+        std::fs::File::open(&fresh)
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
+        std::fs::rename(fresh, &source).unwrap();
+        assert_eq!(
+            call(&app, "POST", &target, Some(stale)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (_, view) = call(&app, "GET", &query, None).await;
+        let confirmation = choice(view.clone());
+        assert!(confirmation.is_string(), "{view}");
+        let ask = json!({"flow":"convert-av1","confirmation":confirmation});
+        assert_eq!(
+            call_as(
+                &app,
+                ("authorization", &token),
+                "POST",
+                &target,
+                Some(ask.clone())
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        permission(Access::Read).await;
+        assert_eq!(
+            call(&app, "POST", &target, Some(ask.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        permission(Access::Act).await;
+        let bad = json!({"flow":"convert-av1","confirmation":"old"});
+        assert_eq!(
+            call(&app, "POST", &target, Some(bad)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let canceled = queued["id"].as_str().unwrap();
+        let detail = format!("/api/v1/processing/runs/{canceled}");
+        for url in [&detail, &format!("{detail}/reports/example")] {
+            assert_eq!(
+                call_as(&app, ("authorization", &token), "GET", url, None)
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        for url in [
+            "/api/v1/processing/runs",
+            "/api/v1/processing",
+            "/api/v1/processing/queue",
+        ] {
+            let (status, summary) =
+                call_as(&app, ("authorization", &token), "GET", url, None).await;
+            assert_eq!(status, StatusCode::OK, "{url}");
+            assert!(!summary.to_string().contains(canceled), "{url}");
+            assert!(!summary.to_string().contains("Visit.mkv"), "{url}");
+        }
+        let stop = format!("/api/v1/processing/runs/{canceled}/cancel");
+        assert_eq!(
+            call_as(&app, ("authorization", &token), "POST", &stop, None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        // Hold the flow check after admission. A cancellation which finds no
+        // folder must not be followed by a late copy into that folder.
+        let queued = store::one(pool, canceled).await.unwrap().unwrap();
+        let roots = flows::read_folder(&flows).controller.unwrap().roots;
+        let mut flow_lock = pool.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *flow_lock)
+            .await
+            .unwrap();
+        store::lock_flow(&mut flow_lock, "convert-av1")
+            .await
+            .unwrap();
+        let stop_staging = async {
+            blocked_by(pool, blocker).await;
+            cancel_run(&app, canceled).await;
+            flow_lock.commit().await.unwrap();
+        };
+        let (result, ()) =
+            tokio::join!(Box::pin(runs::stage(&deps, &queued, &roots)), stop_staging);
+        assert!(!result.unwrap());
+        wait_for(pool, canceled, "cancelled").await;
+        assert!(
+            !Path::new(queued.queue_path.as_deref().unwrap()).exists(),
+            "copy after cancellation"
+        );
+        let peer = state(pool, journal.clone(), &fake, &flows);
+        let enqueue = async |level| {
+            peer.engines
+                .access
+                .set(pool, &journal, ACTOR, "tdarr", level)
+                .await
+                .unwrap();
+        };
+        let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        enqueue(Access::Read).await;
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let revoked = wait_for(pool, queued["id"].as_str().unwrap(), "failed").await;
+        assert!(!Path::new(revoked.queue_path.as_deref().unwrap()).exists());
+        assert!(choice(call(&app, "GET", &query, None).await.1).is_null());
+        assert_eq!(
+            call(&app, "POST", &target, Some(ask.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        enqueue(Access::Act).await;
+        // A different replica can revoke enqueue after staging, while its
+        // action sits in the outbox. The last check belongs at dispatch.
+        acts.stop().await;
+        let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let stopped = queued["id"].as_str().unwrap();
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let staged = wait_for(pool, stopped, "staged").await;
+        let scans = fake.paths("scan");
+        Box::pin(runs::cancel(&deps, &tdarr, stopped, ACTOR))
+            .await
+            .unwrap();
+        st.outbox().send(staged.act_id.unwrap()).await.unwrap();
+        wait_for(pool, stopped, "cancelled").await;
+        assert!(!Box::pin(runs::hand_over(&deps, &staged)).await.unwrap());
+        assert_eq!(fake.paths("scan"), scans);
+        let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let late = queued["id"].as_str().unwrap();
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let staged = wait_for(pool, late, "staged").await;
+        let send = staged.act_id.unwrap();
+        let scans = fake.paths("scan");
+        enqueue(Access::Read).await;
+        st.outbox().send(send).await.unwrap();
+        let stopped = wait_act(pool, send, "failed").await;
+        assert_eq!(stopped.error_class.as_deref(), Some(outbox::ACCESS));
+        assert_eq!(fake.paths("scan"), scans);
+        let delivery = state(pool, journal.clone(), &fake, &flows);
+        delivery
+            .engines
+            .access
+            .refresh_actions(pool, "tdarr")
+            .await
+            .unwrap();
+        enqueue(Access::Act).await;
+        runs::pass(&deps, &tdarr).await.unwrap();
+        let resumed = store::one(pool, late)
+            .await
+            .unwrap()
+            .unwrap()
+            .act_id
+            .expect("staged run resumes after peer regrant");
+        delivery.outbox().send(resumed).await.unwrap();
+        assert_eq!(fake.paths("scan").len(), scans.len() + 1);
+        delivery.outbox().confirm(resumed, 1, 1).await.unwrap();
+        let waiting = wait_for(pool, late, "waiting").await;
+        // The worker can reuse the same cache path while the permission
+        // lock is held. Its new job must never receive the old cancellation.
+        let path = waiting.queue_path.unwrap();
+        fake.record(
+            &path,
+            "singularr-convert-av1-second",
+            "Processing",
+            Some("before"),
+        );
+        let copy = format!("{cache}/work/reused.mkv");
+        fake.worker(Some((&copy, "before")));
+        cancel_run(&app, late).await;
+        let cancel: i64 =
+            sqlx::query_scalar("SELECT id FROM acts WHERE request->>'run'=$1 AND action='cancel'")
+                .bind(late)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let mut grant = pool.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *grant)
+            .await
+            .unwrap();
+        singularr_platform::integrations::lock_access(&mut grant, "tdarr", true)
+            .await
+            .unwrap();
+        let next_job = async {
+            blocked_by(pool, blocker).await;
+            fake.worker(Some((&copy, "after")));
+            grant.commit().await.unwrap();
+        };
+        let delivery = st.outbox();
+        let (sent, ()) = tokio::join!(Box::pin(delivery.send(cancel)), next_job);
+        assert_eq!(sent.unwrap(), "Failed: Worker moved on");
+        let rejected = wait_act(pool, cancel, "failed").await;
+        assert_eq!(rejected.request["job"], "before");
+        assert!(
+            !fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(p, _)| p.ends_with("/cancel-worker-item"))
+        );
+        fake.worker(None);
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        wait_for(pool, late, "cancelled").await;
+        acts = acts_runtime(&st);
+        let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let held = queued["id"].as_str().unwrap();
+        permission(Access::Read).await;
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let failed = wait_for(pool, held, "failed").await;
+        assert_eq!(failed.failure.as_deref(), Some("stage"));
+        for url in [
+            "/api/v1/home",
+            "/api/v1/workspace",
+            "/api/v1/events",
+            "/api/v1/journal",
+        ] {
+            let (status, view) = call_as(&app, ("authorization", &token), "GET", url, None).await;
+            assert_eq!(status, StatusCode::OK, "{url}");
+            let shown = view.to_string();
+            assert!(
+                !shown.contains(held) && !shown.contains("Visit.mkv"),
+                "{url}"
+            );
+        }
+        let events = call(&app, "GET", "/api/v1/events", None)
+            .await
+            .1
+            .to_string();
+        assert!(events.contains(held));
+        let retry = format!("/api/v1/processing/runs/{held}/retry");
+        assert_eq!(
+            call_as(&app, ("authorization", &token), "POST", &retry, None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        permission(Access::Act).await;
+        if action == "replace-recording" {
+            let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+            let blocked = queued["id"].as_str().unwrap();
+            Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+            let staged = wait_for(pool, blocked, "waiting").await;
+            let path = staged.queue_path.unwrap();
+            encode_av1_for_run(pool, blocked, &staged.run_folder.unwrap(), &path, &source).await;
+            fake.record(
+                &path,
+                "singularr-convert-av1-second",
+                "Not required",
+                Some(blocked),
+            );
+            fake.worker(None);
+            permission(Access::Read).await;
+            Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+            let refused = wait_for(pool, blocked, "refused").await;
+            assert!(refused.act_id.is_none());
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            permission(Access::Act).await;
+        }
+        if action == "export-recording" {
+            // Hold the index row through the last delivery check. Swap the
+            // original while the writer is waiting for that lock.
+            let (status, queued) = call(&app, "POST", &target, Some(ask.clone())).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+            let blocked = queued["id"].as_str().unwrap();
+            Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+            let staged = wait_for(pool, blocked, "waiting").await;
+            let path = staged.queue_path.unwrap();
+            encode_av1_for_run(pool, blocked, &staged.run_folder.unwrap(), &path, &source).await;
+            fake.record(
+                &path,
+                "singularr-convert-av1-second",
+                "Not required",
+                Some(blocked),
+            );
+            fake.worker(None);
+            acts.stop().await;
+            Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+            let placing = store::one(pool, blocked)
+                .await
+                .unwrap()
+                .unwrap()
+                .act_id
+                .unwrap();
+            let mut lock = pool.begin().await.unwrap();
+            let blocker: i32 = sqlx::query_scalar(
+                "SELECT pg_backend_pid() FROM home_movies WHERE id=$1 FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+            let swap = async {
+                blocked_by(pool, blocker).await;
+                let fresh = Path::new(&source).with_extension("swapped");
+                std::fs::write(&fresh, &original).unwrap();
+                std::fs::File::open(&fresh)
+                    .unwrap()
+                    .set_modified(meta.modified().unwrap())
+                    .unwrap();
+                std::fs::rename(fresh, &source).unwrap();
+                lock.commit().await.unwrap();
+            };
+            let sender = st.outbox();
+            let (result, ()) = tokio::join!(Box::pin(sender.send(placing)), swap);
+            result.unwrap();
+            wait_act(pool, placing, "failed").await;
+            assert!(!Path::new(&export).join("Visit.mkv").exists());
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            acts = acts_runtime(&st);
+        }
+        let (_, view) = call(&app, "GET", &query, None).await;
+        let ask = json!({"flow":"convert-av1","confirmation":choice(view)});
+        // Identical content under a new inode also invalidates an accepted run.
+        let (status, queued) = call(&app, "POST", &target, Some(ask)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let fresh = Path::new(&source).with_extension("fresh");
+        std::fs::write(&fresh, &original).unwrap();
+        std::fs::File::open(&fresh)
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
+        std::fs::rename(fresh, &source).unwrap();
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let replaced = wait_for(pool, queued["id"].as_str().unwrap(), "failed").await;
+        assert!(!Path::new(replaced.queue_path.as_deref().unwrap()).exists());
+        let (_, view) = call(&app, "GET", &query, None).await;
+        let ask = json!({"flow":"convert-av1","confirmation":choice(view)});
+        let (status, started) = call(&app, "POST", &target, Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        assert_eq!(
+            call(&app, "POST", &target, Some(ask.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        previous = Some(ask);
+        let run = started["id"].as_str().unwrap();
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let staged = wait_for(pool, run, "waiting").await;
+        let folder = staged.run_folder.unwrap();
+        let path = staged.queue_path.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        // The worker can report the file without a linked controller run.
+        let cached = format!(
+            "{cache}/working/{}",
+            Path::new(&path).file_name().unwrap().to_str().unwrap()
+        );
+        fake.worker(Some((&cached, run)));
+        *fake.queue_rows.lock().unwrap() =
+            vec![json!({"_id":path}), json!({"_id":"/queue/other.mkv"})];
+        let worker = "/api/v1/processing/workers/tdarr";
+        let (status, own) = call(&app, "GET", worker, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(own["nodes"].to_string().contains(&cached));
+        assert!(own["queue"].to_string().contains(&path));
+        for url in [worker, "/api/v1/processing"] {
+            let (status, view) = call_as(&app, ("authorization", &token), "GET", url, None).await;
+            assert_eq!(status, StatusCode::OK, "{url}");
+            let shown = view.to_string();
+            assert!(shown.contains("other.mkv"), "{url}");
+            assert!(
+                !shown.contains(run) && !shown.contains("Visit.mkv"),
+                "{url}"
+            );
+        }
+        for (url, body) in [
+            (format!("{worker}/nodes/n1/workers/w1/cancel"), None),
+            (format!("{worker}/requeue"), Some(json!({"run":run}))),
+            (format!("{worker}/requeue"), Some(json!({"path":path}))),
+        ] {
+            assert_eq!(
+                call_as(&app, ("authorization", &token), "POST", &url, body)
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN,
+                "{url}"
+            );
+        }
+        fake.record(&path, "singularr-convert-av1-second", "Queued", Some(run));
+        let converted = format!("{cache}/working/changed.mp4");
+        fake.worker(Some((&converted, run)));
+        let report = call_as(&app, ("authorization", &token), "GET", worker, None)
+            .await
+            .1
+            .to_string();
+        assert!(
+            !report.contains(run) && !report.contains(&converted),
+            "changed worker path"
+        );
+        assert_eq!(
+            call_as(
+                &app,
+                ("authorization", &token),
+                "POST",
+                &format!("{worker}/nodes/n1/workers/w1/cancel"),
+                None
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        fake.worker(None);
+        fake.queue_rows.lock().unwrap().clear();
+        let doc: Value =
+            serde_json::from_slice(&std::fs::read(Path::new(&folder).join("run.json")).unwrap())
+                .unwrap();
+        assert_eq!(doc["output"]["to"], "manager");
+        assert!(doc["output"]["folder"].is_null());
+        let bytes = encode_av1_for_run(pool, run, &folder, &path, &source).await;
+        fake.record(
+            &path,
+            "singularr-convert-av1-second",
+            "Not required",
+            Some(run),
+        );
+        fake.worker(None);
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        let placing = store::one(pool, run).await.unwrap().unwrap();
+        let act = placing
+            .act_id
+            .unwrap_or_else(|| panic!("{} {:?}", placing.state, placing.detail));
+        let pending = wait_act(pool, act, "sent").await;
+        assert_eq!(pending.integration, "placement");
+        assert_eq!(pending.action, action);
+        // Exhaust the receipt reads with an unavailable socket. The next
+        // controller pass must settle this same action without another send.
+        let socket = place.at("ipc/writer.sock");
+        let offline = place.at("ipc/offline.sock");
+        std::fs::rename(&socket, &offline).unwrap();
+        st.outbox()
+            .confirm(act, pending.attempts, outbox::READS)
+            .await
+            .unwrap();
+        wait_act(pool, act, "unknown").await;
+        // Recreate the interval between the first cancellation read and its
+        // lock. A receipt is outstanding while the action attaches.
+        let mut conn = pool.acquire().await.unwrap();
+        store::set_run_act(&mut conn, run, None).await.unwrap();
+        drop(conn);
+        let mut attach = pool.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *attach)
+            .await
+            .unwrap();
+        store::set_run_act(&mut attach, run, Some(act))
+            .await
+            .unwrap();
+        let finish = async {
+            blocked_by(pool, blocker).await;
+            attach.commit().await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(Box::pin(runs::cancel(&deps, &tdarr, run, ACTOR)), finish);
+        assert!(matches!(
+            answer,
+            Err(runs::RetryError::Refused(runs::Refused::NotNow(_)))
+        ));
+        assert_eq!(
+            store::one(pool, run).await.unwrap().unwrap().act_id,
+            Some(act)
+        );
+        std::fs::rename(offline, socket).unwrap();
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        assert_eq!(
+            outbox::act(pool, act).await.unwrap().unwrap().state,
+            "confirmed"
+        );
+        wait_act(pool, act, "confirmed").await;
+        wait_for(pool, run, "placed").await;
+        // The worker and the cached overview may still show the last job.
+        fake.worker(Some((&cached, run)));
+        for url in [worker, "/api/v1/processing"] {
+            let (status, view) = call_as(&app, ("authorization", &token), "GET", url, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                !view.to_string().contains(&cached),
+                "closed recording in {url}"
+            );
+        }
+        fake.worker(None);
+        let hb = store::papers(pool, run)
+            .await
+            .unwrap()
+            .unwrap()
+            .handback
+            .unwrap();
+        if action == "export-recording" {
+            assert_eq!(
+                std::fs::read(Path::new(&export).join("Visit.mkv")).unwrap(),
+                bytes
+            );
+            assert_eq!(std::fs::read(&source).unwrap(), original);
+            assert!(hb["retained"].is_null());
+        } else {
+            assert_eq!(std::fs::read(&source).unwrap(), bytes);
+            assert_eq!(hb["retained"]["bytes"], original.len() as u64);
+            let backup = Path::new(&library)
+                .join(".singularr-recovery")
+                .join(pending.request["writer"]["id"].as_str().unwrap())
+                .join("original");
+            assert_eq!(std::fs::read(&backup).unwrap(), original);
+            st.settings.remember(
+                singularr_platform::settings::INSTANCE,
+                singularr::processing::handback::KEEP_ORIGINALS,
+                json!(86_400),
+            );
+            sqlx::query(
+                "UPDATE processing_runs SET finished_at = now() - interval '2 days' WHERE id=$1",
+            )
+            .bind(run)
+            .execute(pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                singularr::processing::handback::release_retained(&deps)
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert_eq!(std::fs::read(backup).unwrap(), original);
+        }
+        Box::pin(runs::pass(&deps, &tdarr)).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM acts WHERE request->>'run'=$1 AND integration='placement'"
+            )
+            .bind(run)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(fake.arr.posts.lock().unwrap().is_empty());
+    }
+    acts.stop().await;
+    t.drop_db().await;
+}
+
 fn rule_body(name: &str, enabled: bool, when: &str, libraries: &[&str]) -> Value {
     json!({"name": name, "enabled": enabled, "when": when,
            "conditions": {"file": {"video_codec": ["H264"]}, "libraries": libraries},
@@ -2287,6 +3548,549 @@ async fn key_with(st: &AppState, name: &str, grants: Vec<singularr::core::model:
     .await
     .unwrap();
     format!("Bearer {}", made.secret)
+}
+
+/// Process the actual second copy in a temporary directory. The processor is
+/// recorded but the codecs, output, placement worker and database are real.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_second_manager_reads_back_the_processed_movie() {
+    second_readback(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_second_manager_reads_back_the_processed_episode() {
+    second_readback(true).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn second_series(r: &Ruled) -> (String, String, Vec<u8>) {
+    let first = r.place.at("media/shows/Show (2020)");
+    let second = r.place.at("other/shows/Show (2020)");
+    for folder in [&first, &second] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let original = format!("{first}/{SHOW}");
+    let selected = format!("{second}/{SHOW}");
+    std::fs::copy(r.place.source(), &original).unwrap();
+    assert!(make_movie_with_picture(
+        &selected,
+        "testsrc2=size=384x216:rate=25:duration=1"
+    ));
+    let pool = &r.t.pool;
+    show_catalog(pool, &first).await;
+    sqlx::query("INSERT INTO libraries(id,name) VALUES ('sonarr-other','Other shows')")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,path)
+        SELECT 'sonarr-other',engine_title_id,title_id,'sonarr-other',$1 FROM title_engines WHERE engine='sonarr'")
+        .bind(&second).execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,
+                    relative_path,release_name,name_source,parsed,held,size_bytes,season_number,episode_numbers)
+        SELECT title_id,'sonarr-other','sonarr-other',engine_title_id,engine_file_id,relative_path,
+        release_name,name_source,parsed,held,$1,season_number,episode_numbers FROM copies WHERE engine='sonarr'")
+        .bind(std::fs::metadata(&selected).unwrap().len() as i64).execute(pool).await.unwrap();
+    for (arr, path, episode) in [
+        (&r.fake.arr, &original, 1797),
+        (&r.fake.other_arr, &selected, 2797),
+    ] {
+        let size = std::fs::metadata(path).unwrap().len();
+        arr.files.lock().unwrap().insert(SERIES,vec![json!({"id":501,"path":path,"size":size,
+            "releaseGroup":"GRP","customFormatScore":100,"quality":{"quality":{"id":4,"name":"HDTV-1080p"}}})]);
+        *arr.episodes.lock().unwrap() = vec![
+            json!({"id":episode,"seriesId":SERIES,"seasonNumber":2,"episodeNumber":1,"episodeFileId":501}),
+            json!({"id":episode+1,"seriesId":SERIES,"seasonNumber":2,"episodeNumber":2,"episodeFileId":502}),
+        ];
+    }
+    let bytes = std::fs::read(&original).unwrap();
+    (selected, original, bytes)
+}
+
+#[cfg(target_os = "linux")]
+async fn second_readback(series: bool) {
+    let name = if series {
+        "second_episode"
+    } else {
+        "second_readback"
+    };
+    let Some(r) = ruled_sources(name, true).await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    let first = std::fs::read(r.place.source()).unwrap();
+    let (other, untouched, original) = if series {
+        second_series(&r).await
+    } else {
+        let other = r.second_copy().await;
+        sqlx::raw_sql(
+            "UPDATE title_engines SET engine='radarr-other' WHERE engine_title_id=124;
+         UPDATE copies SET engine='radarr-other' WHERE engine_file_id=457;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        (other, r.place.source(), first.clone())
+    };
+    let copy = r.copy_at(&other).await;
+    let (manager, title, file, key, number, command) = if series {
+        (
+            "sonarr-other",
+            "show-1396",
+            SHOW,
+            SERIES,
+            501,
+            json!({"name":"RescanSeries","seriesId":SERIES}),
+        )
+    } else {
+        (
+            "radarr-other",
+            "movie-603",
+            NAME,
+            124,
+            457,
+            json!({"name":"RescanMovie","movieId":124}),
+        )
+    };
+    let dir = r.place.at("flows");
+    let flow = FLOW
+        .replace("convert-hevc", "convert-av1")
+        .replace("HEVC", "AV1")
+        .replace("H265", "Av1")
+        .replace("hevc", "av1");
+    std::fs::write(r.place.at("flows/convert-av1.toml"), flow).unwrap();
+    flows::record_pinned(pool, &r.st.journal, &flows::read_folder(&dir))
+        .await
+        .unwrap();
+    let (status, applied) = call(
+        &r.app,
+        "POST",
+        "/api/v1/processing/flows/convert-av1/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert!(status.is_success(), "{applied}");
+    let ask =
+        json!({"title":title,"file":file,"copyId":copy,"flow":"convert-av1","service":"tdarr"});
+    if series {
+        let (status, plan) = call(
+            &r.app,
+            "POST",
+            "/api/v1/processing/plans",
+            Some(ask.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(plan["title"]["manager"]["integration"], manager, "{plan}");
+        assert_eq!(
+            plan["title"]["manager"]["episode_ids"],
+            json!([2797]),
+            "{plan}"
+        );
+    }
+    let (status, started) = call(&r.app, "POST", "/api/v1/processing/runs", Some(ask)).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let id = started["run"]["id"].as_str().unwrap();
+    let deps = deps_of(&r.st, &r.place);
+    let tdarr = r.st.engines.processor("tdarr").unwrap().clone();
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let staged = wait_for(pool, id, "waiting").await;
+    let folder = staged.run_folder.unwrap();
+    let path = staged.queue_path.unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        std::fs::read(&other).unwrap()
+    );
+    assert!(Path::new(&path).starts_with(r.place.at("other/queue")));
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &str| std::fs::metadata(p).unwrap().dev();
+    let selected = device(&other);
+    assert_ne!(device(&r.place.source()), selected);
+    assert_eq!(device(&r.place.queue()), device(&r.place.source()));
+    assert_eq!(device(&r.place.at("other/queue")), selected);
+    assert_eq!(device(&r.place.at("other/cache")), selected);
+    assert_eq!(device(&folder), selected);
+    assert_eq!(device(&path), selected);
+    assert!(r.fake.arr.posts.lock().unwrap().is_empty());
+    assert!(r.fake.other_arr.posts.lock().unwrap().is_empty());
+    let bytes = encode_av1_for_run(pool, id, &folder, &path, &other).await;
+    r.fake.record(
+        &path,
+        "singularr-convert-av1-second",
+        "Not required",
+        Some("second-file"),
+    );
+    r.fake.worker(None);
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let held = store::one(pool, id).await.unwrap().unwrap();
+    assert_eq!(held.state, "handing_back", "{:?}", held.detail);
+    assert!(held.act_id.is_none(), "{:?}", held.detail);
+    assert!(
+        held.detail
+            .as_deref()
+            .is_some_and(|s| s.contains("Needs write access")),
+        "{:?}",
+        held.detail
+    );
+    assert!(r.fake.other_arr.posts.lock().unwrap().is_empty());
+    r.st.engines
+        .access
+        .set_actions(
+            pool,
+            &r.st.journal,
+            ACTOR,
+            manager,
+            &[("import-file".to_string(), Access::Act)],
+        )
+        .await
+        .unwrap();
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let placing = store::one(pool, id).await.unwrap().unwrap();
+    let act = placing
+        .act_id
+        .unwrap_or_else(|| panic!("{} {:?}", placing.state, placing.detail));
+    let scan = rescan_for(&r.st, &deps, act, false).await;
+    assert_eq!(scan.integration, manager);
+    if series {
+        let writer = outbox::act(pool, act).await.unwrap().unwrap();
+        assert_eq!(writer.request["file"]["episodeIds"], json!([2797]));
+    }
+    assert_eq!(scan.request["title"], key);
+    let destination = Path::new(scan.request["writer"]["destination"].as_str().unwrap());
+    assert_eq!(destination.parent(), Path::new(&other).parent());
+    assert_eq!(std::fs::metadata(destination).unwrap().dev(), selected);
+    assert_eq!(std::fs::read(destination).unwrap(), bytes);
+    assert_eq!(
+        r.fake.other_arr.posts.lock().unwrap().as_slice(),
+        &[command]
+    );
+    r.st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+    assert_eq!(
+        outbox::act(pool, scan.id).await.unwrap().unwrap().state,
+        "sent"
+    );
+    // A completed command is not read-back. The manager can still
+    // describe the old movie file before its library view catches up.
+    let command = scan.result.as_ref().unwrap()["command"].as_i64().unwrap();
+    r.fake
+        .other_arr
+        .commands
+        .lock()
+        .unwrap()
+        .get_mut(&command)
+        .unwrap()["status"] = json!("completed");
+    let old = r.fake.other_arr.files.lock().unwrap()[&key][0].clone();
+    assert_eq!(old["id"], number);
+    assert_eq!(old["path"], destination.to_str().unwrap());
+    assert_ne!(old["size"], bytes.len() as u64);
+    r.st.outbox().confirm(scan.id, 1, 2).await.unwrap();
+    assert_eq!(
+        outbox::act(pool, scan.id).await.unwrap().unwrap().state,
+        "sent"
+    );
+    assert!(
+        store::one(pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .finished_at
+            .is_none()
+    );
+    r.fake.other_arr.finish_scan(&scan);
+    if series {
+        // Correct file, bytes and episode number, but the first manager's
+        // episode id. Only the selected manager's own mapping can close it.
+        r.fake.other_arr.episodes.lock().unwrap()[0]["id"] = json!(1797);
+        r.st.outbox().confirm(scan.id, 1, 3).await.unwrap();
+        assert_eq!(
+            outbox::act(pool, scan.id).await.unwrap().unwrap().state,
+            "sent"
+        );
+        runs::pass(&deps, &tdarr).await.unwrap();
+        let held = store::one(pool, id).await.unwrap().unwrap();
+        assert!(held.finished_at.is_none());
+        assert_eq!(held.act_id, Some(scan.id));
+        r.fake.other_arr.episodes.lock().unwrap()[0]["id"] = json!(2797);
+        let mapping = r.fake.other_arr.episodes.lock().unwrap();
+        assert_eq!(mapping[0]["id"], 2797);
+        assert_eq!(mapping[0]["episodeFileId"], 990 + SERIES);
+        assert_eq!(r.fake.arr.episodes.lock().unwrap()[0]["episodeFileId"], 501);
+        assert_eq!(mapping[1]["episodeFileId"], 502);
+    }
+    r.st.outbox()
+        .confirm(scan.id, 1, if series { 4 } else { 3 })
+        .await
+        .unwrap();
+    wait_act(pool, scan.id, "confirmed").await;
+    runs::pass(&deps, &tdarr).await.unwrap();
+    let closed = wait_for(pool, id, "imported").await;
+    assert!(closed.finished_at.is_some());
+    // A second queued act may not have reached the fake yet. Check the
+    // durable outbox as well as what the two managers received.
+    let actions = || async {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM acts WHERE request->>'run'=$1 ORDER BY id")
+            .bind(id)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    };
+    let before = actions().await;
+    assert!(before.contains(&act) && before.contains(&scan.id));
+    runs::pass(&deps, &tdarr).await.unwrap();
+    assert_eq!(actions().await, before);
+    let again = store::one(pool, id).await.unwrap().unwrap();
+    assert_eq!(again.state, "imported");
+    assert_eq!(again.finished_at, closed.finished_at);
+    assert_eq!(r.fake.other_arr.posts.lock().unwrap().len(), 1);
+    assert!(!r.fake.other_arr.parses.lock().unwrap().is_empty());
+    assert!(r.fake.arr.parses.lock().unwrap().is_empty());
+    assert!(r.fake.arr.posts.lock().unwrap().is_empty());
+    assert!(r.fake.arr.puts.lock().unwrap().is_empty());
+    assert!(r.fake.other_arr.puts.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(r.place.source()).unwrap(), first);
+    assert_eq!(std::fs::read(&untouched).unwrap(), original);
+    assert_eq!(std::fs::read(destination).unwrap(), bytes);
+    assert!(std::fs::read_dir(r.place.queue()).unwrap().next().is_none());
+    r.done().await;
+}
+
+/// The title drawer can distinguish the same filename on two Radarr
+/// integrations. Neither an omitted id nor a stale id can pick another file.
+#[tokio::test]
+async fn selected_copy_keeps_the_second_manager_through_options_plan_and_run() {
+    let Some(r) = ruled_sources("selected_copy", true).await else {
+        return;
+    };
+    let other = r.second_copy().await;
+    let copy = r.copy_at(&other).await;
+    let pool = &r.t.pool;
+    sqlx::raw_sql(
+        "UPDATE title_engines SET engine='radarr-other' WHERE engine_title_id=124;
+         UPDATE copies SET engine='radarr-other' WHERE engine_file_id=457;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let options = format!(
+        "/api/v1/processing/options?title=movie-603&file={}&service=tdarr",
+        singularr::core::outbound::encode_component(NAME)
+    );
+    let plan = "/api/v1/processing/plans";
+    let runs = "/api/v1/processing/runs";
+    let mut ask = json!({"title":"movie-603","file":NAME,"flow":"convert-hevc","service":"tdarr"});
+    assert_eq!(
+        call(&r.app, "GET", &options, None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for url in [plan, runs] {
+        assert_eq!(
+            call(&r.app, "POST", url, Some(ask.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    ask["copyId"] = json!(copy);
+    let selected = format!("{options}&copyId={copy}");
+    assert_eq!(call(&r.app, "GET", &selected, None).await.0, StatusCode::OK);
+    let (status, view) = call(&r.app, "POST", plan, Some(ask.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["file"]["path"], other);
+    assert_eq!(view["title"]["manager"]["integration"], "radarr-other");
+    assert_eq!(view["title"]["manager"]["file"], 457);
+    // The same two manager rows can temporarily point at the very
+    // same file. Choosing a catalog row cannot resolve that conflict.
+    let folder: String =
+        sqlx::query_scalar("SELECT path FROM title_engines WHERE engine='radarr-other'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let first = r.copy_at(&r.place.source()).await;
+    let primary: String =
+        sqlx::query_scalar("SELECT path FROM title_engines WHERE engine='radarr'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let mut same = ask.clone();
+    same["copyId"] = json!(first);
+    let alias = r.place.at("media/movies/Alias");
+    std::fs::create_dir_all(&alias).unwrap();
+    std::fs::hard_link(r.place.source(), format!("{alias}/{NAME}")).unwrap();
+    for other_path in [
+        primary.clone(),
+        format!("{primary}/./"),
+        primary.replace("/movies/", "/movies//"),
+        primary.replace('/', "\\"),
+        alias,
+    ] {
+        sqlx::query("UPDATE title_engines SET path=$1 WHERE engine='radarr-other'")
+            .bind(other_path)
+            .execute(pool)
+            .await
+            .unwrap();
+        let selected = format!("{options}&copyId={first}");
+        assert_eq!(
+            call(&r.app, "GET", &selected, None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        for url in [plan, runs] {
+            assert_eq!(
+                call(&r.app, "POST", url, Some(same.clone())).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+    std::fs::remove_file(r.place.at(&format!("media/movies/Alias/{NAME}"))).unwrap();
+    sqlx::query("UPDATE title_engines SET path=$1 WHERE engine='radarr-other'")
+        .bind(&folder)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // A real copy of another title cannot be selected by id.
+    sqlx::raw_sql("INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title)
+                     VALUES ('movie:604','movie',604,'Next Film','next film');
+                   UPDATE copies SET title_id=(SELECT id FROM titles WHERE tmdb_id=604) WHERE engine='radarr-other';")
+        .execute(pool).await.unwrap();
+    assert_eq!(
+        call(&r.app, "POST", runs, Some(ask.clone())).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    sqlx::query("UPDATE copies SET title_id=(SELECT id FROM titles WHERE tmdb_id=603) WHERE engine='radarr-other'")
+        .execute(pool).await.unwrap();
+    // The name still identifies a real file in the first library.
+    sqlx::query("UPDATE copies SET relative_path='renamed.mkv' WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&r.app, "GET", &selected, None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    for url in [plan, runs] {
+        assert_eq!(
+            call(&r.app, "POST", url, Some(ask.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let queued = || {
+        sqlx::query_scalar::<_, String>("SELECT source_path FROM processing_runs").fetch_all(pool)
+    };
+    assert!(queued().await.unwrap().is_empty());
+    sqlx::query("UPDATE copies SET relative_path=$2 WHERE id=$1")
+        .bind(copy)
+        .bind(NAME)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (status, started) = call(&r.app, "POST", runs, Some(ask)).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let run = store::one(pool, started["run"]["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.source_path.as_deref(), Some(other.as_str()));
+    assert_eq!(queued().await.unwrap(), vec![other.clone()]);
+    let deps = RunsDeps {
+        pool: r.st.pool.clone(),
+        journal: r.st.journal.clone(),
+        engines: r.st.engines.clone(),
+        settings: r.st.settings.clone(),
+        flows: Some(r.place.at("flows")),
+        sync: true,
+    };
+    let tdarr = r.st.engines.processor("tdarr").unwrap().clone();
+    let done = runs::pass(&deps, &tdarr).await.unwrap();
+    assert_eq!((done.staged, done.handed), (1, 1));
+    let run = store::one(pool, started["run"]["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let queue = r.place.at("other/queue");
+    let folder = run.run_folder.unwrap();
+    assert!(
+        folder.starts_with(&format!("{queue}/convert-hevc/")),
+        "{folder}"
+    );
+    assert!(std::fs::read_dir(r.place.queue()).unwrap().next().is_none());
+    let staged = run.queue_path.unwrap();
+    assert_eq!(staged, format!("{folder}/{NAME}"));
+    assert_ne!(
+        std::fs::read(&staged).unwrap(),
+        std::fs::read(r.place.source()).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(&staged).unwrap(),
+        std::fs::read(&other).unwrap()
+    );
+    let doc: Value =
+        serde_json::from_slice(&std::fs::read(format!("{folder}/run.json")).unwrap()).unwrap();
+    assert_eq!(doc["source"]["path"], other);
+    assert_eq!(doc["source"]["root"], "second");
+    assert_eq!(doc["manager"]["integration"], "radarr-other");
+    assert_eq!(doc["manager"]["movie"], 124);
+    assert_eq!(doc["manager"]["file"], 457);
+    let waiting = wait_for(pool, &run.id, "waiting").await;
+    assert!(waiting.handed_at.is_some());
+    assert_eq!(r.fake.paths("scan"), std::slice::from_ref(&staged));
+    r.done().await;
+}
+
+/// A protected prefix must not hide the next eligible controller source. None of the
+/// protected paths exist on disk and only the final copy can start a run.
+#[tokio::test]
+async fn a_manual_controller_rule_reaches_the_file_after_fifty_protected_copies() {
+    use singularr::processing::{protections, rules::ON_REQUEST};
+    let Some(r) = ruled("rule_protected_prefix").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    sqlx::raw_sql(
+        "INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title)
+           VALUES ('movie:604','movie',604,'Next Film','next film');
+         INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,path)
+           SELECT 'radarr',124,t.id,'radarr',te.path || '/protected'
+           FROM titles t CROSS JOIN title_engines te WHERE t.tmdb_id=604 AND te.engine_title_id=123;
+         INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,
+                            relative_path,release_name,name_source,parsed,held,size_bytes)
+           SELECT te.title_id,'radarr','radarr',124,500+n,'protected-'||n||'.mkv',
+                  c.release_name,c.name_source,c.parsed,c.held,c.size_bytes
+           FROM copies c CROSS JOIN title_engines te CROSS JOIN generate_series(1,50) n
+           WHERE c.engine_file_id=456 AND te.engine_title_id=124;
+         UPDATE copies SET id=DEFAULT WHERE engine_file_id=456;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    protections::set(pool, &r.st.journal, "movie", 604, None, ACTOR)
+        .await
+        .unwrap();
+    let rule = r.rule(OWNER, "Convert H.264", ON_REQUEST, &[]).await;
+    let (status, ran) = call(
+        &r.app,
+        "POST",
+        &format!("/api/v1/processing/rules/{rule}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ran}");
+    assert_eq!(
+        ran,
+        json!({"matched":51, "logged":51, "sent":1, "left":0,
+            "skipped":{(protections::PROTECTED):50}, "held":{}})
+    );
+    assert_eq!(r.claims().await, vec![r.place.source()]);
+    let initiated: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM processing_rule_log l JOIN processing_runs r ON r.id=l.run_id
+         WHERE l.rule_id=$1 AND l.outcome='queued' AND r.requested_by=$2 AND r.class='rule'",
+    )
+    .bind(rule)
+    .bind(ACTOR)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(initiated, 1);
+    r.done().await;
 }
 
 /// Two records of one movie under one file name, in two libraries and folders, and a rule whose
@@ -2490,6 +4294,7 @@ async fn a_rule_on_a_singularr_flow_asks_a_key_for_runs_and_the_hand_back_s_gran
         (&json!(1), &json!(0)),
         "{ran}"
     );
+    assert_eq!(ran["held"], json!({"Missing permission": 1}));
     let (_, outcome, detail, run) = r.newest(id).await;
     assert_eq!(
         (outcome.as_str(), detail.as_deref(), run),
@@ -2538,6 +4343,151 @@ impl singularr::processing::triggers::Starter for Counting {
             .push((file.path.clone().unwrap_or_default(), flows.len()));
         singularr::processing::triggers::Starter::prepare(&self.inner, file, flows).await
     }
+}
+
+/// A health check and a conversion on the same import share a read. Neither
+/// can claim an unsampled file or outlive the saver's permission to start runs.
+#[tokio::test]
+async fn a_key_s_import_rechecks_runs_and_samples_the_file_once_for_two_flows() {
+    use singularr::core::model::{Area, Grant, SINGULARR};
+    use singularr::processing::rules;
+    let Some(r) = ruled("key_import").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    std::fs::write(
+        r.place.at("flows/check-health.toml"),
+        r#"
+[flow]
+key = "check-health"
+name = "Check health"
+
+[[step]]
+kind = "verify"
+health = "quick"
+
+[output]
+to = "check_only"
+"#,
+    )
+    .unwrap();
+    flows::record_pinned(
+        pool,
+        &r.st.journal,
+        &flows::read_folder(&r.place.at("flows")),
+    )
+    .await
+    .unwrap();
+    let (status, applied) = call(
+        &r.app,
+        "POST",
+        "/api/v1/processing/flows/check-health/apply",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["state"], "available", "{applied}");
+    let counting = Counting {
+        inner: singularr::api::processing_runs::RuleStarter(r.st.clone()),
+        reads: Mutex::new(Vec::new()),
+    };
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = r.st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&counting),
+        )
+    };
+    pass().await.unwrap();
+    let grants = |own: &[&str]| {
+        vec![Grant::only(
+            Area::Processing,
+            &[
+                (SINGULARR, own),
+                ("tdarr", &["enqueue"]),
+                ("radarr", &["import-file"]),
+            ],
+        )]
+    };
+    let all = grants(&["rules", "runs"]);
+    let key = key_with(&r.st, "Import checks", all.clone()).await;
+    let who = ("authorization", key.as_str());
+    let mut body = rule_body("Check H.264", true, rules::ON_IMPORT, &[]);
+    body["flow"] = json!("check-health");
+    let (status, created) =
+        call_as(&r.app, who, "POST", "/api/v1/processing/rules", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let health = created["id"].as_i64().unwrap();
+    let convert = r.rule(who, "Convert H.264", rules::ON_IMPORT, &[]).await;
+    let saver = store::rule(pool, health).await.unwrap().unwrap().updated_by;
+    let (Some(key_id), _) = singularr::core::auth::key_of_actor(&saver).unwrap() else {
+        panic!("rule has no key id")
+    };
+    let source = r.place.source();
+    let copy = r.copy_at(&source).await;
+    let size = std::fs::metadata(&source).unwrap().len() as i64;
+    for (bytes, permissions, reason) in [
+        (size + 1, all.clone(), Some(rules::SOURCE_CHANGED)),
+        (
+            size,
+            grants(&["rules"]),
+            Some("Not in the key's grants (singularr: runs)"),
+        ),
+        (size, all, None),
+    ] {
+        sqlx::query("UPDATE copies SET size_bytes=$1 WHERE id=$2")
+            .bind(bytes)
+            .bind(copy)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE api_keys SET grants=$1 WHERE id=$2")
+            .bind(json!(permissions))
+            .bind(key_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        counting.reads.lock().unwrap().clear();
+        r.import(copy).await;
+        let result = pass().await.unwrap();
+        let outcomes = [r.newest(health).await, r.newest(convert).await];
+        assert_eq!(
+            *counting.reads.lock().unwrap(),
+            vec![(source.clone(), 2)],
+            "{outcomes:?}"
+        );
+        if let Some(why) = reason {
+            for (_, outcome, detail, run) in outcomes {
+                assert_eq!(
+                    (outcome.as_str(), detail.as_deref(), run),
+                    ("held", Some(why), None)
+                );
+            }
+            assert_eq!(result.sent, 0);
+            assert!(r.claims().await.is_empty());
+            assert_eq!(r.rule_runs().await, 0);
+        } else {
+            assert_eq!(result.sent, 1, "{outcomes:?}");
+            assert_eq!(r.claims().await, vec![source.clone()]);
+            assert_eq!(r.rule_runs().await, 1);
+            // The earlier check-only rule recovers. The conversion sees its claim.
+            assert_eq!(outcomes[0].1, "queued");
+            assert_eq!(outcomes[1].1, "skipped");
+            assert_eq!(outcomes[1].2.as_deref(), Some("Queued before"));
+            assert!(outcomes[1].3.is_none());
+            let id = outcomes[0].3.as_deref().unwrap();
+            let run = store::one(pool, id).await.unwrap().unwrap();
+            assert_eq!(run.flow_key.as_deref(), Some("check-health"));
+            assert_eq!(run.requested_by.as_deref(), Some(saver.as_str()));
+        }
+    }
+    r.done().await;
 }
 
 /// An import pass reads a file once however many on rules match it, and never reads a file
@@ -2615,6 +4565,540 @@ async fn a_pass_reads_a_file_once_for_two_rules_and_none_that_processing_made() 
             (other.as_str(), "skipped", Some("Processing result"))
         );
     }
+    assert_eq!(r.rule_runs().await, 1);
+    r.done().await;
+}
+
+/// A manual run can temporarily prevent the import from claiming a source.
+/// A newer import of that copy retires the old receipt even before it queues.
+#[tokio::test]
+async fn a_held_import_waits_for_an_open_run_and_retires_an_older_receipt() {
+    use singularr::processing::rules;
+    let Some(r) = ruled("held_behind_manual").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    let starter = singularr::api::processing_runs::RuleStarter(r.st.clone());
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = r.st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&starter),
+        )
+    };
+    pass().await.unwrap();
+    let rule = r.rule(OWNER, "Convert H.264", rules::ON_IMPORT, &[]).await;
+    let copy = r.copy_at(&r.place.source()).await;
+    let request = json!({"title":"movie-603","file":NAME,"flow":"convert-hevc","service":"tdarr"});
+    let (status, opened) = call(&r.app, "POST", "/api/v1/processing/runs", Some(request)).await;
+    assert_eq!(status, StatusCode::CREATED, "{opened}");
+    let log = format!("/api/v1/processing/rules/{rule}/log");
+    let mut receipts = Vec::new();
+    for _ in 0..2 {
+        r.import(copy).await;
+        assert_eq!(pass().await.unwrap().sent, 0);
+        let (_, page) = call(&r.app, "GET", &log, None).await;
+        let latest = &page["entries"][0];
+        // An already open run is held during preparation. A race at the
+        // claim can instead produce a skipped entry with the same reason.
+        assert_eq!(latest["outcome"], "held", "{page}");
+        assert_eq!(latest["detail"], rules::OPEN_RUN);
+        let entry = latest["retryEntry"].as_str().unwrap();
+        let retry = format!("{log}/{entry}/retry");
+        assert_eq!(
+            call(&r.app, "POST", &retry, None).await.0,
+            StatusCode::CONFLICT
+        );
+        receipts.push(retry);
+    }
+    assert!(r.claims().await.is_empty());
+    // A manual check while the file is still held must not supersede its import.
+    let (status, check) = call(
+        &r.app,
+        "POST",
+        &format!("/api/v1/processing/rules/{rule}/run"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{check}");
+    assert_eq!(check["sent"], 0);
+    let (_, page) = call(&r.app, "GET", &log, None).await;
+    assert!(page["entries"][0]["event"].is_null());
+    assert!(page["entries"][1]["retryEntry"].is_string(), "{page}");
+    assert!(page["entries"][2].get("retryEntry").is_none());
+    let markers = || {
+        sqlx::query_as::<_, (String, Value)>(
+            "SELECT name,value FROM markers WHERE scope='processing' ORDER BY name",
+        )
+        .fetch_all(pool)
+    };
+    let before = markers().await.unwrap();
+    sqlx::query("UPDATE processing_runs SET state='cancelled' WHERE id=$1")
+        .bind(opened["run"]["id"].as_str().unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&r.app, "POST", &receipts[0], None).await.0,
+        StatusCode::CONFLICT
+    );
+    // The movie mount is back for the first retry. Reading the MKV fills
+    // the previously empty probe cache without changing its edition.
+    let st = state_with_root(
+        pool,
+        r.st.journal.clone(),
+        &r.fake,
+        &r.place.at("flows"),
+        true,
+        true,
+        Some(r.place.at("media/movies")),
+    );
+    st.engines
+        .access
+        .set(pool, &st.journal, ACTOR, "tdarr", Access::Act)
+        .await
+        .unwrap();
+    let mounted = routes::router(st);
+    let probe = || {
+        sqlx::query_scalar::<_, Option<String>>("SELECT edition_probe_path FROM copies WHERE id=$1")
+            .bind(copy)
+            .fetch_one(pool)
+    };
+    assert_eq!(probe().await.unwrap(), None);
+    let (status, queued) = call(&mounted, "POST", &receipts[1], None).await;
+    assert_eq!(
+        probe().await.unwrap().as_deref(),
+        Some(r.place.source().as_str())
+    );
+    assert_eq!(status, StatusCode::OK, "{queued}");
+    assert_eq!(r.rule_runs().await, 1);
+    assert_eq!(r.claims().await, vec![r.place.source()]);
+    assert_eq!(markers().await.unwrap(), before);
+    r.done().await;
+}
+
+/// Change something only after the real planner has finished reading it.
+struct ChangedAfterPlan<'a> {
+    starter: &'a singularr::api::processing_runs::RuleStarter,
+    change: &'static str,
+}
+
+#[async_trait::async_trait]
+impl singularr::processing::triggers::Starter for ChangedAfterPlan<'_> {
+    async fn ready(&self, key: &str) -> Result<singularr::processing::triggers::Ready, String> {
+        self.starter.ready(key).await
+    }
+    async fn prepare(
+        &self,
+        file: &singularr::processing::rules::RuleFile,
+        flows: &[&singularr::processing::triggers::Ready],
+    ) -> Vec<Result<singularr::processing::triggers::Prepared, String>> {
+        let plans = self.starter.prepare(file, flows).await;
+        assert!(plans[0].is_ok(), "{plans:?}");
+        let pool = &self.starter.0.pool;
+        match self.change {
+            "more demand" => {
+                sqlx::query(
+                    "INSERT INTO demand_events (delivery_id,sender,title_id,title_key,observed_at)
+                             VALUES (gen_random_uuid()::text,0,$1,'movie-603',now())",
+                )
+                .bind(file.title.id)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            "expired demand" => {
+                sqlx::query("UPDATE demand_events SET observed_at=now()-interval '168 hours'")
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            "file" => {
+                let path = file.path.as_ref().unwrap();
+                let mut bytes = std::fs::read(path).unwrap();
+                bytes[0] ^= 1;
+                std::fs::write(path, bytes).unwrap();
+            }
+            "flow" => {
+                sqlx::query(
+                    "UPDATE processing_flows SET removed_at=now(),removed_by='owner' WHERE key=$1",
+                )
+                .bind(&flows[0].key)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            "edition" => {
+                sqlx::query(
+                    "UPDATE copies SET edition_label='Extended',edition_marked=true WHERE id=$1",
+                )
+                .bind(file.copy)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        plans
+    }
+}
+
+#[tokio::test]
+async fn a_held_import_rechecks_current_demand_without_freezing_its_count() {
+    use singularr::processing::rules;
+    let Some(r) = ruled("held_demand").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    let starter = singularr::api::processing_runs::RuleStarter(r.st.clone());
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = r.st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&starter),
+        )
+    };
+    pass().await.unwrap();
+    let rule = r.rule(OWNER, "Convert H.264", rules::ON_IMPORT, &[]).await;
+    let other = r.second_copy().await;
+    let copy = r.copy_at(&other).await;
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes+1 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"UPDATE processing_rules SET conditions=conditions || '{"minDemand":2}' WHERE id=$1"#,
+    )
+    .bind(rule)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO demand_events (delivery_id,sender,title_id,title_key,observed_at)
+                 SELECT gen_random_uuid()::text,0,title_id,'movie-603',now()
+                 FROM copies CROSS JOIN generate_series(1,2) WHERE id=$1",
+    )
+    .bind(copy)
+    .execute(pool)
+    .await
+    .unwrap();
+    r.import(copy).await;
+    assert_eq!(pass().await.unwrap().sent, 0);
+    let log = format!("/api/v1/processing/rules/{rule}/log");
+    let (_, entries) = call(&r.app, "GET", &log, None).await;
+    let entry = entries["entries"][0]["retryEntry"].as_str().unwrap();
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes-1 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    // The receipt remains usable when the window temporarily falls short.
+    sqlx::query("UPDATE demand_events SET observed_at=now()-interval '169 hours'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let (code, held) = call(&r.app, "POST", &format!("{log}/{entry}/retry"), None).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{held}");
+    assert!(
+        held["detail"].as_str().unwrap().contains("demand"),
+        "{held}"
+    );
+    assert!(r.claims().await.is_empty());
+    let (_, entries) = call(&r.app, "GET", &log, None).await;
+    assert_eq!(entries["entries"][0]["retryEntry"].as_str(), Some(entry));
+    sqlx::query("UPDATE demand_events SET observed_at=now()")
+        .execute(pool)
+        .await
+        .unwrap();
+    let active = store::rule(pool, rule).await.unwrap().unwrap();
+    for change in ["expired demand", "more demand"] {
+        let changed = ChangedAfterPlan {
+            starter: &starter,
+            change,
+        };
+        let result = rules::retry_import(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            &active,
+            entry.parse().unwrap(),
+            true,
+            &outbox,
+            ACTOR,
+            &changed,
+        )
+        .await;
+        if change == "expired demand" {
+            assert!(
+                matches!(result, Ok(None) | Err(rules::RequestRunError::Changed)),
+                "{result:?}"
+            );
+            assert_eq!(r.rule_runs().await, 0);
+            assert!(r.claims().await.is_empty());
+            sqlx::query("UPDATE demand_events SET observed_at=now()")
+                .execute(pool)
+                .await
+                .unwrap();
+        } else {
+            assert!(matches!(result, Ok(Some(_))), "{result:?}");
+            assert_eq!(r.rule_runs().await, 1);
+            let latest = store::rule_log(pool, rule, 1).await.unwrap();
+            assert!(
+                latest[0]
+                    .evidence
+                    .as_deref()
+                    .unwrap()
+                    .contains("3 demand reports")
+            );
+        }
+    }
+    r.done().await;
+}
+
+/// An import can be retried only through its own receipt. Without a readable
+/// source the same receipt remains available. Changing a rule retires it.
+#[tokio::test]
+async fn a_held_import_rechecks_the_exact_copy_and_queues_it_once() {
+    use singularr::core::model::{Area, Grant, SINGULARR};
+    use singularr::processing::rules;
+    let Some(r) = ruled("held_import").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    let starter = singularr::api::processing_runs::RuleStarter(r.st.clone());
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = r.st.outbox();
+    let pass = || {
+        rules::import_pass_with(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            true,
+            &outbox,
+            Some(&starter),
+        )
+    };
+    pass().await.unwrap();
+    let rule = r.rule(OWNER, "Convert H.264", rules::ON_IMPORT, &[]).await;
+    let other = r.second_copy().await;
+    let copy = r.copy_at(&other).await;
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes+1 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    r.import(copy).await;
+    assert_eq!(pass().await.unwrap().sent, 0);
+    let cursor = store::rules_cursor(pool).await.unwrap();
+    let log = format!("/api/v1/processing/rules/{rule}/log");
+    let (_, entries) = call(&r.app, "GET", &log, None).await;
+    let row = &entries["entries"][0];
+    assert_eq!(row["outcome"], "held", "{entries}");
+    let entry = row["retryEntry"].as_str().unwrap();
+    let retry = format!("{log}/{entry}/retry");
+    let again = || call(&r.app, "POST", &retry, None);
+    assert_eq!(again().await.0, StatusCode::CONFLICT);
+    assert!(r.claims().await.is_empty());
+    // A catalog correction may preserve the row ids and the file path.
+    sqlx::query("UPDATE titles SET tmdb_id=604 WHERE tmdb_id=603")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(again().await.0, StatusCode::CONFLICT);
+    let (_, remapped) = call(&r.app, "GET", &log, None).await;
+    assert!(remapped["entries"][0].get("retryEntry").is_none());
+    sqlx::query("UPDATE titles SET tmdb_id=603 WHERE tmdb_id=604")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE copies SET engine_file_id=458 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (_, remapped) = call(&r.app, "GET", &log, None).await;
+    assert!(remapped["entries"][0].get("retryEntry").is_none());
+    sqlx::query("UPDATE copies SET engine_file_id=457 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes-1 WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let active = store::rule(pool, rule).await.unwrap().unwrap();
+    let bytes = std::fs::read(&other).unwrap();
+    for change in ["file", "flow", "edition"] {
+        let changed = ChangedAfterPlan {
+            starter: &starter,
+            change,
+        };
+        let result = rules::retry_import(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            &active,
+            entry.parse().unwrap(),
+            true,
+            &outbox,
+            ACTOR,
+            &changed,
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(None) | Err(rules::RequestRunError::Changed)),
+            "{change}: {result:?}"
+        );
+        assert!(r.claims().await.is_empty());
+        assert_eq!(r.rule_runs().await, 0);
+        assert_eq!(store::rule_log(pool, rule, 10).await.unwrap().len(), 1);
+        if change == "file" {
+            std::fs::write(&other, &bytes).unwrap();
+        }
+        if change == "flow" {
+            sqlx::query("UPDATE processing_flows SET removed_at=NULL,removed_by=NULL WHERE key=$1")
+                .bind(&active.flow)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        if change == "edition" {
+            sqlx::query(
+                "UPDATE copies SET edition_label='Theatrical',edition_marked=false WHERE id=$1",
+            )
+            .bind(copy)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+    // Neither a runs-only key nor an owner can skip a required check.
+    let key = key_with(
+        &r.st,
+        "Starts",
+        vec![Grant::only(Area::Processing, &[(SINGULARR, &["runs"])])],
+    )
+    .await;
+    assert_eq!(
+        call_as(
+            &r.app,
+            ("authorization", key.as_str()),
+            "POST",
+            &retry,
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let limited = key_with(
+        &r.st,
+        "No manager",
+        vec![Grant::only(
+            Area::Processing,
+            &[(SINGULARR, &["runs"]), ("tdarr", &["enqueue"])],
+        )],
+    )
+    .await;
+    let (status, problem) = call_as(
+        &r.app,
+        ("authorization", limited.as_str()),
+        "POST",
+        &retry,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert!(r.claims().await.is_empty());
+    let protect = "/api/v1/processing/protections/movie-603";
+    assert_eq!(
+        call(&r.app, "PUT", protect, Some(json!({}))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(again().await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        call(&r.app, "DELETE", protect, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    sqlx::query("UPDATE copies SET relative_path='new.mkv' WHERE id=$1")
+        .bind(copy)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(again().await.0, StatusCode::CONFLICT);
+    sqlx::query("UPDATE copies SET relative_path=$2 WHERE id=$1")
+        .bind(copy)
+        .bind(NAME)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(r.claims().await.is_empty());
+    assert_eq!(r.rule_runs().await, 0);
+    let (a, b) = tokio::join!(again(), again());
+    let mut codes = [a.0.as_u16(), b.0.as_u16()];
+    codes.sort();
+    assert_eq!(codes, [200, 409], "{a:?} {b:?}");
+    assert_eq!(r.claims().await, vec![other]);
+    assert_eq!(r.rule_runs().await, 1);
+    assert_eq!(store::rules_cursor(pool).await.unwrap(), cursor);
+    let (_, updated) = call(&r.app, "GET", &log, None).await;
+    let history = updated["entries"].as_array().unwrap();
+    assert_eq!(history.len(), 2, "{updated}");
+    assert_eq!(history[0]["event"], row["event"]);
+    assert_eq!(history[0]["outcome"], "queued");
+    assert_eq!(history[1]["outcome"], "held");
+    let (_, first_page) = call(&r.app, "GET", &format!("{log}?limit=1"), None).await;
+    let boundary = first_page["nextBefore"].as_str().unwrap();
+    let (_, second_page) = call(
+        &r.app,
+        "GET",
+        &format!("{log}?limit=1&before={boundary}"),
+        None,
+    )
+    .await;
+    assert_eq!(first_page["entries"][0], history[0]);
+    assert_eq!(second_page["entries"][0], history[1]);
+    assert!(second_page.get("nextBefore").is_none());
+    assert!(history.iter().all(|e| e.get("retryEntry").is_none()));
+    assert_eq!(again().await.0, StatusCode::CONFLICT);
+
+    // A new hold from a different import cannot be replayed under an edited rule.
+    let first = r.copy_at(&r.place.source()).await;
+    sqlx::query("UPDATE copies SET size_bytes=size_bytes+1 WHERE id=$1")
+        .bind(first)
+        .execute(pool)
+        .await
+        .unwrap();
+    r.import(first).await;
+    assert_eq!(pass().await.unwrap().sent, 0);
+    let (_, fresh) = call(&r.app, "GET", &log, None).await;
+    let stale = fresh["entries"][0]["retryEntry"].as_str().unwrap();
+    sqlx::query("UPDATE processing_rules SET version=version+1 WHERE id=$1")
+        .bind(rule)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (status, error) = call(&r.app, "POST", &format!("{log}/{stale}/retry"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
     assert_eq!(r.rule_runs().await, 1);
     r.done().await;
 }
@@ -3235,6 +5719,7 @@ async fn inserted_run(
                 flow_name: &flow.name,
                 flow_version: 1,
                 class: "hand",
+                trial: false,
                 plan: &plan_value,
                 chosen: &json!({}),
                 source_path: &source,
@@ -5393,6 +7878,628 @@ async fn applied(
     (fake, st, app, deps)
 }
 
+/// A synthetic native Apply and owner action. No service is asked to process the file.
+#[tokio::test]
+async fn desktop_trial_is_explicit_owner_only_and_compares_the_matching_current_copy() {
+    use singularr::core::model::{Area, Grant, SINGULARR};
+    use singularr::processing::handback;
+    use singularr_core::flow::native;
+
+    let Some(t) = TestDb::new("desktop_trial").await else {
+        return;
+    };
+    let place = Place::new("desktop-trial");
+    let flow_key = "convert-hevc";
+    let text = FLOW.replace("codec = \"opus\"", "codec = \"copy\"");
+    let extra = ("convert-hevc.toml", text.as_str());
+    let (fake, st, app, deps) = applied(&t, &place, Some(extra), flow_key, true).await;
+    let ask = json!({"title":"movie-603","file":NAME,"flow":flow_key,"service":"tdarr"});
+    let plans = "/api/v1/processing/plans";
+    let starts = "/api/v1/processing/runs";
+    let mut trial = ask.clone();
+    trial["trial"] = json!(true);
+
+    // Even a compatible flow cannot run a trial on a toolkit Apply or fall through to a bridge.
+    let (_, view) = call(&app, "POST", plans, Some(ask.clone())).await;
+    assert_eq!(view["canTrial"], false, "{view}");
+    for service in [json!("tdarr"), Value::Null, json!("other")] {
+        let mut body = trial.clone();
+        body["service"] = service;
+        let (status, reply) = call(&app, "POST", starts, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    }
+
+    // Replace the fixture's single toolkit graph with the native plugins for the same steps.
+    let config = place.top.join("flows/_controller.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("launcher = \"/toolkit/run\"", "")).unwrap();
+    let folder = flows::read_folder(&place.at("flows"));
+    let flow = &folder.flows[0].1;
+    let variants = native::variants(flow);
+    assert_eq!(variants.len(), 1);
+    let nodes = native::graph(flow, variants[0].as_ref()).unwrap();
+    let plugins: Vec<_> = native::graph_nodes(&nodes)
+        .into_iter()
+        .map(|(name, inputs)| json!({"pluginName":name,"inputsDB":inputs}))
+        .collect();
+    sqlx::query("UPDATE processing_flow_applies SET flow = jsonb_set(flow, '{flowPlugins}', $1) WHERE key = $2 AND state = 'applied'")
+        .bind(json!(plugins)).bind(flow_key).execute(&t.pool).await.unwrap();
+    let key = key_with(
+        &st,
+        "Runs",
+        vec![Grant::only(
+            Area::Processing,
+            &[(SINGULARR, &["runs"]), ("tdarr", &["enqueue"])],
+        )],
+    )
+    .await;
+    let who = ("authorization", key.as_str());
+    let (status, view) = call_as(&app, who, "POST", plans, Some(ask.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["canTrial"], false);
+    let (status, _) = call_as(&app, who, "POST", starts, Some(trial.clone())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_runs")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    for (url, body) in [(plans, &ask), (starts, &ask), (starts, &trial)] {
+        let mut spaced = body.clone();
+        spaced["file"] = json!(format!(" {NAME}"));
+        let (status, error) = call(&app, "POST", url, Some(spaced)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    }
+    // A basename is insufficient when several files of the same title share it.
+    sqlx::query(
+        "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             relative_path, release_name, name_source, parsed, held, size_bytes, edition_key)
+         SELECT title_id, library_id, engine, engine_title_id, 999,
+                'Other/' || relative_path, release_name, name_source, parsed, held, size_bytes, 'other'
+         FROM copies WHERE engine_file_id = 456",
+    )
+    .execute(&t.pool).await.unwrap();
+    for (url, body) in [(plans, &ask), (starts, &ask), (starts, &trial)] {
+        let (status, duplicate) = call(&app, "POST", url, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{duplicate}");
+        assert!(
+            duplicate["detail"]
+                .as_str()
+                .unwrap()
+                .contains("More than one"),
+            "{duplicate}"
+        );
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_runs")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    sqlx::query("DELETE FROM copies WHERE engine_file_id = 999")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, view) = call(&app, "POST", plans, Some(ask)).await;
+    assert_eq!(view["canTrial"], true, "{view}");
+    let (status, started) = call(&app, "POST", starts, Some(trial)).await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    assert_eq!(started["run"]["trial"], true);
+    let id = started["run"]["id"].as_str().unwrap();
+    let url = format!("{starts}/{id}");
+    for (method, path) in [
+        ("GET", url.clone()),
+        ("POST", format!("{url}/cancel")),
+        ("POST", format!("{url}/retry")),
+    ] {
+        let (status, reply) = call_as(&app, who, method, &path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    }
+    let (_, queued) = call(&app, "GET", &url, None).await;
+    assert_eq!(queued["trial"], true, "{queued}");
+    assert_eq!(queued["controller"]["comparison"]["verified"], false);
+
+    let original = std::fs::read(place.source()).unwrap();
+    let run = store::one(&t.pool, id).await.unwrap().unwrap();
+    assert!(
+        runs::stage(&deps, &run, &folder.controller.unwrap().roots)
+            .await
+            .unwrap()
+    );
+    // The same narrowed grant cannot read or settle the worker act to bypass the trial check.
+    let action: i64 = sqlx::query_scalar(
+        "INSERT INTO acts(integration, kind, action, idempotency_key, request_hash, request, state, actor)
+         VALUES ('tdarr', 'worker', 'enqueue', $1, 'fixture', $2, 'unknown', 'fixture') RETURNING id",
+    )
+    .bind(id)
+    .bind(json!({"run":id, "trial":true}))
+    .fetch_one(&t.pool).await.unwrap();
+    store::set_run_act(&mut t.pool.acquire().await.unwrap(), id, Some(action))
+        .await
+        .unwrap();
+    let act = format!("/api/v1/acts/{action}");
+    for (method, suffix) in [
+        ("GET", ""),
+        ("POST", "/not-sent"),
+        ("POST", "/done"),
+        ("POST", "/cancel"),
+    ] {
+        let (status, reply) = call_as(&app, who, method, &format!("{act}{suffix}"), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    }
+    let (status, reply) = call(&app, "GET", &act, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["state"], "unknown");
+    let held = store::one(&t.pool, id).await.unwrap().unwrap();
+    assert_eq!(held.state, "staged");
+    assert_eq!(held.act_id, Some(action));
+    store::set_run_act(&mut t.pool.acquire().await.unwrap(), id, None)
+        .await
+        .unwrap();
+    let input = run.queue_path.as_deref().unwrap();
+    let output = runs::native_output(Path::new(input), "mkv").unwrap();
+    std::fs::write(&output, &original).unwrap();
+    fake.record(input, run.library.as_deref().unwrap(), "Not required", None);
+    let waiting = store::move_run(
+        &mut t.pool.acquire().await.unwrap(),
+        id,
+        &["staged"],
+        "waiting",
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    runs::follow(&deps, st.engines.processor("tdarr").unwrap(), &waiting, &[])
+        .await
+        .unwrap();
+    handback::pass(&deps_of(&st, &place), "tdarr")
+        .await
+        .unwrap();
+
+    // A later library scan saw a different file of the same edition.
+    sqlx::query("UPDATE copies SET engine_file_id = 789, relative_path = 'Current.mkv', size_bytes = 123456, media_info = $1")
+        .bind(json!({"runTime":"01:02:03","videoCodec":"AV1","audioCodec":"Opus"}))
+        .execute(&t.pool).await.unwrap();
+    let app = routes::router(st.clone());
+    let (status, detail) = call(&app, "GET", &url, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let c = &detail["controller"];
+    assert_eq!(c["run"]["trial"], true);
+    assert_eq!(c["canRetry"], false);
+    let comparison = &c["comparison"];
+    assert_eq!(comparison["verified"], true, "{detail}");
+    for file in ["source", "output"] {
+        assert_eq!(comparison[file]["bytes"], original.len());
+        assert_eq!(comparison[file]["streams"].as_array().unwrap().len(), 2);
+        assert!(comparison[file]["seconds"].as_f64().unwrap() > 0.0);
+    }
+    assert_eq!(comparison["current"]["name"], "Current.mkv");
+    assert_eq!(comparison["current"]["seconds"], 3723.0);
+    assert_eq!(comparison["current"]["bytes"], 123456);
+    assert_eq!(
+        comparison["current"]["streams"],
+        json!(["Video AV1", "Audio Opus"])
+    );
+    sqlx::query(
+        "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             relative_path, release_name, name_source, parsed, held, size_bytes, edition_key)
+         SELECT title_id, library_id, engine, engine_title_id, 790,
+                'Another.mkv', release_name, name_source, parsed, held, size_bytes, edition_key
+         FROM copies WHERE engine_file_id = 789",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    let current = &detail["controller"]["comparison"]["current"];
+    assert!(current["name"].is_null());
+    assert!(current["note"].as_str().unwrap().contains("Several"));
+    sqlx::query("UPDATE processing_runs SET handback = handback #- '{verified,content,sha256}' WHERE id = $1")
+        .bind(id).execute(&t.pool).await.unwrap();
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    assert_eq!(detail["controller"]["comparison"]["verified"], false);
+    sqlx::query("UPDATE copies SET edition_key = 'other'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE processing_runs SET handback = '{}' WHERE id = $1")
+        .bind(id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    let comparison = &detail["controller"]["comparison"];
+    assert_eq!(comparison["verified"], false);
+    assert!(comparison["current"]["name"].is_null());
+    assert!(
+        comparison["current"]["note"]
+            .as_str()
+            .unwrap()
+            .contains("No matching")
+    );
+    assert_eq!(std::fs::read(place.source()).unwrap(), original);
+    assert_eq!(std::fs::read(output).unwrap(), original);
+    // A failed retained trial obeys the same protection as a conversion.
+    sqlx::query("UPDATE processing_runs SET state='failed', failure='verify' WHERE id=$1")
+        .bind(id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let mark = "/api/v1/processing/protections/movie-603";
+    assert_eq!(
+        call(&app, "PUT", mark, Some(json!({}))).await.0,
+        StatusCode::OK
+    );
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    assert_eq!(detail["controller"]["canRetry"], false);
+    assert_eq!(
+        detail["controller"]["retryBlocked"],
+        "Protected from processing"
+    );
+    let (status, reply) = call(&app, "POST", &format!("{url}/retry"), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["detail"], "Protected from processing");
+    assert_eq!(
+        call(&app, "DELETE", mark, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    // Sonarr mapped both episodes to a file whose name lists only the first.
+    let shows = place.at("media/shows/Show (2020)");
+    std::fs::create_dir_all(&shows).unwrap();
+    let file = format!("{shows}/{SHOW}");
+    assert!(make_movie(&file));
+    show_catalog(&t.pool, &shows).await;
+    *fake.arr.episodes.lock().unwrap() = vec![
+        json!({"id":1797,"seriesId":SERIES,"seasonNumber":2,"episodeNumber":1,"episodeFileId":501}),
+        json!({"id":1798,"seriesId":SERIES,"seasonNumber":2,"episodeNumber":2,"episodeFileId":501}),
+    ];
+    let ask = json!({"title":"show-1396","file":SHOW,"flow":flow_key,"service":"tdarr"});
+    let mut trial = ask.clone();
+    trial["trial"] = json!(true);
+    let (status, shared) = call(&app, "POST", starts, Some(trial)).await;
+    assert_eq!(status, StatusCode::CREATED, "{shared}");
+    let shared_id = shared["run"]["id"].as_str().unwrap();
+    let frame = store::papers(&t.pool, shared_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap();
+    assert_eq!(frame["frame"]["trial_source"]["episodes"], json!([1, 2]));
+    let url = format!("{starts}/{shared_id}");
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    assert!(detail["controller"]["comparison"]["current"]["name"].is_null());
+    sqlx::query("UPDATE copies SET episode_numbers = '{1,2}' WHERE engine = 'sonarr'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    assert_eq!(detail["controller"]["comparison"]["current"]["name"], SHOW);
+    sqlx::query("UPDATE copies SET episode_numbers = '{}' WHERE engine = 'sonarr'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, detail) = call(&app, "GET", &url, None).await;
+    assert!(detail["controller"]["comparison"]["current"]["name"].is_null());
+    t.drop_db().await;
+}
+
+/// Queue and stage real synthetic media. Only the native worker's completion is simulated.
+#[tokio::test]
+async fn native_trials_keep_their_files_across_verification_retry_restart_and_cleanup() {
+    use singularr::processing::handback;
+    use singularr_core::flow::run::{hold_native, plan};
+
+    let Some(t) = TestDb::new("native_trial").await else {
+        return;
+    };
+    let place = Place::new("native-trial");
+    let source = place.source();
+    if !make_movie(&source) {
+        t.drop_db().await;
+        return;
+    }
+    let original = std::fs::read(&source).unwrap();
+    let size = original.len() as u64;
+    let fp = runs::fingerprint(Path::new(&source), size).unwrap();
+    write_flows(&place);
+    let file = place.top.join("flows/_controller.toml");
+    let config = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, config.replace("launcher = \"/toolkit/run\"", "")).unwrap();
+    let text = FLOW.replace("codec = \"opus\"", "codec = \"copy\"");
+    std::fs::write(place.top.join("flows/convert-hevc.toml"), text).unwrap();
+    let fake = Arc::new(FakeTdarr::default());
+    fake.worker(None);
+    let st = state(&t.pool, Journal::new(), &fake, &place.at("flows"));
+    let tdarr = st.engines.processor("tdarr").unwrap();
+    let deps = deps_of(&st, &place);
+    let folder = flows::read_folder(&place.at("flows"));
+    let flow = &folder.flows[0].1;
+    assert!(flow.native());
+    let roots = &folder.controller.as_ref().unwrap().roots;
+    let mut prepared = plan(flow, &movie_facts(), &Default::default()).unwrap();
+    hold_native(&mut prepared, &movie_facts());
+    let ask = runs::Ask {
+        service: "tdarr",
+        flow_key: &flow.key,
+        flow_name: &flow.name,
+        flow_version: 1,
+        steps_hash: &flow.steps_hash(),
+        class: runs::HAND,
+        trial: Some(&singularr::catalog::store::TrialSource {
+            library: "movies".into(),
+            engine: "radarr".into(),
+            engine_title: 123,
+            edition: String::new(),
+            season: None,
+            episodes: vec![],
+        }),
+        plan: &prepared,
+        chosen: &json!({}),
+        source_path: &source,
+        source_size: size as i64,
+        planned_print: Some(&fp),
+        root: &roots[0],
+        title_id: None,
+        season: None,
+        episode: None,
+        manager: None,
+        original_language: None,
+        actor: ACTOR,
+    };
+    let mut kept = Vec::new();
+    for case in [
+        "ok", "missing", "bad", "swapped", "alias", "size", "cancel", "pending", "stale", "normal",
+    ] {
+        let mut request = ask.clone();
+        if case == "normal" {
+            request.trial = None;
+        }
+        let runs::Started::Queued(queued) =
+            runs::start(&t.pool, &st.journal, &request).await.unwrap()
+        else {
+            panic!("trial did not queue");
+        };
+        let id = &queued.id;
+        assert_eq!(queued.trial, request.trial.is_some());
+        assert!(runs::stage(&deps, &queued, roots).await.unwrap());
+        let input = queued.queue_path.as_deref().unwrap();
+        let output = runs::native_output(Path::new(input), "mkv").unwrap();
+        let bytes = if case == "bad" {
+            b"incomplete encode".to_vec()
+        } else {
+            original.clone()
+        };
+        std::fs::write(&output, &bytes).unwrap();
+        fake.record(
+            input,
+            queued.library.as_deref().unwrap(),
+            "Not required",
+            None,
+        );
+        let waiting = store::move_run(
+            &mut t.pool.acquire().await.unwrap(),
+            id,
+            &["staged"],
+            "waiting",
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if case == "ok" {
+            // Neither the queue record nor the native output fallback can speak for another library.
+            fake.record(input, "other", "Not required", None);
+            fake.record(output.to_str().unwrap(), "", "Not required", None);
+            runs::follow(&deps, tdarr, &waiting, &[]).await.unwrap();
+            assert_eq!(
+                store::one(&t.pool, id).await.unwrap().unwrap().state,
+                "waiting"
+            );
+            assert!(
+                store::papers(&t.pool, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .result
+                    .is_none()
+            );
+            fake.record(
+                output.to_str().unwrap(),
+                queued.library.as_deref().unwrap(),
+                "Not required",
+                None,
+            );
+        }
+        if case == "stale" {
+            store::cancel_asked(&mut t.pool.acquire().await.unwrap(), id)
+                .await
+                .unwrap();
+        }
+        runs::follow(&deps, tdarr, &waiting, &[]).await.unwrap();
+        let run = store::one(&t.pool, id).await.unwrap().unwrap();
+        if case == "stale" {
+            assert_eq!(run.state, "waiting");
+            runs::pass(&deps_of(&st, &place), tdarr).await.unwrap();
+            assert_eq!(
+                store::one(&t.pool, id).await.unwrap().unwrap().state,
+                "cancelled"
+            );
+            kept.push((output, bytes));
+            continue;
+        }
+        if case == "normal" {
+            assert!(!run.trial);
+            assert_eq!(run.state, "handing_back");
+            break;
+        }
+        assert_eq!(run.state, "verifying", "{:?}", run.detail);
+        assert!(matches!(
+            runs::start(&t.pool, &st.journal, &request).await.unwrap(),
+            runs::Started::Held { .. }
+        ));
+        if case == "missing" {
+            sqlx::query("UPDATE processing_run_steps SET evidence = NULL WHERE run = $1 AND kind = 'verify'")
+                .bind(id).execute(&t.pool).await.unwrap();
+        }
+        if case == "cancel" {
+            runs::cancel(&deps, tdarr, id, ACTOR).await.unwrap();
+        }
+        if case == "pending" {
+            store::cancel_asked(&mut t.pool.acquire().await.unwrap(), id)
+                .await
+                .unwrap();
+            runs::pass(&deps_of(&st, &place), tdarr).await.unwrap();
+        }
+        if case == "swapped" {
+            let replacement = output.with_extension("other");
+            std::fs::write(&replacement, &original).unwrap();
+            std::fs::rename(&replacement, &output).unwrap();
+        }
+        if case == "alias" {
+            std::fs::hard_link(&output, output.with_extension("alias")).unwrap();
+        }
+        if case == "size" {
+            sqlx::query("UPDATE processing_runs SET output_size = output_size + 1 WHERE id = $1")
+                .bind(id)
+                .execute(&t.pool)
+                .await
+                .unwrap();
+        }
+        // A fresh scheduler only has the persisted trial flag and result.
+        let restarted = deps_of(&st, &place);
+        handback::pass(&restarted, "tdarr").await.unwrap();
+        let mut after = store::one(&t.pool, id).await.unwrap().unwrap();
+        assert!(after.trial);
+        if matches!(case, "missing" | "bad" | "swapped" | "alias" | "size") {
+            assert_eq!(after.state, "failed", "{:?}", after.detail);
+            assert_eq!(after.failure.as_deref(), Some("verify"));
+            assert!(after.detail.is_some());
+            if case == "missing" {
+                sqlx::query("UPDATE processing_run_steps SET evidence = '{\"ok\":true}' WHERE run = $1 AND kind = 'verify'")
+                    .bind(id).execute(&t.pool).await.unwrap();
+            }
+            if case == "swapped" {
+                assert!(
+                    after
+                        .detail
+                        .as_deref()
+                        .unwrap()
+                        .contains("changed after encoding")
+                );
+            }
+            if case == "missing" {
+                sqlx::query("INSERT INTO processing_runs (id, integration, job_id, flow, state, created_at, raw, source_path)
+                             VALUES ('other:job', 'other', 'job', 'flow', 'working', now(), '{}', $1)")
+                    .bind(&source).execute(&t.pool).await.unwrap();
+                assert!(runs::retry(&restarted, None, id, ACTOR).await.is_err());
+                sqlx::query("UPDATE processing_runs SET state = 'failed' WHERE id = 'other:job'")
+                    .execute(&t.pool)
+                    .await
+                    .unwrap();
+            }
+            let again = runs::retry(&restarted, None, id, ACTOR).await.unwrap();
+            assert_eq!(again.state, "verifying");
+            assert!(again.trial && !again.record_first);
+            handback::pass(&deps_of(&st, &place), "tdarr")
+                .await
+                .unwrap();
+            after = store::one(&t.pool, id).await.unwrap().unwrap();
+        }
+        let expected = match case {
+            "cancel" | "pending" => "cancelled",
+            "bad" | "swapped" | "alias" | "size" => "failed",
+            _ => "checked",
+        };
+        assert_eq!(after.state, expected, "{:?}", after.detail);
+        let papers = store::papers(&t.pool, id).await.unwrap().unwrap();
+        let hb = papers.handback.unwrap_or_default();
+        assert_eq!(hb["verified"]["content"].is_object(), expected == "checked");
+        if expected == "checked" {
+            assert_eq!(hb["verified"]["bytes"], bytes.len());
+            assert!(hb["verified"]["video_seconds"].as_f64().unwrap() > 0.0);
+            assert_eq!(hb["verified"]["tracks"].as_array().unwrap().len(), 2);
+        }
+        assert!(hb["import"].is_null());
+        runs::close(&restarted, &after).await.unwrap();
+        sqlx::query("UPDATE processing_runs SET updated_at = now() - interval '15 years', finished_at = now() - interval '15 years' WHERE id = $1")
+            .bind(id).execute(&t.pool).await.unwrap();
+        let swept = runs::pass(&restarted, tdarr).await.unwrap();
+        assert_eq!(swept.cleared, 0);
+        assert!(
+            store::one(&t.pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .folder_removed_at
+                .is_none()
+        );
+        kept.push((output, bytes));
+    }
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    for (output, bytes) in kept {
+        assert_eq!(std::fs::read(output).unwrap(), bytes);
+    }
+    let acts: i64 = sqlx::query_scalar("SELECT count(*) FROM acts")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(acts, 0);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn removing_the_launcher_holds_a_toolkit_apply_even_if_the_flow_can_run_natively() {
+    use singularr::processing::triggers;
+
+    let Some(t) = TestDb::new("removed_launcher").await else {
+        return;
+    };
+    let place = Place::new("removed-launcher");
+    let key = "convert-hevc";
+    let text = FLOW.replace("codec = \"opus\"", "codec = \"copy\"");
+    let extra = ("convert-hevc.toml", text.as_str());
+    let (_, st, app, _) = applied(&t, &place, Some(extra), key, true).await;
+    let dir = place.at("flows");
+    let folder = flows::setup(Some(&dir), &st.settings, true).await;
+    assert!(folder.flows[0].1.native());
+    assert!(
+        triggers::ready(&t.pool, flows::Origin::File, Some(&folder), key)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    let path = place.top.join("flows/_controller.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("launcher = \"/toolkit/run\"", "")).unwrap();
+    let folder = flows::setup(Some(&dir), &st.settings, true).await;
+    assert_eq!(
+        triggers::ready(&t.pool, flows::Origin::File, Some(&folder), key)
+            .await
+            .unwrap()
+            .unwrap_err(),
+        triggers::NEEDS_APPLY
+    );
+    let mut ask = json!({"title":"movie-603","file":NAME,"flow":key,"service":"tdarr"});
+    for settings in [json!({}), json!({"audio":{"codec":"opus"}})] {
+        ask["settings"] = settings;
+        let (status, plan) =
+            call(&app, "POST", "/api/v1/processing/plans", Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(plan["canRun"], false, "{plan}");
+        assert_eq!(plan["why"], triggers::NEEDS_APPLY);
+        let (status, _) = call(&app, "POST", "/api/v1/processing/runs", Some(ask.clone())).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM processing_runs WHERE controller")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    t.drop_db().await;
+}
+
 #[tokio::test]
 async fn a_changed_flow_holds_the_staged_run_until_the_same_graph_is_back() {
     let Some(t) = TestDb::new("changed_flow").await else {
@@ -5462,6 +8569,35 @@ async fn a_changed_flow_holds_the_staged_run_until_the_same_graph_is_back() {
         assert_eq!(runs::admit(&[held, other], &limits, 1), ["tdarr:other"]);
     }
     fake.docs.lock().unwrap().insert(lib_key, lib);
+
+    // The worker holds a launcher. A saved native run cannot use it, even
+    // with matching graph IDs and step kinds. Check both sides of the outbox.
+    let saved = store::papers(&st.pool, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .plan
+        .unwrap();
+    assert!(!runs::native_plan(&saved));
+    let mut native = saved.clone();
+    native["frame"]["native"] = json!(true);
+    let set_plan = |value: Value| {
+        sqlx::query("UPDATE processing_runs SET plan=$2 WHERE id=$1")
+            .bind(id)
+            .bind(value)
+    };
+    set_plan(native.clone()).execute(&st.pool).await.unwrap();
+    runs::pass(&deps, &worker).await.unwrap();
+    let held = store::one(&st.pool, id).await.unwrap().unwrap();
+    assert!(held.act_id.is_none());
+    assert_eq!(held.detail.as_deref(), Some("Changed in Tdarr"));
+    set_plan(saved.clone()).execute(&st.pool).await.unwrap();
+    runs::pass(&deps, &worker).await.unwrap();
+    let waiting = store::one(&st.pool, id).await.unwrap().unwrap();
+    set_plan(native).execute(&st.pool).await.unwrap();
+    st.outbox().send(waiting.act_id.unwrap()).await.unwrap();
+    assert!(fake.paths("scan").is_empty());
+    set_plan(saved).execute(&st.pool).await.unwrap();
 
     // Changed after the pass but before delivery. Never scan the file with the edited graph.
     put(&original);
@@ -5612,6 +8748,147 @@ async fn a_hand_waits_for_the_enqueue_s_reads() {
         "the delivery holds it, whatever the caller"
     );
     marked_not_sent(&st, &app, &id, enqueue).await;
+    t.drop_db().await;
+}
+
+/// A title can be protected between failure and Retry. A cached offer of Retry
+/// gives neither the owner nor a key a way to override today's protection.
+#[tokio::test]
+async fn a_protected_title_cannot_be_retried_until_cleared() {
+    use singularr::core::model::{Area, Grant, SINGULARR};
+    use singularr::processing::protections;
+    let Some(t) = TestDb::new("retry_protected").await else {
+        return;
+    };
+    let place = Place::new("retry-protected");
+    let (fake, st, app, deps) = applied(&t, &place, None, "convert-hevc", true).await;
+    let (id, _, enqueue) = late_enqueue(&fake, &st, &app, &deps).await;
+    marked_not_sent(&st, &app, &id, enqueue).await;
+    let path = format!("/api/v1/processing/runs/{id}");
+    let retry = format!("{path}/retry");
+    let key = key_with(
+        &st,
+        "Retry",
+        vec![Grant::only(
+            Area::Processing,
+            &[
+                (SINGULARR, &["runs"]),
+                ("tdarr", &["enqueue", "record-remove"]),
+                ("radarr", &["import-file", "edit"]),
+            ],
+        )],
+    )
+    .await;
+    let who = ("authorization", key.as_str());
+    let (_, detail) = call(&app, "GET", &path, None).await;
+    assert_eq!(detail["controller"]["canRetry"], true, "{detail}");
+    assert!(detail["controller"].get("retryBlocked").is_none());
+    let (_, granted) = call_as(&app, who, "GET", &path, None).await;
+    assert_eq!(granted["controller"]["canRetry"], true, "{granted}");
+    let limited = key_with(
+        &st,
+        "Runs without worker access",
+        vec![Grant::only(Area::Processing, &[(SINGULARR, &["runs"])])],
+    )
+    .await;
+    let (_, restricted) = call_as(&app, ("authorization", &limited), "GET", &path, None).await;
+    assert_eq!(restricted["controller"]["canRetry"], false, "{restricted}");
+    assert!(
+        restricted["controller"]["retryBlocked"]
+            .as_str()
+            .unwrap()
+            .contains("access")
+    );
+    for access in [Access::Read, Access::Act] {
+        st.engines
+            .access
+            .set_actions(
+                &st.pool,
+                &st.journal,
+                ACTOR,
+                "tdarr",
+                &[("record-remove".to_string(), access)],
+            )
+            .await
+            .unwrap();
+        let (_, detail) = call(&app, "GET", &path, None).await;
+        assert_eq!(
+            detail["controller"]["canRetry"],
+            access == Access::Act,
+            "{detail}"
+        );
+    }
+    let mark = "/api/v1/processing/protections/movie-603";
+    let (status, _) = call(&app, "PUT", mark, Some(json!({"reason":"Hold this title"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, detail) = call(&app, "GET", &path, None).await;
+    assert_eq!(detail["controller"]["canRetry"], false);
+    assert_eq!(detail["controller"]["retryBlocked"], protections::PROTECTED);
+    let saved = store::one(&t.pool, &id).await.unwrap().unwrap();
+    for (status, reply) in [
+        call(&app, "POST", &retry, None).await,
+        call_as(&app, who, "POST", &retry, None).await,
+    ] {
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+        assert_eq!(reply["detail"], protections::PROTECTED, "{reply}");
+    }
+    assert_eq!(store::one(&t.pool, &id).await.unwrap().unwrap(), saved);
+    assert!(fake.paths("removeOne").is_empty());
+    assert_eq!(fake.paths("scan").len(), 1);
+
+    // An older plan with no saved key and no direct catalog link still names
+    // the manager record. Check both the desktop offer and a direct retry.
+    sqlx::query("UPDATE processing_runs SET title_id=NULL,plan=plan #- '{frame,protection_title}' WHERE id=$1")
+        .bind(&id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (status, reply) = call(&app, "POST", &retry, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    let (_, detail) = call(&app, "GET", &path, None).await;
+    assert_eq!(detail["controller"]["retryBlocked"], protections::PROTECTED);
+    let (status, _) = call(&app, "DELETE", mark, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, reply) = call_as(&app, who, "POST", &retry, None).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["state"], "queued");
+    t.drop_db().await;
+}
+
+/// Another writer cannot insert the first protection after the last check
+/// but before the run commits. Try a real insert from a second connection at
+/// the journal fence, with no timing assumption about the two transactions.
+#[tokio::test]
+async fn a_retry_serializes_the_first_protection_through_commit() {
+    struct AtCommit(PgPool);
+    #[async_trait::async_trait]
+    impl singularr::core::journal::Fence for AtCommit {
+        async fn check(&self, _: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+            let mut other = self.0.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout = '100ms'")
+                .execute(&mut *other)
+                .await?;
+            let error = sqlx::query("INSERT INTO processing_protections (kind, tmdb_id, set_by) VALUES ('movie',603,'owner')")
+                .execute(&mut *other).await.expect_err("a protection cannot overtake the retry");
+            assert_eq!(
+                error.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("55P03")
+            );
+            other.rollback().await
+        }
+    }
+    let Some(t) = TestDb::new("retry_protection_locked").await else {
+        return;
+    };
+    let place = Place::new("retry-protection-locked");
+    let (fake, st, app, mut deps) = applied(&t, &place, None, "convert-hevc", true).await;
+    let (id, _, enqueue) = late_enqueue(&fake, &st, &app, &deps).await;
+    marked_not_sent(&st, &app, &id, enqueue).await;
+    deps.journal = deps.journal.fenced(Arc::new(AtCommit(t.pool.clone())));
+    let run = runs::retry(&deps, st.engines.processor("tdarr"), &id, ACTOR)
+        .await
+        .unwrap();
+    assert_eq!(run.state, "queued");
     t.drop_db().await;
 }
 
@@ -6565,7 +9842,8 @@ async fn a_hand_back_retry_needs_no_worker() {
     let frame = json!({"integration": "radarr", "type": "radarr", "movie": MOVIE, "file": 456});
     let (id, _, _) = inserted_run(&st, &place, "0000f500", NAMED, frame, None, None, None).await;
     sqlx::query(
-        "UPDATE processing_runs SET state = 'failed', failure = 'import', finished_at = now()
+        "UPDATE processing_runs SET state = 'failed', failure = 'import', finished_at = now(),
+            plan=jsonb_set(plan, '{frame,protection_title}', to_jsonb('movie-603'::text))
           WHERE id = $1",
     )
     .bind(&id)
@@ -6573,6 +9851,24 @@ async fn a_hand_back_retry_needs_no_worker() {
     .await
     .unwrap();
     let app = routes::router(st.clone());
+    use singularr::processing::protections;
+    protections::set(&t.pool, &st.journal, "movie", 603, None, ACTOR)
+        .await
+        .unwrap();
+    let (status, reply) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/processing/runs/{id}/retry"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["detail"], protections::PROTECTED);
+    assert!(
+        protections::clear(&t.pool, &st.journal, "movie", 603, &[], ACTOR)
+            .await
+            .unwrap()
+    );
     let (status, retried) = call(
         &app,
         "POST",
@@ -6869,6 +10165,160 @@ fn check_of<'a>(checks: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {id} in {checks}"))
 }
 
+/// A copied duration tag must not hide an audio track that stops halfway through the video.
+#[tokio::test]
+async fn a_full_duration_tag_cannot_hide_short_audio_packets() {
+    let Some(t) = TestDb::new("verify_tagged_audio").await else {
+        return;
+    };
+    let place = Place::new("verify-tagged-audio");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f70d", EVERY_CHECK).await;
+    assert!(make_av(&output, 1.0, 0.5));
+    let mut bytes = std::fs::read(&output).unwrap();
+    let short = b"00:00:00.500000000";
+    let start = bytes
+        .windows(short.len())
+        .position(|s| s == short)
+        .expect("Matroska audio duration");
+    bytes[start..start + short.len()].copy_from_slice(b"00:00:01.000000000");
+    std::fs::write(&output, bytes).unwrap();
+    output_replaced(&st, &id, &output).await;
+    let probe = singularr::core::media::probe(Path::new(&output))
+        .await
+        .unwrap();
+    let tags = singularr::processing::handback::tracks_of(&probe);
+    assert_eq!(tags.len(), 2);
+    assert!(tags.iter().all(|t| t.seconds == Some(1.0)), "{tags:?}");
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let checks = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output tracks differ from the plan",
+    )
+    .await;
+    let tracks = check_of(&checks, "tracks_agree");
+    assert_eq!(tracks["ok"], false);
+    assert!(
+        (tracks["value"].as_f64().unwrap() - 0.5).abs() < 0.02,
+        "{tracks}"
+    );
+    assert_eq!(check_of(&checks, "video_coverage")["ok"], true);
+    t.drop_db().await;
+}
+
+/// The source has two audio tracks. The output keeps only English. Check the original
+/// and a separately requested language, both using the saved plan and the source tags.
+#[tokio::test]
+async fn a_missing_selected_language_keeps_the_output_for_review() {
+    for (hex, original, choice) in [
+        ("0000f70e", "fre", r#""original""#),
+        ("0000f70f", "eng", r#"{ original_and = ["fre"] }"#),
+    ] {
+        let Some(t) = TestDb::new(&format!("verify_lang_{hex}")).await else {
+            return;
+        };
+        let place = Place::new(&format!("verify-lang-{hex}"));
+        let src = place.source();
+        assert!(
+            std::process::Command::new(FFMPEG)
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x240:rate=25:duration=1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=1000:sample_rate=48000:duration=1",
+                    "-map",
+                    "0:v",
+                    "-map",
+                    "1:a",
+                    "-map",
+                    "1:a",
+                    "-c:v",
+                    "ffv1",
+                    "-c:a",
+                    "flac",
+                    "-metadata:s:a:0",
+                    "language=eng",
+                    "-metadata:s:a:1",
+                    "language=fra",
+                    &src
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let flow = verified_flow(EVERY_CHECK).replace(
+            "kind = \"audio\"",
+            &format!("kind = \"audio\"\nlanguages = {choice}"),
+        );
+        let (fake, st, deps, id, _, output) = movie_hand_back_with(
+            &t,
+            &place,
+            hex,
+            Some("Film (2001) [Bluray-1080p]-[SHH]"),
+            true,
+            &flow,
+        )
+        .await;
+        let measured = singularr::core::media::measure_tracks(
+            &std::fs::File::open(&src).unwrap(),
+            Path::new(&src),
+        )
+        .await
+        .unwrap();
+        assert_eq!(measured.audio_seconds.len(), 2);
+        assert!(
+            measured
+                .audio_seconds
+                .values()
+                .all(|s| (*s - 1.0).abs() < 0.01)
+        );
+        let tracks = singularr::processing::handback::tracks_of(&measured.probe);
+        assert_eq!(tracks.len(), 3);
+        sqlx::query(
+            "UPDATE processing_runs SET plan = jsonb_set(jsonb_set(plan, '{frame,source_tracks}', $2),
+                '{frame,original_language}', to_jsonb($3::text)) WHERE id = $1",
+        ).bind(&id).bind(json!(tracks)).bind(original).execute(&st.pool).await.unwrap();
+        let was = before(&place, &output);
+        singularr::processing::handback::pass(&deps, "tdarr")
+            .await
+            .unwrap();
+        let checks = failed_at_verify(
+            &st,
+            &fake,
+            &id,
+            &place,
+            &output,
+            &was,
+            "Output tracks differ from the plan",
+        )
+        .await;
+        let tracks = check_of(&checks, "tracks_agree");
+        assert_eq!(tracks["ok"], false);
+        assert!(
+            tracks["detail"].as_str().unwrap().contains("selected"),
+            "{tracks}"
+        );
+        t.drop_db().await;
+    }
+}
+
 /// An output whose sound ends half a second before its picture, past the flow's 0.1 s, places
 /// nothing: the run fails at Verify with the value and the bound.
 #[tokio::test]
@@ -7025,6 +10475,139 @@ async fn an_output_within_every_bound_places_with_its_checks_in_the_evidence() {
             - 1.0)
             .abs()
             < 0.05
+    );
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_empty_output_fails_before_verification() {
+    let Some(t) = TestDb::new("empty_before_verify").await else {
+        return;
+    };
+    let place = Place::new("empty-before-verify");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f70c", EVERY_CHECK).await;
+    std::fs::write(&output, []).unwrap();
+    let original = std::fs::read(place.source()).unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    assert_eq!(run.state, "failed");
+    assert_eq!(run.failure.as_deref(), Some("import"));
+    assert_eq!(run.detail.as_deref(), Some("No output in the run folder"));
+    assert!(run.act_id.is_none());
+    assert!(fake.arr.posts.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(place.source()).unwrap(), original);
+    t.drop_db().await;
+}
+
+/// Verification is a local retry. A corrected output must pass every check before placement.
+#[tokio::test]
+async fn a_retry_verifies_the_corrected_output_before_placement() {
+    let Some(t) = TestDb::new("retry_verified_output").await else {
+        return;
+    };
+    let place = Place::new("retry-verified-output");
+    assert!(make_movie(&place.source()));
+    let (fake, st, deps, id, _, output) =
+        verify_hand_back(&t, &place, "0000f70a", EVERY_CHECK).await;
+    let good = std::fs::read(&output).unwrap();
+    // Damage the file in place. Its recorded size and the worker result stay unchanged.
+    std::fs::write(&output, vec![0; good.len()]).unwrap();
+    let was = before(&place, &output);
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    let first = failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output video could not be measured",
+    )
+    .await;
+    assert_eq!(check_of(&first, "tracks_agree")["ok"], false);
+
+    runs::retry(&deps, None, &id, ACTOR).await.unwrap();
+    singularr::processing::handback::pass(&deps, "tdarr")
+        .await
+        .unwrap();
+    failed_at_verify(
+        &st,
+        &fake,
+        &id,
+        &place,
+        &output,
+        &was,
+        "Output video could not be measured",
+    )
+    .await;
+
+    std::fs::write(&output, &good).unwrap();
+    let again = runs::retry(&deps, None, &id, ACTOR).await.unwrap();
+    assert_eq!(again.state, "handing_back");
+    assert!(again.act_id.is_none());
+    assert!(fake.arr.posts.lock().unwrap().is_empty());
+    assert_eq!(std::fs::read(place.source()).unwrap(), was.source);
+    let (_, scan) = placed(&st, &deps, &fake, &id).await;
+    st.outbox().confirm(scan.id, 1, 1).await.unwrap();
+    wait_for(&st.pool, &id, "imported").await;
+    let step = store::steps_of(&st.pool, &id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.index == VERIFY_STEP)
+        .unwrap();
+    assert_eq!(step.state, "done");
+    let evidence = step.evidence.unwrap();
+    assert_eq!(evidence["ok"], true);
+    assert_eq!(evidence["handback"]["ok"], true);
+    for check in ["tracks_agree", "video_coverage", "size"] {
+        assert_eq!(check_of(&evidence["handback"]["checks"], check)["ok"], true);
+    }
+    assert_eq!(store::kept_outputs(&st.pool).await.unwrap().0, 0);
+    t.drop_db().await;
+}
+
+/// The class alone protects the directory if older run records lost their output paths.
+#[tokio::test]
+async fn a_verification_failure_with_missing_paths_is_never_swept() {
+    let Some(t) = TestDb::new("verify_missing_paths").await else {
+        return;
+    };
+    let place = Place::new("verify-missing-paths");
+    assert!(make_movie(&place.source()));
+    let (_, st, deps, id, _, output) = movie_hand_back(&t, &place, "0000f70b", None).await;
+    let kept = std::fs::read(&output).unwrap();
+    sqlx::query(
+        "UPDATE processing_runs SET state = 'failed', failure = 'verify', handback = NULL,
+            result = NULL, output_path = NULL, result_path = NULL,
+            finished_at = now() - interval '30 days', updated_at = now() - interval '30 days'
+          WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&st.pool)
+    .await
+    .unwrap();
+    let run = store::one(&st.pool, &id).await.unwrap().unwrap();
+    let now = chrono::Utc::now();
+    let leftovers = store::controller_leftovers(&st.pool, now, now, 10)
+        .await
+        .unwrap();
+    assert!(leftovers.iter().all(|r| r.id != id));
+    runs::close(&deps, &run).await.unwrap();
+    assert_eq!(std::fs::read(output).unwrap(), kept);
+    assert!(
+        store::one(&st.pool, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .folder_removed_at
+            .is_none()
     );
     t.drop_db().await;
 }
@@ -7229,6 +10812,21 @@ async fn a_verify_step_the_node_was_given_nothing_of_is_verified_by_singularr_an
             Some(json!({"ok": true, "skipped": true})),
         ),
         ("0000f70b", "failed", "failed", Some(json!({"ok": false}))),
+        ("0000f711", "array", "failed", Some(json!([true]))),
+        ("0000f712", "scalar", "failed", Some(json!(true))),
+        (
+            "0000f713",
+            "missing",
+            "failed",
+            Some(json!({"reason":"no verdict"})),
+        ),
+        ("0000f714", "empty", "failed", Some(json!({}))),
+        (
+            "0000f715",
+            "prior",
+            "failed",
+            Some(json!({"handback":{"ok":false,"at":"2026-12-18T12:00:00Z","checks":[]}})),
+        ),
     ] {
         let Some(t) = TestDb::new(&format!("verify_bare_{label}")).await else {
             return;
@@ -7257,7 +10855,8 @@ async fn a_verify_step_the_node_was_given_nothing_of_is_verified_by_singularr_an
             .await
             .unwrap();
         let run = store::one(&st.pool, &id).await.unwrap().unwrap();
-        if label == "failed" {
+        if state == "failed" && label != "prior" {
+            assert!(run.act_id.is_none());
             assert_eq!(
                 (run.state.as_str(), run.detail.as_deref()),
                 ("failed", Some("Output verification did not finish"))

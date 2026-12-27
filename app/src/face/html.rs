@@ -9,6 +9,8 @@ use crate::requests::model::{FaceMyRequest, FaceRules, FaceSession};
 use crate::requests::rules::seasons_text;
 use std::sync::LazyLock;
 
+mod placeholder;
+
 /// Text for an HTML text node or a quoted attribute.
 pub fn esc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -78,25 +80,36 @@ fn state_badge(state: Option<&str>) -> String {
     }
 }
 
-fn document(title: &str, nav: &str, main: &str) -> String {
+fn document(title: &str, nav: &str, main: &str, signin: bool) -> String {
+    let (class, theme, picture, end_picture) = if signin {
+        (
+            r#" class="rq-signin""#,
+            r##"<meta name="theme-color" media="(min-width: 1024px) and (prefers-color-scheme: light)" content="#f3eee7">
+<meta name="theme-color" media="(min-width: 1024px)" content="#161311">"##,
+            r#"<picture><source media="(min-width: 1024px) and (prefers-color-scheme: light)" srcset="/brand/requests-light.svg">"#,
+            "</picture>",
+        )
+    } else {
+        ("", "", "", "")
+    };
     format!(
         r##"<!doctype html>
-<html lang="en">
+<html lang="en"{class}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <meta name="referrer" content="no-referrer">
 <title>{} · Singularr Requests</title>
-<meta name="theme-color" content="#0e0d15">
+{theme}<meta name="theme-color" content="#0e0d15">
 <link rel="icon" href="/brand/favicon.ico" sizes="48x48">
 <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="stylesheet" href="/assets/requests.css?v=seerr-18a90b4">
+<link rel="stylesheet" href="/assets/requests.css?v=signin-280">
 </head>
 <body>
-<header class="rq-top"><a class="rq-brand" href="/"><img src="/brand/requests-dark.svg" alt="Singularr Requests" width="1232" height="178"></a>{nav}</header>
+<header class="rq-top"><a class="rq-brand" href="/">{picture}<img src="/brand/requests-dark.svg" alt="Singularr Requests" width="1232" height="178">{end_picture}</a>{nav}</header>
 <main class="rq-main" id="main">
 {main}
 </main>
@@ -127,12 +140,16 @@ pub fn page(shell: &Shell<'_>, title: &str, main: &str) -> String {
         link(Here::Search, "/search", "Search"),
         link(Here::MyRequests, "/requests", "My requests"),
     );
-    document(title, &nav, main)
+    document(title, &nav, main, false)
 }
 
 /// A page for a person who is not signed in.
 pub fn public_page(title: &str, main: &str) -> String {
-    document(title, "", main)
+    document(title, "", main, false)
+}
+
+fn signin_page(title: &str, main: &str) -> String {
+    document(title, "", main, true)
 }
 
 /// The sign-in page.
@@ -140,7 +157,7 @@ pub fn signin(message: Option<&str>) -> String {
     let note = message
         .map(|m| format!(r#"<p class="rq-error" role="alert">{}</p>"#, esc(m)))
         .unwrap_or_default();
-    public_page(
+    signin_page(
         "Sign in",
         &format!(
             r#"<h1>Sign in</h1>
@@ -154,7 +171,7 @@ pub fn signin(message: Option<&str>) -> String {
 
 /// Plex has verified this person. The owner can use their numeric account ID to admit them.
 pub fn admission_required(plex_account_id: i64) -> String {
-    public_page(
+    signin_page(
         "Viewer access needed",
         &format!(
             r#"<h1>Viewer access needed</h1>
@@ -201,7 +218,11 @@ pub fn requested(items: &[FaceMyRequest]) -> Option<String> {
         .iter()
         .filter(|r| r.source == "intent")
         .max_by_key(|r| (r.asked_at, r.id))?;
-    let name = r.title.as_deref().unwrap_or("a title");
+    let name = r
+        .title
+        .as_deref()
+        .filter(|name| crate::core::safe_label(name))
+        .unwrap_or("a title");
     let scope = request_scope(r);
     let quality = if r.is_4k { " in 4K" } else { "" };
     Some(format!("You requested {name}{scope}{quality}"))
@@ -209,7 +230,7 @@ pub fn requested(items: &[FaceMyRequest]) -> Option<String> {
 
 /// While Plex has not confirmed the sign-in yet: the page asks again by itself.
 pub fn waiting() -> String {
-    public_page(
+    signin_page(
         "Waiting for Plex",
         r#"<h1>Waiting for Plex</h1>
 <p>Confirm the sign-in in the Plex window. This page checks again every few seconds.</p>
@@ -229,6 +250,7 @@ pub struct Card<'a> {
     pub title: &'a str,
     pub year: Option<i32>,
     pub poster_path: Option<&'a str>,
+    pub poster_hash: Option<&'a str>,
     pub state: Option<&'a str>,
     pub ratings: &'a [RatingSource],
 }
@@ -239,12 +261,16 @@ pub fn title_href(kind: &str, tmdb_id: i64) -> String {
     format!("/{segment}/{tmdb_id}")
 }
 
-fn poster(path: Option<&str>, alt: &str) -> String {
+fn poster(path: Option<&str>, alt: &str, hash: Option<&str>) -> String {
     match image_url(path, POSTER_SIZE) {
-        Some(url) => format!(
-            r#"<img class="rq-poster" src="{}" alt="{}" loading="lazy" width="342" height="513" referrerpolicy="no-referrer">"#,
-            esc(&url),
-            esc(alt)
+        Some(url) => placeholder::under(
+            format!(
+                r#"<img class="rq-poster" src="{}" alt="{}" loading="lazy" width="342" height="513" referrerpolicy="no-referrer">"#,
+                esc(&url),
+                esc(alt)
+            ),
+            "rq-poster",
+            hash,
         ),
         None => r#"<div class="rq-poster-none" aria-hidden="true"></div>"#.to_string(),
     }
@@ -442,7 +468,7 @@ pub fn cards(items: &[Card<'_>], selection: Option<&[&str]>) -> String {
         out.push_str(&format!(
             r#"<li class="rq-card"><a href="{}">{}<div class="rq-card-title">{}{}</div>{year}{ratings}</a></li>"#,
             title_href(c.kind, c.tmdb_id),
-            poster(c.poster_path, ""),
+            poster(c.poster_path, "", c.poster_hash),
             esc(c.title),
             state_badge(c.state)
         ));
@@ -506,12 +532,14 @@ pub fn search(
     page(shell, "Search", &main)
 }
 
-/// The plain statement on every request: this is a test run.
-pub const REQUEST_GUIDANCE: &str = r#"<p class="rq-note">Single episodes go to the owner for review. Movie and season requests are recorded for reference.</p>"#;
+/// Explain when the viewer's selection may go to the request service.
+pub const REQUEST_GUIDANCE: &str = r#"<p class="rq-note">Single episodes go to the owner for review. If the owner enables delivery, movie and season requests can go to the request service in your name.</p>"#;
 
 /// One season on a show's page, with its state.
 pub struct SeasonRow<'a> {
     pub number: i32,
+    /// The viewer's previous choice when the form needs confirmation.
+    pub selected: Option<bool>,
     pub name: Option<&'a str>,
     pub episodes: i32,
     pub state: Option<&'a str>,
@@ -566,6 +594,7 @@ fn related_section(t: &TmdbTitle, selection: Option<&[&str]>) -> String {
                 title: &r.title,
                 year: r.year,
                 poster_path: r.poster.as_deref(),
+                poster_hash: t.details.artwork.poster(&r.kind, id, r.poster.as_deref()),
                 state: r.state.as_deref(),
                 ratings: &r.rating_sources,
             })
@@ -626,7 +655,8 @@ pub fn title(
                     return format!(r#"<div class="rq-season-row"><span class="rq-season"><span class="rq-season-name">{}{episodes}</span></span><a href="{}/season/0" aria-label="Choose an episode in Specials">Choose a special</a></div>"#, esc(&name), title_href("show", t.tmdb_id));
                 }
                 let input = if matches!(s.state, None | Some("partial")) {
-                    format!(r#"<input type="checkbox" name="seasons" value="{}" id="season-{}">"#, s.number, s.number)
+                    let checked = if s.selected.unwrap_or(open.len() == 1) { " checked" } else { "" };
+                    format!(r#"<input type="checkbox" name="seasons" value="{}" id="season-{}"{checked}>"#, s.number, s.number)
                 } else {
                     format!(r#"<input type="checkbox" disabled id="season-{}">"#, s.number)
                 };
@@ -654,18 +684,10 @@ pub fn title(
             )
         } else {
             // The button names the action and its scope: the one season open, or the ones picked.
-            let (rows, button) = if open.len() == 1 {
-                let only = format!(
-                    r#"<input type="checkbox" name="seasons" value="{0}" id="season-{0}">"#,
-                    open[0].number
-                );
-                let picked = format!(
-                    r#"<input type="checkbox" name="seasons" value="{0}" id="season-{0}" checked>"#,
-                    open[0].number
-                );
-                (rows.replacen(&only, &picked, 1), "Request this season")
+            let button = if open.len() == 1 {
+                "Request this season"
             } else {
-                (rows, "Request selected seasons")
+                "Request selected seasons"
             };
             format!(
                 r#"<form method="post" action="{action}"><fieldset class="rq-seasons"><legend>Choose seasons to request</legend>{rows}</fieldset><p class="rq-facts">{}</p><button class="rq-button" type="submit">{button}</button></form>"#,
@@ -700,6 +722,28 @@ pub fn title(
             )
         })
         .unwrap_or_default();
+    let art = if art.is_empty() {
+        art
+    } else {
+        placeholder::under(
+            art,
+            "rq-title-poster",
+            t.details
+                .artwork
+                .poster(kind, t.tmdb_id, t.poster_path.as_deref()),
+        )
+    };
+    let backdrop = if backdrop.is_empty() {
+        backdrop
+    } else {
+        placeholder::under(
+            backdrop,
+            "rq-title-backdrop",
+            t.details
+                .artwork
+                .backdrop(kind, t.tmdb_id, t.backdrop_path.as_deref()),
+        )
+    };
     let visual = if art.is_empty() {
         ""
     } else {
@@ -960,6 +1004,19 @@ fn request_status(r: &FaceMyRequest) -> String {
             }
             .to_string()
         }
+        ("intent", "connected_queued") => "Waiting to send".to_string(),
+        ("intent", "connected_checking") => "Waiting for confirmation".to_string(),
+        ("intent", "connected_not_sent") => "Request did not go through".to_string(),
+        ("intent", "connected_split") => "Decisions by season".to_string(),
+        ("intent", "connected_pending") => "Awaiting approval".to_string(),
+        ("intent", "connected_approved") => "Approved".to_string(),
+        ("intent", "connected_declined") => "Declined".to_string(),
+        ("intent", "connected_failed") => "Failed".to_string(),
+        ("intent", "connected_processing") => "Downloading".to_string(),
+        ("intent", "connected_available") => "Available".to_string(),
+        ("intent", "connected_removed") => "Removed".to_string(),
+        ("intent", "connected_completed") => "Completed".to_string(),
+        ("intent", status) if status.starts_with("connected_") => "Awaiting an update".to_string(),
         ("intent", "new") => "Requested, checking".to_string(),
         ("intent", "shadow") => match r.gate.as_deref() {
             Some("decline") => "Recorded · Outside request rules".to_string(),
@@ -974,13 +1031,50 @@ fn request_status(r: &FaceMyRequest) -> String {
             "declined" => "Declined".to_string(),
             "failed" => "Failed".to_string(),
             "removed" => "Removed".to_string(),
-            other => other.to_string(),
+            _ => "Awaiting an update".to_string(),
         },
+    }
+}
+
+fn next_step(r: &FaceMyRequest) -> &'static str {
+    if r.needs_identity
+        && matches!(r.status.as_str(), "requested" | "approved")
+        && r.gate.as_deref() != Some("decline")
+    {
+        return "Open the episode and check its title before confirming.";
+    }
+    if !r.native {
+        return "";
+    }
+    match r.status.as_str() {
+        "requested" => "The library owner will review this request.",
+        "approved" => "Waiting for a matching release.",
+        "downloading" => "Delivery is in progress.",
+        "importing" => "Waiting for the library to verify the files.",
+        "failed" => "The library owner can check this request. You do not need to send it again.",
+        "declined"
+            if r.gate_reason
+                .as_deref()
+                .is_none_or(|reason| !crate::requests::native::household_message(reason)) =>
+        {
+            "Ask the library owner about this decision."
+        }
+        _ => "",
     }
 }
 
 /// My requests: the person's own, newest first.
 pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&str>) -> String {
+    history_page(shell, items, message, 1, false)
+}
+
+pub(super) fn history_page(
+    shell: &Shell<'_>,
+    items: &[FaceMyRequest],
+    message: Option<&str>,
+    number: u32,
+    more: bool,
+) -> String {
     let note = message
         .map(|m| format!(r#"<p class="rq-note" role="status">{}</p>"#, esc(m)))
         .unwrap_or_default();
@@ -991,7 +1085,11 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
             r#"<ul class="rq-list rq-my-requests" aria-label="Requests, newest first">"#,
         );
         for r in items {
-            let name = r.title.clone().unwrap_or_else(|| "A title".to_string());
+            let name = r
+                .title
+                .as_deref()
+                .filter(|name| crate::core::safe_label(name))
+                .unwrap_or("A title");
             let year = r.year.map(|y| format!(" ({y})")).unwrap_or_default();
             let seasons = request_scope(r);
             let quality = if r.is_4k { ", 4K" } else { "" };
@@ -999,10 +1097,10 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
                 Some(id) => format!(
                     r#"<a href="{}">{}{}</a>"#,
                     title_href(&r.kind, id),
-                    esc(&name),
+                    esc(name),
                     esc(&year)
                 ),
-                None => format!("{}{}", esc(&name), esc(&year)),
+                None => format!("{}{}", esc(name), esc(&year)),
             };
             let episode_link = match (
                 r.kind.as_str(),
@@ -1028,29 +1126,63 @@ pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&
             let reason = r
                 .gate_reason
                 .as_deref()
-                .filter(|_| {
+                .filter(|text| {
                     r.source == "intent"
-                        && (r.episode_number.is_none() || (r.native && r.status == "declined"))
+                        && crate::requests::native::household_message(text)
+                        && if r.native {
+                            r.status == "declined"
+                                || (r.gate.as_deref() == Some("trim") && r.status != "failed")
+                        } else {
+                            r.episode_number.is_none()
+                        }
                 })
                 .map(|g| format!(r#"<span class="rq-facts">{}</span>"#, esc(g)))
                 .unwrap_or_default();
+            let step = match next_step(r) {
+                "" => String::new(),
+                why => format!(r#"<span class="rq-facts">{why}</span>"#),
+            };
+            let status = r.status.strip_prefix("connected_").unwrap_or(&r.status);
+            let status = match status {
+                "requested" | "new" | "approved" | "pending" | "declined" | "removed"
+                | "available" | "processing" | "failed" | "queued" | "importing"
+                | "downloading" | "awaitingPlex" | "completed" | "shadow" | "checking"
+                | "not_sent" | "split" => status,
+                _ => "unknown",
+            };
             out.push_str(&format!(
-                r#"<li><div><strong>{link}</strong><span class="rq-facts">{}{}{} · {}</span>{episode_link}{reason}</div><span class="rq-request-status" data-status="{}">{}</span></li>"#,
+                r#"<li><div><strong>{link}</strong><span class="rq-facts">{}{}{} · {}</span>{episode_link}{reason}{step}</div><span class="rq-request-status" data-status="{}">{}</span></li>"#,
                 if r.kind == "show" { "Show" } else { "Movie" },
                 esc(&seasons),
                 quality,
                 r.asked_at.format("%-d %b %Y"),
-                esc(&r.status),
+                status,
                 esc(&request_status(r))
             ));
         }
         out.push_str("</ul>");
         out
     };
+    let mut nav = String::new();
+    if number > 1 {
+        nav.push_str(&format!(
+            r#"<a rel="prev" href="/requests?page={}">Newer requests</a> "#,
+            number - 1
+        ));
+    }
+    if more && number < u32::MAX {
+        nav.push_str(&format!(
+            r#"<a rel="next" href="/requests?page={}">Older requests</a>"#,
+            number + 1
+        ));
+    }
+    if !nav.is_empty() {
+        nav = format!(r#"<nav aria-label="Request history">{nav}</nav>"#);
+    }
     page(
         shell,
         "My requests",
-        &format!("<h1>My requests</h1>{note}{list}"),
+        &format!("<h1>My requests</h1>{note}{list}{nav}"),
     )
 }
 
@@ -1145,6 +1277,37 @@ mod tests {
         assert!(waiting().contains(r#"http-equiv="refresh""#));
     }
 
+    #[test]
+    fn desktop_signin_theme_is_scoped_to_plex_entry_pages() {
+        for page in [
+            signin(None),
+            signin(Some("Something <unexpected>")),
+            signin_shared("https://example.org"),
+            waiting(),
+            admission_required(101),
+        ] {
+            assert!(page.contains(r#"<html lang="en" class="rq-signin">"#));
+            assert!(page.contains("/brand/requests-light.svg"));
+            assert!(!page.contains("<unexpected>"));
+        }
+        assert!(!public_page("Notice", "Message").contains("rq-signin"));
+    }
+
+    /// Render public fixture pages for tools/test_requests_signin.py.
+    #[test]
+    #[ignore = "desktop browser fixtures"]
+    fn desktop_signin_examples() {
+        let pages = [
+            signin(None),
+            signin(Some("Plex unavailable. Try again in a moment.")),
+            waiting(),
+            admission_required(123456789),
+        ];
+        for page in pages {
+            println!("DESKTOP_SIGNIN {}", serde_json::to_string(&page).unwrap());
+        }
+    }
+
     fn a_title(kind: crate::catalog::model::TitleKind) -> TmdbTitle {
         TmdbTitle {
             details: Default::default(),
@@ -1187,6 +1350,7 @@ mod tests {
         assert!(movie.contains(r#"href="/manifest.webmanifest""#));
 
         let row = |number, state| SeasonRow {
+            selected: None,
             number,
             name: None,
             episodes: 8,
@@ -1222,6 +1386,39 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "render pages for the desktop season confirmation check"]
+    fn desktop_season_example() {
+        let viewer = person(false);
+        let shell = Shell {
+            person: &viewer,
+            owner_url: None,
+            poster_sources: None,
+            here: Here::Title,
+        };
+        let row = |number, state, selected| SeasonRow {
+            number,
+            state,
+            selected: Some(selected),
+            name: None,
+            episodes: 8,
+        };
+        let page = title(
+            &shell,
+            &a_title(crate::catalog::model::TitleKind::Show),
+            &[],
+            None,
+            &[
+                row(1, None, true),
+                row(2, Some("requested"), false),
+                row(3, None, false),
+            ],
+            None,
+            Some("Some seasons could not be requested. Review your selection. Nothing was sent."),
+        );
+        println!("DESKTOP_SEASON {}", serde_json::to_string(&page).unwrap());
+    }
+
+    #[test]
     fn native_movies_are_held_and_native_series_keep_episode_requests_open() {
         use crate::catalog::model::TitleKind;
         let viewer = person(false);
@@ -1243,6 +1440,7 @@ mod tests {
         assert!(movie.contains("disabled>In Plex</button>"));
         assert!(!movie.contains(">Request this movie<"));
         let season = SeasonRow {
+            selected: None,
             number: 1,
             name: None,
             episodes: 1,
@@ -1284,6 +1482,7 @@ mod tests {
             .seasons
             .iter()
             .map(|s| SeasonRow {
+                selected: None,
                 number: s.number,
                 name: s.name.as_deref(),
                 episodes: s.episodes,
@@ -1448,6 +1647,86 @@ mod tests {
         item.gate_reason = Some("Not this one".into());
         let page = my_requests(&shell, std::slice::from_ref(&item), None);
         assert!(page.contains("Declined") && page.contains("Not this one"));
+        item.status = "approved".into();
+        item.gate = Some("trim".into());
+        item.gate_reason = Some("Season 1 approved / Season 2 declined".into());
+        let page = my_requests(&shell, std::slice::from_ref(&item), None);
+        assert!(page.contains("Season 1 approved / Season 2 declined"));
+        item.status = "declined".into();
+        item.gate = Some("decline".into());
+        for private in [
+            "Client secret: PRIVATE",
+            "Auth: PRIVATE",
+            "NZBGet failed",
+            "Cannot import Movies/PRIVATE/movie.mkv",
+            "Sonarr job 12",
+            "/media/PRIVATE/file.mkv",
+            "https://test.invalid/?token=PRIVATE",
+            "PRIVATE@example.org",
+        ] {
+            item.gate_reason = Some(private.into());
+            let page = history_page(&shell, std::slice::from_ref(&item), None, 2, true);
+            assert!(!page.contains(private) && page.contains("Ask the library owner"));
+            assert!(page.contains("/requests?page=1") && page.contains("/requests?page=3"));
+        }
+        item.status = "failed".into();
+        item.gate_reason = Some("PRIVATE worker error".into());
+        item.title = Some("https://test.invalid/?token=PRIVATE".into());
+        let page = history_page(&shell, std::slice::from_ref(&item), None, 1, false);
+        assert!(page.contains("library owner can check") && !page.contains("PRIVATE"));
+        assert!(!requested(&[item]).unwrap().contains("PRIVATE"));
+    }
+
+    #[test]
+    fn my_requests_explains_waiting_and_confirmed_site_decisions() {
+        let viewer = person(false);
+        let shell = Shell {
+            person: &viewer,
+            owner_url: None,
+            poster_sources: None,
+            here: Here::MyRequests,
+        };
+        let mut item = FaceMyRequest {
+            needs_identity: false,
+            source: "intent".into(),
+            id: 11,
+            kind: "show".into(),
+            tmdb_id: Some(44),
+            seasons: vec![1, 2],
+            episode_number: None,
+            title: Some("Example & Co".into()),
+            year: Some(2024),
+            asked_at: Utc::now(),
+            status: String::new(),
+            gate: Some("approve".into()),
+            gate_reason: None,
+            poster_path: None,
+            is_4k: false,
+            native: false,
+        };
+        for (status, label) in [
+            ("queued", "Waiting to send"),
+            ("checking", "Waiting for confirmation"),
+            ("not_sent", "Request did not go through"),
+            ("pending", "Awaiting approval"),
+            ("approved", "Approved"),
+            ("declined", "Declined"),
+            ("processing", "Downloading"),
+            ("failed", "Failed"),
+            ("removed", "Removed"),
+            ("completed", "Completed"),
+            ("available", "Available"),
+            ("other", "Awaiting an update"),
+        ] {
+            item.status = format!("connected_{status}");
+            assert_eq!(request_status(&item), label);
+        }
+        item.status = "connected_split".into();
+        item.gate_reason = Some("Season 1 approved / Season 2 declined".into());
+        let page = my_requests(&shell, std::slice::from_ref(&item), None);
+        assert!(page.contains("Decisions by season"));
+        assert!(page.contains("Season 1 approved / Season 2 declined"));
+        assert!(page.contains("Example &amp; Co") && !page.contains("connected_"));
     }
 
     #[test]
@@ -1584,6 +1863,7 @@ mod tests {
                 title: "Signal Coast",
                 year: Some(2026),
                 poster_path: None,
+                poster_hash: None,
                 state: None,
                 ratings: &facts,
             }],
@@ -1689,6 +1969,7 @@ mod tests {
         )
         .unwrap();
         let rows = [SeasonRow {
+            selected: None,
             number: 1,
             name: Some("Season one"),
             episodes: 2,
@@ -1763,6 +2044,88 @@ mod tests {
     }
 
     #[test]
+    fn desktop_viewer_artwork() {
+        let viewer = person(false);
+        let shell = Shell {
+            person: &viewer,
+            owner_url: None,
+            poster_sources: None,
+            here: Here::Title,
+        };
+        let fixture = |wide: bool| {
+            let (w, h) = if wide { (40, 20) } else { (20, 30) };
+            let rgba: Vec<u8> = (0..h)
+                .flat_map(|y| {
+                    (0..w).flat_map(move |x| {
+                        if x + y < 24 {
+                            [15, 70, 132, 255]
+                        } else {
+                            [180, 124, 61, 255]
+                        }
+                    })
+                })
+                .collect();
+            singularr_platform::smtp::base64(
+                &crate::metadata::thumbhash::encode(w, h, &rgba).unwrap(),
+            )
+        };
+        let poster = fixture(false);
+        let wide = fixture(true);
+        let mut t = a_title(crate::catalog::model::TitleKind::Movie);
+        t.poster_path = Some("/poster.png".into());
+        t.backdrop_path = Some("/backdrop.png".into());
+        let render = |t: &TmdbTitle| title(&shell, t, &[], None, &[], None, None);
+        let plain = render(&t);
+        assert!(!plain.contains("data-thumbhash"));
+        let key = |path: &str| ("movie".to_owned(), 42, path.to_owned());
+        t.details
+            .artwork
+            .posters
+            .insert(key("/poster.png"), "invalid<value>".into());
+        t.details
+            .artwork
+            .backdrops
+            .insert(key("/backdrop.png"), "AAAAAAAA".into());
+        assert_eq!(render(&t), plain);
+        t.details
+            .artwork
+            .posters
+            .insert(key("/poster.png"), poster.clone());
+        t.details
+            .artwork
+            .backdrops
+            .insert(key("/backdrop.png"), wide);
+        let detail = render(&t);
+        assert_eq!(detail.matches("data-thumbhash=").count(), 2);
+        assert_eq!(detail.matches("<rect width=").count(), 2);
+        let list = discover(
+            &shell,
+            &[(
+                "Popular movies",
+                vec![Card {
+                    kind: "movie",
+                    tmdb_id: 42,
+                    title: "Signal Coast",
+                    year: Some(2026),
+                    poster_path: Some("/poster.png"),
+                    poster_hash: Some(&poster),
+                    state: None,
+                    ratings: &[],
+                }],
+            )],
+            true,
+        );
+        assert_eq!(list.matches("data-thumbhash=").count(), 1);
+        for page in [&detail, &list] {
+            assert!(!page.contains("<script") && !page.contains(" style="));
+        }
+        println!(
+            "DESKTOP_VIEWER_ART {}",
+            serde_json::json!({"detail":detail,"discover":list,"plain":plain,"csp":crate::face::routes::CSP})
+        );
+    }
+
+    #[test]
     fn a_title_card_links_to_its_page_with_its_state() {
         let html = cards(
             &[Card {
@@ -1771,6 +2134,7 @@ mod tests {
                 title: "A Show",
                 year: Some(2008),
                 poster_path: Some("/p.jpg"),
+                poster_hash: None,
                 state: Some("requested"),
                 ratings: &[],
             }],

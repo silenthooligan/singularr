@@ -235,6 +235,7 @@ pub async fn pass(
 ) -> Result<Passed, String> {
     let started = Instant::now();
     let status = processor.status().await.map_err(|e| e.to_string())?;
+    let status_at = Utc::now();
     // The status call is small: its round trip is the service's latency.
     let took = started.elapsed();
     let service = processor.id();
@@ -383,6 +384,7 @@ pub async fn pass(
     }
     if let Some(nodes) = &status.nodes {
         counts.insert("nodes".to_string(), json!(nodes.len()));
+        counts.insert("nodes_observed_at".to_string(), json!(status_at));
         counts.insert(
             "workers_busy".to_string(),
             json!(nodes.iter().map(|n| n.busy).sum::<i64>()),

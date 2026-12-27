@@ -56,10 +56,12 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   DATA="$ID-data"
   # The owner's own installation: no proxy, password sign-in.
   OWN="$ID-own"
+  RECOVERY="$ID-recovery"
   cleanup() {
-    docker rm -f "$ID-curl" "$ID-face-curl" "$ID-own-curl" "$OFF-curl" "$APP" "$FACE" "$OWN" "$OFF" "$ID-pg" "$ID-meili" >/dev/null 2>&1 || true
+    docker rm -f "$RECOVERY-curl" "$RECOVERY" "$ID-curl" "$ID-face-curl" "$ID-own-curl" "$OFF-curl" "$APP" "$FACE" "$OWN" "$OFF" "$ID-pg" "$ID-meili" >/dev/null 2>&1 || true
+    docker network rm "$RECOVERY" >/dev/null 2>&1 || true
     docker network rm "$ID" >/dev/null 2>&1 || true
-    docker volume rm "$DATA" "$OWN-data" "$OFF_DATA" >/dev/null 2>&1 || true
+    docker volume rm "$RECOVERY-data" "$DATA" "$OWN-data" "$OFF_DATA" >/dev/null 2>&1 || true
     # The backups volume of the image's backup checks, when they began: a run stopped between
     # its making and its removal leaves no dump behind.
     if [ -n "${BACKUPS:-}" ]; then
@@ -128,7 +130,7 @@ else
   [ -x "$BIN" ] || { echo "no $BIN: run cargo build --release -p singularr first" >&2; exit 2; }
   cd "$ROOT/target/release"
   env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$DATABASE_URL" \
-    SINGULARR_LISTEN="127.0.0.1:$PORT" SINGULARR_WEB_DIR="$ROOT/web" \
+    SINGULARR_LISTEN="127.0.0.1:$PORT" SINGULARR_WEB_DIR="$ROOT/web" SINGULARR_LEPTOS_SITE="$ROOT/target/site" \
     SINGULARR_POLICY="$ROOT/rules/policy.toml" SINGULARR_OWNER_EMAILS=owner@example.com \
     RADARR_URL=http://127.0.0.1:9 SONARR_URL=http://127.0.0.1:9 \
     SINGULARR_TRUSTED_PROXY_IPS=127.0.0.1 SINGULARR_EDGE_TOKEN="$TOKEN" SINGULARR_SYNC_ENABLED=false RUST_LOG=info \
@@ -257,13 +259,27 @@ check "old lab address moves" 302 "" "$BASE/rules/lab?name=x"
 check "summary" 200 '"requests_pending"' "${OWNER[@]}" "$BASE/api/v1/summary"
 check "unknown page" 404 "js/pages/notfound.js" "$BASE/no-such-page"
 
+# A made-up name gets the missing page even when the package route is on.
+# Check only files from this build, with the same names the browser would use.
+leptos_files_off() {
+  local file
+  if [ -z "$1" ]; then
+    echo "skip  no Leptos package files in this build"
+    return
+  fi
+  while IFS= read -r file; do
+    [ -n "$file" ] || continue
+    check "no leptos file without its flag, $file" 404 "js/pages/notfound.js" "$BASE$file"
+  done <<<"$1"
+}
+
 # The Leptos interface (image mode, SMOKE_LEPTOS=1): /shell rendered on the server with a nonce of
 # its own in its policy, and the build's files under /pkg. The web client's checks above ran beside
 # it. With SMOKE_BROWSER_IMAGE (the fleet's playwright-runner image), a browser in the app's
 # network loads /shell until it hydrates, and three of the web client's pages
 # (tools/smoke_leptos.py). Then the flag's default: a second, short container of the same image
 # without the flag, where /shell and /pkg are the web client's: nothing there. Without
-# SMOKE_LEPTOS the app container itself has no flag, and the same two checks run against it.
+# SMOKE_LEPTOS the app container itself has no flag, and the checks run against its own installed files.
 if [ -n "${SMOKE_IMAGE:-}" ] && [ "${SMOKE_LEPTOS:-}" = 1 ]; then
   check "leptos shell" 200 'data-hydrated="false"' "$BASE/shell"
   shell="$(req -sS -D - "$BASE/shell" | tr -d '\r' || true)"
@@ -278,9 +294,9 @@ if [ -n "${SMOKE_IMAGE:-}" ] && [ "${SMOKE_LEPTOS:-}" = 1 ]; then
   else
     echo "FAIL  leptos shell, a cache may keep it"; fail=1
   fi
-  built="$(grep -oE '/pkg/singularr\.[A-Za-z0-9_-]+\.(js|wasm|css)' <<<"$shell" | sort -u)"
+  built="$(grep -oE '/pkg/singularr\.[A-Za-z0-9_-]+\.(js|wasm|css)' <<<"$shell" | sort -u || true)"
   for kind in js wasm css; do
-    file="$(grep -E "\.$kind\$" <<<"$built" | head -n 1)"
+    file="$(grep -E "\.$kind\$" <<<"$built" | head -n 1 || true)"
     if [ -n "$file" ]; then
       check "leptos build file, $kind" 200 "" "$BASE$file"
     else
@@ -314,11 +330,11 @@ if [ -n "${SMOKE_IMAGE:-}" ] && [ "${SMOKE_LEPTOS:-}" = 1 ]; then
       sleep 0.5
     done
     if [ "$off_up" = 1 ]; then
-      # check() asks through EXEC: this container's curl for the two checks, then the app's again.
+      # check() asks through EXEC: this container's curl for the shell and its files, then the app's again.
       ON_EXEC=("${EXEC[@]}")
       EXEC=(docker exec "$OFF-curl")
       check "no leptos shell without its flag (a second container)" 404 "js/pages/notfound.js" "$BASE/shell"
-      check "no leptos files without its flag (a second container)" 404 "js/pages/notfound.js" "$BASE/pkg/x"
+      leptos_files_off "$built"
       EXEC=("${ON_EXEC[@]}")
     else
       echo "FAIL  the image without the Leptos flag did not come up; its log:"
@@ -331,7 +347,23 @@ if [ -n "${SMOKE_IMAGE:-}" ] && [ "${SMOKE_LEPTOS:-}" = 1 ]; then
   fi
 else
   check "no leptos shell without its flag" 404 "js/pages/notfound.js" "$BASE/shell"
-  check "no leptos files without its flag" 404 "js/pages/notfound.js" "$BASE/pkg/x"
+  # No enabled shell to list its files. Read the names from the installed
+  # package in an image, or the local build beside the test binary.
+  if [ -n "${SMOKE_IMAGE:-}" ]; then
+    if ! built="$(docker exec "$APP" sh -c '
+      for file in /app/site/pkg/singularr.*; do
+        [ -f "$file" ] || continue
+        printf "/pkg/%s\n" "${file##*/}"
+      done')"; then
+      echo "FAIL  could not list the image's Leptos files"; fail=1
+    fi
+  else
+    built="$(for file in "$ROOT"/target/site/pkg/singularr.*; do
+      [ -f "$file" ] || continue
+      printf '/pkg/%s\n' "${file##*/}"
+    done)"
+  fi
+  leptos_files_off "$built"
 fi
 
 # The health check: `singularrd health` asks /readyz at the listen address. It says ready. It
@@ -642,15 +674,32 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   fi
 fi
 
-# Backups (image mode; singularr::backup). The image's pg_dump and pg_restore are PostgreSQL 18's.
+# A stop ends the job runtime, then the process: exit 0 inside the 15 s a compose stop allows.
+if [ -n "${SMOKE_IMAGE:-}" ]; then
+  stop_began="$(date +%s)"
+  docker stop -t 15 "$APP" >/dev/null 2>&1 || true
+  stop_took=$(( $(date +%s) - stop_began ))
+  stop_code="$(docker inspect -f '{{.State.ExitCode}}' "$APP" 2>/dev/null || echo none)"
+  stop_log="$(docker logs "$APP" 2>&1 || true)"
+  if [ "$stop_code" = 0 ] && [ "$stop_took" -lt 15 ] \
+      && grep -qF "the job runtime stopped" <<<"$stop_log"; then
+    echo "ok    a stop ends the job runtime, then the process (${stop_took} s)"
+  else
+    echo "FAIL  a stop: exit $stop_code after ${stop_took} s, the job runtime's stop logged $(grep -cF 'the job runtime stopped' <<<"$stop_log") times"; fail=1
+  fi
+fi
+
+# Backups (image mode; singularr::backup). The Debian package uses 19. The private Void test target still uses 18.
 # `singularrd backup` writes a backup into a new volume at /backups, as the public compose file
 # mounts one; `singularrd restore` loads it into a second, empty database, and `singularrd
 # restore-check` into a third, which it reads back: Verified. Each runs in a container of its own
-# on the read-only root, with the data volume, where the backup makes the connection key.
+# on the read-only root. The restore uses a new data volume with only the smoke key.
 if [ -n "${SMOKE_IMAGE:-}" ]; then
+  source "$ROOT/tools/smoke-recovery.sh"
+  recovery_fixture
   for tool in pg_dump pg_restore; do
     said="$(docker run --rm "$SMOKE_IMAGE" "$tool" --version 2>&1 || true)"
-    if grep -qE "^$tool \(PostgreSQL\) 18\." <<<"$said"; then
+    if grep -qE "^$tool \(PostgreSQL\) ${SMOKE_PG_CLIENT_MAJOR:-19}\." <<<"$said"; then
       echo "ok    $tool in the image: ${said#* (PostgreSQL) }"
     else
       echo "FAIL  $tool in the image: $said"; fail=1
@@ -663,9 +712,10 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
       || { echo "FAIL  the database $db was not made"; fail=1; }
   done
   in_image() { # database, then the arguments of singularrd
-    local db="$1"; shift
+    local db="$1" data="$DATA"; shift
+    if [ "$db" = restored ]; then data="$RECOVERY-data"; fi
     docker run --rm --network "$ID" --read-only --tmpfs /tmp:size=64m \
-      -v "$DATA:/data" -v "$BACKUPS:/backups" \
+      -v "$data:/data" -v "$BACKUPS:/backups" \
       -e DATABASE_URL="postgres://singularr:$PASS@$ID-pg:5432/$db" \
       "$SMOKE_IMAGE" /app/singularrd "$@" 2>&1
   }
@@ -677,11 +727,13 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
     -c "stat -c '%u %a' '${folder:-/backups/none}'" 2>&1 || true)"
   if [ -n "$folder" ] && [ "$mode" = "10001 700" ]; then
     echo "ok    singularrd backup: $folder, uid 10001, mode 0700"
+    recovery_storage
   else
     echo "FAIL  singularrd backup ($mode): $said"; fail=1
   fi
   if [ -n "$folder" ] && said="$(in_image restored restore "$folder")"; then
     echo "ok    singularrd restore into an empty database"
+    recovery_first_start
   else
     echo "FAIL  singularrd restore: $said"; fail=1
   fi
@@ -723,21 +775,6 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   docker volume rm "$BACKUPS" >/dev/null 2>&1 || true
 fi
 
-# A stop ends the job runtime, then the process: exit 0 inside the 15 s a compose stop allows.
-if [ -n "${SMOKE_IMAGE:-}" ]; then
-  stop_began="$(date +%s)"
-  docker stop -t 15 "$APP" >/dev/null 2>&1 || true
-  stop_took=$(( $(date +%s) - stop_began ))
-  stop_code="$(docker inspect -f '{{.State.ExitCode}}' "$APP" 2>/dev/null || echo none)"
-  stop_log="$(docker logs "$APP" 2>&1 || true)"
-  if [ "$stop_code" = 0 ] && [ "$stop_took" -lt 15 ] \
-      && grep -qF "the job runtime stopped" <<<"$stop_log"; then
-    echo "ok    a stop ends the job runtime, then the process (${stop_took} s)"
-  else
-    echo "FAIL  a stop: exit $stop_code after ${stop_took} s, the job runtime's stop logged $(grep -cF 'the job runtime stopped' <<<"$stop_log") times"; fail=1
-  fi
-fi
-
 # The startup printout must hold no secret: the token of this run is one.
 save_log
 if grep -qF -- "$TOKEN" "$LOG"; then
@@ -766,4 +803,5 @@ echo "smoke: every check passed"
 
 if [ -n "${SMOKE_IMAGE:-}" ]; then
   bash "$ROOT/tools/smoke-placement.sh"
+  bash "$ROOT/tools/smoke-requests.sh"
 fi

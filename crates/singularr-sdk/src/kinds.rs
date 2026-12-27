@@ -109,6 +109,14 @@ pub struct FormatBook {
     pub refreshed_at: Option<DateTime<Utc>>,
 }
 
+/// Which manager labels on a title came from complete, unambiguous records.
+/// A missing entry means the adapter cannot attest to either field.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedLabels {
+    pub profile: bool,
+    pub tags: bool,
+}
+
 /// What one titles read changed in a [`FormatBook`]: the entries it wrote or replaced, the files
 /// whose entries go, the new time of a read that asked about every file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -490,6 +498,69 @@ impl ManagerCommand {
     }
 }
 
+/// The exact settings a rule evaluated. File id zero means no file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportMovie {
+    pub integration: String,
+    pub movie_id: i64,
+    pub tmdb_id: i64,
+    pub file_id: i64,
+    pub relative_path: Option<String>,
+    pub monitored: bool,
+    pub tags: Vec<i64>,
+    pub profile_id: i64,
+    pub root: String,
+    pub path: String,
+}
+
+/// Evidence for a single Radarr import. Dates and sizes must still
+/// match that manager's history and movie file at submission time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportEvidence {
+    pub before: ImportMovie,
+    /// Persist this operation start before sending. Reuse it during recovery.
+    pub started: DateTime<Utc>,
+    pub bytes: i64,
+    pub added: DateTime<Utc>,
+    pub import_id: i64,
+    pub imported: DateTime<Utc>,
+    pub grab_id: i64,
+    pub grabbed: DateTime<Utc>,
+    pub download_id: String,
+}
+
+/// These are separate operations with independent permissions and
+/// receipts. A missing answer must be resolved with a read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportRecovery {
+    Recycle,
+    MarkFailed(RecoveryReceipt),
+}
+
+/// Exact history record observed after a submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryReceipt {
+    pub id: i64,
+    pub at: DateTime<Utc>,
+}
+
+/// A tag change names the precise additions and removals. Monitoring can only be enabled.
+/// A folder change keeps the name and uses a configured root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportEdit {
+    Monitor,
+    AddTags(Vec<(i64, String)>),
+    /// Remove only explicit mapped labels and apply any additions in the same update.
+    ChangeTags {
+        add: Vec<(i64, String)>,
+        remove: Vec<(i64, String)>,
+    },
+    Folder {
+        root: String,
+        profile: Option<(i64, String)>,
+    },
+}
+
 /// Storage facts reported by a connector in its own filesystem namespace.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReportedFolder {
@@ -553,6 +624,15 @@ pub trait LibraryEngine: Send + Sync {
     ) -> Result<(Vec<TitleFacts>, FormatChanges), EngineError> {
         Ok((self.titles().await?, FormatChanges::default()))
     }
+    /// Read the same titles, optionally keeping which labels were resolved on
+    /// each engine title id. No additional manager reads are required.
+    async fn titles_with_labels(
+        &self,
+        book: &FormatBook,
+        _labels: Option<&mut BTreeMap<i64, ResolvedLabels>>,
+    ) -> Result<(Vec<TitleFacts>, FormatChanges), EngineError> {
+        self.titles_with(book).await
+    }
     /// The files of one title. Used for shows.
     async fn files(&self, engine_title_id: i64) -> Result<Vec<FileFacts>, EngineError>;
     async fn queue(&self) -> Result<Vec<QueueItem>, EngineError>;
@@ -569,6 +649,60 @@ pub trait LibraryEngine: Send + Sync {
     /// The newest `limit` records of the manager's history, every kind of event, newest
     /// first.
     async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError>;
+    /// Acknowledgment alone cannot verify a change. Never repeat a
+    /// submission to recover a lost response. Use import_edit_confirmed.
+    async fn edit_import(
+        &self,
+        _before: &ImportMovie,
+        _edit: &ImportEdit,
+        _check: &dyn SendCheck,
+    ) -> Result<ManagerActed, EngineError> {
+        Ok(ManagerActed::NotOffered)
+    }
+
+    /// Re-read the same movie and compare the entire intended settings.
+    async fn import_edit_confirmed(
+        &self,
+        _before: &ImportMovie,
+        _edit: &ImportEdit,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
+    /// First check the original media, rule approval and eligibility
+    /// in the caller. Never treat a history match as proof of file contents.
+    async fn recover_import(
+        &self,
+        _source: &ImportEvidence,
+        _operation: ImportRecovery,
+        _check: &dyn SendCheck,
+    ) -> Result<ManagerActed, EngineError> {
+        Ok(ManagerActed::NotOffered)
+    }
+
+    /// Evidence in the manager alone. File absence cannot establish
+    /// physical recovery from a recycle bin.
+    async fn import_recovery_confirmed(
+        &self,
+        _source: &ImportEvidence,
+        _operation: ImportRecovery,
+    ) -> Result<Option<RecoveryReceipt>, EngineError> {
+        Ok(None)
+    }
+
+    /// Whether the movie manager reports a recycle bin location. A location
+    /// is not evidence that a file can be moved there or recovered.
+    async fn movie_recycle_bin(&self) -> Result<Option<bool>, EngineError> {
+        Ok(None)
+    }
+    /// A complete first page for comparing movie imports. A display history
+    /// may skip incomplete rows and cannot establish that a match is unique.
+    async fn movie_import_history(
+        &self,
+        _limit: u32,
+    ) -> Result<Option<Vec<HistoryEntry>>, EngineError> {
+        Ok(None)
+    }
     /// The manager's wanted list: monitored titles it is missing, or with `cutoff` the
     /// ones it holds below the cutoff of their profile. At most `limit` entries.
     async fn wanted(&self, cutoff: bool, limit: u32) -> Result<WantedPage, EngineError>;
@@ -964,6 +1098,8 @@ pub struct SiteRequest {
     pub requested_by: String,
     /// Seerr's id of the requesting account.
     pub requested_by_id: Option<i64>,
+    /// False when only an update time was available for ordinary sync.
+    pub creation_reported: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: Option<DateTime<Utc>>,
     /// Seasons asked for, sorted. Empty for a movie.
@@ -1133,6 +1269,26 @@ pub struct ServerItem {
     pub files: Option<Vec<ServerFile>>,
 }
 
+/// Readable files and the shows for which every listed episode could be
+/// associated with a part. The catalog still checks the reported episode
+/// count before using this evidence to establish a missing episode.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EpisodeInventory {
+    pub files: Vec<ServerFile>,
+    pub readable_shows: std::collections::HashSet<String>,
+}
+
+/// Only the subtitle facts needed by the library. Never retain the server's stream URL.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct SubtitleTrack {
+    pub language: Option<String>,
+    pub codec: Option<String>,
+    /// None when the listing cannot distinguish a separate file from an embedded track.
+    pub external: Option<bool>,
+    pub forced: Option<bool>,
+}
+
 /// One file of a movie or of episodes, as a media server's listing names it (Plex's `Part` of a
 /// `Media`): where it is, its size and what the server read of it. A file Plex lists under two
 /// or more episodes is one file holding each of them.
@@ -1140,6 +1296,8 @@ pub struct ServerItem {
 pub struct ServerFile {
     /// The server's id of the file: Plex's part id.
     pub id: i64,
+    /// This part belongs to an identified version the server can open in full.
+    pub readable: bool,
     /// The movie or the show the file belongs to, by the server's key.
     pub item_key: String,
     /// The season and the episodes an episode's file holds; none for a movie.
@@ -1163,6 +1321,7 @@ pub struct ServerFile {
     /// The languages of the audio and subtitle streams, where the listing gives them.
     pub audio_languages: Vec<String>,
     pub subtitle_languages: Vec<String>,
+    pub subtitle_tracks: Option<Vec<SubtitleTrack>>,
     /// The edition title of the movie it belongs to (`Director's Cut`).
     pub edition: Option<String>,
     pub added: Option<DateTime<Utc>>,
@@ -1268,6 +1427,8 @@ pub struct ServerSession {
     pub rating_key: Option<String>,
     /// An episode's show, by the server's key of the show.
     pub show_key: Option<String>,
+    /// Album cover for a music session, scoped to this server.
+    pub album_key: Option<String>,
     /// The server's id of the session, unique while it plays.
     pub session_id: Option<String>,
     /// The person's account on the server, by the server's id of it.
@@ -1442,6 +1603,19 @@ pub trait MediaServer: Send + Sync {
     ) -> Result<Option<Vec<ServerFile>>, EngineError> {
         Ok(None)
     }
+    /// Adapters without episode coverage evidence still contribute their files.
+    async fn episode_inventory(
+        &self,
+        section: &ServerSection,
+    ) -> Result<Option<EpisodeInventory>, EngineError> {
+        Ok(self
+            .episode_files(section)
+            .await?
+            .map(|files| EpisodeInventory {
+                files,
+                ..EpisodeInventory::default()
+            }))
+    }
     async fn artists(&self, section: &str) -> Result<Vec<ServerArtist>, EngineError>;
     async fn albums(&self, section: &str) -> Result<Vec<ServerAlbum>, EngineError>;
     async fn tracks(&self, section: &str) -> Result<Vec<ServerTrack>, EngineError>;
@@ -1572,8 +1746,47 @@ pub trait PlayHistory: Send + Sync {
     ) -> Result<HistoryPage, EngineError>;
 }
 
-/// A Seerr site, read-only in stage 1: its requests, its title lookups, its discover
-/// lists. Approving, declining and requesting are stage 2.
+/// A standard request for one movie or a set of whole seasons.
+/// A single episode cannot be converted to a season here.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SiteScope {
+    Movie,
+    Seasons(Vec<i32>),
+}
+
+/// The mapped account and exact title a request belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SiteSubmission {
+    pub user_id: i64,
+    pub tmdb_id: i64,
+    pub scope: SiteScope,
+}
+
+/// The newest receipt, if any, for the selected account before a submit.
+/// Store with the original intent before sending. Contains no account details
+/// beyond the numeric requester already required for that submission.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteRequestView {
+    pub integration: String,
+    pub site: String,
+    pub endpoint: String,
+    pub request: SiteSubmission,
+    pub total: u32,
+    pub newest: Option<(i64, DateTime<Utc>)>,
+    pub observed_at: DateTime<Utc>,
+}
+
+/// The verified request status and any distinct decisions for its seasons.
+/// A missing season decision cannot be inferred from the overall status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteReceipt {
+    pub request_status: i32,
+    pub season_statuses: BTreeMap<i32, Option<i32>>,
+}
+
+/// A request site. A submission returns a number for later verification.
+/// A read of that number must confirm the selected scope and account.
 #[async_trait]
 pub trait RequestSite: Send + Sync {
     /// The integration id.
@@ -1582,6 +1795,64 @@ pub trait RequestSite: Send + Sync {
     fn site(&self) -> &str;
     async fn status(&self) -> Result<EngineInfo, EngineError>;
     async fn count(&self) -> Result<SiteRequestCount, EngineError>;
+    /// The configured submission endpoint, without its raw address.
+    fn request_endpoint(&self) -> Option<String> {
+        None
+    }
+
+    /// Require direct evidence from this endpoint before relying on a local mapping.
+    async fn requester_matches(&self, _user: i64, _plex: i64) -> bool {
+        false
+    }
+
+    /// Capture the requester's latest receipt before a submission.
+    async fn request_view(
+        &self,
+        _request: &SiteSubmission,
+    ) -> Result<SiteRequestView, EngineError> {
+        Err(EngineError::NotSent {
+            engine: self.id().to_string(),
+            message: "This site cannot check earlier requests.".into(),
+        })
+    }
+
+    /// Recover an exact new request without submitting. This establishes
+    /// that the request exists, not which client created it.
+    async fn recover_request(
+        &self,
+        _request: &SiteSubmission,
+        _before: &SiteRequestView,
+        _started: DateTime<Utc>,
+    ) -> Result<Option<(i64, SiteReceipt)>, EngineError> {
+        Err(EngineError::NotSent {
+            engine: self.id().to_string(),
+            message: "This site cannot check interrupted requests.".into(),
+        })
+    }
+
+    /// Send at most once. A receipt number alone does not confirm the request.
+    async fn submit_request(
+        &self,
+        _request: &SiteSubmission,
+        _check: &dyn SendCheck,
+    ) -> Result<i64, EngineError> {
+        Err(EngineError::NotSent {
+            engine: self.id().to_string(),
+            message: "This site cannot submit requests.".into(),
+        })
+    }
+    /// Read a receipt without resubmitting. Only return the status of an
+    /// exact match to the request, including the requesting account.
+    async fn request_status(
+        &self,
+        _id: i64,
+        _request: &SiteSubmission,
+    ) -> Result<SiteReceipt, EngineError> {
+        Err(EngineError::NotSent {
+            engine: self.id().to_string(),
+            message: "This site cannot verify requests.".into(),
+        })
+    }
     /// One page of every request, newest first.
     async fn requests(&self, take: u32, skip: u32) -> Result<SiteRequestPage, EngineError>;
     /// One page of the site's accounts, oldest first.
@@ -1593,6 +1864,8 @@ pub trait RequestSite: Send + Sync {
     fn supports_ratings(&self) -> bool {
         false
     }
+    /// Mark each outbound ratings read with `CallKind::Ratings` so a provider
+    /// outage leaves the site's request and account reads available.
     async fn ratings(
         &self,
         _kind: TitleKind,

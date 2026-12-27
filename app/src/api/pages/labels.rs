@@ -292,37 +292,7 @@ pub fn unreleased(status: Option<&str>) -> bool {
     )
 }
 
-/// The stage of one download: `unassigned` (no manager owns it), `downloading`, `importing`
-/// (done and still in a manager's queue), `seeding` (a torrent that is done), `completed` (a
-/// usenet download that is done) or `failed` (a usenet download its client gave up on).
-///
-/// A torrent is done once all of it is there. A usenet download is done once its client
-/// completed it (`status`, in the words of the port's `DownloadStatus`). Until then it is
-/// downloaded, verified, repaired and unpacked. It stays `downloading` the whole time.
-pub fn queue_stage(
-    orphan: bool,
-    progress: f64,
-    in_queue: bool,
-    usenet: bool,
-    status: Option<&str>,
-) -> &'static str {
-    if orphan {
-        "unassigned"
-    } else if usenet {
-        match status {
-            Some("failed") => "failed",
-            Some("completed") if in_queue => "importing",
-            Some("completed") => "completed",
-            _ => "downloading",
-        }
-    } else if progress < 1.0 {
-        "downloading"
-    } else if in_queue {
-        "importing"
-    } else {
-        "seeding"
-    }
-}
+pub use crate::workflows::automatic::queue_stage;
 
 /// A queue stage that is no longer in motion: a torrent that seeds, a usenet download its
 /// client is done with, completed or failed, a download whose import was refused.

@@ -304,16 +304,13 @@ pub async fn save_access(
 }
 
 /// A row saved for every action (`*`) becomes one row per action of `actions`, in one
-/// statement. Each keeps the value, author and time of the row. The `*` row goes. With no
-/// action the row stays as it is.
+/// statement. Each keeps the value, author and time of the row. Always
+/// consume the wildcard, even when no action qualifies for a blanket grant.
 pub async fn expand_saved(
     conn: &mut PgConnection,
     integration: &str,
     actions: &[&str],
 ) -> Result<(), sqlx::Error> {
-    if actions.is_empty() {
-        return Ok(());
-    }
     sqlx::query(
         "WITH star AS (
              DELETE FROM integration_access WHERE integration = $1 AND action = '*'

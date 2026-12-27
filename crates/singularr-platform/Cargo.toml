@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 # The way out's types and rules. `outbound` hands the recorded transport on (`testkit`).
-singularr-sdk = { workspace = true, features = ["testkit"] }
+singularr-sdk = { workspace = true, features = ["openapi", "testkit"] }
 # The types the server and the browser share (`access::ActionView` re-exports one), with their
 # schemas for the OpenAPI document.
 singularr-api = { workspace = true, features = ["openapi"] }

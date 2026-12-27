@@ -364,6 +364,184 @@ pub enum Verdict {
     Unmatched,
 }
 
+fn names_season(name: &str, season: i32) -> bool {
+    static SEASON: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:s([0-9]{1,4})e|(?:^|[^a-z0-9])([0-9]{1,2})x)[0-9]").unwrap()
+    });
+    SEASON.captures_iter(name).any(|m| {
+        m.get(1)
+            .or_else(|| m.get(2))
+            .and_then(|n| n.as_str().parse().ok())
+            == Some(season)
+    })
+}
+
+/// A conservative span, used only to hold a placement. Neither parser's
+/// first episode alone rules out a second copy elsewhere in this range.
+fn episode_range(name: &str) -> Option<std::ops::RangeInclusive<i32>> {
+    // Both parsers may stop at the first full marker in S01E02-S01E03.
+    // Count E markers even with a version suffix. Only NxNN needs a
+    // left boundary and a short season, to avoid dimensions like 1280x720.
+    static MARKER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)e[0-9]+|(?:^|[^a-z0-9])[0-9]{1,2}x[0-9]{2,3}").unwrap());
+    // The second number of a range can omit the marker entirely.
+    static RANGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:v[0-9]+)?[ ._]*(?:[\p{Pd}+&~,]|to)[ ._]*([0-9][a-z0-9]*)").unwrap()
+    });
+    static RESOLUTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:[0-9]{3,4}x[0-9]{3,4}|(?:480|576|720|1080|2160|4320)[pi])$").unwrap()
+    });
+    // In 1x09-1x10 the second 1 is the season. Read the episode here
+    // too since "to1x10" has no separator for the outer scanner.
+    static NUMBERED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^[0-9]{1,2}x([0-9]{2,3})").unwrap());
+    let mut numbers = Vec::new();
+    for marker in MARKER.find_iter(name) {
+        let first = marker.as_str().rsplit(['e', 'E', 'x', 'X']).next()?;
+        numbers.push(first.parse::<i32>().unwrap_or(i32::MAX));
+        let mut rest = &name[marker.end()..];
+        while let Some(m) = RANGE.captures(rest) {
+            if RESOLUTION.is_match(&m[1]) {
+                break;
+            }
+            let next = if let Some(token) = NUMBERED.captures(&m[1]) {
+                token[1].parse()
+            } else {
+                m[1].split(|c: char| !c.is_ascii_digit()).next()?.parse()
+            };
+            numbers.push(next.unwrap_or(i32::MAX));
+            rest = &rest[m.get(0)?.end()..];
+        }
+    }
+    if numbers.len() < 2 {
+        return None;
+    }
+    Some(*numbers.iter().min()?..=*numbers.iter().max()?)
+}
+
+/// A more permissive parser must not turn an episode range into one
+/// episode. Multiple edition markers cannot prove one cut either.
+pub(super) fn unambiguous_name(name: &str, file: &FileRow, row: &ImportRow) -> bool {
+    if !row.show() {
+        let lower = name.to_ascii_lowercase();
+        return lower.matches("{edition-").count() <= 1
+            && (!lower.contains("{edition-") || parse_library_name(name).edition.is_some());
+    }
+    if episode_range(name).is_some() {
+        return false;
+    }
+    let a = parse_library_name(name);
+    let b = release::parse(name);
+    let single = |episodes: &[u16]| {
+        episodes.is_empty() || (episodes.len() == 1 && file.episodes == [i32::from(episodes[0])])
+    };
+    single(&a.episodes)
+        && single(&b.episodes)
+        && [a.season, b.season]
+            .into_iter()
+            .flatten()
+            .all(|n| Some(i32::from(n)) == file.season)
+}
+
+fn replacement<'a>(
+    mine: &[&'a Held],
+    row: &ImportRow,
+    file: &FileRow,
+    title: &Title,
+    editions: &EditionList,
+) -> Option<&'a Held> {
+    let candidate = if row.show() {
+        let [only] = mine else {
+            return None;
+        };
+        if file.episodes.len() != 1
+            || only.episodes != file.episodes
+            || only.season != file.season
+            || file.season != row.season
+            || !row.episodes.contains(&file.episodes[0])
+        {
+            return None;
+        }
+        *only
+    } else {
+        let cut = file.cut.as_deref()?;
+        let incoming = if file.matched_by.as_deref() == Some("release") {
+            editions.read_release(&release::parse(&row.release))
+        } else {
+            editions.read_file(file.name())
+        };
+        if incoming.key != cut || !incoming.also.is_empty() || cut.starts_with("other:") {
+            return None;
+        }
+        // A release fallback supplies missing evidence only. An obfuscated
+        // filename can still explicitly identify a different cut.
+        let own = editions.read_file(file.name());
+        let release = editions.read_release(&release::parse(&row.release));
+        if [own, release]
+            .iter()
+            .any(|read| !read.also.is_empty() || (read.marked && read.key != cut))
+        {
+            return None;
+        }
+        let mut same = mine.iter().copied().filter(|h| {
+            let read = editions.read_file(&h.name);
+            read.key == cut || read.also.iter().any(|key| key == cut)
+        });
+        let one = same.next()?;
+        if same.next().is_some() || !editions.read_file(&one.name).also.is_empty() {
+            return None;
+        }
+        one
+    };
+    if !unambiguous_name(&candidate.name, file, row)
+        || !unambiguous_name(file.name(), file, row)
+        || (!row.show() && !unambiguous_name(&row.release, file, row))
+    {
+        return None;
+    }
+    // A directory match alone cannot authorize moving a file for another title.
+    let parsed = release::parse(&candidate.name);
+    if !parsed
+        .title
+        .as_deref()
+        .is_some_and(|s| title_words(s) == title_words(&title.wanted.title))
+        || parsed
+            .year
+            .is_some_and(|y| Some(i32::from(y)) != title.wanted.year)
+        || (!row.show() && parsed.year.is_none() && !IDS.is_match(&candidate.name))
+    {
+        return None;
+    }
+    if ![
+        candidate.below.as_str(),
+        file.relative.as_str(),
+        row.release.as_str(),
+    ]
+    .iter()
+    .all(|s| consistent_ids(s, title))
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+pub(super) fn consistent_ids(name: &str, title: &Title) -> bool {
+    for c in IDS.captures_iter(name) {
+        let Ok(value) = c[2].trim_start_matches("tt").parse::<i64>() else {
+            return false;
+        };
+        let ours = match c[1].to_ascii_lowercase().as_str() {
+            "tmdb" => title.wanted.tmdb,
+            "tvdb" => title.wanted.tvdb,
+            _ => title.wanted.imdb,
+        };
+        if ours != Some(value) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Decide one matched file against what the library holds.
 pub async fn decide_file(
     file: &FileRow,
@@ -378,6 +556,15 @@ pub async fn decide_file(
     let mut wanted = title.wanted.clone();
     let mine: Vec<&Held> = if row.show() {
         let season = file.season.unwrap_or(0);
+        // A parser may return only the first episode or none at all. Check
+        // the whole span before either normal placement or replacement.
+        if held.iter().any(|h| {
+            episode_range(&h.name)
+                .is_some_and(|span| file.episodes.iter().any(|e| span.contains(e)))
+                && (h.season.is_none_or(|s| s == season) || names_season(&h.name, season))
+        }) {
+            return Err(io::Error::other(UNKNOWN));
+        }
         wanted.episode = Some((season, file.episodes.first().copied().unwrap_or(0)));
         wanted.edition = None;
         held.iter()
@@ -447,10 +634,9 @@ pub async fn decide_file(
     };
     // The current file a replacement names: of the same cut, or holding the episode.
     let replaced = if matches!(verdict, Verdict::Wait(UPGRADE_HELD)) {
-        let cut = file.cut.as_deref();
-        let same = mine
-            .iter()
-            .find(|h| row.show() || cut.is_none_or(|k| editions.read_file(&h.name).key == k));
+        // A pass may suggest an upgrade with incomplete evidence. Only expose a
+        // replacement target when exactly one unambiguous file is eligible.
+        let same = replacement(&mine, row, file, title, editions);
         match same {
             Some(h) => {
                 let (root, below) = (h.root.clone(), h.below.clone());
@@ -521,6 +707,27 @@ mod tests {
                 ..Wanted::default()
             },
             ..Title::default()
+        }
+    }
+
+    #[test]
+    fn dimensions_after_the_episode_are_not_ranges() {
+        for name in [
+            "1x09-1x10",
+            "1x09-1x10v2",
+            "S01E09-10",
+            "1x09 to1x10",
+            "S01E09 to1x10",
+        ] {
+            assert_eq!(super::episode_range(name), Some(9..=10), "{name}");
+        }
+        let span = super::episode_range("S01E01-S01E03").unwrap();
+        assert!(span.contains(&2) && span.contains(&3) && !span.contains(&4));
+        for name in ["S01E02-1080p", "S01E02 - 1280x720", "1x02-720P"] {
+            assert!(super::episode_range(name).is_none(), "{name}");
+        }
+        for name in ["S01E02-03v2", "S01E02-03-1080p", "1x02-03", "S01E02-E03"] {
+            assert!(super::episode_range(name).is_some(), "{name}");
         }
     }
 

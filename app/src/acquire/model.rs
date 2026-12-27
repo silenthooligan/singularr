@@ -60,6 +60,12 @@ pub struct SearchScope {
 #[serde(rename_all = "camelCase")]
 pub struct ProfileRef {
     pub id: String,
+    /// The profile reported for this exact title by the selected instance.
+    pub manager_profile: Option<String>,
+    /// A release was judged under the first profile for this manager.
+    pub fallback: bool,
+    /// The current policy still maps the observed name to the profile used.
+    pub mapping_current: bool,
     pub label: String,
     pub min_score: i32,
     /// The score at which a held file is good enough. Null: no cutoff.

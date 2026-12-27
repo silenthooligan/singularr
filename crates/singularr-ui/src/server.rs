@@ -111,6 +111,22 @@ mod tests {
             .collect()
     }
 
+    /// Use the executor Leptos itself calls. A separate copy of the executor
+    /// dependency would leave this task without a runtime.
+    #[tokio::test]
+    async fn the_site_starts_the_executor_used_by_leptos() {
+        let _site = site();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        leptos::task::spawn(async move {
+            let _ = send.send("ready");
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), receive)
+            .await
+            .expect("Leptos did not run the task")
+            .expect("the task stopped before it answered");
+        assert_eq!(result, "ready");
+    }
+
     /// One route, `/shell`: the routes of the app are [`PATHS`], and each renders in order.
     #[tokio::test]
     async fn every_route_renders_in_order() {

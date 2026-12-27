@@ -2,7 +2,7 @@ use super::*;
 use singularr::face::session::{new_token, token_sha256};
 use singularr::requests::store as rs;
 
-async fn sign_viewer(face: &PgPool, id: i64) -> Result<String, sqlx::Error> {
+pub(super) async fn sign_viewer(face: &PgPool, id: i64) -> Result<String, sqlx::Error> {
     let token = new_token();
     rs::insert_session(
         face,
@@ -14,7 +14,12 @@ async fn sign_viewer(face: &PgPool, id: i64) -> Result<String, sqlx::Error> {
     Ok(token)
 }
 
-async fn ask_show(face: &PgPool, cookie: &str, seasons: &[i32], episode: Option<i32>) -> i64 {
+pub(super) async fn ask_show(
+    face: &PgPool,
+    cookie: &str,
+    seasons: &[i32],
+    episode: Option<i32>,
+) -> i64 {
     rs::insert_intent(
         face,
         cookie,
@@ -32,6 +37,101 @@ async fn ask_show(face: &PgPool, cookie: &str, seasons: &[i32], episode: Option<
     .await
     .unwrap();
     rs::face_my_requests(face, cookie).await.unwrap()[0].id
+}
+
+#[tokio::test]
+async fn connected_preview_requires_the_same_allowed_requester_at_intake() {
+    let Some(t) = TestDb::new("connected_preview").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let changed = sign_viewer(&face, 1_000_007).await.unwrap();
+    let removed = sign_viewer(&face, 1_000_009).await.unwrap();
+    let blocked = sign_viewer(&face, 1_000_001).await.unwrap();
+    rs::insert_intent(
+        &face,
+        &changed,
+        &rs::IntentWrite {
+            kind: "movie",
+            tmdb_id: 603,
+            seasons: &[],
+            episode_number: None,
+            episode_tmdb_id: None,
+            episode_tvdb_id: None,
+            title: Some("Example movie"),
+            year: None,
+        },
+    )
+    .await
+    .unwrap();
+    let show = ask_show(&face, &removed, &[2], None).await;
+    let owner = ask_show(&face, &blocked, &[3], None).await;
+    sqlx::raw_sql(
+        "UPDATE seerr_users SET seerr_user_id=70 WHERE seerr_user_id=7;
+         DELETE FROM seerr_users WHERE seerr_user_id=9;",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    rs::set_portal_viewer(&t.pool, 1_000_001, "Owner", false)
+        .await
+        .unwrap();
+    let current = sign_viewer(&face, 1_000_007).await.unwrap();
+    let good = ask_show(&face, &current, &[4], None).await;
+
+    let journal = Journal::new();
+    for expected in [4, 0] {
+        assert_eq!(
+            singularr::requests::intents::process_new(&t.pool, &journal, &request_rules())
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let page = singularr::requests::intents::list(&t.pool, Some("shadow"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(page.total, 4);
+    for receipt in page.items {
+        let outcome = receipt.outcome.unwrap();
+        assert_eq!(outcome["sent"], false);
+        let events: Vec<serde_json::Value> = sqlx::query_scalar(
+            "SELECT body FROM events WHERE kind='request_intent_shadowed' AND subject_id=$1",
+        )
+        .bind(receipt.id.to_string())
+        .fetch_all(&t.pool)
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["would_send"], outcome["would_send"]);
+        if receipt.id == good {
+            assert_eq!(outcome["would_send"]["body"]["userId"], 70);
+            assert_eq!(
+                outcome["would_send"]["body"]["seasons"],
+                serde_json::json!([4])
+            );
+            continue;
+        }
+        let original = if receipt.id == show {
+            assert_eq!(receipt.seasons, vec![2]);
+            9
+        } else if receipt.id == owner {
+            assert_eq!(receipt.seasons, vec![3]);
+            1
+        } else {
+            assert_eq!(receipt.tmdb_id, 603);
+            7
+        };
+        assert_eq!(receipt.seerr_user_id, Some(original));
+        assert!(
+            outcome["would_send"].is_null(),
+            "stale requester {original}"
+        );
+        assert_eq!(outcome["hold"], "requester_changed");
+        assert_eq!(events[0]["hold"], outcome["hold"]);
+    }
+    drop_role(t, &role, face).await;
 }
 
 async fn saved_gate(pool: &PgPool, id: i64) -> serde_json::Value {
@@ -397,5 +497,100 @@ async fn a_sign_in_and_a_request_wait_for_an_in_flight_revocation() {
     assert!(signin.is_err());
     assert!(intake.is_err());
     assert!(rs::new_intents(&t.pool, 1).await.unwrap().is_empty());
+    drop_role(t, &role, face).await;
+}
+
+/// Independent tabs, then a fresh session, sharing only a Plex subject. The
+/// role receives no lock privilege and sees no other viewer's history.
+#[tokio::test]
+async fn household_limit_and_history_survive_parallel_tabs_and_a_new_session() {
+    use rs::Submitted::{HourlyLimit, Recorded};
+    let Some(t) = TestDb::new("request_limit").await else {
+        return;
+    };
+    let (role, face) = face_role(&t).await;
+    for id in [9091, 9092] {
+        rs::set_portal_viewer(&t.pool, id, "Same name", true)
+            .await
+            .unwrap();
+    }
+    let first = sign_viewer(&face, 9091).await.unwrap();
+    let other = sign_viewer(&face, 9092).await.unwrap();
+    let limit = singularr::face::routes::REQUESTS_PER_HOUR as i64;
+    let movie = |id| rs::IntentWrite {
+        kind: "movie",
+        tmdb_id: id,
+        seasons: &[],
+        episode_number: None,
+        episode_tmdb_id: None,
+        episode_tvdb_id: None,
+        title: Some("Film"),
+        year: Some(2000),
+    };
+    for n in 1..limit {
+        assert_eq!(
+            rs::submit_intent(&face, &first, &movie(n), limit)
+                .await
+                .unwrap(),
+            Recorded
+        );
+    }
+    let a = movie(100);
+    let b = movie(101);
+    let (left, right) = tokio::join!(
+        rs::submit_intent(&face, &first, &a, limit),
+        rs::submit_intent(&face, &first, &b, limit)
+    );
+    assert!(matches!(
+        (left.unwrap(), right.unwrap()),
+        (Recorded, HourlyLimit) | (HourlyLimit, Recorded)
+    ));
+    let again = sign_viewer(&face, 9091).await.unwrap();
+    assert_eq!(
+        rs::submit_intent(&face, &again, &movie(102), limit)
+            .await
+            .unwrap(),
+        HourlyLimit
+    );
+    assert_eq!(
+        rs::submit_intent(&face, &other, &movie(102), limit)
+            .await
+            .unwrap(),
+        Recorded
+    );
+    assert_eq!(
+        rs::face_history(&face, &again, 1).await.unwrap().0.len(),
+        limit as usize
+    );
+    for n in 200..235 {
+        sqlx::query("UPDATE request_intents SET created_at=now()-interval '2 hours' WHERE plex_account_id=9091").execute(&t.pool).await.unwrap();
+        assert_eq!(
+            rs::submit_intent(&face, &again, &movie(n), limit)
+                .await
+                .unwrap(),
+            Recorded
+        );
+    }
+    let (mut newest, more) = rs::face_history(&face, &again, 1).await.unwrap();
+    assert!(more);
+    let (older, end) = rs::face_history(&face, &again, 2).await.unwrap();
+    assert!(!end);
+    newest.extend(older);
+    let ids: std::collections::BTreeSet<_> = newest.iter().map(|r| r.tmdb_id.unwrap()).collect();
+    assert_eq!(ids.len(), limit as usize + 35);
+    assert!(!ids.contains(&102));
+    let mine = rs::face_history(&face, &other, 1).await.unwrap().0;
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].tmdb_id, Some(102));
+    rs::set_portal_viewer(&t.pool, 9091, "Same name", false)
+        .await
+        .unwrap();
+    assert!(
+        rs::face_history(&face, &again, 1)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
     drop_role(t, &role, face).await;
 }

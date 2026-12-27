@@ -45,7 +45,7 @@
 use super::model::{
     DIRECT_PLAY, Follower, HISTORY_EVERY, HISTORY_EVERY_DEFAULT, KEEP_ADDRESSES, KEEP_FOR,
     PlayRecord, Reading, closeness, from_history_play, from_server_play, from_session, merge,
-    same_play, same_play_apart,
+    same_play, tautulli_apart,
 };
 use super::store;
 use crate::catalog::store as catalog_store;
@@ -207,7 +207,7 @@ pub async fn absorb(
         stored = store::tautulli_alone(conn, alone.tautulli, &record, alone.since)
             .await?
             .into_iter()
-            .filter_map(|p| same_play_apart(&p.record, &record).map(|d| (d, p)))
+            .filter_map(|p| tautulli_apart(&p.record, &record).map(|d| (d, p)))
             .min_by_key(|(d, p)| (*d, p.id))
             .map(|(_, p)| p);
         moves = stored.is_some();

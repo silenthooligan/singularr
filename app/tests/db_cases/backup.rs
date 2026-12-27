@@ -144,6 +144,20 @@ async fn seed_sealed(pool: &PgPool, key: &CredentialKey, at: &str) {
             .fetch_one(pool)
             .await
             .unwrap();
+    let manager = singularr::engines::manager_connection::Saved {
+        installation: installation.clone(),
+        manager: "catalog".into(),
+        kind: "radarr".into(),
+        endpoint: at.into(),
+        display_name: None,
+        revision: 1,
+        sealed_key: vec![],
+    };
+    let secret = key
+        .seal(manager.context().as_bytes(), b"fixture-manager-key")
+        .unwrap();
+    sqlx::query("INSERT INTO manager_connections(manager,kind,endpoint,revision,sealed_key) VALUES('catalog','radarr',$1,1,$2)")
+        .bind(at).bind(secret).execute(pool).await.unwrap();
     let context = singularr::engines::connection::token_context(&installation, at, 1);
     let token = key
         .seal(context.as_bytes(), b"plex-token-of-the-backup")
@@ -413,6 +427,7 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
     assert!(!documents.is_empty());
     let plays_before = rows_of(&source.pool, "plays", "true").await;
 
+    let (reference, historical) = super::native_decision::seed_history(&source.pool).await;
     let tools = Tools::new("bkwhole-tools", Some(AFTER_SNAPSHOT));
     let out = Folder::new("bkwhole-out");
     let setup = setup_for(url_of(&source.name), &out, &tools, &keys, KEY);
@@ -513,6 +528,10 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
     eprintln!("{}", restored.lines.join("\n"));
     assert!(restored.verified);
     assert_eq!(restored.acts.len(), 2);
+    assert_eq!(
+        super::native_decision::history(&target.pool, &reference, "interactive").await,
+        historical
+    );
     let tables = tables_of(&source.pool).await;
     assert_eq!(tables, tables_of(&target.pool).await);
     let events_at_backup: i64 = sqlx::query_scalar("SELECT max(id) FROM events")
@@ -627,7 +646,7 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
         );
     }
     assert!(
-        checked.lines.iter().any(|l| l.contains("5 of 5")),
+        checked.lines.iter().any(|l| l.contains("6 of 6")),
         "{:?}",
         checked.lines
     );
@@ -802,7 +821,7 @@ async fn restore_refuses_what_it_cannot_trust_and_loads_nothing() {
         .await
         .unwrap();
     match &checked.verdict {
-        Verdict::Failed(why) => assert!(why.contains("0 of 3"), "{why}"),
+        Verdict::Failed(why) => assert!(why.contains("0 of 4"), "{why}"),
         v => panic!("{v:?}"),
     }
     let e = backup::restore_check(&setup, &made.folder, &url_of(&scratch.name), false)
@@ -1117,11 +1136,47 @@ async fn a_restore_stopped_after_its_load_leaves_a_database_no_start_takes() {
     .fetch_all(&target.pool)
     .await
     .unwrap();
-    target.drop_db().await;
-    b.source.drop_db().await;
     assert_eq!(pending, ["pending", "sending"]);
     let e = started.expect_err("a start takes a database whose restore did not finish");
     assert!(e.to_string().contains("did not finish"), "{e}");
+    assert!(
+        backup::restore(&b.on(&target), &b.made.folder, false)
+            .await
+            .is_err()
+    );
+
+    // Preserve both databases and retry the original sealed backup on a fresh target.
+    let retry = TestDb::bare("bkstopretry").await.unwrap();
+    let restored = backup::restore(&b.on(&retry), &b.made.folder, false)
+        .await
+        .unwrap();
+    assert!(restored.verified);
+    db::migrate(&retry.pool).await.unwrap();
+    same_contents(
+        &b.source.pool,
+        &retry.pool,
+        &["manager_connections", "plays", "api_keys"],
+    )
+    .await;
+    assert_eq!(
+        rows_of(
+            &retry.pool,
+            "acts",
+            "state = 'unknown' AND error_class = 'restored'"
+        )
+        .await
+        .len(),
+        2
+    );
+    assert_eq!(
+        rows_of(&retry.pool, "workspace_holds", "resumed_at IS NULL")
+            .await
+            .len(),
+        1
+    );
+    retry.drop_db().await;
+    target.drop_db().await;
+    b.source.drop_db().await;
 }
 
 /// Review S2: with no connection key, a backup of a database that holds sealed values stops
@@ -1175,7 +1230,7 @@ async fn a_check_whose_seal_does_not_verify_is_not_verified() {
     assert_eq!((result.as_str(), sealed), ("failed", Some(false)));
     // The load and every other check held: what fails it is the seal alone.
     assert!(
-        checked.lines.iter().any(|l| l.contains("3 of 3")),
+        checked.lines.iter().any(|l| l.contains("4 of 4")),
         "{:?}",
         checked.lines
     );
@@ -1417,6 +1472,50 @@ fn names_in(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Refuse the configured link itself however the last component was written.
+#[tokio::test]
+async fn a_backup_refuses_a_link_even_with_a_trailing_separator() {
+    let Some(mut b) = Backed::new("bklinkdir").await else {
+        return;
+    };
+    let target = b.out.0.join("existing");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let link = b.out.0.join("linked");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    for path in [link.clone(), link.join(""), link.join(".")] {
+        b.setup.dir = path;
+        let Err(refused) = backup::backup(&b.setup).await else {
+            panic!("a linked folder must be refused");
+        };
+        assert!(refused.0.contains("is not a folder"), "{refused}");
+    }
+    assert!(names_in(&target).is_empty());
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    b.source.drop_db().await;
+}
+
+/// A first backup must create its own private folder without an earlier doctor run.
+#[tokio::test]
+async fn the_first_backup_creates_a_private_folder() {
+    let Some(mut b) = Backed::new("bkprivate").await else {
+        return;
+    };
+    b.setup.dir = b.out.0.join("new").join("backups");
+    let made = backup::backup(&b.setup).await;
+    let mode = std::fs::metadata(&b.setup.dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    b.source.drop_db().await;
+    made.expect("first backup");
+    assert_eq!(mode, 0o700);
 }
 
 /// Review 2, finding 1: a backup folder another account may write is refused before anything in
@@ -2030,5 +2129,164 @@ async fn a_backup_from_before_that_holds_sessions_and_codes_restores() {
     assert!(again.prepare().await.unwrap().is_none(), "a setup code");
     owner_signs_in_again(&again, &key).await;
     target.drop_db().await;
+    source.drop_db().await;
+}
+
+async fn same_contents(source: &PgPool, target: &PgPool, tables: &[&str]) {
+    for table in tables {
+        let before = rows_of(source, table, "true").await;
+        assert!(!before.is_empty(), "empty fixture for {table}");
+        // Never include credentials, grants or paths in a mismatch.
+        assert!(
+            before == rows_of(target, table, "true").await,
+            "changed {table}"
+        );
+    }
+}
+
+/// Restore a populated 0112 workspace alongside the source. Rehearse the schema
+/// change in both directions without ever starting another writer on that library.
+#[tokio::test]
+async fn populated_upgrade_and_rollback_keep_the_library_and_saved_policy() {
+    use singularr_core::profile::{List, ListKind};
+    let Some(template) = super::native_import::template() else {
+        return;
+    };
+    let Some(source) = TestDb::bare("bkupgrade").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(112, &source.pool).await.unwrap();
+    let media = Folder::new("bk-media");
+    let movie = media.0.join("Clip.mkv");
+    let subtitle = media.0.join("Clip.en.srt");
+    let captions = b"1\n00:00:00,000 --> 00:00:00,500\nTest\n";
+    super::native_import::video(&movie);
+    std::fs::write(&subtitle, captions).unwrap();
+    let root = media.root();
+    let lib = folder_library(&source.pool, "video", "Recovery clips", &[root.as_str()]).await;
+
+    let journal = Journal::new();
+    recorded_catalog(&source.pool, &journal, &Recorded::new()).await;
+    face_data(&source.pool).await;
+    seed_workspace(&source.pool).await;
+    let st = state_with(&source.pool, journal.clone(), &[]);
+    let (_, expected, _) = policy::saved::change(
+        &source.pool,
+        &journal,
+        policy::saved::Change {
+            action: "list_saved",
+            subject: "list:recovery",
+            actor: "user:fixture",
+        },
+        || policy::saved::imported(&ActivePolicy::builtin().policy, &st.config, None),
+        |m| {
+            m.lists.push(List {
+                id: "recovery".into(),
+                name: "Recovery groups".into(),
+                kind: ListKind::Group,
+                members: vec!["EXAMPLE".into()],
+                ..Default::default()
+            });
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    let tools = Tools::new("bkupgrade-tools", None);
+    let keys = Folder::new("bkupgrade-keys");
+    seed_owner_keys(&source.pool, &key_of(&keys, KEY)).await;
+    let out = Folder::new("bkupgrade-out");
+    let setup = setup_for(url_of(&source.name), &out, &tools, &keys, KEY);
+    let made = backup::backup(&setup).await.unwrap();
+
+    let scratch = TestDb::bare("bkupcheck").await.unwrap();
+    let check = backup::restore_check(&setup, &made.folder, &url_of(&scratch.name), false)
+        .await
+        .unwrap();
+    assert_eq!(check.verdict, Verdict::Verified);
+    scratch.drop_db().await;
+    let dest = TestDb::bare("bkupdest").await.unwrap();
+    let target = Setup {
+        database_url: url_of(&dest.name),
+        ..setup
+    };
+    assert!(
+        backup::restore(&target, &made.folder, false)
+            .await
+            .unwrap()
+            .verified
+    );
+    let tables = [
+        "policy_models",
+        "defined_libraries",
+        "titles",
+        "copies",
+        "plays",
+        "requests",
+        "api_keys",
+        "processing_rules",
+        "settings",
+        "owner_account",
+    ];
+    let acl = acl_state(&source.pool, None).await;
+    for version in [113, 112, 113] {
+        if version == 112 {
+            sqlx::raw_sql(include_str!("../../rollback/0113_manager_connections.sql"))
+                .execute(&dest.pool)
+                .await
+                .unwrap();
+            assert_eq!(acl_state(&dest.pool, None).await, acl);
+        } else {
+            // Pin only this historical step, then take the hold as db::migrate does.
+            db::MIGRATOR.run_to(version, &dest.pool).await.unwrap();
+            singularr_platform::hold::take_up(&dest.pool).await.unwrap();
+        }
+        let latest: i64 =
+            sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
+                .fetch_one(&dest.pool)
+                .await
+                .unwrap();
+        assert_eq!(latest, version);
+        same_contents(&source.pool, &dest.pool, &tables).await;
+        let saved = policy::saved::latest(&dest.pool).await.unwrap().unwrap();
+        assert!(saved.hash == expected.hash && saved.version == expected.version);
+        assert!(!saved.model.profiles.is_empty());
+        assert!(
+            saved
+                .model
+                .lists
+                .iter()
+                .any(|l| l.id == "recovery" && l.members == ["EXAMPLE"])
+        );
+        assert_eq!(
+            rows_of(&dest.pool, "workspace_holds", "resumed_at IS NULL")
+                .await
+                .len(),
+            1
+        );
+    }
+
+    // The database holds the path. The real files must still be mounted separately.
+    let recovered: String = sqlx::query_scalar(
+        "SELECT definition #>> '{destinations,0,root}' FROM defined_libraries WHERE id=$1",
+    )
+    .bind(lib)
+    .fetch_one(&dest.pool)
+    .await
+    .unwrap();
+    assert!(recovered == root);
+    let clip = Path::new(&recovered).join("Clip.mkv");
+    assert!(std::fs::read(clip.as_path()).unwrap() == std::fs::read(template).unwrap());
+    assert!(std::fs::read(Path::new(&recovered).join("Clip.en.srt")).unwrap() == captions);
+    assert!(
+        std::process::Command::new("/usr/local/bin/ffmpeg")
+            .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+            .arg(clip)
+            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    dest.drop_db().await;
     source.drop_db().await;
 }

@@ -2,7 +2,7 @@ use super::*;
 use crate::core::config::{ProcessorConfig, ProcessorKind};
 use crate::core::outbound::recorded::Recorded;
 use crate::core::outbound::{Allowlist, Method, Outbound};
-use crate::engines::hush::{self, Hush};
+use crate::engines::hush;
 use crate::engines::{ProcessorFile, ProcessorWorker, WorkerFile, WorkerSetup};
 use serde_json::Value;
 use std::sync::Mutex;
@@ -41,7 +41,8 @@ fn bridge(recorded: Arc<Recorded>) -> Arc<dyn Processor> {
     };
     let mut allow = Allowlist::default();
     allow.allow_engine("hush", BRIDGE, &[]).unwrap();
-    Arc::new(Hush::new(&config, Outbound::with_transport(allow, recorded)).unwrap())
+    crate::engines::processors::connect(&config, &Outbound::with_transport(allow, recorded))
+        .unwrap()
 }
 
 /// An engine set with the bridge as its one processing service. Nothing is asked of it.

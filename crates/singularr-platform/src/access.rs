@@ -20,6 +20,7 @@ use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::sync::{PoisonError, RwLock};
 
+pub use singularr_sdk::http::requires_named_grant;
 /// One thing Singularr can do to a service beyond reading it: the SDK's, at its old path.
 pub use singularr_sdk::manifest::Action;
 
@@ -147,6 +148,14 @@ struct Entry {
 }
 
 impl Entry {
+    fn blanket(&self) -> Vec<&'static str> {
+        self.actions
+            .iter()
+            .map(|a| a.id)
+            .filter(|id| !requires_named_grant(id))
+            .collect()
+    }
+
     /// The declared actions that act under these saved values.
     fn acting(&self, saved: &BTreeMap<String, Access>) -> Vec<&'static str> {
         self.actions
@@ -267,6 +276,78 @@ impl AccessBook {
         self.of(id).allows(action)
     }
 
+    /// Read all current action choices for one editable integration in a
+    /// single snapshot. Legacy blanket rows never grant new permissions.
+    pub async fn refresh_actions(&self, pool: &PgPool, id: &str) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        self.refresh_locked(&mut tx, id).await?;
+        tx.commit().await
+    }
+
+    /// The caller keeps this transaction through delivery so a saved
+    /// permission cannot change between the last check and the worker call.
+    pub async fn refresh_locked(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        id: &str,
+    ) -> Result<(), sqlx::Error> {
+        let Some(entry) = self.entry(id).filter(|e| e.fixed.is_none()) else {
+            return Ok(());
+        };
+        store::lock_access(conn, id, false).await?;
+        let current = store::integration_access(conn, id)
+            .await?
+            .into_iter()
+            .filter(|(action, _)| entry.actions.iter().any(|a| a.id == action))
+            .filter_map(|(action, word)| Access::parse(&word).map(|value| (action, value)))
+            .collect::<BTreeMap<_, _>>();
+        {
+            let mut saved = self.saved.write().unwrap_or_else(PoisonError::into_inner);
+            entry.switch.set_actions(entry.acting(&current));
+            saved.insert(id.to_owned(), current);
+        }
+        Ok(())
+    }
+
+    /// Refresh one explicitly named action before a worker sends on another
+    /// replica's behalf. Ignore legacy blanket rows and retain fixed policy.
+    /// The dispatch guard still checks the original grant under its own lock.
+    pub async fn refresh_named(
+        &self,
+        pool: &PgPool,
+        id: &str,
+        action: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let Some(entry) = self.entry(id) else {
+            return Ok(false);
+        };
+        if !requires_named_grant(action) || !entry.actions.iter().any(|a| a.id == action) {
+            return Ok(false);
+        }
+        if entry.fixed.is_some() {
+            return Ok(self.allows(id, action));
+        }
+        let mut tx = pool.begin().await?;
+        store::lock_access(&mut tx, id, false).await?;
+        let permission = store::integration_access(&mut tx, id)
+            .await?
+            .into_iter()
+            .find(|(name, _)| name == action)
+            .and_then(|(_, value)| Access::parse(&value));
+        {
+            let mut saved = self.saved.write().unwrap_or_else(PoisonError::into_inner);
+            let mine = saved.entry(id.to_string()).or_default();
+            if let Some(access) = permission {
+                mine.insert(action.to_owned(), access);
+            } else {
+                mine.remove(action);
+            }
+            entry.switch.set_actions(entry.acting(mine));
+        }
+        tx.commit().await?;
+        Ok(permission == Some(Access::Act))
+    }
+
     /// The integrations Singularr may act on, as (id, name), in the configuration's order.
     pub fn acting(&self) -> Vec<(String, String)> {
         self.entries
@@ -287,8 +368,8 @@ impl AccessBook {
     }
 
     /// Record the actions each integration's type declares at this start. An `act` of the
-    /// environment or the instance file covers every action of the type. That includes an action
-    /// a later version adds. Each action it covers that the last start did not record is one
+    /// environment or instance file can cover actions added later, except those
+    /// that need a named grant. Each covered action absent at the last start is one
     /// warning. An integration recorded for the first time gives none.
     pub async fn note_declared(&self, pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
         let mut before: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -307,7 +388,11 @@ impl AccessBook {
                 _ => None,
             };
             if let (Some(seen), Some(by)) = (before.get(&e.id), fixed_act) {
-                for a in e.actions.iter().filter(|a| !seen.iter().any(|s| s == a.id)) {
+                for a in e
+                    .actions
+                    .iter()
+                    .filter(|a| !requires_named_grant(a.id) && !seen.iter().any(|s| s == a.id))
+                {
                     warnings.push(format!(
                         "{by} gives {} write access to an action the last start did not declare: {} (`{}`)",
                         e.name, a.label, a.id
@@ -335,7 +420,7 @@ impl AccessBook {
 
     /// Read what the owner saved, and put it in force where nothing fixes the access. A row saved
     /// for every action (`*`, from before actions had rows) is written again as one row per
-    /// action the type declares now. A saved value of an integration that is not listed, of a
+    /// action eligible for a blanket grant. A saved value of an integration that is not listed, of a
     /// type without an action, or of an action the type does not declare is not used.
     pub async fn load(&self, pool: &PgPool) -> Result<usize, sqlx::Error> {
         let rows = store::saved_access(pool).await?;
@@ -349,7 +434,7 @@ impl AccessBook {
             };
             let mine = saved.entry(id.clone()).or_default();
             if action == "*" {
-                let ids: Vec<&str> = entry.actions.iter().map(|a| a.id).collect();
+                let ids = entry.blanket();
                 let mut conn = pool.acquire().await?;
                 store::expand_saved(&mut conn, &id, &ids).await?;
                 for a in ids {
@@ -371,8 +456,8 @@ impl AccessBook {
         Ok(n)
     }
 
-    /// Save what Singularr may do with every action of an integration at once: the word of the
-    /// whole integration. See [`AccessBook::set_actions`].
+    /// A blanket grant leaves actions requiring explicit permission alone.
+    /// A blanket revocation still covers every action. See [`AccessBook::set_actions`].
     pub async fn set(
         &self,
         pool: &PgPool,
@@ -387,6 +472,7 @@ impl AccessBook {
             .map(|e| {
                 e.actions
                     .iter()
+                    .filter(|a| access == Access::Read || !requires_named_grant(a.id))
                     .map(|a| (a.id.to_string(), access))
                     .collect()
             })
@@ -394,7 +480,7 @@ impl AccessBook {
         let changed = self.set_actions(pool, journal, actor, id, &actions).await?;
         Ok(AccessChange {
             from: before,
-            to: access,
+            to: self.of(id).access,
             changed: changed > 0,
         })
     }
@@ -455,7 +541,7 @@ impl AccessBook {
             store::wait_for_access(pool, id).await?;
             waits += 1;
         };
-        let declared: Vec<_> = entry.actions.iter().map(|a| a.id).collect();
+        let declared = entry.blanket();
         store::expand_saved(tx.conn(), id, &declared).await?;
         let mut mine: BTreeMap<String, Access> = store::integration_access(tx.conn(), id)
             .await?

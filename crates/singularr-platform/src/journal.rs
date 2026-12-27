@@ -80,6 +80,15 @@ impl Journal {
         }
     }
 
+    /// Prove this job still owns its lease in the transaction about to commit.
+    /// A read-model update with no events can check this without taking the event gate.
+    pub async fn check_fence(&self, conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+        if let Some(fence) = &self.fence {
+            fence.check(conn).await?;
+        }
+        Ok(())
+    }
+
     /// Live events, in commit order.
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<Event>> {
         self.tx.subscribe()
@@ -168,8 +177,8 @@ impl JournalTx {
             proven,
             _gate,
         } = self;
-        if let (Some(fence), false) = (&journal.fence, proven) {
-            fence.check(&mut tx).await?;
+        if !proven {
+            journal.check_fence(&mut tx).await?;
         }
         tx.commit().await?;
         journal.publish(&pending);

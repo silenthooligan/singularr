@@ -88,14 +88,19 @@ struct Location<'a> {
     name: &'a OsStr,
 }
 
-/// The root a path lies under, the longest of them, and the path's folders below it: plain names
-/// only, the journal's name never among them.
-fn chosen<'a>(roots: &[std::path::PathBuf], path: &'a Path) -> io::Result<(File, Vec<&'a OsStr>)> {
-    let root = roots
+fn configured_root<'a>(roots: &'a [std::path::PathBuf], path: &Path) -> io::Result<&'a Path> {
+    roots
         .iter()
         .filter(|root| root.is_absolute() && path.starts_with(root))
         .max_by_key(|root| root.components().count())
-        .ok_or_else(|| Error::other("directory is outside the configured roots"))?;
+        .map(|root| root.as_path())
+        .ok_or_else(|| Error::other("directory is outside the configured roots"))
+}
+
+/// The root a path lies under, the longest of them, and the path's folders below it: plain names
+/// only, the journal's name never among them.
+fn chosen<'a>(roots: &[std::path::PathBuf], path: &'a Path) -> io::Result<(File, Vec<&'a OsStr>)> {
+    let root = configured_root(roots, path)?;
     let mut names = Vec::new();
     for component in path.strip_prefix(root).map_err(Error::other)?.components() {
         let Component::Normal(name) = component else {
@@ -232,6 +237,7 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
     if missing.is_empty() {
         return Ok(None);
     }
+    check_mount(roots, folder, &root, &dir)?;
     if missing.len() > usize::from(request.folders) {
         return Err(Error::new(
             io::ErrorKind::NotFound,
@@ -239,6 +245,7 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
         ));
     }
     let job = lock_job(&root, request)?;
+    check_journal_mount(&job, &dir)?;
     journal_intent(&job, &job, request)?;
     if present(&job, MADE.as_ref())?.is_none() {
         let names: Vec<String> = missing
@@ -254,6 +261,7 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
             Err(e) => return Err(e.into()),
         };
         let next = child(&dir, name)?;
+        check_mount(roots, folder, &root, &next)?;
         if made {
             // A parent kept with setgid passes the bit on, as a folder made by hand keeps it.
             let inherited = next.metadata()?.mode() & 0o2000;
@@ -305,14 +313,6 @@ pub(super) fn locks_taken() -> usize {
 thread_local! {
     static BEFORE_LINK: std::cell::RefCell<Option<Look>> = const { std::cell::RefCell::new(None) };
     static FAIL_DROP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static OTHER_DEVICE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The next import check on this thread reads its slot's nearest folder as on another device than
-/// its library root, once: a mount below the root, which no test can make.
-#[cfg(test)]
-pub(super) fn other_device_next() {
-    OTHER_DEVICE.with(|other| other.set(true));
 }
 
 /// Run `look` once, on this thread, where the next placement has checked its slot and links its
@@ -339,8 +339,86 @@ pub(super) fn fail_next_drop() {
 #[cfg(test)]
 pub(super) static UNREADABLE: std::sync::Mutex<Vec<uuid::Uuid>> = std::sync::Mutex::new(Vec::new());
 
+/// Compare open folders. A bind mount can have its parent's device number
+/// but the journal's copy cannot be linked across the mount boundary.
+fn mount_id(dir: &File) -> Option<u64> {
+    use rustix::fs::{StatxFlags, statx};
+    let id = StatxFlags::MNT_ID;
+    let info = statx(dir, "", AtFlags::EMPTY_PATH, id).ok()?;
+    (info.stx_mask & id.bits() != 0).then_some(info.stx_mnt_id)
+}
+
+fn different_mount(root: (u64, Option<u64>), folder: (u64, Option<u64>)) -> bool {
+    root.0 != folder.0 || matches!((root.1, folder.1), (Some(a), Some(b)) if a != b)
+}
+
+#[test]
+fn a_bind_mount_can_share_its_library_device() {
+    assert!(different_mount((4, Some(1)), (4, Some(2))));
+    assert!(!different_mount((4, Some(1)), (4, Some(1))));
+    assert!(!different_mount((4, None), (4, Some(1))));
+    assert!(!different_mount((4, Some(1)), (4, None)));
+    assert!(different_mount((4, None), (5, None)));
+}
+
+fn mount_key(file: &File) -> io::Result<(u64, Option<u64>)> {
+    let metadata = file.metadata()?;
+    #[cfg(test)]
+    if let Some(job) = DIFFERENT_JOB.with(std::cell::Cell::get) {
+        // Same files and device, different mount IDs only for the held job in this test.
+        let held = job == (metadata.dev(), metadata.ino());
+        return Ok((metadata.dev(), Some(if held { 2 } else { 1 })));
+    }
+    Ok((metadata.dev(), mount_id(file)))
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIFFERENT_JOB: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn simulate_remount(job: Option<&Path>) {
+    let identity = job.map(|path| {
+        let metadata = std::fs::metadata(path).unwrap();
+        (metadata.dev(), metadata.ino())
+    });
+    DIFFERENT_JOB.with(|slot| slot.set(identity));
+}
+
+/// A job lock can predate the final path walk. Even the same root inode can be
+/// reopened on a new mount. Check the two handles actually used for publication.
+fn check_journal_mount(job: &File, parent: &File) -> io::Result<()> {
+    if different_mount(mount_key(job)?, mount_key(parent)?) {
+        return Err(Error::new(
+            io::ErrorKind::InvalidInput,
+            super::JOURNAL_MISMATCH,
+        ));
+    }
+    Ok(())
+}
+
+/// Check the handles in use now, even if a previous import check passed.
+fn check_mount(roots: &WriterRoots, folder: &Path, root: &File, dir: &File) -> io::Result<()> {
+    let unavailable = || Error::new(io::ErrorKind::InvalidInput, "Library folder unavailable");
+    let mount = |file: &File| mount_key(file).map_err(|_| unavailable());
+    if different_mount(mount(root)?, mount(dir)?) {
+        let library = configured_root(&roots.libraries, folder).map_err(|_| unavailable())?;
+        tracing::warn!(
+            ?library,
+            ?folder,
+            "The import folder is on a different mount than its library"
+        );
+        return Err(Error::new(
+            io::ErrorKind::InvalidInput,
+            super::MOUNT_MISMATCH,
+        ));
+    }
+    Ok(())
+}
+
 /// The import check, before an import's act: the source a regular file under a staging root,
-/// the destination's nearest folder under a library root, on the root's own device, with no more
+/// the destination's nearest folder under a library root, on the root's mount, with no more
 /// missing folders than the placement may make, its slot empty, the worker able to write there,
 /// and room for `bytes`.
 /// Each refusal in the words the import shows. It opens, reads and writes nothing else.
@@ -370,15 +448,7 @@ pub(super) fn check_import(
     if missing.len() > usize::from(folders.min(super::FOLDERS)) {
         return Err(unavailable());
     }
-    // A folder on another device than its root (a mount below it): the copy in the root's journal
-    // could not be linked there.
-    let device = |dir: &File| dir.metadata().map(|m| m.dev()).map_err(|_| unavailable());
-    let apart = device(&root)? != device(&nearest)?;
-    #[cfg(test)]
-    let apart = apart || OTHER_DEVICE.with(|other| other.replace(false));
-    if apart {
-        return Err(unavailable());
-    }
+    check_mount(roots, folder, &root, &nearest)?;
     if missing.is_empty() {
         match rustix::fs::statat(&nearest, name, AtFlags::SYMLINK_NOFOLLOW) {
             Err(Errno::NOENT) => {}
@@ -1104,6 +1174,32 @@ pub(super) fn release(roots: &WriterRoots, request: &Placement) -> io::Result<u6
 /// The worker is the sole owner of its journal and never unlinks an existing library entry.
 /// Publishing a name and restoring a displaced file both require an empty destination.
 pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
+    place_or_resume(roots, request, None)
+}
+
+/// Recovery holds both journal locks and the location that proved publication
+/// or displacement. Never turn that evidence into a new job at a reopened path.
+struct Pending<'a> {
+    job: &'a File,
+    backup: &'a File,
+    dest: &'a Location<'a>,
+}
+
+fn published(job: &File, dest: &Location<'_>) -> io::Result<bool> {
+    match (
+        present(job, "ready".as_ref())?,
+        present(&dest.parent, dest.name)?,
+    ) {
+        (Some(ready), Some(current)) => same_file(&ready, &current),
+        _ => Ok(false),
+    }
+}
+
+fn place_or_resume(
+    roots: &WriterRoots,
+    request: &Placement,
+    pending: Option<Pending<'_>>,
+) -> io::Result<Receipt> {
     if (request.mode == Destination::Replace
         && request.original.parent() != request.destination.parent())
         || (request.mode != Destination::Replace
@@ -1133,7 +1229,7 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
             "only an install into an empty slot makes folders, two at most",
         ));
     }
-    let made = if request.folders > 0 {
+    let made = if pending.is_none() && request.folders > 0 {
         make_folders(roots, request)?
     } else {
         None
@@ -1143,12 +1239,49 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
     after_folders(roots, request);
     let original = locate(&roots.libraries, &request.original)?;
     let dest = locate(&roots.libraries, &request.destination)?;
+    if request.expected.is_none() {
+        let folder = request
+            .destination
+            .parent()
+            .ok_or_else(|| Error::other("a parent directory is required"))?;
+        check_mount(roots, folder, &dest.root, &dest.parent)?;
+    }
     let same_dir = same_file(&original.parent, &dest.parent)?;
     let same_name = same_dir && original.name == dest.name;
     if (request.mode == Destination::Replace && !same_dir)
         || (request.mode != Destination::Replace && same_name)
     {
         return Err(Error::other("library directory changed"));
+    }
+    let finish = |job: &File, backup: &File, dest: &Location<'_>| {
+        let result = place_locked(roots, request, job, backup, &original, dest, same_name);
+        if result.is_err()
+            && let Err(error) = reclaim_unpublished(roots, request, job, backup, &original, dest)
+        {
+            tracing::warn!(placement = %request.id, %error, "placement copies retained for review");
+        }
+        result
+    };
+    if let Some(held) = pending {
+        check_journal_mount(held.job, &dest.parent)?;
+        if !same_file(&held.dest.root, &dest.root)?
+            || !same_file(&held.dest.parent, &dest.parent)?
+            || !same_file(held.job, &job_of(roots, request)?)?
+            || present(held.job, "intent.json".as_ref())?.is_none()
+        {
+            return Err(Error::other("placement journal or library changed"));
+        }
+        if request.mode == Destination::MoveToFolder
+            && !same_file(held.backup, &backup_dir(roots, request, false)?)?
+        {
+            return Err(Error::other("placement backup changed"));
+        }
+        journal_intent(held.job, held.backup, request)?;
+        if !published(held.job, held.dest)? && present(held.backup, "original".as_ref())?.is_none()
+        {
+            return Err(Error::other("placement recovery evidence changed"));
+        }
+        return finish(held.job, held.backup, held.dest);
     }
     // One lock per request of an intent: taken before its first folder where it made one.
     let job = match made {
@@ -1160,6 +1293,7 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
         }
         None => lock_job(&dest.root, request)?,
     };
+    check_journal_mount(&job, &dest.parent)?;
     let backup = if request.mode == Destination::MoveToFolder {
         backup_dir(roots, request, true)?
     } else {
@@ -1167,13 +1301,7 @@ pub fn place(roots: &WriterRoots, request: &Placement) -> io::Result<Receipt> {
     };
     lock_backup(&job, &backup)?;
     journal_intent(&job, &backup, request)?;
-    let result = place_locked(roots, request, &job, &backup, &original, &dest, same_name);
-    if result.is_err()
-        && let Err(error) = reclaim_unpublished(roots, request, &job, &backup, &original, &dest)
-    {
-        tracing::warn!(placement = %request.id, %error, "placement copies retained for review");
-    }
-    result
+    finish(&job, &backup, &dest)
 }
 
 fn place_locked(
@@ -1295,6 +1423,14 @@ fn place_locked(
     Ok(receipt)
 }
 
+fn remove_pending_output(job: &File) -> io::Result<()> {
+    if present(job, "output.tmp".as_ref())?.is_some() {
+        remove_partial(job, "output.tmp")?;
+        job.sync_all()?;
+    }
+    Ok(())
+}
+
 pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
     for library in &roots.libraries {
         let root: File = open(library, DIR, Mode::empty())?.into();
@@ -1316,16 +1452,17 @@ pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
                     return Ok(());
                 };
                 let request: Placement = serde_json::from_reader(intent.take(32_769))?;
+                if request.id != id {
+                    return Err(Error::other("placement journal has a different ID"));
+                }
                 // Recorded: a stop between the record and the removal of an empty-slot install's
                 // second name left it.
                 if present(&job, "placed".as_ref())?.is_some() {
                     return drop_output(&job, &request);
                 }
-                // An abandoned private temporary can also outlive its selected title folder.
-                if present(&job, "output.tmp".as_ref())?.is_some() {
-                    remove_partial(&job, "output.tmp")?;
-                    job.sync_all()?;
-                }
+                // Do not clean a pending job on a different mount, even when a title
+                // folder is gone. Check again against the actual destination below.
+                check_journal_mount(&job, &root)?;
                 let dest = match locate(&roots.libraries, &request.destination) {
                     Ok(dest) => dest,
                     // Its folders were never made: nothing of it is in the library.
@@ -1333,20 +1470,23 @@ pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
                         if e.kind() == io::ErrorKind::NotFound
                             && present(&job, "ready".as_ref())?.is_none() =>
                     {
+                        let folder = request.destination.parent().ok_or(e)?;
+                        let (current, parent, _) = nearest(&roots.libraries, folder)?;
+                        if !same_file(&root, &current)? {
+                            return Err(Error::other("placement journal does not match its root"));
+                        }
+                        check_journal_mount(&job, &parent)?;
+                        remove_pending_output(&job)?;
                         return Ok(());
                     }
                     Err(e) => return Err(e),
                 };
-                if request.id != id || !same_file(&root, &dest.root)? {
+                if !same_file(&root, &dest.root)? {
                     return Err(Error::other("placement journal does not match its root"));
                 }
-                let published = match (
-                    present(&job, "ready".as_ref())?,
-                    present(&dest.parent, dest.name)?,
-                ) {
-                    (Some(ready), Some(current)) => same_file(&ready, &current)?,
-                    _ => false,
-                };
+                check_journal_mount(&job, &dest.parent)?;
+                remove_pending_output(&job)?;
+                let installed = published(&job, &dest)?;
                 let backup = if request.mode == Destination::MoveToFolder {
                     backup_dir(roots, &request, false)?
                 } else {
@@ -1358,10 +1498,13 @@ pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
                     backup.sync_all()?;
                 }
                 let displaced = present(&backup, "original".as_ref())?.is_some();
-                if published || displaced {
-                    drop(backup);
-                    drop(job);
-                    place(roots, &request)?;
+                if installed || displaced {
+                    let pending = Pending {
+                        job: &job,
+                        backup: &backup,
+                        dest: &dest,
+                    };
+                    place_or_resume(roots, &request, Some(pending))?;
                 } else {
                     let original = locate(&roots.libraries, &request.original)?;
                     reclaim_unpublished(roots, &request, &job, &backup, &original, &dest)?;

@@ -16,6 +16,9 @@ pub mod manifest;
 mod store;
 mod tools;
 
+pub use store::BackupHistory;
+pub(crate) use store::history;
+
 use crate::core::config::Config;
 use crate::core::db::MIGRATOR;
 use crate::core::hold;
@@ -48,6 +51,7 @@ pub const SIGN_IN: &[&str] = &["owner_codes", "owner_devices", "owner_sessions"]
 /// The sealed columns, as `table.column`: each value opens with the connection key under the
 /// context its owner builds.
 pub const SEALED: &[&str] = &[
+    "manager_connections.sealed_key",
     "native_indexers.sealed_key",
     "owner_account.totp_key_sealed",
     "owner_account.totp_pending_sealed",
@@ -64,6 +68,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "setup_state",
             "integration_access",
             "integration_actions",
+            "manager_connections",
         ],
     ),
     ("Keys and grants", &["api_keys"]),
@@ -293,6 +298,27 @@ fn restrict(path: &Path, mode: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Only a freshly created last component gets new permissions. An
+/// existing directory or link must pass the normal ownership checks.
+fn prepare_folder(dir: &Path) -> std::io::Result<()> {
+    let dir: PathBuf = dir.components().collect();
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // The parent can be shared. Set the mode at creation and never
+    // change permissions on an entry found by this path afterward.
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
+}
+
 /// A new folder only its owner reads: 0700.
 fn private_dir(path: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
@@ -341,7 +367,10 @@ fn sync(path: &Path) -> std::io::Result<()> {
 /// 1): one that may renames a backup's partial folder away while the backup writes it, and
 /// reads or changes the dump. The words are the refusal's and the doctor's.
 fn owned_folder(dir: &Path) -> Result<(), String> {
-    singularr_platform::credentials::check_owned_dir(dir).map_err(|e| {
+    // A final slash or dot would make the metadata lookup follow a
+    // directory link. Remove those without resolving any links.
+    let dir: PathBuf = dir.components().collect();
+    singularr_platform::credentials::check_owned_dir(&dir).map_err(|e| {
         format!(
             "{e}. The backup folder belongs to the account that backs up, and no other account may write it: another could read or change a backup while it is made."
         )
@@ -461,7 +490,7 @@ pub async fn backup(setup: &Setup) -> Result<Made, Refused> {
     };
     // The folder before the key: a backup that cannot write makes no key. No other account may
     // write it, before anything in it is touched (review 2, findings 1 and 2).
-    std::fs::create_dir_all(&setup.dir).map_err(not_writable)?;
+    prepare_folder(&setup.dir).map_err(not_writable)?;
     owned_folder(&setup.dir).map_err(Refused)?;
     let name = format!("singularr-{}", started.format("%Y%m%dT%H%M%SZ"));
     let folder = setup.dir.join(&name);
@@ -1074,6 +1103,13 @@ async fn compare(
     compared
 }
 
+fn unlisted_table(name: &str) -> String {
+    format!(
+        "The loaded database holds the table {}, which the manifest does not name",
+        manifest::shown(name)
+    )
+}
+
 async fn compare_in(
     conn: &mut PgConnection,
     manifest: &Manifest,
@@ -1084,10 +1120,7 @@ async fn compare_in(
             && !manifest.left_out.contains(&t.name)
             && t.name != crate::core::db::RESTORE_OPEN
     }) {
-        return Ok(Some(format!(
-            "The loaded database holds the table {}, which the manifest does not name",
-            extra.name
-        )));
+        return Ok(Some(unlisted_table(&extra.name)));
     }
     // What the manifest names is shown printable (review 2, finding 5).
     for m in &manifest.tables {
@@ -1380,11 +1413,16 @@ async fn check_opened(
 
 /// How many of the sealed values open with `key`, of how many, each under the context its owner
 /// seals it for. What they hold is dropped unread.
-async fn open_sealed(
+pub(crate) async fn open_sealed(
     conn: &mut PgConnection,
     key: Option<&CredentialKey>,
 ) -> Result<(usize, usize), sqlx::Error> {
     let mut sealed: Vec<(String, Vec<u8>)> = Vec::new();
+    if store::has_table(conn, "manager_connections").await? {
+        for row in store::manager_keys(conn).await? {
+            sealed.push((row.context(), row.sealed_key));
+        }
+    }
     if store::has_table(conn, "plex_connection").await? {
         for (installation, endpoint, revision, token) in store::plex_tokens(conn).await? {
             let context =
@@ -1479,23 +1517,21 @@ pub async fn doctor_lines(setup: &Setup, pool: Option<&sqlx::PgPool>) -> Vec<Doc
         warn: problem.is_some(),
         what: "Backup tools",
         found: problem.unwrap_or_else(|| found.join(", ")),
-        hint: "The image carries PostgreSQL 18's pg_dump and pg_restore at /usr/local/bin. For a later server, set SINGULARR_PG_BIN to the folder of its client programs",
+        hint: "The image carries pg_dump and pg_restore at /usr/local/bin. For a later server, set SINGULARR_PG_BIN to the folder of its client programs",
     };
 
     let mut warn = false;
     let mut said = Vec::new();
-    match crate::plays::locations::writable(&setup.dir) {
-        // A folder another account may write takes files, and no backup.
-        Ok(()) => match owned_folder(&setup.dir) {
-            Ok(()) => said.push(format!("{}, writable", setup.dir.display())),
-            Err(words) => {
-                warn = true;
-                said.push(words);
-            }
-        },
-        Err(e) => {
+    let takes_no_file = |e| format!("{} takes no file: {e}", setup.dir.display());
+    let folder = prepare_folder(&setup.dir)
+        .map_err(takes_no_file)
+        .and_then(|()| owned_folder(&setup.dir))
+        .and_then(|()| crate::plays::locations::writable(&setup.dir).map_err(takes_no_file));
+    match folder {
+        Ok(()) => said.push(format!("{}, writable", setup.dir.display())),
+        Err(words) => {
             warn = true;
-            said.push(format!("{} takes no file: {e}", setup.dir.display()));
+            said.push(words);
         }
     }
     // A backup killed before it finished leaves its partial folder: the next backup removes
@@ -1718,6 +1754,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unlisted_table_fits_on_one_printable_line() {
+        assert_eq!(
+            unlisted_table("one\nmore\x1b[0m"),
+            "The loaded database holds the table one?more?[0m, which the manifest does not name"
+        );
+    }
+
+    #[test]
+    fn every_system_database_is_reserved_by_name() {
+        for name in ["postgres", "template0", "template1"] {
+            assert!(NO_TARGET.contains(&name), "{name}");
+        }
+        assert!(!NO_TARGET.contains(&"workspace"));
+    }
+
     #[tokio::test]
     async fn the_doctor_names_a_missing_tool_and_a_folder_that_takes_no_file() {
         let base =
@@ -1748,6 +1800,17 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            let link = base.join("linked");
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            for path in [link.clone(), link.join(""), link.join(".")] {
+                let lines = doctor_lines(&setup_in(path.clone(), base.join("bin")), None).await;
+                assert!(lines[1].warn, "{}: {lines:?}", path.display());
+                assert_eq!(Err(lines[1].found.clone()), owned_folder(&link));
+            }
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
             let lines = doctor_lines(&setup_in(dir.clone(), base.join("bin")), None).await;
             assert!(lines[1].warn, "{lines:?}");

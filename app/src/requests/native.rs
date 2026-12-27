@@ -128,6 +128,44 @@ pub fn label(state: &str) -> &'static str {
     }
 }
 
+/// A household message may describe the decision, never its transport or
+/// internal troubleshooting. Apply this before trimming and to older receipts.
+pub(crate) fn household_message(value: &str) -> bool {
+    let text = value.to_ascii_lowercase();
+    crate::core::safe_label(value)
+        && !text
+            .split_whitespace()
+            .any(|word| word != "/" && word.contains('/'))
+        && !text.contains(['@', '\\'])
+        && ![
+            "radarr",
+            "sonarr",
+            "seerr",
+            "prowlarr",
+            "bazarr",
+            "qbittorrent",
+            "sabnzbd",
+            "tdarr",
+            "api key",
+            "api_key",
+            "password",
+            "passphrase",
+            "authorization",
+            "secret",
+            "auth:",
+            "nzbget",
+            "deluge",
+            "transmission",
+            "bearer ",
+            "cookie",
+            "token",
+            "stack trace",
+            "sqlstate",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
+}
+
 /// A reason as it is kept: control characters gone, trimmed, cut to [`REASON_MAX`] characters.
 pub fn clean_reason(text: &str) -> Option<String> {
     let plain: String = text
@@ -147,6 +185,7 @@ pub struct NativeRow {
     pub episode: Option<i32>,
     pub state: String,
     pub reason: Option<String>,
+    pub approved_edition: Option<String>,
     pub decided_by: String,
     pub decided_at: DateTime<Utc>,
     pub searched_at: Option<DateTime<Utc>>,
@@ -159,7 +198,7 @@ pub struct NativeRow {
 }
 
 const ROW: &str = "SELECT n.intent_id, n.library_id, n.seasons, n.episode, n.state, n.reason,
-        n.decided_by, n.decided_at, n.searched_at, n.search_asked_at, i.kind, i.tmdb_id,
+        n.approved_edition, n.decided_by, n.decided_at, n.searched_at, n.search_asked_at, i.kind, i.tmdb_id,
         i.title, i.year, i.display_name AS requested_by
     FROM native_requests n JOIN request_intents i ON i.id = n.intent_id";
 
@@ -171,17 +210,33 @@ pub async fn row(conn: &mut PgConnection, id: i64) -> Result<Option<NativeRow>, 
         .await
 }
 
+/// Bound a pass to the requests known at its start so that new arrivals
+/// cannot keep its searches from running.
+pub async fn open_end(pool: &PgPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT coalesce(max(intent_id), 0) FROM native_requests")
+        .fetch_one(pool)
+        .await
+}
+
 /// The requests still on their way: approved, downloading, importing or failed, oldest first.
 /// One whose search is asked for and not taken yet is left out: its search says first what
 /// became of it.
-pub async fn open(pool: &PgPool, limit: i64) -> Result<Vec<NativeRow>, sqlx::Error> {
+pub async fn open(
+    pool: &PgPool,
+    after: i64,
+    through: i64,
+    limit: i64,
+) -> Result<Vec<NativeRow>, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{ROW} WHERE n.state NOT IN ('available', 'declined')
            AND (n.search_asked_at IS NULL
                 OR (n.searched_at IS NOT NULL AND n.searched_at >= n.search_asked_at))
+           AND n.intent_id > $2 AND n.intent_id <= $3
          ORDER BY n.intent_id LIMIT $1"
     )))
     .bind(limit)
+    .bind(after)
+    .bind(through)
     .fetch_all(pool)
     .await
 }
@@ -240,29 +295,6 @@ pub async fn ask_again(
 /// One intent, as the owner's list reads it.
 pub async fn intent(pool: &PgPool, id: i64) -> Result<Option<RequestIntent>, sqlx::Error> {
     store::intent(pool, id).await
-}
-
-/// The newest import of a request's scope that failed, was refused or cancelled, or waits for a
-/// match: the one its Retry examines again.
-pub async fn failed_import(pool: &PgPool, row: &NativeRow) -> Result<Option<i64>, sqlx::Error> {
-    let Some(library) = row.library_id.as_deref() else {
-        return Ok(None);
-    };
-    sqlx::query_scalar(
-        "SELECT n.id FROM native_imports n
-         WHERE n.library_id = $1 AND n.kind = $2 AND n.tmdb_id = $3
-           AND n.state IN ('failed', 'refused', 'cancelled', 'unmatched')
-           AND (cardinality($4::integer[]) = 0 OR n.season = ANY ($4))
-           AND ($5::integer IS NULL OR $5 = ANY (n.episodes))
-         ORDER BY n.id DESC LIMIT 1",
-    )
-    .bind(library)
-    .bind(&row.kind)
-    .bind(row.tmdb_id)
-    .bind(&row.seasons)
-    .bind(row.episode)
-    .fetch_optional(pool)
-    .await
 }
 
 /// A request's Native state and reason (`native_request_states`): none when it is not Native.
@@ -382,6 +414,7 @@ pub fn scope_of(intent: &RequestIntent) -> (Vec<i32>, Option<i32>) {
 /// it lists (a show's), and, for an episode request, the episodes it lists of that season.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Record {
+    pub episode_id: Option<i64>,
     pub title: String,
     pub year: Option<i32>,
     pub tvdb: Option<i64>,
@@ -500,10 +533,25 @@ pub async fn approve_in(
     actor: &str,
     record: &Record,
 ) -> Result<Decision, sqlx::Error> {
+    approve_edition_in(tx, id, actor, record, None).await
+}
+
+/// Store the validated owner choice in the same transaction as monitoring
+/// and approval. Automatic approvals never select a cut.
+pub(crate) async fn approve_edition_in(
+    tx: &mut JournalTx,
+    id: i64,
+    actor: &str,
+    record: &Record,
+    edition: Option<&str>,
+) -> Result<Decision, sqlx::Error> {
     let intent = match decidable(tx, id).await? {
         Ok(intent) => intent,
         Err(refusal) => return Ok(Decision::Refused(refusal)),
     };
+    if edition.is_some() && intent.kind != "movie" {
+        return Ok(Decision::Refused(Refusal::NotNative));
+    }
     // A record with no name was not read: nothing is approved on it.
     if record.title.is_empty() {
         return Ok(Decision::Refused(Refusal::Failed));
@@ -511,13 +559,25 @@ pub async fn approve_in(
     if let Some(refusal) = unlisted(&intent, record) {
         return Ok(Decision::Refused(refusal));
     }
+    if intent.episode_number.is_some() {
+        let saved: Option<i64> =
+            sqlx::query_scalar("SELECT episode_tmdb_id FROM request_intents WHERE id=$1")
+                .bind(intent.id)
+                .fetch_one(tx.conn())
+                .await?;
+        if saved.is_none() || saved != record.episode_id {
+            return Ok(Decision::Refused(Refusal::NotListed(
+                "Review the episode identity before approving.".into(),
+            )));
+        }
+    }
+    // Archive also takes inventory before the library row.
+    catalog::lock_inventory(tx.conn()).await?;
     let Some(library) = library_of(tx.conn(), &intent.kind).await? else {
         return Ok(Decision::Refused(Refusal::NoLibrary));
     };
     let (seasons, episode) = scope_of(&intent);
     let mut events: Vec<NewEvent> = Vec::new();
-    // A media server's pass waits: it cannot remove the title between its choice and its row.
-    catalog::lock_inventory(tx.conn()).await?;
     let ids = catalog::titles_by_tmdb(tx.conn(), &intent.kind, intent.tmdb_id).await?;
     let mut title_id = (ids.len() == 1).then(|| ids[0]);
     if ids.is_empty() {
@@ -596,6 +656,7 @@ pub async fn approve_in(
             tmdb: intent.tmdb_id,
             season,
             episode,
+            episode_tmdb_id: record.episode_id,
             monitored: true,
         };
         let Some(made) = catalog::set_monitoring(tx.conn(), &choice, actor).await? else {
@@ -624,14 +685,15 @@ pub async fn approve_in(
     }
     sqlx::query(
         "INSERT INTO native_requests (intent_id, library_id, seasons, episode, state, decided_by,
-                                      search_asked_at)
-         VALUES ($1, $2, $3, $4, 'approved', $5, now())",
+                                      search_asked_at, approved_edition)
+         VALUES ($1, $2, $3, $4, 'approved', $5, now(), $6)",
     )
     .bind(intent.id)
     .bind(&library)
     .bind(&seasons)
     .bind(episode)
     .bind(actor)
+    .bind(edition)
     .execute(tx.conn())
     .await?;
     events.push(event(
@@ -770,6 +832,13 @@ pub async fn ask_search_in(
     Ok(Decision::Made(Box::new(made)))
 }
 
+/// The import that failed for a particular movie or episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryImport {
+    pub id: i64,
+    pub episode: Option<(i32, i32)>,
+}
+
 /// What the library and its media server show of one part of a request: the movie, or one
 /// episode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -780,15 +849,15 @@ pub enum Part {
     Importing(Option<String>),
     /// Its grab is on its way.
     Downloading,
-    /// Its grab or its import failed, with why.
-    Failed(String),
+    /// Its grab or import failed. Only this request's retryable import has an id.
+    Failed(String, Option<RetryImport>),
     /// Nothing of it yet.
     Waiting,
 }
 
 /// What `part` reads: listed, the newest grab's act state and error, its import's state, why it
 /// closed and what it waits for, and whether a failure of either came after the request's last
-/// search.
+/// search. Last is the import id, only for the request that owns both rows.
 type PartRow = (
     bool,
     Option<String>,
@@ -797,7 +866,31 @@ type PartRow = (
     Option<String>,
     Option<String>,
     bool,
+    Option<i64>,
 );
+
+/// The approval governs the first search and later retries. Older requests
+/// without that choice can still carry an edition on the latest movie grab.
+pub async fn movie_edition(
+    pool: &PgPool,
+    intent: i64,
+    library: &str,
+    tmdb: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT coalesce(
+           (SELECT n.approved_edition FROM native_requests n JOIN request_intents i ON i.id = n.intent_id
+            WHERE n.intent_id = $1 AND n.library_id = $2 AND i.kind = 'movie' AND i.tmdb_id = $3),
+           (SELECT nullif(btrim(edition), '') FROM native_grabs
+            WHERE intent_id = $1 AND library_id = $2 AND kind = 'movie' AND tmdb_id = $3
+            ORDER BY act_id DESC LIMIT 1))",
+    )
+    .bind(intent)
+    .bind(library)
+    .bind(tmdb)
+    .fetch_one(pool)
+    .await
+}
 
 /// One part of a request as it stands: listed by the media server; else what the newest grab of
 /// it and that grab's import say. A grab or an import that failed before `since` (the request's
@@ -807,8 +900,18 @@ type PartRow = (
 /// (`native_fulfillments`, written when its import closed `imported` on Plex's read-back of the
 /// placed file, import part 3) for a part Singularr imported; or a file of it in the Native
 /// library's Plex section as the server's pass read it, for a title Plex already held (#66).
-pub async fn part(
-    pool: &PgPool,
+/// A title alone cannot prove the cut. When this request's latest movie grab asks
+/// for an edition, require its import's Plex confirmation, even if the library
+/// already has a different edition or another viewer has grabbed the title.
+/// Use that same grab for progress and Retry. The fulfillment row is the
+/// first for the movie, so it can point to an older cut. Check the current
+/// cut's own import reached imported, even when the first row was kept.
+/// For a choice made before a grab, a second viewer may share the first
+/// viewer's search. Accept a fresh Plex edition on a readable part, or
+/// a matching import Plex confirmed in this library since approval. Neither
+/// path shares another viewer's download progress, failure or Retry.
+pub async fn part<'e>(
+    pool: impl sqlx::PgExecutor<'e>,
     library: &str,
     kind: &str,
     tmdb: i64,
@@ -822,23 +925,60 @@ pub async fn part(
                         JOIN defined_plex_sections p ON p.library = c.library_id AND p.source = c.engine
                         JOIN titles t ON t.id = c.title_id
                         WHERE p.id = $1 AND t.kind = $2 AND t.tmdb_id = $3
+                          AND ((own.cut IS NULL AND EXISTS (
+                                   SELECT 1 FROM title_server ts
+                                   WHERE ts.server=c.engine AND ts.library_id=c.library_id AND ts.title_id=c.title_id
+                                     AND ts.rating_key=c.engine_title_id::text
+                                     AND CASE WHEN $2='movie' THEN c.engine_file_id=ANY(ts.readable_movie_parts)
+                                              ELSE c.engine_file_id=ANY(ts.readable_episode_parts) END))
+                               OR (own.approved IS NOT NULL AND own.act_id IS NULL
+                                AND lower(btrim(c.arr_edition)) = lower(own.cut)
+                                AND EXISTS (SELECT 1 FROM title_server ts
+                                            WHERE ts.server = c.engine AND ts.library_id = c.library_id
+                                              AND ts.title_id = c.title_id AND ts.seen_at >= own.approved
+                                              AND ts.rating_key = c.engine_title_id::text
+                                              AND lower(btrim(ts.edition)) = lower(own.cut)
+                                              AND c.engine_file_id = ANY(ts.readable_movie_parts))))
                           AND ($4::integer IS NULL
                                OR (c.season_number = $4 AND $5::integer = ANY (c.episode_numbers))))
+                OR (own.approved IS NOT NULL AND EXISTS (
+                      SELECT 1 FROM native_imports other JOIN defined_libraries d
+                        ON d.id = other.library_id AND d.revision = other.library_revision
+                      WHERE other.library_id = $1 AND other.kind = 'movie' AND other.tmdb_id = $3
+                        AND other.intent_id <> $7 AND other.state = 'imported'
+                        AND btrim(other.edition) = own.cut AND other.closed_at >= own.approved))
                 OR EXISTS (SELECT 1 FROM native_fulfillments f
                            WHERE f.reference = 'intent:' || $7::bigint
+                             AND (own.cut IS NULL OR (n.state = 'imported' AND btrim(n.edition) = own.cut))
                              AND f.scope = CASE WHEN $4::integer IS NULL THEN 'movie'
                                                 ELSE 's' || $4::integer || 'e' || $5::integer END),
                 a.state, a.error, n.state, n.closed_why, n.wait_reason,
                 coalesce($6::timestamptz IS NOT NULL
-                         AND coalesce(n.closed_at, a.settled_at, a.updated_at) >= $6, false)
+                         AND coalesce(n.closed_at, a.settled_at, a.updated_at) >= $6, false),
+                CASE WHEN g.intent_id = $7 AND n.intent_id = $7 AND n.state IN ('failed', 'refused')
+                     THEN n.id END
          FROM (SELECT 1) one
-         LEFT JOIN LATERAL (SELECT g.act_id FROM native_grabs g
+         LEFT JOIN (SELECT act_id, nullif(btrim(edition), '') AS cut FROM native_grabs
+                    WHERE $2 = 'movie' AND intent_id = $7 AND library_id = $1
+                      AND kind = $2 AND tmdb_id = $3
+                    ORDER BY act_id DESC LIMIT 1) latest ON true
+         LEFT JOIN (SELECT r.decided_at AS approved, r.approved_edition AS cut
+                    FROM native_requests r JOIN request_intents i ON i.id = r.intent_id
+                    WHERE r.intent_id = $7 AND r.library_id = $1 AND $2 = 'movie'
+                      AND i.kind = $2 AND i.tmdb_id = $3 AND r.approved_edition IS NOT NULL) choice ON true
+         CROSS JOIN LATERAL (SELECT latest.act_id, coalesce(choice.cut, latest.cut) AS cut,
+                                    choice.approved) own
+         LEFT JOIN LATERAL (SELECT g.act_id, g.intent_id FROM native_grabs g
                             WHERE g.library_id = $1 AND g.kind = $2 AND g.tmdb_id = $3
+                              AND (($2 = 'show' AND g.intent_id = $7)
+                                   OR ($2 = 'movie' AND (g.act_id = own.act_id OR
+                                   (own.cut IS NULL AND own.act_id IS NULL AND g.intent_id IS NULL))))
                               AND ($4::integer IS NULL
                                    OR (g.season = $4 AND $5::integer = ANY (g.episodes)))
                             ORDER BY g.act_id DESC LIMIT 1) g ON true
          LEFT JOIN acts a ON a.id = g.act_id
-         LEFT JOIN native_imports n ON n.grab_act_id = g.act_id",
+         LEFT JOIN native_imports n ON n.grab_act_id = g.act_id
+                                    AND (own.cut IS NULL OR n.intent_id = $7)",
     )
     .bind(library)
     .bind(kind)
@@ -849,26 +989,81 @@ pub async fn part(
     .bind(intent)
     .fetch_one(pool)
     .await?;
-    let (listed, act_state, act_error, import_state, closed_why, wait_reason, recent) = row;
+    let (listed, act_state, act_error, import_state, closed_why, wait_reason, recent, retry) = row;
     if listed {
         return Ok(Part::Listed);
     }
     if let Some(state) = import_state {
         return Ok(match state.as_str() {
-            "failed" | "refused" | "cancelled" if recent => {
-                Part::Failed(closed_why.unwrap_or_else(|| "The import failed.".to_string()))
-            }
+            "failed" | "refused" | "cancelled" if recent => Part::Failed(
+                closed_why.unwrap_or_else(|| "The import failed.".to_string()),
+                retry.map(|id| RetryImport { id, episode }),
+            ),
             "failed" | "refused" | "cancelled" => Part::Waiting,
             _ => Part::Importing(wait_reason),
         });
     }
     Ok(match act_state.as_deref() {
         None => Part::Waiting,
-        Some("failed" | "cancelled") if recent => {
-            Part::Failed(act_error.unwrap_or_else(|| "The grab failed.".to_string()))
-        }
+        Some("failed" | "cancelled") if recent => Part::Failed(
+            act_error.unwrap_or_else(|| "The grab failed.".to_string()),
+            None,
+        ),
         Some("failed" | "cancelled") => Part::Waiting,
         Some(_) => Part::Downloading,
+    })
+}
+
+/// Serialize both Retry paths with Search again and reject a stale failure.
+pub async fn lock_failed(conn: &mut PgConnection, before: &NativeRow) -> Result<bool, sqlx::Error> {
+    let current = sqlx::query_scalar::<_, i64>(
+        "SELECT intent_id FROM native_requests
+         WHERE intent_id = $1 AND state = 'failed' AND library_id = $2
+           AND searched_at IS NOT DISTINCT FROM $3
+           AND search_asked_at IS NOT DISTINCT FROM $4
+         FOR UPDATE",
+    )
+    .bind(before.intent_id)
+    .bind(before.library_id.as_deref())
+    .bind(before.searched_at)
+    .bind(before.search_asked_at)
+    .fetch_optional(conn)
+    .await?;
+    Ok(current.is_some())
+}
+
+/// The import row is already locked. A search or a later grab might have
+/// superseded the failure while Retry waited. Serialize the decision with
+/// Search again, then read the same episode on this connection.
+pub async fn still_failed(
+    conn: &mut PgConnection,
+    before: &NativeRow,
+    target: RetryImport,
+) -> Result<bool, sqlx::Error> {
+    let Some(library) = before.library_id.as_deref() else {
+        return Ok(false);
+    };
+    if !lock_failed(conn, before).await? {
+        return Ok(false);
+    }
+    let latest = part(
+        conn,
+        library,
+        &before.kind,
+        before.tmdb_id,
+        target.episode,
+        before.searched_at,
+        before.intent_id,
+    )
+    .await?;
+    Ok(matches!(latest, Part::Failed(_, Some(now)) if now == target))
+}
+
+/// The exact failure the request shows, with the import it can retry, if any.
+pub fn failure(parts: &[Part]) -> Option<(&str, Option<RetryImport>)> {
+    parts.iter().find_map(|p| match p {
+        Part::Failed(why, import) => Some((why.as_str(), *import)),
+        _ => None,
     })
 }
 
@@ -880,7 +1075,7 @@ pub fn reading(stored: (&str, Option<&str>), parts: &[Part]) -> (String, Option<
     if !parts.is_empty() && parts.iter().all(|p| *p == Part::Listed) {
         return ("available".into(), None);
     }
-    if let Some(Part::Failed(why)) = parts.iter().find(|p| matches!(p, Part::Failed(_))) {
+    if let Some((why, _)) = failure(parts) {
         return ("failed".into(), clean_reason(why));
     }
     if let Some(Part::Importing(why)) = parts.iter().find(|p| matches!(p, Part::Importing(_))) {
@@ -1023,6 +1218,29 @@ mod tests {
     }
 
     #[test]
+    fn retry_follows_the_failure_shown_for_a_season_with_two_failed_imports() {
+        let first = RetryImport {
+            id: 32,
+            episode: Some((1, 2)),
+        };
+        let second = RetryImport {
+            id: 41,
+            episode: Some((1, 3)),
+        };
+        let mut parts = [
+            Part::Listed,
+            Part::Failed("Missing file".into(), Some(first)),
+            Part::Failed("No space".into(), Some(second)),
+        ];
+        for (message, target) in [("Missing file", first), ("No space", second)] {
+            let (_, why) = reading(("approved", None), &parts);
+            assert_eq!(why.as_deref(), Some(message));
+            assert_eq!(failure(&parts), Some((message, Some(target))));
+            parts[1] = Part::Importing(None);
+        }
+    }
+
+    #[test]
     fn a_request_reads_available_only_once_every_part_is_listed() {
         let stored = ("approved", None);
         assert_eq!(
@@ -1040,7 +1258,7 @@ mod tests {
         assert_eq!(
             reading(
                 stored,
-                &[Part::Importing(None), Part::Failed("No space".into())]
+                &[Part::Importing(None), Part::Failed("No space".into(), None)]
             ),
             ("failed".to_string(), Some("No space".to_string()))
         );
@@ -1081,6 +1299,7 @@ mod tests {
             native_state: Some("requested".to_string()),
             native_reason: None,
             native_seasons: None,
+            native_edition: None,
         }
     }
 

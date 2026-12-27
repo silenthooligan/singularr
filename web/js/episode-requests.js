@@ -69,9 +69,10 @@
       && (!previous || (j.tmdbId === previous.tmdbId && j.season === previous.season && j.episode === previous.episode));
   }
   function open(id, original, changed, closed) {
+    let sending = false;
     const drawer = MQ.drawer({ title: 'Episode request', sub: 'Singularr Requests', wide: true, cls: 'ep-drawer',
       body: html`<div data-episode-body></div>`, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Close</button>`,
-      onClose: closed });
+      canClose: () => !sending, onClose: closed });
     const host = $('[data-episode-body]', drawer.el);
     let detail = null, busy = false;
     const live = () => host.isConnected;
@@ -120,12 +121,14 @@
         body = { downloadId: candidate.downloadId, selection: candidate.selection };
       }
       if (busy || !live()) return;
-      busy = true;
+      busy = sending = true;
+      for (const close of drawer.el.querySelectorAll('[data-close]')) close.disabled = true;
       for (const control of host.querySelectorAll('button, select')) control.disabled = true;
       $('[data-ep-note]', host).textContent = action === 'verify' ? 'Checking Plex…' : 'Submitting…';
       const r = await MQ.send('POST', route(id) + '/' + action, body, AbortSignal.timeout(45000), { redirect: 'error', mode: 'same-origin' });
-      busy = false;
+      busy = sending = false;
       if (!live()) return;
+      for (const close of drawer.el.querySelectorAll('[data-close]')) close.disabled = false;
       const failedImport = action === 'import' && r.data?.state === 'approved' && positive(r.data?.actId)
         && ['failed', 'cancelled'].includes(r.data?.actStatus);
       const confirmsAction = failedImport || (action === 'approve' ? r.data?.state !== 'requested' : action === 'import'

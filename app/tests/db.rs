@@ -30,8 +30,7 @@ use singularr::core::runtime;
 use singularr::core::{db, store as core_store};
 use singularr::engines::RequestSite;
 use singularr::engines::arr::{ArrClient, Radarr, Sonarr};
-use singularr::engines::qbit::Qbit;
-use singularr::engines::seerr::Seerr;
+use singularr::engines::qbit::connect as connect_qbit;
 use singularr::engines::service::{EngineSet, EngineSlot, PassOk, statuses};
 use singularr::engines::{ClientDownload, DownloadClient, LibraryEngine};
 use singularr::homemovies::model::{InboxQuery, TapePatch, TapeQuery};
@@ -84,14 +83,26 @@ mod failed_downloads;
 #[path = "db_cases/failed_downloads_down.rs"]
 mod failed_downloads_down;
 
+#[path = "db_cases/comparison.rs"]
+mod comparison;
+#[path = "db_cases/connected_requests.rs"]
+mod connected_requests;
+#[path = "db_cases/import_receipts_down.rs"]
+mod import_receipts_down;
 #[path = "db_cases/library_configuration.rs"]
 mod library_configuration;
 #[path = "db_cases/library_folders.rs"]
 mod library_folders;
+#[path = "db_cases/library_readiness.rs"]
+mod library_readiness;
+#[path = "db_cases/library_routes.rs"]
+mod library_routes;
 #[path = "db_cases/library_types.rs"]
 mod library_types;
 #[path = "db_cases/manager_acts.rs"]
 mod manager_acts;
+#[path = "db_cases/manager_connection.rs"]
+mod manager_connection;
 #[path = "db_cases/manager_imports.rs"]
 mod manager_imports;
 #[path = "db_cases/managers.rs"]
@@ -162,6 +173,8 @@ mod processing_rules;
 mod processing_runs;
 #[path = "db_cases/processing_sends.rs"]
 mod processing_sends;
+#[path = "db_cases/processing_trials_down.rs"]
+mod processing_trials_down;
 #[path = "db_cases/processing_triggers_down.rs"]
 mod processing_triggers_down;
 #[path = "db_cases/processing_worker.rs"]
@@ -182,6 +195,10 @@ mod requests_speed;
 mod restore_hold;
 #[path = "db_cases/settings.rs"]
 mod settings;
+#[path = "db_cases/show_browse.rs"]
+mod show_browse;
+#[path = "db_cases/subtitle_library.rs"]
+mod subtitle_library;
 #[path = "db_cases/support.rs"]
 mod support;
 #[path = "db_cases/title_history.rs"]
@@ -262,11 +279,31 @@ impl TestDb {
     }
 }
 
+// Test roles are cluster-wide. Parallel tests can observe the same clock
+// tick in one process, so use a counter for each process and a random suffix
+// to separate independent test binaries. Keep names short for PostgreSQL.
 fn uuid_like() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("{:x}", nanos ^ ((std::process::id() as u128) << 64))
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static RUN: OnceLock<u64> = OnceLock::new();
+    let run = RUN.get_or_init(|| uuid::Uuid::new_v4().as_u64_pair().1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{n:04x}{run:016x}")
+}
+
+#[test]
+fn disposable_names_are_distinct_across_parallel_workers() {
+    let mut names = std::collections::HashSet::new();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| scope.spawn(|| (0..1024).map(|_| uuid_like()).collect::<Vec<_>>()))
+            .collect();
+        for worker in workers {
+            for name in worker.join().unwrap() {
+                assert!(names.insert(name));
+            }
+        }
+    });
+    assert_eq!(names.len(), 8192);
 }

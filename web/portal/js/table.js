@@ -6,9 +6,11 @@
    config:
      id         a short name; prefixes the address keys when a page holds several tables ('' for one)
      rows       array of objects
+     transitionId(row)  when ids can be reused, the identity for state changes and patches. Defaults to rowId.
      columns    [{ key, label, type, value(row), render(row), sortValue(row), sort: false, align: 'end'|'center',
                    cls: 'hide-lg', width: '120px', optional: true (hidden until chosen), always: true (cannot hide), tip,
-                   live: true (the cell is redrawn alone by patch(row), for values that change while the page is open),
+                   live: true (patch redraws live cells and status columns),
+                   stateValue(row)  the status to compare across draws, excluding progress. Defaults to value(row).
                    m: 'main' | 'side' | 'sub' | 'hide' }]   on a phone a row is stacked: 'main' (the first column unless one says so) is the main line, 'side' sits at its
                    right, 'sub' goes on a line below, the rest is left out. Without m, a column keyed stage, state, status or
                    event is 'side' and a progress column is 'sub'
@@ -40,10 +42,20 @@
                 are drawn as cards (a sort menu replaces the column heads). mode: 'grid' | 'table' is the first choice
      sticky     'tabs' when the page has sticky tabs above the table
      pageTotal  () -> filtered total for an externally sorted, already paged slice
-     virtual    true: a long list (rows held in the page, not remote) is one list that draws only what is on screen and a
-                margin around it, spacers standing for the rest (no paging); the keyboard and the drawer work on every row
+     virtual    true: a long list is one list that draws only what is on screen and a margin around it, spacers standing
+                for the rest (no paging); the keyboard and the drawer work on every row. The head checkbox selects every
+                row of the list and says how many. With remote, the list is read in blocks (blockSize rows, default 100)
+                as the screen nears them: the first block's answer gives the total, so the list is as tall as all its
+                rows at once; a row not read yet is drawn as a placeholder, a block that failed as a retry row; a new
+                search, view, filter or sort reads the list again from its top; Select all asks the server for every ID
+     keepPlace  true (with virtual): the first item on screen is kept in the address once the screen rests (at=<index>,
+                or at=<index>_<px> when its top is px above the screen's top), so Back and a reload return to it: the
+                window is drawn around that item (with remote, its block is read first) and the screen put back where it
+                was. A place past the end is the last item. A new search, view, filter or sort drops it
      remote     { page(state, signal), ids(state, signal), loaded(result) } for server-side
-                rows, totals, view and facet counts, available rating sources and selection by ID
+                rows, totals, view and facet counts, available rating sources and selection by ID. A block is
+                page(state) with state.page and state.size set to the block's. After the initial read,
+                state.facets is false so the route can skip counts until the list restarts
      onSize     () -> page size changed, including while already on page one
      onShow     (rows) -> void, called after each draw with the rows now on screen (a page loads what only those rows need)
    returns { el, update(rows), patch(row), state, visible(), selected(), mode(), setMode(m) } */
@@ -59,8 +71,29 @@
   };
   let active = null; // the table the keyboard works on
   /* Virtual scrolling: lists longer than this draw a window; the margin drawn beyond the screen each way, in px; the
-     columns whose change of value is a change of state (a patched row settles). */
-  const VIRTUAL_MIN = 120; const MARGIN = 600; const STATEFUL = ['stage', 'state', 'status', 'event'];
+     columns whose change of value is a change of state. */
+  const VIRTUAL_MIN = 120; const MARGIN = 600; const STATEFUL = ['stage', 'state', 'status', 'event', 'lastResult'];
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  // Keep the value shown on the last draw, even if a caller mutates its rows.
+  // A status can include secondary details like a live percentage.
+  const transitionId = tr => tr.dataset.transitionId ?? tr.dataset.id;
+  const stateWords = tr => Array.from(tr.cells)
+    .filter(td => STATEFUL.includes(td.dataset.k))
+    .map(td => td.dataset.stateValue ?? td.textContent);
+  const settle = (tr, before) => {
+    if (!before?.length || motion.matches || tr.hasAttribute('data-settle')) return;
+    const after = stateWords(tr);
+    if (before.length !== after.length || before.every((word, i) => word === after[i])) return;
+    const done = e => {
+      if (e.animationName !== 'mq-settle' || e.target.parentElement !== tr) return;
+      tr.removeAttribute('data-settle');
+      tr.removeEventListener('animationend', done);
+      tr.removeEventListener('animationcancel', done);
+    };
+    tr.addEventListener('animationend', done);
+    tr.addEventListener('animationcancel', done);
+    tr.dataset.settle = '';
+  };
   const clearBtn = html`<button type="button" class="mq-btn mq-btn--sm" data-clear>${icon('x', 'mq-icon--sm')}Clear filters</button>`;
 
   /* ---- facets, shared with the lists a page draws itself (the episodes of a show) */
@@ -129,10 +162,17 @@
     const views = cfg.views || [];
     const rowId = cfg.rowId || (r => r.id);
     const val = (c, r) => (c.value ? c.value(r) : r[c.key]);
+    const cellBody = (c, r) => {
+      const body = c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r));
+      return html`${Array.isArray(body) ? body.join(', ') : body}`;
+    };
+    const stateValue = (c, r) => STATEFUL.includes(c.key)
+      ? (c.stateValue ? c.stateValue(r) : val(c, r)) : null;
     const mainKey = (cols.find(c => c.m === 'main') || cols[0]).key;
     const phone = c => (c.key === mainKey ? 'm-main' : c.m === 'hide' ? '' : c.m ? 'm-' + c.m : ['stage', 'state', 'status', 'event'].includes(c.key) ? 'm-side' : c.type === 'progress' ? 'm-sub' : '');
-    const store = k => { try { return JSON.parse(localStorage.getItem(`mq:table:${cfg.id || location.pathname}:${k}`)); } catch { return null; } };
-    const keep = (k, v) => { try { localStorage.setItem(`mq:table:${cfg.id || location.pathname}:${k}`, JSON.stringify(v)); } catch { /* private mode */ } };
+    const preference = cfg.libraryView && cfg.libraryView !== '*' ? location.pathname + '?library=' + encodeURIComponent(cfg.libraryView) : cfg.id || location.pathname;
+    const store = k => { try { return JSON.parse(localStorage.getItem(`mq:table:${preference}:${k}`)); } catch { return null; } };
+    const keep = (k, v) => { try { localStorage.setItem(`mq:table:${preference}:${k}`, JSON.stringify(v)); } catch { /* private mode */ } };
     let rows = cfg.rows || [];
     let hidden = new Set(store('hidden') || cols.filter(c => c.optional).map(c => c.key));
     /* Row height: this table's own choice, else the person's preference (Settings, Appearance), else comfortable. */
@@ -141,11 +181,45 @@
     let mode = cfg.grid ? modeIn(MQ.hash.get(key('mode'))) || modeIn(store('mode')) || cfg.mode || 'grid' : 'table';
     const selected = new Set();
     const remote = cfg.remote;
-    const virtual = !!cfg.virtual && !remote && !cfg.pageTotal && !cfg.pinnedRow;
+    const virtual = !!cfg.virtual && !cfg.pageTotal && !cfg.pinnedRow;
+    /* A remote virtual list tracks completed and failed blocks, the place of each row by ID, and the
+       controller for each outstanding read. A canceled read may finish after its replacement. */
+    const blocks = virtual && !!remote;
+    const BLOCK = cfg.blockSize || 100;
+    const blockState = new Map(); const placeOf = new Map();
+    const reading = new Map();
+    let blockQuery = null;
+    /* The place kept in the address ({i, px}), to go back to once the list is drawn; and the timer that writes the
+       place once the screen rests. The browser does not put the screen back itself (scrollRestoration): it would do
+       so before the list is drawn. */
+    const keepPlace = virtual && !!cfg.keepPlace;
+    const placeIn = v => { const m = /^(\d+)(?:_(\d+))?$/.exec(v || ''); return m ? { i: Number(m[1]), px: Number(m[2] || 0) } : null; };
+    let restoring = keepPlace ? placeIn(MQ.hash.get(key('at'))) : null;
+    let placeTimer = 0;
+    if (keepPlace && 'scrollRestoration' in history) history.scrollRestoration = 'manual';
     let queryKey, criteriaKey, lastSearch, readTimer, pageRequest, selectionRequest;
     let result, metadata, readError, indexing = false;
     const available = field => !field.ratingSource || !remote || !metadata || metadata.sources.includes(field.ratingSource);
     let cursor = -1;
+    // Only the history entry that opened the title knows the row. Catalog ids
+    // distinguish copies whose links share an external title id.
+    let returning = cfg.libraryView && remote ? history.state?.libraryRow : null;
+    function rememberRow(row) {
+      if (!cfg.libraryView || !remote || !row?.dataset.id) return;
+      history.replaceState({ ...history.state, libraryRow: row.dataset.id }, '');
+    }
+    function returnToRow() {
+      if (!returning || !el.isConnected) return;
+      const row = $('[data-id="' + CSS.escape(returning) + '"]', inGrid() ? $('[data-grid]', el) : table);
+      if (!row) return;
+      returning = null;
+      history.replaceState({ ...history.state, libraryRow: null }, '');
+      const target = inGrid() ? $('.mq-card', row) : row;
+      if (target && (document.activeElement === document.body || document.activeElement === el)) {
+        cursor = indexOf(target);
+        target.focus({ preventScroll: true });
+      }
+    }
     let shown = [];
     /* Virtual scrolling's state: the window drawn ({grid, item, span, a, b}), the posters' measured lines, the items
        made by this draw (an item of an earlier draw is never kept), each row's measured height by its id (for one
@@ -188,7 +262,7 @@
       return {
         q: h[key('q')] || '', view: (views.find(v => v.id === h[key('view')]) || views[0] || {}).id || '',
         sort: cols.some(c => c.key === sk) ? { key: sk, dir: sd === 'desc' ? 'desc' : 'asc' } : (views.find(v => v.id === h[key('view')]) || views[0] || {}).sort || cfg.sort || null,
-        f, page: Math.max(1, parseInt(h[key('page')] || '1', 10) || 1), size: virtual ? 0 : store('size') || cfg.pageSize || (cfg.pageSize === 0 ? 0 : 50),
+        f, page: virtual ? 1 : Math.max(1, parseInt(h[key('page')] || '1', 10) || 1), size: virtual ? 0 : store('size') || cfg.pageSize || (cfg.pageSize === 0 ? 0 : 50),
       };
     };
     const set = patch => MQ.hash.set(Object.fromEntries(Object.entries(patch).map(([k, v]) => [key(k), v])));
@@ -215,8 +289,15 @@
       const query = JSON.stringify(s);
       if (query === queryKey) return;
       const criteria = JSON.stringify([s.q, s.view, s.f]);
-      if (criteria !== criteriaKey) { cancelSelectionRequest(); selected.clear(); }
+      /* Select all returns IDs in query order. A sort invalidates that read but keeps manual picks. */
+      if (blocks || criteria !== criteriaKey) cancelSelectionRequest();
+      if (criteria !== criteriaKey) selected.clear();
       const debounce = lastSearch != null && s.q !== lastSearch;
+      /* A list read in blocks starts again at its top: the first block is what a new query reads. A kept place is
+         dropped with it. The first query's first read is the block of the kept place. */
+      if (blocks && queryKey != null && el.getBoundingClientRect().top < 0) scrollTo({ top: 0 });
+      if (queryKey != null && keepPlace) { restoring = null; returning = null; dropPlace(); }
+      const firstBlock = blocks && restoring ? Math.floor(restoring.i / BLOCK) : 0;
       queryKey = query;
       criteriaKey = criteria;
       lastSearch = s.q;
@@ -228,10 +309,11 @@
       indexing = false;
       rows = [];
       cursor = -1;
+      if (blocks) { blockQuery = s; dropBlocks(); }
       const load = async () => {
         if (request.signal.aborted || !el.isConnected) return;
         try {
-          const next = await remote.page(s, request.signal);
+          const next = await remote.page(blocks ? { ...s, page: firstBlock + 1, size: BLOCK } : s, request.signal);
           if (request.signal.aborted || !el.isConnected) return;
           if (next.ready === false) {
             indexing = true;
@@ -239,10 +321,16 @@
           } else {
             indexing = false;
             metadata = next;
-            const lastPage = Math.max(1, Math.ceil(next.total / s.size));
-            if (s.page > lastPage) { set({ page: lastPage > 1 ? lastPage : null }); return; }
+            if (blocks) {
+              rows = new Array(next.total);
+              /* A block past the end (the list is shorter than the kept place) is answered with the last block. */
+              place(Math.min(firstBlock, Math.max(0, Math.ceil(next.total / BLOCK) - 1)), next, true);
+            } else {
+              const lastPage = Math.max(1, Math.ceil(next.total / s.size));
+              if (s.page > lastPage) { set({ page: lastPage > 1 ? lastPage : null }); return; }
+              rows = next.rows;
+            }
             result = next;
-            rows = next.rows;
             remote.loaded?.(next);
           }
         } catch (error) {
@@ -255,13 +343,121 @@
       else load();
     }
 
+    /* ---- a remote list read in blocks */
+    function dropBlocks() {
+      for (const request of reading.values()) request.abort();
+      reading.clear();
+      blockState.clear();
+      placeOf.clear();
+    }
+    /** Puts a block's rows in their places. False when the answer does not fit the list read so far: its total is
+        another, it has fewer or more rows than its place, or one of its rows is already in another place (the library
+        changed between two blocks). `fresh` puts it whatever the rest holds. */
+    function place(k, next, fresh = false) {
+      const at = k * BLOCK; const got = next.rows;
+      if (!fresh && (next.total !== rows.length || got.length !== Math.min(BLOCK, rows.length - at))) return false;
+      if (!fresh && got.some((r, j) => { const id = rowId(r); return id != null && placeOf.has(id) && placeOf.get(id) !== at + j; })) return false;
+      got.forEach((r, j) => { rows[at + j] = r; const id = rowId(r); if (id != null) placeOf.set(id, at + j); });
+      blockState.set(k, 'done');
+      return true;
+    }
+    function restartBlocks() {
+      /* A changed list needs fresh counts and new choices. Read the visible block as a first page,
+         using the same position restore as Back, even when the list shrank past this place. */
+      if (selectionRequest || selected.size) {
+        cancelSelectionRequest();
+        selected.clear();
+        MQ.toast('The library changed. Your selection was cleared.');
+      }
+      const was = win && seen(placeBox(win.grid));
+      restoring = was && { i: was[0], px: Math.max(0, -was[1]) };
+      queryKey = null;
+      draw();
+    }
+    async function readBlock(k) {
+      const request = new AbortController();
+      reading.set(k, request);
+      let next = null;
+      try {
+        next = await remote.page({ ...blockQuery, page: k + 1, size: BLOCK, facets: false }, request.signal);
+        if (next?.ready === false) throw new Error('The index is being prepared');
+      } catch {
+        next = null;
+      }
+      if (reading.get(k) !== request || !el.isConnected) return;
+      reading.delete(k);
+      if (!next) blockState.set(k, 'failed');
+      else if (!place(k, next)) {
+        restartBlocks();
+        return;
+      }
+      offsets = null;
+      paint(true);
+    }
+    /** Asks for the blocks the drawn items need, and the next block once the drawn items near it: the blocks nearest
+        the screen first, two at a time. */
+    function want() {
+      if (!result || !win?.to || !rows.length) return;
+      const lo = Math.floor(Math.max(0, win.from - BLOCK / 4) / BLOCK);
+      const hi = Math.floor((Math.min(rows.length, win.to + BLOCK / 4) - 1) / BLOCK);
+      const mid = (win.from + win.to) / 2 / BLOCK;
+      const missing = [];
+      for (let k = lo; k <= hi; k += 1) if (!blockState.has(k) && !reading.has(k)) missing.push(k);
+      for (const [k, request] of reading) {
+        if (k >= lo && k <= hi) continue;
+        /* Row measurements can move the edge back across a block boundary. Let a neighboring read
+           finish if the window still has room for every missing block. */
+        if (k >= lo - 1 && k <= hi + 1 && reading.size + missing.length <= 2) continue;
+        reading.delete(k);
+        request.abort();
+      }
+      missing.sort((x, y) => Math.abs(x + 0.5 - mid) - Math.abs(y + 0.5 - mid));
+      for (const k of missing) { if (reading.size >= 2) break; readBlock(k); }
+    }
+    /** Of the items whose block failed, the first one wholly on screen (below the top bar and the table's head) shows
+        the retry; the others stay blank. */
+    function markRetry() {
+      if (![...blockState.values()].includes('failed')) return;
+      const box = win.grid ? $('[data-grid]', el) : table.tBodies[0];
+      const top = Math.max(0, $('.mq-top')?.getBoundingClientRect().bottom || 0, (!win.grid && $('thead th', table)?.getBoundingClientRect().bottom) || 0);
+      let on = null;
+      for (const c of box.children) {
+        if (c.dataset.pending !== 'failed') continue;
+        const r = c.getBoundingClientRect();
+        if (!on && r.top >= top - 1 && r.bottom <= innerHeight + 1) on = c;
+        if (c !== on) c.removeAttribute('data-vretry');
+      }
+      on?.setAttribute('data-vretry', '');
+    }
+    /** An item not read yet: a placeholder as tall as the items around it (h px), or, when its block failed, the
+        retry row. */
+    function pendingItem(i, h) {
+      const failed = blockState.get(Math.floor(i / BLOCK)) === 'failed';
+      const state = failed ? 'failed' : 'loading';
+      const size = h > 0 ? raw(` style="block-size:${h}px"`) : '';
+      const body = failed
+        ? html`<span class="mq-vfail">${icon('alert', 'mq-icon--sm')}<span>Couldn't load ${cfg.nouns || (cfg.noun ? cfg.noun + 's' : 'rows')}</span><button type="button" class="mq-btn mq-btn--sm" data-retry-blocks="${Math.floor(i / BLOCK)}">${icon('refresh', 'mq-icon--sm')}Retry</button></span>`
+        : html`<span class="mq-skeleton mq-vpend-bar"></span>`;
+      const busy = failed ? 'false' : 'true';
+      if (!win.grid) return String(html`<tr data-i="${i}" data-pending="${state}" aria-rowindex="${i + 2}" tabindex="-1" aria-busy="${busy}"${size}><td class="m-main m-wide" colspan="${win.span}">${body}</td></tr>`);
+      const card = attrs => html`<div class="mq-card mq-vpend-card" tabindex="-1" aria-busy="${busy}"${raw(attrs)}${size}><span class="mq-card-art${failed ? '' : ' mq-skeleton'}">${failed ? body : ''}</span><span class="mq-card-title"><span class="mq-skeleton mq-vpend-line"></span></span></div>`;
+      return String(remote && cfg.selectable ? html`<div class="mq-pick-card" data-pending="${state}">${card('')}</div>` : card(` data-pending="${state}"`));
+    }
+
     async function selectMatches() {
       if (selectionRequest || !result) return;
       const request = selectionRequest = new AbortController();
       draw();
       try {
-        const ids = await remote.ids(st(), request.signal);
+        /* A list read in blocks asks for one row beside the IDs (a size the route takes). */
+        const ids = await remote.ids(blocks ? { ...st(), page: 1, size: 1 } : st(), request.signal);
         if (request.signal.aborted || !el.isConnected) return;
+        /* The ID read can be the first to see a changed list, even when its total stayed the same.
+           The server returns IDs in the same order as the blocks. */
+        if (blocks) {
+          if (ids.length !== rows.length) return restartBlocks();
+          for (const [id, i] of placeOf) if (ids[i] !== id) return restartBlocks();
+        }
         selected.clear();
         ids.forEach(id => selected.add(id));
       } catch {
@@ -327,10 +523,13 @@
       else if (cn) cn.textContent = remote && !result ? '' : total === libraryTotal ? `${fmt.num(total)} ${total === 1 ? cfg.noun || 'row' : cfg.nouns || (cfg.noun ? cfg.noun + 's' : 'rows')}` : `${fmt.num(total)} of ${fmt.num(libraryTotal)}`;
       if (q && document.activeElement !== q) q.value = s.q;
 
-      /* head */
-      const allSel = shown.length > 0 && shown.every(r => selected.has(rowId(r)));
+      /* head. In a list read in blocks, all is every match (selected by ID from the server, so a row not read yet is
+         selected too); checked while that selection is on its way. A virtual list has no page: its head checkbox says
+         it takes every row of the list. */
+      const allSel = blocks ? total > 0 && (selected.size >= total || !!selectionRequest) : shown.length > 0 && shown.every(r => selected.has(rowId(r)));
+      const allLabel = virtual ? `Select all ${fmt.num(total)} ${total === 1 ? 'match' : 'matches'}` : 'Select all on this page';
       const gridMode = cfg.grid && mode === 'grid';
-      $('thead', table).innerHTML = gridMode ? '' : String(html`<tr>${cfg.selectable ? html`<th class="c-check"><input type="checkbox" class="mq-check" data-all aria-label="Select all on this page"${raw(allSel ? ' checked' : '')}></th>` : ''}${visible.map(c => {
+      $('thead', table).innerHTML = gridMode ? '' : String(html`<tr>${cfg.selectable ? html`<th class="c-check"><input type="checkbox" class="mq-check" data-all aria-label="${allLabel}" data-tip="${allLabel}"${raw(allSel ? ' checked' : '')}></th>` : ''}${visible.map(c => {
         const al = c.align || (['num', 'size'].includes(c.type) ? 'end' : '');
         const sorted = s.sort?.key === c.key ? (s.sort.dir === 'desc' ? 'descending' : 'ascending') : '';
         return html`<th class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.cls || ''}"${raw(c.width ? ` style="inline-size:${c.width}"` : '')}${raw(sorted ? ` aria-sort="${sorted}"` : '')}${raw(c.tip ? ` data-tip="${esc(c.tip)}"` : '')}>${c.sort === false || !c.label ? c.label || '' : html`<button class="mq-th-sort" data-sort="${c.key}">${c.label}${icon('sort')}</button>`}</th>`;
@@ -342,23 +541,25 @@
       const scoreShown = visible.includes(scoreOrder);
       const cells = r => visible.map((c, ci) => {
             const al = c.align || (['num', 'size'].includes(c.type) ? 'end' : '');
-            const body = c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r));
+            const state = stateValue(c, r);
             const metric = c.key === mainKey && scoreOrder && scoreOrder.value(r) != null
               ? html`<span class="mq-row-rating${scoreShown ? ' mq-row-rating--in-column' : ''}">${scoreOrder.label} ${scoreOrder.render(r)}</span>` : '';
-            return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}">${Array.isArray(body) ? body.join(', ') : body}${metric}</td>`;
+            return html`<td class="${al === 'end' ? 'c-num' : al === 'center' ? 'c-center' : ''} ${c.type === 'date' ? 'mq-time' : ''} ${c.cls || ''} ${c.td || ''} ${phone(c)}" data-k="${c.key}"${state == null ? '' : html` data-state-value="${String(state)}"`}>${cellBody(c, r)}${metric}</td>`;
           });
       const tb = $('tbody', table);
       const rowHtml = (r, i) => {
         const rid = rowId(r);
         const href = cfg.rowHref?.(r);
-        return String(html`<tr data-i="${i}" data-id="${rid}"${raw(win && !win.grid ? ` aria-rowindex="${i + 2}"` : '')}${raw(remote ? ' tabindex="-1"' : '')}${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${cells(r)}</tr>`);
+        return String(html`<tr data-i="${i}" data-id="${rid}"${cfg.transitionId ? html` data-transition-id="${cfg.transitionId(r)}"` : ''}${raw(win && !win.grid ? ` aria-rowindex="${i + 2}"` : '')}${raw(remote ? ' tabindex="-1"' : '')}${raw(href ? ` data-href="${esc(href)}"` : cfg.onRow ? ' data-row="1"' : '')}${raw(selected.has(rid) ? ' aria-selected="true"' : '')}${raw(cfg.rowAttrs ? cfg.rowAttrs(r) : '')}>${cfg.selectable ? html`<td class="c-check"><input type="checkbox" class="mq-check" data-sel aria-label="Select this row"${raw(selected.has(rid) ? ' checked' : '')}></td>` : ''}${cells(r)}</tr>`);
       };
+      /* A list read in blocks draws a window whenever a block is still to read. */
+      const long = virtual && (shown.length > VIRTUAL_MIN || (blocks && shown.length > BLOCK));
       win = null; made = new WeakSet(); offsets = null;
       if (gridMode) {
         tb.replaceChildren();
       } else if (!shown.length) {
         tb.innerHTML = String(html`<tr><td class="m-main m-wide" colspan="${visible.length + (cfg.selectable ? 1 : 0)}" style="white-space:normal">${empty()}</td></tr>`);
-      } else if (virtual && shown.length > VIRTUAL_MIN) {
+      } else if (long) {
         win = { grid: false, item: rowHtml, span: visible.length + (cfg.selectable ? 1 : 0) };
       } else {
         tb.innerHTML = shown.map(rowHtml).join('');
@@ -375,7 +576,7 @@
       const pageCheck = $('[data-all]', table);
       if (remote && pageCheck) {
         pageCheck.disabled = !shown.length;
-        pageCheck.indeterminate = !allSel && shown.some(r => selected.has(rowId(r)));
+        pageCheck.indeterminate = !allSel && (blocks ? selected.size > 0 : shown.some(r => selected.has(rowId(r))));
       }
 
       const box = $('[data-sortbox]', el);
@@ -388,8 +589,10 @@
         const card = r => String(remote && cfg.selectable
           ? html`<div class="mq-pick-card" data-id="${rowId(r)}">${cfg.grid(r)}<input type="checkbox" class="mq-check" data-card-select aria-label="Select ${r.title}"${raw(selected.has(rowId(r)) ? ' checked' : '')}></div>`
           : cfg.grid(r));
-        gridEl.style.paddingBlock = '';
-        if (g && virtual && shown.length > VIRTUAL_MIN) win = { grid: true, item: card };
+        /* A grid that stays a window keeps its spacers until it is drawn again: without them the page would stand
+           shorter than the list for a moment, and the browser would move the screen up to fit. */
+        if (!(g && long)) gridEl.style.paddingBlock = '';
+        if (g && long) win = { grid: true, item: card };
         else if (g && shown.length) { gridEl.innerHTML = shown.map(card).join(''); number(gridEl, 0); }
         else if (g) gridEl.innerHTML = String(html`<div style="grid-column:1/-1">${empty()}</div>`);
         else gridEl.replaceChildren();
@@ -415,8 +618,14 @@
         ${(cfg.bulk || []).map((b, i) => ((remote ? b.onIds : b.onClick)
         ? html`<button class="mq-btn mq-btn--sm${b.tone === 'bad' ? ' mq-btn--danger' : ''}${b.primary ? ' mq-btn--primary' : ''}" data-bulk="${i}">${b.icon ? icon(b.icon, 'mq-icon--sm') : ''}${b.label}</button>`
         : MQ.act(b.label, { sm: true, icon: b.icon, danger: b.tone === 'bad', needs: b.needs, kind: b.kind, action: b.action })))}<button class="mq-btn mq-btn--ghost mq-btn--sm" data-none>Clear</button>`);
-      /* A list drawn whole measures nothing: the next long list measures its own lines. */
-      if (win) paint(true); else measured = null;
+      /* A list drawn whole measures nothing: the next long list measures its own lines. A kept place, once the rows
+         are there, draws the window around its item and puts the screen back. */
+      const back = restoring && (!remote || result) ? restoring : null;
+      if (back) restoring = null;
+      if (win) paint(true, back && shown.length ? Math.min(back.i, shown.length - 1) : undefined); else measured = null;
+      if (back) goTo(back);
+      if (returning && result) requestAnimationFrame(returnToRow);
+      if (keepPlace) placeSoon();
       cursor = Math.min(cursor, shown.length - 1);
       if (focusAttr && !focus.isConnected) {
         const item = focusRow ? `[data-id="${CSS.escape(focusRow)}"] ` : '';
@@ -435,38 +644,72 @@
        window is drawn again only when the screen nears its edge. */
     function number(box, from) { let k = from; for (const c of box.children) c.dataset.vi = k++; }
     const markItem = item => { item.style.outline = '1px solid var(--accent)'; item.style.outlineOffset = '-1px'; };
-    /** The items from..to as nodes not yet drawn, each marked as this draw's, cards with the tones already known. */
+    /** The items from..to as nodes not yet drawn, each marked as this draw's, cards with the tones already known. A row
+        not read yet is a placeholder as tall as a row or a line of posters. */
     function make(from, to) {
       const t = document.createElement('template');
-      t.innerHTML = shown.slice(from, to).map((r, k) => (win.grid ? win.item(r) : win.item(r, from + k))).join('');
+      let h = 0;
+      if (blocks && win.grid) h = measured ? measured.unit - (parseFloat(getComputedStyle($('[data-grid]', el)).rowGap) || 0) : 0;
+      else if (blocks) { const tops = rowTops(); h = tops.length > 1 ? tops[tops.length - 1] / (tops.length - 1) : 0; }
+      let markup = '';
+      for (let i = from; i < to; i += 1) {
+        const r = shown[i];
+        markup += r === undefined ? pendingItem(i, h) : win.grid ? win.item(r) : win.item(r, i);
+      }
+      t.innerHTML = markup;
       let k = from;
       for (const c of t.content.children) { if (win.grid) c.dataset.vi = k; k += 1; made.add(c); }
       MQ.toneKnown?.(t.content);
       return t.content;
     }
-    /** Draws the items from..to in box: those already there stay, the others go, the missing ones are made. */
+    /** Whether a drawn item still shows what it should: a placeholder only while its row is not read and its block's
+        state is the one it shows. */
+    const current = (c, i) => c.dataset.pending == null || (shown[i] === undefined && c.dataset.pending === (blockState.get(Math.floor(i / BLOCK)) === 'failed' ? 'failed' : 'loading'));
+    /** Draws the items from..to in box: those already there stay, the others go, the missing ones are made. An item
+        made again in place (a placeholder whose row came) takes the focus its placeholder had. */
     function fill(box, from, to) {
-      let lo = -1; let hi = -1;
+      const kept = new Map();
+      const focused = document.activeElement; let refocus = -1;
       for (const c of [...box.children]) {
+        if (c.dataset.pad) continue;
         const i = made.has(c) ? Number(win.grid ? c.dataset.vi : c.dataset.i) : -1;
-        if (i >= from && i < to) { if (lo < 0) lo = i; hi = i; } else c.remove();
+        if (i >= from && i < to && current(c, i)) { kept.set(i, c); continue; }
+        if (i >= from && i < to && c.contains(focused)) refocus = i;
+        c.remove();
       }
-      if (lo < 0) box.replaceChildren(make(from, to));
-      else { if (from < lo) box.prepend(make(from, lo)); if (hi + 1 < to) box.append(make(hi + 1, to)); }
+      for (let i = from; i < to;) {
+        if (kept.has(i)) { i += 1; continue; }
+        let j = i + 1;
+        while (j < to && !kept.has(j)) j += 1;
+        box.insertBefore(make(i, j), kept.get(j) || (win.grid ? null : padOf(box, 'end')) || null);
+        i = j;
+      }
+      win.from = from; win.to = to;
       const at = cursor >= from && cursor < to ? itemAt(cursor) : null;
       if (at && !at.style.outline) markItem(at);
+      if (refocus >= 0) itemAt(refocus)?.focus({ preventScroll: true });
+      if (returning) requestAnimationFrame(returnToRow);
     }
-    /** The space the items not drawn stand for, above and below. */
+    /** The space the items not drawn stand for, above and below. A table's spacer rows stay while its window is
+        drawn again (fill keeps them), so the list never stands shorter than it is and the browser never moves the
+        screen to fit. A spacer with no space to stand for goes, so the first row of a list at its top is an item. */
+    const padOf = (box, edge) => [...box.children].find(c => c.dataset.pad === edge);
     function pads(box, above, below) {
       if (win.grid) { box.style.paddingBlockStart = above ? `${above}px` : ''; box.style.paddingBlockEnd = below ? `${below}px` : ''; return; }
-      const pad = h => { const tr = document.createElement('tr'); tr.className = 'mq-vpad'; tr.setAttribute('aria-hidden', 'true'); tr.insertCell().colSpan = win.span; tr.style.blockSize = `${h}px`; return tr; };
-      if (above) box.prepend(pad(above));
-      if (below) box.append(pad(below));
+      for (const [edge, h] of [['top', above], ['end', below]]) {
+        let tr = padOf(box, edge);
+        if (!h) { tr?.remove(); continue; }
+        if (!tr) {
+          tr = document.createElement('tr'); tr.className = 'mq-vpad'; tr.dataset.pad = edge; tr.setAttribute('aria-hidden', 'true'); tr.insertCell();
+          if (edge === 'top') box.prepend(tr); else box.append(tr);
+        }
+        tr.cells[0].colSpan = win.span; tr.style.blockSize = `${h}px`;
+      }
     }
     /** The first drawn item whose lower edge is on screen, and where it is: [index, top]. */
-    function seen(box) {
+    function seen(box, grid = win.grid) {
       for (const c of box.children) {
-        const i = win.grid ? c.dataset.vi : c.dataset.i; if (i == null) continue;
+        const i = grid ? c.dataset.vi : c.dataset.i; if (i == null) continue;
         const r = c.getBoundingClientRect(); if (r.bottom > 0 && r.height) return [Number(i), r.top];
       }
       return null;
@@ -487,12 +730,20 @@
       const unit = lines > 1 ? (last.top - first.top) / (lines - 1) : first.height + (parseFloat(getComputedStyle(box).rowGap) || 0);
       return unit > 0 ? { per, unit, lines } : null;
     }
+    /** The items a first measure draws: the list's first, or the items at an index (in a list read in blocks, from
+        the start of its block, the one read first), so what is measured is read. */
+    function firstItems(around, count) {
+      const n = shown.length;
+      const from = around == null ? 0 : blocks ? Math.floor(Math.min(around, n - 1) / BLOCK) * BLOCK : Math.max(0, Math.min(around, n - count));
+      return [from, Math.min(n, from + count)];
+    }
     function paintGrid(box, force, around) {
       const n = shown.length; const key = `${density}:${box.clientWidth}`;
       if (measured?.key !== key) {
         let m = lineOf(box);
-        if (!m) { fill(box, 0, Math.min(n, 48)); m = lineOf(box); if (!m) return; }
+        if (!m) { fill(box, ...firstItems(around, 48)); m = lineOf(box); if (!m) return; }
         measured = { key, per: m.per, unit: m.unit };
+        force = true;
       }
       const { per, unit } = measured;
       const lines = Math.ceil(n / per);
@@ -519,7 +770,7 @@
     function measureRows(box) {
       let changed = false;
       for (const tr of box.rows) {
-        if (tr.dataset.i == null) continue;
+        if (!made.has(tr) || tr.dataset.i == null || tr.dataset.pending != null || !shown[tr.dataset.i]) continue;
         const h = tr.getBoundingClientRect().height; const id = rowId(shown[tr.dataset.i]);
         if (h > 0 && Math.abs((heights.get(id) ?? -1) - h) > 0.5) { heights.set(id, h); changed = true; }
       }
@@ -532,16 +783,23 @@
       let sum = 0; for (const h of heights.values()) sum += h;
       const mean = heights.size ? sum / heights.size : 44;
       offsets = new Float64Array(shown.length + 1);
-      for (let i = 0; i < shown.length; i++) offsets[i + 1] = offsets[i] + (heights.get(rowId(shown[i])) ?? mean);
+      for (let i = 0; i < shown.length; i++) offsets[i + 1] = offsets[i] + ((shown[i] && heights.get(rowId(shown[i]))) ?? mean);
       return offsets;
     }
     /** The first row whose lower edge is below y (in the list), or the number of rows. */
     const rowAt = (tops, y) => { let lo = 0; let hi = tops.length - 1; while (lo < hi) { const mid = (lo + hi) >> 1; if (tops[mid + 1] > y) hi = mid; else lo = mid + 1; } return lo; };
     function paintRows(box, force, around) {
       const n = shown.length; const key = `${density}:${table.clientWidth}`;
-      if (heightsFor !== key) { heights.clear(); heightsFor = key; offsets = null; }
-      if (!heights.size) { fill(box, 0, Math.min(n, 40)); measureRows(box); }
       const was = seen(box);
+      if (heightsFor !== key) { heights.clear(); heightsFor = key; offsets = null; }
+      /* Heights measured again (a first draw, another width or row height): the rows this draw made are measured
+         where they are (the first rows when it made none), and the window is drawn again over them. Drawing the first
+         rows alone and stopping there left a list scrolled down 40 rows long, with no spacer below. */
+      if (!heights.size) {
+        if (![...box.rows].some(tr => made.has(tr) && tr.dataset.i != null && tr.dataset.pending == null)) fill(box, ...firstItems(around, 40));
+        measureRows(box);
+        force = true;
+      }
       /* Rows measured for the first time can leave the screen short of rows: then the window is counted again. */
       for (let pass = 0; pass < 4; pass += 1) {
         let tops = rowTops(); let a; let b;
@@ -566,6 +824,63 @@
       if (!win || !el.isConnected) return;
       if (win.grid) paintGrid($('[data-grid]', el), force, around);
       else paintRows(table.tBodies[0], force, around);
+      if (blocks) { want(); markRetry(); }
+    }
+
+    /* ---- the place (keepPlace): the first item on screen, kept in the address beside the list's other state */
+    const placeBox = grid => (grid ? $('[data-grid]', el) : table.tBodies[0]);
+    /** Writes the place, or takes it out when the list's first item is at or below the screen's top. The address
+        changes without a history entry or a draw. */
+    function savePlace() {
+      clearTimeout(placeTimer); placeTimer = 0;
+      if (!el.isConnected || restoring) return;
+      const grid = inGrid();
+      const at = seen(placeBox(grid), grid);
+      const px = at ? Math.max(0, Math.round(-at[1])) : 0;
+      writePlace(at && (at[0] || px) ? (px ? `${at[0]}_${px}` : String(at[0])) : null);
+    }
+    function writePlace(value) {
+      const p = new URLSearchParams(location.hash.slice(1));
+      if ((p.get(key('at')) ?? null) === value) return;
+      if (value == null) p.delete(key('at')); else p.set(key('at'), value);
+      const h = p.toString();
+      history.replaceState(history.state, '', location.pathname + location.search + (h ? '#' + h : ''));
+    }
+    function dropPlace() { clearTimeout(placeTimer); placeTimer = 0; writePlace(null); }
+    /* A browser refuses an address changed many times a second: the place is written once the screen has rested
+       150 ms, and at once when something is opened or the page is left. */
+    function placeSoon() { clearTimeout(placeTimer); placeTimer = setTimeout(savePlace, 150); }
+    /** Puts the screen back at a kept place: its item first on screen, its top px above the screen's top as it was (a
+        place past the end: the last item, as far down as the page goes). The window is drawn again after each move
+        and the item measured again, until it stands where it stood. */
+    function goTo(back) {
+      const n = shown.length; if (!n) return;
+      const at = Math.min(back.i, n - 1); const px = at === back.i ? back.px : 0;
+      const grid = inGrid();
+      for (let pass = 0; pass < 4; pass += 1) {
+        const item = [...placeBox(grid).children].find(c => (grid ? c.dataset.vi : c.dataset.i) === String(at));
+        if (!item) return;
+        const d = item.getBoundingClientRect().top + px;
+        if (Math.abs(d) < 1) return;
+        const y = scrollY;
+        scrollBy(0, d);
+        if (Math.abs(scrollY - y) < 1) return;
+        paint(false);
+      }
+    }
+    if (keepPlace) {
+      const onPlace = e => {
+        if (!el.isConnected && onPage) { for (const type of ['scroll', 'click', 'pagehide']) removeEventListener(type, onPlace, type === 'click'); return; }
+        if (e.type === 'scroll') placeSoon(); else if (placeTimer) savePlace();
+      };
+      addEventListener('scroll', onPlace, { passive: true });
+      addEventListener('click', onPlace, true);
+      if (cfg.libraryView && remote) el.addEventListener('click', e => {
+        if (!e.ctrlKey && !e.metaKey && !e.shiftKey && e.target.closest('a.mq-card, a.mq-cell-name')) {
+          rememberRow(e.target.closest('[data-id]'));
+        }
+      }, true);
+      addEventListener('pagehide', onPlace);
     }
     if (virtual) {
       let queued = false;
@@ -579,7 +894,12 @@
       addEventListener('resize', onScroll);
       /* The focus on an item near the window's edge (Tab, the keyboard) draws the items beyond it at once, before the
          next key can ask for one of them. */
-      el.addEventListener('focusin', e => { if (!win) return; const i = indexOf(e.target.closest?.(win.grid ? '[data-grid] > [data-vi]' : 'tbody tr[data-i]')); if (i >= 0) paint(false, i); });
+      el.addEventListener('focusin', e => {
+        /* Retry is already on screen. Redrawing around it on focus can move it between press and release. */
+        if (!win || e.target.closest('[data-retry-blocks]')) return;
+        const i = indexOf(e.target.closest?.(win.grid ? '[data-grid] > [data-vi]' : 'tbody tr[data-i]'));
+        if (i >= 0) paint(false, i);
+      });
     }
 
     /* ---- events */
@@ -600,10 +920,20 @@
       if (t.closest('button[data-density]')) { density = density === 'compact' ? 'comfortable' : 'compact'; keep('density', density); draw(); return; }
       if (t.closest('button[data-api]')) { apiMenu(t.closest('button[data-api]')); return; }
       if (remote && t.closest('[data-retry]')) { queryKey = null; draw(); return; }
+      const retry = t.closest('[data-retry-blocks]');
+      if (retry) {
+        const k = Number(retry.dataset.retryBlocks);
+        if (blockState.get(k) === 'failed') { blockState.delete(k); paint(true); }
+        return;
+      }
       if (t.closest('[data-matches]')) { selectMatches(); return; }
       if (t.closest('[data-none]')) { cancelSelectionRequest(); selected.clear(); draw(); return; }
       const bk = t.closest('button[data-bulk]'); if (bk) { const b = cfg.bulk[bk.dataset.bulk]; const picked = remote ? [...selected] : rows.filter(r => selected.has(rowId(r))); if (!b.keepSelection) selected.clear(); (remote ? b.onIds : b.onClick)(picked); draw(); return; }
-      if (t.matches('[data-all]')) { cancelSelectionRequest(); shown.forEach(r => (t.checked ? selected.add(rowId(r)) : selected.delete(rowId(r)))); draw(); return; }
+      if (t.matches('[data-all]')) {
+        cancelSelectionRequest();
+        if (blocks) { if (t.checked) selectMatches(); else { selected.clear(); draw(); } return; }
+        shown.forEach(r => (t.checked ? selected.add(rowId(r)) : selected.delete(rowId(r)))); draw(); return;
+      }
       if (t.matches('[data-sel], [data-card-select]')) {
         cancelSelectionRequest();
         const id = t.matches('[data-card-select]') ? t.closest('.mq-pick-card').dataset.id : rowId(shown[t.closest('tr').dataset.i]);
@@ -636,7 +966,7 @@
     el.addEventListener('keydown', e => { if (e.key === 'Escape' && panelOpen && e.target.closest('.mq-filterpanel')) { e.stopPropagation(); panelOpen = false; draw(); $('[data-filters]', el)?.focus(); } });
     function open(tr) {
       const r = shown[tr.dataset.i]; if (!r) return;
-      if (tr.dataset.href) { location.href = tr.dataset.href; return; }
+      if (tr.dataset.href) { if (placeTimer) savePlace(); rememberRow(tr); location.href = tr.dataset.href; return; }
       if (cfg.onRow) { $$('tr[data-open]', table).forEach(x => x.removeAttribute('data-open')); tr.dataset.open = '1'; cfg.onRow(r, tr); }
     }
     function columnMenu(btn, focusKey) {
@@ -669,7 +999,8 @@
       });
     }
     function apiMenu(btn) {
-      const s = st();
+      /* A list read in blocks shows its first block's request. */
+      const s = blocks ? { ...st(), page: 1, size: BLOCK } : st();
       /* The request is the one the page really makes, so it can be run as it stands. A page whose route takes the
          view's words and filters gives a function ({req, note}); for a plain string the route sends the whole list
          and the view is narrowed here, in the browser, which the menu says. */
@@ -703,19 +1034,29 @@
       el, state: st, visible: () => shown, selected: () => rows.filter(r => selected.has(rowId(r))), mode: () => mode, setMode(m) { if (cfg.grid && modeIn(m)) { mode = m; keep('mode', m); set({ mode: m }); } },
       /** Apply this table's search and facets to rows before a page's own switches narrow them. */
       matching(candidates) { return filtered(st(), candidates); },
-      update(next) { rows = next; selected.clear(); draw(); },
-      /** Redraws the live cells of one row in place; the rest of the table is not touched. */
-      patch(r) {
-        const tr = [...table.tBodies[0].rows].find(x => x.dataset.id === String(rowId(r))); if (!tr) return;
-        let moved = false;
-        for (const c of cols) {
-          if (!c.live) continue; const td = [...tr.cells].find(x => x.dataset.k === c.key); if (!td) continue;
-          const was = td.textContent;
-          td.innerHTML = String(c.render ? c.render(r) : (RENDER[c.type] || RENDER.text)(val(c, r)));
-          if (STATEFUL.includes(c.key) && td.textContent !== was) moved = true;
+      update(next) {
+        const before = new Map();
+        const current = () => Array.from(table.tBodies[0].rows).filter(tr => tr.dataset.id != null);
+        if (!motion.matches && cols.some(c => STATEFUL.includes(c.key))) {
+          for (const tr of current()) before.set(transitionId(tr), stateWords(tr));
         }
-        /* A row whose state changed settles: its ground lights and fades (none under reduced motion). */
-        if (moved) { tr.dataset.settle = ''; tr.addEventListener('animationend', () => tr.removeAttribute('data-settle'), { once: true }); }
+        rows = next; selected.clear(); draw();
+        if (before.size) for (const tr of current()) settle(tr, before.get(transitionId(tr)));
+      },
+      /** Redraw the live cells and status of one row in place. */
+      patch(r) {
+        const id = String((cfg.transitionId || rowId)(r));
+        const tr = [...table.tBodies[0].rows].find(x => transitionId(x) === id); if (!tr) return;
+        const before = stateWords(tr);
+        for (const c of cols) {
+          if (!c.live && !STATEFUL.includes(c.key)) continue;
+          const td = [...tr.cells].find(x => x.dataset.k === c.key); if (!td) continue;
+          const state = stateValue(c, r);
+          if (state != null) td.dataset.stateValue = String(state);
+          else delete td.dataset.stateValue;
+          td.innerHTML = String(cellBody(c, r));
+        }
+        settle(tr, before);
       },
       key(e) {
         if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); move(1); }
@@ -727,9 +1068,10 @@
         else if (e.key === 'x' && cfg.selectable) {
           const index = indexOf(document.activeElement?.closest(inGrid() ? '.mq-card' : 'tr[data-i]'));
           if (index >= 0) cursor = index;
-          if (cursor < 0) return;
+          const r = shown[cursor];
+          if (cursor < 0 || !r) return;
           cancelSelectionRequest();
-          const r = shown[cursor]; selected.has(rowId(r)) ? selected.delete(rowId(r)) : selected.add(rowId(r)); draw(); move(0);
+          selected.has(rowId(r)) ? selected.delete(rowId(r)) : selected.add(rowId(r)); draw(); move(0);
         }
       },
     };

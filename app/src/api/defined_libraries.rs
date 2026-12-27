@@ -11,7 +11,7 @@ use crate::core::{
     auth::Caller,
     error::{AppError, AppResult},
     journal::event,
-    model::ScanReport,
+    model::{Area, Need, ScanReport},
     schema::ProblemDoc,
     units,
 };
@@ -414,13 +414,67 @@ fn conflict(reason: &str) -> Response {
     super::config::conflict_of("Library changed", reason)
 }
 
+fn visible_definition(caller: &Caller, mut record: DefinedLibrary) -> DefinedLibrary {
+    if !caller.allows(Need::read(Area::Settings)) {
+        record.definition.destinations.clear();
+    }
+    // A read-only route check exposes only whether the editor set a category.
+    if !caller.allows(Need::change(Area::Library, "configuration")) {
+        record.definition.download_category = None;
+    }
+    record
+}
+
+/// The desktop editor names the exact section selected before opening the form.
+/// Older clients that supply neither field retain the original editing contract.
+#[derive(Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[into_params(parameter_in=Query,rename_all="camelCase")]
+pub(super) struct SourceExpectation {
+    /// Discovered library ID. Supply with sourceRevision.
+    source_library: Option<String>,
+    /// Configuration revision of the discovered section, including zero.
+    source_revision: Option<i64>,
+}
+
+impl SourceExpectation {
+    // The caller holds the inventory lock through commit. A retained Plex row
+    // absent from the latest listing is not a current binding.
+    async fn matches(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        d: &LibraryDefinition,
+    ) -> AppResult<bool> {
+        if self.source_library.is_none() && self.source_revision.is_none() {
+            return Ok(true);
+        }
+        let (Some(id), Some(revision), Some(binding)) =
+            (&self.source_library, self.source_revision, &d.plex_source)
+        else {
+            return Ok(false);
+        };
+        let data = defined::inventory_in(conn).await?;
+        let mut found = data
+            .sections
+            .iter()
+            .filter(|s| &s.section.binding() == binding);
+        Ok(found.next().is_some_and(|s| {
+            s.linkable && s.latest && &s.section.library == id && s.section.revision == revision
+        }) && found.next().is_none())
+    }
+}
+
+const SECTION_CHANGED: &str =
+    "The Plex section or its settings changed. Reload the library editor.";
+
 #[utoipa::path(post,path="/api/v1/libraries",tag="catalog",request_body=LibraryDefinition,
- params(("Idempotency-Key"=String,Header,description="Stable key for this creation request")),
+ params(("Idempotency-Key"=String,Header,description="Stable key for this creation request"),SourceExpectation),
  responses((status=201,body=DefinedLibrary),(status=200,body=DefinedLibrary),(status=409,description="Key used for a different definition")))]
 pub(super) async fn create_library(
     State(s): State<AppState>,
     Extension(caller): Extension<Caller>,
     headers: HeaderMap,
+    ApiQuery(expected): ApiQuery<SourceExpectation>,
     ApiJson(mut d): ApiJson<LibraryDefinition>,
 ) -> AppResult<Response> {
     if !headers.contains_key("idempotency-key") {
@@ -440,6 +494,9 @@ pub(super) async fn create_library(
         crate::catalog::store::lock_inventory(tx.conn()).await?;
     }
     if defined::replay(tx.conn(), &key, &d).await?.is_none() {
+        if !expected.matches(tx.conn(), &d).await? {
+            return Ok(conflict(SECTION_CHANGED));
+        }
         check_folders(tx.conn(), &d, None).await?;
     }
     let inserted = match defined::insert(tx.conn(), &key, &d).await {
@@ -450,7 +507,7 @@ pub(super) async fn create_library(
     };
     let Some(rec) = inserted else {
         return Ok(match defined::replay(tx.conn(), &key, &d).await? {
-            Some(saved) => Json(saved).into_response(),
+            Some(saved) => Json(visible_definition(&caller, saved)).into_response(),
             None => conflict("This creation key already belongs to another library definition."),
         });
     };
@@ -472,7 +529,7 @@ pub(super) async fn create_library(
     ))
     .await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(rec)).into_response())
+    Ok((StatusCode::CREATED, Json(visible_definition(&caller, rec))).into_response())
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -484,6 +541,7 @@ pub(super) struct AsOf {
 #[utoipa::path(get,path="/api/v1/libraries/{id}",tag="catalog",params(("id"=String,Path),AsOf),responses((status=200,body=DefinedLibrary),(status=404,body=ProblemDoc)))]
 pub(super) async fn read_defined_library(
     State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<AsOf>,
 ) -> AppResult<Json<DefinedLibrary>> {
@@ -492,9 +550,9 @@ pub(super) async fn read_defined_library(
         Some(revision) => defined::at(&mut conn, &id, revision).await?,
         None => defined::read(&mut conn, &id).await?,
     };
-    Ok(Json(record.ok_or_else(|| {
-        AppError::not_found("Library definition or revision not found.")
-    })?))
+    let record =
+        record.ok_or_else(|| AppError::not_found("Library definition or revision not found."))?;
+    Ok(Json(visible_definition(&caller, record)))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -506,11 +564,12 @@ pub(super) struct UpdateLibraryDefinition {
     #[serde(default, rename = "unlinkPlexSource")]
     unlink_plex_source: bool,
 }
-#[utoipa::path(patch,path="/api/v1/libraries/{id}",tag="catalog",params(("id"=String,Path)),request_body=UpdateLibraryDefinition,responses((status=200,body=DefinedLibrary),(status=409,description="Library changed or archived")))]
+#[utoipa::path(patch,path="/api/v1/libraries/{id}",tag="catalog",params(("id"=String,Path),SourceExpectation),request_body=UpdateLibraryDefinition,responses((status=200,body=DefinedLibrary),(status=409,description="Library changed or archived")))]
 pub(super) async fn update_defined_library(
     State(s): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
+    ApiQuery(expected): ApiQuery<SourceExpectation>,
     ApiJson(mut u): ApiJson<UpdateLibraryDefinition>,
 ) -> AppResult<Response> {
     // Omitted, the download category is kept for older clients. Empty, it is cleared.
@@ -554,13 +613,31 @@ pub(super) async fn update_defined_library(
             .plex_source
             .clone_from(&current.definition.plex_source);
     }
+    // A restricted editor round-trips an empty list for hidden destinations.
+    // It must never replace a placement it cannot inspect.
+    if !caller.allows(Need::read(Area::Settings)) {
+        if !u.definition.destinations.is_empty() {
+            return Err(AppError::bad_request(
+                "Reading settings is required to change destination folders.",
+            ));
+        }
+        u.definition
+            .destinations
+            .clone_from(&current.definition.destinations);
+    }
     if keep_category {
         u.definition
             .download_category
             .clone_from(&current.definition.download_category);
     }
-    if current.definition.plex_source != u.definition.plex_source {
+    if current.definition.plex_source != u.definition.plex_source
+        || expected.source_library.is_some()
+        || expected.source_revision.is_some()
+    {
         crate::catalog::store::lock_inventory(tx.conn()).await?;
+        if !expected.matches(tx.conn(), &u.definition).await? {
+            return Ok(conflict(SECTION_CHANGED));
+        }
         if let Some(binding) = &u.definition.plex_source
             && !defined::observed(tx.conn(), binding).await?
         {
@@ -570,7 +647,7 @@ pub(super) async fn update_defined_library(
         }
     }
     if current.definition == u.definition {
-        return Ok(Json(current).into_response());
+        return Ok(Json(visible_definition(&caller, current)).into_response());
     }
     check_folders(tx.conn(), &u.definition, Some(&id)).await?;
     validate(&s, &mut u.definition, &current.definition.destinations).await?;
@@ -621,7 +698,7 @@ pub(super) async fn update_defined_library(
     ))
     .await?;
     tx.commit().await?;
-    Ok(Json(saved).into_response())
+    Ok(Json(visible_definition(&caller, saved)).into_response())
 }
 
 /// What the owner confirmed in Apply scan: the rows the refused folder loses, as the dialog

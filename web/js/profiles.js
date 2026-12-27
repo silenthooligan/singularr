@@ -5,6 +5,15 @@
 (() => {
   'use strict';
   const { html, raw, icon, fmt, $, $$ } = MQ;
+  const wide = () => matchMedia('(min-width: 901px)').matches;
+  const managers = () => (MQ.workspace?.integrations || []).filter(i => ['radarr', 'sonarr'].includes(i.type));
+  const equal = (a, b) => a.replace(/[A-Z]/g, c => c.toLowerCase()) === b.replace(/[A-Z]/g, c => c.toLowerCase());
+  function mappedName(value) {
+    const [id, ...name] = value.split(':');
+    const manager = managers().find(m => equal(m.id, id));
+    return wide() ? [manager?.name, id, name.join(':')].filter(Boolean).join(' · ') : name.join(':') || value;
+  }
+
   const STANCES = ['prefer', 'allow', 'avoid', 'block'];
   const STANCE = { prefer: 'Prefer', allow: 'Allow', avoid: 'Avoid', block: 'Block' };
   const KIND = { movie: 'Movies', show: 'Shows' };
@@ -19,20 +28,181 @@
   const off = (label, tip, o = {}) => html`<button type="button" class="mq-btn${o.primary ? ' mq-btn--primary' : ''}${o.sm ? ' mq-btn--sm' : ''}" aria-disabled="true" data-tip="${tip}">${o.icon ? icon(o.icon, 'mq-icon--sm') : ''}${label}</button>`;
   const needs = ctx => (!MQ.live ? 'Not available' : ctx.source?.settingEnv && ctx.source?.kind === 'file' ? `Fixed by ${ctx.source.settingEnv}` : 'Needs import');
 
+  /* A score-only example. The server's release preview also checks eligibility,
+     quality, evidence and the held file before giving an upgrade decision. */
+  const sample = {
+    name: 'Worked example', compiled: { minScore: 0, upgradeStep: 25, cutoff: 200, cutoffQuality: 'Bluray-1080p',
+      ladder: [['Bluray-1080p'], ['WEBDL-1080p', 'WEBRip-1080p']],
+      points: [{ label: 'Preferred release group', points: 100 }, { label: 'Surround audio', points: 15 }] },
+  };
+  function scoring(view, ctx) {
+    const all = ctx.profiles.profiles || [];
+    const requested = MQ.hash.get('scoring');
+    const linked = all.find(p => p.id === requested);
+    view.innerHTML = String(html`<div class="rl-guide">
+      <div class="rl-toolbar"><label for="score-profile">Quality profile</label>
+        <select class="mq-select" id="score-profile"><option value="">Worked example</option>
+          ${all.map(p => html`<option value="${p.id}">${p.name} · ${KIND[p.target?.kind] || 'Movies'}</option>`)}</select>
+        <span data-open-profile></span></div>
+      ${requested && !linked ? html`<p class="mq-section-note">This file’s profile is unavailable here. Choose a profile to explore or use the example.</p>` : ''}
+      <div data-score-body></div>
+      <section class="rl-map">
+        <div><h3><a class="mq-link" href="#tab=profiles">Quality profiles</a></h3><p>Set accepted qualities and their order. Prefer adds points, Avoid subtracts them and Block can rule out a release. Allow is neutral.</p></div>
+        <div><h3><a class="mq-link" href="#tab=guides&amp;kind=custom_format">Custom formats</a></h3><p>A rule matches a feature like surround audio. Add guide formats to a profile or reuse them in Advanced rules. The profile assigns their points.</p></div>
+        <div><h3><a class="mq-link" href="#tab=lists">Lists</a></h3><p>Group release teams or streaming services once. Rank a list in each profile to give matches weight. Editing members affects every profile using it.</p></div>
+      </section>
+      <p class="mq-section-note">Singularr applies these rules when it manages a library. Radarr and Sonarr keep their own quality settings. A profile mapping lets Singularr score the same files locally.</p>
+    </div>`);
+    const picker = $('#score-profile', view);
+    picker.value = linked?.id || (!requested && all.length === 1 ? all[0].id : '');
+    const body = $('[data-score-body]', view);
+    const action = $('[data-open-profile]', view);
+    let version = 0;
+    const show = async () => {
+      const read = ++version;
+      const id = picker.value;
+      action.innerHTML = id ? String(html`<a class="mq-btn" href="${MQ.to('rules', null, {profile:id})}">Compare releases ${icon('right', 'mq-icon--sm')}</a>`) : '';
+      body.textContent = 'Loading profile…';
+      const p = !id ? sample : MQ.live ? await MQ.api('/profiles/' + encodeURIComponent(id)) : all.find(x => x.id === id);
+      if (read !== version) return;
+      const c = p?.compiled;
+      if (!c || (id && p.id !== id)) { body.textContent = 'Scoring settings unavailable. Choose the worked example to try the calculation.'; return; }
+      const held = MQ.hash.get('held');
+      const fromFile = id && id === requested && held != null && /^-?\d+$/.test(held) && Number(held) >= -2147483648 && Number(held) <= 2147483647;
+      const current = fromFile ? Number(held) : id ? 0 : 115;
+      const target = score => Math.max(c.minScore, Math.min(2147483647, score + c.upgradeStep));
+      const points = c.points || [];
+      const row = x => html`<li><span>${x.label}</span><b class="num">${x.points > 0 ? '+' : ''}${fmt.num(x.points)}</b></li>`;
+      body.innerHTML = String(html`<section class="mq-panel rl-math">
+        <div><h2>Would the score improve enough?</h2>
+          <p>${fromFile ? 'Starting with your file’s score.' : 'Try example scores.'} Assume both releases have the same quality rank and pass the other rules.</p>
+          <div class="rl-try">
+            <label>Current file<input class="mq-input" data-score-held type="number" min="-2147483648" max="2147483647" required value="${current}"></label>
+            <label>Candidate<input class="mq-input" data-score-new type="number" min="-2147483648" max="2147483647" required value="${Math.max(c.minScore, target(current))}"></label>
+            <output aria-live="polite"></output>
+          </div>
+          <dl class="rl-thresholds">
+            <div><dt>Minimum score</dt><dd>${fmt.num(c.minScore)}</dd><dd>Lowest eligible score</dd></div>
+            <div><dt>Upgrade step</dt><dd>${fmt.num(c.upgradeStep)}</dd><dd>Gain needed at the same rank</dd></div>
+            <div><dt>Score cutoff</dt><dd>${c.cutoff == null ? 'None' : fmt.num(c.cutoff)}</dd><dd>Stops same-rank upgrades</dd></div>
+          </dl>
+        </div>
+        <aside><h3>Quality comes first</h3>
+          <ol>${(c.ladder || []).map(step => html`<li>${step.join(' / ')}</li>`)}</ol>
+          <p>Higher ranks win over more points. A lower rank loses. ${c.cutoffQuality && c.cutoff != null ? `Further quality upgrades stop at ${c.cutoffQuality} or better with a score of at least ${fmt.num(c.cutoff)}.` : 'Reaching a score cutoff alone still allows a higher rank.'}</p>
+        </aside></section>
+        <section class="mq-panel rl-weights"><h3>${id ? 'Points for matching rules' : 'How the example gets +115'}</h3>
+          <p>${id ? 'Only rules that match contribute. Open Compare releases and paste two release names to see which rules actually score.' : 'Both rules match this example file. Add their points together to get its current score.'}</p>
+          <ul>${points.slice(0,6).map(row)}</ul>
+          ${points.length > 6 ? html`<details><summary>Show ${fmt.num(points.length-6)} more rules</summary><ul>${points.slice(6).map(row)}</ul></details>` : ''}
+          ${!points.length ? 'No weighted rules in this profile.' : ''}
+        </section>`);
+      const a = $('[data-score-held]', body);
+      const b = $('[data-score-new]', body);
+      const out = $('output', body);
+      const calculate = () => {
+        if (!a.validity.valid || !b.validity.valid) { out.textContent = 'Enter two whole numbers.'; return; }
+        const file = a.valueAsNumber;
+        const candidate = b.valueAsNumber;
+        const next = target(file);
+        const gain = candidate - file;
+        const stop = c.cutoff != null && file >= c.cutoff;
+        const result = stop ? 'File meets the score cutoff' : candidate < c.minScore ? 'Below the minimum' :
+          candidate < next ? 'Below the upgrade step' : 'Passes the score check';
+        const reason = stop ? 'The same rank cannot upgrade.' :
+          `Needs ${fmt.num(Math.max(c.minScore, next))}. ${gain < 0 ? 'Loss' : 'Gain'} of ${MQ.plural(Math.abs(gain), 'point')}.`;
+        out.innerHTML = String(html`<b>${result}</b><span>${reason}</span>`);
+      };
+      a.oninput = b.oninput = calculate;
+      calculate();
+    };
+    picker.onchange = show;
+    show();
+  }
+
+  const signed = n => Number.isInteger(n) ? (n > 0 ? '+' : '') + fmt.num(n) : 'Unknown';
+  const low = x => Number.isInteger(x.floor) ? x.floor : x.score;
+  const assignments = (p,ctx) => (ctx.libraries || MQ.workspace?.libraries || []).filter(l => l.profile === p.id &&
+    (l.management === 'native' || Number.isSafeInteger(l.nativeSearchRevision)));
+  const profileLink = (p, section) => MQ.to('rules', null, {profile:p.id, focus:section});
+  const scoreHint = pick => pick.stance === 'allow' ? 'Neutral' :
+    pick.points != null ? signed(pick.points) : STANCE[pick.stance];
+
+  // Present the Boolean groups in the order in which the matcher reads them.
+  function conditions(when) {
+    if (!when || typeof when !== 'object') return '';
+    const label = key => key.replaceAll('_',' ').replace(/^[a-z]/,c=>c.toUpperCase());
+    const line = (key,v) => html`<li><b>${label(key)}</b> ${
+      Array.isArray(v) ? v.join(' or ') : typeof v === 'boolean' ? v ? 'Yes' : 'No' :
+      typeof v === 'object' && v !== null ? conditions(v) : String(v)}</li>`;
+    return html`<ul>${Object.entries(when).map(([k,v])=>{
+      if (k === 'any' && Array.isArray(v)) return html`<li>Any one of${v.map(conditions)}</li>`;
+      if (k === 'not') return html`<li>Exclude matches for${conditions(v)}</li>`;
+      if (k === 'guide' && v?.groups) return html`<li>Guide for ${v.app}. Each group must pass.
+        ${v.groups.map(g=>html`<div>${g.required ? 'Match every condition' : 'Match one or more'}
+          ${g.tests.map(x=>html`<div>${x.negate ? 'Exclude' : ''}${conditions(x.test)}</div>`)}</div>`)}
+        <small>Numeric guide identifiers use the manager's values.</small></li>`;
+      return line(k,v);
+    })}</ul>`;
+  }
+  // The same format can be worth different amounts in different profiles.
+  function formats(view,ctx) {
+    const rules = ctx.profiles.rules || [];
+    const profiles = ctx.profiles.profiles || [];
+    const use = rule => profiles.flatMap(p => {
+      const pick = p.more?.rules?.find(x=>x.key === rule.id);
+      return pick ? [html`<a class="mq-link" href="${profileLink(p,'more')}">${p.name} · ${scoreHint(pick)}</a>`] : [];
+    });
+    view.innerHTML = String(html`<section class="rl-formats">
+      <div class="rl-toolbar"><label for="rl-find-format">Custom formats</label>
+        <input class="mq-input" type="search" id="rl-find-format" placeholder="Find a format">
+        <span class="mq-spacer"></span><a class="mq-btn" href="#tab=guides&amp;kind=custom_format">Browse guide formats</a></div>
+      <p>A format looks for a feature in a release. Each profile chooses how much it matters. Select a profile to change its points.</p>
+      <div data-matches></div></section>`);
+    const field = $('#rl-find-format',view);
+    const render = () => {
+      const list = rules.filter(r=>[r.name,r.why,r.category].join(' ').toLowerCase().includes(field.value.trim().toLowerCase()));
+      $('[data-matches]',view).innerHTML = String(html`<div class="mq-panel">
+        ${list.length ? list.map(r=>{
+          const links = use(r);
+          return html`<section class="rl-format">
+            <div><b>${r.name}</b><p>${r.why || r.category || 'Custom matching rule'}</p>
+              ${r.when ? html`<details><summary>Matching conditions</summary><p>Match all of the following</p>${conditions(r.when)}</details>` : ''}
+            </div><div>${links.length ? links : 'No profile uses this format'}</div></section>`;
+        }) : html`<div class="mq-panel-body">${rules.length ? 'No matching formats.' : 'No custom formats added. You can already score picture and sound in a quality profile.'}</div>`}
+      </div>`);
+    };
+    field.oninput = render;
+    render();
+  }
+
+  function introduction() {
+    return html`<section class="mq-panel rl-path" aria-label="How Singularr chooses a release">
+      <div><small>1 · Qualify</small><h3>Quality profile</h3><p>Choose sources and resolution. The best allowed quality wins first.</p></div>
+      <div><small>2 · Rank within a quality</small><h3><a class="mq-link" href="#tab=formats">Custom formats</a> and <a class="mq-link" href="#tab=lists">lists</a></h3><p>Reward features and release groups you want. Penalties can put a release below the minimum.</p></div>
+      <div><small>3 · Replace a file</small><h3>Upgrade rules</h3><p>Check the current file, protections and cutoff. At the same quality, the score must improve enough.</p></div>
+    </section>`;
+  }
+
   /* ============================================================ the cards */
   function cards(view, ctx) {
     const all = ctx.profiles.profiles || [];
     const card = p => html`<article class="mq-panel rl-card" tabindex="0" role="button" data-open="${p.id}" aria-label="${p.name}">
       <div class="mq-panel-head"><h3>${p.name}</h3><span class="mq-tag">${MQ.plural(p.titles || 0, 'title')}</span></div>
       <div class="mq-panel-body"><p class="rl-summary">${p.summary || ''}</p>
-      ${(p.managerProfiles || []).length ? html`<div class="rl-managers">${p.managerProfiles.map(m => html`<span class="mq-tag mono">${m.split(':').slice(1).join(':') || m}</span>`)}</div>` : ''}</div></article>`;
+      ${wide() ? html`<div class="rl-use">${MQ.plural(p.more?.rules?.filter(x=>x.stance !== 'allow').length || 0,'weighted format')} · ${p.lists?.ranked?.filter(x=>x.stance !== 'allow').length || 0} ranked lists</div>
+        ${assignments(p,ctx).length ? html`<span>Used by ${assignments(p,ctx).map(l=>l.name).join(', ')}</span>` : ''}
+        <b class="mq-link">Review rules and test releases ${icon('right','mq-icon--sm')}</b>` : ''}
+      ${(p.managerProfiles || []).length ? html`<div class="rl-managers">${p.managerProfiles.map(m => html`<span class="mq-tag mono">${mappedName(m)}</span>`)}</div>` : ''}</div></article>`;
     const block = kind => {
       const ps = all.filter(p => (p.target?.kind || 'movie') === kind);
       return ps.length ? html`<section class="rl-block"><h2 class="rl-block-title">${KIND[kind]}</h2><div class="rl-cards">${ps.map(card)}</div></section>` : '';
     };
-    view.innerHTML = String(html`<div class="rl-toolbar"><span class="mq-spacer"></span>${ctx.editable ? html`<a class="mq-btn" href="#tab=guides&amp;kind=quality_profile">Add from TRaSH Guides</a>` : ''}${ctx.editable
+    view.innerHTML = String(html`<div class="rl-toolbar">${matchMedia('(min-width: 901px)').matches ? html`<a class="mq-btn" href="#tab=scoring">Try a score comparison ${icon('right', 'mq-icon--sm')}</a>` : ''}<span class="mq-spacer"></span>${ctx.editable ? html`<a class="mq-btn" href="#tab=guides&amp;kind=quality_profile">Add from TRaSH Guides</a>` : ''}${ctx.editable
       ? html`<button type="button" class="mq-btn mq-btn--primary" data-new>${icon('plus', 'mq-icon--sm')}New profile</button>`
       : off('New profile', needs(ctx), { icon: 'plus', primary: true })}</div>
+      ${(MQ.workspace?.integrations || []).some(i => ['radarr', 'sonarr'].includes(i.type) && i.configured !== false) ? html`<p class="mq-section-note" data-profile-owner>Saved in Singularr for release scoring. A manager profile mapping matches by name. Edit the original quality and cutoff in the manager under Settings → Profiles. <a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations' })}">Check manager access</a></p>` : ''}
+      ${wide() ? introduction() : ''}
       ${all.length ? html`${block('movie')}${block('show')}` : MQ.empty('No quality profiles', '', 'rules')}`);
     view.onclick = e => {
       if (e.target.closest('[data-new]')) { create(ctx); return; }
@@ -67,6 +237,99 @@
   }
 
   /* ============================================================ the editor */
+  /* This is the order returned by the draft ranking. Only the server can say
+     whether the release would replace the matching file. */
+  function orderOf(a, b) {
+    if (!b) return [a.accepted ? 'Release accepted' : 'Release excluded', a.why || ''];
+    if (!a.accepted && !b.accepted) return ['Both releases excluded', ''];
+    const winner = n => `Release ${n} ranks first`;
+    if (a.accepted !== b.accepted) {
+      const excluded = a.accepted ? b : a;
+      return [winner(a.accepted ? 1 : 2), `Release ${excluded.input} excluded. ${excluded.why}`];
+    }
+    if (a.rank !== b.rank) {
+      const [first, second] = a.rank < b.rank ? [a, b] : [b, a];
+      return [winner(first.input), `Quality step ${first.rank + 1} outranks step ${second.rank + 1}. Scores break ties.`];
+    }
+    if (low(a) !== low(b) && (low(a) !== a.score || low(b) !== b.score)) {
+      const best = low(a) > low(b) ? a : b;
+      return [winner(best.input), `Same quality step. After possible penalties, ${fmt.num(low(best))} beats ${fmt.num(Math.min(low(a),low(b)))}.`];
+    }
+    if (low(a) === low(b) && a.score !== b.score) return ['Releases tied', 'Same quality step and score after possible penalties'];
+    if (a.score !== b.score) {
+      const gap = Math.abs(a.score - b.score);
+      const best = a.score > b.score ? a : b;
+      const other = best === a ? b : a;
+      const delta = new Map();
+      for (const row of [best, other]) {
+        for (const rule of row.reasons || []) {
+          const sign = row === best ? 1 : -1;
+          delta.set(rule.text, (delta.get(rule.text) || 0) + sign * rule.points);
+        }
+      }
+      const lead = [...delta].filter(([, points]) => points > 0).sort((x, y) => y[1] - x[1])[0];
+      const why = lead ? ` Biggest difference from ${lead[0]} (+${fmt.num(lead[1])}).` : '';
+      return [winner(best.input), `Same quality step. ${MQ.plural(gap, 'point')} ahead.${why}`];
+    }
+    return ['Releases tied', 'Same quality step and score. The source and seeders can break a tie during search.'];
+  }
+
+  const impact = x => x.saved && (x.saved.score !== x.score || x.saved.accepted !== x.accepted ||
+    x.saved.rank !== x.rank || low(x.saved) !== low(x) ||
+    x.saved.current?.decision !== x.current?.decision || x.saved.current?.reason !== x.current?.reason);
+
+  function comparison(data) {
+    const pair = data.ranking.filter(x => x.input === 1 || x.input === 2).sort((a, b) => a.input - b.input);
+    const c = data.compiled;
+    if (!c) return '';
+    const steps = c.ladder || [];
+    const limits = [c.cutoffQuality, c.cutoff != null ? MQ.plural(c.cutoff, 'point') : null].filter(Boolean);
+    const preferences = (c.points || []).filter(x => x.points > 0).slice(0, 3);
+    const criteria = html`<details class="rl-criteria"${raw(pair.length ? '' : ' open')}>
+      <summary>Quality and upgrade rules</summary>
+      <div class="rl-criteria-body">
+        <div><b>Accepted qualities</b><ol>${steps.map(step => html`<li>${step.join(' / ')}</li>`)}</ol></div>
+        <div>${preferences.length ? html`<b>Top preferences</b><span>${preferences.map(x => x.label).join(', ')}</span>` : ''}
+          <b>Minimum score</b><span>${fmt.num(c.minScore)}</span>
+          <b>Upgrade step</b><span>${MQ.plural(c.upgradeStep, 'point')}</span>
+          <b>Upgrade until</b><span>${limits.join(' and ') || 'No cutoff'}</span></div>
+      </div></details>`;
+    if (!pair.length) return criteria;
+    const [headline, difference] = orderOf(...pair);
+    const leading = pair.filter(x=>x.accepted).sort((a,b)=>a.rank-b.rank || low(b)-low(a));
+    const winner = leading.length === 2 && leading[0].rank === leading[1].rank && low(leading[0]) === low(leading[1]) ? null : leading[0];
+    const decision = { upgrade: 'Would upgrade', keep: 'Keep current file', unknown: 'Upgrade uncertain' };
+    const candidate = x => {
+      const current = x.current;
+      const before = x.saved;
+      const different = impact(x);
+      const gap = Number.isInteger(current?.sameRankTarget) && x.rank === current.rank ? current.sameRankTarget - low(x) : null;
+      return html`<div class="rl-contender" data-input="${x.input}" data-preferred="${x === winner}">
+        <div class="rl-pair-label"><b>Release ${x.input}</b><span class="num rl-total">${signed(low(x))} pts</span></div>
+        <span class="mono rl-pair-name">${x.name}</span>
+        ${x.accepted ? html`<span>${x.quality} · Step ${x.rank + 1}</span>` : html`<span class="rl-why">${x.why}</span>`}
+        ${different ? html`<span class="rl-change">Saved profile · ${signed(low(before))} pts · ${before.accepted ? 'eligible' : 'excluded'}${before.rank != null ? ' · step '+(before.rank+1) : ''}${before.current ? ' · '+decision[before.current.decision]+' ('+before.current.reason+')' : ''}</span>` : ''}
+        ${x.uncertain?.length ? html`<div class="rl-uncertain">Matched ${signed(x.score)} pts · lowest possible ${signed(low(x))}
+          ${x.uncertain.map(u=>html`<span>${u.label} · ${signed(u.points)} possible</span>`)}</div>` : ''}
+        ${current ? html`<div class="rl-current">
+          <b>${decision[current.decision]}</b><span>${current.reason}</span>
+          ${Number.isInteger(current.score) ? html`<span>Held · ${current.quality} · ${signed(current.score)} pts</span>` : ''}
+          ${gap !== null ? html`<span>Same rank needs ${signed(current.sameRankTarget)}${gap > 0 ? ' · '+MQ.plural(gap,'point')+' short' : ' · score check passed'}</span>` : ''}
+          ${current.file ? html`<span class="muted">Current file</span><span class="mono rl-pair-name">${current.file}</span>` : ''}
+        </div>` : ''}
+        ${x.reasons?.length || current?.detail ? html`<details class="rl-breakdown">
+          <summary>Score and reasons</summary>
+          ${current?.detail ? html`<p>${current.detail}</p>` : ''}
+          ${(x.reasons || []).map(y => html`<div>${y.answer ? html`<button type="button" class="mq-link" data-jump="${y.answer === 'rules' ? 'more' : y.answer}">${y.text}</button>` : html`<span>${y.text}</span>`}<b class="num" data-stance="${y.stance}">${y.points > 0 ? '+' : ''}${fmt.num(y.points)}</b></div>`)}
+        </details>` : ''}
+      </div>`;
+    };
+    return html`<div class="rl-result"><h3>${headline}</h3>${difference ? html`<p>${difference}</p>` : ''}</div>
+      <div class="rl-pair">${pair.map(candidate)}</div>
+      ${!pair[0].current ? html`<p class="rl-current-hint">Choose a title to check the current file.</p>` : ''}
+      ${criteria}`;
+  }
+
   function editor(view, ctx, saved) {
     const opts = ctx.profiles.options || {};
     const groupOf = id => (opts.groups || []).find(g => g.id === id) || { id, label: id, choices: [] };
@@ -75,14 +338,13 @@
     const listOf = id => (ctx.lists?.lists || ctx.profiles.lists || []).find(l => l.id === id);
     const ruleOf = id => (ctx.profiles.rules || []).find(r => r.id === id);
     let draft = clone(saved);
-    let dirty = false;
+    let dirty = false, saving = false;
     const editable = ctx.editable;
 
     view.innerHTML = String(html`<div class="rl-editor">
       <div class="rl-edit-head">
         <a class="mq-link rl-back" href="#">${icon('left', 'mq-icon--sm')}Quality profiles</a>
         <input class="mq-input rl-name" data-f="name" aria-label="Name" value="${draft.name}"${raw(editable ? '' : ' readonly')}>
-        <span class="mq-spacer"></span>
         ${editable ? html`<button type="button" class="mq-btn" data-guide-formats>Add guide formats</button>` : ''}
         <span class="rl-dirty" hidden>Unsaved changes</span>
         ${editable ? html`<button type="button" class="mq-btn mq-btn--ghost mq-btn--icon" data-menu aria-label="More actions" data-tip="More actions">${icon('more')}</button>
@@ -91,8 +353,10 @@
       </div>
       <div class="rl-problem"></div>
       <p class="rl-summary rl-edit-summary"></p>
+      ${wide() ? html`<div class="rl-guidebar" data-decision-guide></div>` : ''}
       <div class="rl-edit-grid">
         <div class="rl-answers">
+          <section class="mq-panel rl-compare" aria-label="Release comparison" aria-live="polite"></section>
           <section class="mq-panel rl-q" data-q="target"></section>
           <section class="mq-panel rl-q" data-q="picture"></section>
           <section class="mq-panel rl-q" data-q="sound"></section>
@@ -102,10 +366,14 @@
           <details class="mq-panel rl-q rl-more" data-q="numbers"></details>
         </div>
         <aside class="mq-panel rl-live">
-          <div class="mq-panel-head"><h3>Ranking</h3><span class="rl-live-state muted"></span></div>
+          <div class="mq-panel-head"><h3>Test releases</h3><span class="rl-live-state muted"></span></div>
           <div class="mq-panel-body rl-live-inputs">
-            <div class="mq-field"><label for="pv-title">Title</label><input class="mq-input" id="pv-title" placeholder="movie-603" spellcheck="false"></div>
-            <div class="mq-field"><label for="pv-names">Release names</label><textarea class="mq-textarea mono" id="pv-names" rows="3" spellcheck="false"></textarea></div>
+            <div class="mq-field"><label for="pv-title">Compare with a library title</label><input class="mq-input" id="pv-title" placeholder="Search by title or paste its ID" spellcheck="false" autocomplete="off">
+              <div data-title-choices></div></div>
+            <div class="mq-field"><label for="pv-names">Release names</label><textarea class="mq-textarea mono" id="pv-names" placeholder="One per line. Compare the first two." rows="3" spellcheck="false"></textarea></div>
+            ${wide() ? html`<div class="rl-actions"><button type="button" class="mq-btn mq-btn--sm" data-example>Try two examples</button>
+              <button type="button" class="mq-btn mq-btn--sm" data-clear-test>Clear test</button></div>
+              <p class="muted" data-use>Preview only. No download or file changes.</p>` : ''}
           </div>
           <ol class="rl-ranking"></ol>
         </aside>
@@ -118,12 +386,14 @@
       dirty = true;
       $('.rl-dirty', root).hidden = false;
       $('.rl-edit-summary', root).textContent = '';
+      lastCompiled = null;
+      paintNumbers(null);
       schedule();
     };
 
     /* ---------------------------------------------------------- chips with four stances */
     const chip = (group, p) => html`<button type="button" class="rl-chip" data-chip="${group}:${p.key}" data-stance="${p.stance}"${raw(editable ? ' draggable="true"' : '')}${raw(ro)}
-      data-tip="${STANCE[p.stance]}${p.required ? ', required' : ''}${p.points != null ? `, ${p.points} points` : ''}">${labelOf(group, p.key)}${p.required ? html`<span class="rl-req" aria-label="Required">${icon('check', 'mq-icon--sm')}</span>` : ''}</button>`;
+      data-tip="${STANCE[p.stance]}${p.required ? ', counts toward the cutoff' : ''}${p.points != null ? `, ${p.points} points` : ''}">${labelOf(group, p.key)}${p.required ? html`<span class="rl-req" aria-label="Counts toward the cutoff">${icon('check', 'mq-icon--sm')}</span>` : ''}</button>`;
     const row = (group, label) => html`<div class="rl-row"><span class="rl-row-label">${label || groupOf(group).label}</span><div class="rl-chips" data-row="${group}">${AT[group](draft).map(p => chip(group, p))}</div></div>`;
 
     function stanceMenu(button) {
@@ -131,7 +401,7 @@
       const pick = AT[group](draft).find(p => p.key === key); if (!pick) return;
       MQ.menu(button, [
         ...STANCES.map(s => ({ label: STANCE[s], checked: pick.stance === s, onClick: () => { pick.stance = s; delete pick.points; if (s !== 'prefer') delete pick.required; paintSection(group); touch(); } })),
-        ...(pick.stance === 'prefer' && ['range', 'codec', 'formats', 'channels', 'languages'].includes(group) ? ['-', { label: 'Required', checked: !!pick.required, onClick: () => { pick.required = !pick.required; paintSection(group); touch(); } }] : []),
+        ...(pick.stance === 'prefer' && ['range', 'codec', 'formats', 'channels', 'languages'].includes(group) ? ['-', { label: 'Include in cutoff target', checked: !!pick.required, onClick: () => { pick.required = !pick.required; paintSection(group); touch(); } }] : []),
       ]);
     }
     /* Moving a pick within its group: the earlier, the stronger. Fixed points give way to the position. */
@@ -147,6 +417,51 @@
     }
 
     /* ---------------------------------------------------------- 1. target */
+    // Offer assignments actually seen on titles. A missing name alone cannot prove a deletion.
+    let reads;
+    const inspect = wide() && MQ.live && MQ.caller?.kind === 'owner' && managers().length;
+    function showMappings() {
+      const pane = $('[data-mappings]', root);
+      if (!pane) return;
+      const links = draft.managerProfiles || [];
+      const prior = saved.managerProfiles || [];
+      const older = prior.filter(m => !links.includes(m));
+      const added = links.filter(m => !prior.includes(m));
+      const status = m => {
+        const [id, ...name] = m.split(':');
+        if (!name.join(':')) return 'Use instance ID followed by a colon and a profile name.';
+        const manager = managers().find(i => equal(i.id, id));
+        if (!manager || manager.configured === false) return 'Manager unavailable. Check Services.';
+        if (!inspect) return 'Assignment unverified.';
+        if (!Array.isArray(reads)) return reads === null ? 'Could not read assignments.' : 'Checking…';
+        const row = reads.find(i => i.manager === manager.id);
+        if (!row) return 'No read for this instance.';
+        if (row.pending) return 'Sync in progress. Reopen after it finishes.';
+        if (row.ok === false || row.failedShows) return 'Read incomplete. Retry sync in Services.';
+        if (!row.lastTitlesAt) return 'No completed title sync.';
+        if (!row.profiles.some(p => equal(p, name.join(':')))) return 'No assignment seen. Check for a rename or an unused profile.';
+        const other = (ctx.profiles.profiles || []).find(p => p.id !== saved.id && p.managerProfiles?.some(v => equal(m, v)));
+        return other ? `Also mapped in ${other.name}. Check which rule was used in interactive search.`
+          : `Assigned on titles · ${fmt.datetime(row.lastTitlesAt)}`;
+      };
+      const choices = (reads || []).filter(r => r.lastTitlesAt && r.ok && !r.pending && !r.failedShows && r.kind === draft.target.kind)
+        .flatMap(r => r.profiles.map(p => r.manager + ':' + p)).filter(m => !links.some(l => equal(l, m)));
+      pane.innerHTML = String(html`<p>Mappings select a local rule by instance and profile name. Save changes Singularr only. In the manager, open Settings → Profiles to change quality or cutoff.</p>
+        ${links.length ? links.map(m => html`<div><strong>${mappedName(m)}</strong><span>${status(m)}</span></div>`)
+          : 'No manager profile mapped to this rule.'}
+        ${added.length || older.length ? html`<p role="status">After saving · ${[...older.map(m => 'Remove ' + mappedName(m)), ...added.map(m => 'Add ' + mappedName(m))].join(' / ')}</p>` : ''}
+        ${editable && choices.length ? html`<label>Seen on titles <select class="mq-select" data-assign>
+          <option value="">Choose a profile to map…</option>
+          ${choices.map(m => html`<option value="${m}">${mappedName(m)}</option>`)}</select></label>` : ''}
+        ${inspect && !links.length && !choices.length ? html`<p>${reads === undefined ? 'Checking assignments…' : 'No verified assignments available. Check the last title sync in Services.'}</p>` : ''}`);
+      $('[data-assign]', pane)?.addEventListener('change', e => {
+        if (!e.target.value) return;
+        draft.managerProfiles = [...links, e.target.value];
+        paintTarget(); touch();
+        $('[data-manage]', root)?.focus();
+      });
+    }
+
     function paintTarget() {
       const t = draft.target;
       const fixedLadder = draft.scores?.ladder;
@@ -163,11 +478,13 @@
         <div class="rl-row"><span class="rl-row-label">Accept from</span>${select('acceptFrom', t.acceptFrom)}<span class="rl-row-label rl-row-label--inline">Stop at</span>${select('stopAt', t.stopAt, 'Top of the strip')}</div>`}
         <div class="rl-row"><span class="rl-row-label">Manager profiles</span><div class="rl-managers">${(draft.managerProfiles || []).map(m => html`<span class="mq-tag mono">${m}${editable ? html`<button type="button" class="rl-x" data-unmanage="${m}" aria-label="Remove ${m}">${icon('x', 'mq-icon--sm')}</button>` : ''}</span>`)}
           ${editable ? html`<input class="mq-input rl-add" data-manage placeholder="radarr:HD-1080p" aria-label="Add a manager profile" spellcheck="false">` : ''}</div></div>
+        ${wide() && (managers().length || draft.managerProfiles?.length || saved.managerProfiles?.length) ? html`<section class="rl-maps" data-mappings></section>` : ''}
       </div>`);
+      showMappings();
       const segs = { kind: [{ id: 'movie', label: 'Movies' }, { id: 'show', label: 'Shows' }], resolution: (opts.resolutions || ['720p', '1080p', '2160p']).map(r => ({ id: r, label: r })) };
       if (fixedLadder) return;
       for (const [f, choices] of Object.entries(segs)) {
-        const el = MQ.seg(choices, t[f], v => { t[f] = v; touch(); }, f === 'kind' ? 'Kind' : 'Resolution');
+        const el = MQ.seg(choices, t[f], v => { t[f] = v; showMappings(); touch(); }, f === 'kind' ? 'Kind' : 'Resolution');
         if (!editable) $$('button', el).forEach(b => b.setAttribute('aria-disabled', 'true'));
         $(`[data-seg="${f}"]`, q('target')).append(el);
       }
@@ -242,10 +559,10 @@
           <input type="range" min="0" max="60" step="0.5" value="${s.maxPerHour ?? 60}" data-f="maxPerHour" aria-label="Largest"${raw(editable ? '' : ' disabled')}></div>
           <span class="rl-range-text num"></span></div>
         <div class="rl-row"><span class="rl-row-label">Upgrade until</span><span class="rl-until"></span></div>
-        <div class="rl-row"><span class="rl-row-label">Upgrade when</span><div class="rl-segs" data-seg="when"></div></div>
+        <div class="rl-row"><span class="rl-row-label">Upgrade when</span><div class="rl-segs" data-seg="when"></div>${draft.scores?.upgradeStep != null ? html`<small>Fixed at ${draft.scores.upgradeStep}. Choosing a preference restores automatic steps.</small>` : ''}</div>
         <div class="rl-row"><span class="rl-row-label">Smaller file wins a tie</span><input type="checkbox" class="mq-switch" data-f="smallerWinsTie"${raw(s.smallerWinsTie ? ' checked' : '')}${raw(editable ? '' : ' disabled')} aria-label="Smaller file wins a tie"></div>
       </div>`);
-      const el = MQ.seg([{ id: 'any', label: 'Any better release' }, { id: 'clearlyBetter', label: 'Clearly better' }], draft.upgrades?.when || 'any', v => { (draft.upgrades || (draft.upgrades = {})).when = v; touch(); }, 'Upgrade when');
+      const el = MQ.seg([{ id: 'any', label: 'Any better release' }, { id: 'clearlyBetter', label: 'Clearly better' }], draft.upgrades?.when || 'any', v => { if (!editable) return; (draft.upgrades || (draft.upgrades = {})).when = v; delete draft.scores?.upgradeStep; paintSize(); touch(); }, 'Upgrade when');
       if (!editable) $$('button', el).forEach(b => b.setAttribute('aria-disabled', 'true'));
       $('[data-seg="when"]', q('size')).append(el);
       paintSizeText();
@@ -262,18 +579,124 @@
     function paintMore() {
       const was = q('more').open;
       const rules = draft.more.rules || [];
-      q('more').innerHTML = String(html`<summary class="mq-panel-head"><h3>More</h3><span class="muted">${MQ.plural((draft.more.release || []).concat(draft.more.editions || []).filter(p => p.stance !== 'allow').length, 'answer')}</span></summary>
+      q('more').innerHTML = String(html`<summary class="mq-panel-head"><h3>Custom formats and editions</h3><span class="muted">${MQ.plural((draft.more.release || []).concat(draft.more.editions || []).filter(p => p.stance !== 'allow').length, 'answer')}</span></summary>
         <div class="mq-panel-body rl-qbody">${row('release')}${row('editions')}
-        <div class="rl-row rl-row--top"><span class="rl-row-label">Advanced rules</span>${rules.length ? html`<ul class="rl-rules">${rules.map(p => { const r = ruleOf(p.key) || { name: p.key }; return html`<li><span class="rl-rule-name">${r.name}${p.points != null ? html`<small class="muted"> · ${fmt.num(p.points)} points</small>` : ''}</span><div class="mq-seg rl-mini" role="group" aria-label="${r.name}">${STANCES.map(s => html`<button type="button" data-rule-stance="${p.key}:${s}" aria-pressed="${p.stance === s}"${raw(ro)}>${STANCE[s]}</button>`)}</div></li>`; })}</ul>` : html`<span class="muted">None</span>`}</div></div>`);
+        <div class="rl-row rl-row--top"><span class="rl-row-label">Custom formats</span>${rules.length ? html`<ul class="rl-rules">${rules.map(p => { const r = ruleOf(p.key) || { name: p.key }; return html`<li><span class="rl-rule-name">${r.name}${r.why ? html`<small class="muted">${r.why}</small>` : ''}
+        <button type="button" class="mq-link" data-tune-rule="${p.key}"${raw(editable ? '' : ' disabled')}>${scoreHint(p)} · Points</button></span><div class="mq-seg rl-mini" role="group" aria-label="${r.name}">${STANCES.map(s => html`<button type="button" data-rule-stance="${p.key}:${s}" aria-pressed="${p.stance === s}"${raw(ro)}>${STANCE[s]}</button>`)}</div></li>`; })}</ul>` : html`<span class="muted">None</span>`}</div></div>`);
       q('more').open = was;
     }
+    function paintGuide(c) {
+      const guide = $('[data-decision-guide]',root);
+      if (!guide) return;
+      const link = (label,section) => html`<button type="button" class="mq-link" data-jump="${section}">${label}</button>`;
+      const weights = new Map((c?.points || []).map(p=>[p.trait,p.points]));
+      const targets = [];
+      for (const b of root.querySelectorAll('[data-chip]')) {
+        const [group,key] = b.dataset.chip.split(':');
+        const p = AT[group](draft).find(x=>x.key === key);
+        if (p?.required && p.stance === 'prefer') targets.push(labelOf(group,key));
+        const trait = ({formats:'format',languages:'language',editions:'edition'}[group] || group)+'.'+key;
+        const points = weights.get(trait);
+        b.querySelector('small')?.remove();
+        if (c && points != null && points !== 0) {
+          const tag = document.createElement('small');
+          tag.textContent = ' '+signed(points);
+          b.append(tag);
+        }
+      }
+      for (const b of root.querySelectorAll('[data-tune-rule]')) {
+        const value = weights.get('rule.'+b.dataset.tuneRule);
+        b.textContent = c ? (value ? signed(value)+' pts' : 'Neutral') + (editable ? ' · Edit' : '') : 'Checking…';
+      }
+      const threshold = c?.minScore === -500000 && draft.scores?.minimum == null ? 'Default minimum' : 'Minimum score';
+      const ids = assignments(draft,ctx).map(l=>l.name);
+      const total = c?.points?.filter(t=>t.points).length;
+      guide.innerHTML = String(html`<div class="rl-belongs">
+        <b>${dirty ? 'Singularr draft' : 'Singularr profile'}</b>
+        <span>${ids.length ? 'Used by '+ids.join(', ') : MQ.plural(saved.titles || 0,'title') }
+          ${draft.managerProfiles?.length ? ' · Changes stay in Singularr. Radarr and Sonarr keep their settings.' : ''}</span>
+        ${editable ? html`<button class="mq-btn mq-btn--sm" type="button" data-thresholds>Edit score limits</button>` : ''}
+      </div>
+      <div class="mq-panel rl-path" aria-label="Decision order">
+        <div><small>1 · Qualify</small><h3>${c ? threshold+' '+signed(c.minScore) : 'Checking rules…'}</h3>
+          <p>${c ? (c.minScore === -500000 && draft.scores?.minimum == null ? 'A block costs 1,000,000 points by default. Ordinary penalties still allow a release.' : 'Lower scores are excluded, even at a better quality.') : 'Waiting for the profile check.'}</p>
+          ${link('Accepted qualities','target')}</div>
+        <div><small>2 · Rank</small><h3>${c ? MQ.plural(total || 0,'weighted rule') : 'Quality first'}</h3>
+          <p>Quality wins first. At the same rank, add matches and subtract penalties. Missing facts may lower the score.</p>
+          <div class="rl-actions">${link('Formats','more')}${link('Lists','lists')}${link('Points','numbers')}</div></div>
+        <div><small>3 · Upgrade</small><h3>${c ? signed(c.upgradeStep)+' pts at the same rank' : 'Check current file'}</h3>
+          <p>${c?.cutoff != null ? (c.cutoffQuality ? 'Stop at '+c.cutoffQuality+' or better and '+signed(c.cutoff)+' points.' : 'Stop score upgrades at '+signed(c.cutoff)+' points. A better quality can still win.') : c ? 'No score cutoff.' : ''}
+          ${targets.length ? (draft.scores?.cutoff != null ? 'Fixed cutoff overrides the target.' : 'Cutoff includes '+targets.join(', ')+'. These preferences affect the target only.') : ''}</p>
+          ${link('Upgrade settings','size')}</div>
+      </div>`);
+    }
+
+    function tune(pick) {
+      const values = draft.scores || {};
+      const fields = pick ? [['points','Points for this format','Positive rewards a match. Negative penalizes it. Zero is neutral.',-1000000,10000]] :
+        [['minimum','Minimum score','A release must reach this total to qualify.',-2147483648,2147483647],
+         ['upgradeStep','Upgrade step','Points a challenger must gain at the same quality rank.',1,2147483647],
+         ['cutoff','Score cutoff','Stop score upgrades when the held file reaches this score.',-2147483648,2147483647]];
+      const value = key => pick ? pick.points : values[key];
+      const defaults = lastCompiled || {};
+      const auto = key => key === 'points' ? 'By preference' : 'Automatic';
+      const dlg = MQ.dialog({
+        title:pick ? ruleOf(pick.key)?.name || 'Format points' : 'Edit score limits',
+        body: html`<form data-score-form class="rl-tune">
+          <p>${pick ? 'This changes the weight in this profile only. Scores of -10,000 or lower use Block.' :
+            'These limits apply after the quality check. A better quality can still win until both cutoffs are met.'}</p>
+          ${fields.map(([key,label,hint,min,max])=>html`<label>${label}
+            <input class="mq-input" name="${key}" type="number" step="1" min="${min}" max="${max}" value="${value(key) ?? ''}" placeholder="${auto(key)}">
+            <small>${hint} ${!pick && defaults[key === 'minimum' ? 'minScore' : key] != null ? 'Current '+signed(defaults[key === 'minimum' ? 'minScore' : key])+'.' : ''}</small>
+          </label>`)}
+          <p>Clear a field to calculate it from preferences. Preview changes before saving.</p>
+          <span class="rl-error" role="alert"></span></form>`,
+        foot:html`<button class="mq-btn" type="button" data-close>Cancel</button>
+          <button class="mq-btn mq-btn--primary" type="button" data-apply-score>Apply to draft</button>`,
+      });
+      const form = $('[data-score-form]',dlg.el);
+      const apply = () => {
+        if (!form.reportValidity()) return;
+        const result = {};
+        for (const [key] of fields) {
+          const v = form.elements[key].value;
+          if (v !== '') result[key] = Number(v);
+        }
+        if (result.minimum != null && result.cutoff != null && result.cutoff < result.minimum) {
+          $('[role=alert]',form).textContent = 'The cutoff must reach the minimum score.';
+          return;
+        }
+        if (pick) {
+          if (result.points == null) delete pick.points;
+          else {
+            const n = result.points;
+            pick.points = n;
+            pick.stance = n > 0 ? 'prefer' : !n ? 'allow' : n <= -10000 ? 'block' : 'avoid';
+            if (n <= 0) delete pick.required;
+          }
+          paintMore();
+        } else {
+          draft.scores ||= {};
+          for (const [key] of fields) {
+            if (result[key] == null) delete draft.scores[key];
+            else draft.scores[key] = result[key];
+          }
+        }
+        dlg.close();
+        paintSize(); touch();
+      };
+      form.onsubmit = e=>{e.preventDefault(); apply();};
+      $('[data-apply-score]',dlg.el).onclick = apply;
+    }
+
     function paintNumbers(compiled) {
+      paintGuide(compiled);
       const was = q('numbers').open;
       const sc = draft.scores || {};
       const fixed = ['minimum', 'upgradeStep', 'cutoff'].filter(k => sc[k] != null);
       const pinned = Object.values(AT).flatMap(f => f(draft)).concat(draft.lists.ranked || [], draft.more.rules || []).filter(p => p.points != null).length;
       const c = compiled || null;
-      q('numbers').innerHTML = String(html`<summary class="mq-panel-head"><h3>Numbers</h3>${fixed.length || pinned ? html`<span class="mq-tag">Fixed</span>` : ''}</summary>
+      q('numbers').innerHTML = String(html`<summary class="mq-panel-head"><h3>All point values</h3>${fixed.length || pinned ? html`<span class="mq-tag">Fixed</span>` : ''}</summary>
         <div class="mq-panel-body rl-qbody">
           ${fixed.length || pinned ? html`<div class="rl-row"><span class="rl-row-label">Fixed</span><span>${[fixed.length ? `minimum ${sc.minimum ?? ''}, upgrade step ${sc.upgradeStep ?? ''}, cutoff ${sc.cutoff ?? ''}` : '', pinned ? MQ.plural(pinned, 'answer') : ''].filter(Boolean).join('; ')}</span>
             ${editable ? html`<button type="button" class="mq-btn mq-btn--sm" data-unfix>Rank by position</button>` : ''}</div>` : ''}
@@ -289,38 +712,132 @@
     const paintAll = () => { Object.values(PAINT).forEach(f => f()); paintNumbers(lastCompiled); $('.rl-edit-summary', root).textContent = saved.summary || ''; };
 
     /* ---------------------------------------------------------- the live ranking */
+    const pair = $('.rl-compare', root);
+    const list = $('.rl-ranking', root);
+    const state = $('.rl-live-state', root);
     let lastCompiled = saved.compiled || null;
-    let timer = null; let asked = 0;
-    const schedule = () => { clearTimeout(timer); timer = setTimeout(preview, 350); };
+    let timer = null; let asked = 0; let pending;
+    const invalidate = () => {
+      ++asked;
+      pending?.abort();
+      clearTimeout(timer);
+      pair.replaceChildren();
+      list.replaceChildren();
+      const usage = $('[data-use]',root);
+      if (usage) usage.textContent = 'Preview only. No download or file changes.';
+    };
+    const schedule = () => {
+      invalidate();
+      state.textContent = 'Ranking';
+      timer = setTimeout(preview, 350);
+    };
     async function preview() {
-      const list = $('.rl-ranking', root); const state = $('.rl-live-state', root);
       if (!MQ.live) { list.innerHTML = String(MQ.empty('Not available', '', 'wand')); return; }
       const n = ++asked;
+      pending = new AbortController();
       state.textContent = 'Ranking';
       const names = $('#pv-names', root).value.split('\n').map(s => s.trim()).filter(Boolean);
       const title = $('#pv-title', root).value.trim();
-      const r = await MQ.send('POST', '/profiles/preview', { profile: draft, releases: names, title: title || null, limit: 12 });
-      if (n !== asked) return;
+      if (title && !/^(?:(?:movie|show)-)?[0-9]+$/.test(title)) { titleInput(); return; }
+      const r = await MQ.send('POST', '/profiles/preview', { profile: draft, releases: names, title: title || null, limit: 12 }, pending.signal);
+      if (n !== asked || !root.isConnected) return;
+      pending = null;
       if (!r.ok) {
         state.textContent = '';
-        list.innerHTML = String(MQ.callout("Couldn't rank", r.data?.detail || '', 'bad'));
+        const missing = title && (r.status === 404 || r.status === 409);
+        const heading = r.status === 409 ? 'Multiple matching titles' : 'Title not found';
+        const action = missing && names.length ? 'Compare without title' : 'Retry';
+        list.innerHTML = String(html`<li>${MQ.callout(missing ? heading : "Couldn't rank releases", r.data?.detail || '', 'bad')}
+          <button type="button" class="mq-btn mq-btn--sm" data-retry-preview>${action}</button></li>`);
+        $('[data-retry-preview]', list).onclick = () => {
+          if (missing && names.length) {
+            $('#pv-title', root).value = '';
+            choices.replaceChildren();
+          }
+          schedule();
+        };
         return;
       }
       lastCompiled = r.data.compiled; paintNumbers(lastCompiled);
       $('.rl-edit-summary', root).textContent = r.data.summary || '';
       state.textContent = MQ.plural((r.data.ranking || []).length, 'release');
+      pair.innerHTML = String(comparison(r.data));
+      const usage = $('[data-use]',root);
+      if (usage) {
+        const tested = r.data.ranking || [];
+        const changed = tested.filter(impact);
+        const compared = tested.filter(x=>x.saved);
+        usage.textContent = (r.data.sample ? 'Library sample. ' : 'Preview only. ') +
+          (r.data.differentKind ? 'The saved profile is for another media type. Only the draft is shown.' :
+            compared.length ? `${changed.length} of ${compared.length} differ from the saved profile in score, rank, eligibility or replacement.` : 'No file or download changes.');
+      }
       list.innerHTML = String(html`${(r.data.ranking || []).map((x, i) => html`<li class="rl-ranked" data-ok="${x.accepted ? 1 : 0}">
         <span class="rl-ranked-n num">${x.accepted ? i + 1 : ''}</span>
-        <div class="rl-ranked-main"><span class="rl-ranked-name mono">${x.name}</span>
-          <div class="rl-reasons">${(x.reasons || []).map(y => html`<span class="rl-reason" data-stance="${y.stance}" data-tip="${y.points > 0 ? '+' : ''}${y.points}">${y.text}</span>`)}</div></div>
-        <span class="rl-ranked-score num">${x.accepted ? fmt.num(x.score) : html`<span class="rl-why">${x.why || ''}</span>`}</span></li>`)}`);
+        <div class="rl-ranked-main"><span class="muted">${x.from === 'given' ? `Pasted release ${x.input}` : r.data.sample ? 'Sample file' : 'Current file'}</span>
+          <span class="rl-ranked-name mono">${x.file || x.name}</span>
+          <div class="rl-reasons">${(x.reasons || []).map(y => html`<span class="rl-reason" data-stance="${y.stance}">${y.text} <b>${y.points > 0 ? '+' : ''}${fmt.num(y.points)}</b></span>`)}</div></div>
+        <span class="rl-ranked-score num">${x.accepted ? html`${signed(low(x))}${low(x) !== x.score ? html`<small>Matched ${signed(x.score)}</small>` : ''}` : html`<span class="rl-why">${x.why || ''}</span>`}</span></li>`)}`);
       if (!(r.data.ranking || []).length) list.innerHTML = String(MQ.empty('No releases', '', 'wand'));
     }
     $('#pv-names', root).addEventListener('input', schedule);
-    $('#pv-title', root).addEventListener('input', schedule);
+    const titleField = $('#pv-title',root);
+    const testField = $('#pv-names',root);
+    const choices = $('[data-title-choices]',root);
+    let lookup;
+    function titleInput() {
+      clearTimeout(lookup);
+      choices.replaceChildren();
+      const text = titleField.value.trim();
+      if (!text || /^(?:(?:movie|show)-)?[0-9]+$/.test(text)) { schedule(); return; }
+      invalidate();
+      state.textContent = 'Choose a title';
+      const check = asked;
+      lookup = setTimeout(async()=>{
+        if (check !== asked || !root.isConnected) return;
+        const data = await MQ.api('/titles?'+new URLSearchParams({kind:draft.target.kind,q:text,per_page:6}));
+        if (check !== asked || !root.isConnected) return;
+        const matches = (data?.items || []).filter(x=>x.kind === draft.target.kind && Number.isSafeInteger(x.id) && x.id > 0).slice(0,6);
+        choices.innerHTML = String(html`${matches.length ? matches.map(x=> html`<button class="mq-link" type="button" data-title-choice="${x.id}">${x.title} ${x.year || ''} · catalog ${x.id}</button>`) : 'No matching library title. Check the name or clear this field.'}`);
+      },320);
+    }
+    titleField.addEventListener('input',titleInput);
+    const linkedTitle = MQ.hash.get('title');
+    if (linkedTitle?.startsWith(draft.target.kind+'-') && /^(movie|show)-[1-9][0-9]*$/.test(linkedTitle)) titleField.value = linkedTitle;
+    const jump = section => {
+      if (!Object.keys(PAINT).concat('numbers').includes(section)) return;
+      const panel = q(section);
+      if (panel.tagName === 'DETAILS') panel.open = true;
+      panel.tabIndex = -1;
+      panel.focus({preventScroll:true});
+      panel.scrollIntoView({block:'center'});
+    };
 
     /* ---------------------------------------------------------- the person's actions */
     root.addEventListener('click', e => {
+      const command = e.target.closest('button');
+      if (command?.hasAttribute('data-example')) {
+        const show = draft.target.kind === 'show';
+        const stem = (show ? 'Harbor.Light.S01E01.' : 'Harbor.Light.2024.') + (draft.target.resolution || '1080p');
+        titleField.value = ''; choices.replaceChildren();
+        testField.value = stem+'.WEB-DL.AAC2.0.H.264-GROUP\n'+stem+'.BluRay.DTS.5.1.x265-GROUP';
+        schedule();
+        return;
+      }
+      if (command?.hasAttribute('data-clear-test')) {
+        titleField.value = testField.value = ''; choices.replaceChildren(); schedule(); return;
+      }
+      if (command?.dataset.titleChoice) {
+        titleField.value = command.dataset.titleChoice;
+        choices.textContent = command.textContent;
+        testField.focus(); schedule(); return;
+      }
+      if (command?.dataset.jump) { jump(command.dataset.jump); return; }
+      if (editable && command?.hasAttribute('data-thresholds')) { tune(); return; }
+      if (editable && command?.dataset.tuneRule) {
+        const pick = draft.more.rules.find(p=>p.key === command.dataset.tuneRule);
+        if (pick) tune(pick);
+        return;
+      }
       if (e.target.closest('[data-guide-formats]')) {
         if (dirty) { MQ.toast('Save or discard your profile changes first.', 'info'); return; }
         MQ.hash.set({tab:'guides', kind:'custom_format', app:draft.target.kind === 'show' ? 'sonarr' : 'radarr', destination:saved.id, profile:null}); return;
@@ -358,7 +875,7 @@
         paintAll(); touch(); return;
       }
       if (t.closest('[data-save]')) { save(); return; }
-      if (t.closest('[data-discard]')) { draft = clone(saved); dirty = false; $('.rl-dirty', root).hidden = true; $('.rl-name', root).value = draft.name; paintAll(); schedule(); return; }
+      if (t.closest('[data-discard]')) { draft = clone(saved); lastCompiled = saved.compiled || null; dirty = false; $('.rl-dirty', root).hidden = true; $('.rl-name', root).value = draft.name; paintAll(); schedule(); return; }
       const m = t.closest('[data-menu]');
       if (m) {
         MQ.menu(m, [
@@ -427,15 +944,31 @@
     });
 
     async function save() {
+      if (saving || !editable) return;
       const problem = $('.rl-problem', root);
-      problem.innerHTML = '';
-      const r = await MQ.send('PUT', `/profiles/${encodeURIComponent(saved.id)}`, draft);
-      if (!r.ok) { problem.innerHTML = String(MQ.callout("Couldn't save", r.data?.detail || '', 'bad')); return; }
-      dirty = false; $('.rl-dirty', root).hidden = true;
-      saved = r.data; draft = clone(saved);
-      await ctx.reload();
-      MQ.toast('Saved', 'ok');
-      paintAll(); schedule();
+      saving = true;
+      root.inert = true;
+      root.setAttribute('aria-busy','true');
+      problem.textContent = 'Saving profile…';
+      try {
+        const r = await MQ.send('PUT', `/profiles/${encodeURIComponent(saved.id)}`, draft);
+        if (!r.ok) {
+          problem.innerHTML = String(MQ.callout("Couldn't save", r.data?.detail || '', 'bad'));
+          return;
+        }
+        saved = r.data; draft = clone(saved); lastCompiled = saved.compiled || null;
+        dirty = false; $('.rl-dirty',root).hidden = true;
+        await ctx.reload();
+        problem.replaceChildren();
+        MQ.toast('Saved', 'ok');
+        paintAll(); schedule();
+      } catch {
+        problem.textContent = 'Could not confirm the saved profile. Refresh and check before retrying.';
+      } finally {
+        root.inert = false;
+        root.removeAttribute('aria-busy');
+        saving = false;
+      }
     }
     async function duplicate() {
       const r = await MQ.send('POST', `/profiles/${encodeURIComponent(saved.id)}/duplicate`);
@@ -465,8 +998,12 @@
     }
 
     paintAll();
+    if (MQ.hash.get('focus')) jump(MQ.hash.get('focus'));
+    if (inspect) MQ.fetchJson('/setup/managers', { tries: 1, timeout: 8000 })
+      .then(rows => { reads = Array.isArray(rows) ? rows : null; }, () => { reads = null; })
+      .then(() => { if (root.isConnected) showMappings(); });
     preview();
-    return { dirty: () => dirty };
+    return { dirty: () => dirty || saving, saving: () => saving, discard: () => { dirty = false; } };
   }
 
   let open = null;
@@ -519,15 +1056,45 @@
     preview();
   }
   MQ.profiles = {
-    reviewGuides,
+    reviewGuides, scoring, formats,
+    // Hash navigation never fires beforeunload. Restore the editing address
+    // before the tab renderer can replace the current draft.
+    protectNavigation() {
+      let editing = location.hash;
+      let asking = false;
+      addEventListener('mq:hash', async event => {
+        if (!open?.dirty() || location.hash === editing) {
+          editing = location.hash;
+          return;
+        }
+        event.stopImmediatePropagation();
+        const destination = location.hash;
+        history.replaceState(null,'',location.pathname + location.search + editing);
+        if (asking || open.saving()) return;
+        asking = true;
+        const draft = open;
+        const yes = await MQ.ask('Discard changes?', 'This profile has unsaved changes.', 'Discard');
+        asking = false;
+        if (!yes || open !== draft) return;
+        draft.discard();
+        history.replaceState(null,'',location.pathname + location.search + destination);
+        dispatchEvent(new CustomEvent('mq:hash'));
+      }, {capture:true});
+    },
     /** Draws the cards, or the editor of the profile the address names (#profile=<id>). */
     async draw(view, ctx) {
       const id = MQ.hash.get('profile');
       const p = id && (ctx.profiles.profiles || []).find(x => x.id === id);
-      if (!p) { open = null; cards(view, ctx); return; }
+      if (!p) {
+        open = null;
+        cards(view, ctx);
+        if (id) view.prepend(MQ.el(html`<p role="alert">This profile is unavailable. Choose a profile below.</p>`));
+        return;
+      }
       /* The numbers on request: the profile's own record carries what it compiles to. */
       let full = p;
       if (MQ.live) { const one = await MQ.api(`/profiles/${encodeURIComponent(id)}`); if (one) full = one; }
+      if (!view.isConnected || MQ.hash.get('profile') !== id) return;
       open = editor(view, ctx, full);
     },
     /** True while an editor holds changes not saved. */

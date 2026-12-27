@@ -7,6 +7,8 @@
 //! Remove from library (`DELETE`, the same grant) takes one library's choices for the title, and
 //! the title leaves the catalog only when nothing else holds it. No file is ever touched.
 
+mod backlog;
+mod series;
 use super::config::conflict_of;
 use super::native_search::title_tags;
 use super::routes::{ApiJson, ApiPath, ApiQuery};
@@ -22,14 +24,17 @@ use crate::core::http::Problem;
 use crate::core::journal::{NewEvent, event};
 use crate::core::schema::ProblemDoc;
 use crate::metadata::record::{SeasonRecord, TitleRecord};
+use crate::workflows::fulfillment::{kept_title, listed_seasons};
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
+use backlog::NativeBacklog;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use series::SeriesCalendar;
 use singularr_core::edition::EditionList;
 use sqlx::PgPool;
 use std::collections::btree_map::Entry;
@@ -38,9 +43,6 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 
 /// At most this many changes in one request: every episode of a long season.
 const MAX_CHANGES: usize = 500;
-
-/// A title from TMDB is kept at most this long, in the catalog and the journal.
-const TITLE_MAX: usize = 500;
 
 /// Where the owner corrects a match the catalog's identities disagree on.
 const CORRECT_MATCH: &str = "Correct the match in the media server or the manager.";
@@ -243,11 +245,6 @@ fn shape(kind: TitleKind, changes: &[MonitoringChange]) -> Option<Response> {
     None
 }
 
-/// The seasons a show's record lists.
-pub(super) fn listed_seasons(record: &TitleRecord) -> BTreeSet<i32> {
-    record.seasons.iter().flatten().map(|s| s.number).collect()
-}
-
 /// A library's name: its display name, else its id.
 fn library_name(library: &DefinedLibrary) -> String {
     library
@@ -265,18 +262,6 @@ fn edition_list(s: &AppState) -> AppResult<EditionList> {
     crate::policy::load_editions(&s.config.editions_path)
         .map(|(editions, _)| editions.list)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))
-}
-
-/// A title as the catalog and the journal keep it: TMDB's, else the catalog's own, with no control
-/// characters and at most [`TITLE_MAX`] characters. A title with nothing left is named by its
-/// TMDB ID.
-pub(super) fn kept_title(title: &str, tmdb: i64) -> String {
-    let title = singularr_sdk::read::plain_text(title, TITLE_MAX);
-    if title.is_empty() {
-        format!("TMDB {tmdb}")
-    } else {
-        title
-    }
 }
 
 /// A title whose identities disagree in the catalog: which ids collide, and where the match is
@@ -672,7 +657,7 @@ async fn monitoring_put(
             continue;
         };
         if let Entry::Vacant(slot) = seasons.entry(season) {
-            slot.insert(Some(records.season(tmdb, season).await?));
+            slot.insert(Some(records.checked_season(tmdb, season).await?.record));
         }
         let has = seasons
             .get(&season)
@@ -770,6 +755,15 @@ async fn monitoring_put(
             tmdb,
             season: c.season,
             episode: c.episode,
+            episode_tmdb_id: c.season.zip(c.episode).and_then(|(n, num)| {
+                seasons
+                    .get(&n)?
+                    .as_ref()?
+                    .episodes
+                    .iter()
+                    .find(|e| e.number == num)?
+                    .tmdb_episode_id
+            }),
             monitored: c.monitored,
         };
         let Some(made) = store::set_monitoring(tx.conn(), &choice, &actor).await? else {
@@ -914,18 +908,29 @@ async fn monitoring_delete(
 
 /// The monitoring routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
-    Router::new().route(
-        "/titles/{id}/monitoring",
-        get(monitoring_get)
-            .put(monitoring_put)
-            .delete(monitoring_delete),
-    )
+    Router::new()
+        .route("/acquire/series-backlog", get(series::calendar))
+        .route("/acquire/backlog", get(backlog::backlog))
+        .route(
+            "/titles/{id}/monitoring",
+            get(monitoring_get)
+                .put(monitoring_put)
+                .delete(monitoring_delete),
+        )
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(monitoring_get, monitoring_put, monitoring_delete),
+    paths(
+        series::calendar,
+        backlog::backlog,
+        monitoring_get,
+        monitoring_put,
+        monitoring_delete
+    ),
     components(schemas(
+        NativeBacklog,
+        SeriesCalendar,
         TitleMonitoring,
         LibraryMonitoring,
         SeasonMonitoring,

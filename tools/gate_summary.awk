@@ -102,6 +102,14 @@ function section(s,    k, x) {
     }
     if (secstate == 1) {
         d_msg[k] = s
+        # A compiler diagnostic can quote the same message. Read it only
+        # from the first panic line of the document comparison.
+        if (pin == "" && sec == "api::routes::tests::the_openapi_document_is_the_pinned_one" &&
+            index(s, "the OpenAPI document is not the committed one (") == 1) {
+            x = s
+            sub(/^the OpenAPI document is not the committed one [(][^)]*[)]: /, "", x)
+            pin = x
+        }
         secstate = 2
         return
     }
@@ -122,12 +130,6 @@ function section(s,    k, x) {
 }
 
 function scan(s,    x, n) {
-    # What changed in the OpenAPI document, in the first line of the pin test's message.
-    if (pin == "" && (n = index(s, "the OpenAPI document is not the committed one")) > 0) {
-        x = substr(s, n)
-        if ((n = index(x, "): ")) > 0) x = substr(x, n + 3)
-        pin = x
-    }
     if (want_cause == 1 && s == "Caused by:") { want_cause = 2; return }
     if (want_cause == 2 && s != "") {
         x = s
@@ -309,8 +311,8 @@ function show_pin(only) {
     if (only) print "the OpenAPI pin: the document changed and nothing else failed: " cut(pin, 3 * CUT)
     else print "the OpenAPI pin: the document changed: " cut(pin, 3 * CUT)
     print "  If the change is meant, write the new document (app/tests/fixtures/openapi.json) from the clone's root and commit it:"
-    print "  bash tools/warm.sh pin    (on the warm workspace; it writes the file into this working copy)"
-    print "  SINGULARR_OPENAPI_OUT=app/tests/fixtures/openapi.json cargo test --locked -p singularr --lib --no-default-features --features ssr -- --exact api::routes::tests::the_openapi_document_is_the_pinned_one    (with cargo)"
+    print "  SINGULARR_OPENAPI_OUT=app/tests/fixtures/openapi.json cargo test --locked -p singularr --lib --no-default-features --features ssr -- --exact api::routes::tests::the_openapi_document_is_the_pinned_one"
+    print "  In the private workspace you can also run bash tools/warm.sh pin."
 }
 
 # tools/gate.sh: the list of steps first, then the logs of those that failed.

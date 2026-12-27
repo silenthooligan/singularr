@@ -774,22 +774,24 @@ fn queue_roots_are_rows_checked_at_their_field() {
     assert_eq!(check(json!(many)), Err("At most 16 rows".to_string()));
 }
 
-#[test]
-fn queue_roots_off_the_mounts_and_no_containers_are_refused() {
+#[tokio::test]
+async fn queue_roots_off_the_mounts_and_no_containers_are_refused() {
     let one = |path: &str| json!([{"id": "media", "path": path, "cache": "/srv/cache"}]);
     // The mounts: a root outside every mounted volume is refused, one on a writable mount saved.
     let config = Config::from(&vars(&[])).unwrap();
     assert_eq!(
-        config.refuse(setup::ROOTS, &one("/singularr-nowhere/queue")),
+        config
+            .refuse(setup::ROOTS, &one("/singularr-nowhere/queue"))
+            .await,
         Some("Row 1, Path: outside the mounted volumes".to_string())
     );
     let mount = writable_mount();
     let fine = json!([{"id": "media", "path": format!("{mount}/singularr-queue"),
                        "cache": format!("{mount}/singularr-cache")}]);
-    assert_eq!(config.refuse(setup::ROOTS, &fine), None);
+    assert_eq!(config.refuse(setup::ROOTS, &fine).await, None);
     // A library scans at least one container, each a short extension.
     assert_eq!(
-        config.refuse(setup::CONTAINERS, &json!([])),
+        config.refuse(setup::CONTAINERS, &json!([])).await,
         Some("At least one container".to_string())
     );
     let containers = registry::field(setup::CONTAINERS).unwrap();
@@ -803,8 +805,8 @@ fn queue_roots_off_the_mounts_and_no_containers_are_refused() {
 /// The app's own folders come from the configuration: the data folder, the backups folder as
 /// `singularrd backup` reads it, and the flows folder. A save of a queue root or a cache in or
 /// above one of them is refused at the field, on a writable mount all the same.
-#[test]
-fn queue_roots_in_or_above_the_configured_own_folders_are_refused() {
+#[tokio::test]
+async fn queue_roots_in_or_above_the_configured_own_folders_are_refused() {
     let mount = writable_mount();
     let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
     let data = leak(format!("{mount}/singularr-own-data"));
@@ -846,16 +848,18 @@ fn queue_roots_in_or_above_the_configured_own_folders_are_refused() {
         ),
     ] {
         assert_eq!(
-            config.refuse(setup::ROOTS, &value).as_deref(),
+            config.refuse(setup::ROOTS, &value).await.as_deref(),
             Some(why),
             "{value}"
         );
     }
     assert_eq!(
-        config.refuse(
-            setup::ROOTS,
-            &one(format!("{mount}/singularr-own-queue"), cache)
-        ),
+        config
+            .refuse(
+                setup::ROOTS,
+                &one(format!("{mount}/singularr-own-queue"), cache)
+            )
+            .await,
         None
     );
 }
@@ -925,4 +929,115 @@ fn queue_roots_show_their_columns_and_the_library_document_is_tdarr_s_fields() {
             .collect::<Vec<_>>(),
         [("media", "/srv/queue", "/srv/cache")]
     );
+}
+
+#[tokio::test]
+async fn only_the_owner_can_preview_movie_imports_and_a_bad_mapping_names_its_row() {
+    let s = settings(&[]);
+    assert!(imports::configured(&s).is_none());
+    let all = Caller::Key {
+        id: 2,
+        name: "all".into(),
+        grants: vec![Grant::whole(Area::All)],
+    };
+    for key in imports::FIELDS {
+        assert!(Config::need_of(key).allows(&owner()));
+        assert!(!Config::need_of(key).allows(&all));
+        assert_eq!(find(&s.view(&owner()), key).key, key);
+    }
+    let check = |key, raw: Value| validate(registry::field(key).unwrap(), &raw);
+    for (key, bad) in [
+        (imports::MINIMUM, 0),
+        (imports::PERCENT, 100),
+        (imports::PERCENT, 0),
+    ] {
+        assert!(check(key, json!(bad)).is_err());
+    }
+    let bad_path = json!([{"profile":"Standard", "root":"/films/../shows"}]);
+    let key = imports::APPROVAL;
+    let configured = settings(&[
+        ("RADARR_URL", "http://movies.example.test"),
+        ("RADARR_API_KEY", "test-key"),
+    ]);
+    let target = json!([{"manager":"radarr","profile":"Cinema","root":"/films/uhd/"}]);
+    assert!(
+        imports::approval_target(s.config(), &s.value(key))
+            .unwrap()
+            .is_none()
+    );
+    assert!(s.config().refuse(key, &target).await.is_some());
+    let clean = check(key, target.clone()).unwrap();
+    assert!(configured.config().refuse(key, &clean).await.is_none());
+    save(&configured, INSTANCE, key, clean);
+    assert!(imports::configured(&configured).is_none());
+    let plan = imports::approval_target(configured.config(), &configured.value(key))
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.root, "/films/uhd");
+    assert!(check(key, json!([target[0], target[0]])).is_err());
+    for (field, value) in [
+        ("manager", "sonarr"),
+        ("root", "/films/../other"),
+        ("profile", " "),
+    ] {
+        let mut bad = target.clone();
+        bad[0][field] = json!(value);
+        assert!(configured.config().refuse(key, &bad).await.is_some());
+    }
+    save(&configured, INSTANCE, key, json!([]));
+    assert!(
+        imports::approval_target(configured.config(), &configured.value(key))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        check(imports::PROFILES, bad_path)
+            .unwrap_err()
+            .contains("Row 1")
+    );
+    for (key, bad, row) in [
+        (
+            imports::PROFILES,
+            json!([{"profile":"HD", "root":"/hd"},{"profile":"hd","root":"/archive"}]),
+            "Row 2",
+        ),
+        (
+            imports::GROUPS,
+            json!([{"group":"North","tag":"bad tag"}]),
+            "Row 1",
+        ),
+        (
+            imports::EDITIONS,
+            json!([{"edition":"Final","tag":"final"},{"edition":"FINAL","tag":"Final"}]),
+            "Row 2",
+        ),
+    ] {
+        let clean = check(key, bad).unwrap();
+        assert!(s.config().refuse(key, &clean).await.unwrap().contains(row));
+    }
+    for (key, valid, off) in [
+        (
+            imports::PROFILES,
+            json!([{"profile":"Standard", "root":"/movies"}]),
+            json!([]),
+        ),
+        (
+            imports::GROUPS,
+            json!([{"group":"North", "tag":"north"}]),
+            json!([]),
+        ),
+        (
+            imports::EDITIONS,
+            json!([{"edition":"Final", "tag":"final"}]),
+            json!([]),
+        ),
+        (imports::RUNTIME, json!(true), json!(false)),
+    ] {
+        let clean = check(key, valid).unwrap();
+        assert!(s.config().refuse(key, &clean).await.is_none());
+        save(&s, INSTANCE, key, clean);
+        assert!(imports::configured(&s).is_some());
+        save(&s, INSTANCE, key, off);
+        assert!(imports::configured(&s).is_none());
+    }
 }

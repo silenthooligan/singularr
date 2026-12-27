@@ -55,6 +55,10 @@ def browse_reply(query, columns, rows):
 
 
 def api(route):
+    reply_to_catalog(route, partial_season=False)
+
+
+def reply_to_catalog(route, partial_season):
     url = urlsplit(route.request.url)
     key = url.path.removeprefix("/api/v1/")
     if key.startswith("library/posters/"):
@@ -74,9 +78,9 @@ def api(route):
             ["movie-42", MOVIE, "plex-a", ["plex-a", "plex-b"], "inPlex", None, None, None, None, [], "/api/v1/library/posters/movie/42"],
             ["movie-43", "Another Film", "plex-a", ["plex-a"], "inPlex", None, None, None, None, [], None],
         ]),
-        "library/shows": {"columns": COLUMNS, "rows": [
+        "library/shows/browse": lambda: browse_reply(url.query, COLUMNS, [
             ["show-42", SHOW, "plex-tv", ["plex-tv"], "inPlex", None, None, None, None, [], "/api/v1/library/posters/show/42"],
-        ]},
+        ]),
         "metadata/shows/42/seasons/1": {"show": "show-42", "number": 1, "episodes": [{"number": 1, "title": "Harbour", "state": "unverified"}]},
     }
     for kind, title, sections in [("movie", MOVIE, SECTIONS[:2]), ("show", SHOW, SECTIONS[2:])]:
@@ -91,6 +95,13 @@ def api(route):
                         "nativeHoldings": holdings, "plex": {"url": "https://app.plex.tv/desktop/"}},
             "seasons": [{"number": 1, "total": 1}] if kind == "show" else [],
         }
+    if partial_season:
+        episodes = [{"number": 1, "title": "Harbour", "state": "available"},
+                    {"number": 2, "title": "Crossing", "state": "missing"}]
+        replies["metadata/titles/show/42"]["seasons"] = [
+            {"number": 1, "total": 2, "have": 1, "inLibrary": [1], "episodes": episodes}
+        ]
+        replies["metadata/shows/42/seasons/1"]["episodes"] = episodes
     reply = replies.get(key, {})
     route.fulfill(status=200 if key in replies else 404, json=reply() if callable(reply) else reply)
 
@@ -328,6 +339,89 @@ def check(browser, base, width):
             expect(dialog.locator('[data-ep="1"]')).to_be_enabled()
             expect(dialog.locator('[data-pick="missing"]')).to_have_count(0)
             expect(page.locator("#rq-review")).to_have_attribute("href", "https://requests.example.test/show/42/season/1#episode-1")
+            if width >= 1280:
+                link = page.locator("#rq-review")
+                # On a one-episode season the explicit choice still matters.
+                dialog.locator("[data-pick=first]").press("Enter")
+                expect(link).to_have_attribute("href", "https://requests.example.test/show/42?season=1")
+                expect(page.locator("#rq-handoff-note")).to_contain_text("Season 1")
+                dialog.locator("[data-pick=none]").press("Enter")
+                expect(link).to_be_hidden()
+                dialog.locator("[data-season]").press("Space")
+                expect(link).to_have_attribute("href", "https://requests.example.test/show/42?season=1")
+                dialog.locator('[data-ep="1"]').press("Space")
+                expect(link).to_be_hidden()
+                dialog.locator('[data-ep="1"]').press("Space")
+                expect(link).to_have_attribute("href", "https://requests.example.test/show/42/season/1#episode-1")
+                page.keyboard.press("Escape")
+                expect(dialog).to_have_count(0)
+                page.evaluate("""() => MQ.request.open({
+                    tmdb: 42, kind: 'show', title: 'Harbour', seasons: [
+                        {number: 0, episodes: [{number: 1}]},
+                        {number: 1, episodes: [{number: 1}, {number: 2}]},
+                        {number: 2, episodes: [{number: 1, state: 'unaired'}]}
+                    ]
+                }, {wholeSeasons: [1], preset: {1: [1]}})""")
+                # Even a whole-season hint cannot turn a subset into the season.
+                expect(dialog).to_be_visible()
+                expect(link).to_be_hidden()
+                dialog.locator("[data-pick=missing]").press("Enter")
+                expect(link).to_be_hidden()
+                dialog.locator("[data-pick=all]").press("Enter")
+                expect(link).to_be_hidden()
+                dialog.locator("[data-pick=first]").press("Enter")
+                expect(link).to_have_attribute("href", "https://requests.example.test/show/42?season=1")
+                dialog.get_by_text("4K", exact=True).click()
+                expect(link).to_be_hidden()
+                dialog.get_by_text("HD", exact=True).click()
+                expect(link).to_have_attribute("href", "https://requests.example.test/show/42?season=1")
+                dialog.locator("[data-s='2'] [data-season]").press("Space")
+                expect(link).to_be_hidden()
+                dialog.locator("[data-pick=none]").press("Enter")
+                dialog.locator("[data-s='0'] [data-expand]").press("Enter")
+                dialog.locator("[data-s='0'] [data-ep='1']").press("Space")
+                expect(link).to_have_attribute("href", "https://requests.example.test/show/42/season/0#episode-1")
+                # A whole season selected from the title table includes held rows.
+                page.route("**/api/v1/metadata/**", lambda route: reply_to_catalog(route, partial_season=True))
+                page.reload()
+                band.get_by_text("Browse seasons and episodes", exact=False).first.click()
+                expect(band).to_contain_text("Crossing")
+                band.locator("[data-reqseason]").click()
+                expect(link).to_have_attribute("href", "https://requests.example.test/show/42?season=1")
+                expect(dialog.locator('[data-ep="1"]')).not_to_be_checked()
+                expect(dialog.locator('[data-ep="2"]')).to_be_checked()
+                page.keyboard.press("Escape")
+                expect(dialog).to_have_count(0)
+                band.locator("[data-season]").press("Space")
+                band.locator("[data-reqsel]").click()
+                expect(link).to_have_attribute("href", "https://requests.example.test/show/42?season=1")
+                expect(dialog.locator('[data-ep="1"]')).not_to_be_checked()
+                expect(dialog.locator('[data-ep="2"]')).to_be_checked()
+                # A season picked in 4K can contain episodes already held in HD.
+                dialog.get_by_text("4K", exact=True).click()
+                dialog.locator("[data-pick=first]").press("Enter")
+                expect(dialog.locator('[data-ep="1"]')).to_be_checked()
+                dialog.get_by_text("HD", exact=True).click()
+                expect(link).to_be_hidden()
+                season = dialog.locator("[data-s='1'] [data-season]")
+                season.press("Space")
+                expect(season).to_be_focused()
+                expect(dialog.locator('[data-ep="1"]')).not_to_be_checked()
+                expect(dialog.locator('[data-ep="2"]')).to_be_checked()
+                expect(link).to_have_attribute("href", "https://requests.example.test/show/42?season=1")
+                season.press("Space")
+                expect(dialog.locator('[data-ep="2"]')).not_to_be_checked()
+                expect(link).to_be_hidden()
+                # The same number of checked episodes can still mean a different set.
+                dialog.get_by_text("4K", exact=True).click()
+                dialog.locator('[data-ep="1"]').press("Space")
+                dialog.get_by_text("HD", exact=True).click()
+                expect(link).to_be_hidden()
+                expect(season).to_have_js_property("indeterminate", True)
+                season.press("Space")
+                expect(dialog.locator('[data-ep="1"]')).not_to_be_checked()
+                expect(dialog.locator('[data-ep="2"]')).to_be_checked()
+                expect(link).to_have_attribute("href", "https://requests.example.test/show/42?season=1")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert not errors, errors
     page.close()

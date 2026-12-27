@@ -343,15 +343,29 @@ pub(super) async fn library_cells(
     policy: &Policy,
     ids: Option<&[i64]>,
 ) -> AppResult<Vec<(i64, String, Vec<Value>)>> {
+    cells(pool, kind, policy, ids, true).await
+}
+
+/// Show indexing needs the facts used by filters and ordering, but only the
+/// requested page resolves artwork from the metadata catalog.
+pub(super) async fn cells(
+    pool: &PgPool,
+    kind: TitleKind,
+    policy: &Policy,
+    ids: Option<&[i64]>,
+    artwork: bool,
+) -> AppResult<Vec<(i64, String, Vec<Value>)>> {
     let mut titles = catalog_store::library_rows_for(pool, kind.as_str(), ids).await?;
-    crate::api::artwork::fill(
-        pool,
-        titles
-            .iter_mut()
-            .filter(|r| !r.native_libraries.is_empty())
-            .filter_map(|r| Some((kind, r.tmdb_id?, &mut r.poster_url))),
-    )
-    .await?;
+    if artwork {
+        crate::api::artwork::fill(
+            pool,
+            titles
+                .iter_mut()
+                .filter(|r| !r.native_libraries.is_empty())
+                .filter_map(|r| Some((kind, r.tmdb_id?, &mut r.poster_url))),
+        )
+        .await?;
+    }
     let motions: HashMap<i64, Motion> = cards::motions(pool, ids).await?;
     let tmdb: Vec<i64> = titles.iter().filter_map(|r| r.tmdb_id).collect();
     let requested: HashSet<(String, i64)> = cards::requested(pool, &tmdb).await?;

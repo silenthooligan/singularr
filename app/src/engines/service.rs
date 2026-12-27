@@ -2,24 +2,21 @@
 //! an arr.
 
 use super::access::{AccessBook, AccessState};
-use super::arr::{self, ArrClient, Radarr, Sonarr};
+use super::arr;
 use super::clients;
-use super::hush::{self, Hush};
 #[cfg(feature = "alternate-media-servers")]
-use super::jellyfin::{self, Dialect, Jellyfin};
+use super::jellyfin::{self, Dialect};
 use super::model::{EngineStatus, IntegrationView, ShadowParseRequest, ShadowParseResponse};
 use super::plex::{self, Plex};
-use super::seerr::{self, Seerr};
+use super::seerr;
 use super::store;
 use super::tautulli::{self, Tautulli};
-use super::tdarr::{self, Tdarr};
 use super::{
     DownloadClient, FoundRelease, LibraryEngine, MediaServer, PlayHistory, Processor, RequestSite,
 };
 use crate::catalog::model::ArrReading;
 use crate::core::config::{
     ArrKind, Config, Integration, IntegrationType, MediaServerConfig, MediaServerKind,
-    ProcessorKind,
 };
 use crate::core::error::{AppError, AppResult};
 use crate::core::geoip::{self, GeoIp};
@@ -31,6 +28,7 @@ use crate::guides::source as guides;
 use crate::policy::{ActivePolicy, first_lane_of_arr};
 use crate::releases::service::{differences, reading_of};
 use serde_json::json;
+use singularr_connector_servers as servers;
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -55,7 +53,9 @@ fn is_arr(kind: &str) -> bool {
 /// Every engine this run talks to.
 pub struct EngineSet {
     pub placement_socket: Option<std::path::PathBuf>,
+    pub(crate) recording_mounts: crate::homemovies::facts::Mounts,
     pub arrs: Vec<Arc<dyn LibraryEngine>>,
+    pub(crate) folder_clients: std::collections::HashMap<String, arr::ArrClient>,
     /// Every download client that is configured, torrents and usenet alike.
     pub download_clients: Vec<Arc<dyn DownloadClient>>,
     /// The Seerr integration requests are read from, when it is configured.
@@ -70,12 +70,16 @@ pub struct EngineSet {
     /// The play history plays are imported from (Tautulli), when it is configured.
     pub play_history: Option<Arc<dyn PlayHistory>>,
     pub feeds: super::feeds::Sources,
+    pub(crate) preflight: super::storage::LastPreflight,
+    pub(crate) listings: super::storage::ListingProofs,
     /// The key the links of releases are sealed with.
     pub sealer: super::feeds::Sealer,
     pub indexers: Vec<Arc<dyn singularr_sdk::indexers::IndexerSource>>,
     pub slots: Vec<EngineSlot>,
     /// What Singularr may do with each integration: read it, or read it and act on it.
     pub access: AccessBook,
+    /// Matching owner replicas share the generation in force for new requests.
+    pub(crate) request_run: std::sync::OnceLock<String>,
     /// The titles a manager searches for now.
     pub searches: Searches,
     /// The location database the statistics place addresses with: the plays' loop of locations
@@ -93,7 +97,14 @@ pub const FOUND_KEPT: Duration = Duration::from_secs(30 * 60);
 #[derive(Debug, Default)]
 pub struct Searches {
     held: Mutex<HashSet<String>>,
-    found: Mutex<HashMap<String, (Instant, Vec<FoundRelease>)>>,
+    found: Mutex<HashMap<String, LastSearch>>,
+}
+
+#[derive(Debug)]
+struct LastSearch {
+    at: Instant,
+    scope: (Option<i32>, Option<i32>),
+    releases: Vec<FoundRelease>,
 }
 
 /// The titles of one search, held until it is dropped.
@@ -129,20 +140,53 @@ impl Searches {
     /// Keep what a search of a title found, in place of what the one before found. Searches
     /// older than [`FOUND_KEPT`] are let go.
     pub fn keep(&self, key: &str, found: Vec<FoundRelease>) {
+        self.keep_scope(key, (None, None), found);
+    }
+
+    pub(crate) fn keep_scope(
+        &self,
+        key: &str,
+        scope: (Option<i32>, Option<i32>),
+        releases: Vec<FoundRelease>,
+    ) {
         let mut kept = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.retain(|_, (at, _)| at.elapsed() < FOUND_KEPT);
-        kept.insert(key.to_string(), (Instant::now(), found));
+        kept.retain(|_, last| last.at.elapsed() < FOUND_KEPT);
+        kept.insert(
+            key.to_string(),
+            LastSearch {
+                at: Instant::now(),
+                scope,
+                releases,
+            },
+        );
+    }
+
+    /// Read the bounded comparison sample without extending the grab window.
+    pub(crate) fn sample(
+        &self,
+        key: &str,
+        scope: (Option<i32>, Option<i32>),
+    ) -> Option<(u64, Vec<FoundRelease>)> {
+        let kept = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = kept.get(key)?;
+        let age = last.at.elapsed();
+        (last.scope == scope && age < FOUND_KEPT).then(|| {
+            (
+                age.as_secs(),
+                last.releases.iter().take(20).cloned().collect(),
+            )
+        })
     }
 
     /// The release the last search of a title found under this guid and indexer, while it is
     /// kept.
     pub fn found(&self, key: &str, guid: &str, indexer_id: i64) -> Option<FoundRelease> {
         let kept = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-        let (at, found) = kept.get(key)?;
-        if at.elapsed() >= FOUND_KEPT {
+        let last = kept.get(key)?;
+        if last.at.elapsed() >= FOUND_KEPT {
             return None;
         }
-        found
+        last.releases
             .iter()
             .find(|r| r.guid == guid && r.indexer_id == indexer_id)
             .cloned()
@@ -158,43 +202,55 @@ impl Drop for SearchHold<'_> {
     }
 }
 
-/// The calls a media server is sent, and the address they are below: the API's root.
-fn media_server_calls(m: &MediaServerConfig, url: &str) -> (String, Calls) {
-    match m.kind {
-        MediaServerKind::Plex => (url.to_string(), plex::calls()),
+/// Each server's registration supplies its root, allowed calls and constructor.
+fn media_registration(kind: MediaServerKind) -> &'static servers::Registration {
+    match kind {
+        MediaServerKind::Plex => &servers::PLEX,
         #[cfg(feature = "alternate-media-servers")]
-        MediaServerKind::Jellyfin => (
-            jellyfin::api_root(url, Dialect::Jellyfin),
-            jellyfin::calls(Dialect::Jellyfin),
-        ),
+        MediaServerKind::Jellyfin => &servers::JELLYFIN,
         #[cfg(feature = "alternate-media-servers")]
-        MediaServerKind::Emby => (
-            jellyfin::api_root(url, Dialect::Emby),
-            jellyfin::calls(Dialect::Emby),
-        ),
+        MediaServerKind::Emby => &servers::EMBY,
     }
 }
 
-/// The adapter of a media server, when it has an address and a secret.
+fn media_server_calls(m: &MediaServerConfig, url: &str) -> (String, Calls) {
+    let registration = media_registration(m.kind);
+    ((registration.root)(url), (registration.calls)())
+}
+
+struct ConfiguredServer<'a>(&'a MediaServerConfig, &'a Outbound);
+
+impl servers::Endpoints for ConfiguredServer<'_> {
+    fn plex(&self) -> Option<Arc<dyn servers::PlexEndpoint>> {
+        Some(Arc::new(plex::Configured::new(self.0, self.1.clone())?))
+    }
+    #[cfg(feature = "alternate-media-servers")]
+    fn alternate(&self, dialect: Dialect) -> Option<Arc<dyn servers::Endpoint>> {
+        Some(Arc::new(jellyfin::Configured::new(
+            self.0,
+            dialect,
+            self.1.clone(),
+        )?))
+    }
+}
+
 fn media_server(
     m: &MediaServerConfig,
     config: &Config,
     out: &Outbound,
     plexes: &mut Vec<Arc<Plex>>,
 ) -> Option<Arc<dyn MediaServer>> {
-    match m.kind {
-        MediaServerKind::Plex => Plex::new(m, out.clone()).map(|p| {
-            let p = Arc::new(p.with_web(&config.plex_web_url));
-            plexes.push(p.clone());
-            p as Arc<dyn MediaServer>
-        }),
-        #[cfg(feature = "alternate-media-servers")]
-        MediaServerKind::Jellyfin => Jellyfin::new(m, Dialect::Jellyfin, out.clone())
-            .map(|j| Arc::new(j) as Arc<dyn MediaServer>),
-        #[cfg(feature = "alternate-media-servers")]
-        MediaServerKind::Emby => Jellyfin::new(m, Dialect::Emby, out.clone())
-            .map(|e| Arc::new(e) as Arc<dyn MediaServer>),
+    let web = if m.kind == MediaServerKind::Plex {
+        config.plex_web_url.as_str()
+    } else {
+        m.web_url.as_deref().or(m.url.as_deref())?
+    };
+    let server =
+        (media_registration(m.kind).connect)(m.id.clone(), web, &ConfiguredServer(m, out))?;
+    if let Some(plex) = server.plex() {
+        plexes.push(plex);
     }
+    Some(server.reader())
 }
 
 /// The outbound allowlist for a configuration: the metadata providers, plus the origin of
@@ -202,7 +258,7 @@ fn media_server(
 /// declares. A download client takes the reads its adapter lists and nothing that acts (the
 /// qBittorrent sign-in, Transmission's `torrent-get` and no GET, Deluge's sign-in and listing
 /// and no GET, NZBGet's three reading methods and no GET, SABnzbd's queue and history GETs
-/// alone); a Seerr integration takes GET alone; a media server takes the GETs its adapter
+/// alone); a Seerr integration reads and can submit a request; a media server takes the GETs its adapter
 /// declares and nothing else; a manager takes GET and its acts (search, grab, import, remove);
 /// a processing service takes what its adapter lists (a worker's record store in its reading
 /// modes, its acts). Every act passes only while that integration's access is `act`.
@@ -210,7 +266,7 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
     let mut allow = Allowlist::with_metadata_providers();
     for a in config.arrs.iter().filter(|a| a.configured()) {
         if let Some(url) = &a.url {
-            allow.allow_integration(&a.id, url, arr::calls(a.kind))?;
+            allow.allow_integration(&a.id, url, (arr::registration(a.kind).calls)())?;
         }
     }
     for c in config.downloads.iter().filter(|c| c.configured()) {
@@ -224,11 +280,15 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
         .filter(|i| i.kind == IntegrationType::Prowlarr && i.configured())
     {
         if let Some(url) = &i.url {
-            allow.allow_integration(&i.id, url, singularr_connector_prowlarr::calls())?;
+            allow.allow_integration(
+                &i.id,
+                url,
+                (singularr_connector_prowlarr::REGISTRATION.calls)(),
+            )?;
         }
     }
     for site in config.seerr.iter().filter(|s| s.configured()) {
-        allow.allow_engine(&site.id, &site.url, &[])?;
+        allow.allow_integration(&site.id, &site.url, (seerr::REGISTRATION.calls)())?;
     }
     for m in config.media_servers.iter().filter(|m| m.secret.is_some()) {
         if let Some(url) = m.endpoint() {
@@ -241,14 +301,15 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
     if let Some(t) = config.tautulli.as_ref().filter(|t| t.configured())
         && let Some(url) = &t.url
     {
-        allow.allow_integration(&t.id, url, tautulli::calls())?;
+        allow.allow_integration(
+            &t.id,
+            url,
+            (singularr_connector_tautulli::REGISTRATION.calls)(),
+        )?;
     }
     for p in &config.processors {
         if let Some(url) = &p.url {
-            let calls = match p.kind {
-                ProcessorKind::Tdarr => tdarr::calls(),
-                ProcessorKind::Hush => hush::calls(),
-            };
+            let calls = (super::processors::registration(p.kind).calls)();
             allow.allow_integration(&p.id, url, calls)?;
         }
     }
@@ -296,18 +357,14 @@ impl EngineSet {
         let mut arrs: Vec<Arc<dyn LibraryEngine>> = Vec::new();
         let mut slots = Vec::new();
         for arr in &config.arrs {
-            let client = ArrClient::new(arr, out.clone());
+            let client = arr::adapter(arr, out);
             slots.push(EngineSlot {
                 id: arr.id.clone(),
                 kind: arr.kind.as_str().to_string(),
                 library: Some(arr.library.clone()),
                 configured: client.is_some(),
             });
-            if let Some(client) = client {
-                let engine: Arc<dyn LibraryEngine> = match arr.kind {
-                    ArrKind::Radarr => Arc::new(Radarr::new(client)),
-                    ArrKind::Sonarr => Arc::new(Sonarr(client)),
-                };
+            if let Some(engine) = client {
                 arrs.push(engine);
             }
         }
@@ -324,7 +381,7 @@ impl EngineSet {
         }
         let mut request_sites: Vec<Arc<dyn RequestSite>> = Vec::new();
         for site in &config.seerr {
-            let client = Seerr::new(site, out.clone());
+            let client = seerr::connect(site, out.clone());
             slots.push(EngineSlot {
                 id: site.id.clone(),
                 kind: seerr::KIND.to_string(),
@@ -332,7 +389,7 @@ impl EngineSet {
                 configured: client.is_some(),
             });
             if let Some(client) = client {
-                request_sites.push(Arc::new(client));
+                request_sites.push(client);
             }
         }
         let mut media_servers: Vec<Arc<dyn MediaServer>> = Vec::new();
@@ -349,14 +406,7 @@ impl EngineSet {
         }
         let mut processors: Vec<Arc<dyn Processor>> = Vec::new();
         for p in &config.processors {
-            let adapter: Option<Arc<dyn Processor>> = match p.kind {
-                ProcessorKind::Tdarr => {
-                    Tdarr::new(p, out.clone()).map(|t| Arc::new(t) as Arc<dyn Processor>)
-                }
-                ProcessorKind::Hush => {
-                    Hush::new(p, out.clone()).map(|h| Arc::new(h) as Arc<dyn Processor>)
-                }
-            };
+            let adapter = super::processors::connect(p, out);
             slots.push(EngineSlot {
                 id: p.id.clone(),
                 kind: p.kind.as_str().to_string(),
@@ -390,25 +440,26 @@ impl EngineSet {
                 configured,
             });
             if let (Some(base), Some(key)) = (&i.url, &i.secret) {
-                use singularr_connector_prowlarr::{INDEXERS, PROFILES, Prowlarr, STATUS};
-                let endpoint = |path: &str| {
-                    out.api_key_endpoint(format!("{}{path}", base.trim_end_matches('/')), key)
-                };
-                indexers.push(Arc::new(Prowlarr::new(
-                    i.id.clone(),
-                    endpoint(INDEXERS),
-                    endpoint(PROFILES),
-                    endpoint(STATUS),
-                    endpoint(singularr_connector_prowlarr::SEARCH),
-                )));
+                let source = singularr_connector_prowlarr::REGISTRATION
+                    .connect(i.id.clone(), |path| {
+                        out.api_key_endpoint(&i.id, base, path, key)
+                    });
+                indexers.push(Arc::new(source));
             }
         }
         let mut set = EngineSet::new(arrs, download_clients, slots)
             .with_request_sites(request_sites)
             .with_processors(processors);
-        set.placement_socket = config
-            .placement_socket
-            .as_ref()
+        // The reserved id can also belong to a configured integration. Only
+        // the actual worker may keep its permissions or receive placements.
+        set.folder_clients = config
+            .arrs
+            .iter()
+            .filter_map(|a| arr::connect(a, out.clone()).map(|client| (a.id.clone(), client)))
+            .collect();
+        set.recording_mounts = config.into();
+        set.placement_socket = super::access::placement(config)
+            .and(config.placement_socket.as_ref())
             .map(std::path::PathBuf::from);
         set.media_servers = media_servers;
         set.plexes = plexes;
@@ -429,6 +480,7 @@ impl EngineSet {
         slots: Vec<EngineSlot>,
     ) -> EngineSet {
         EngineSet {
+            folder_clients: Default::default(),
             arrs,
             download_clients: download_clients.into_iter().collect(),
             request_sites: Vec::new(),
@@ -438,12 +490,16 @@ impl EngineSet {
             play_history: None,
             indexers: Vec::new(),
             feeds: Default::default(),
+            preflight: Default::default(),
+            listings: Default::default(),
             sealer: Default::default(),
             slots,
             access: AccessBook::default(),
+            request_run: std::sync::OnceLock::new(),
             searches: Searches::default(),
             geoip: GeoIp::default(),
             placement_socket: None,
+            recording_mounts: Default::default(),
         }
     }
 
@@ -707,6 +763,23 @@ pub fn processing_role(kind: IntegrationType) -> Option<&'static str> {
     }
 }
 
+/// The owner may grant or revoke on any replica. Refresh the named permission
+/// before drawing the workspace or the integration controls, including the
+/// action switch, its source and the workspace's read-only indicator.
+pub(crate) async fn refresh_panel_access(
+    pool: &PgPool,
+    config: &Config,
+    access: &AccessBook,
+) -> Result<(), sqlx::Error> {
+    if let Some(worker) = super::access::placement(config) {
+        access.refresh_actions(pool, &worker.id).await?;
+    }
+    for site in &config.seerr {
+        access.refresh_named(pool, &site.id, "request").await?;
+    }
+    Ok(())
+}
+
 /// Every integration of the configuration with its health and what Singularr may do with it:
 /// what the workspace record lists.
 pub async fn integrations(
@@ -714,6 +787,7 @@ pub async fn integrations(
     config: &Config,
     access: &AccessBook,
 ) -> AppResult<Vec<IntegrationView>> {
+    refresh_panel_access(pool, config, access).await?;
     let rows = store::list(pool).await?;
     Ok(config
         .integrations
@@ -844,6 +918,130 @@ mod tests {
     use crate::core::outbound::{Access, Body, Method};
     use std::collections::BTreeMap;
 
+    #[tokio::test]
+    async fn server_credentials_are_scoped_to_the_registered_server() {
+        use crate::core::outbound::{Allowlist, recorded::Recorded};
+        let settings = config();
+        for kind in [
+            MediaServerKind::Plex,
+            #[cfg(feature = "alternate-media-servers")]
+            MediaServerKind::Jellyfin,
+            #[cfg(feature = "alternate-media-servers")]
+            MediaServerKind::Emby,
+        ] {
+            let base = "http://192.0.2.111:8080/media";
+            let config = MediaServerConfig {
+                id: "selected".into(),
+                kind,
+                url: Some(base.into()),
+                secret: Some("fixture".into()),
+                web_url: None,
+            };
+            let recorded = Recorded::new();
+            let mut rules = Allowlist::default();
+            let (root, calls) = media_server_calls(&config, base);
+            rules.allow_integration("other", &root, calls).unwrap();
+            let out = Outbound::with_transport(rules, recorded.clone());
+            let mut plexes = Vec::new();
+            let server = media_server(&config, &settings, &out, &mut plexes).unwrap();
+            assert!(server.identity().await.is_err());
+            assert!(recorded.calls_sent().is_empty(), "{}", server.kind());
+            let missing = MediaServerConfig {
+                secret: None,
+                ..config
+            };
+            assert!(media_server(&missing, &settings, &out, &mut plexes).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn history_and_indexer_credentials_stay_at_the_configured_base() {
+        use crate::core::outbound::{Allowlist, recorded::Recorded};
+        let history = "http://192.0.2.101:8181/history";
+        let search = "http://192.0.2.102:9696/search";
+        let config = Config::from(&BTreeMap::from([
+            (
+                "DATABASE_URL",
+                "postgres://singularr:x@127.0.0.1:1/singularr",
+            ),
+            ("TAUTULLI_URL", history),
+            ("TAUTULLI_API_KEY", "fixture"),
+            ("PROWLARR_URL", search),
+            ("PROWLARR_API_KEY", "fixture"),
+        ]))
+        .unwrap();
+        for same_label in [false, true] {
+            let mut allow = Allowlist::default();
+            for (id, url) in [("tautulli", history), ("prowlarr", search)] {
+                allow
+                    .allow_integration(
+                        if same_label { id } else { "other" },
+                        &format!("{url}/api"),
+                        Default::default(),
+                    )
+                    .unwrap();
+            }
+            let recorded = Recorded::new();
+            let out = Outbound::with_transport(allow, recorded.clone());
+            let engines = EngineSet::from_config(&config, &out);
+            assert!(
+                engines
+                    .play_history
+                    .as_ref()
+                    .unwrap()
+                    .status()
+                    .await
+                    .is_err()
+            );
+            assert!(engines.indexers[0].inventory().await.is_err());
+            assert!(
+                recorded.calls_sent().is_empty(),
+                "A credential was sent to another registration"
+            );
+        }
+        let recorded = Recorded::new();
+        recorded.answer(
+            Method::Get,
+            "/history/api/v2",
+            200,
+            r#"{"response":{"result":"success","data":{"tautulli_version":"v3"}}}"#,
+        );
+        recorded.answer(Method::Get, "/search/api/v1/", 200, "[]");
+        let out = Outbound::with_transport(allowlist(&config).unwrap(), recorded.clone());
+        let engines = EngineSet::from_config(&config, &out);
+        assert_eq!(
+            engines
+                .play_history
+                .as_ref()
+                .unwrap()
+                .status()
+                .await
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("v3")
+        );
+        engines.indexers[0].inventory().await.unwrap();
+        let sent = recorded.calls_sent();
+        assert_eq!(sent.len(), 4);
+        assert!(
+            sent[0]
+                .url
+                .starts_with(&format!("{history}/api/v2?apikey=fixture&cmd="))
+        );
+        for req in &sent[1..] {
+            assert!(
+                req.url.starts_with(&format!("{search}/api/v1/")) && !req.url.contains("fixture")
+            );
+            assert!(
+                req.headers
+                    .iter()
+                    .any(|(name, value)| name.eq_ignore_ascii_case("X-Api-Key")
+                        && value == "fixture")
+            );
+        }
+    }
+
     fn config() -> Config {
         Config::from(&BTreeMap::from([
             (
@@ -876,14 +1074,33 @@ mod tests {
     }
 
     #[test]
-    fn a_seerr_integration_is_listed_only_with_a_key_and_takes_no_write() {
+    fn only_an_individual_request_grant_permits_a_mapped_seerr_movie() {
+        let allow = allowlist(&config()).unwrap();
+        let url = format!("{}/api/v1/request", config().seerr[0].url);
+        let body = crate::core::outbound::Body::Json(
+            serde_json::json!({"mediaId":42,"mediaType":"movie","userId":11,"is4k":false})
+                .to_string(),
+        );
+        let switch = allow.switch("seerr").unwrap();
+        assert!(allow.check_call(Method::Post, &url, &body).is_err());
+        switch.set(crate::core::outbound::Access::Act);
+        assert!(allow.check_call(Method::Post, &url, &body).is_err());
+        switch.set_actions(["request"]);
+        assert!(allow.check_call(Method::Post, &url, &body).is_ok());
+    }
+
+    #[test]
+    fn a_seerr_integration_requires_a_key_and_starts_read_only() {
         let allow = allowlist(&config()).unwrap();
         let rule = allow
             .hosts()
             .find(|(h, _)| h.as_str() == "http://10.0.0.62:5055")
             .map(|(_, r)| r.clone())
             .expect("the Seerr integration is listed");
-        assert!(rule.read_only && rule.reads.is_empty() && rule.acts.is_empty());
+        assert!(rule.read_only && rule.reads.is_empty());
+        assert_eq!(rule.acts.len(), 2);
+        assert!(rule.acts.iter().all(|call| call.action == "request"));
+        assert!(!rule.access.allows("request"));
         assert_eq!(rule.label, "seerr");
         for method in [Method::Post, Method::Put, Method::Delete] {
             assert!(
@@ -937,7 +1154,7 @@ mod tests {
             "no integration is a free host"
         );
         for (origin, rule) in allow.hosts() {
-            // A manager has its acts and the paths it never takes; nothing else has an act.
+            // Check the complete list of actions for each integration.
             // A movie's record takes the declared change alone; its bulk editor none.
             if rule.label.starts_with("radarr") {
                 assert_eq!(
@@ -952,12 +1169,18 @@ mod tests {
                         (Method::Post, "/api/v3/command"),
                         (Method::Post, "/api/v3/command"), // title-scoped rescan after placement
                         (Method::Delete, "/api/v3/queue/{id}"),
+                        (Method::Post, "/api/v3/rootfolder"),
                         (Method::Put, "/api/v3/movie/{id}"),
+                        (Method::Delete, "/api/v3/moviefile/{id}"),
+                        (Method::Post, "/api/v3/history/failed/{id}"),
                     ],
                     "{origin}"
                 );
                 assert!(rule.never.iter().any(|p| p == "/api/v3/movie/editor"));
-                assert!(rule.never.iter().any(|p| p == "/api/v3/moviefile/{id}"));
+                assert!(rule.never.iter().any(|p| p == "/api/v3/moviefile/bulk"));
+                assert!(!rule.access.allows("manage-folders"));
+                assert!(!rule.access.allows("delete-file"));
+                assert!(!rule.access.allows("mark-failed"));
                 assert_eq!(rule.access.get(), Access::Read, "{origin}");
             } else if rule.label == "qbittorrent" {
                 // qBittorrent adds a release and deletes its grab's mark, read-only until the
@@ -974,16 +1197,29 @@ mod tests {
                     "{origin}"
                 );
                 assert_eq!(rule.access.get(), Access::Read, "{origin}");
+            } else if rule.label == "seerr" {
+                assert_eq!(
+                    rule.acts
+                        .iter()
+                        .map(|c| (c.action, c.method, c.path.as_str()))
+                        .collect::<Vec<_>>(),
+                    vec![("request", Method::Post, "/api/v1/request"); 2],
+                    "{origin}"
+                );
+                assert_eq!(rule.access.get(), Access::Read, "{origin}");
+                assert!(!rule.access.allows("request"));
             } else {
                 assert!(rule.acts.is_empty(), "{origin} must take no act");
             }
-            // The location database's download is the one host held to a GET of its own: the
-            // month's file.
-            // The guide catalog's two hosts are held to GETs of their own too.
+            // Keep each internal download limited to its own paths.
             if rule.label == geoip::LABEL {
                 assert_eq!(rule.gets.len(), 1, "{origin}");
             } else if rule.label == "qbittorrent" {
                 assert_eq!(rule.gets.len(), 4, "{origin}");
+            } else if rule.label == "singularr:tmdb-images" {
+                assert_eq!(origin, "https://image.tmdb.org:443");
+                let paths: Vec<_> = rule.gets.iter().map(|get| get.path.as_str()).collect();
+                assert_eq!(paths, ["/t/p/w500/{any}", "/t/p/w1280/{any}"]);
             } else if rule.label == guides::LABEL {
                 assert!(!rule.gets.is_empty() && rule.reads.is_empty(), "{origin}");
             } else {
@@ -996,6 +1232,26 @@ mod tests {
                 );
             }
         }
+        for size in ["w500", "w1280"] {
+            let path = format!("https://image.tmdb.org/t/p/{size}/pier.jpg");
+            assert_eq!(
+                allow.check(Method::Get, &path).unwrap().1.label,
+                "singularr:tmdb-images"
+            );
+            assert!(
+                allow
+                    .check(Method::Get, &format!("{path}?key=extra"))
+                    .is_err()
+            );
+            for method in [Method::Post, Method::Put, Method::Delete] {
+                assert!(allow.check(method, &path).is_err());
+            }
+        }
+        assert!(
+            allow
+                .check(Method::Get, "https://image.tmdb.org/t/p/original/pier.jpg")
+                .is_err()
+        );
         // The guarantee, end to end on the real list: under read access no write reaches a
         // manager, and the download client takes none at all.
         for method in [Method::Post, Method::Put, Method::Delete] {
@@ -1873,7 +2129,7 @@ mod tests {
         for (address, rule) in allow.hosts() {
             rule.check()
                 .unwrap_or_else(|e| panic!("{address} ({}): {e}", rule.label));
-            // Each act names an action its type's manifest lists. Each action listed has an act.
+            // Each call names a listed action. Each permission applies to a call.
             if let Some(kind) = crate::core::config::IntegrationType::parse(&rule.label) {
                 let declared: Vec<&str> = kind.manifest().actions.iter().map(|a| a.id).collect();
                 for act in &rule.acts {
@@ -1885,6 +2141,20 @@ mod tests {
                     );
                 }
                 for id in &declared {
+                    // Import rules require a second permission on the single
+                    // movie edit. Never register two competing forms of it.
+                    if *id == arr::IMPORT_EDIT {
+                        assert_eq!(rule.label, "radarr");
+                        let edits: Vec<_> = rule
+                            .acts
+                            .iter()
+                            .filter(|a| a.method == Method::Put)
+                            .collect();
+                        assert_eq!(edits.len(), 1);
+                        assert_eq!(edits[0].action, arr::EDIT);
+                        assert_eq!(edits[0].path, "/api/v3/movie/{id}");
+                        continue;
+                    }
                     assert!(
                         rule.acts.iter().any(|a| a.action == *id),
                         "{address}: no act of {} is the action `{id}`",

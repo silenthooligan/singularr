@@ -41,6 +41,8 @@ pub enum AcquireError {
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
+    MissingProfile(String),
+    #[error("{0}")]
     BadRequest(String),
     /// The manager's access is `read`: nothing was sent.
     #[error("{0}")]
@@ -77,18 +79,22 @@ pub struct Target {
     pub engine_title_id: i64,
     pub library: String,
     pub lane: Option<String>,
+    pub manager_profile: Option<String>,
     pub tags: Vec<String>,
     pub original_language: Option<String>,
 }
 
+pub(crate) fn releases_key(title: i64, manager: &str, remote: i64, copy: i64) -> String {
+    format!("{title}:{manager}:{remote}:{copy}")
+}
+
 impl Target {
     fn releases_key(&self) -> String {
-        format!(
-            "{}:{}:{}:{}",
+        releases_key(
             self.title_id,
-            self.manager,
+            &self.manager,
             self.engine_title_id,
-            self.selected_copy.as_ref().map_or(0, |c| c.id)
+            self.selected_copy.as_ref().map_or(0, |c| c.id),
         )
     }
 
@@ -329,6 +335,7 @@ impl<'a> Asker<'a> {
             engine_title_id: facts.engine_title_id,
             library: facts.library,
             lane: facts.lane,
+            manager_profile: facts.profile,
             tags: facts.tags,
             original_language: row.original_language,
         })
@@ -430,6 +437,20 @@ impl<'a> Asker<'a> {
         if !t.is_movie() && season.is_none() {
             return Err(BadRequest("`season` is needed for a show.".to_string()));
         }
+        let policy = &self.policy.policy;
+        let lane_id = t
+            .lane
+            .clone()
+            .or_else(|| first_lane_of_arr(policy, &t.manager));
+        let lane = lane_id
+            .as_deref()
+            .and_then(|l| policy.lane(l))
+            .ok_or_else(|| {
+                AcquireError::MissingProfile(format!(
+                    "No active local profile for {name} ({}). Match its profile in Rules, sync titles and try again.",
+                    t.manager
+                ))
+            })?;
         let _hold = self
             .engines
             .searches
@@ -462,17 +483,6 @@ impl<'a> Asker<'a> {
         };
         let took = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let held = self.held(t, season, episode).await?;
-        let policy = &self.policy.policy;
-        let lane_id = t
-            .lane
-            .clone()
-            .or_else(|| first_lane_of_arr(policy, &t.manager));
-        let lane = lane_id
-            .as_deref()
-            .and_then(|l| policy.lane(l))
-            .ok_or_else(|| {
-                NotFound(format!("No quality profile in force for {}.", t.card.title))
-            })?;
         let editions = crate::policy::load_editions(&self.config.editions_path)
             .map_err(|e| BadRequest(e.to_string()))?
             .0;
@@ -487,7 +497,9 @@ impl<'a> Asker<'a> {
             episode,
         };
         let releases = judge.all(&found);
-        self.engines.searches.keep(&t.releases_key(), found);
+        self.engines
+            .searches
+            .keep_scope(&t.releases_key(), (season, episode), found);
         Ok(ReleaseList {
             title: t.card.clone(),
             manager: self.manager_view(&t.manager),
@@ -497,6 +509,13 @@ impl<'a> Asker<'a> {
             profile: Some(ProfileRef {
                 id: lane.id.clone(),
                 label: lane.label.clone(),
+                manager_profile: t.manager_profile.clone(),
+                fallback: t.lane.is_none(),
+                mapping_current: t
+                    .manager_profile
+                    .as_deref()
+                    .and_then(|name| policy.lane_for_arr(&t.manager, name))
+                    .is_some_and(|mapped| mapped.id == lane.id),
                 min_score: lane.min_score,
                 cutoff: (lane.cutoff_score != i32::MAX).then_some(lane.cutoff_score),
             }),
@@ -880,8 +899,19 @@ impl<'a> Asker<'a> {
 
     /// A removal of a download from its manager's queue and the download client, ready for the
     /// outbox. With `blocklist` its release is not grabbed again.
-    pub async fn remove(&self, hash: &str, blocklist: bool) -> Result<Ask, AcquireError> {
+    pub async fn remove(
+        &self,
+        hash: &str,
+        blocklist: bool,
+        expected: Option<&str>,
+    ) -> Result<Ask, AcquireError> {
         let (d, owner) = self.owned(hash, acts::REMOVE).await?;
+        let instance = d.instance();
+        if expected.is_some_and(|copy| copy != instance) {
+            return Err(NotOffered(
+                "This download changed. Check the queue again.".into(),
+            ));
+        }
         let engine = self.manager(&owner)?;
         let name = self.name(&owner);
         let entries = engine
@@ -892,19 +922,24 @@ impl<'a> Asker<'a> {
             .first()
             .ok_or_else(|| NotFound(format!("Not in the queue of {name}.")))?;
         let (card, title) = self.title_of(d.title_id).await?;
+        let mut act = acts::remove(
+            &owner,
+            &name,
+            title,
+            acts::DownloadRef {
+                hash: &d.hash,
+                name: &d.name,
+            },
+            entry.queue_id,
+            blocklist,
+            self.actor,
+        );
+        // Record the copy even on legacy calls. Only callers supplying a precondition
+        // include it in the idempotency ask. Neither field goes to the manager.
+        act.request["instance"] = instance.into();
+        act.ask = Some(acts::remove_ask(&d.hash, blocklist, expected));
         Ok(Ask {
-            act: acts::remove(
-                &owner,
-                &name,
-                title,
-                acts::DownloadRef {
-                    hash: &d.hash,
-                    name: &d.name,
-                },
-                entry.queue_id,
-                blocklist,
-                self.actor,
-            ),
+            act,
             answer: ActAnswer {
                 act: acts::REMOVE.to_string(),
                 manager: owner,

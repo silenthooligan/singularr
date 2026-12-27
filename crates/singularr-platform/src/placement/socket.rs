@@ -269,29 +269,31 @@ pub fn release(socket: &Path, placement: &Placement) -> io::Result<u64> {
 }
 
 /// The connections being read at once. One more is closed unread until one of them is read: a
-/// connection whose request is read, a Place waiting for a writer among them, holds no slot.
+/// connection whose request is read, including a queued Place, holds no slot.
 const CONNECTIONS: usize = 64;
 
 /// The pause after an accept that failed: at the open-file limit the next one fails too until a
 /// connection ends, and the loop does not spin meanwhile.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
+/// Preserve the tested burst of 84 writes, four in hand and 80 queued.
+/// The previous 16-slot queue left another 64 threads blocked in that test
+/// and had no bound on how many more could wait.
+const WRITERS: usize = 4;
+const QUEUED_WRITES: usize = 80;
+
 /// The writes go to the queue of the four threads that place and release, in turn. Everything
 /// else is answered at once, on the connection's own thread: a copy under way never holds up a
 /// ping, an import check or a status read.
 type Writes = std::sync::mpsc::SyncSender<(UnixStream, Request)>;
 
-/// The intents of the Places taken for writing and not answered yet, each with how many of its
-/// requests are in hand. A status read of one answers Pending before its journal is read: a Place
+/// Count each admitted Place until its reply is worked out. A status read of
+/// one answers Pending before its journal is read: a Place
 /// still queued behind other copies has no journal yet, and is not absent.
 #[derive(Default)]
 struct Taken(Mutex<HashMap<Uuid, usize>>);
 
 impl Taken {
-    fn add(&self, id: Uuid) {
-        *self.0.lock().expect("taken intents").entry(id).or_default() += 1;
-    }
-
     fn remove(&self, id: Uuid) {
         let mut taken = self.0.lock().expect("taken intents");
         if let Some(count) = taken.get_mut(&id) {
@@ -313,8 +315,8 @@ fn read_request(socket: &UnixStream, accepted: Instant) -> io::Result<Request> {
     read_by::<Request>(socket, accepted + REQUEST)
 }
 
-/// A request read: a write goes to the writers' queue, its intent counted as taken until it is
-/// answered; anything else is answered here.
+/// A write enters the queue only if there is room. Count a Place as taken
+/// until its reply is worked out. Answer other requests here.
 fn take(
     socket: UnixStream,
     request: Request,
@@ -327,15 +329,20 @@ fn take(
         Request::Release { .. } => None,
         _ => return answer(socket, request, roots, taken),
     };
-    if let Some(id) = placing {
-        taken.add(id);
-    }
-    writes.send((socket, request)).map_err(|_| {
-        if let Some(id) = placing {
-            taken.remove(id);
+    // Keep admission and the pending count together. A fast writer cannot
+    // remove an intent before we count it. A full queue drops the connection
+    // without changing even a duplicate's count. The caller checks status.
+    let mut pending = taken.0.lock().expect("taken intents");
+    writes.try_send((socket, request)).map_err(|e| match e {
+        std::sync::mpsc::TrySendError::Full(_) => Error::other("the placement queue is full"),
+        std::sync::mpsc::TrySendError::Disconnected(_) => {
+            Error::other("the placement queue is closed")
         }
-        Error::other("the placement queue is closed")
-    })
+    })?;
+    if let Some(id) = placing {
+        *pending.entry(id).or_default() += 1;
+    }
+    Ok(())
 }
 
 fn answer(
@@ -381,7 +388,7 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
                 message: e.to_string(),
             },
         },
-        // A Place of the intent taken and not answered yet: in hand, whatever its journal says.
+        // A Place is in hand until its reply is worked out, whatever its journal says.
         Request::Status { placement } if taken.has(placement.id) => Reply::Pending,
         // Only a definite answer is one to review: another request's intent, its files released,
         // a placement that stopped, a file no longer as recorded, a destination under none of the
@@ -467,12 +474,12 @@ pub fn serve(path: &Path, roots: WriterRoots) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
     // Each connection is read on a thread of its own: one that sends nothing holds no other's
     // turn. Health, checks and receipt reads are answered there while a library file is copied.
-    let (writes, queue) = std::sync::mpsc::sync_channel::<(UnixStream, Request)>(16);
+    let (writes, queue) = std::sync::mpsc::sync_channel::<(UnixStream, Request)>(QUEUED_WRITES);
     let queue = Mutex::new(queue);
     let open = AtomicUsize::new(0);
     let taken = Taken::default();
     std::thread::scope(|scope| {
-        for _ in 0..4 {
+        for _ in 0..WRITERS {
             scope.spawn(|| {
                 loop {
                     let next = queue.lock().expect("placement queue").recv();
@@ -519,7 +526,7 @@ pub fn serve(path: &Path, roots: WriterRoots) -> io::Result<()> {
             let (writes, roots, open, taken) = (writes.clone(), &roots, &open, &taken);
             let reader = std::thread::Builder::new().spawn_scoped(scope, move || {
                 let read = read_request(&conn, at);
-                // Read: its slot is free, whatever its request waits for.
+                // Reading is done. A full write queue cannot block this thread.
                 open.fetch_sub(1, Ordering::AcqRel);
                 let done = read.and_then(|request| take(conn, request, roots, &writes, taken));
                 if let Err(e) = done {
@@ -539,7 +546,7 @@ pub fn serve(path: &Path, roots: WriterRoots) -> io::Result<()> {
 
 /// The sockets whose writers a test holds before they answer: a copy in hand that does not end.
 #[cfg(test)]
-static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static HELD: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
 #[cfg(test)]
 static RELEASED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -547,9 +554,9 @@ static RELEASED: std::sync::Condvar = std::sync::Condvar::new();
 #[cfg(test)]
 pub(super) fn hold_writers(socket: &Path, held: bool) {
     let mut sockets = HELD.lock().expect("held writers");
-    sockets.retain(|s| s != socket);
+    sockets.retain(|(s, _)| s != socket);
     if held {
-        sockets.push(socket.to_path_buf());
+        sockets.push((socket.to_path_buf(), 0));
     }
     RELEASED.notify_all();
 }
@@ -581,9 +588,21 @@ fn fail_accept(socket: &Path, conn: io::Result<UnixStream>) -> io::Result<UnixSt
 }
 
 #[cfg(test)]
+pub(super) fn writers_held(socket: &Path) -> usize {
+    HELD.lock()
+        .expect("held writers")
+        .iter()
+        .find(|(s, _)| s == socket)
+        .map_or(0, |(_, active)| *active)
+}
+
+#[cfg(test)]
 fn wait_while_held(socket: &Path) {
     let mut sockets = HELD.lock().expect("held writers");
-    while sockets.iter().any(|s| s == socket) {
+    if let Some((_, active)) = sockets.iter_mut().find(|(s, _)| s == socket) {
+        *active += 1;
+    }
+    while sockets.iter().any(|(s, _)| s == socket) {
         sockets = RELEASED.wait(sockets).expect("held writers");
     }
 }

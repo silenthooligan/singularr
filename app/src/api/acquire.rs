@@ -82,6 +82,8 @@ pub struct SearchRequest {
 pub struct RemoveQuery {
     /// Keep the release from being grabbed again. Default false.
     pub blocklist: Option<bool>,
+    /// If supplied, only remove the copy identified by the queue row.
+    pub instance: Option<String>,
 }
 
 /// One title of a search from the wanted list: a movie, or one episode of a show.
@@ -105,6 +107,12 @@ pub struct SearchManyRequest {
 pub(super) fn refused(e: AcquireError) -> Response {
     match e {
         AcquireError::NotFound(m) => AppError::not_found(m).into_response(),
+        AcquireError::MissingProfile(m) => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "singularr.profile_missing",
+            "Local profile needed",
+            m,
+        ),
         AcquireError::BadRequest(m) => AppError::bad_request(m).into_response(),
         AcquireError::NotAllowed(m) => not_allowed(m),
         AcquireError::Forbidden(m) => AppError::Forbidden(m).into_response(),
@@ -216,6 +224,18 @@ async fn settle(
                     "Download is in use",
                     "An episode request is importing a file from this download.",
                 )));
+            }
+            // A manager and hash share one open key. Only join a removal of the same
+            // copy with the same blocklist choice. Never claim the other receipt.
+            Ok(enqueued)
+                if ask.act.action == manager_acts::REMOVE
+                    && ["instance", "blocklist"].iter().any(|field| {
+                        enqueued.act().request.get(*field) != ask.act.request.get(*field)
+                    }) =>
+            {
+                return Err(Box::new(refused(AcquireError::Busy(
+                    "A different removal is on record. Check the queue again.".into(),
+                ))));
             }
             Ok(enqueued) => ids.push(enqueued.act().id),
             Err(EnqueueError::Mismatch(found)) => return Err(Box::new(mismatch(&found))),
@@ -511,6 +531,7 @@ async fn answer_one(state: &AppState, headers: &HeaderMap, actor: &str, ask: Ask
     responses((status = 200, body = ReleaseList), (status = 400, body = ProblemDoc),
         (status = 403, description = "A key without the `acquire` grant", body = ProblemDoc), (status = 404, body = ProblemDoc),
         (status = 409, description = "`singularr.busy`: a search of the title runs now", body = ProblemDoc),
+        (status = 422, description = "No local quality profile applies to this manager", body = ProblemDoc),
         (status = 502, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn title_releases(
     State(state): State<AppState>,
@@ -725,6 +746,7 @@ async fn queue_import(
     responses((status = 200, body = ActAnswer),
         (status = 202, description = "The manager has not answered within 30 s: the act goes on", body = ActView),
         (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc),
+        (status = 409, description = "The download changed or another removal conflicts with this one", body = ProblemDoc),
         (status = 422, body = ProblemDoc), (status = 502, body = ProblemDoc),
         (status = 504, description = "`singularr.unconfirmed`: no clear answer", body = ProblemDoc),
         (status = 401, body = ProblemDoc)))]
@@ -747,14 +769,17 @@ async fn queue_remove(
         &actor,
         None,
         manager_acts::REMOVE,
-        &manager_acts::remove_ask(hash_of(&id), blocklist),
+        &manager_acts::remove_ask(hash_of(&id), blocklist, q.instance.as_deref()),
     )
     .await
     {
         return r;
     }
     let ask = asker(&state, &policy, &caller, &actor);
-    match ask.remove(hash_of(&id), blocklist).await {
+    match ask
+        .remove(hash_of(&id), blocklist, q.instance.as_deref())
+        .await
+    {
         Ok(one) => answer_one(&state, &headers, &actor, one).await,
         Err(e) => refused(e),
     }
@@ -902,6 +927,10 @@ pub fn router() -> Router<AppState> {
             get(super::direct_indexers::test),
         )
         .route(
+            "/acquire/decisions/{id}/replay",
+            post(super::native_search::replay_decision),
+        )
+        .route(
             "/titles/{id}/native-releases",
             get(super::native_search::releases),
         )
@@ -931,7 +960,7 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(super::direct_indexers::browse,super::direct_indexers::collectors,super::direct_indexers::configure_collector,super::direct_indexers::changes,super::provider_accounts::list,super::provider_accounts::save,super::provider_accounts::test,super::direct_indexers::list,super::direct_indexers::create,super::direct_indexers::update,super::direct_indexers::remove,super::direct_indexers::test,super::direct_indexers::test_edit,super::native_search::releases,super::native_grab::native_grab,super::native_auto::native_search,super::native_auto::native_search_run,title_releases, title_grab, title_search, movie_import_options, queue_import, queue_remove, search_many),
+    paths(super::direct_indexers::browse,super::direct_indexers::collectors,super::direct_indexers::configure_collector,super::direct_indexers::changes,super::provider_accounts::list,super::provider_accounts::save,super::provider_accounts::test,super::direct_indexers::list,super::direct_indexers::create,super::direct_indexers::update,super::direct_indexers::remove,super::direct_indexers::test,super::direct_indexers::test_edit,super::native_search::replay_decision,super::native_search::releases,super::native_grab::native_grab,super::native_auto::native_search,super::native_auto::native_search_run,title_releases, title_grab, title_search, movie_import_options, queue_import, queue_remove, search_many),
     tags((name = "acquire", description = "Search, grab and import through the managers: the releases of a search with Singularr's verdict beside the manager's, and the acts, each by permission"))
 )]
 struct AcquireDoc;

@@ -14,6 +14,32 @@ pub fn with_job<T>(
         .ok_or_else(|| Error::new(ErrorKind::NotFound, "missing queue directory"))
 }
 
+/// Open one regular output in a directory supplied by `with_job`. A link to the
+/// staged input or to a different run cannot be a trial's independent output.
+pub fn trial_output(dir: &Path, name: &std::ffi::OsStr) -> Result<std::fs::File> {
+    if Path::new(name).file_name() != Some(name) {
+        return Err(Error::other("Invalid trial output name"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        use std::os::unix::fs::MetadataExt;
+
+        let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::RDONLY;
+        let file = std::fs::File::from(open(dir.join(name), flags, Mode::empty())?);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(Error::other("Expected an independent trial output"));
+        }
+        Ok(file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        Err(Error::other("Native trials require Linux staging"))
+    }
+}
+
 /// Returns the evidence that prevented removal. A missing job is already clean.
 pub fn remove_unless<T>(
     root: &Path,

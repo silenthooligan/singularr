@@ -203,3 +203,81 @@ pub async fn archive(
     sqlx::query_as("UPDATE defined_libraries SET archived=true,revision=revision+1 WHERE id=$1 AND revision=$2 AND NOT archived RETURNING id,revision,archived,definition")
         .bind(id).bind(revision).fetch_optional(conn).await
 }
+
+/// Consistent inputs to the library readiness projection. Unlike the editor,
+/// it also needs archived definitions, missing links and duplicate observations.
+pub(crate) struct Inventory {
+    pub definitions: Vec<DefinedLibrary>,
+    pub sections: Vec<ObservedSection>,
+    pub observations: Vec<Observation>,
+    pub held: bool,
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct ObservedSection {
+    #[sqlx(flatten)]
+    pub section: super::configuration::Section,
+    pub linkable: bool,
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+    pub latest: bool,
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct Observation {
+    pub integration: String,
+    pub ok: bool,
+    pub last_run_at: chrono::DateTime<chrono::Utc>,
+    pub last_ok_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Four reads irrespective of the number of libraries. Keep the tuple used by
+/// defined_plex_sections intact. A missing machine identity cannot prove a link.
+pub(crate) async fn inventory(pool: &PgPool) -> Result<Inventory, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let data = inventory_in(&mut tx).await?;
+    tx.commit().await?;
+    Ok(data)
+}
+
+/// Use the caller's snapshot for a comparison that also reads title and queue evidence.
+pub(crate) async fn inventory_in(conn: &mut PgConnection) -> Result<Inventory, sqlx::Error> {
+    let definitions = sqlx::query_as(
+        "SELECT id, revision, archived, definition FROM defined_libraries ORDER BY id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    // The server writes all listed sections with the same transaction timestamp.
+    // An older section can remain while copies still refer to it. Include incomplete
+    // observations but only accept a definition match from the typed Plex view.
+    let sections = sqlx::query_as(
+        "WITH seen AS (
+            SELECT l.*,max(l.updated_at) OVER (PARTITION BY l.integration) AS last_listing
+            FROM libraries l WHERE l.section_key IS NOT NULL
+        )
+        SELECT l.id AS library,l.name AS observed_name,coalesce(l.integration,'') AS source,
+               coalesce(l.machine_id,'') AS machine,l.section_key AS section,l.kind,
+               l.managed_by AS discovered_manager,p.library IS NOT NULL AS linkable,
+               l.updated_at AS observed_at,l.updated_at=l.last_listing AS latest,
+               c.id::text AS configuration_id,coalesce(c.revision,0) AS revision,c.display_name,
+               coalesce(c.mode,'discovery') AS mode,c.manager,c.profile,coalesce(c.visible,true) AS visible
+        FROM seen l LEFT JOIN linkable_plex_sections p ON p.library=l.id
+        LEFT JOIN owner_library_configurations c ON (c.source,c.machine,c.section,c.kind)
+          =(l.integration,l.machine_id,l.section_key,l.kind)
+        WHERE l.kind IN ('movie','show','music','homevideo') ORDER BY l.id"
+    ).fetch_all(&mut *conn).await?;
+    let observations = sqlx::query_as(
+        "SELECT integration, ok, last_run_at, last_ok_at FROM integration_health WHERE pass = 'server'",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let held = crate::core::hold::held(&mut *conn).await?.is_some();
+    Ok(Inventory {
+        definitions,
+        sections,
+        observations,
+        held,
+    })
+}

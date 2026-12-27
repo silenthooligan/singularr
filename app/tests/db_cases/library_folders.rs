@@ -956,6 +956,12 @@ async fn an_edit_of_a_folder_library_is_checked_and_keeps_its_albums() {
     assert_eq!(status, StatusCode::CREATED, "{concerts}");
     let concerts = concerts["id"].as_str().unwrap().to_string();
     let jobs = start_jobs(&st).await;
+    // Finish indexing the three recordings before marking the journal
+    // for the library edit and album removals. A queued video scan can
+    // otherwise add its first tape events between either mark and read.
+    let (status, report) = post(&app, "/api/v1/home-movies/scan").await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(ids(&t.pool, "SELECT id FROM home_movies").await.len(), 3);
     let (status, report) = post(&app, "/api/v1/music/scan").await;
     assert_eq!(status, StatusCode::OK, "{report}");
     let albums = ids(&t.pool, "SELECT id FROM music_albums ORDER BY id").await;
@@ -1946,5 +1952,280 @@ async fn a_section_page_finds_each_file_s_notes_by_its_path() {
         of("video-3")["tape"].is_null(),
         "other videos' notes are not a section's"
     );
+    t.drop_db().await;
+}
+
+/// Read only a current recording. Nothing from the media file is stored in its notes.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn indexed_video_details_require_the_current_file_and_library() {
+    use super::native_import::{template, video};
+    if template().is_none() {
+        return;
+    }
+    let Some(t) = TestDb::new("video_read").await else {
+        return;
+    };
+    let root = Folder::new("read-video");
+    let path = root.0.join("Family/Holiday (1986).mkv");
+    video(&root.0.join("Family/Holiday.S01E01.mkv"));
+    video(&path);
+    root.file("Family/Broken.mkv", 16);
+    let family = folder_library(
+        &t.pool,
+        "homevideo",
+        "Family",
+        &[&format!("{}/Family", root.root())],
+    )
+    .await;
+    let st = state_with(
+        &t.pool,
+        Journal::new(),
+        &[("SINGULARR_HOME_MOVIES_ROOT", &root.root())],
+    );
+    let jobs = start_jobs(&st).await;
+    let (key, _) = granted(&st, "Read", vec![Grant::only(Area::Library, &[])]).await;
+    let app = routes::router(st);
+    let (status, report) = post(&app, "/api/v1/home-movies/scan").await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    jobs.stop().await;
+    let id = |name: &'static str| {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM home_movies WHERE path=$1")
+            .bind(name)
+            .fetch_one(&t.pool)
+    };
+    let tape = id("Holiday (1986).mkv").await.unwrap();
+    let uri = format!("/api/v1/home-movies/{tape}/facts");
+    let (status, _, facts) = call(&app, "GET", &uri, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{facts}");
+    assert_eq!(facts["width"], 320);
+    assert_eq!(facts["height"], 240);
+    assert_eq!(facts["codec"], "ffv1");
+    assert_eq!(facts["audioTracks"], 1);
+    assert_eq!(facts["subtitleTracks"], 0);
+    assert_eq!(facts["durationSeconds"], 1.0);
+    assert!(!facts.to_string().contains(&root.root()));
+    assert_eq!(facts["flows"], json!([]));
+    let absent = root.0.join("absent-flows");
+    let unreadable = routes::router(state_with(
+        &t.pool,
+        Journal::new(),
+        &[
+            ("SINGULARR_HOME_MOVIES_ROOT", &root.root()),
+            ("SINGULARR_FLOWS", absent.to_str().unwrap()),
+        ],
+    ));
+    let (status, _, no_flows) = call(&unreadable, "GET", &uri, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{no_flows}");
+    assert_eq!(no_flows["audioTracks"], 1);
+    assert_eq!(no_flows.get("flows"), Some(&serde_json::Value::Null));
+    for (key, selector) in [
+        (
+            "matching",
+            format!(
+                "applies = {{ libraries = [\"{family}\"], height = {{ max = 240 }}, container = [\"mkv\"] }}"
+            ),
+        ),
+        (
+            "different",
+            "applies = { libraries = [\"another\"] }".into(),
+        ),
+        ("manager", "managers = [\"movies\"]".into()),
+        ("folder", "managers = []".into()),
+        (
+            "cinema",
+            r#"applies = { file = { kind = ["Movie", "Episode"] } }"#.into(),
+        ),
+        (
+            "measured",
+            r#"applies = { file = { resolution = ["480p"], audio_codec = ["Flac"] } }"#.into(),
+        ),
+        ("large", "applies = { height = { min = 720 } }".into()),
+    ] {
+        let text = format!(
+            r#"
+[flow]
+key = "{key}"
+name = "Check {key}"
+{selector}
+
+[[step]]
+kind = "verify"
+health = "quick"
+
+[output]
+to = "check_only"
+"#
+        );
+        let flow = singularr_core::flow::Flow::from_toml(&text).unwrap();
+        singularr::processing::flows::save(&t.pool, &Journal::new(), &flow, "saved", "owner")
+            .await
+            .unwrap();
+    }
+    for (key, output) in [
+        ("shrink", json!({"to":"in_place"})),
+        (
+            "deliver",
+            json!({"to":"folder","folder":"/media/export","remove_source":true}),
+        ),
+        ("handoff", json!({"to":"manager"})),
+    ] {
+        let mut steps = vec![json!({"kind":"video","codec":"hevc","quality":{"cq":23}})];
+        if key == "shrink" {
+            steps.insert(
+                0,
+                json!({"kind":"check","when":{"file":{"max_size_gb":1.0}},
+                "then":"skip","reason":"At most 1 GiB"}),
+            );
+        }
+        let flow = singularr_core::flow::Flow::from_json(json!({
+            "key":key, "name":key, "steps":steps, "output":output
+        }))
+        .unwrap();
+        singularr::processing::flows::save(&t.pool, &Journal::new(), &flow, "saved", "owner")
+            .await
+            .unwrap();
+    }
+    let (status, _, result) = call(&app, "GET", &uri, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let plans = result["flows"].as_array().unwrap();
+    let episode_uri = format!(
+        "/api/v1/home-movies/{}/facts",
+        id("Holiday.S01E01.mkv").await.unwrap()
+    );
+    let (status, _, other) = call(&app, "GET", &episode_uri, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    for recording in [&result, &other] {
+        let matched = recording["flows"].as_array().unwrap();
+        assert!(
+            matched
+                .iter()
+                .any(|p| p["key"] == "measured" && p["outcome"] == "match")
+                && !matched.iter().any(|p| p["key"] == "cinema"),
+            "{recording}"
+        );
+    }
+    assert_eq!(plans.len(), 6, "{result}");
+    for (key, outcome, target, recycles) in [
+        ("shrink", "skip", "in_place", true),
+        ("deliver", "match", "folder", true),
+        ("handoff", "manager_required", "manager", false),
+    ] {
+        let plan = plans.iter().find(|p| p["key"] == key).unwrap();
+        assert_eq!(plan["outcome"], outcome, "{plan}");
+        assert_eq!(plan["output"], target);
+        assert_eq!(plan["recycles"], recycles);
+    }
+    assert!(!result.to_string().contains("/media/export"));
+    assert!(plans.iter().all(|row| row.get("placement").is_none()));
+    let check = format!("{uri}?checkFlow=deliver");
+    let (status, _, checked) = call(&app, "GET", &check, OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert!(!checked.to_string().contains("/media/export"));
+    assert!(!checked.to_string().contains(&root.root()));
+    for row in checked["flows"].as_array().unwrap() {
+        if row["key"] == "deliver" {
+            assert_eq!(row["placement"], "flow_needs_update", "{row}");
+        } else {
+            assert!(row.get("placement").is_none(), "{row}");
+        }
+    }
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &check,
+            &[("authorization", key.as_str())],
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM processing_runs")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    for name in ["Check matching", "Check folder"] {
+        let plan = plans.iter().find(|p| p["name"] == name).unwrap();
+        assert_eq!(plan["output"], "check_only");
+        assert_eq!(plan["outcome"], "match");
+    }
+    assert!(!result.to_string().contains(&root.root()));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        std::fs::read(template().unwrap()).unwrap()
+    );
+    let as_key = [("authorization", key.as_str())];
+    let (status, _, denied) = call(&app, "GET", &uri, &as_key, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        denied["detail"],
+        "Only the owner may read recording media details."
+    );
+    assert_eq!(
+        call(&app, "GET", "/api/v1/home-movies/-1/facts", OWNER, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let invalid = format!(
+        "/api/v1/home-movies/{}/facts",
+        id("Broken.mkv").await.unwrap()
+    );
+    assert_eq!(
+        call(&app, "GET", &invalid, OWNER, None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let read = || call(&app, "GET", &uri, OWNER, None);
+    std::fs::rename(&path, path.with_extension("saved")).unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    std::os::unix::fs::symlink(path.with_extension("saved"), &path).unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(path.with_extension("saved"), &path).unwrap();
+    sqlx::query("UPDATE home_movies SET size_bytes=size_bytes+1 WHERE id=$1")
+        .bind(tape)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE home_movies SET size_bytes=size_bytes-1 WHERE id=$1")
+        .bind(tape)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let move_folder = |folder: &'static str| {
+        sqlx::query(
+            "UPDATE defined_libraries SET definition=jsonb_set(definition, '{destinations,0,root}', to_jsonb($1::text)), revision=revision+1 WHERE id=$2",
+        )
+        .bind(format!("{}/{folder}", root.root()))
+        .bind(&family)
+        .execute(&t.pool)
+    };
+    move_folder("Moved").await.unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    move_folder("Family").await.unwrap();
+    assert_eq!(read().await.0, StatusCode::OK);
+    sqlx::query("UPDATE home_movies SET modified_at=modified_at - interval '1 second' WHERE id=$1")
+        .bind(tape)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
+    sqlx::query("UPDATE home_movies SET modified_at=modified_at + interval '1 second' WHERE id=$1")
+        .bind(tape)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE defined_libraries SET archived=true, revision=revision+1 WHERE id=$1")
+        .bind(&family)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await.0, StatusCode::NOT_FOUND);
     t.drop_db().await;
 }

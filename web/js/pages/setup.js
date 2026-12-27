@@ -12,7 +12,7 @@
 
   /* Each step's place in the steps and its heading. */
   const STEPS = {
-    path: ['Management', 'Choose the management path'],
+    path: ['Management', 'Who manages your libraries?'],
     server: ['Media server', 'Connect the media server'],
     downloads: ['Download client', 'Add a download client'],
     indexers: ['Indexers', 'Add indexers'],
@@ -71,13 +71,14 @@
       const profileName = id => (rules?.profiles || []).find(p => p.id === id)?.label || id;
       let busy = false;
       let plexEditor = null;
+      let landing = null;
       const dirtyFields = () => (ctl?.dirty() || 0) + Number(!!plexEditor?.dirty());
       const dirty = () => dirtyFields() + Number(current === 'path' && picked !== currentPath());
       let ctl = null;
 
       const pathField = fields.find(f => f.key === 'general.managementPath');
-      const pathNames = { native: 'Singularr Native', connected: 'Connected stack' };
-      /* The managers configured: the integrations of a type whose configuration selects the Connected stack, as the
+      const pathNames = { native: 'Manage with Singularr', connected: 'Keep Radarr or Sonarr' };
+      /* The managers configured: the integrations of a type whose configuration selects the External managers, as the
          server says per type. */
       const installedManagers = () => MQ.stack.managersOf({ types: [...types.values()], integrations: integrations() });
       const currentPath = () => pathField?.value || (installedManagers().length ? 'connected' : 'native');
@@ -118,22 +119,34 @@
         const active = currentPath();
         const managers = installedManagers().map(i => i.name).join(', ');
         const locked = !pathField?.editable || (MQ.live && MQ.sampled.has('settings.json'));
-        const guidance = managers ? `Configured services: ${managers}. To use Native, remove their connection settings and recreate the workspace service.`
+        const incomplete = MQ.live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches
+          ? integrations().filter(i => ['radarr', 'sonarr'].includes(i.type) && i.configured === false) : [];
+        const guidance = managers ? `Installed managers · ${managers}. Choose who manages each library in Settings → Libraries.`
           : pathField?.source === 'environment' ? 'The deployment sets the path with SINGULARR_MANAGEMENT_PATH.'
           : 'This account can view the current setup path.';
         body.innerHTML = String(html`<fieldset class="su-paths-choice"><legend class="sr">Management path</legend>
-          ${[['native', 'Catalog, search, grabs, requests and playback history built in'],
-             ['connected', 'Radarr and Sonarr keep the catalog, search and import']].map(([value, copy]) => html`
+          ${[['native', 'Singularr chooses releases, sends downloads and places files when import is enabled. Connect an indexer, a download client and Plex.'],
+             ['connected', MQ.connectedSetup.enabled() ? 'Radarr manages movies and Sonarr manages shows. Review them from Singularr.' : 'Radarr and Sonarr keep the catalog, search and import']].map(([value, copy]) => html`
             <label class="su-path-card"><input type="radio" name="managementPath" value="${value}"${raw(picked === value ? ' checked' : '')}>
             <span><b>${pathNames[value]}</b><small>${copy}</small></span></label>`)}
           </fieldset>
+          ${MQ.connectedSetup.enabled() ? html`<p class="su-note">This sets the workspace default. Choose a different manager for each library in <a class="mq-link" href="/settings#tab=libraries">Settings → Libraries</a>.</p>` : ''}
+          ${MQ.pathImpact?.link() || ''}
           <div class="su-path-details" aria-live="polite"></div>
-          ${locked ? html`<p class="su-note">Current path · ${pathNames[active]}<span>${guidance}</span></p>` : ''}
+          ${locked ? html`<p class="su-note">Workspace default · ${pathNames[active]}<span>${guidance}</span></p>` : ''}
           ${!locked && !installedManagers().length ? html`<p class="su-need" data-path-need hidden><span>${MQ.stack.NEEDS_MANAGER}</span><span class="su-need-links">${[...types.values()].filter(t => t.selectsConnected).map(service)}</span></p>` : ''}
+          ${incomplete.length ? html`<div class="su-need"><span>Finish an existing connection before adding a new manager.</span>
+            <span class="su-need-links">${incomplete.map(i => html`<a class="mq-chip" data-incomplete-manager="${i.id}" href="${MQ.to('settings', null, {tab:'integrations',service:i.id,open:i.id})}">Manage ${i.name} · ${i.id}</a>`)}</span></div>` : ''}
+          <details class="su-helpers">
+            <summary>Music, subtitles, retention and cleanup</summary>
+            <p>On either path, you can browse the music in Plex. Use separate tools to download new albums, find subtitles, apply retention rules or clean up downloads automatically.</p>
+            <p>Choosing a path leaves write access unchanged. Check each service in Settings → Integrations.</p>
+          </details>
           <div role="alert" data-path-error></div>`);
+        MQ.pathImpact?.mount(body);
         /* The stack of the path picked: what each role needs on it, in the words Settings uses. Import is built in
            only where the server imports; until then it is Off on Native, as in Settings, since only a manager would
-           fill it and a manager selects the Connected stack. */
+           fill it and a manager selects the External managers. */
         function describe() {
           const roles = MQ.stack.build({ path: picked, integrations: [], types: [...types.values()], feeds: [], nativeImport: !!ints?.nativeImport });
           const word = r => (r.builtIn ? 'Built in' : r.leavesNative ? 'Off' : r.required ? 'Required' : 'Optional');
@@ -144,7 +157,7 @@
           if (kicker) kicker.textContent = `Step 1 of ${ids().length}`;
           const next = $('[data-continue-path]', root);
           next.disabled = savingPath || (locked && picked !== active);
-          /* A switch to the Connected stack needs a configured manager; a Connected stack saved before stays. */
+          /* A switch to the External managers needs a configured manager; a External managers saved before stays. */
           const refused = !!$('[data-path-need]', body) && picked === 'connected' && picked !== active;
           $('[data-path-need]', body)?.toggleAttribute('hidden', !refused);
           if (refused) { next.setAttribute('aria-disabled', 'true'); next.dataset.tip = MQ.stack.NEEDS_MANAGER; }
@@ -251,6 +264,11 @@
       }
       /* The Connected path's managers, then the services beside them by role. */
       function integrationsStep(body) {
+        const managers = installedManagers().filter(i => i.group === 'managers' && ['radarr', 'sonarr'].includes(i.type));
+        if (MQ.connectedSetup.enabled() && managers.length) {
+          MQ.connectedSetup.mount(body, managers);
+          return [];
+        }
         const list = integrations().filter(i => i.group !== 'server' && i.configured !== false);
         const order = ['managers', 'downloads', 'indexers', 'requests', 'playback', 'processing', 'metadata'];
         const choices = [...types.values()].filter(t => t.group !== 'server');
@@ -276,9 +294,10 @@
         return [];
       }
       async function librariesStep(body) {
-        let libraryRows = libs;
+        const setup = MQ.librarySetup;
+        let inventory = libsData;
         if (MQ.live) {
-          try { libraryRows = (await readPart('libraries', 'libraries')).libraries; }
+          try { inventory = await readPart('libraries', 'libraries'); }
           catch {
             body.innerHTML = String(html`<p role="alert">Could not read the libraries.</p><button type="button" class="mq-btn" data-review-retry>Retry libraries</button>`);
             return [];
@@ -286,16 +305,25 @@
         }
         const all = integrations();
         const name = id => all.find(i => i.id === id)?.name || id;
+        const libraryRows = inventory?.libraries || libs;
+        const edit = hash => MQ.to('settings', {from:'setup', step:'libraries'}, {tab:'libraries', ...hash});
         const g = groupOf('libraries', 'new');
-        body.innerHTML = String(html`<div data-libs></div>${g ? group(g, {}) : ''}${MQ.storageCheck.available() ? html`<div data-storage></div>` : ''}`);
+        body.innerHTML = String(html`${setup.desktop() && MQ.permits('settings') ? html`<div class="st-folder-actions"><a class="mq-btn" href="${edit({})}">Manage libraries</a>
+          ${MQ.folderRoutes() ? html`<a class="mq-btn" href="${edit({tab:'folders'})}">Library folders</a>` : ''}
+          ${inventory?.canCreate ? html`<a class="mq-btn mq-btn--primary" href="${edit({add:'library'})}">Add library</a>` : ''}</div>` : ''}<div data-libs></div>${g ? group(g, {}) : ''}${MQ.storageCheck.available() ? html`<div data-storage></div>` : ''}`);
         if (MQ.storageCheck.available()) MQ.storageCheck.mount($('[data-storage]', body));
         MQ.table($('[data-libs]', body), {
           id: 'su-libs', rows: libraryRows, toolbar: 'mini', title: 'Libraries', pageSize: 0, sticky: false,
           empty: { title: 'No libraries', text: '', icon: 'layers' },
           columns: [
             { key: 'name', label: 'Library', always: true, m: 'main', render: l => html`<span class="su-lib">${icon(l.kind, 'mq-icon--sm')}<span class="mq-cell-two"><b>${l.name}</b><small>${MQ.join([l.name === KIND[l.kind] ? '' : KIND[l.kind] || humanize(l.kind), held(l), fmt.size(l.size)], ' · ')}</small></span></span>` },
-            { key: 'manager', label: 'Manager', m: 'side', render: l => (l.manager ? name(l.manager) : l.management === 'native' ? 'Singularr Native' : html`<span class="muted">None</span>`) },
-            { key: 'folders', label: 'Folders', m: 'sub', sort: false, td: 'c-wrap', render: l => html`<span class="su-paths">${(l.locations || []).map((p, n) => html`<code>${p}</code>${l.manager && l.roots?.[n] && l.roots[n] !== p ? html`<span class="muted"> as ${l.roots[n]}</span>` : ''}`)}</span>` },
+            { key: 'manager', label: 'Manager', m: 'side', render: l => setup.media(l) ? setup.owner(l, name) : (l.manager ? name(l.manager) : l.management === 'native' ? 'Singularr' : html`<span class="muted">None</span>`) },
+            { key: 'folders', label: 'Folders', m: 'sub', sort: false, td: 'c-wrap', render: l => setup.media(l) ? html`<span class="su-paths">${l.plexKey ? `Plex section ${l.plexKey}` : 'No linked section'}
+              <small>${l.manager ? 'Folders in ' + setup.owner(l,name) : l.ownerDefined && l.roots?.length ? 'Destination · ' + l.roots.join(', ') : 'No destination assigned'}</small></span>` : html`<span class="su-paths">${(l.locations || []).map((p, n) => html`<code>${p}</code>${l.manager && l.roots?.[n] && l.roots[n] !== p ? html`<span class="muted"> as ${l.roots[n]}</span>` : ''}`)}</span>` },
+            ...(setup.desktop() && MQ.permits('settings') ? [{key:'setup', label:'Setup', sort:false, render:l => html`<div class="st-folder-actions">
+              <a class="mq-btn mq-btn--sm" href="${edit(setup.media(l) && MQ.folderRoutes() ? {tab:'folders', library:l.id} : {open:l.id})}">Folders</a>
+              ${setup.media(l) && MQ.folderRoutes() ? html`<a class="mq-btn mq-btn--sm" href="${edit({library:l.id})}">Check library</a>` : ''}
+              ${setup.canGuide(l, inventory) ? html`<a class="mq-btn mq-btn--sm" href="${edit({native:l.id})}">${setup.label(l)}</a>` : ''}</div>`}] : []),
             { key: 'profile', label: 'Quality profile', m: 'hide', cls: 'hide-md', render: l => (l.profile ? profileName(l.profile) : html`<span class="faint">None</span>`) },
           ],
         });
@@ -318,15 +346,15 @@
       let reviewVerified = false;
       async function reviewStep(body) {
         const finish = $('[data-finish]', root);
-        reviewVerified = false; finish.disabled = true;
+        reviewVerified = false; finish.disabled = true; landing = null;
         body.innerHTML = String(html`<p class="su-note" role="status">Checking current connections and libraries…</p>`);
-        let all = integrations(), libraryRows = libs, reviewFields = fields, effective = null, feeds = null;
+        let snapshot = ints, all = integrations(), libraryRows = libs, reviewFields = fields, effective = null, feeds = null;
         if (MQ.live) {
           try {
             const [catalog, library, settings, connection, direct] = await Promise.all([
               readPart('integrations', 'integrations'), readPart('libraries', 'libraries'), readPart('settings', 'sections'), MQ.plexConnection.read(), readFeeds(),
             ]);
-            effective = connection; all = catalog.integrations; libraryRows = library.libraries; feeds = direct;
+            effective = connection; snapshot = catalog; all = catalog.integrations; libraryRows = library.libraries; feeds = direct;
             reviewFields = settings.sections.flatMap(s => (s.groups || []).flatMap(g => g.fields || []));
           } catch {
             body.innerHTML = String(html`<div role="alert">Could not verify current connections, libraries and settings. Retry before finishing.</div><button type="button" class="mq-btn" data-review-retry>Retry review</button>`);
@@ -334,7 +362,7 @@
           }
         } else feeds = [];
         if (!body.isConnected) return [];
-        reviewVerified = true; finish.disabled = false;
+
         const plex = effective ? (effective.configured ? all.find(i => i.type === 'plex' && i.id === effective.integrationId) || { name: 'Plex' } : null)
           : MQ.mediaServer(all.filter(i => !MQ.live || i.configured === true));
         const libraries = libraryRows.map(l => l.name).filter(Boolean);
@@ -362,7 +390,7 @@
           const managers = connected.filter(i => groupOfRow(i) === 'managers');
           rows = [
             ['Managers', managers.length ? named(managers) : missing, '#step=integrations', 'Change'],
-            ['Integrations', MQ.plural(connected.length, 'configured integration'), '#step=integrations', 'Change'],
+            ['Integrations', MQ.plural(connected.length, 'configured integration'), settingsLink, 'Settings'],
           ];
         } else {
           const clients = connected.filter(i => groupOfRow(i) === 'downloads');
@@ -376,6 +404,18 @@
             ['Optional integrations', optional.length ? named(optional) : 'None', settingsLink, 'Settings'],
           ];
         }
+        const currentTypes = new Map((snapshot?.types || [...types.values()]).map(t => [t.type, t]));
+        const roles = MQ.stack.build({ path: selectedPath, feeds, types: [...currentTypes.values()],
+          integrations: all.map(i => ({ ...i, group: i.group || currentTypes.get(i.type)?.group })),
+          nativeImport: snapshot?.nativeImport, placementWorker: snapshot?.placementWorker });
+        const target = selectedPath === 'connected' ? await MQ.connectedSetup.landing(all, libraryRows) : null;
+        if (!body.isConnected) return [];
+        landing = target;
+        if (landing) rows.push(['Open after setup', landing.name, '#step=integrations', 'Change']);
+        reviewVerified = true; finish.disabled = false;
+        const { issues, gaps } = MQ.stack.inventory(roles);
+        if (issues.length || gaps.length) rows.push(['Needs attention',
+          MQ.stack.listWords([...issues.map(i => i.name || i.id), ...gaps.map(r => r.label)]), settingsLink, 'Review']);
         body.innerHTML = String(html`<div class="su-done" data-tone="${tone}">${icon(statusIcon, 'mq-icon--lg')}<div><b>${message}</b></div></div>
           <dl class="su-summary">${[
             ['Management path', pathNames[selectedPath], '#step=path', 'Change'],
@@ -514,7 +554,10 @@
           plexEditor?.discard(); ctl?.discardAll();
           if (to === 'complete') {
             try { sessionStorage.removeItem(probeKey); } catch { /* private mode */ }
-            picked = currentPath(); location.assign(MQ.to('index')); return;
+            picked = currentPath();
+            MQ.connectedSetup.clear();
+            location.assign(!skip && picked === 'connected' && landing ? MQ.connectedSetup.destination(landing) : MQ.to('index'));
+            return;
           }
           current = to; putHash(to); await paint(true); scrollTo({ top: 0 });
         } catch { say('Could not reach the server. The setup step is still open. Try again.'); }

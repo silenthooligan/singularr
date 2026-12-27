@@ -142,6 +142,10 @@ pub struct StatsQuery {
     pub decision: Option<String>,
     /// A title by its product id: `movie-603`, `show-1396`.
     pub title: Option<String>,
+    /// A season number, including season zero. Requires a show title and an episode.
+    pub season: Option<i32>,
+    /// An episode number within the selected season, starting at one.
+    pub episode: Option<i32>,
     /// A client address.
     pub address: Option<String>,
     /// The history: plays a page holds (50, at most 500).
@@ -239,7 +243,7 @@ pub struct PlayServer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaceView {
-    /// `Local network`, `Paris, ÃŽle-de-France, France`. Null when the database does not know
+    /// `Local network`, `Paris, Île-de-France, France`. Null when the database does not know
     /// the address, or there is no database.
     pub label: Option<String>,
     /// On a private, loopback or link-local network: no lookup is made.
@@ -1073,7 +1077,25 @@ async fn filter_of(
         }
         (since, until) = store::local_days(&state.pool, &zone, q.from, q.to).await?;
     }
+    let episode = match (q.season, q.episode) {
+        (None, None) => None,
+        (Some(s), Some(e))
+            if s >= 0
+                && e > 0
+                && q.title
+                    .as_deref()
+                    .is_some_and(|t| t.trim().starts_with("show-")) =>
+        {
+            Some((s, e))
+        }
+        _ => {
+            return Err(AppError::bad_request(
+                "Choose a show, a nonnegative season and a positive episode number together.",
+            ));
+        }
+    };
     let f = Filter {
+        episode,
         since,
         until,
         kinds: kinds(q.kind.as_deref())?,

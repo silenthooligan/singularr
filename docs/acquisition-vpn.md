@@ -19,7 +19,7 @@ docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml ps
 
 On an unreleased source checkout, add `--build` to `up` to use the workspace from that checkout. An installation using another Compose overlay can pass it with an additional `-f`.
 
-5. In **Settings → Integrations → Indexers → Add indexer**, enter the internal URL for that route. For the example route `/feeds/usenet`, use `http://acquisition-vpn:8787/feeds/usenet`. Select the matching protocol, enter the provider key if required, save, and choose **Test**. A Native library can then use **Native interactive search** on a movie or an individual episode.
+5. In **Indexers → Add indexer**, enter the internal URL for that route. For the example route `/feeds/usenet`, use `http://acquisition-vpn:8787/feeds/usenet`. Select the matching protocol, enter the provider key if required, save, and choose **Test**. In a library managed by Singularr, choose **Search with Singularr** on a movie or an individual episode.
 
 Singularr sends the provider key over the dedicated Compose bridge to the gateway, then the gateway sends it to the fixed HTTPS endpoint through the VPN. The helper publishes no host port and keeps request URLs out of its logs. A source saved with its public provider URL uses the workspace's direct connection. Save the internal gateway URL for **each** source that requires VPN routing.
 
@@ -73,13 +73,13 @@ Available adapters are `1337x`, `bitsearch`, `glodls`, `knaben`, `magnetcat`, `n
 docker compose -f docker-compose.yml -f compose.acquisition-vpn.yml -f compose.provider-feeds.yml up -d --build
 ```
 
-In **Settings → Integrations → Indexers → Add indexer**, choose a configured provider or enter a custom Torznab or Newznab endpoint. The provider picker fills in the worker address. Run an interactive search to verify upstream results. Restart the worker after editing its route file.
+In **Indexers → Add indexer**, choose a configured provider or enter a custom Torznab or Newznab endpoint. The provider picker fills in the worker address. Run an interactive search to verify upstream results. Restart the worker after editing its route file.
 
 For **Torrenting**, choose **Edit** on its indexer row. Sign in to Torrenting in your browser, then enter your account's session cookie. To find it, open the browser’s developer tools on the signed-in tracker tab, choose Network, reload, select the page request to Torrenting and copy the value of Cookie under Request Headers. **Test login** checks the authenticated tracker page through the acquisition VPN without saving the draft. **Save account** verifies a replacement before applying it. Leaving the field blank keeps the saved session. **Search freeleech releases only** limits searches at the tracker. **Remove saved session** also disables an inherited file credential for this route. **Edit connection** opens the feed name, protocol, endpoint and search toggle. Generic Newznab and Torznab feeds continue to use their API key field. [Torrenting provider definition](https://github.com/Prowlarr/Indexers/blob/master/definitions/v11/torrenting.yml)
 
 The optional Compose overlay shares a local Unix socket between the workspace and the worker. Tracker credentials pass through that socket and reach the configured provider over HTTPS. The worker encrypts saved sessions. Back up the protected `provider-accounts` volume, including its encryption key, to preserve edits. The socket requires a shared Linux kernel. An existing `cookieFile` continues to supply the initial session until it is replaced or removed in Settings.
 
-**Native interactive search → Search with** opens **Collected releases** from PostgreSQL. Choose **Direct indexers · live** for a new provider query. Choose **Prowlarr** there to compare the connected inventory for one search. Opening another title starts with its collected releases.
+**Search with Singularr → Search with** opens **Collected releases** from PostgreSQL. Choose **Direct indexers · live** for a new provider query. Choose **Prowlarr** there to compare the connected inventory for one search. Opening another title starts with its collected releases.
 
 Gluetun documents the supported WireGuard configuration file and health endpoint. [Custom provider setup](https://github.com/qdm12/gluetun-wiki/blob/main/setup/providers/custom.md) · [Gluetun health checks](https://github.com/qdm12/gluetun-wiki/blob/main/faq/healthcheck.md) · [Compose network settings](https://docs.docker.com/reference/compose-file/services/#gw_priority)
 

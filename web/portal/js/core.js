@@ -152,6 +152,14 @@
     date(v, short) { if (!v) return ''; const p = partsOf(v); if (!p.ok) return ''; return writeDate(p, !!short && p.y === partsOf(MQ.now).y); },
     day(v) { if (!v) return ''; const p = partsOf(v); if (!p.ok) return ''; return `${DAYS[p.wd]}${formats.date === 'MMM D, YYYY' ? ',' : ''} ${writeDate(p, true)}`; },
     time(v) { if (!v) return ''; const p = partsOf(v); if (!p.ok) return ''; return formats.time === '12h' ? `${p.h % 12 || 12}:${pad(p.min)} ${p.h < 12 ? 'AM' : 'PM'}` : `${pad(p.h)}:${pad(p.min)}`; },
+    holdUntil(v) {
+      const date = v && fmt.date(v);
+      return date ? `Held until ${date}, ${fmt.time(v)}` : '';
+    },
+    attention(item) {
+      const held = item.kind === 'processing' && item.tone === 'warn' && fmt.holdUntil(item.holdUntil);
+      return held ? `Stuck · ${held}` : item.reason || item.detail || '';
+    },
     datetime(v) { return v ? `${fmt.date(v, true)}, ${fmt.time(v)}` : ''; },
     year(v) { if (!v) return ''; const p = partsOf(v); return p.ok ? String(p.y) : ''; },
     /** 5 min ago, 3 h ago, 2 d ago, in 4 d; falls back to the date after 30 days. */
@@ -227,6 +235,12 @@
       if (api && (r.type === 'opaqueredirect' || r.status === 401)) throw fail('auth', 'Session expired', url, r.status || 401);
       if (!r.ok) {
         last = fail('status', `Server error ${r.status}`, url, r.status);
+        if (api && r.status === 422 && /json/.test(r.headers.get('content-type') || '')) {
+          try {
+            const problem = await r.json();
+            if (problem?.code === 'singularr.profile_missing') last.profileMissing = problem.detail;
+          } catch { /* Fall back to the status code on an incomplete response. */ }
+        }
         if (TRANSIENT.includes(r.status)) continue;
         throw last;
       }
@@ -255,11 +269,14 @@
   const api = (MQ.api = path => (MQ.live ? getJson('/api/v1' + path).catch(() => null) : Promise.resolve(null)));
   /** A fresh key for one call: an act asked for twice under one key is sent once. */
   const freshKey = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
-  /** POST, PUT, PATCH or DELETE under /api/v1, each call with a fresh Idempotency-Key. Resolves to {ok, status, data}; never rejects. */
+  /** The CSRF token the server set for this browser (the cookie the page can read). Every write sends it back. */
+  const csrfToken = (MQ.csrf = () => (doc.cookie.match(/(?:^|;\s*)singularr_csrf=([^;]+)/) || [])[1] || '');
+  /** POST, PUT, PATCH or DELETE under /api/v1, each call with a fresh Idempotency-Key and the CSRF token. Resolves to {ok, status, data}; never rejects. */
   MQ.newRequestKey = freshKey;
   MQ.send = async (method, path, body, signal, transport = {}) => {
     try {
-      const r = await fetch('/api/v1' + path, { ...transport, method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': transport.headers?.['Idempotency-Key'] || freshKey(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+      const csrf = csrfToken();
+      const r = await fetch('/api/v1' + path, { ...transport, method, signal, headers: { Accept: 'application/json', 'Idempotency-Key': transport.headers?.['Idempotency-Key'] || freshKey(), ...(csrf ? { 'X-CSRF-Token': csrf } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) }, body: body === undefined ? undefined : JSON.stringify(body) });
       let data = null; try { data = await r.json(); } catch { /* no body */ }
       return { ok: r.ok, status: r.status, data };
     } catch (e) { return { ok: false, status: 0, data: { detail: String(e.message || e) } }; }
@@ -298,6 +315,7 @@
     [/^notifications\.json$/, '/notifications', j => Array.isArray(j.channels)],
     [/^collections\.json$/, '/collections', j => !!j && !Array.isArray(j) && !j.items],
     [/^monitoring\/((?:movie|show)-\d+)\.json$/, m => '/titles/' + m[1] + '/monitoring', j => Array.isArray(j.libraries)],
+    [/^failed-releases\/((?:movie|show)-\d+)\.json$/, m => '/titles/' + m[1] + '/failed-releases', j => Array.isArray(j.failures)],
   ];
   /* A cover inside the client is {local: path}. The server may send {live: url} or a plain path: both are read into that. */
   const fixCovers = j => {
@@ -417,6 +435,7 @@
     const [w, h] = kind === 'requests' ? [1232, 178] : [165, 104];
     return html`<img class="mq-mark mq-mark--${kind} mq-mark--dark" src="${MQ.root}brand/${kind}-dark.svg" alt="${alt}" width="${w}" height="${h}"><img class="mq-mark mq-mark--${kind} mq-mark--light" src="${MQ.root}brand/${kind}-light.svg" alt="${alt}" width="${w}" height="${h}">`;
   };
+  MQ.sessionPoster = path => typeof path === 'string' && /^\/api\/v1\/server\/sessions\/[a-z0-9-]{1,32}\.[A-Za-z0-9-]{1,64}\.\d{10}\.[a-f0-9]{64}\/poster$/.test(path) ? path : '';
   MQ.img = (path, size = 'w342') => {
     if (!path) return '';
     if (/^\/api\/v1\/library\/posters\/(movie|show)\/[1-9][0-9]*$/.test(path)) {
@@ -798,13 +817,13 @@
     (node.querySelector('[autofocus]') || node.querySelector('[data-close]'))?.focus();
     return close;
   }
-  /** The side drawer. opts: title, sub, art (markup), head (markup under the title), body, foot (markup), wide, cls, onClose. Returns {el, close}. */
+  /** The side drawer. opts: title, sub, art (markup), head (markup under the title), body, foot (markup), wide, cls, canClose, onClose. Returns {el, close}. */
   MQ.drawer = opts => {
     MQ.drawer.current?.close();
     const el = MQ.el(html`<aside class="mq-drawer${opts.wide ? ' mq-drawer--wide' : ''}${opts.cls ? ' ' + opts.cls : ''}" role="dialog" aria-modal="true" aria-label="${opts.label || opts.title || 'Details'}">
       <header class="mq-drawer-head">${opts.art || ''}<div><h2>${opts.title}</h2>${opts.sub ? html`<p>${opts.sub}</p>` : ''}${opts.head || ''}</div><button class="mq-btn mq-btn--ghost mq-btn--icon" data-close aria-label="Close">${icon('x')}</button></header>
       <div class="mq-drawer-body">${opts.body || ''}</div>${opts.foot ? html`<footer class="mq-drawer-foot">${opts.foot}</footer>` : ''}</aside>`);
-    const close = overlay(el, { onClose: () => { MQ.drawer.current = null; opts.onClose?.(); } });
+    const close = overlay(el, { canClose: opts.canClose, onClose: () => { MQ.drawer.current = null; opts.onClose?.(); } });
     return (MQ.drawer.current = { el, close });
   };
   MQ.dialog = opts => {
@@ -842,7 +861,19 @@
       if ((restore || hadFocus) && anchor.isConnected && !anchor.closest('[inert]')) anchor.focus({ preventScroll: true });
     };
     const away = e => { if (!inMenuTree(el, e.target) && !anchor.contains(e.target)) close(); };
-    const scrolled = e => { if (!inMenuTree(el, e.target)) close(); };
+    // Focusing an offscreen button scrolls it before we measure it. Its scroll event can
+    // arrive after activation, while the menu is still at the correct position.
+    let opening = true;
+    requestAnimationFrame(() => { opening = false; });
+    const scrolled = e => {
+      if (inMenuTree(el, e.target)) return;
+      // A fixed sidebar can receive late scroll events from the workspace or a closing dialog.
+      if ((opening || opts.stickyAnchor) && anchor.isConnected) {
+        const now = anchor.getBoundingClientRect();
+        if (now.top === r.top && now.left === r.left) return;
+      }
+      close();
+    };
     doc.addEventListener('pointerdown', away, true);
     addEventListener('scroll', scrolled, true);
     el.addEventListener('click', e => {
@@ -1033,7 +1064,7 @@
   MQ.mediaServer = list => (list || []).find(i => i && MEDIA_SERVERS.includes(i.type));
   /* What a control needs before it can act: the integration of a group, found by the type of its record (or by its
      group, where the record carries one). The order is the one a name is taken in. */
-  const NEED = { manager: ['radarr', 'sonarr'], requests: ['seerr'], downloads: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'], server: MEDIA_SERVERS, processing: ['hush', 'tdarr'] };
+  const NEED = { manager: ['radarr', 'sonarr'], requests: ['seerr'], downloads: ['qbittorrent', 'transmission', 'deluge', 'sabnzbd', 'nzbget'], server: MEDIA_SERVERS, processing: ['hush', 'tdarr'], plex: ['plex'] };
   /** The tooltip of a control that cannot act. needs: 'manager' (kind 'movie' or 'show' picks the manager of that kind;
       without a kind every manager is named), 'requests', 'downloads', 'server' or 'processing'. action: the id of the
       act the control sends (grab, search, import, remove). It reads "Needs write access to Radarr" when an integration
@@ -1105,67 +1136,183 @@
     ['portal', 'Portal', 'globe'], ['notifications', 'Notifications', 'bell'], ['appearance', 'Appearance', 'sun'], ['jobs', 'Jobs and cache', 'clock'],
     ['api', 'API and webhooks', 'api'], ['system', 'System', 'disk'],
   ];
+  // The sidebar is available on every page, including pages without the stack inventory.
+  MQ.roleLabels = {
+    server: 'Media server', downloads: 'Download clients', indexers: 'Indexers', catalog: 'Catalog',
+    search: 'Search', import: 'Import', requests: 'Request sources', playback: 'Playback history',
+    ratings: 'Ratings', processing: 'Processing', metadata: 'Metadata providers',
+  };
   const libPage = l => ({ movie: ['movies'], show: ['shows'], music: ['music'] }[l.kind] || ['library', { id: l.id }]);
   const libKey = l => ({ movie: 'movies', show: 'shows', music: 'music' }[l.kind] || 'library:' + l.id);
-  function navTree(ws) {
+  MQ.folderRoutes = () => ['workspace', 'setup'].includes(MQ.face) && MQ.permits('settings') && MQ.permits('library');
+  MQ.choiceName = (item, options = MQ.workspace?.libraries || []) => {
+    const sameName = other => other.id !== item.id &&
+      other.name?.trim().toLowerCase() === item.name?.trim().toLowerCase();
+    return options.some(sameName) ? `${item.name} · ${item.id}` : item.name;
+  };
+  MQ.libraryOwner = (l, name, media = true) => {
+    if (l.management === 'native') return l.ownerDefined ? 'Singularr' : 'Singularr · setup incomplete';
+    if (l.management === 'catalog') return 'Catalog only';
+    if (!l.manager) return 'Unassigned';
+    const label = name(l.manager) || l.manager;
+    if (!media) return label;
+    const type = l.kind === 'movie' ? 'Radarr' : 'Sonarr';
+    return label.toLowerCase() === type.toLowerCase() ? type : `${type} · ${label}`;
+  };
+  // Names can repeat across servers, including two instances with the same display name.
+  MQ.libraryLabels = (libraries, name) => {
+    const rows = libraries.filter(l => ['movie','show'].includes(l.kind))
+      .map(l => ({l, owner: MQ.libraryOwner(l, name)}));
+    const labels = new Map();
+    for (const row of rows) {
+      const {l, owner} = row;
+      const peers = rows.filter(x => x.l.name === l.name);
+      const ties = peers.filter(x => x.owner === owner);
+      const uniqueManager = l.manager && ties.every(x => x === row || x.l.manager !== l.manager);
+      const detail = ties.length === 1 ? owner : `${owner} · ${uniqueManager ? l.manager : l.id}`;
+      labels.set(l.id, {detail, label: peers.length === 1 ? l.name : `${l.name} · ${detail}`});
+    }
+    return labels;
+  };
+  function navTree(ws, desktop = true) {
     const c = ws.counts || {};
     const sub = (label, hash) => ({ label, hash: hash || {} });
+    const libraries = (ws.libraries || []).filter(l => !l.sidebarHidden);
+    const labels = desktop && MQ.live ? MQ.libraryLabels(libraries, id =>
+      (ws.integrations || []).find(i => i.id === id)?.name || id) : new Map();
+    const mediaViews = [sub('Monitored', { view: 'monitored' }), sub('Missing', { view: 'missing' }),
+      sub('Wanted', { view: 'wanted' }), sub('Cutoff unmet', { view: 'below' })];
     const kinds = [sub('Movies', { kind: 'movie' }), sub('Shows', { kind: 'show' })];
+    const views = kind => {
+      if (!desktop) return [];
+      if (kind === 'movie' || kind === 'show') return mediaViews;
+      if (kind === 'music') return [sub('Albums'), sub('Artists', { tab: 'artists' })];
+      return [sub('Timeline'), sub('Table', { tab: 'table' })];
+    };
+    const activity = [sub('Queue', { tab: 'queue' }), sub(desktop ? 'Download history' : 'History', { tab: 'history' }), sub('Wanted', { tab: 'wanted' })];
+    if (desktop && MQ.permits('library')) activity.push(sub('Storage', { tab: 'storage' }));
+    const watching = [
+      { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
+      { id: 'stats', label: desktop ? 'Playback' : 'Statistics', icon: 'play', page: 'stats', children: [...(MQ.live ? [sub('Now playing'), sub('Overview', { tab: 'overview' })] : [sub('Overview')]), sub(desktop ? 'Watch history' : 'History', { tab: 'history' }), sub('Users', { tab: 'users' }), sub('Libraries', { tab: 'libraries' }), sub('Players', { tab: 'players' }), sub('Graphs', { tab: 'graphs' })] },
+    ];
+    const acquisition = desktop && MQ.face === 'workspace' && MQ.permits('settings');
+    const settings = (desktop && settingsSections ? settingsSections : MQ.SETTINGS).filter(([id]) => (!acquisition || id !== 'indexers') && (!desktop || id !== 'folders'));
     return [
       { id: 'home', label: 'Home', icon: 'home', page: 'index' },
       { id: 'discover', label: 'Discover', icon: 'discover', page: 'discover', children: kinds },
-      { group: 'Library' },
-      ...(ws.libraries || []).filter(l => !l.sidebarHidden).map(l => {
+      ...(libraries.length ? [{ group: 'Library' }] : desktop ? [{ group: 'Media' }] : []),
+      ...libraries.map(l => {
         /* With several libraries of one kind each entry names its library; the first stands for the kind's page as it is. */
         const twins = (ws.libraries || []).filter(x => x.kind === l.kind);
-        const scoped = (twins.length > 1 || l.ownerDefined) && ['movie', 'show'].includes(l.kind);
-        return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l };
+        const scoped = (twins.length > 1 || l.ownerDefined || (desktop && l.kind === 'movie' && l.manager)) && ['movie', 'show'].includes(l.kind);
+        const identity = labels.get(l.id);
+        return { id: libKey(l), label: identity?.label || l.name, libraryName: l.name, owner: identity?.detail, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l,
+          children: [...views(l.kind), ...(desktop && MQ.folderRoutes() && ['movie','show'].includes(l.kind)
+            ? [{label:'Manage library', page:'settings', hash:{tab:'libraries', library:l.id}}] : [])] };
       }),
-      { group: 'Manage' },
-      { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...kinds, sub('People', { tab: 'people' })] },
-      { id: 'activity', label: 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: kinds },
-      ...((ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',
-        children: [sub('Runs'), sub('Flows', { tab: 'flows' }), sub('Worker', { tab: 'worker' }), sub('Libraries', { tab: 'libraries' }), sub('Rules', { tab: 'rules' })] }] : []),
-      { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
-      { id: 'stats', label: 'Statistics', icon: 'play', page: 'stats', children: [sub('Overview'), sub('History', { tab: 'history' }), sub('Users', { tab: 'users' }), sub('Libraries', { tab: 'libraries' }), sub('Players', { tab: 'players' }), sub('Graphs', { tab: 'graphs' })] },
-      { group: 'Automate' },
-      { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('Guides', { tab: 'guides' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
+      ...(desktop && MQ.live && MQ.face==='workspace' && MQ.permits('library') ? [{ id:'subtitles', label:'Subtitles', icon:'subtitles', page:'library', query:{workspace:'subtitles',library:MQ.param('workspace')==='subtitles'?MQ.param('library'):null},
+        children:[sub('Inventory'),sub('Preferences',{tab:'preferences'}),sub('Provider preview',{tab:'preview'})] }] : []),
+      ...(desktop ? watching : []),
+      { group: desktop ? 'Acquire' : 'Manage' },
+      { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' }), ...(desktop && MQ.live && MQ.caller?.kind === 'owner' ? [sub('Viewer access', { tab: 'viewers' })] : [])] },
+      ...(acquisition ? [
+        {id:'indexers', label:'Indexers', icon:'search', page:'settings', hash:{tab:'indexers'},
+          children: MQ.permits('library') ? libraries.filter(l => ['movie','show'].includes(l.kind))
+            .map(l => sub(labels.get(l.id)?.label || l.name, {tab:'indexers',library:l.id})) : []},
+        {id:'clients', label:'Download clients', icon:'download', page:'settings', hash:{tab:'integrations', role:'downloads'}},
+      ] : []),
+      { id: 'activity', label: desktop ? 'Downloads' : 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [...activity, ...kinds] : kinds },
+      ...(desktop ? [{ group: 'Automate' }] : []),
+      ...((desktop && (!MQ.live || MQ.permits('processing'))) || (ws.integrations || []).some(i => i.role === 'processing') ? [{ id: 'processing', label: 'Processing', icon: 'refresh', page: 'processing',
+        children: desktop ? [sub('Setup and guide', {tab:'setup'}), sub('Queue'), sub('Nodes', {tab:'worker'}),
+          sub('Libraries', {tab:'libraries'}), sub('Flows', {tab:'flows'}), sub('Rules', {tab:'rules'}), sub('History', {tab:'history'})]
+          : [sub('Runs'), sub('Flows', { tab: 'flows' }), sub('Worker', { tab: 'worker' }), sub('Libraries', { tab: 'libraries' }), sub('Rules', { tab: 'rules' })] }] : []),
+      ...(!desktop ? watching : []),
+      ...(!desktop ? [{ group: 'Automate' }] : []),
+      { id: 'rules', label: 'Rules', icon: 'rules', page: 'rules', children: [sub('Quality profiles'), ...(desktop ? [sub('Custom formats', {tab:'formats'}), sub('How scoring works', { tab: 'scoring' })] : []), sub('Lists', { tab: 'lists' }), sub('Naming', { tab: 'naming' }), sub('Guides', { tab: 'guides' }), sub('More', { tab: 'more' }), { label: 'Release lab', page: 'lab', hash: {} }] },
       { group: 'System' },
       { id: 'journal', label: 'Journal', icon: 'journal', page: 'journal' },
-      { id: 'settings', label: 'Settings', icon: 'settings', page: 'settings', children: MQ.SETTINGS.map(([id, label], n) => sub(label, n ? { tab: id } : {})) },
+      { id: 'settings', label: 'Settings', icon: 'settings', page: 'settings', children: settings.map(([id, label], n) => sub(label, desktop || n ? { tab: id } : {})) },
     ];
   }
   const herePage = () => (location.pathname.split('/').pop() || 'index').replace(/\.html$/, '') || 'index';
   const stored = k => { try { return localStorage.getItem(k); } catch { return null; } };
   const store = (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } };
-  /* The sidebar's Services line: the workspace's integrations that fail. No healthy dot where none is healthy, nor
-     where the page drawing the stack counts required roles needing attention (roles: MQ.stack.lacking, as Home
-     lists them). A stopgap until the workspace says it itself. */
-  function servicesLine(ws, roles = 0) {
-    const list = ws.integrations || [];
-    const bad = list.filter(i => i.state !== 'ok').length;
-    const words = bad ? `${MQ.plural(bad, 'integration')} ${bad === 1 ? 'needs' : 'need'} attention`
+  /* Integrations, Home and Setup share the same inventory. Other pages have just the workspace summary. */
+  function servicesLine(ws, inventory) {
+    const list = inventory ? inventory.services.filter(i => i.state !== 'off' && i.state !== 'configured') : (ws.integrations || []);
+    const bad = inventory ? inventory.issues.length : list.filter(i => i.state !== 'ok').length;
+    const roles = inventory?.gaps.length || 0;
+    const unknown = inventory?.unavailable || inventory?.unknown.length || 0;
+    const words = inventory?.unavailable ? 'Status unavailable' : bad && roles ? `${MQ.plural(bad + roles, 'issue')} across services`
+      : bad ? `${MQ.plural(bad, 'integration')} ${bad === 1 ? 'needs' : 'need'} attention`
       : roles ? `${MQ.plural(roles, 'role')} ${roles === 1 ? 'needs' : 'need'} attention`
-        : list.length ? `${MQ.plural(list.length, 'integration')} healthy` : 'No integrations';
-    return html`<span class="mq-dot" data-tone="${bad || roles || !list.length ? 'warn' : 'ok'}"></span><b>${ws.server?.name || 'Services'}</b><span>${words}</span>`;
+        : unknown ? 'Incomplete status' : list.length ? `${MQ.plural(list.length, 'integration')} healthy` : 'No integrations';
+    return html`<span class="mq-dot" data-tone="${bad || roles || unknown || !list.length ? 'warn' : 'ok'}"></span><b>${ws.server?.name || 'Services'}</b><span>${words}</span>`;
   }
-  /** Draws the Services line again once a page knows how many required roles need attention. */
-  MQ.servicesLine = (ws, roles) => { const line = $('.mq-server'); if (line) line.innerHTML = String(servicesLine(ws, roles)); };
-  function sidebar(ws, current) {
+  MQ.servicesLine = (ws, inventory) => { const line = $('.mq-server'); if (line) line.innerHTML = String(servicesLine(ws, inventory)); };
+  /* Always show the exact destination ahead of partial matches and their shortcuts. */
+  function rankedPages(matches, query) {
+    const q = query.trim().toLowerCase();
+    const rank = p => p.label.toLowerCase() === q ? 0 : p.child ? 2 : 1;
+    return matches.sort((a, b) => rank(a) - rank(b));
+  }
+  let settingsSections;
+  const desktopNav = typeof matchMedia === 'function' ? matchMedia('(min-width: 901px)') : null;
+  const wideRail = typeof matchMedia === 'function' ? matchMedia('(min-width: 1101px)') : null;
+  // Stay in the document for sibling sections so Setup's return link and unsaved edits survive.
+  const childHref = (parent, child) => parent.page === 'settings' && herePage() === 'settings' && desktopNav?.matches
+    ? '#' + new URLSearchParams(child.hash) : MQ.to(child.page || parent.page, child.page ? null : parent.query, child.hash);
+  MQ.integrationDestination = ({ role, view, panel }) => {
+    if (role === 'managers') return 'catalog';
+    if (Object.hasOwn(MQ.roleLabels, role)) return role;
+    if (panel === 'movieImports') return 'config';
+    return ['config', 'paths', 'roles'].includes(view) ? view : 'services';
+  };
+  MQ.downloadsLabel = () => desktopNav?.matches ? 'Downloads' : 'Activity';
+  function integrationLinks(parent, main) {
+    const entry = (label, view) => html`<a class="mq-nav-nested" href="${childHref(parent, { hash: { tab: 'integrations', view } })}" data-destination="${view}">${label}</a>`;
+    const branch = (name, link, children) => {
+      const open = stored('mq:branch:' + name) === '1';
+      return html`<div class="mq-nav-branch">
+        <div>${link}<button type="button" aria-expanded="${String(open)}" data-branch="${name}" aria-label="${name}">${icon('down', 'mq-icon--sm')}</button></div>
+        <div${raw(open ? '' : ' hidden')}>${children}</div></div>`;
+    };
+    return branch('Integration pages', main, [
+      entry('Configuration', 'config'), entry('Who manages what', 'paths'),
+      branch('Integration roles', entry('All roles', 'roles'),
+        html`<nav aria-label="Integration roles">${Object.entries(MQ.roleLabels).map(([id, label]) =>
+          html`<a class="mq-nav-nested" href="${childHref(parent, { hash: { tab: 'integrations', role: id } })}" data-role-nav="${id}" data-destination="${id}"><span>${label}</span></a>`)}</nav>`),
+    ]);
+  }
+  function expandBranch(button, open) {
+    button.setAttribute('aria-expanded', String(open));
+    button.parentElement.nextElementSibling.hidden = !open;
+  }
+  function navRows(ws, current) {
+    const child = (it, k) => {
+      const link = html`<a class="mq-nav-subitem" href="${childHref(it, k)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`;
+      return desktopNav?.matches && it.page === 'settings' && k.hash?.tab === 'integrations' ? integrationLinks(it, link) : link;
+    };
     const row = it => {
       if (it.group) return html`<div class="mq-nav-label">${it.group}</div>`;
       const chosen = MQ.param('library');
       const cur = it.id === current && (!it.library || (chosen ? chosen === it.library : it.first)); const kids = it.children || [];
-      const open = kids.length && (stored('mq:nav:' + it.id) === '1' || (cur && stored('mq:nav:' + it.id) !== '0'));
-      return html`<div class="mq-nav-group" data-nav="${it.id}${it.library ? ':' + it.library : ''}"${raw(open ? ' data-open="1"' : '')}>
-        <div class="mq-nav-row"><a class="mq-nav-item${kids.length ? ' mq-nav-item--parent' : ''}" href="${MQ.to(it.page, it.query)}"${raw(cur ? ' aria-current="page"' : '')} data-tip-rail="${it.label}">${icon(it.icon)}<span>${it.label}</span>${it.count ? html`<span class="mq-nav-count"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}>${fmtNum(it.count)}</span>` : ''}</a>
-        ${kids.length ? html`<button type="button" class="mq-nav-caret" data-nav-toggle="${it.id}" aria-label="${it.label} pages" aria-expanded="${open ? 'true' : 'false'}">${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
-        ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => html`<a class="mq-nav-subitem" href="${MQ.to(k.page || it.page, it.query, k.hash)}" data-page="${k.page || it.page}" data-hash="${JSON.stringify(k.hash || {})}">${k.label}</a>`)}</div>` : ''}</div>`;
+      const key = it.id + (it.library ? ':' + it.library : '');
+      const saved = stored('mq:nav:' + key);
+      const open = kids.length && (saved === '1' || (cur && (desktopNav?.matches || saved !== '0')));
+      return html`<div class="mq-nav-group" data-nav="${key}"${raw(open ? ' data-open="1"' : '')}>
+        <div class="mq-nav-row"><a class="mq-nav-item${kids.length ? ' mq-nav-item--parent' : ''}" href="${MQ.to(it.page, it.query, it.hash)}"${raw(cur ? ' aria-current="page"' : '')} aria-label="${it.label}" data-tip-rail="${it.label}"${it.owner ? html` aria-description="${it.owner}"` : ''}>${icon(it.icon)}${it.owner ? html`<span class="mq-library-name">${it.libraryName}<small>${it.owner}</small></span>` : html`<span>${it.label}</span>`}${it.count ? html`<span class="mq-nav-count"${raw(it.tone ? ` data-tone="${it.tone}"` : '')}>${fmtNum(it.count)}</span>` : ''}</a>
+        ${kids.length ? html`<button type="button" class="mq-nav-caret" data-nav-toggle="${key}" aria-label="${it.label} pages" aria-expanded="${open ? 'true' : 'false'}">${icon('down', 'mq-icon--sm')}</button>` : ''}</div>
+        ${kids.length ? html`<div class="mq-nav-sub">${kids.map(k => child(it, k))}</div>` : ''}</div>`;
     };
+    return navTree(ws, desktopNav?.matches).map(row);
+  }
+  function sidebar(ws, current) {
     const portal = MQ.live ? ws.portal?.url : MQ.root + 'portal/index.html';
     return html`<aside class="mq-side" aria-label="Sections">
       <a class="mq-brand" href="${MQ.to('index')}">${MQ.mark('horizon')}<span>${ws.name || 'Singularr'}</span></a>
-      <nav class="mq-nav">${navTree(ws).map(row)}</nav>
+      <nav class="mq-nav" aria-label="Workspace">${navRows(ws, current)}</nav>
       <div class="mq-side-foot">
         <a class="mq-server" href="${MQ.to('settings', null, { tab: 'integrations' })}">${servicesLine(ws)}</a>
         <div class="mq-side-tools">${portal ? html`<a class="mq-btn mq-btn--ghost mq-btn--sm" href="${portal}">${icon('external', 'mq-icon--sm')}${ws.portal?.name || 'Requests'} portal</a>` : html`<span></span>`}
@@ -1175,15 +1322,54 @@
   /* Which sub-page the address is on: the child whose hash keys all match; a child without keys stands for "none of them set". */
   function paintNav() {
     const h = readHash(); const here = herePage();
+    const destination =
+      h.tab === 'indexers' ? 'indexers' : h.tab === 'integrations' && h.role === 'downloads' ? 'clients' : 'settings';
+    if (here === 'settings' && desktopNav?.matches && MQ.permits('settings')) {
+      for (const id of ['indexers', 'clients', 'settings']) {
+        const a = $('.mq-nav-group[data-nav="' + id + '"] .mq-nav-item');
+        if (id === destination) a?.setAttribute('aria-current','page');
+        else a?.removeAttribute('aria-current');
+      }
+    }
     $$('.mq-nav-group').forEach(g => {
       const subs = $$('.mq-nav-subitem', g); if (!subs.length) return;
       const keys = new Set(subs.flatMap(a => Object.keys(JSON.parse(a.dataset.hash))));
+      const library = $('.mq-nav-item', g);
+      const active = !['movies', 'shows', 'library'].includes(here) || library.hasAttribute('aria-current');
+      const state = { ...h };
+      if (desktopNav?.matches && here === 'settings' && h.tab === 'folders') state.tab = 'libraries';
+      if (here === 'processing' && h.tab === 'runs') delete state.tab;
+      if (here === 'stats' && MQ.live && h.tab === 'now') delete state.tab;
+      if (here === 'activity' && !h.tab && !h.kind) state.tab = 'queue';
+      if (here === 'settings' && g.dataset.nav === 'settings' && desktopNav?.matches && destination === 'settings' && !subs.some(a => JSON.parse(a.dataset.hash).tab === state.tab)) {
+        state.tab = JSON.parse(subs[0].dataset.hash).tab;
+      }
       let best = null; let most = -1;
       for (const a of subs) {
-        if (a.dataset.page !== here) continue;
+        if (a.dataset.page !== here || !active) continue;
+        if (here === 'settings' && desktopNav?.matches && g.dataset.nav === 'settings' &&
+            ['indexers','clients'].includes(destination) && MQ.permits('settings')) continue;
         const want = Object.entries(JSON.parse(a.dataset.hash));
-        const ok = want.length ? want.every(([k, v]) => h[k] === v) : ![...keys].some(k => h[k]);
+        const ok = want.length ? want.every(([k, v]) => state[k] === v) : ![...keys].some(k => state[k]);
         if (ok && want.length > most) { best = a; most = want.length; }
+      }
+      const branch = $('.mq-nav-branch', g);
+      if (branch) {
+        const inside = (best && branch.contains(best)) || (here === 'settings' && destination === 'clients');
+        const section = inside && MQ.integrationDestination(h);
+        if (inside) expandBranch($('[data-branch]', branch), true);
+        for (const a of $$('.mq-nav-nested', branch)) {
+          if (a.dataset.destination === section) {
+            if (a.dataset.roleNav || section === 'roles') expandBranch($('[data-branch="Integration roles"]', branch), true);
+            if (section === 'downloads' && MQ.permits('settings')) a.removeAttribute('aria-current');
+            else a.setAttribute('aria-current', a.dataset.roleNav ? 'page' : 'true');
+            best = null;
+          } else a.removeAttribute('aria-current');
+        }
+      }
+      if (best && desktopNav?.matches && here === 'settings' && (destination === 'indexers' || (state.tab === 'libraries' && g.dataset.nav === 'settings'))) {
+        g.dataset.open = '1';
+        if (!g.closest('[data-compact]')) $('[data-nav-toggle]',g)?.setAttribute('aria-expanded','true');
       }
       subs.forEach(a => (a === best ? a.setAttribute('aria-current', 'true') : a.removeAttribute('aria-current')));
     });
@@ -1205,38 +1391,172 @@
     const t = (page, label, ic, key) => html`<a href="${MQ.to(page)}"${raw(key === current ? ' aria-current="page"' : '')}>${icon(ic)}${label}</a>`;
     return html`<nav class="mq-tabbar" aria-label="Sections">${t('index', 'Home', 'home', 'home')}${t('discover', 'Discover', 'discover', 'discover')}${t('movies', 'Library', 'movie', 'movies')}${t('requests', 'Requests', 'requests', 'requests')}${t('activity', 'Activity', 'activity', 'activity')}</nav>`;
   }
-  function wireShell(ws) {
+  function wireShell(ws, current) {
     const app = $('.mq-app');
     if (stored('mq:rail') === '1') app.dataset.rail = '1';
-    $('[data-rail-toggle]')?.addEventListener('click', () => { const on = app.dataset.rail === '1'; on ? delete app.dataset.rail : (app.dataset.rail = '1'); store('mq:rail', on ? '0' : '1'); });
-    /* Sub-pages: the arrow opens and closes a section without leaving the page; the choice is kept. */
-    $('.mq-nav').addEventListener('click', e => {
+    const nav = $('.mq-nav');
+    const side = $('.mq-side');
+    const toggle = $('[data-rail-toggle]');
+    const navScroll = 'mq:nav-scroll';
+    if (desktopNav?.matches) {
+      const saveNav = () => {
+        if (!wideRail?.matches || app.dataset.rail === '1') return;
+        try { sessionStorage.setItem(navScroll,String(nav.scrollTop)); } catch { /* private mode */ }
+      };
+      nav.addEventListener('scroll', saveNav, {passive:true});
+      addEventListener('pagehide', saveNav);
+    }
+    const compact = () => desktopNav?.matches && (!wideRail?.matches || app.dataset.rail === '1');
+    // Scroll just the navigation list. Leave the workspace and its scroll position alone.
+    const reveal = group => {
+      if (!group || !wideRail?.matches || compact()) return;
+      const box = nav.getBoundingClientRect();
+      const active = $('.mq-nav-sub [aria-current]', group);
+      const branch = active?.closest('.mq-nav-branch');
+      const target = group.offsetHeight <= nav.clientHeight ? group : branch && branch.offsetHeight <= nav.clientHeight ? branch : active || $('.mq-nav-row', group);
+      const focus = (active || $('.mq-nav-row', group)).getBoundingClientRect();
+      if (active && focus.height && focus.top >= box.top && focus.bottom <= box.bottom) return;
+      const row = target.getBoundingClientRect();
+      if (row.bottom > box.bottom) nav.scrollTop += row.bottom - box.bottom + 3;
+      else if (row.top < box.top) nav.scrollTop -= box.top - row.top + 3;
+    };
+    const paintRail = () => {
+      const small = compact();
+      const role = !small && doc.activeElement?.closest('.st-role-nav') ? doc.activeElement.dataset.roleNav : null;
+      if (small && nav.contains(doc.activeElement) && doc.activeElement.closest('.mq-nav-sub')) {
+        $('.mq-nav-item', doc.activeElement.closest('.mq-nav-group')).focus();
+      }
+      side.toggleAttribute('data-compact', !!small);
+      const label = app.dataset.rail === '1' ? 'Expand sidebar' : 'Collapse sidebar';
+      toggle?.setAttribute('aria-label', label);
+      if (toggle) toggle.dataset.tip = label;
+      for (const btn of $$('[data-nav-toggle]', nav)) {
+        const group = btn.closest('.mq-nav-group');
+        btn._menu?.();
+        if (small) btn.setAttribute('aria-haspopup', 'menu');
+        else btn.removeAttribute('aria-haspopup');
+        btn.setAttribute('aria-expanded', String(!small && group.dataset.open === '1'));
+      }
+      if (role != null) {
+        const target = $$('.mq-nav-nested', nav).find(a => a.dataset.destination === (role || 'roles'));
+        const group = target?.closest('.mq-nav-group');
+        if (group) {
+          group.dataset.open = '1';
+          $('[data-nav-toggle]', group).setAttribute('aria-expanded', 'true');
+          for (const b of $$('[data-branch]', group)) expandBranch(b, true);
+          target.focus();
+        }
+      }
+      reveal($('.mq-nav-item[aria-current]', nav)?.closest('.mq-nav-group'));
+    };
+    toggle?.addEventListener('click', () => {
+      const on = app.dataset.rail === '1';
+      on ? delete app.dataset.rail : (app.dataset.rail = '1');
+      store('mq:rail', on ? '0' : '1');
+      paintRail();
+    });
+    // Compact sidebars use the same destinations and selection as the inline list.
+    const openMenu = (button, group) => {
+      const links = [...$$('.mq-nav-subitem', group), ...$$('.mq-nav-nested', group)];
+      const active = links.findIndex(a => a.hasAttribute('aria-current'));
+      const choices = [{ heading: $('.mq-nav-item', group).getAttribute('aria-label') }];
+      links.forEach((a, i) => {
+        if (a.dataset.destination === 'config') choices.push({ heading: 'Integrations' });
+        if (a.dataset.destination === 'server') choices.push({ heading: 'Roles' });
+        const label = a.dataset.roleNav ? 'Role · ' + MQ.roleLabels[a.dataset.roleNav] : a.textContent;
+        choices.push({ label, href: a.getAttribute('href'), checked: i === active });
+      });
+      const menu = MQ.menu(button, choices, { stickyAnchor: true });
+      if (!menu) return;
+      const items = $$('.mq-menu-item', menu.el);
+      items.forEach(a => a.setAttribute('role', 'menuitem'));
+      items[active]?.setAttribute('aria-current', 'page');
+      menu.el.setAttribute('aria-label', button.getAttribute('aria-label'));
+      menu.el.style.left = side.getBoundingClientRect().right + 5 + 'px';
+      menu.el.style.top = Math.max(8, Math.min(button.getBoundingClientRect().top, innerHeight - menu.el.offsetHeight - 8)) + 'px';
+      (items[active] || items[0]).focus();
+      menu.el.addEventListener('keydown', e => {
+        const index = items.indexOf(e.target);
+        const next = { Home: 0, End: items.length - 1, ArrowUp: index - 1, ArrowDown: index + 1 }[e.key];
+        if (next == null) return;
+        e.preventDefault();
+        items[(next + items.length) % items.length].focus();
+      });
+      menu.el.addEventListener('focusout', e => {
+        if (e.relatedTarget && e.relatedTarget !== button && !menu.el.contains(e.relatedTarget)) menu.close();
+      });
+    };
+    nav.addEventListener('click', e => {
+      const branch = e.target.closest('[data-branch]');
+      if (branch) {
+        const open = branch.getAttribute('aria-expanded') !== 'true';
+        expandBranch(branch, open);
+        store('mq:branch:' + branch.dataset.branch,open ? '1' : '0');
+        if (open) {
+          const tree = branch.closest('.mq-nav-branch');
+          const target = tree.offsetHeight <= nav.clientHeight ? tree : $('a', branch.parentElement.nextElementSibling);
+          nav.scrollTop += Math.max(0, target.getBoundingClientRect().bottom - nav.getBoundingClientRect().bottom + 6);
+        }
+        return;
+      }
       const b = e.target.closest('[data-nav-toggle]'); if (!b) return;
-      const g = b.closest('.mq-nav-group'); const open = g.dataset.open !== '1';
+      const g = b.closest('.mq-nav-group');
+      if (compact()) { openMenu(b, g); return; }
+      const open = g.dataset.open !== '1';
       open ? (g.dataset.open = '1') : delete g.dataset.open;
       b.setAttribute('aria-expanded', String(open)); store('mq:nav:' + b.dataset.navToggle, open ? '1' : '0');
+      if (open) reveal(g);
     });
-    paintNav(); addEventListener('mq:hash', paintNav);
+    const rebuild = () => {
+      const focused = doc.activeElement;
+      const previous = focused?.closest('.mq-nav-group');
+      for (const btn of $$('[data-nav-toggle]', nav)) btn._menu?.();
+      nav.innerHTML = String(html`${navRows(ws, current)}`);
+      paintNav();
+      paintRail();
+      const group = previous && $$('.mq-nav-group', nav).find(g => g.dataset.nav === previous.dataset.nav);
+      if (group) {
+        const same = $$('a,button', group).find(a => a.href === focused.href && a.offsetWidth);
+        (same || $('.mq-nav-item', group)).focus();
+      }
+    };
+    MQ.setSettingsSections = sections => {
+      settingsSections = sections.map(s => [s.id, s.label]);
+      if (desktopNav?.matches) rebuild();
+    };
+    desktopNav?.addEventListener('change', rebuild);
+    wideRail?.addEventListener('change', paintRail);
+    paintNav();
+    if (desktopNav?.matches && !compact()) {
+      try { nav.scrollTop = Number(sessionStorage.getItem(navScroll)) || 0; } catch { /* private mode */ }
+    }
+    paintRail();
+    addEventListener('mq:hash', () => {
+      paintNav();
+      if (herePage() === 'settings') reveal($('.mq-nav-item[aria-current]',nav)?.closest('.mq-nav-group'));
+    });
     /* On a phone the sidebar is a sheet over the page. */
     $('[data-nav-open]')?.addEventListener('click', () => { app.dataset.nav = '1'; });
     app.addEventListener('click', e => { if (app.dataset.nav && (e.target === app || e.target.closest('.mq-nav a'))) delete app.dataset.nav; });
     /* The color scheme, kept in this browser and applied at once (MQ.setScheme): Dark, Light, or System. */
     $('#mq-me')?.addEventListener('click', e => {
       const now = MQ.scheme();
-      MQ.menu(e.currentTarget, [{ heading: ws.user?.name || 'Owner' }, { label: 'People and access', icon: 'users', href: MQ.to('settings', null, { tab: 'people' }) }, { label: 'API and webhooks', icon: 'api', href: MQ.to('settings', null, { tab: 'api' }) }, '-',
+      /* Signed in with a password here: the account page, and sign-out that ends the session on the server. */
+      const own = MQ.passwordSession;
+      MQ.menu(e.currentTarget, [{ heading: ws.user?.name || MQ.caller?.name || 'Owner' }, ...(own ? [{ label: 'Account', icon: 'lock', href: MQ.to('account') }] : []), { label: 'People and access', icon: 'users', href: MQ.to('settings', null, { tab: 'people' }) }, { label: 'API and webhooks', icon: 'api', href: MQ.to('settings', null, { tab: 'api' }) }, '-',
         { heading: 'Color scheme' }, ...MQ.SCHEMES.map(([v, label]) => ({ label, checked: now === v, onClick: () => MQ.setScheme(v) })),
-        ...(ws.signOut ? ['-', { label: 'Sign out', icon: 'lock', href: ws.signOut }] : [])], { align: 'end' });
+        ...(own ? ['-', { label: 'Sign out', icon: 'lock', onClick: MQ.signOut }] : ws.signOut ? ['-', { label: 'Sign out', icon: 'lock', href: ws.signOut }] : [])], { align: 'end' });
     });
     $('#mq-bell')?.addEventListener('click', async e => {
       const a = e.currentTarget; const list = ws.attention || (MQ.live ? [] : (await MQ.maybe('home.json'))?.attention || []);
       const all = MQ.to('activity', null, { state: 'attention' });
       /* An act's item leads to its title. An unconfirmed one carries the control that marks it not sent. Removals the
          request site's passes hold lead to Requests and carry the control that applies them. */
-      const item = x => html`<a class="mq-menu-item" href="${x.href || (x.page ? MQ.link(x.page) : all)}" style="align-items:flex-start;flex:1"><span class="mq-dot" data-tone="${x.tone || 'bad'}" style="margin-top:6px"></span><span style="display:grid;white-space:normal"><b style="font-weight:550">${x.title}</b><span class="muted" style="font-size:12px">${x.detail || x.reason || ''}</span></span></a>`;
+      const item = x => html`<a class="mq-menu-item" href="${x.href || (x.page ? MQ.link(x.page) : all)}" style="align-items:flex-start;flex:1"><span class="mq-dot" data-tone="${x.tone || 'bad'}" style="margin-top:6px"></span><span style="display:grid;white-space:normal"><b style="font-weight:550">${x.title}</b><span class="muted" style="font-size:12px">${fmt.attention(x)}</span></span></a>`;
       const row = x => (x.kind === 'removals' ? html`<div style="display:flex;align-items:flex-start">${item({ ...x, href: MQ.to('requests') })}<button type="button" class="mq-btn mq-btn--sm" data-removals style="margin:6px 8px 0 0">Remove</button></div>`
         : x.kind === 'act' && x.act && x.tone === 'warn' ? html`<div style="display:flex;align-items:flex-start">${item(x)}<button type="button" class="mq-btn mq-btn--sm" data-done="${x.act}" style="margin:6px 4px 0 0">Mark done</button><button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}" style="margin:6px 8px 0 0">Mark not sent</button></div>` : item(x));
-      const m = MQ.menu(a, list.length ? html`<div class="mq-menu-label">Needs attention</div>${list.slice(0, 8).map(row)}<div class="mq-menu-sep"></div><a class="mq-menu-item" href="${all}">Open Activity</a>`
-        : html`<div class="mq-search-empty">${ws.counts?.attention ? html`<a class="mq-link" href="${all}">${MQ.plural(ws.counts.attention, 'item')} in Activity</a>` : 'Nothing needs attention'}</div>`, { align: 'end', wide: true });
+      const m = MQ.menu(a, list.length ? html`<div class="mq-menu-label">Needs attention</div>${list.slice(0, 8).map(row)}<div class="mq-menu-sep"></div><a class="mq-menu-item" href="${all}">Open ${MQ.downloadsLabel()}</a>`
+        : html`<div class="mq-search-empty">${ws.counts?.attention ? html`<a class="mq-link" href="${all}">${MQ.plural(ws.counts.attention, 'item')} in ${MQ.downloadsLabel()}</a>` : 'Nothing needs attention'}</div>`, { align: 'end', wide: true });
       m?.el.addEventListener('click', ev => {
         if (ev.target.closest('[data-removals]')) { m.close(); MQ.applyRemovals(list.find(x => x.kind === 'removals'), () => location.reload()); return; }
         const d = ev.target.closest('[data-done]'); if (d) { m.close(); MQ.markDone(d.dataset.done, () => location.reload()); return; }
@@ -1263,8 +1583,10 @@
     } catch { return []; }
   };
   const remember = it => {
-    const keep = { label: it.label, href: it.href, kind: it.kind || '', img: it.img || '', sub: it.sub || '', icon: it.icon || '', year: it.year || '' };
-    try { localStorage.setItem(RECENT, JSON.stringify([keep, ...recentItems().filter(x => x.href !== it.href)].slice(0, 6))); } catch { /* private mode */ }
+    // A same-document Settings link needs a page when opened from Recent on a different screen.
+    const href = it.href.startsWith('#') ? MQ.to(herePage()) + it.href : it.href;
+    const keep = { label: it.label, href, kind: it.kind || '', img: it.img || '', sub: it.sub || '', icon: it.icon || '', year: it.year || '' };
+    try { localStorage.setItem(RECENT, JSON.stringify([keep, ...recentItems().filter(x => x.href !== href)].slice(0, 6))); } catch { /* private mode */ }
   };
   const paletteSource = { pages: () => [], find: async () => [] };
   function pageActions() {
@@ -1299,7 +1621,7 @@
     const draw = () => {
       const q = field.value.trim().toLowerCase();
       const groups = q
-        ? [['Titles', titles], ['Go to', pages.filter(p => matches(p.label, q)).slice(0, 8)], ['Actions on this page', actions.filter(a => matches(a.label, q))],
+        ? [['Titles', titles], ['Go to', rankedPages(pages.filter(p => matches(p.label, q)), q).slice(0, 8)], ['Actions on this page', actions.filter(a => matches(a.label, q))],
           ...(MQ.face === 'portal' ? [] : [['Search', [{ kind: 'search', label: `Search for "${field.value.trim()}"`, icon: 'search', href: MQ.to('search', { q: field.value.trim() }) }]]])]
         : [['Recent', recentItems()], ['Actions on this page', actions], ['Go to', pages.filter(p => !p.child)]];
       items = []; let markup = '';
@@ -1376,9 +1698,9 @@
     let rows = null; let hits = []; let at = -1; let seq = 0; let timer;
     const KIND = { library: 'In the library', movie: 'Movies', show: 'Shows', title: 'Movies and shows', person: 'People', collection: 'Collections', album: 'Albums', artist: 'Artists', page: 'Pages' };
     const ORDER = ['library', 'movie', 'show', 'title', 'person', 'collection', 'album', 'artist', 'page'];
-    const pages = navTree(ws).filter(it => !it.group).flatMap(it => [{ label: it.label, href: MQ.to(it.page, it.query), icon: it.icon }, ...(it.children || []).map(k => ({ label: `${it.label}: ${k.label}`, href: MQ.to(k.page || it.page, it.query, k.hash), icon: it.icon }))]);
+    const pages = navTree(ws).filter(it => !it.group).flatMap(it => [{ label: it.label, href: MQ.to(it.page, it.query, it.hash), icon: it.icon }, ...(it.children || []).map(k => ({ child: true, label: `${it.label}: ${k.label}`, href: childHref(it, k), icon: it.icon }))]);
     const all = () => MQ.to('search', { q: input.value.trim() });
-    paletteSource.pages = () => pages.map(p => ({ kind: 'page', ...p, child: p.label.includes(': ') }));
+    paletteSource.pages = () => pages.map(p => ({ kind: 'page', ...p }));
     /* The palette finds titles, people and collections the way this field does: the server's search, or the sample's index. */
     paletteSource.find = async q => {
       const SUB = { movie: 'Movie', show: 'Show', person: 'Person', collection: 'Collection' };
@@ -1402,7 +1724,7 @@
       pop.hidden = false;
     };
     const words = q => q.toLowerCase().split(/\s+/).filter(Boolean);
-    const pageHits = q => { const w = words(q); return pages.filter(p => w.every(x => p.label.toLowerCase().includes(x))).slice(0, 4).map(p => ({ kind: 'page', ...p })); };
+    const pageHits = q => { const w = words(q); return rankedPages(pages.filter(p => w.every(x => p.label.toLowerCase().includes(x))), q).slice(0, 4).map(p => ({ kind: 'page', ...p })); };
     const WORD = { movie: 'Movie', show: 'Show' };
     const fromServer = async q => {
       const mine = ++seq; const r = await api('/search?q=' + encodeURIComponent(q)); if (mine !== seq) return;
@@ -1470,7 +1792,7 @@
   applyScheme();
   deviceLight?.addEventListener?.('change', applyScheme);
   /* The poster tone: a card and a title header take a tone from the title's poster. Its ThumbHash gives it at once
-     (MQ.thumb, below); without one, the image is read again with CORS into a small canvas. The hue and chroma in
+     (MQ.thumb, below). Otherwise, sample the loaded poster or a small CORS copy for remote art. The hue and chroma in
      OKLab, weighted toward the colorful pixels, become --tint-h and --tint-c on the card or the header, and the
      stylesheet fixes the lightness so text keeps its contrast. */
   {
@@ -1506,16 +1828,21 @@
         if (host) put(host, t);
       }
     };
-    const tint = (src, host) => {
+    const tint = (img, host) => {
+      const src = img.currentSrc || img.src;
       if (tones.has(src)) { put(host, tones.get(src)); return; }
-      const probe = new Image(); probe.crossOrigin = 'anonymous';
-      probe.onload = () => {
+      const sample = poster => {
+        if ((img.currentSrc || img.src) !== src || hostOf(img) !== host) return;
         try {
           const c = doc.createElement('canvas'); c.width = 12; c.height = 18;
-          const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(probe, 0, 0, 12, 18);
+          const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(poster, 0, 0, 12, 18);
           const t = toneOf(g.getImageData(0, 0, 12, 18).data); tones.set(src, t); put(host, t);
         } catch { /* a canvas the image tainted: the card keeps the neutral ground */ }
       };
+      // Library images can be served with no-store. Reuse the decoded pixels.
+      if (new URL(src, location.href).origin === location.origin) { sample(img); return; }
+      const probe = new Image(); probe.crossOrigin = 'anonymous';
+      probe.onload = () => sample(probe);
       /* Its own small address: the poster on the page was fetched without CORS, and a CORS read of that cached
          response fails. TMDB answers w92 with the CORS header and ignores the query. */
       probe.src = /image\.tmdb\.org/.test(src) ? src.replace(/\/t\/p\/[a-z0-9]+\//, '/t/p/w92/') + '?tint' : src.replace(/([?&]size=)\d+/, '$164');
@@ -1523,7 +1850,7 @@
     doc.addEventListener('load', e => {
       const img = e.target; if (img.tagName !== 'IMG' || !img.src || img.dataset.th != null) return;
       const host = hostOf(img);
-      if (host) tint(img.currentSrc || img.src, host);
+      if (host) tint(img, host);
     }, true);
   }
   /* ThumbHash (Evan Wallace's format, MIT): a picture of about 25 bytes the server keeps beside each poster and
@@ -1631,6 +1958,22 @@
     }
     return 'down';
   }
+  /* How the owner signs in here: {password, proxy, account, setup}, or null without a server. */
+  const signInWay = () => fetch('/api/v1/signin', { headers: { Accept: 'application/json' }, cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  /** The sign-in page, coming back to this page after. */
+  const signInAddress = () => {
+    const here = location.pathname + location.search + location.hash;
+    return here === '/' ? '/signin' : `/signin?next=${encodeURIComponent(here)}`;
+  };
+  /** True once the page knows the owner signed in here with a password (no proxy). */
+  MQ.passwordSession = false;
+  /** End this session on the server, then go to the sign-in page. */
+  MQ.signOut = async () => {
+    const r = await MQ.send('POST', '/signout');
+    if (!r.ok && r.status !== 401) { MQ.toast(r.data?.detail || "Couldn't sign out", 'bad'); return; }
+    try { localStorage.removeItem('mq:ws'); } catch { /* private mode */ }
+    location.replace('/signin');
+  };
   /* Every step the server keeps: Native walks downloads and indexers, Connected walks integrations. */
   MQ.setupSteps = ['path', 'server', 'downloads', 'indexers', 'integrations', 'libraries', 'people', 'review'];
   MQ.setupProgress = async () => {
@@ -1648,7 +1991,17 @@
      a page shows, because the frame is drawn again from the server's answer before the page is. */
   const keptWorkspace = () => { try { const w = JSON.parse(stored('mq:ws') || 'null'); return w && Array.isArray(w.libraries) ? w : null; } catch { return null; } };
   const forgetWorkspace = () => { try { localStorage.removeItem('mq:ws'); } catch { /* private mode */ } };
-  /** Starts a page. opts: id (the sidebar item), title, flush (no page padding), render(root, workspace). */
+  /* Held after a restore: a banner above each owner page, leading to the Resume page. Nothing is sent and every API
+     key is refused until the owner resumes there. The page draws without waiting for it. */
+  const holdBanner = page => {
+    MQ.api('/hold').then(h => {
+      if (!h?.held || !page.isConnected || $('.mq-hold')) return;
+      const banner = MQ.el(html`<div class="mq-hold" role="status">${MQ.callout('Held after a restore', `Backup of ${fmt.datetime(h.backupTakenAt)}. Nothing is sent and API keys are refused.`, 'warn', html`<a class="mq-btn mq-btn--sm" href="${MQ.to('resume')}">Review and resume</a>`)}</div>`);
+      page.before(banner);
+    });
+  };
+  /** Starts a page. opts: id (the sidebar item), title, flush (no page padding), render(root, workspace), holdBanner
+      (false: no banner while held, for the Resume page itself). */
   MQ.page = async opts => {
     /* A page used to stay blank for two round trips: who is signed in, then the workspace. With a kept workspace the
        frame stands at once and both questions go out together. */
@@ -1683,6 +2036,9 @@
     }
     if (kept && source !== 'live') { MQ.live = false; cache.delete('workspace.json'); forgetWorkspace(); delete doc.body.dataset.busy; }
     if (source === 'closed') {
+      /* Where the owner signs in with a password, the sign-in page asks and comes back here. */
+      const way = await signInWay();
+      if (way?.password && !way.proxy) { location.replace(signInAddress()); return; }
       doc.title = 'Sign in · Singularr';
       doc.body.innerHTML = String(html`<main class="mq-page" style="display:grid;place-items:center;min-block-size:100dvh">${MQ.empty('Not signed in', '', 'lock')}</main>`);
       doc.body.dataset.ready = '1';
@@ -1690,6 +2046,7 @@
     }
     MQ.live = source === 'live';
     doc.body.dataset.source = MQ.live ? 'live' : 'sample';
+    if (MQ.live && MQ.caller?.kind === 'owner') signInWay().then(way => { MQ.passwordSession = !!(way?.password && !way.proxy && way.account); });
     if (MQ.live && MQ.face === 'workspace' && opts.id === 'home' && !location.hash && !location.search && MQ.caller?.kind === 'owner') {
       try {
         const step = await MQ.setupProgress();
@@ -1718,7 +2075,8 @@
     if (MQ.face === 'workspace') {
       doc.body.innerHTML = String(html`<div class="mq-app">${sidebar(ws, opts.id)}<div class="mq-main">${topbar(ws)}</div></div>${tabbar(opts.id)}`);
       $('.mq-main').append(page);
-      wireShell(ws);
+      wireShell(ws, opts.id);
+      if (MQ.live && MQ.caller?.kind === 'owner' && opts.holdBanner !== false) holdBanner(page);
     } else {
       doc.body.append(page);
     }
@@ -1746,6 +2104,28 @@
   MQ.act = (label, o = {}) => html`<button type="button" class="mq-btn${o.primary ? ' mq-btn--primary' : ''}${o.ghost ? ' mq-btn--ghost' : ''}${o.sm ? ' mq-btn--sm' : ''}${o.danger ? ' mq-btn--danger' : ''}${o.iconOnly ? ' mq-btn--icon' : ''}"${MQ.off(o.needs, o.kind, o.action)}${raw(o.iconOnly ? ` aria-label="${esc(label)}"` : '')}>${o.icon ? icon(o.icon, o.sm ? 'mq-icon--sm' : '') : ''}${o.iconOnly ? '' : label}</button>`;
   /** Whether a control may act now: a server is behind the page and the action of the integration it needs has write
       access (needs, kind and action as for MQ.needTip). Without an action: any action of it. */
+  /* The read model shows the current caller's grants. The server checks every send again.
+     Missing actions on a whole area are different from an explicitly empty action map. */
+  MQ.permits = (area, integration, action) => {
+    const caller = MQ.caller;
+    if (!MQ.live || !caller) return false;
+    if (caller.kind === 'owner') return true;
+    if (caller.kind !== 'key' || !Array.isArray(caller.grants)) return false;
+    return caller.grants.some(g => {
+      if (g?.area === 'all') return true;
+      if (g?.area !== area) return false;
+      if (!action || g.actions === undefined) return true;
+      const ids = g.actions?.[integration];
+      return !!integration && Array.isArray(ids) && ids.includes(action);
+    });
+  };
+  MQ.managerAction = (manager, action) => {
+    if (action === 'manage-folders' && (MQ.caller?.kind !== 'owner' || manager?.type !== 'radarr')) return false;
+    if (!manager?.id || !['radarr', 'sonarr'].includes(manager.type) || manager.configured === false) return false;
+    const area = ['search', 'grab', 'import', 'remove'].includes(action) ? 'acquire' : 'processing';
+    const enabled = id => manager.actions?.some(a => a.id === id && a.access === 'act') && MQ.permits(area, manager.id, id);
+    return !!enabled(action) && (action !== 'import-edit' || !!enabled('edit'));
+  };
   MQ.mayAct = (needs, kind, action) => {
     if (!MQ.live) return false;
     const types = needs === 'manager' && kind ? [{ movie: 'radarr', show: 'sonarr' }[kind]] : NEED[needs] || [];

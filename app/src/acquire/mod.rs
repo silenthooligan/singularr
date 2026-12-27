@@ -1,11 +1,7 @@
-//! Search, grab and import (DESIGN.md, `acquire`). Until Singularr searches through the indexer
-//! manager itself, a manager (Radarr, Sonarr) searches, grabs and imports, and Singularr asks it
-//! to, by permission: each ask is one of the manager's declared acts, allowed only while its
-//! access is `act`. What a search found is judged here in the title's quality profile, beside
-//! the manager's own word. Nothing here depends on who searched: a release is a
-//! [`crate::engines::FoundRelease`] wherever it came from, so the same views serve Singularr's own
-//! search later.
+//! Native acquisition and permitted actions through Connected managers. The Native
+//! paths share the same library checks, discovery and release decisions.
 //!
+//! - `eligibility`: the Native library and profile required to start acquisition.
 //! - `verdict`: Singularr's verdict on each release, against the file held now (pure).
 //! - `refusal`: what a manager's refusal of an import says, in Singularr's terms (pure).
 //! - `model`: the answers.
@@ -19,12 +15,15 @@
 //!   for the title's scope.
 
 pub mod acts;
+pub mod eligibility;
 pub mod episode;
+pub mod explanation;
 pub mod failed;
 pub mod grabs;
 pub mod inbox;
 pub mod model;
 pub mod native;
+pub mod readiness;
 pub mod refusal;
 pub mod service;
 pub mod verdict;

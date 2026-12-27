@@ -310,7 +310,7 @@ pub fn fingerprint(path: &Path, size: u64) -> std::io::Result<String> {
     fingerprint_file(&std::fs::File::open(path)?, size)
 }
 
-fn fingerprint_file(mut file: &std::fs::File, size: u64) -> std::io::Result<String> {
+pub(crate) fn fingerprint_file(mut file: &std::fs::File, size: u64) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     let before = file.metadata()?;
     if !before.is_file() || before.len() != size {
@@ -359,6 +359,8 @@ pub struct Ask<'a> {
     pub flow_version: i32,
     pub steps_hash: &'a str,
     pub class: &'a str,
+    /// Keep a manual native conversion in its own folder after verification.
+    pub trial: Option<&'a crate::catalog::store::TrialSource>,
     pub plan: &'a Plan,
     /// The settings the person chose, as asked.
     pub chosen: &'a Value,
@@ -466,7 +468,7 @@ fn clear_native_attempt(folder: &Path, input: &Path, container: &str) -> std::io
 
 /// Resolve the run against the configured root. Work only through the pinned directory
 /// handle, even if a directory gets replaced while the worker is finishing.
-async fn native_job<T: Send + 'static>(
+pub(super) async fn native_job<T: Send + 'static>(
     roots: &[Root],
     run: &Run,
     work: impl FnOnce(&Path, &Path) -> std::io::Result<T> + Send + 'static,
@@ -534,6 +536,18 @@ pub fn enqueued_in(
 /// The stored plan is of a native run ([`Plan::native`]).
 pub fn native_plan(plan: &Value) -> bool {
     plan[FRAME]["native"] == true
+}
+
+/// Recheck a resolved plan, including plans saved before the launcher
+/// restriction was enforced. Native runs use Tdarr's own audio plugins.
+pub fn launcher_audio_issue(plan: &Plan, native: bool) -> Option<&'static str> {
+    (!native
+        && plan.steps.iter().any(|s| {
+            s.kind == singularr_core::flow::StepKind::Audio
+                && s.settings["codec"] == "copy"
+                && !s.settings["compat"].is_null()
+        }))
+    .then_some("Copied audio with a compatibility track needs native Tdarr plugins.")
 }
 
 /// How a start ended.
@@ -660,6 +674,26 @@ pub async fn queue_in(
     a: &Ask<'_>,
     content: Option<singularr_platform::placement::Content>,
 ) -> Result<Started, sqlx::Error> {
+    queue_source(tx, pool, a, content, None).await
+}
+
+pub(crate) async fn queue_source(
+    tx: &mut JournalTx,
+    pool: &PgPool,
+    a: &Ask<'_>,
+    content: Option<singularr_platform::placement::Content>,
+    recording: Option<(&crate::homemovies::facts::Recording, i64)>,
+) -> Result<Started, sqlx::Error> {
+    if a.trial.is_some()
+        && (a.class != HAND
+            || !a.plan.native
+            || a.plan.output.to == singularr_core::flow::To::CheckOnly
+            || placement_plan_issue(a.plan).is_some())
+    {
+        return Err(sqlx::Error::Protocol(
+            "A trial needs a manual native conversion with verification.".into(),
+        ));
+    }
     let run = new_run_id(Utc::now());
     let id = super::model::run_id(a.service, &run);
     let folder = run_folder(a.root, a.flow_key, &run);
@@ -679,6 +713,28 @@ pub async fn queue_in(
     plan[FRAME] = json!({"manager": a.manager, "original_language": a.original_language,
                          "source_fingerprint": a.planned_print, "source_content": content, "steps_hash": a.steps_hash,
                          "native": a.plan.native});
+    if let Some(id) = a.title_id
+        && let Some(title) = sqlx::query_scalar::<_, String>(
+            "SELECT kind || '-' || tmdb_id::text FROM titles WHERE id = $1 AND tmdb_id > 0",
+        )
+        .bind(id)
+        .fetch_optional(tx.conn())
+        .await?
+    {
+        plan[FRAME]["protection_title"] = json!(title);
+    }
+    if let Some((recording, apply)) = recording {
+        if !store::same_worker_apply(tx.conn(), a.flow_key, a.flow_version, a.service, apply)
+            .await?
+        {
+            return Ok(Started::GraphChanged);
+        }
+        plan[FRAME]["recording"] = json!(recording);
+        plan[FRAME]["recording_apply"] = json!(apply);
+    }
+    if let Some(source) = a.trial {
+        plan[FRAME]["trial_source"] = json!(source);
+    }
     if a.plan.output.to == singularr_core::flow::To::CheckOnly {
         store::lock_flow(tx.conn(), a.flow_key).await?;
         if !store::stock_graph_current(tx.conn(), a.flow_key, a.service, a.steps_hash).await? {
@@ -696,6 +752,7 @@ pub async fn queue_in(
             flow_name: a.flow_name,
             flow_version: a.flow_version,
             class: a.class,
+            trial: a.trial.is_some(),
             plan: &plan,
             chosen: a.chosen,
             source_path: a.source_path,
@@ -761,6 +818,17 @@ pub fn placement_plan_issue(plan: &Plan) -> Option<&'static str> {
 
 /// A journal event of a run: on its title when it has one, else on the run.
 pub fn run_event(kind: &str, run: &Run, actor: &str, extra: Value) -> NewEvent {
+    if run.recording {
+        return event(
+            kind,
+            "recording_run",
+            &run.id,
+            actor,
+            json!({
+                "run":run.id,"service":run.integration,"state":run.state,"recording":true
+            }),
+        );
+    }
     let mut body = json!({
         "run": run.id,
         "service": run.integration,
@@ -779,6 +847,9 @@ pub fn run_event(kind: &str, run: &Run, actor: &str, extra: Value) -> NewEvent {
         for (k, v) in more {
             map.insert(k.clone(), v.clone());
         }
+    }
+    if run.trial {
+        body["trial"] = json!(true);
     }
     match run.title_id {
         Some(id) => event(kind, "title", id, actor, body),
@@ -896,7 +967,7 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
         let Some(run) = open.iter().find(|r| &r.id == id && r.state == QUEUED) else {
             continue;
         };
-        match stage(deps, run, &roots).await {
+        match Box::pin(stage(deps, run, &roots)).await {
             Ok(true) => done.staged += 1,
             Ok(false) => {}
             Err(e) => tracing::warn!(run = %id, error = %e, "a run could not be staged"),
@@ -928,7 +999,7 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
         if held_for_flow(&run) && !admitted.contains(&run.id) {
             continue;
         }
-        match hand_over(deps, &run).await {
+        match Box::pin(hand_over(deps, &run)).await {
             Ok(true) => done.handed += 1,
             Ok(false) => {}
             Err(e) => tracing::warn!(run = %run.id, error = %e, "a run was not handed to Tdarr"),
@@ -943,7 +1014,9 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
             r.integration == processor.id()
                 && (r.state == WAITING
                     || r.state == WORKING
-                    || (r.cancel_asked_at.is_some() && r.act_id.is_none()))
+                    || (r.cancel_asked_at.is_some()
+                        && r.act_id.is_none()
+                        && !(r.trial && r.state == super::model::VERIFYING)))
         })
         .collect();
     // Tdarr's worker list unread leaves the runs in Tdarr as they are until the next pass. The
@@ -967,7 +1040,8 @@ pub async fn pass(deps: &RunsDeps, processor: &Arc<dyn Processor>) -> Result<Pas
         }
     }
     // The runs Tdarr finished: their output handed back (part P5).
-    done.moved += super::handback::pass(deps, processor.id()).await?;
+    // Keep the nested verification and placement futures off the runner's stack.
+    done.moved += Box::pin(super::handback::pass(deps, processor.id())).await?;
     done.cleared = sweep(deps).await.map_err(db)?;
     // The originals the placement worker keeps, released once the owner's retention passed.
     if let Err(e) = super::handback::release_retained(deps).await {
@@ -1066,7 +1140,9 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         tx.commit().await.map_err(db)?;
     }
     let size = run.source_size.unwrap_or_default();
-    if let Some(reason) = placement_plan_issue(&plan) {
+    if let Some(reason) =
+        launcher_audio_issue(&plan, frame["native"] == true).or_else(|| placement_plan_issue(&plan))
+    {
         fail_stage(deps, run, reason).await?;
         return Ok(false);
     }
@@ -1091,7 +1167,30 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         .await?;
         return Ok(false);
     }
-    if plan.output.to != singularr_core::flow::To::CheckOnly
+    if frame.get("recording").is_some()
+        && (deps
+            .engines
+            .access
+            .refresh_actions(&deps.pool, &run.integration)
+            .await
+            .is_err()
+            || !deps
+                .engines
+                .access
+                .allows(&run.integration, super::controller_acts::ENQUEUE)
+            || !super::handback::recording_allowed(&deps.pool, &deps.engines, run, &frame, &plan)
+                .await)
+    {
+        fail_stage(
+            deps,
+            run,
+            "Check the recording and its placement permission again.",
+        )
+        .await?;
+        return Ok(false);
+    }
+    if !run.trial
+        && plan.output.to != singularr_core::flow::To::CheckOnly
         && let Some(manager) = frame["manager"]["integration"].as_str()
     {
         let Some(engine) = deps.engines.arr(manager) else {
@@ -1174,6 +1273,11 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
             }
         }
     }
+    if run.trial {
+        written["trial"] = json!(true);
+        written["manager"] = Value::Null;
+        written["output"] = json!({"to": "trial"});
+    }
     let (top, dir, link, src, doc) = (
         PathBuf::from(&root.path),
         PathBuf::from(&folder),
@@ -1201,7 +1305,26 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         }
         Err(_) => None,
     };
+    // A cancellation can close a recording while the flow or permission
+    // checks wait. Serialize filesystem creation with cleanup, including
+    // when this future is dropped and the blocking copy finishes later.
+    let staging = if run.recording {
+        let mut tx = deps.pool.begin().await.map_err(db)?;
+        let current = store::run_for_update(&mut tx, &run.id).await.map_err(db)?;
+        if !current.is_some_and(|r| {
+            r.state == STAGED
+                && r.cancel_asked_at.is_none()
+                && r.folder_removed_at.is_none()
+                && r.act_id.is_none()
+        }) {
+            return Ok(false);
+        }
+        Some(tx)
+    } else {
+        None
+    };
     let wrote = tokio::task::spawn_blocking(move || {
+        let _staging = staging;
         write_run_folder(&top, &dir, &link, &src, &doc, expected.as_ref())
     })
     .await
@@ -1219,8 +1342,7 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
     let runtime = if plan.output.to == singularr_core::flow::To::CheckOnly {
         None
     } else {
-        let Ok((probe, seconds)) =
-            crate::core::media::measure_video(&file, Path::new(&queue_path)).await
+        let Ok(measured) = crate::core::media::measure_tracks(&file, Path::new(&queue_path)).await
         else {
             fail_stage(
                 deps,
@@ -1230,7 +1352,10 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
             .await?;
             return Ok(false);
         };
-        Some((seconds, super::handback::tracks_of(&probe)))
+        Some((
+            measured.video_seconds,
+            super::handback::measured_tracks(&measured),
+        ))
     };
     let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
     if let Some((seconds, tracks)) = runtime {
@@ -1367,6 +1492,15 @@ pub async fn hand_over(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
         .as_ref()
         .and_then(|p| p.run_json.as_ref())
         .is_some_and(|j| j.get("schema").is_some());
+    // A peer can restore access to a staged recording. Retry the same
+    // handoff without requiring another approval just to refresh this cache.
+    if run.recording {
+        deps.engines
+            .access
+            .refresh_actions(&deps.pool, &run.integration)
+            .await
+            .map_err(db)?;
+    }
     // Do the worker read outside the transaction. Delivery checks again before sending.
     if written
         && deps.engines.access.allows(&run.integration, ENQUEUE)
@@ -1462,6 +1596,22 @@ pub async fn hand_over(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
     } else {
         run
     };
+    // The owner can cancel during the worker read. Attach no action to a
+    // recording that closed, moved on or already has another send.
+    if run.recording
+        && !store::run_for_update(tx.conn(), &run.id)
+            .await
+            .map_err(db)?
+            .is_some_and(|r| {
+                r.state == STAGED
+                    && r.act_id.is_none()
+                    && r.cancel_asked_at.is_none()
+                    && r.queue_path == run.queue_path
+                    && r.library == run.library
+            })
+    {
+        return Ok(false);
+    }
     let handed = enqueue_in(&deps.engines, &deps.outbox(), &mut tx, run, library, path)
         .await
         .map_err(db)?;
@@ -1492,7 +1642,7 @@ async fn enqueue_in(
         return Ok(false);
     }
     let actor = run.requested_by.as_deref().unwrap_or("sync");
-    let act = if run.record_first {
+    let mut act = if run.record_first {
         let mut act = controller_acts::new::record_remove(
             &run.integration,
             library,
@@ -1505,6 +1655,14 @@ async fn enqueue_in(
     } else {
         controller_acts::new::enqueue(&run.integration, library, path, Some(&run.id), actor)
     };
+    if run.recording {
+        act.subject = Some(("recording_run".into(), run.id.clone()));
+        act.request["recording"] = json!(true);
+        act.request["file"] = Value::Null;
+    }
+    if run.trial {
+        act.request["trial"] = json!(true);
+    }
     match sender.enqueue(tx, act).await {
         Ok(Enqueued::New(a) | Enqueued::Same(a)) => {
             store::set_run_act(tx.conn(), &run.id, Some(a.id)).await?;
@@ -1785,13 +1943,18 @@ pub async fn close(deps: &RunsDeps, run: &Run) -> Result<(), String> {
         && deps.engines.access.allows(&run.integration, RECORD_REMOVE)
         && let (Some(library), Some(path)) = (run.library.as_deref(), run.queue_path.as_deref())
     {
-        let act = controller_acts::new::record_remove(
+        let mut act = controller_acts::new::record_remove(
             &run.integration,
             library,
             path,
             Some(&run.id),
             "sync",
         );
+        if run.recording {
+            act.subject = Some(("recording_run".into(), run.id.clone()));
+            act.request["recording"] = json!(true);
+            act.request["file"] = Value::Null;
+        }
         match deps.outbox().enqueue(&mut tx, act).await {
             Ok(enqueued) => {
                 store::set_run_act(tx.conn(), &run.id, Some(enqueued.act().id))
@@ -1854,6 +2017,33 @@ fn held_by_another(e: &sqlx::Error) -> bool {
         .is_some_and(|c| c == "23505")
 }
 
+/// Check before reading a worker and again inside the transaction that reopens
+/// the run. A protection set during a slow worker read must stop the retry too.
+async fn check_retry(
+    conn: &mut sqlx::PgConnection,
+    deps: &RunsDeps,
+    run: &Run,
+) -> Result<(), RetryError> {
+    if super::protections::retry_protected(conn, &deps.engines, run).await? {
+        return Err(Refused::ReadOnly(super::protections::PROTECTED.to_string()).into());
+    }
+    Ok(())
+}
+
+/// Protect the last read through commit, including a concurrent first INSERT
+/// with no row to lock. This short shared lock allows other readers and retries.
+/// Take it only after all worker reads and the conditional run update.
+pub(super) async fn finish_retry(
+    tx: &mut JournalTx,
+    deps: &RunsDeps,
+    run: &Run,
+) -> Result<(), RetryError> {
+    sqlx::query("LOCK TABLE processing_protections IN SHARE MODE")
+        .execute(tx.conn())
+        .await?;
+    check_retry(tx.conn(), deps, run).await
+}
+
 /// Retry a run that failed: queued again in its class, marked so that once it is admitted Tdarr's
 /// record of its file is removed first (a no-op when Tdarr holds none) and then it is handed over;
 /// the toolkit skips the steps done. Refused while a Tdarr worker is on the file: an enqueue Tdarr
@@ -1872,6 +2062,36 @@ pub async fn retry(
         .ok_or_else(|| Refused::NotFound(id.to_string()))?;
     if run.state != FAILED {
         return Err(Refused::NotNow("Only a failed run can be retried".to_string()).into());
+    }
+    check_retry(&mut *deps.pool.acquire().await?, deps, &run).await?;
+    if run.trial {
+        let source = run.source_path.as_deref().unwrap_or_default();
+        if !store::open_of_any_source(&deps.pool, source)
+            .await?
+            .is_empty()
+        {
+            return Err(Refused::NotNow("The file has an open run".into()).into());
+        }
+        // Never send a retained output through the native retry that clears the folder.
+        let mut tx = deps.journal.begin(&deps.pool).await?;
+        let again = match store::retry_trial(tx.conn(), id, actor).await {
+            Ok(Some(again)) => again,
+            Ok(None) => {
+                return Err(Refused::NotNow(
+                    "Only a failed trial verification can be retried.".into(),
+                )
+                .into());
+            }
+            Err(e) if held_by_another(&e) => {
+                return Err(Refused::NotNow("The file has an open run".into()).into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        finish_retry(&mut tx, deps, &again).await?;
+        tx.append_one(run_event(CHANGED, &again, actor, json!({"retry": true})))
+            .await?;
+        tx.commit().await?;
+        return Ok(again);
     }
     // A hand-back that failed is handed back again: no new encode.
     if run
@@ -1906,6 +2126,12 @@ pub async fn retry(
     }
     let mut tx = deps.journal.begin(&deps.pool).await?;
     let stored = store::papers_in(tx.conn(), id).await?.and_then(|p| p.plan);
+    if let Some(value) = &stored
+        && let Ok(plan) = serde_json::from_value::<Plan>(value.clone())
+        && let Some(reason) = launcher_audio_issue(&plan, native_plan(value))
+    {
+        return Err(Refused::NotNow(reason.to_string()).into());
+    }
     if let Some(plan) = &stored
         && plan["output"]["to"] == "check_only"
     {
@@ -1929,6 +2155,7 @@ pub async fn retry(
         }
         Err(e) => return Err(e.into()),
     };
+    finish_retry(&mut tx, deps, &again).await?;
     tx.append_one(run_event(CHANGED, &again, actor, json!({"retry": true})))
         .await?;
     tx.commit().await?;
@@ -1972,9 +2199,10 @@ pub async fn cancel(
             .filter(|a| outbox::HOLDING.contains(&a.state.as_str()))
     {
         let cancel_pending_import = a.state == outbox::PENDING
-            && a.kind == super::handback::KIND
-            && a.action == crate::engines::arr::IMPORT_FILE
-            && a.request["phase"] != "rescan";
+            && (super::handback::is_recording(&a)
+                || (a.kind == super::handback::KIND
+                    && a.action == crate::engines::arr::IMPORT_FILE
+                    && a.request["phase"] != "rescan"));
         if cancel_pending_import {
             let need = crate::core::model::Need::act(
                 crate::core::model::Area::Processing,
@@ -2010,10 +2238,27 @@ pub async fn cancel(
     } else {
         (Vec::new(), None)
     };
-    let on = worker_on(&workers, &path, footprint.as_deref()).cloned();
+    let mut on = worker_on(&workers, &path, footprint.as_deref()).cloned();
     let mut tx = deps.journal.begin(&deps.pool).await?;
+    // A placement can attach while the worker status is being read. Never
+    // close over an unseen action or lose the receipt for an actual write.
+    let current = store::run_for_update(tx.conn(), id)
+        .await?
+        .filter(Run::is_open)
+        .ok_or_else(|| Refused::NotNow("The run has already closed".into()))?;
+    if run.trial && current.trial && current.state == super::model::VERIFYING {
+        on = None;
+    } else if current.state != run.state || current.act_id != run.act_id {
+        return Err(Refused::NotNow("The run moved on".into()).into());
+    }
     store::cancel_asked(tx.conn(), id).await?;
     if let Some(w) = on {
+        if current.recording {
+            deps.engines
+                .access
+                .refresh_locked(tx.conn(), &run.integration)
+                .await?;
+        }
         if !deps
             .engines
             .access
@@ -2024,16 +2269,37 @@ pub async fn cancel(
         let (Some(node), Some(worker)) = (w.node_id.as_deref(), w.id.as_deref()) else {
             return Err(Refused::NotNow("The worker names no node".to_string()).into());
         };
+        let job = if current.recording {
+            Some(
+                worker_acts::job_of(&w)
+                    .filter(|j| !j.trim().is_empty())
+                    .ok_or_else(|| {
+                        Refused::NotNow("The worker did not identify its current job.".into())
+                    })?,
+            )
+        } else {
+            None
+        };
         let mut act = worker_acts::Change::cancel(
             &run.integration,
             node,
             w.node.as_deref(),
             worker,
-            None,
+            job.as_deref(),
             w.file.as_deref(),
         )
         .act(&run.integration, &run.integration, actor);
         act.key = format!("cancel:{id}:{}", uuid::Uuid::new_v4());
+        if run.recording {
+            act.request["run"] = json!(id);
+            act.subject = Some(("recording_run".into(), run.id.clone()));
+            act.request["recording"] = json!(true);
+            act.request["file"] = Value::Null;
+        }
+        if run.trial {
+            act.request["run"] = json!(id);
+            act.request["trial"] = json!(true);
+        }
         match deps.outbox().enqueue(&mut tx, act).await {
             Ok(_) | Err(EnqueueError::Mismatch(_)) => {}
             Err(EnqueueError::Db(e)) => return Err(e.into()),
@@ -2052,7 +2318,14 @@ pub async fn cancel(
     let Some(closed) = store::move_run(
         tx.conn(),
         id,
-        &[QUEUED, STAGED, WAITING, WORKING, HANDING_BACK],
+        &[
+            QUEUED,
+            STAGED,
+            WAITING,
+            WORKING,
+            HANDING_BACK,
+            super::model::VERIFYING,
+        ],
         CANCELLED,
         None,
     )
@@ -2092,16 +2365,16 @@ fn read_json(path: &Path) -> Option<Value> {
 /// The result of a native run, written to its folder's result.json: the output is the file the
 /// graph moves beside the queue file, its stem with the plan's container ([`native_output`]),
 /// above zero bytes. Only the expected output of this attempt can establish success.
-fn native_result(folder: &Path, input: &Path, container: &str, named: &Path) -> Value {
+fn native_result(folder: &Path, input: &Path, container: &str, named: &Path, trial: bool) -> Value {
     use std::io::Write;
     let at = folder.join("result.json");
     let output = native_output(input, container);
-    let size = output
+    let metadata = output
         .as_ref()
         .and_then(|p| std::fs::symlink_metadata(p).ok())
-        .filter(std::fs::Metadata::is_file)
-        .map(|m| m.len());
-    let result = if !input.is_file() {
+        .filter(std::fs::Metadata::is_file);
+    let size = metadata.as_ref().map(std::fs::Metadata::len);
+    let mut result = if !input.is_file() {
         json!({"ok": false, "reason": "The queue file is gone from the run folder"})
     } else {
         match (output, size) {
@@ -2115,6 +2388,15 @@ fn native_result(folder: &Path, input: &Path, container: &str, named: &Path) -> 
             }
         }
     };
+    if trial && result["ok"] == true {
+        let Some(version) = metadata
+            .as_ref()
+            .and_then(|m| super::handback::trial_version(m).ok())
+        else {
+            return json!({"ok":false, "reason":"Cannot identify the native trial output"});
+        };
+        result["output"]["version"] = version;
+    }
     let part = folder.join(format!(".result.{}.tmp", uuid::Uuid::new_v4().simple()));
     let written = (|| -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
@@ -2180,7 +2462,14 @@ pub fn steps_now(steps: &[StepRow], evidence: &[Option<Value>], worked_on: bool)
                     .to_string();
                     s.started = at(&e["started"]);
                     s.ended = at(&e["ended"]);
-                    s.evidence = Some(e.clone());
+                    // Only the controller may record the outcome of its own checks.
+                    let mut evidence = e.clone();
+                    if let Some(fields) = evidence.as_object_mut() {
+                        fields.remove("handback");
+                    } else {
+                        evidence = json!({"ok": false, "reason": "Invalid worker step record"});
+                    }
+                    s.evidence = Some(evidence);
                 }
                 None if worked_on && i == next => {
                     s.state = WORKING.to_string();
@@ -2245,6 +2534,10 @@ pub async fn follow(
         && stored
             .as_ref()
             .is_some_and(|p| p["output"]["to"] == "check_only");
+    let belongs = |f: &crate::engines::WorkerFile| {
+        run.library.as_deref().is_some_and(|id| !id.is_empty()) && f.library == run.library
+    };
+    let record = record.filter(|f| !run.trial || belongs(f));
     let native_run = stored.as_ref().is_some_and(native_plan);
     let container = stored.as_ref().map(native_container).unwrap_or_default();
     // A native run's output beside the queue file: Tdarr's record of it decides while the queue
@@ -2260,7 +2553,7 @@ pub async fn follow(
     };
     let record = match output {
         Some(output) => match processor.file(&output).await {
-            Ok(FileAnswer::Known(f)) => Some(f),
+            Ok(FileAnswer::Known(f)) if !run.trial || belongs(&f) => Some(f),
             Ok(_) => record,
             Err(e) => return Err(e.to_string()),
         },
@@ -2288,8 +2581,9 @@ pub async fn follow(
         None if native_run && finished && worker.is_none() && run.cancel_asked_at.is_none() => {
             let dir = PathBuf::from(folder);
             let container = container.clone();
+            let trial = run.trial;
             let written = native_job(&deps.roots().await, run, move |pinned, input| {
-                Ok(native_result(pinned, input, &container, &dir))
+                Ok(native_result(pinned, input, &container, &dir, trial))
             })
             .await?;
             if written["ok"] == true {
@@ -2340,6 +2634,16 @@ pub async fn follow(
     }
 
     let mut tx = deps.journal.begin(&deps.pool).await.map_err(db)?;
+    if run.trial {
+        let current = store::run_for_update(tx.conn(), &run.id)
+            .await
+            .map_err(db)?;
+        if !current.is_some_and(|r| {
+            r.trial && r.state == run.state && r.cancel_asked_at == run.cancel_asked_at
+        }) {
+            return Ok(Moved::No);
+        }
+    }
     for s in &now {
         store::set_step(tx.conn(), s).await.map_err(db)?;
     }
@@ -2377,7 +2681,7 @@ pub async fn follow(
                 .await
                 .map_err(db)?
             {
-                if state == HANDING_BACK {
+                if state == HANDING_BACK || state == super::model::VERIFYING {
                     tx.append_one(run_event(CHANGED, &m, "sync", json!({"result": result})))
                         .await
                         .map_err(db)?;
@@ -2500,6 +2804,9 @@ pub fn decide(
                 if r["ok"].as_bool() == Some(true) && r["not_needed"].as_bool() == Some(true) =>
             {
                 Next::Close(NOT_NEEDED, r["reason"].as_str().map(str::to_string))
+            }
+            Some(r) if r["ok"].as_bool() == Some(true) && run.trial => {
+                Next::To(super::model::VERIFYING)
             }
             Some(r) if r["ok"].as_bool() == Some(true) => Next::To(HANDING_BACK),
             Some(r) => Next::Fail(
@@ -2644,6 +2951,35 @@ impl Handler for RunsJob {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_worker_step_cannot_supply_controller_verification() {
+        let step = StepRow {
+            run: "trial".into(),
+            index: 0,
+            kind: "verify".into(),
+            state: "waiting".into(),
+            started: None,
+            ended: None,
+            evidence: None,
+            tdarr_job: None,
+        };
+        for malformed in [json!(true), json!([]), Value::Null, json!("not a step")] {
+            let steps = steps_now(std::slice::from_ref(&step), &[Some(malformed)], false);
+            assert_eq!(steps[0].state, "failed");
+            assert_eq!(steps[0].evidence.as_ref().unwrap()["ok"], false);
+        }
+        for ok in [true, false] {
+            let incoming = json!({"ok":ok, "reason":"worker note",
+                "handback":{"ok":true,"checks":[{"check":"size","ok":true}]}});
+            let steps = steps_now(std::slice::from_ref(&step), &[Some(incoming)], false);
+            assert_eq!(steps[0].state, if ok { "done" } else { "failed" });
+            assert_eq!(
+                steps[0].evidence,
+                Some(json!({"ok":ok, "reason":"worker note"}))
+            );
+        }
+    }
+
     /// A native run's queue file never shares a name with what the graph moves beside it, and
     /// its result.json names the one output, or says why not.
     #[test]
@@ -2662,7 +2998,7 @@ mod tests {
         let input = dir.join("Movie.2001.source");
         std::fs::write(&input, b"in").unwrap();
         std::fs::write(dir.join("run.json"), b"{}").unwrap();
-        let none = native_result(&dir, &input, "mkv", &dir);
+        let none = native_result(&dir, &input, "mkv", &dir, false);
         assert_eq!(none["ok"], false);
         assert_eq!(
             none["reason"],
@@ -2670,20 +3006,20 @@ mod tests {
         );
         // A stale success cannot substitute for the output.
         std::fs::write(dir.join("result.json"), r#"{"ok":true}"#).unwrap();
-        assert_eq!(native_result(&dir, &input, "mkv", &dir), none);
+        assert_eq!(native_result(&dir, &input, "mkv", &dir, false), none);
         std::fs::remove_file(dir.join("result.json")).unwrap();
         // Only `<stem>.<container>` above zero bytes is the output: any other file is not.
         std::fs::write(dir.join("Other.mkv"), b"output").unwrap();
-        assert_eq!(native_result(&dir, &input, "mkv", &dir)["ok"], false);
+        assert_eq!(native_result(&dir, &input, "mkv", &dir, false)["ok"], false);
         std::fs::remove_file(dir.join("result.json")).unwrap();
         std::fs::write(dir.join("Movie.2001.mkv"), b"").unwrap();
         assert_eq!(
-            native_result(&dir, &input, "mkv", &dir)["reason"],
+            native_result(&dir, &input, "mkv", &dir, false)["reason"],
             "Tdarr's output .mkv in the run folder is empty"
         );
         std::fs::remove_file(dir.join("result.json")).unwrap();
         std::fs::write(dir.join("Movie.2001.mkv"), b"output").unwrap();
-        let one = native_result(&dir, &input, "mkv", &dir);
+        let one = native_result(&dir, &input, "mkv", &dir, false);
         assert_eq!(one["ok"], true);
         assert_eq!(one["output"]["size"], 6);
         assert!(
@@ -2695,11 +3031,11 @@ mod tests {
         assert_eq!(read_json(&dir.join("result.json")), Some(one));
         std::fs::remove_file(dir.join("result.json")).unwrap();
         std::fs::write(dir.join("Movie.2001.mp4"), b"x").unwrap();
-        assert_eq!(native_result(&dir, &input, "mp4", &dir)["ok"], true);
+        assert_eq!(native_result(&dir, &input, "mp4", &dir, false)["ok"], true);
         std::fs::remove_file(dir.join("result.json")).unwrap();
         std::fs::remove_file(&input).unwrap();
         assert_eq!(
-            native_result(&dir, &input, "mkv", &dir)["reason"],
+            native_result(&dir, &input, "mkv", &dir, false)["reason"],
             "The queue file is gone from the run folder"
         );
         // A native run goes to its variant's flow and library; any other to the flow's own.
@@ -2761,11 +3097,11 @@ mod tests {
         assert!(clear_native_attempt(&dir, &input, "../other").is_err());
         assert!(clear_native_attempt(&dir, &dir.join("nested/Film.source"), "mkv").is_err());
         // The first attempt made nothing: not ok.
-        assert_eq!(native_result(&dir, &input, "mkv", &dir)["ok"], false);
+        assert_eq!(native_result(&dir, &input, "mkv", &dir, false)["ok"], false);
         // The retry: the attempt is cleared, Tdarr makes the output, and that is what is read.
         clear_native_attempt(&dir, &input, "mkv").unwrap();
         std::fs::write(dir.join("Film.mkv"), b"new encode").unwrap();
-        let again = native_result(&dir, &input, "mkv", &dir);
+        let again = native_result(&dir, &input, "mkv", &dir, false);
         assert_eq!(again["ok"], true, "{again}");
         assert_eq!(again["output"]["size"], 10);
         // A second retry: the old output goes too, so the size read is the new encode's.
@@ -2774,7 +3110,7 @@ mod tests {
         assert!(input.is_file() && dir.join("run.json").is_file());
         std::fs::write(dir.join("Film.mkv"), b"x").unwrap();
         assert_eq!(
-            native_result(&dir, &input, "mkv", &dir)["output"]["size"],
+            native_result(&dir, &input, "mkv", &dir, false)["output"]["size"],
             1
         );
         std::fs::remove_dir_all(&dir).unwrap();

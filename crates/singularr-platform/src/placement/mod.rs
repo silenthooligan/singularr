@@ -14,6 +14,12 @@ pub use filesystem::{place, stage_input};
 #[cfg(target_os = "linux")]
 pub mod socket;
 
+/// Owner action for an import whose slot and recovery journal cannot share a link.
+pub const MOUNT_MISMATCH: &str =
+    "Library folder is on another mount. Add that mount as a separate library root.";
+/// The library was reopened on a different mount while a journal was still held.
+pub const JOURNAL_MISMATCH: &str = "Placement mount changed. Check the library and recovery folder mounts, then restart the worker.";
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Content {

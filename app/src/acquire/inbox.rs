@@ -23,6 +23,8 @@ pub struct Budgeted {
     pub pool: PgPool,
     pub source: String,
     pub endpoint: Arc<dyn QueryEndpoint>,
+    /// A standalone owner check needs only its capabilities request.
+    pub standalone: bool,
 }
 fn throttled() -> OutboundError {
     OutboundError::Status {
@@ -31,15 +33,134 @@ fn throttled() -> OutboundError {
         status: 429,
     }
 }
+
+/// The same shared account window is used for a read-only rehearsal and a
+/// reservation under the account lock. A read never claims part of the window.
+/// The stricter allowance of all sources on an account applies to all of them.
+const WINDOWS: &str = "
+WITH limits AS (
+    SELECT account_key, min(daily_limit) AS daily,
+           min(daily_limit-CASE WHEN manual_reserve>0 THEN greatest(manual_reserve,2) ELSE 0 END) AS background,
+           coalesce(min(nullif(hourly_limit,0)),2147483647) AS hourly,
+           CASE WHEN bool_or(manual_reserve>0) THEN 2 ELSE 0 END AS hourly_reserve
+    FROM release_collectors
+    WHERE $1::text IS NULL OR account_key=$1
+    GROUP BY account_key
+), windows AS (
+    SELECT l.account_key,
+           u.day_used,u.hour_used,
+           remaining.interactive>0 AND d.until_at IS NULL AS manual_ok,
+           remaining.scheduled>0 AND d.until_at IS NULL AS background_ok,
+           CASE WHEN d.until_at IS NULL THEN greatest(0,remaining.interactive) ELSE 0 END AS live_left,
+           CASE WHEN d.until_at IS NULL THEN greatest(0,remaining.scheduled) ELSE 0 END AS poll_left,
+           d.until_at AS cooldown
+    FROM limits l
+    CROSS JOIN LATERAL (
+        SELECT count(*) AS day_used,
+               count(*) FILTER (WHERE requested_at>now()-interval '1 hour') AS hour_used
+        FROM release_query_usage u
+        WHERE u.account_key=l.account_key AND requested_at>now()-interval '24 hours'
+    ) u
+    CROSS JOIN LATERAL (
+        SELECT least(l.daily-u.day_used,l.hourly-u.hour_used) AS interactive,
+               least(l.background-u.day_used,l.hourly-l.hourly_reserve-u.hour_used) AS scheduled
+    ) remaining
+    LEFT JOIN release_cooldowns d ON d.account_key=l.account_key AND d.until_at>now()
+)";
+
+/// Direct source facts. Budget, collection and live searches are independent.
+/// A successful collection does not prove the provider will accept a live search.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRoute {
+    pub source: String,
+    pub revision: i64,
+    pub protocol: String,
+    pub enabled: bool,
+    pub accepts_kind: bool,
+    /// Configuration, media choice, endpoint and remaining account budget only.
+    pub configured_for_search: bool,
+    /// False when blocked. Without a fresh capability read and a slot the result is unknown.
+    pub live_search: Option<bool>,
+    /// Limit across all sources. A rehearsal does not claim a slot.
+    pub search_job_limit: usize,
+    pub live_block: Option<&'static str>,
+    pub collection: String,
+    pub background_budget: Option<bool>,
+    pub cooldown_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_collection: Option<chrono::DateTime<chrono::Utc>>,
+    pub collection_gap: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Validate the endpoint locally. The response excludes endpoint, credential, options,
+/// account name, item data and upstream error text from the result.
+pub async fn source_routes(
+    pool: &PgPool,
+    config: &Config,
+    movie: bool,
+) -> AppResult<Vec<SourceRoute>> {
+    let sql = format!(
+        "{WINDOWS}
+        SELECT n.id::text,n.revision,n.protocol,n.enabled,n.preferences,n.endpoint,
+               c.mode,c.last_ok,c.gap_at,w.manual_ok,w.background_ok,w.cooldown
+        FROM native_indexers n
+        LEFT JOIN release_collectors c ON c.source_id=n.id
+        LEFT JOIN windows w ON w.account_key=c.account_key ORDER BY n.id"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(None::<String>)
+        .fetch_all(pool)
+        .await?;
+    let mut routes = Vec::with_capacity(rows.len());
+    for row in rows {
+        let prefs: sqlx::types::Json<singularr_sdk::indexers::IndexerPreferences> =
+            row.try_get("preferences")?;
+        let enabled: bool = row.try_get("enabled")?;
+        let budget: Option<bool> = row.try_get("manual_ok")?;
+        let block = if !enabled {
+            Some("Source disabled")
+        } else if let Some(reason) = feeds::live_block(&prefs, movie) {
+            Some(reason)
+        } else if feeds::address(config, row.try_get::<&str, _>("endpoint")?).is_err() {
+            Some("Connection settings unavailable")
+        } else if budget == Some(false) {
+            Some("Account limit or cooldown")
+        } else {
+            None
+        };
+        routes.push(SourceRoute {
+            source: format!("feed-{}", row.try_get::<String, _>("id")?),
+            revision: row.try_get("revision")?,
+            protocol: row.try_get("protocol")?,
+            enabled,
+            accepts_kind: if movie { prefs.movies } else { prefs.episodes },
+            configured_for_search: block.is_none(),
+            live_search: block.map(|_| false),
+            search_job_limit: super::native::SOURCE_LIMIT,
+            live_block: block,
+            collection: row
+                .try_get::<Option<String>, _>("mode")?
+                .unwrap_or_else(|| "off".into()),
+            background_budget: row.try_get("background_ok")?,
+            cooldown_until: row.try_get("cooldown")?,
+            last_collection: row.try_get("last_ok")?,
+            collection_gap: row.try_get("gap_at")?,
+        });
+    }
+    Ok(routes)
+}
+
 pub(crate) async fn reserve(
     pool: &PgPool,
     source: &str,
     background: bool,
+    capabilities: bool,
 ) -> Result<Option<String>, OutboundError> {
     async fn run(
         pool: &PgPool,
         source: &str,
         bg: bool,
+        caps: bool,
     ) -> Result<Result<Option<String>, OutboundError>, sqlx::Error> {
         let mut tx = pool.begin().await?;
         let row =
@@ -62,7 +183,15 @@ pub(crate) async fn reserve(
         if current.as_deref() != Some(&key) {
             return Ok(Err(OutboundError::AuthorityUnavailable));
         }
-        let available:bool=sqlx::query_scalar("SELECT (SELECT count(*) FROM release_query_usage WHERE account_key=$1 AND requested_at>now()-interval '24 hours') < (SELECT min(daily_limit-CASE WHEN $2 THEN manual_reserve ELSE 0 END) FROM release_collectors WHERE account_key=$1) AND (SELECT count(*) FROM release_query_usage WHERE account_key=$1 AND requested_at>now()-interval '1 hour') < coalesce((SELECT min(nullif(hourly_limit,0)) FROM release_collectors WHERE account_key=$1),2147483647) AND NOT EXISTS(SELECT 1 FROM release_cooldowns WHERE account_key=$1 AND until_at>now())").bind(&key).bind(bg).fetch_one(&mut *tx).await?;
+        let sql = format!(
+            "{WINDOWS} SELECT CASE WHEN $2 THEN background_ok WHEN $3 THEN live_left>=2 ELSE manual_ok END FROM windows"
+        );
+        let available: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(&key)
+            .bind(bg)
+            .bind(caps)
+            .fetch_one(&mut *tx)
+            .await?;
         if !available {
             return Ok(Err(throttled()));
         }
@@ -73,10 +202,30 @@ pub(crate) async fn reserve(
         tx.commit().await?;
         Ok(Ok(Some(key)))
     }
-    run(pool, source, background)
+    run(pool, source, background, capabilities)
         .await
         .map_err(|_| OutboundError::AuthorityUnavailable)?
 }
+/// Rate limits apply to the saved account, including a worker login check.
+pub(crate) async fn cooldown(
+    pool: &PgPool,
+    key: &str,
+    retry_after: Option<&str>,
+) -> Result<(), OutboundError> {
+    let wait = retry_after
+        .and_then(|s| {
+            s.parse::<i64>().ok().or_else(|| {
+                chrono::DateTime::parse_from_rfc2822(s)
+                    .ok()
+                    .map(|t| t.timestamp() - chrono::Utc::now().timestamp())
+            })
+        })
+        .unwrap_or(900)
+        .clamp(1, 315360000);
+    sqlx::query("INSERT INTO release_cooldowns VALUES($1,now()+make_interval(secs=>$2)) ON CONFLICT(account_key) DO UPDATE SET until_at=greatest(release_cooldowns.until_at,excluded.until_at)").bind(key).bind(wait as f64).execute(pool).await.map_err(|_|OutboundError::AuthorityUnavailable)?;
+    Ok(())
+}
+
 #[async_trait]
 impl QueryEndpoint for Budgeted {
     async fn get(&self, params: &[(&str, String)]) -> Result<OutResponse, OutboundError> {
@@ -89,24 +238,16 @@ impl QueryEndpoint for Budgeted {
         let key = if spool {
             None
         } else {
-            reserve(&self.pool, &self.source, bg).await?
+            // Inventory is fetched across sources before their searches.
+            // Leave the last query for one of the ready sources.
+            let caps = !self.standalone && params.iter().any(|(k, v)| *k == "t" && v == "caps");
+            reserve(&self.pool, &self.source, bg, caps).await?
         };
         let res = self.endpoint.once(params).await?;
         if res.status == 429
             && let Some(key) = key
         {
-            let wait = res
-                .header("retry-after")
-                .and_then(|s| {
-                    s.parse::<i64>().ok().or_else(|| {
-                        chrono::DateTime::parse_from_rfc2822(s)
-                            .ok()
-                            .map(|t| t.timestamp() - chrono::Utc::now().timestamp())
-                    })
-                })
-                .unwrap_or(900)
-                .clamp(1, 315360000);
-            sqlx::query("INSERT INTO release_cooldowns VALUES($1,now()+make_interval(secs=>$2)) ON CONFLICT(account_key) DO UPDATE SET until_at=greatest(release_cooldowns.until_at,excluded.until_at)").bind(key).bind(wait as f64).execute(&self.pool).await.map_err(|_|OutboundError::AuthorityUnavailable)?;
+            cooldown(&self.pool, &key, res.header("retry-after")).await?;
         }
         singularr_platform::outbound::expect_ok("https://indexer.invalid/feed", &res)?;
         Ok(res)
@@ -182,7 +323,21 @@ pub async fn configure(pool: &PgPool, id: &str, s: CollectorSettings) -> AppResu
     Ok(true)
 }
 pub async fn status(pool: &PgPool) -> AppResult<Vec<Value>> {
-    Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',n.id,'name',n.name,'mode',coalesce(c.mode,'off'),'account',coalesce(c.account_key,''),'dailyLimit',coalesce(c.daily_limit,120),'hourlyLimit',coalesce(c.hourly_limit,0),'hourlyUsed',(SELECT count(*) FROM release_query_usage u WHERE u.account_key=c.account_key AND requested_at>now()-interval '1 hour'),'manualReserve',coalesce(c.manual_reserve,12),'intervalMinutes',coalesce(c.interval_minutes,30),'revision',coalesce(c.revision,0),'used',(SELECT count(*) FROM release_query_usage u WHERE u.account_key=c.account_key AND requested_at>now()-interval '24 hours'),'lastSuccess',c.last_ok,'nextCheck',greatest(c.next_at,d.until_at),'coverage',coalesce(c.coverage,'Collection off'),'gapSince',c.gap_at) FROM native_indexers n LEFT JOIN release_collectors c ON c.source_id=n.id LEFT JOIN release_cooldowns d USING(account_key) ORDER BY lower(n.name)").fetch_all(pool).await?)
+    let sql = format!("{WINDOWS}
+        SELECT jsonb_build_object(
+            'id',n.id,'name',n.name,'mode',coalesce(c.mode,'off'),'account',coalesce(c.account_key,''),
+            'dailyLimit',coalesce(c.daily_limit,120),'hourlyLimit',coalesce(c.hourly_limit,0),
+            'hourlyUsed',coalesce(w.hour_used,0),'manualReserve',coalesce(c.manual_reserve,12),
+            'liveRemaining',w.live_left,'collectionRemaining',w.poll_left,'cooldownUntil',w.cooldown,
+            'intervalMinutes',coalesce(c.interval_minutes,30),'revision',coalesce(c.revision,0),
+            'used',coalesce(w.day_used,0),'lastSuccess',c.last_ok,'nextCheck',greatest(c.next_at,w.cooldown),
+            'coverage',coalesce(c.coverage,'Collection off'),'gapSince',c.gap_at)
+        FROM native_indexers n LEFT JOIN release_collectors c ON c.source_id=n.id
+        LEFT JOIN windows w ON w.account_key=c.account_key ORDER BY lower(n.name)");
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(None::<String>)
+        .fetch_all(pool)
+        .await?)
 }
 
 async fn record(

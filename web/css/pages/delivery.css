@@ -1,0 +1,39 @@
+/* Evidence and recovery in the desktop inspectors. */
+@media (min-width: 901px) {
+  .dl-summary {
+    display: grid;
+    gap: 8px;
+    margin-block: 14px;
+    padding: 14px 16px;
+    border: 1px solid var(--line, #80776b66);
+    border-radius: 10px;
+    background: var(--surface, #8881);
+    overflow-wrap: anywhere;
+  }
+  .dl-summary header, .dl-summary nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+  }
+  .dl-summary header { justify-content: space-between; }
+  .dl-summary header > strong { color: var(--tone); }
+  .dl-summary header > strong::before {
+    content: "";
+    display: inline-block;
+    background: currentColor;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 8px;
+  }
+  .dl-recovery { color: var(--muted); line-height: 1.5; margin-block: 10px; }
+  [data-recovery-actions]:empty { display: none; }
+  .dl-summary p { margin: 0; }
+  .dl-summary small, .dl-detail { color: var(--muted); }
+  .dl-summary code { white-space: nowrap; overflow: auto; }
+  .dl-summary > * { min-width: 0; }
+  .dl-summary nav { margin-top: 4px; }
+  .dl-log summary { cursor: pointer; font-weight: 600; padding-block: 4px; }
+  .dl-log .mq-timeline { margin-block: 8px; }
+}

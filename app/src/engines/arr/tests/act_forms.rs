@@ -376,6 +376,17 @@ fn only_the_declared_forms_pass_whatever_the_access() {
                     json_body(&json!({"ids": [7]})),
                 ] {
                     let err = check(method, &concrete, &body).unwrap_err();
+                    if kind == ArrKind::Radarr
+                        && matches!(body, Body::None)
+                        && matches!(
+                            (method, concrete.as_str()),
+                            (Method::Delete, "/api/v3/moviefile/7")
+                                | (Method::Post, "/api/v3/history/failed/7")
+                        )
+                    {
+                        assert!(matches!(err, OutboundError::NotAllowed { .. }));
+                        continue;
+                    }
                     assert!(
                         matches!(err, OutboundError::NotListed { .. }),
                         "{word} {concrete}: {err:?}"
@@ -400,7 +411,7 @@ fn acting_never_reaches_what_shuts_down_deletes_or_configures() {
         let never = calls(kind).never;
         assert_eq!(
             never.len(),
-            NEVER.len() + if kind == ArrKind::Radarr { 4 } else { 6 }
+            NEVER.len() + if kind == ArrKind::Radarr { 3 } else { 6 }
         );
         for declared in &never {
             let path = declared.replace("{id}", "7").replace("{any}", "naming");

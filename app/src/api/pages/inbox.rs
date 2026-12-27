@@ -1,6 +1,6 @@
-//! A bounded window over the request history. Signed keys distinguish synced
-//! requests from owner-visible episode intents inside SQL only.
-use super::model::{InboxCount, InboxEpisode, InboxWindow, RequestsPage};
+//! Request history with typed row keys for synced requests, receipts and owner actions.
+mod connected;
+use super::model::{InboxCount, InboxEpisode, InboxNative, InboxWindow, RequestsPage};
 use super::requests;
 use crate::api::state::AppState;
 use crate::core::error::{AppError, AppResult};
@@ -18,7 +18,8 @@ pub(super) struct InboxQuery {
     pub(super) person: Option<String>,
     /// All words must match the title, requester, scope, status or quality target.
     q: Option<String>,
-    /// all, waiting, moving, available or declined.
+    /// all, waiting, attention, moving, available or declined.
+    /// Attention includes failed deliveries, stalled work and missing files.
     status: Option<String>,
     movie_page: Option<u32>,
     show_page: Option<u32>,
@@ -29,8 +30,12 @@ pub(super) struct InboxQuery {
     /// Column and direction, for example title:asc or at:desc.
     movie_sort: Option<String>,
     show_sort: Option<String>,
-    /// Include one synced request by its r-ID, even if it lies outside the window.
+    /// Include a synced r-ID or an owner-visible connected-ID outside the window.
     focus: Option<String>,
+    /// Limit the owner's window to Connected requests. Cannot be combined with focus.
+    connected: Option<bool>,
+    /// Include Native requests in the same counts, ordering and pages. Owner only.
+    native: Option<bool>,
 }
 
 fn sorting(raw: Option<&str>, kind: &str) -> AppResult<(String, bool)> {
@@ -83,7 +88,7 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
             .collect();
     if !matches!(
         status,
-        "all" | "waiting" | "moving" | "available" | "declined"
+        "all" | "waiting" | "attention" | "moving" | "available" | "declined"
     ) || movie_size > 250
         || show_size > 250
         || q.movie_page == Some(0)
@@ -93,11 +98,33 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
     {
         return Err(AppError::bad_request("Invalid inbox filter or page size"));
     }
+    let connected_only = q.connected.unwrap_or(false);
+    if connected_only && (!owner || q.focus.is_some()) {
+        return Err(AppError::bad_request("Invalid Connected request filter"));
+    }
+    let native_window = q.native.unwrap_or(false);
+    if native_window && (!owner || connected_only) {
+        return Err(AppError::bad_request("Invalid Native request filter"));
+    }
+    let show_manager =
+        state.config.integrations.iter().any(|i| {
+            i.kind == crate::core::config::IntegrationType::Sonarr && i.configured_manager()
+        });
     let person = q.person.as_deref().map(|s| number(s, "u-")).transpose()?;
-    let focus = q.focus.as_deref().map(|s| number(s, "r-")).transpose()?;
+    let (focus, receipt_focus) = match q.focus.as_deref() {
+        Some(id) if owner && id.starts_with("connected-") => {
+            (None, Some(number(id, "connected-")?))
+        }
+        Some(id) => (Some(number(id, "r-")?), None),
+        None => (None, None),
+    };
     let (movies, _) = sorting(q.movie_sort.as_deref(), "movie")?;
     let (shows, seasons) = sorting(q.show_sort.as_deref(), "show")?;
     let sql = include_str!("../../requests/inbox.sql")
+        .replace(
+            "/*CONNECTED*/",
+            include_str!("../../requests/connected/inbox.sql"),
+        )
         .replace("/*MOVIE_SORT*/", &movies)
         .replace("/*SHOW_SORT*/", &shows)
         .replace("/*SEASON_SORT*/", if seasons { "true" } else { "false" });
@@ -115,7 +142,14 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
             downloading.push(m.title_id);
         }
     }
-    type Group = (String, String, i64, i64, Vec<i64>);
+    type Group = (
+        String,
+        String,
+        i64,
+        i64,
+        Vec<String>,
+        sqlx::types::Json<Vec<connected::Receipt>>,
+    );
     let groups = sqlx::query_as::<_, Group>(sqlx::AssertSqlSafe(sql))
         .bind(owner)
         .bind(stuck)
@@ -128,12 +162,21 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
         .bind(i64::from(q.movie_page.unwrap_or(1)))
         .bind(i32::from(show_size))
         .bind(i64::from(q.show_page.unwrap_or(1)))
+        .bind(receipt_focus)
+        .bind(focus)
+        .bind(connected_only)
+        .bind(native_window)
         .fetch_all(&state.pool)
         .await?;
     let mut counts = Vec::new();
     let mut keys = Vec::new();
-    for (kind, bucket, overall, matched, ids) in groups {
-        if bucket == "page" {
+    let mut receipts = std::collections::BTreeMap::new();
+    let mut focused_receipt = false;
+    for (kind, bucket, overall, matched, ids, items) in groups {
+        receipts.extend(items.0.into_iter().map(|r| (r.id, r)));
+        if bucket == "focus" {
+            focused_receipt = true;
+        } else if bucket == "page" {
             keys.extend(ids);
         } else {
             counts.push(InboxCount {
@@ -144,13 +187,41 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
             });
         }
     }
-    let mut synced: Vec<_> = keys.iter().copied().filter(|id| *id > 0).collect();
+    let ids_for = |prefix: &str| -> Vec<i64> {
+        keys.iter()
+            .filter_map(|key| key.strip_prefix(prefix)?.parse().ok())
+            .collect()
+    };
+    let mut synced = ids_for("r-");
     if let Some(id) = focus
+        && !focused_receipt
         && !synced.contains(&id)
     {
         synced.push(id);
     }
-    let episodes: Vec<_> = keys.iter().filter(|id| **id < 0).map(|id| -id).collect();
+    let native = if native_window {
+        let ids = ids_for("native-");
+        Some(if ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as::<_, InboxNative>(
+                "SELECT i.id,i.kind,i.tmdb_id,i.title,i.year,i.seasons,i.episode_number,
+                        i.display_name AS requested_by,i.created_at AS asked_at,i.state,
+                        n.status AS native_state,n.reason AS native_reason,n.seasons AS native_seasons,
+                        r.approved_edition AS native_edition,
+                        ($2 AND n.status='requested' AND i.kind='show' AND i.episode_number IS NOT NULL
+                            AND EXISTS (SELECT FROM episode_fulfillment_facts f WHERE f.id=i.id AND f.state='requested'))
+                            AS manager_choice,
+                        CASE WHEN i.outcome #>> '{gate,result}' = 'trim'
+                             THEN i.outcome #>> '{gate,reason}' END AS trimmed
+                 FROM request_intents i JOIN native_request_states n ON n.id=i.id
+                 LEFT JOIN native_requests r ON r.intent_id=i.id WHERE i.id=ANY($1)"
+            ).bind(ids).bind(show_manager).fetch_all(&state.pool).await?
+        })
+    } else {
+        None
+    };
+    let episodes = ids_for("episode-");
     let episodes = if episodes.is_empty() {
         Vec::new()
     } else {
@@ -165,19 +236,13 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
     };
     let rows = inbox_rows(&state.pool, &synced).await?;
     let mut answer = requests::enrich(state, rows, Vec::new(), true).await?;
-    let order = keys
-        .into_iter()
-        .map(|id| {
-            if id > 0 {
-                format!("r-{id}")
-            } else {
-                format!("episode-{}", -id)
-            }
-        })
-        .collect();
+    answer
+        .requests
+        .extend(receipts.into_values().map(connected::Receipt::item));
     answer.window = Some(InboxWindow {
         counts,
-        order,
+        native,
+        order: keys,
         episodes,
     });
     Ok(answer)

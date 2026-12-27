@@ -221,7 +221,11 @@ async fn the_manager_and_download_passes_run_as_jobs() {
         &fixture("radarr_movie.json"),
         &movie_files.to_string(),
     );
-    record_sonarr(&recorded, &fixture("sonarr_episodefile.json"));
+    let mut episodes: serde_json::Value =
+        serde_json::from_str(&fixture("sonarr_episodefile.json")).unwrap();
+    episodes[0]["indexerFlags"] = serde_json::json!(9);
+    episodes[1]["indexerFlags"] = serde_json::json!(513);
+    record_sonarr(&recorded, &episodes.to_string());
     recorded.answer(
         Method::Get,
         &format!("{SONARR}/api/v3/history"),
@@ -313,6 +317,28 @@ async fn the_manager_and_download_passes_run_as_jobs() {
         book.files[&movie_files[0]["id"].as_i64().unwrap()].indexer_flags,
         row.indexer_flags
     );
+    // The same flag names have a different bitmask on a series. A
+    // partially recognized report must survive persistence as unknown.
+    for (episode, expected) in [
+        (
+            &episodes[0],
+            Some(vec!["Freeleech".to_owned(), "Internal".to_owned()]),
+        ),
+        (&episodes[1], None),
+    ] {
+        let id: i64 = sqlx::query_scalar(
+            "SELECT id FROM copies WHERE engine = 'sonarr' AND engine_file_id = $1",
+        )
+        .bind(episode["id"].as_i64().unwrap())
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        let held = singularr::catalog::store::copy(&t.pool, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.file_facts().indexer_flags, expected);
+    }
     // The claims: Radarr's queue and history, Sonarr's queue.
     let claimed: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT manager, source, count(*) FROM download_claims GROUP BY 1, 2 ORDER BY 1, 2",
@@ -471,6 +497,13 @@ async fn the_manager_and_download_passes_run_as_jobs() {
         serde_json::json!(["radarr:titles", "radarr:queue", "radarr:history"])
     );
     // An existing install may have a recent full-scan marker and only pre-upgrade file facts.
+    // Restore the original explicit zero reports for the legacy refresh.
+    recorded.answer(
+        Method::Get,
+        &format!("{SONARR}/api/v3/episodefile?seriesId=1"),
+        200,
+        &fixture("sonarr_episodefile.json"),
+    );
     sqlx::query(
         "UPDATE copies SET indexer_flags = NULL, facts_hash = 'legacy' WHERE engine = 'sonarr'",
     )
@@ -860,8 +893,15 @@ async fn an_act_of_the_environment_names_the_actions_new_since_the_last_start() 
     .fetch_all(&t.pool)
     .await
     .unwrap();
-    // Radarr's six, Sonarr's five and the grab of the qBittorrent the state lists.
-    assert_eq!(recorded.len(), 12, "{recorded:?}");
+    // Ten for Radarr, five for Sonarr, a grab for qBittorrent and a request for Seerr.
+    for action in ["delete-file", "mark-failed", "manage-folders"] {
+        assert!(recorded.contains(&("radarr".to_owned(), action.to_owned())));
+        assert!(!book.allows("radarr", action));
+    }
+    assert!(recorded.contains(&("radarr".to_owned(), "import-edit".to_owned())));
+    assert!(!book.allows("radarr", "import-edit"));
+    assert!(recorded.contains(&("seerr".to_owned(), "request".to_owned())));
+    assert_eq!(recorded.len(), 17, "{recorded:?}");
 
     // The last start knew three of Radarr's four actions and two of Sonarr's.
     sqlx::query(
@@ -918,15 +958,21 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         {"id": "remove", "label": "Remove a download", "access": "read"},
         {"id": "import-file", "label": "Import a processed file", "access": "read"}
     ]);
-    // Radarr's are Sonarr's and the change of a movie.
+    // Import rules need their own permission in addition to the regular edit.
     let mut manager = sonarr_actions.clone();
     manager.as_array_mut().unwrap().push(
         json!({"id": "edit", "label": "Change a movie's profile and folder", "access": "read"}),
     );
+    manager.as_array_mut().unwrap().push(
+        json!({"id":"import-edit", "label":"Edit movies from import rules (also requires movie editing)", "access":"read"}),
+    );
+    manager.as_array_mut().unwrap().extend([
+        json!({"id":"delete-file","label":"Recycle a movie file from import rules","access":"read"}),
+        json!({"id":"mark-failed","label":"Mark a movie grab as failed from import rules","access":"read"}),
+        json!({"id":"manage-folders","label":"Add root folders and assign folders to missing movies","access":"read"}),
+    ]);
 
-    // By default Singularr observes: every integration is read, and only the processing
-    // services, the managers and the download clients that add releases have actions that could
-    // be allowed.
+    // All integrations, including the request site, start read-only.
     let ws = get_ok(&app, "/api/v1/workspace").await;
     assert_eq!(
         (&ws["mode"], &ws["acting"]),
@@ -991,6 +1037,8 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
                 manager.clone()
             } else if panel["id"] == "sonarr" {
                 sonarr_actions.clone()
+            } else if panel["id"] == "seerr" {
+                json!([{"id":"request","label":"Submit a movie or whole seasons for the requester","access":"read"}])
             } else if panel["id"] == "qbittorrent" {
                 json!([{"id": "grab", "label": "Add a release", "access": "read"}])
             } else {
@@ -1037,9 +1085,9 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         access["options"],
         json!([{"value": "read", "label": "Read-only"}, {"value": "act", "label": "Write access"}])
     );
-    // A type without an action has no such field; a manager has.
+    // Request sites and managers both list action permissions.
     let one = get_ok(&app, "/api/v1/integrations/seerr").await;
-    assert!(field(&one, "integrations.seerr.access").is_none());
+    assert!(field(&one, "integrations.seerr.access").is_some());
     let one = get_ok(&app, "/api/v1/integrations/radarr").await;
     assert!(field(&one, "integrations.radarr.access").is_some());
 
@@ -1074,11 +1122,10 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     let (status, _, _) = call(&app, "PATCH", "/api/v1/integrations/hush", &[], Some(act)).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     // What cannot be asked for: an integration that is not there, a type without an action
-    // (a request site, a metadata provider), a word that is neither, a field that is not
+    // (a metadata provider), a word that is neither, a field that is not
     // `access`.
     for (path, body, expected) in [
         ("/api/v1/integrations/nothing", act, StatusCode::NOT_FOUND),
-        ("/api/v1/integrations/seerr", act, StatusCode::BAD_REQUEST),
         ("/api/v1/integrations/tmdb", act, StatusCode::BAD_REQUEST),
         (
             "/api/v1/integrations/hush",
@@ -1099,7 +1146,7 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
             "{path}"
         );
     }
-    let (_, _, no_action) = call(
+    let (status, _, limited) = call(
         &app,
         "PATCH",
         "/api/v1/integrations/seerr",
@@ -1107,7 +1154,8 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
         Some(act),
     )
     .await;
-    assert_eq!(no_action["detail"], "Seerr is read-only.");
+    assert_eq!(status, StatusCode::OK, "{limited}");
+    assert!(!st.engines.access.allows("seerr", "request"));
     assert!(!may_stage(&out) && st.engines.access.acting().is_empty());
     let events = |pool: &PgPool| {
         let pool = pool.clone();
@@ -1345,5 +1393,410 @@ async fn what_singularr_may_do_with_an_integration_is_its_own_permission() {
     assert!(!may_stage(&again));
     // No call left for a service in all of this.
     assert!(recorded.seen.lock().unwrap().is_empty());
+    t.drop_db().await;
+}
+
+/// Existing grants must not give a newly installed connector permission
+/// to submit requests, change import policy, recycle or fail a grab.
+#[tokio::test]
+async fn requests_and_import_actions_need_individual_grants() {
+    use singularr::core::outbound::{Access, Grant};
+    use singularr::engines::access::{AccessBook, Action, Fixed, Listed};
+    let Some(t) = TestDb::new("explicit_actions").await else {
+        return;
+    };
+    const NAMED: [&str; 4] = ["request", "import-edit", "delete-file", "mark-failed"];
+    const ACTIONS: &[Action] = &[
+        Action {
+            id: "edit",
+            label: "Existing edit",
+        },
+        Action {
+            id: "request",
+            label: "Request",
+        },
+        Action {
+            id: "import-edit",
+            label: "Edit on import",
+        },
+        Action {
+            id: "delete-file",
+            label: "Recycle",
+        },
+        Action {
+            id: "mark-failed",
+            label: "Mark failed",
+        },
+    ];
+    let mut allow = Allowlist::with_metadata_providers();
+    allow
+        .allow_integration(
+            "radarr",
+            RADARR,
+            singularr::engines::arr::calls(ArrKind::Radarr),
+        )
+        .unwrap();
+    let switch = allow.switch("radarr").unwrap();
+    let make = |fixed: Option<Grant>| {
+        AccessBook::new(
+            vec![Listed {
+                id: "radarr".into(),
+                name: "Cinema".into(),
+                actions: ACTIONS,
+                fixed: fixed.map(|grant| Fixed {
+                    grant,
+                    env: Some("RADARR_ACCESS".into()),
+                    file: None,
+                }),
+            }],
+            &allow,
+        )
+    };
+    switch.set(Access::Act);
+    assert!(switch.allows("edit"));
+    for a in NAMED {
+        assert!(!switch.allows(a), "{a}");
+        assert_eq!(Grant::Act.of(a), Access::Read);
+    }
+    let fixed = make(Some(Grant::Act));
+    assert_eq!(fixed.of("radarr").acting, ["edit"]);
+    sqlx::query("INSERT INTO integration_actions (integration,action) VALUES ('radarr','edit')")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(fixed.note_declared(&t.pool).await.unwrap().is_empty());
+    for a in NAMED {
+        let explicit = make(Some(Grant::Actions(vec![a.to_string()])));
+        assert_eq!(explicit.of("radarr").acting, [a]);
+        assert!(switch.allows(a));
+        assert!(!switch.allows("edit"));
+    }
+    let journal = Journal::new();
+    let actor = "user:owner@example.com";
+    // A site that only submits requests has nothing eligible for a blanket grant.
+    let site = AccessBook::new(
+        vec![Listed {
+            id: "radarr".into(),
+            name: "Site".into(),
+            actions: &ACTIONS[1..2],
+            fixed: None,
+        }],
+        &allow,
+    );
+    let change = site
+        .set(&t.pool, &journal, actor, "radarr", Access::Act)
+        .await
+        .unwrap();
+    assert!(!change.changed);
+    assert_eq!((change.from, change.to), (Access::Read, Access::Read));
+    assert!(!switch.allows("request"));
+    // With only named actions a wildcard must be consumed even when it
+    // expands to no rows. A later ordinary action must stay disabled.
+    for load_first in [true, false] {
+        sqlx::query("INSERT INTO integration_access (integration,action,access,saved_by) VALUES ('radarr','*','act',$1)")
+            .bind(actor).execute(&t.pool).await.unwrap();
+        if load_first {
+            site.load(&t.pool).await.unwrap();
+        } else {
+            site.set(&t.pool, &journal, actor, "radarr", Access::Read)
+                .await
+                .unwrap();
+        }
+        let star: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM integration_access WHERE integration='radarr' AND action='*')",
+        )
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+        assert!(!star);
+        let mixed = make(None);
+        mixed.load(&t.pool).await.unwrap();
+        assert!(mixed.of("radarr").acting.is_empty());
+        assert!(!switch.allows("edit"));
+    }
+    for load_first in [true, false] {
+        sqlx::query("DELETE FROM integration_access WHERE integration='radarr'")
+            .execute(&t.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO integration_access (integration,action,access,saved_by) VALUES ('radarr','*','act',$1)")
+            .bind(actor).execute(&t.pool).await.unwrap();
+        let book = make(None);
+        if load_first {
+            book.load(&t.pool).await.unwrap();
+        }
+        book.set(&t.pool, &journal, actor, "radarr", Access::Act)
+            .await
+            .unwrap();
+        assert_eq!(book.of("radarr").acting, ["edit"]);
+        for a in NAMED {
+            assert!(!switch.allows(a));
+            book.set_actions(
+                &t.pool,
+                &journal,
+                actor,
+                "radarr",
+                &[(a.to_owned(), Access::Act)],
+            )
+            .await
+            .unwrap();
+            book.set(&t.pool, &journal, actor, "radarr", Access::Act)
+                .await
+                .unwrap();
+            assert!(switch.allows(a));
+            let again = make(None);
+            again.load(&t.pool).await.unwrap();
+            assert_eq!(again.of("radarr").acting, ["edit", a]);
+            assert!(switch.allows(a));
+            again
+                .set(&t.pool, &journal, actor, "radarr", Access::Read)
+                .await
+                .unwrap();
+            assert_eq!(switch.get(), Access::Read);
+            book.set(&t.pool, &journal, actor, "radarr", Access::Act)
+                .await
+                .unwrap();
+            assert_eq!(book.of("radarr").acting, ["edit"]);
+        }
+    }
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_settings_key_cannot_enable_request_or_import_actions() {
+    let Some(t) = TestDb::new("named_owner").await else {
+        return;
+    };
+    let state = state_on(
+        &t.pool,
+        Journal::new(),
+        &[("RADARR_API_KEY", "test-key")],
+        Recorded::new(),
+    );
+    let (settings, _) = granted(&state, "settings", vec![Grant::whole(Area::Settings)]).await;
+    let key = &[("authorization", settings.as_str())];
+    let app = routes::router(state.clone());
+    for action in [
+        "request",
+        "import-edit",
+        "delete-file",
+        "mark-failed",
+        "manage-folders",
+    ] {
+        let body = serde_json::json!({"actions":{(action):"act","edit":"act"}}).to_string();
+        let (status, _, problem) = call(
+            &app,
+            "PATCH",
+            "/api/v1/integrations/radarr",
+            key,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert!(!state.engines.access.allows("radarr", "edit"));
+    }
+    let (status, _, result) = call(
+        &app,
+        "PATCH",
+        "/api/v1/integrations/radarr",
+        key,
+        Some(r#"{"actions":{"edit":"act"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(state.engines.access.allows("radarr", "edit"));
+    assert!(!state.engines.access.allows("radarr", "import-edit"));
+    let owner = &[("x-auth-request-email", "owner@example.com")];
+    for (value, acting) in [("act", true), ("read", false)] {
+        let body = serde_json::json!({"actions":{"import-edit":value,"delete-file":value,"mark-failed":value,"manage-folders":value}}).to_string();
+        let (status, _, result) = call(
+            &app,
+            "PATCH",
+            "/api/v1/integrations/radarr",
+            owner,
+            Some(&body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        for action in [
+            "import-edit",
+            "delete-file",
+            "mark-failed",
+            "manage-folders",
+        ] {
+            assert_eq!(state.engines.access.allows("radarr", action), acting);
+            assert!(!state.engines.access.allows("sonarr", action));
+        }
+        assert!(state.engines.access.allows("radarr", "edit"));
+        assert!(!state.engines.access.allows("sonarr", "import-edit"));
+    }
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn only_the_owner_can_grant_the_site_permission_to_request() {
+    use singularr::core::outbound::Body;
+    let Some(t) = TestDb::new("request_access").await else {
+        return;
+    };
+    let mut allow = Allowlist::with_metadata_providers();
+    allow
+        .allow_integration("seerr", SEERR, singularr::engines::seerr::calls())
+        .unwrap();
+    let transport = Recorded::new();
+    let out = Outbound::with_transport(allow, transport.clone());
+    let state = state_over(
+        &t.pool,
+        Journal::new(),
+        &[("SEERR_API_KEY", "test-key")],
+        &out,
+    );
+    let (settings, _) = granted(&state, "settings", vec![Grant::whole(Area::Settings)]).await;
+    let key = &[("authorization", settings.as_str())];
+    let owner = &[("x-auth-request-email", "owner@example.com")];
+    let app = routes::router(state.clone());
+    let body = Body::Json(
+        serde_json::json!({"mediaType":"movie","mediaId":42,"userId":11,"is4k":false}).to_string(),
+    );
+    let url = format!("{SEERR}/api/v1/request");
+    let passes = || {
+        out.allowlist()
+            .check_call(Method::Post, &url, &body)
+            .is_ok()
+    };
+    let specific = r#"{"actions":{"request":"act"}}"#;
+    assert!(!passes());
+    for (actor, patch, status, enabled) in [
+        (owner, r#"{"access":"act"}"#, StatusCode::OK, false),
+        (key, specific, StatusCode::FORBIDDEN, false),
+        (owner, specific, StatusCode::OK, true),
+        (key, r#"{"access":"read"}"#, StatusCode::OK, false),
+        (key, r#"{"access":"act"}"#, StatusCode::OK, false),
+    ] {
+        let (actual, _, result) = call(
+            &app,
+            "PATCH",
+            "/api/v1/integrations/seerr",
+            actor,
+            Some(patch),
+        )
+        .await;
+        assert_eq!(actual, status, "{result}");
+        assert_eq!(state.engines.access.allows("seerr", "request"), enabled);
+        assert_eq!(passes(), enabled);
+    }
+    assert!(transport.seen.lock().unwrap().is_empty());
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn successful_manager_sync_withholds_an_echoed_key_from_status() {
+    let Some(t) = TestDb::new("status_echo").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    record_radarr(&recorded, RADARR, "[]", "[]");
+    recorded.answer_once(
+        Method::Get,
+        "/system/status",
+        200,
+        r#"{"appName":"Radarr","version":"5.test-key.0"}"#,
+        &[],
+    );
+    let engine: Arc<dyn LibraryEngine> = Arc::new(Radarr::new(arr(
+        "radarr",
+        ArrKind::Radarr,
+        "radarr",
+        RADARR,
+        &outbound(recorded),
+    )));
+    let set = Arc::new(EngineSet::new(
+        vec![engine.clone()],
+        None,
+        slots(&[("radarr", "radarr", Some("radarr"))]),
+    ));
+    let journal = Journal::new();
+    let inputs = deps(
+        &t.pool,
+        &journal,
+        set.clone(),
+        &Arc::new(ActivePolicy::builtin()),
+    );
+    let (pass, _) = titles_pass(&inputs, &engine, true).await.unwrap();
+    assert!(pass.version.is_none());
+    set.report(&t.pool, &journal, "radarr", "titles", Ok(pass))
+        .await
+        .unwrap();
+    let state = statuses(&t.pool, &set).await.unwrap();
+    assert!(state[0].ok && state[0].version.is_none());
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn manager_folders_reject_keys_and_stale_confirmations() {
+    let Some(t) = TestDb::new("manager_folders").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let state = state_on(
+        &t.pool,
+        Journal::new(),
+        &[("RADARR_API_KEY", "test-key")],
+        recorded.clone(),
+    );
+    let (settings, _) = granted(&state, "settings", vec![Grant::whole(Area::Settings)]).await;
+    let key = &[("authorization", settings.as_str())];
+    let owner = &[("x-auth-request-email", "owner@example.com")];
+    let app = routes::router(state);
+    let browse = "/api/v1/manager-folders/radarr/browse";
+    let save = "/api/v1/manager-folders/radarr/save";
+    assert_eq!(
+        call(&app, "POST", browse, key, Some("{}")).await.0,
+        StatusCode::FORBIDDEN
+    );
+    recorded.answer(Method::Get, "/rootfolder", 200, "[]");
+    let (status, _, view) = call(&app, "POST", browse, owner, Some("{}")).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["canRegister"], false);
+    let body = serde_json::json!({"revision":view["revision"],"path":"/movies","confirm":true})
+        .to_string();
+    assert_eq!(
+        call(&app, "POST", save, owner, Some(&body)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PATCH",
+            "/api/v1/integrations/radarr",
+            owner,
+            Some(r#"{"actions":{"manage-folders":"act"}}"#)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "POST", save, key, Some(&body)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    recorded.answer(
+        Method::Get,
+        "/rootfolder",
+        200,
+        r#"[{"path":"/other","accessible":true}]"#,
+    );
+    assert_eq!(
+        call(&app, "POST", save, owner, Some(&body)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(
+        recorded
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.method == Method::Get)
+    );
     t.drop_db().await;
 }

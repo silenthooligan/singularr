@@ -68,3 +68,38 @@
     --mq-shadow: 0 12px 32px rgb(0 0 0 / 0.55);
     --mq-fast: 120ms;
   }
+
+/* The desktop sign-in shares the workspace colors. The contrast test
+   checks both sets here against the corresponding workspace values. */
+@media (min-width: 1024px) {
+  :root.rq-signin {
+    color-scheme: dark;
+    --mq-bg: #161311;
+    --mq-surface: #1f1b18;
+    --mq-head: #26211d;
+    --mq-line-strong: #463e36;
+    --mq-text: #f3ede5;
+    --mq-text-2: #c8bdb0;
+    --mq-accent: #bba4fd;
+    --mq-accent-strong: #d2c4fe;
+    --mq-accent-text: #cdbcfe;
+    --mq-on-accent: #161311;
+    --mq-bad: #f8999f;
+  }
+}
+@media (min-width: 1024px) and (prefers-color-scheme: light) {
+  :root.rq-signin {
+    color-scheme: light;
+    --mq-bg: #f3eee7;
+    --mq-surface: #fdfbf8;
+    --mq-head: #f7f2eb;
+    --mq-line-strong: #cfc4b5;
+    --mq-text: #1f1a15;
+    --mq-text-2: #584e44;
+    --mq-accent: #5b3d92;
+    --mq-accent-strong: #47297c;
+    --mq-accent-text: #5b3d92;
+    --mq-on-accent: #ffffff;
+    --mq-bad: #b3232f;
+  }
+}

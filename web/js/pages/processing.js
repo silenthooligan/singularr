@@ -30,6 +30,7 @@
     { key: 'group', label: 'Release group', words: true },
     { key: 'title_tag', label: 'Tag', words: true },
     { key: 'libraries', label: 'Library', top: true, libraries: true },
+    { key: 'minDemand', label: 'Minimum demand reports', top: true, number: true },
     { key: 'min_size_gb', label: 'Size at least (GB)', number: true },
     { key: 'max_size_gb', label: 'Size at most (GB)', number: true },
     { key: 'minBitrate', label: 'Bitrate at least (Mbit/s)', number: true, top: true },
@@ -46,6 +47,7 @@
   };
   const chipText = (f, v, ws) => {
     if (f.flag) return v ? f.label : `Not ${f.label.toLowerCase()}`;
+    if (f.key === 'minDemand') return `${v}+ demand ${v === 1 ? 'report' : 'reports'} in 7 days`;
     if (f.number) return `${f.label}: ${v}`;
     if (f.libraries) return `${f.label}: ${v.map(id => (ws.libraries || []).find(l => l.id === id)?.name || id).join(', ')}`;
     if (f.options) return `${f.label}: ${v.map(x => (f.options.find(o => o[0] === x) || [x, x])[1]).join(', ')}`;
@@ -94,23 +96,94 @@
   MQ.page({
     id: 'processing', title: 'Processing',
     async render(root, ws) {
-      const summary = (await P().summary()) || { services: [], flows: [], open: [], recent: [], counts: {} };
+      const result = await P().summary(true);
+      const summary = result || { services: [], flows: [], open: [], recent: [], counts: {} };
       const workers = (summary.services || []).filter(s => s.role === 'worker');
+      const desktop = matchMedia('(min-width: 901px)').matches;
+      const setup = desktop && MQ.permits('settings') ? html`<a class="mq-btn" href="${MQ.to('settings', null, { tab:'integrations', role:'processing' })}">${icon('plug', 'mq-icon--sm')}Tdarr setup</a>` : '';
       root.innerHTML = String(html`<div class="mq-wrap">
         <header class="mq-head"><h1>Processing<span class="mq-head-meta">${MQ.join((summary.services || []).map(s => s.name), ', ')}</span></h1>
-          <div class="mq-head-actions"><a class="mq-btn mq-btn--ghost" href="${MQ.to('activity', null, { tab: 'processing' })}">${icon('activity', 'mq-icon--sm')}All runs</a></div></header>
+          <div class="mq-head-actions">${setup}${!MQ.live || summary.services?.length ? html`<a class="mq-btn mq-btn--ghost" href="${MQ.to('activity', null, { tab: 'processing' })}">${icon('activity', 'mq-icon--sm')}All runs</a>` : ''}</div></header>
+        ${desktop ? html`<section class="pg-status" role="status" aria-label="Processing status"></section>` : ''}
         <div id="tabs"></div><div id="view"></div></div>`);
       const view = $('#view', root);
       const workerOf = id => workers.find(w => w.id === id) || workers[0];
-      const pages = {};
-      /* The worker's own page, read when a tab needs it. */
-      const workerPage = async id => (pages[id] ||= MQ.live ? MQ.api(`/processing/workers/${encodeURIComponent(id)}`) : Promise.resolve(null));
+      const pages = new Map();
+      const setupPage = MQ.processingSetup;
+      let flowRead, revision = 0;
+      function responseFor(id) {
+        if (!pages.has(id)) pages.set(id, setupPage.get(`/processing/workers/${encodeURIComponent(id)}`));
+        return pages.get(id);
+      }
+      const workerPage = async id => {
+        if (!MQ.live) return null;
+        const r = await responseFor(id);
+        return r.ok && r.data?.service?.id === id && Array.isArray(r.data.nodes) ? r.data : null;
+      };
+      async function overview(tab, current) {
+        const host = $('.pg-status',root);
+        const w = workerOf(MQ.hash.get('worker'));
+        host.textContent = 'Checking processing…';
+        const [response, list] = w && MQ.live ? await Promise.all([
+          responseFor(w.id), flowRead ||= setupPage.get('/processing/flows'),
+        ]) : [];
+        if (current !== revision) return;
+        const setupTab = tab === 'setup';
+        let [label, reason, flow] = setupPage.status(result,w,response,list,setupTab);
+        if (flow) {
+          const check = await setupPage.previewFlow(w,flow,list.data.controller.roots,response.data);
+          if (current !== revision) return;
+          if (check.issue) { label = 'Needs setup'; reason = check.issue; }
+        }
+        const tone = label === 'Off' ? 'mute' : label === 'Ready' ? 'ok' : label === 'Connection unavailable' ? 'bad' : 'warn';
+        host.innerHTML = String(html`<strong class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${label}</strong>
+          <p>${reason}${summary.open?.length && label !== 'Ready' ? ' Keep existing runs in view. Check their status before retrying.' : ''}</p>
+          ${!setupTab ? html`<a href="#tab=setup" class="mq-link">Setup and guide</a>` : ''}
+          <button type="button" class="mq-btn mq-btn--sm" data-recheck>Recheck</button>`);
+        $('[data-recheck]',host).onclick = () => location.reload();
+        if (!setupTab) return;
+        const p = response?.ok && response.data?.service?.id === w?.id && Array.isArray(response.data.nodes) ? response.data : null;
+        const flows = list?.ok && Array.isArray(list.data?.flows) ? list.data.flows : [];
+        const roots = list?.ok && Array.isArray(list.data?.controller?.roots) ? list.data.controller.roots : [];
+        view.innerHTML = String(setupPage.guide(w,p,flows,roots));
+        setupPage.bind(view,w,flows,roots,p,issue => {
+          if (current !== revision || label !== 'Ready') return;
+          const flag = $('strong',host);
+          flag.dataset.tone = issue ? 'warn' : tone;
+          flag.lastChild.textContent = issue ? 'Needs setup' : label;
+          $('p',host).textContent = issue || reason;
+        });
+      }
 
       /* ---------------------------------------------------------- runs */
       function runs() {
-        const rows = [...(summary.open || []), ...(summary.recent || [])].map(P().normalize);
+        if (desktop && !summary.services?.length && !summary.open?.length && !summary.recent?.length) {
+          view.innerHTML = String(MQ.empty(result ? 'No runs yet' : 'Runs unavailable', result ? 'Runs appear here when a worker processes a file.' : 'Check the connection and reload Processing.', 'refresh'));
+          return;
+        }
+        runTables([...(summary.open || []), ...(summary.recent || [])], false);
+      }
+
+      async function history() {
+        const mine = revision;
+        const recent = summary.recent || [];
+        const r = MQ.live ? await setupPage.get('/processing/runs?state=closed&limit=100') : null;
+        if (mine !== revision) return;
+        if ([401,403].includes(r?.status)) {
+          view.innerHTML = String(MQ.empty('History access denied', 'Ask the owner for Processing access.'));
+          return;
+        }
+        const available = r?.ok && Array.isArray(r.data?.runs);
+        runTables(available ? r.data.runs : recent, true, MQ.live && !available);
+      }
+
+      function runTables(records, closed, unavailable) {
+        const rows = records.map(P().normalize);
         view.innerHTML = String(html`<div class="mq-proc-services">${(summary.services || []).map(s => html`<span>${MQ.stateDot(s.state === 'ok' ? 'available' : s.state === 'warn' ? 'requested' : 'failed', s.name)}<span>${MQ.join([s.version, s.detail], ' · ')}</span></span>`)}</div><div id="pr-queue"></div><div id="runs"></div>`);
-        queue($('#pr-queue', view));
+        if (closed) {
+          $('.mq-proc-services',view).textContent = unavailable ? 'History unavailable. Showing the latest known results.' :
+            'Recent completed and failed runs. Open a run to inspect steps and verification.';
+        } else queue($('#pr-queue', view));
         for (const [kind, label] of [['movie', 'Movies'], ['show', 'Shows']]) {
           MQ.table($('#runs', view), { id: `pr-runs-${kind}`, toolbar: 'mini', rows: rows.filter(r => r.kind === kind), columns: P().columns(kind), sort: { key: 'at', dir: 'desc' }, pageSize: 25,
             title: html`<span class="mq-kind-icon">${icon(kind)}</span>${label}`, onRow: r => P().drawer(r, { onClose: MQ.table.unmark }), empty: { title: 'No runs' }, api: 'GET /api/v1/processing' });
@@ -126,12 +199,17 @@
         const q = await MQ.api('/processing/queue');
         /* Shown once a flow is applied, so Pause is there before runs are; a paused class shows too. */
         if (!q || !(q.applied || q.settings?.paused || (q.classes || []).some(c => c.queued.length || c.inTdarr || c.paused))) { host.innerHTML = ''; return; }
+        const locked = desktop && !MQ.permits('processing','singularr','queue');
         const key = { hand: 'hand', rule: 'rule', batch: 'batch' };
         host.innerHTML = String(html`<section class="pr-card"><header><b>Queue</b><small>${MQ.join([`${q.inAll} in the worker at most`, q.settings.paused ? 'Paused' : ''], ' · ')}</small>
           <button type="button" class="mq-btn mq-btn--sm" data-pause-all="${q.settings.paused ? '0' : '1'}">${q.settings.paused ? 'Resume' : 'Pause'}</button></header>
           ${MQ.kv([...q.classes.map(c => [CLASS_WORDS[c.class] || c.class, html`${MQ.join([`${c.inTdarr} of ${c.limit} in the worker`, c.queued.length ? `${c.queued.length} queued` : '', c.paused ? 'Paused' : ''], ' · ')} <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-pause="${key[c.class]}" data-to="${c.paused ? '0' : '1'}">${c.paused ? 'Resume' : 'Pause'}</button>`]),
             ...(q.retained?.files ? [['Replaced originals', MQ.join([`${fmt.num(q.retained.files)} ${q.retained.files === 1 ? 'file' : 'files'}`, fmt.size(q.retained.bytes), q.retained.keep ? `Kept ${P().span(q.retained.keep)}` : 'Kept until a time is set'], ' · ')]] : []),
             ...(q.kept?.runs ? [['Kept outputs', MQ.join([`${fmt.num(q.kept.runs)} ${q.kept.runs === 1 ? 'run' : 'runs'}`, fmt.size(q.kept.bytes)], ' · ')]] : [])])}</section>`);
+        if (locked) {
+          for (const button of $$('button',host)) { button.disabled = true; button.dataset.tip = 'Needs Processing queue access'; }
+          return;
+        }
         if (host.dataset.bound) return;
         host.dataset.bound = '1';
         host.addEventListener('click', async e => {
@@ -163,9 +241,11 @@
         const w = workerOf(MQ.hash.get('worker'));
         if (!w) { view.innerHTML = String(MQ.empty('No worker')); return; }
         view.innerHTML = String(MQ.empty('Loading', '', 'refresh'));
+        const mine = revision;
         const page = await workerPage(w.id);
+        if (mine !== revision) return;
         if (!page) { view.innerHTML = String(MQ.empty(MQ.live ? "Couldn't load worker" : 'Not available', '', 'alert')); return; }
-        const can = action => may(page, action); const name = w.name;
+        const can = action => may(page, action) && (!desktop || MQ.permits('processing', w.id, action)); const name = w.name;
         const node = n => html`<div class="pr-node" data-node="${n.id}">
           <div class="pr-node-head"><b>${n.name}</b>${n.paused ? MQ.badge('attention', 'Paused') : ''}<span class="mq-spacer"></span>${btn(n.paused ? 'Resume' : 'Pause', `data-pause="${n.paused ? '0' : '1'}"`, can('pause'), name)}</div>
           <div class="pr-limits">${KINDS.map(([k, label]) => html`<div class="pr-limit"><span>${label}</span><span class="pr-step">
@@ -173,7 +253,7 @@
             <b class="num">${n.limits?.[k] ?? 0}</b>
             <button type="button" class="mq-btn mq-btn--sm mq-btn--icon" data-limit="${k}" data-to="${(n.limits?.[k] || 0) + 1}" aria-label="More workers"${raw(can('limits') ? '' : need(name))}>${icon('plus', 'mq-icon--sm')}</button></span></div>`)}</div>
           <div class="pr-busy">${(n.workers || []).length ? n.workers.map(b => html`<div class="pr-busy-row"><span><code>${b.file ? b.file.split(/[\\/]/).pop() : ''}</code> <span class="pr-meta">${MQ.join([b.status, b.kind], ' · ')}</span></span>
-            <span>${MQ.progress(b.percent || 0, 'proc')}</span>${btn('Cancel file', `data-cancel="${b.id || ''}" data-job="${b.job || ''}"`, can('cancel') && b.id, name)}</div>`) : html`<span class="pr-meta">No worker busy</span>`}</div></div>`;
+            <span>${MQ.progress(b.percent || 0, 'proc')}</span>${btn('Cancel file', `data-cancel="${MQ.esc(b.id || '')}" data-job="${MQ.esc(b.job || '')}"`, can('cancel') && b.id, name)}</div>`) : html`<span class="pr-meta">No worker busy</span>`}</div></div>`;
         const r = page.resources;
         view.innerHTML = String(html`${workers.length > 1 ? html`<div id="pick"></div>` : ''}
           ${page.unread?.length ? MQ.callout('Not read', page.unread.join(', '), 'warn') : ''}
@@ -206,7 +286,9 @@
           if (!r) return;
           /* Whatever came of it, the nodes show what the worker says now. */
           if (!r.ok) failed(r, "Couldn't change worker");
-          delete pages[w.id]; worker();
+          pages.delete(w.id);
+          if (desktop) overview(shownTab, ++revision);
+          worker();
         };
       }
 
@@ -214,8 +296,14 @@
       async function libraries() {
         const w = workerOf(MQ.hash.get('worker'));
         if (!w) { view.innerHTML = String(MQ.empty('No libraries')); return; }
+        const mine = revision;
         const page = await workerPage(w.id);
-        const can = action => may(page, action); const name = w.name;
+        if (mine !== revision) return;
+        const can = action => may(page, action) && (!desktop || MQ.permits('processing', w.id, action)); const name = w.name;
+        if (desktop && MQ.live && !page) {
+          view.innerHTML = String(MQ.empty('Worker libraries unavailable','Check your Processing access and the worker connection.'));
+          return;
+        }
         const libs = (page?.service?.libraries || w.libraries || []).slice().sort((a, b) => (a.priority ?? 999) - (b.priority ?? 999));
         const flowsOf = page?.service?.flows || w.flows || [];
         /* A library of a processing flow: its flow and its folder watching are written by the flow's Apply, and the controller
@@ -231,7 +319,7 @@
             { key: 'watching', label: 'Watching', render: l => (ofFlow(l) ? byApply(html`<input type="checkbox" class="mq-switch" aria-label="Folder watching"${raw(l.watching ? ' checked' : '')} disabled>`) : held(can('watch'), name, html`<input type="checkbox" class="mq-switch" data-watch="${l.id}" aria-label="Folder watching"${raw(l.watching ? ' checked' : '')}${raw(can('watch') ? '' : ' disabled')}>`)) },
             { key: 'transcodes', label: 'Transcodes', type: 'num', cls: 'hide-md' },
             { key: 'savedBytes', label: 'Saved', type: 'size', cls: 'hide-md' },
-            { key: 'scan', label: '', sort: false, td: 'c-actions', render: l => (ofFlow(l) ? '' : btn('Scan', `data-scan="${l.id}"`, can('scan'), name)) },
+            { key: 'scan', label: '', sort: false, td: 'c-actions', render: l => (ofFlow(l) ? '' : btn('Scan', `data-scan="${MQ.esc(l.id)}"`, can('scan'), name)) },
           ] });
         const at = id => `/processing/workers/${encodeURIComponent(w.id)}/libraries/${encodeURIComponent(id)}`;
         /* A control shows the server's state on any no; a follow that ended says nothing. What it shows is what the
@@ -240,7 +328,7 @@
         const done = (r, word, keep, undo) => {
           if (!r) return;
           if (!r.ok) { failed(r, `Couldn't ${word}`); undo(); return; }
-          keep(); MQ.toast('Saved', 'ok'); delete pages[w.id];
+          keep(); MQ.toast('Saved', 'ok'); pages.delete(w.id);
         };
         view.onchange = async e => {
           const f = e.target.closest('[data-flow]');
@@ -274,20 +362,42 @@
       let ownFlows = [];
       const targetFlows = id => (id === OWN ? ownFlows.map(f => ({ id: f.key, label: f.name })) : flowsFor(id));
       let lastRuleRun = null;
+      function receipt(run) {
+        const total = reasons => Object.values(reasons).reduce((sum, n) => sum + n, 0);
+        const details = (label, reasons) => {
+          if (!reasons || !total(reasons)) return '';
+          const counts = Object.entries(reasons).map(([why, n]) => `${why} (${fmt.num(n)})`);
+          return html`<div class="pr-meta">${label} · ${counts.join(' · ')}</div>`;
+        };
+        const summary = MQ.join([
+          `${fmt.num(run.matched)} matched`, `${fmt.num(run.logged)} checked`, `${fmt.num(run.sent)} queued`,
+          run.skipped && `${fmt.num(total(run.skipped))} skipped`, run.held && `${fmt.num(total(run.held))} held`,
+          run.left ? `about ${fmt.num(run.left)} left to check` : 'Sweep complete',
+        ], ' · ');
+        return html`<section class="mq-panel pr-receipt" aria-label="Last rule run">
+          <strong>${run.name}</strong><div role="status">${summary}
+            ${details('Skipped', run.skipped)}${details('Held', run.held)}
+          </div>
+          <button type="button" class="mq-btn mq-btn--sm" data-log="${run.id}">View rule log</button>
+        </section>`;
+      }
       async function rules() {
         const [list, own] = MQ.live ? await Promise.all([MQ.api('/processing/rules'), MQ.api('/processing/flows')]) : [null, null];
         ownFlows = own?.flows || [];
         if (shownTab !== 'rules') return;
         const all = list?.rules || [];
         if (lastRuleRun && !all.some(r => r.id === lastRuleRun.id && r.version === lastRuleRun.version)) lastRuleRun = null;
+        const editRules = !desktop || MQ.permits('processing',OWN,'rules');
+        const denied = ' aria-disabled="true" data-tip="Needs Processing rules access"';
         const grant = r => r.canRun ?? may((ws.integrations || []).find(i => i.id === r.service), 'send');
         const card = r => html`<article class="pr-card" data-rule="${r.id}"><header><b>${r.name}</b>${r.enabled ? MQ.badge('available', 'On') : html`<span class="mq-badge" data-tone="mute">Off</span>`}</header><div>
           <span class="pr-meta">${MQ.join([r.when === 'request' ? 'On request' : 'On import', `${r.serviceName}, ${r.flowLabel}`, `version ${r.version}`], ' · ')}</span>
           <div class="pr-chips">${conditionChips(r.conditions, ws).map(([f, v]) => html`<span class="pr-chip">${chipText(f, v, ws)}</span>`)}${preserved(r.conditions)}</div>
           <span class="pr-meta">${MQ.join(Object.entries(r.counts || {}).filter(([, n]) => n).map(([k, n]) => `${fmt.num(n)} ${(OUTCOME[outcomeOf(r, k)] || [k])[0].toLowerCase()}`), ' · ') || 'No matches'}</span>
-          <div class="mq-row"><button type="button" class="mq-btn mq-btn--sm" data-edit="${r.id}">Edit</button><button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-log="${r.id}">View log</button>${r.when === 'request' && r.enabled ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-run="${r.id}"${raw(grant(r) ? '' : ` aria-disabled="true" data-tip="${r.service === OWN ? 'Run access is required for this rule' : 'Send access is required for this rule'}"`)}>${lastRuleRun?.id === r.id && lastRuleRun.left ? 'Run next batch' : 'Run now'}</button>` : ''}</div></div></article>`;
-        view.innerHTML = String(html`<div class="mq-toolbar"><span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--primary" data-add${raw(MQ.live && (ownFlows.length || services.length) ? '' : ` aria-disabled="true" data-tip="Not available"`)}>${icon('plus', 'mq-icon--sm')}Add rule</button></div>
-          ${lastRuleRun ? html`<section class="mq-panel pr-receipt" aria-label="Last rule run"><strong>${lastRuleRun.name}</strong><span role="status">${fmt.num(lastRuleRun.logged)} evaluated · ${fmt.num(lastRuleRun.sent)} queued · ${lastRuleRun.left ? `about ${fmt.num(lastRuleRun.left)} remaining` : 'batch sequence complete'}</span><button type="button" class="mq-btn mq-btn--sm" data-log="${lastRuleRun.id}">View rule log</button></section>` : ''}
+          <div class="mq-row"><button type="button" class="mq-btn mq-btn--sm" data-edit="${r.id}"${raw(editRules ? '' : denied)}>Edit</button><button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-log="${r.id}">View log</button>${r.when === 'request' && r.enabled ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-run="${r.id}"${raw(grant(r) ? '' : ` aria-disabled="true" data-tip="${r.service === OWN ? 'Run access is required for this rule' : 'Send access is required for this rule'}"`)}>${lastRuleRun?.id === r.id && lastRuleRun.left ? 'Run next batch' : 'Run now'}</button>` : ''}</div></div></article>`;
+        view.innerHTML = String(html`<div class="mq-toolbar"><span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--primary" data-add${raw(!editRules ? denied : MQ.live && (ownFlows.length || services.length) ? '' : ` aria-disabled="true" data-tip="Not available"`)}>${icon('plus', 'mq-icon--sm')}Add rule</button></div>
+          ${!editRules ? html`<p class="muted">Editing requires Processing rules access. You can still view the log.</p>` : ''}
+          ${lastRuleRun ? receipt(lastRuleRun) : ''}
           ${all.length ? html`<div class="pr-cards">${all.map(card)}</div>` : MQ.empty('No rules')}`);
         view.onclick = async e => {
           const t = e.target.closest('button'); if (!t || t.getAttribute('aria-disabled') === 'true') return;
@@ -317,14 +427,53 @@
       }
 
       /* A rule's log in a drawer: what it sent and would have sent, next to what the service did. */
-      async function log(rule) {
-        const page = await MQ.api(`/processing/rules/${rule.id}/log`);
-        const entries = page?.entries || [];
-        const d = MQ.drawer({ title: rule.name, label: rule.name, wide: true, sub: rule.when === 'request' ? 'On request' : 'On import', body: html`<div id="pr-log"></div>` });
+      async function log(rule, before = '') {
+        const d = MQ.drawer({ title: rule.name, label: rule.name, wide: true,
+          sub: rule.when === 'request' ? 'On request' : 'On import',
+          body: html`<div role="status">Loading log…</div>` });
+        const body = $('.mq-drawer-body', d.el);
+        const query = before ? `?before=${encodeURIComponent(before)}` : '';
+        const page = await MQ.api(`/processing/rules/${rule.id}/log${query}`);
+        if (MQ.drawer.current !== d || !d.el.isConnected || shownTab !== 'rules') return;
+        if (!Array.isArray(page?.entries)) {
+          body.innerHTML = String(html`<p role="alert">Couldn't load this part of the rule log.</p>
+            <button type="button" class="mq-btn" data-reload-log>Retry</button>`);
+          $('[data-reload-log]', body).onclick = () => log(rule, before);
+          return;
+        }
+        const entries = page.entries;
+        body.innerHTML = String(html`<div id="pr-log"></div><div class="mq-row pr-log-nav">
+          ${before ? html`<button type="button" class="mq-btn mq-btn--sm" data-log-newest>Newest entries</button>` : ''}
+          ${page.nextBefore ? html`<button type="button" class="mq-btn mq-btn--sm" data-log-older>Older entries</button>` : ''}</div>`);
         /* A send not confirmed holds its file: the row offers Mark not sent alone. Marked, the file is free and the
            row offers Send: the send dialog, a click each time. It opens with the whole title record: its line of the
            file's last run shows. A title that does not load opens nothing. */
         d.el.addEventListener('click', async e => {
+          if (e.target.closest('[data-log-newest], [data-log-older]')) {
+            const next = e.target.closest('[data-log-older]') ? page.nextBefore : '';
+            await log(rule, next);
+            return;
+          }
+          const retry = e.target.closest('[data-retry-import]');
+          if (retry && !retry.disabled) {
+            const receipt = retry.dataset.retryImport;
+            if (!entries.some(x => x.retryEntry === receipt)) return;
+            retry.disabled = true;
+            retry.textContent = 'Checking…';
+            const r = await MQ.send('POST', `/processing/rules/${rule.id}/log/${encodeURIComponent(receipt)}/retry`);
+            if (!r.ok) {
+              retry.disabled = false;
+              retry.textContent = 'Retry import';
+              const message = r.status === 409 && typeof r.data?.detail === 'string'
+                ? r.data.detail : "Couldn't retry the import. Refresh the log before trying again.";
+              MQ.toast(message, 'bad');
+              return;
+            }
+            MQ.toast('Import queued', 'ok');
+            if (MQ.drawer.current === d && shownTab === 'rules') await log(rule);
+            if (shownTab === 'rules') await rules();
+            return;
+          }
           const n = e.target.closest('[data-notsent]');
           if (n) { MQ.notSent(n.dataset.notsent, () => log(rule), 'Rules can send this file again.'); return; }
           const b = e.target.closest('[data-resend]'); if (!b) return;
@@ -334,13 +483,13 @@
           const held = (t.library?.editions || []).flatMap(ed => ed.files || []).find(file => file.fileName === x.file);
           MQ.proc.send(t, held || { fileName: x.file });
         });
-        MQ.table($('#pr-log', d.el), { id: 'pr-log', rows: entries, toolbar: false, pageSize: 50, empty: { title: 'No matches' },
+        MQ.table($('#pr-log', d.el), { id: 'pr-log-entries', rows: entries, toolbar: false, pageSize: 0, empty: { title: 'No matches' },
           columns: [
             { key: 'at', label: 'Date', type: 'rel', always: true, cls: 'c-dim' },
-            { key: 'file', label: 'File', render: x => html`<span class="mq-cell-two"><b>${x.title?.title || x.file}</b><small class="mono">${x.file}</small></span>` },
-            { key: 'outcome', label: 'Status', render: x => html`${outcome(x.attention ? 'unconfirmed' : outcomeOf(rule, x.outcome))}${x.detail ? html` <span class="pr-meta">${x.detail}</span>` : ''}${x.attention && x.act ? html` <button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}">Mark not sent</button>` : ''}${x.markedNotSent ? html` <button type="button" class="mq-btn mq-btn--sm" data-resend="${x.path}">Send</button>` : ''}` },
+            { key: 'file', label: 'File', cls: 'c-wrap', render: x => html`<span class="mq-cell-two"><b>${x.title?.title || x.file}</b>${x.retryEntry && x.path ? html`<small class="mono pr-log-path">${x.path}</small>` : x.title?.title ? html`<small class="mono">${x.file}</small>` : ''}</span>` },
+            { key: 'outcome', label: 'Status', cls: 'c-wrap', render: x => html`<span class="pr-log-result">${outcome(x.attention ? 'unconfirmed' : outcomeOf(rule, x.outcome))}${x.detail ? html` <span class="pr-meta">${x.detail}</span>` : ''}${x.retryEntry && rule.enabled && rule.canRun && rule.when === 'import' && rule.service === OWN ? html` <button type="button" class="mq-btn mq-btn--sm" data-retry-import="${x.retryEntry}">Retry import</button>` : ''}${x.attention && x.act ? html` <button type="button" class="mq-btn mq-btn--sm" data-notsent="${x.act}">Mark not sent</button>` : ''}${x.markedNotSent ? html` <button type="button" class="mq-btn mq-btn--sm" data-resend="${x.path}">Send</button>` : ''}</span>` },
             { key: 'serviceDid', label: 'Service run', render: x => (x.serviceDid ? html`<span class="mq-cell-two"><b>${x.serviceDid.flow}</b><small>${MQ.join([P().word({ state: x.serviceDid.state }), x.serviceDid.trigger], ' · ')}</small></span>` : html`<span class="faint">None</span>`) },
-            { key: 'evidence', label: 'Why', cls: 'hide-md c-dim' },
+            { key: 'evidence', label: 'Why', cls: 'hide-md c-dim c-wrap' },
           ] });
       }
 
@@ -354,11 +503,31 @@
         const host = $('#pr-ed', dlg.el);
         let timer = 0;
         let revision = 0;
+        const effect = () => {
+          const flow = targetFlows(draft.service).find(f => f.id === draft.flow);
+          const target = $('#pr-effect', host);
+          const action = draft.service === OWN ? 'queue' : 'send';
+          const next = draft.when === 'request' ? 'Save, then Run now' : 'Save for new imports';
+          target.textContent = flow ? [(draft.enabled ? fmt.cap(action) : 'Would ' + action) + ' eligible files', flow.label || flow.id,
+            draft.enabled ? next : 'Off · Turn on to run'].join(' · ') : 'Select a flow';
+        };
         const count = () => {
           const current = ++revision;
           clearTimeout(timer);
           const slot = $('#pr-matches', host);
           if (!slot) return;
+          effect();
+          const demand = $('[data-field="minDemand"] input', host);
+          const invalid = !!demand && !demand.validity.valid;
+          // Keep the previous condition until a valid edit or an explicit removal.
+          for (const button of dlg.el.querySelectorAll('[data-save], [data-done], [data-addc], [data-open], [data-drop]')) {
+            button.disabled = invalid && button.dataset.drop !== 'minDemand';
+          }
+          if (demand) demand.setAttribute('aria-invalid', String(invalid));
+          if (invalid) {
+            slot.textContent = 'Enter a whole number from 1 to 4,294,967,295';
+            return;
+          }
           if (!meaningful(draft.conditions)) {
             slot.textContent = 'Add a condition to preview matching files.';
             return;
@@ -384,6 +553,9 @@
         const fieldEditor = f => {
           const v = get(draft.conditions, f);
           if (f.flag) return html`<div class="pr-options"><button type="button" class="mq-chip" data-flagv="true" aria-pressed="${v === true}">${f.label}</button><button type="button" class="mq-chip" data-flagv="false" aria-pressed="${v === false}">Not ${f.label.toLowerCase()}</button></div>`;
+          if (f.key === 'minDemand') return html`<input class="mq-input" type="number" min="1" max="4294967295" step="1" required data-num value="${v ?? ''}" aria-label="${f.label}" aria-describedby="pr-demand-help">
+            <small id="pr-demand-help">Reports per title in the last 7 days</small>
+            <button type="button" class="mq-btn mq-btn--sm" data-drop="minDemand">Remove demand condition</button>`;
           if (f.number) return html`<input class="mq-input" type="number" min="0" step="0.1" data-num value="${v ?? ''}" aria-label="${f.label}">`;
           if (f.words) return html`<input class="mq-input" data-words value="${(v || []).join(', ')}" aria-label="${f.label}" placeholder="Comma separated">`;
           const options = f.libraries ? (ws.libraries || []).map(l => [l.id, l.name]) : f.options;
@@ -401,23 +573,31 @@
             <div><b>Conditions</b><div class="pr-chips">${chips.map(([f, v]) => html`<span class="pr-chip"><button type="button" class="mq-link" data-open="${f.key}">${chipText(f, v, ws)}</button><button type="button" data-drop="${f.key}" aria-label="Remove condition">${icon('x', 'mq-icon--sm')}</button></span>`)}${preserved(draft.conditions)}
               <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-addc>${icon('plus', 'mq-icon--sm')}Add condition</button></div></div>
             ${editing ? html`<div class="pr-field" data-field="${editing.key}"><b>${editing.label}</b>${fieldEditor(editing)}<div class="mq-row"><button type="button" class="mq-btn mq-btn--sm" data-done>Done</button></div></div>` : ''}
-            <section aria-label="Rule preview"><b>Rule preview</b><div id="pr-matches"></div></section>`);
+            <section aria-label="Rule preview"><b>Rule preview</b><div id="pr-effect"></div><div id="pr-matches" aria-live="polite"></div></section>`);
           if (!svcFlows.length && draft.service) draft.flow = '';
           count();
         };
         dlg.el.addEventListener('input', e => {
           if (e.target.matches('[data-name]')) draft.name = e.target.value;
           const f = editing; if (!f) return;
-          if (e.target.matches('[data-num]')) { const n = parseFloat(e.target.value); draft.conditions = put(draft.conditions, f, Number.isFinite(n) ? n : null); count(); }
+          if (e.target.matches('[data-num]')) {
+            const n = e.target.valueAsNumber;
+            if (f.key !== 'minDemand' || e.target.validity.valid) {
+              draft.conditions = put(draft.conditions, f, Number.isFinite(n) ? n : null);
+            }
+            count();
+          }
           if (e.target.matches('[data-words]')) { draft.conditions = put(draft.conditions, f, e.target.value.split(',').map(s => s.trim()).filter(Boolean)); count(); }
         });
         dlg.el.addEventListener('change', e => {
           if (e.target.matches('[data-when]')) draft.when = e.target.value;
           if (e.target.matches('[data-on]')) draft.enabled = e.target.checked;
           if (e.target.matches('[data-flow]')) { const [s, f] = e.target.value.split('|'); draft.service = s; draft.flow = f; }
+          effect();
         });
         dlg.el.addEventListener('click', async e => {
           const t = e.target.closest('button'); if (!t) return;
+          if (t.disabled) return;
           if (t.hasAttribute('data-retry-preview')) { count(); return; }
           if (t.hasAttribute('data-addc')) {
             MQ.menu(t, FIELDS.filter(f => get(draft.conditions, f) == null).map(f => ({ label: f.label, onClick: () => { editing = f; paint(); } })));
@@ -441,14 +621,35 @@
         paint();
       }
 
-      const TABS = { runs, flows, worker, libraries, rules };
+      let selectedWorker = MQ.hash.get('worker');
+      addEventListener('mq:hash', () => {
+        const choice = MQ.hash.get('worker');
+        if (choice === selectedWorker) return;
+        selectedWorker = choice;
+        if (desktop && workers.length > 1 && ['worker','libraries','setup'].includes(shownTab)) {
+          view.replaceChildren();
+          overview(shownTab, ++revision);
+          TABS[shownTab]();
+        }
+      });
+      const TABS = { runs, flows, worker, libraries, rules, history, setup: () => {} };
       MQ.tabs.mount($('#tabs', root), [
-        { id: 'runs', label: 'Runs', count: summary.counts?.open || 0, tone: summary.counts?.stuck ? 'warn' : '' },
-        { id: 'flows', label: 'Flows' },
-        { id: 'worker', label: 'Worker' },
+        { id: 'runs', label: desktop ? 'Queue' : 'Runs', count: summary.counts?.open || 0, tone: summary.counts?.stuck ? 'warn' : '' },
+        ...(desktop ? [{id:'setup', label:'Setup and guide'}] : [{id:'flows', label:'Flows'}]),
+        { id: 'worker', label: desktop ? 'Nodes' : 'Worker' },
         { id: 'libraries', label: 'Libraries' },
+        ...(desktop ? [{id:'flows', label:'Flows'}] : []),
         { id: 'rules', label: 'Rules' },
-      ], tab => { shownTab = tab; view.onclick = null; view.onchange = null; TABS[tab](); });
+        ...(desktop ? [{id:'history', label:'History'}] : []),
+      ], tab => {
+        shownTab = tab;
+        view.onclick = null;
+        view.onchange = null;
+        view.replaceChildren();
+        revision++;
+        if (desktop) overview(tab, revision);
+        TABS[tab]();
+      });
     },
   });
 })();

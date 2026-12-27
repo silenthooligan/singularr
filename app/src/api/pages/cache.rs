@@ -49,9 +49,23 @@ impl<T: Send + Sync + 'static> Slot<T> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(T, Duration), E>>,
     {
+        self.get_if(|_| true, fill).await
+    }
+
+    /// A fresh index is usable only while its source revisions still agree.
+    pub(super) async fn get_if<F, Fut, E>(
+        &self,
+        matches: impl FnOnce(&T) -> bool,
+        fill: F,
+    ) -> Result<Arc<T>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(T, Duration), E>>,
+    {
         let mut cell = self.cell.lock().await;
         if let Some((at, keep, value)) = cell.as_ref()
             && at.elapsed() < *keep
+            && matches(value)
         {
             return Ok(value.clone());
         }
@@ -146,6 +160,7 @@ pub struct PageCache {
     pub movie_posters: Slot<Built>,
     pub movie_poster_window: Slot<Built>,
     pub shows: Slot<Built>,
+    pub(super) show_index: Slot<super::browse::shows::Index>,
     pub history: Slot<Vec<ManagerList<HistoryEntry>>>,
     pub wanted: Slot<Vec<ManagerWanted>>,
     calendars: std::sync::Mutex<CalendarSlots>,

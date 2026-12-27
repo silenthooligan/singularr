@@ -29,6 +29,8 @@
   .su-note { display: flex; align-items: flex-start; gap: 10px; color: var(--text-2); font-size: var(--fs-md); }
   .su-note .mq-icon { color: var(--text-3); flex: none; margin-block-start: 2px; }
 
+  .su-body > .su-helpers { margin-block-start: 0; font-size: var(--fs-md); }
+  .su-body > .su-helpers p { margin-block-start: 8px; text-wrap: pretty; }
   .su-paths-choice { border: 0; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 12px; }
   .su-path-card { display: flex; align-items: flex-start; gap: 12px; border: 1px solid var(--line); border-radius: var(--r-lg); padding: 16px; cursor: pointer; }
   .su-path-card:has(:checked) { border-color: var(--accent); background: var(--sunk); }
@@ -115,4 +117,19 @@
     .su-summary dd { grid-column: 1 / -1; grid-row: 2; }
     .su .st-bar { inset-block-end: 0; }
   }
+}
+
+@layer pages {
+  .su-source { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: end; gap: 10px; }
+  .su-source .mq-input { inline-size: 100%; }
+  .su-links, .su-discovery header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--text-2); font-size: var(--fs-sm); }
+  .su-discovery { display: grid; gap: 16px; padding: 20px; border-radius: var(--r-lg); background: var(--sunk); border: 1px solid var(--line); overflow-wrap: anywhere; }
+  .su-discovery h2 { color: var(--text); font-size: var(--fs-base); }
+  .su-discovery dl { display: grid; gap: 6px; }
+  .su-discovery dl div { display: grid; grid-template-columns: 10rem minmax(0, 1fr); gap: 12px; font-size: var(--fs-md); }
+  .su-discovery dt { color: var(--text-2); }
+  .su-counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); padding-block: 12px; border-block: 1px solid var(--line); }
+  .su-counts div { color: var(--text-2); font-size: var(--fs-sm); }
+  .su-counts div + div { border-inline-start: 1px solid var(--line); padding-inline-start: 16px; }
+  .su-counts b { display: block; color: var(--text); font-size: var(--fs-2xl); font-variant-numeric: tabular-nums; }
 }

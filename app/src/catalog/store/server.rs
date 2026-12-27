@@ -81,6 +81,8 @@ pub async fn legacy_plex_servers(conn: &mut PgConnection) -> Result<Vec<String>,
 /// anchor manager-owned files stay, without their server attribution.
 pub async fn clear_server_inventory(conn: &mut PgConnection, id: &str) -> Result<(), sqlx::Error> {
     lock_inventory(conn).await?;
+    sqlx::query("DELETE FROM section_evidence WHERE library IN (SELECT id FROM libraries WHERE integration=$1)")
+        .bind(id).execute(&mut *conn).await?;
     // Part numbers and file details belong to the old authority. Keep the titles
     // and any files from other sources even if the next listing never succeeds.
     let affected: Vec<i64> =
@@ -221,6 +223,17 @@ pub async fn write_title_server(
     rows: &[TitleServerWrite],
     native: bool,
 ) -> Result<ServerInventory, sqlx::Error> {
+    write_title_server_at(conn, server, rows, native, None).await
+}
+
+/// A collected Native listing is only as fresh as the start of its read.
+pub(crate) async fn write_title_server_at(
+    conn: &mut PgConnection,
+    server: &str,
+    rows: &[TitleServerWrite],
+    native: bool,
+    observed_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<ServerInventory, sqlx::Error> {
     // Include replaced rating keys as well as removed items.
     let previous: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT title_id FROM title_server WHERE server = $1 AND native_holding",
@@ -237,6 +250,7 @@ pub async fn write_title_server(
     let identities = super::server_identity::identities(rows);
     let mut inventory = ServerInventory::default();
     let mut observed = Vec::with_capacity(rows.len());
+    let mut conflicts = std::collections::HashSet::new();
     for (r, identity) in rows.iter().zip(identities) {
         let Some(super::server_identity::Identity {
             tmdb,
@@ -245,6 +259,7 @@ pub async fn write_title_server(
             description,
         }) = identity
         else {
+            conflicts.insert(r.rating_key.as_str());
             continue;
         };
         if !matches!(r.kind.as_str(), "movie" | "show") {
@@ -282,6 +297,7 @@ pub async fn write_title_server(
                 .bind(&r.listed.tmdb)
                 .bind(&r.listed.tvdb)
                 .bind(&listed_imdb)
+                .bind(observed_at)
                 .fetch_optional(&mut *conn)
                 .await?;
         if let Some((id, added, updated)) = record {
@@ -312,6 +328,7 @@ pub async fn write_title_server(
         .bind(&observed)
         .execute(&mut *conn)
         .await?;
+    record_coverage(conn, server, rows, &observed, &conflicts).await?;
     inventory.arrived = arrived_titles(conn, server, &fresh).await?;
     if !inventory.arrived.is_empty() {
         // An arrival is journaled as one; its refresh is part of it.
@@ -321,6 +338,48 @@ pub async fn write_title_server(
     }
     inventory.removed = remove_unheld_titles(conn, &previous).await?;
     Ok(inventory)
+}
+
+// Connected cannot create a title for an unseen Plex entry. Keep unmatched
+// labels and provider ids outside the catalog, in the same transaction as the
+// successful observations. Never store links, keys, paths or arbitrary payloads.
+async fn record_coverage(
+    conn: &mut PgConnection,
+    server: &str,
+    rows: &[TitleServerWrite],
+    observed: &[&str],
+    conflicts: &std::collections::HashSet<&str>,
+) -> Result<(), sqlx::Error> {
+    let observed: std::collections::HashSet<_> = observed.iter().copied().collect();
+    let mut sections = std::collections::HashMap::<&str, (i64, Vec<serde_json::Value>)>::new();
+    for r in rows.iter().filter(|r| r.server_kind == "plex") {
+        let (total, list) = sections.entry(&r.library_id).or_default();
+        *total += 1;
+        if observed.contains(r.rating_key.as_str()) || list.len() >= 5000 {
+            continue;
+        }
+        let label = |s: &str| {
+            if crate::core::safe_label(s) {
+                s.chars().take(240).collect::<String>()
+            } else {
+                "Hidden".to_owned()
+            }
+        };
+        list.push(
+            serde_json::json!({"title":label(&r.title),"year":r.year,"tmdb":r.tmdb,"tvdb":r.tvdb,
+            "imdb":super::server_identity::imdb_id(r.imdb.as_deref()),"edition":r.edition.as_deref().map(label),
+            "conflict":conflicts.contains(r.rating_key.as_str()) || super::server_identity::lists_ids(r)}),
+        );
+    }
+    let libraries:Vec<String>=sqlx::query_scalar("SELECT id FROM libraries WHERE integration=$1 AND section_key IS NOT NULL AND kind IN ('movie','show') AND updated_at=now()")
+        .bind(server).fetch_all(&mut *conn).await?;
+    for id in libraries {
+        let (total, items) = sections.remove(id.as_str()).unwrap_or_default();
+        sqlx::query("INSERT INTO section_evidence(library,observed_at,total,unmatched) VALUES($1,now(),$2,$3)
+            ON CONFLICT(library) DO UPDATE SET observed_at=EXCLUDED.observed_at,total=EXCLUDED.total,unmatched=EXCLUDED.unmatched")
+        .bind(id).bind(total).bind(Json(items)).execute(&mut *conn).await?;
+    }
+    Ok(())
 }
 
 /// Of the titles a pass found that this server did not hold before it, those it holds now that

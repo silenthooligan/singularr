@@ -78,9 +78,36 @@ pub struct Activity {
     pub wanted: Option<Vec<WantedRow>>,
 }
 
+/// Status of the latest removal for this specific download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum QueueRemoval {
+    Pending,
+    Unconfirmed,
+    Failed,
+    Cancelled,
+    StillListed,
+}
+
 /// One download the server tracks.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct QueueRow {
+    /// Integration ids for joining a queue row without comparing service display names.
+    #[serde(rename = "managerId", skip_serializing_if = "Option::is_none")]
+    pub manager_id: Option<String>,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    /// Destination of a Native grab, absent for downloads owned by a manager.
+    #[serde(rename = "nativeLibraryId", skip_serializing_if = "Option::is_none")]
+    pub native_library_id: Option<String>,
+    /// The exact grab on the same client instance, when unique.
+    #[serde(rename = "deliveryAct", skip_serializing_if = "Option::is_none")]
+    pub delivery_act: Option<i64>,
+    #[serde(rename = "reportedAt", skip_serializing_if = "Option::is_none")]
+    pub reported_at: Option<DateTime<Utc>>,
+    /// Opaque identity of this client's copy. Pass to DELETE to guard against ID reuse.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
     /// `q-<download id>`: a torrent's hash, a usenet client's job id, lower case.
     pub id: String,
     /// `movie` or `show`.
@@ -115,6 +142,9 @@ pub struct QueueRow {
     /// `downloading`, `importing`, `seeding` (a torrent that is done), `completed` and `failed`
     /// (a usenet download its client is done with), or `unassigned` (no manager owns it).
     pub stage: String,
+    /// A sent removal is pending until confirmed. A newer client listing can still show the download.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removal: Option<QueueRemoval>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attention: Option<QueueAttention>,
     /// A finished download its manager refused to import: who refused, why, and the two
@@ -270,8 +300,37 @@ pub struct InboxEpisode {
     pub state: String,
 }
 
+/// Only the fields the owner needs for this page. Never project the full intake outcome.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema, sqlx::FromRow)]
+pub struct InboxNative {
+    pub id: i64,
+    pub kind: String,
+    pub tmdb_id: i64,
+    pub title: Option<String>,
+    pub year: Option<i32>,
+    pub seasons: Vec<i32>,
+    pub episode_number: Option<i32>,
+    pub requested_by: String,
+    pub asked_at: DateTime<Utc>,
+    pub state: String,
+    #[serde(rename = "nativeState")]
+    pub native_state: String,
+    #[serde(rename = "nativeReason")]
+    pub native_reason: Option<String>,
+    #[serde(rename = "nativeSeasons")]
+    pub native_seasons: Option<Vec<i32>>,
+    #[serde(rename = "nativeEdition")]
+    pub native_edition: Option<String>,
+    #[serde(rename = "managerChoice")]
+    pub manager_choice: bool,
+    pub trimmed: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct InboxWindow {
+    /// Present only in an owner's combined Native window, even on an empty page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native: Option<Vec<InboxNative>>,
     pub counts: Vec<InboxCount>,
     pub order: Vec<String>,
     pub episodes: Vec<InboxEpisode>,
@@ -416,6 +475,9 @@ pub struct HomeAttention {
     /// `bad` or `warn`, as the list of the workspace gives it. Null for a request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tone: Option<String>,
+    /// The worker's hold deadline for a processing file, when known.
+    #[serde(rename = "holdUntil", skip_serializing_if = "Option::is_none")]
+    pub hold_until: Option<DateTime<Utc>>,
     /// The act of an act's item. An unconfirmed one can be marked not sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub act: Option<i64>,

@@ -721,6 +721,63 @@ async fn a_file_is_sent_to_a_flow_when_the_owner_allows_it() {
     let journaled = get_ok(&app, "/api/v1/journal?kind=processing.sent").await;
     assert_eq!(journaled["events"].as_array().unwrap().len(), 1);
 
+    // A space belongs to the basename. Never silently ask for the other file.
+    let before = recorded.calls_sent().len();
+    let spaced = format!(" {KINGDOM_FILE}");
+    let (status, _, error) = call(
+        &app,
+        "GET",
+        &options_of("movie-1495", &spaced),
+        &session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    let ask = json!({"title":"movie-1495","file":spaced,"flow":"hevc"}).to_string();
+    let (status, _, error) = send_click(&app, &ask).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+    assert_eq!(recorded.calls_sent().len(), before);
+
+    // No bridge read or send can choose the first of two files with one basename.
+    let duplicate: i64 = sqlx::query_scalar(
+        "INSERT INTO copies SELECT (jsonb_populate_record(NULL::copies, to_jsonb(c) ||
+             jsonb_build_object('id', nextval(pg_get_serial_sequence('copies', 'id')),
+                 'engine_file_id', -9102, 'relative_path', 'other/' || c.relative_path))).*
+         FROM copies c WHERE c.title_id = $1 AND c.relative_path = $2 RETURNING id",
+    )
+    .bind(kingdom)
+    .bind(KINGDOM_FILE)
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let before = recorded.calls_sent().len();
+    let options = options_of("movie-1495", KINGDOM_FILE);
+    let (status, _, error) = call(&app, "GET", &options, &session, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    let (status, _, error) = send_click(&app, &send_kingdom).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert_eq!(recorded.calls_sent().len(), before);
+    sqlx::query("DELETE FROM copies WHERE id=$1")
+        .bind(duplicate)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+
+    // A mark in Singularr holds the bridge even without a tag in the manager.
+    let mark = "/api/v1/processing/protections/movie-1495";
+    let (status, _, _) = call(&app, "PUT", mark, &session, Some("{}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let options = get_ok(&app, &options_of("movie-1495", KINGDOM_FILE)).await;
+    assert_eq!(options["canSend"], false);
+    assert_eq!(options["why"], "Protected from processing");
+    let before = staged_calls(&recorded);
+    let (status, _, denied) = send_click(&app, &send_kingdom).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["detail"], "Protected from processing.");
+    assert_eq!(staged_calls(&recorded), before);
+    let (status, _, _) = call(&app, "DELETE", mark, &session, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
     // A title its owner protects in its manager is never sent, whatever the bridge would do
     // with the file: the tag is the bridge adapter's to name.
     let tag = bridge

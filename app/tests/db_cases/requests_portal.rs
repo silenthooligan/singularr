@@ -52,6 +52,8 @@ pub(super) async fn the_face_role_holds(t: TestDb, journal: &Journal, recorded: 
     // with the players' addresses.
     for table in [
         "setup_state",
+        "artwork_references",
+        "discover_items",
         "plex_connection",
         "episode_fulfillments",
         "episode_fulfillment_facts",
@@ -238,6 +240,18 @@ pub(super) async fn the_face_role_holds(t: TestDb, journal: &Journal, recorded: 
             .any(|r| r.source == "seerr" && r.title.as_deref() == Some("Breaking Bad"))
     );
     assert!(mine.iter().all(|r| r.tmdb_id != Some(999_001)));
+    // This exercise also runs after a real backup and restore.
+    let (history, more) = rs::face_history(&face, &token, 1).await.unwrap();
+    assert!(!more);
+    assert_eq!(history.len(), mine.len());
+    assert!(history.iter().all(|r| r.tmdb_id != Some(999_001)));
+    assert!(
+        rs::face_history(&face, &stranger, 1)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
 
     // The full process records what it would send, and never calls Seerr.
     let rules = request_rules();
@@ -931,6 +945,7 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
     let (status, _, body) = send("GET", "/movie/603", Some(&session), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("A hacker learns the truth.") && body.contains(">Request this movie<"));
+    assert!(body.contains("in your name") && !body.contains("recorded for reference"));
     assert!(
         body.contains("A Performer")
             && body.contains("Neo")
@@ -963,9 +978,9 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
     assert_eq!(headers["location"], "/requests?asked=1");
     let (status, _, body) = send("GET", "/requests?asked=1", Some(&session), None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("The Matrix") && body.contains("Test run"));
+    assert!(!body.contains("Test run"));
     assert!(
-        body.contains("You requested The Matrix. Test run: nothing is sent."),
+        body.contains("You requested The Matrix. Check the status below."),
         "the confirmation names what was asked for"
     );
     let asked: (i64, String, bool) =
@@ -1070,6 +1085,115 @@ async fn a_friend_signs_in_with_plex_and_asks_for_a_movie() {
             && !page.contains("Request S01E03")
             && page.contains("Request S01E01")
     );
+
+    // Two seasons selected. A different viewer requests one before submission.
+    recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/tv/876124",
+        200,
+        r#"{"id":876124,"name":"Seasons","seasons":[{"season_number":1,"episode_count":2},{"season_number":2,"episode_count":3},{"season_number":3,"episode_count":1}]}"#,
+    );
+    let (_, _, before) = send("GET", "/show/876124", Some(&session), None).await;
+    assert!(before.contains(r#"name="seasons" value="2""#));
+    let (status, _, preview) = send("GET", "/show/876124?season=2", Some(&session), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(preview.contains("Review the selected season"));
+    assert!(preview.contains(r#"id="season-2" checked"#));
+    assert!(!preview.contains(r#"id="season-1" checked"#));
+    assert!(!preview.contains(r#"id="season-3" checked"#));
+    sqlx::query(
+        "INSERT INTO requests (site, seerr_id, kind, tmdb_id, is_4k, request_status, media_status,
+                               status, requested_by, requested_by_id, requested_at,
+                               seerr_updated_at, seasons)
+         VALUES ('plex', 9989, 'show', 876124, false, 'pending', 'pending', 'pending',
+                 'other', 42, now(), now(), ARRAY[2])",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    for form in [
+        "seasons=1&seasons=2",
+        "seasons=1&seasons=99",
+        "seasons=1&seasons=bad",
+    ] {
+        let (status, _, confirmation) =
+            send("POST", "/show/876124/request", Some(&session), Some(form)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(confirmation.contains("Review your selection"));
+        assert!(confirmation.contains(r#"id="season-1" checked"#));
+        assert!(confirmation.contains(r#"disabled id="season-2""#));
+        assert!(!confirmation.contains(r#"id="season-3" checked"#));
+        let pending: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM request_intents WHERE tmdb_id = 876124")
+                .fetch_one(&t.pool)
+                .await
+                .unwrap();
+        assert_eq!(pending, 0);
+    }
+    // With only one season left, an empty selection must stay empty.
+    sqlx::query(
+        "UPDATE requests SET seasons = ARRAY[2, 3] WHERE site = 'plex' AND seerr_id = 9989",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    for query in [
+        "season=2",
+        "season=4",
+        "season=0",
+        "season=",
+        "season=no",
+        "season=1&season=2",
+        "season=1&episode=2",
+        "season=1&seasons=2",
+        "season=1&quality=4K",
+        "episode=2",
+        "quality=4K",
+        "season=01",
+    ] {
+        let (status, _, preview) = send(
+            "GET",
+            &format!("/show/876124?{query}"),
+            Some(&session),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            preview.contains("That season cannot be requested"),
+            "{query}"
+        );
+        assert!(!preview.contains(r#"id="season-1" checked"#), "{query}");
+    }
+    let (_, _, ready) = send("GET", "/show/876124?season=1", Some(&session), None).await;
+    assert!(ready.contains(r#"id="season-1" checked"#));
+    let pending: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM request_intents WHERE tmdb_id = 876124")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(pending, 0);
+    for form in ["seasons=2", ""] {
+        let (status, _, confirmation) =
+            send("POST", "/show/876124/request", Some(&session), Some(form)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(confirmation.contains(r#"id="season-1">"#));
+        assert!(confirmation.contains(r#"disabled id="season-3""#));
+    }
+    let (status, _, _) = send(
+        "POST",
+        "/show/876124/request",
+        Some(&session),
+        Some("seasons=1&seasons=1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let asked: Vec<Vec<i32>> =
+        sqlx::query_scalar("SELECT seasons FROM request_intents WHERE tmdb_id = 876124")
+            .fetch_all(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(asked, [vec![1]]);
 
     // Sign-out ends it.
     let (status, headers, _) = send("POST", "/signout", Some(&session), Some("")).await;

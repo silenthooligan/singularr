@@ -97,7 +97,10 @@ def parse(line, source):
     if rule.exception:
         line = line[2:]
     pattern, opts = line, []
-    m = re.match(r"^(/.*/)(?:\$(.*))?$", line) if line.startswith("/") and "/" in line[1:] else None
+    # A modifier can contain another expression, including its own trailing
+    # slash. Stop at the first unescaped /$ so the options (such as 3p)
+    # cannot become part of the URL pattern. Keep escaped slashes in it.
+    m = re.match(r"^(/(?:\\.|[^\\])*?/)(?:\$(.*))?$", line) if line.startswith("/") and "/" in line[1:] else None
     if m and not re.match(r"^/[\w./-]*$", m.group(1).rstrip("/")):
         pattern, opts = m.group(1), (m.group(2) or "").split(",") if m.group(2) else []
     elif "$" in line:

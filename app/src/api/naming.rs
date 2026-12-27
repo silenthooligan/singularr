@@ -21,6 +21,8 @@
 //! file's manager reports (its quality with Proper or Repack, media info, group, edition, custom
 //! formats), so a file the manager named matches its own format.
 
+mod files;
+
 use super::pages::PARTIAL_KEEP;
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
@@ -1033,12 +1035,13 @@ pub fn router() -> Router<AppState> {
         .route("/naming", get(naming_get))
         .route("/naming/presets", get(naming_presets))
         .route("/naming/preview", post(naming_preview))
+        .route("/titles/{id}/rename-preview", get(files::preview))
         .route("/naming/{kind}", put(naming_put))
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(naming_get, naming_presets, naming_put, naming_preview),
+    paths(naming_get, naming_presets, naming_put, naming_preview, files::preview),
     components(schemas(NamingPut, NamingPreview))
 )]
 struct NamingDoc;
@@ -1385,6 +1388,7 @@ mod tests {
             ("/api/v1/naming/presets", "get"),
             ("/api/v1/naming/{kind}", "put"),
             ("/api/v1/naming/preview", "post"),
+            ("/api/v1/titles/{id}/rename-preview", "get"),
         ] {
             assert!(doc["paths"][path][method].is_object(), "{method} {path}");
         }

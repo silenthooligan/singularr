@@ -247,6 +247,9 @@ pub struct Lease {
     started: Instant,
     /// Where the lease runs out as last renewed. `None` once it is lost.
     edge: watch::Receiver<Option<Instant>>,
+    // Shared only by this run's worker, handler and heartbeat. A new claim
+    // can replace locked_by as soon as a deferral commits.
+    deferred: Arc<tokio::sync::Mutex<bool>>,
 }
 
 /// Why a write under a lease did not go through.
@@ -309,6 +312,36 @@ impl Lease {
         } else {
             Err(LeaseError::Lost)
         }
+    }
+
+    /// Commit the deferral before telling the runtime that this run is done.
+    /// A heartbeat that missed the row during commit waits for its outcome.
+    pub(crate) async fn defer_and_commit(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        after: Duration,
+        error: &str,
+        class: &str,
+    ) -> Result<(), LeaseError> {
+        self.defer(&mut tx, after, error, class).await?;
+        self.commit_deferral(tx.commit()).await
+    }
+
+    async fn commit_deferral(
+        &self,
+        commit: impl Future<Output = Result<(), sqlx::Error>>,
+    ) -> Result<(), LeaseError> {
+        let mut deferred = self.deferred.lock().await;
+        commit.await?;
+        *deferred = true;
+        Ok(())
+    }
+
+    async fn ended_by_this_run(&self, pool: &PgPool) -> Result<bool, sqlx::Error> {
+        if *self.deferred.lock().await {
+            return Ok(true);
+        }
+        store::ended_by(pool, self.id, &self.locker).await
     }
 
     /// Put the job back on its queue in the caller's transaction, due after `after`, its attempt
@@ -1013,6 +1046,7 @@ async fn run(shared: &Shared, locker: &str, claimed: store::Claimed, asked: Inst
         retry: handler.as_ref().map(|h| h.retry()).unwrap_or_default(),
         started: Instant::now(),
         edge: watched,
+        deferred: Arc::default(),
     };
     let (id, kind) = (job.id, job.kind.clone());
     let outcome = match handler {
@@ -1060,10 +1094,7 @@ async fn run(shared: &Shared, locker: &str, claimed: store::Claimed, asked: Inst
         // Nothing to write: the run ended its job in a commit of its own. Otherwise the lease is
         // lost.
         Ok(false) => {
-            if !store::ended_by(&shared.pool, id, locker)
-                .await
-                .unwrap_or(false)
-            {
+            if !lease.ended_by_this_run(&shared.pool).await.unwrap_or(false) {
                 tracing::warn!(target: "singularr::runtime", job = id, "the lease is lost: the end of the run is not written")
             }
         }
@@ -1115,7 +1146,7 @@ async fn heartbeat(pool: PgPool, lease: Lease, edge: watch::Sender<Option<Instan
             }
             // Nothing to renew: the job's row says whether this run ended it in a commit of its
             // own. A run whose end rolled back still holds its row and renews it.
-            Ok(Ok(false)) => match store::ended_by(&pool, lease.id, &lease.locker).await {
+            Ok(Ok(false)) => match lease.ended_by_this_run(&pool).await {
                 Ok(true) => return Beat::Ended,
                 Ok(false) => {
                     tracing::warn!(target: "singularr::runtime", job = lease.id, "the lease is lost: the reaper gave the job back");
@@ -1155,6 +1186,40 @@ pub fn backoff(every: Duration, failures: i32, jitter: f64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_committed_deferral_outlives_the_jobs_next_claim() {
+        // After a new claim the job row no longer proves this run deferred.
+        // A closed pool makes any reliance on that row fail deterministically.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        pool.close().await;
+        let lease = Lease {
+            id: 1,
+            locker: "first".into(),
+            length: Duration::from_secs(30),
+            schedule: None,
+            attempt: 1,
+            retry: Retry::default(),
+            started: Instant::now(),
+            edge: watch::channel(None).1,
+            deferred: Arc::default(),
+        };
+        let handler = lease.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let committing = handler.commit_deferral(async { receive.await.unwrap() });
+        tokio::pin!(committing);
+        assert!(futures::poll!(&mut committing).is_pending());
+        let check = lease.ended_by_this_run(&pool);
+        tokio::pin!(check);
+        assert!(futures::poll!(&mut check).is_pending());
+        // A failed commit leaves the flag unset. The row must still be read.
+        send.send(Err(sqlx::Error::RowNotFound)).unwrap();
+        assert!(matches!(committing.await, Err(LeaseError::Db(_))));
+        assert!(matches!(check.await, Err(sqlx::Error::PoolClosed)));
+        handler.commit_deferral(async { Ok(()) }).await.unwrap();
+        assert!(lease.ended_by_this_run(&pool).await.unwrap());
+    }
 
     #[test]
     fn a_failing_schedule_backs_off_to_its_cap() {

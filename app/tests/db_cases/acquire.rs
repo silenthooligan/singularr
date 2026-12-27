@@ -34,7 +34,7 @@ async fn downloads_get_owners_and_stuck_ones_and_orphans_are_journaled() {
         RADARR,
         &out,
     )));
-    let qbit = Qbit::new(
+    let qbit = connect_qbit(
         &DownloadClientConfig {
             id: "qbittorrent".to_string(),
             kind: ClientKind::Qbittorrent,
@@ -1192,6 +1192,21 @@ async fn a_grab_is_sent_once_and_confirmed_by_its_read() {
     );
     sqlx::query("INSERT INTO downloads(client, hash, name, state, status, owner, title_id) VALUES ('client-b', 'RELEASE-46', 'another', 'paused', NULL, 'radarr', $1)")
         .bind(title).execute(&t.pool).await.unwrap();
+    assert!(get_ok(&app, &state_url).await.get("download").is_none());
+    // A removed client no longer makes the current download ambiguous. A missing status
+    // on the remaining row still cannot supply a status for the grab.
+    sqlx::query("UPDATE downloads SET absent_since = now() WHERE client = 'client-b' AND hash = 'RELEASE-46'")
+        .execute(&t.pool).await.unwrap();
+    assert_eq!(
+        get_ok(&app, &state_url).await["download"],
+        json!({"client": "client-a", "status": "downloading"})
+    );
+    sqlx::query(
+        "UPDATE downloads SET status = NULL WHERE client = 'client-a' AND hash = 'RELEASE-46'",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
     assert!(get_ok(&app, &state_url).await.get("download").is_none());
     let grabbed = bodies_of(&t.pool, "release_grabbed").await;
     assert_eq!(grabbed.len(), 1);

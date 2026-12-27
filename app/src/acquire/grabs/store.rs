@@ -403,6 +403,7 @@ pub struct GrabRow {
     pub edition: Option<String>,
     pub profile: String,
     pub request_id: Option<i64>,
+    pub intent_id: Option<i64>,
     pub indexer: String,
     pub release: String,
     pub size_bytes: Option<i64>,
@@ -413,12 +414,31 @@ pub struct GrabRow {
     pub mark: String,
     pub download_id: Option<String>,
     pub listed_at: Option<DateTime<Utc>>,
+    pub download_added_at: Option<DateTime<Utc>>,
 }
+
+/// Request evidence for a Native grab. A matching title alone does not
+/// establish which request, library, cut or episode the owner approved.
+pub(crate) const APPROVED: &str = "LEFT JOIN (request_intents r JOIN native_requests nr
+        ON nr.intent_id=r.id AND nr.state<>'declined')
+    ON r.id=g.intent_id AND r.tmdb_id=g.tmdb_id AND r.kind=g.kind AND nr.library_id=g.library_id
+      AND nr.episode IS NOT DISTINCT FROM r.episode_number
+      AND ((g.kind='movie' AND (nr.approved_edition IS NULL
+                OR lower(trim(g.edition))=lower(trim(nr.approved_edition))))
+        OR (g.kind='show' AND g.season=ANY(nr.seasons)
+               AND (nr.episode IS NULL OR (g.episodes=ARRAY[nr.episode] AND g.season=ANY(r.seasons)))))";
+
+/// All claims count, even if one attempt lost its approval or later failed.
+/// A torrent can reuse its hash when added again at a different time.
+pub(crate) const UNIQUE_JOB: &str = "NOT EXISTS (
+    SELECT 1 FROM native_grabs other WHERE other.client=g.client AND other.download_id=g.download_id
+      AND other.act_id<>g.act_id
+      AND (g.protocol='usenet' OR other.download_added_at IS NOT DISTINCT FROM g.download_added_at))";
 
 const ROW: &str = "SELECT g.act_id, a.state, a.error, a.error_class, a.settled_at, g.created_at,
         g.library_id, g.library_revision, g.library_name, g.kind, g.tmdb_id, g.title_id, g.title, g.year, g.season,
-        g.episodes, g.edition, g.profile, g.request_id, g.indexer, g.release, g.size_bytes,
-        g.protocol, g.info_hash, g.client, g.category, g.mark, g.download_id, g.listed_at
+        g.episodes, g.edition, g.profile, g.request_id, g.intent_id, g.indexer, g.release, g.size_bytes,
+        g.protocol, g.info_hash, g.client, g.category, g.mark, g.download_id, g.listed_at, g.download_added_at
     FROM native_grabs g JOIN acts a ON a.id = g.act_id";
 
 pub async fn one(pool: &PgPool, act: i64) -> Result<Option<GrabRow>, sqlx::Error> {
@@ -487,7 +507,7 @@ pub async fn unsettled(pool: &PgPool, client: &str) -> Result<Vec<GrabRow>, sqlx
 
 /// The grabs of a title's scope (their act's open key) confirmed with their download named,
 /// newest first, by act, client, download and release name: each holds the scope while its
-/// client lists the download (`api::native_auto`). A grab no read named, done by hand, holds
+/// client lists the download (`workflows::automatic`). A grab no read named, done by hand, holds
 /// nothing, nor one whose download's failure is recorded (`acquire::failed`).
 pub async fn named_of_scope(
     pool: &PgPool,
@@ -556,7 +576,8 @@ pub async fn unmarked(pool: &PgPool, act: i64) -> Result<(), sqlx::Error> {
 /// The downloads of a client the pass lists: their grabs are listed from now on, each with when
 /// the client added its download, which ties the grab to this instance of it. A grab without
 /// that time (listed before it was kept, or when it read as none) gets it from the next listing
-/// that reads one.
+/// that reads one. A recorded torrent failure keeps its original identity even
+/// if the timestamp was unknown. A later job can reuse the same hash.
 pub async fn listed(
     conn: &mut PgConnection,
     client: &str,
@@ -569,7 +590,9 @@ pub async fn listed(
         "UPDATE native_grabs g SET listed_at = coalesce(g.listed_at, now()),
              download_added_at = coalesce(g.download_added_at,
                  (SELECT d.added_at FROM downloads d
-                  WHERE d.client = g.client AND d.hash = g.download_id))
+                  WHERE d.client = g.client AND d.hash = g.download_id
+                    AND (g.protocol = 'usenet' OR NOT EXISTS (
+                        SELECT FROM failed_releases f WHERE f.act_id = g.act_id))))
          WHERE g.client = $1 AND g.download_id = ANY($2)
            AND (g.listed_at IS NULL
                 OR (g.download_added_at IS NULL
@@ -584,7 +607,7 @@ pub async fn listed(
     .map(|_| ())
 }
 
-/// The grabs that name these downloads, by client and id: the newest of each.
+/// Grabs with an unambiguous claim on a download, newest first.
 pub async fn of_downloads(
     pool: &PgPool,
     downloads: &[(String, String)],
@@ -597,7 +620,9 @@ pub async fn of_downloads(
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{ROW} JOIN unnest($1::text[], $2::text[]) AS d(client, id)
             ON d.client = g.client AND d.id = g.download_id
-         WHERE a.state NOT IN ('failed', 'cancelled')
+         {APPROVED}
+         WHERE {UNIQUE_JOB} AND a.state NOT IN ('failed', 'cancelled')
+           AND (g.intent_id IS NULL OR r.id IS NOT NULL)
          ORDER BY g.act_id DESC"
     )))
     .bind(clients)

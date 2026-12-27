@@ -168,6 +168,7 @@ pub(super) async fn fixture_with(name: &str, extra: &[(&str, &str)]) -> Option<F
         &format!("{tmdb}/tv/4343?"),
         200,
         &json!({"id": 4343, "name": "Fixture Show", "first_air_date": "2001-01-01",
+                "seasons": [{"season_number": 1, "episode_count": 10}],
                 "external_ids": {"tvdb_id": 74343}, "original_language": "en"})
         .to_string(),
     );
@@ -1294,10 +1295,16 @@ async fn a_download_added_again_holds_its_import() {
     settle(&fx.deps).await;
     let named = import_of(fx.pool(), acts[1]).await.unwrap();
     assert_eq!(named.state, "named");
+    let app = routes::router(fx.st.clone());
+    let queued = queue_row(&app, "AGAI1").await;
+    assert_eq!(queued["nativeLibraryId"], "films");
+    assert_eq!(queued["clientId"], "qbittorrent");
     // The first was removed at 40 % and the second once named; both came back under their hash.
     for (hash, folder) in [("AGAI1", "A"), ("AGAI2", "B")] {
         let content = fx.downloads.join(folder).join(FILM);
         added_again(&fx, hash, &content.display().to_string()).await;
+        let queued = queue_row(&app, hash).await;
+        assert!(queued.get("nativeLibraryId").is_none(), "{queued}");
     }
     settle(&fx.deps).await;
     let again = (Some("added_again"), Some("Download added again"));
@@ -1313,7 +1320,6 @@ async fn a_download_added_again_holds_its_import() {
     // After it: the import holds where it stood, and Retry keeps the hold.
     let row = import_of(fx.pool(), acts[1]).await.unwrap();
     assert_eq!(wait_of(&row), ("named", again.0, again.1));
-    let app = routes::router(fx.st.clone());
     let at = format!("/api/v1/imports/{}/retry", row.id);
     let (status, _, view) = call(&app, "POST", &at, OWNER, None).await;
     assert_eq!(status, StatusCode::OK, "{view}");

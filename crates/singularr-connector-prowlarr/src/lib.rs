@@ -65,6 +65,33 @@ pub fn calls() -> Calls {
         )
 }
 
+pub struct Registration {
+    pub manifest: &'static Manifest,
+    pub calls: fn() -> Calls,
+}
+
+pub const REGISTRATION: Registration = Registration {
+    manifest: &MANIFEST,
+    calls,
+};
+
+impl Registration {
+    /// The host supplies a separate authenticated reader for each fixed path.
+    pub fn connect(
+        &self,
+        id: String,
+        endpoint: impl Fn(&'static str) -> Arc<dyn QueryEndpoint>,
+    ) -> Prowlarr {
+        Prowlarr::new(
+            id,
+            endpoint(INDEXERS),
+            endpoint(PROFILES),
+            endpoint(STATUS),
+            endpoint(SEARCH),
+        )
+    }
+}
+
 pub struct Prowlarr {
     id: String,
     indexers: Arc<dyn QueryEndpoint>,

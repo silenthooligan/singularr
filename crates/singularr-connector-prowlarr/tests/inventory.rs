@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use singularr_connector_prowlarr::Prowlarr;
+use singularr_connector_prowlarr::{INDEXERS, PROFILES, Prowlarr, REGISTRATION, SEARCH, STATUS};
 use singularr_sdk::{
     async_trait,
     error::OutboundError,
@@ -28,13 +28,15 @@ fn adapter(
     profiles: Option<Value>,
     status: Option<Value>,
 ) -> Prowlarr {
-    Prowlarr::new(
-        id.into(),
-        Arc::new(Endpoint(rows)),
-        Arc::new(Endpoint(profiles)),
-        Arc::new(Endpoint(status)),
-        Arc::new(Endpoint(None)),
-    )
+    REGISTRATION.connect(id.into(), |path| {
+        Arc::new(Endpoint(match path {
+            INDEXERS => rows.clone(),
+            PROFILES => profiles.clone(),
+            STATUS => status.clone(),
+            SEARCH => None,
+            _ => panic!("unexpected path"),
+        }))
+    })
 }
 
 fn row(id: i64, tv: Value) -> Value {

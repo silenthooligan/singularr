@@ -1,6 +1,62 @@
 //! Reads for the API: copies, the differences with the managers, counts and rule files.
 use super::*;
 
+/// The catalog identity to look up again after a trial. A replacement has a new
+/// file id, but still belongs to this title, edition and set of episodes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TrialSource {
+    pub library: String,
+    pub engine: String,
+    pub engine_title: i64,
+    pub edition: String,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+}
+
+impl TrialSource {
+    pub fn of(copy: &CopyRow, season: Option<i32>, episodes: &[i32]) -> Option<Self> {
+        if copy.kind != "movie" && (season.is_none() || episodes.is_empty()) {
+            return None;
+        }
+        Some(Self {
+            library: copy.library_id.clone(),
+            engine: copy.engine.clone(),
+            engine_title: copy.engine_title_id,
+            edition: copy.edition_key.clone(),
+            season,
+            episodes: episodes.to_vec(),
+        })
+    }
+
+    /// Two matches are enough to know that a single comparison would be ambiguous.
+    pub async fn current(&self, pool: &PgPool, title: i64) -> Result<Vec<CopyRow>, sqlx::Error> {
+        let mut qb = QueryBuilder::<Postgres>::new(COPY_SELECT);
+        // A missing season or episode list may never select an unknown episode file.
+        let kind = match (self.season, self.episodes.is_empty()) {
+            (None, true) => "movie",
+            (Some(_), false) => "show",
+            _ => return Ok(Vec::new()),
+        };
+        qb.push(" WHERE t.kind = ").push_bind(kind);
+        qb.push(" AND c.title_id = ")
+            .push_bind(title)
+            .push(" AND c.library_id = ")
+            .push_bind(&self.library)
+            .push(" AND c.engine = ")
+            .push_bind(&self.engine)
+            .push(" AND c.engine_title_id = ")
+            .push_bind(self.engine_title)
+            .push(" AND c.edition_key = ")
+            .push_bind(&self.edition)
+            .push(" AND c.season_number IS NOT DISTINCT FROM ")
+            .push_bind(self.season)
+            .push(" AND c.episode_numbers = ")
+            .push_bind(&self.episodes)
+            .push(" LIMIT 2");
+        qb.build_query_as::<CopyRow>().fetch_all(pool).await
+    }
+}
+
 /// A stored copy with its title, as the database holds it.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct CopyRow {
@@ -120,6 +176,7 @@ impl CopyRow {
         .collect();
         CopyView {
             id: self.id,
+            assessed_with: self.assessed_with,
             title_id: self.title_id,
             title: self.title,
             kind: self.kind,
@@ -350,11 +407,66 @@ pub async fn sim_rows(pool: &PgPool) -> Result<Vec<SimRow>, sqlx::Error> {
     .await
 }
 
+// The same seven-day window for a preview, a pass, a retry and the final
+// claim. A reassigned title id cannot inherit the previous title's reports.
+macro_rules! recent_demand {
+    () => {
+        "(SELECT count(*) FROM demand_events d
+          WHERE d.title_id = t.id AND d.title_key = t.kind || '-' || t.tmdb_id::text
+            AND d.observed_at > statement_timestamp() - interval '168 hours'
+            AND d.observed_at <= statement_timestamp())"
+    };
+}
+
+/// Lock the facts used by the plan in copy order. A changed or missing
+/// manager link must invalidate the old path, even under the same copy id.
+/// Demand is checked in a later statement after any wait for these locks.
+pub async fn lock_rule_demand(
+    conn: &mut sqlx::PgConnection,
+    copies: &[i64],
+) -> Result<Vec<RuleFileRow>, sqlx::Error> {
+    if copies.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT 0::bigint AS demand, c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
+                jsonb_build_array(c.engine,c.engine_title_id,c.engine_file_id,t.kind,t.tmdb_id) AS import_identity,
+                te.path AS folder, c.relative_path, c.size_bytes, c.held, c.indexer_flags, c.media_info,
+                c.languages, t.original_language, COALESCE(te.tags, '{}') AS tags
+         FROM copies c
+         JOIN titles t ON t.id = c.title_id
+         JOIN title_engines te ON te.engine=c.engine AND te.engine_title_id=c.engine_title_id
+              AND te.title_id=c.title_id
+         WHERE c.id=ANY($1) ORDER BY c.id FOR SHARE OF c,t,te"
+    )
+    .bind(copies)
+    .fetch_all(conn)
+    .await
+}
+
+/// The eligibility window starts when this statement runs, after any lock wait.
+pub async fn current_rule_demand(
+    conn: &mut sqlx::PgConnection,
+    title: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT ",
+        recent_demand!(),
+        " FROM titles t WHERE t.id=$1"
+    ))
+    .bind(title)
+    .fetch_one(conn)
+    .await
+}
+
 /// A file of the library with what a processing rule asks of it: its parse, its probe, its
 /// title's tags and where it lies.
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct RuleFileRow {
     pub id: i64,
+    pub demand: i64,
+    /// Manager, record, file and title identity when the rule saw this copy.
+    pub import_identity: serde_json::Value,
     pub title_id: i64,
     pub title: String,
     pub kind: String,
@@ -394,9 +506,41 @@ pub async fn rule_files(
     copies: Option<&[i64]>,
 ) -> Result<Vec<RuleFileRow>, sqlx::Error> {
     use futures::TryStreamExt;
-    rule_file_rows(pool, copies, 0, i64::MAX, None)
+    rule_file_rows(pool, copies, 0, i64::MAX, None, false)
         .try_collect()
         .await
+}
+
+/// The manager record and file as well as the facts checked by the rule.
+#[derive(Debug, PartialEq, sqlx::FromRow)]
+pub struct ImportCopy {
+    #[sqlx(flatten)]
+    pub file: RuleFileRow,
+    // Edition, scene, episode membership and any other naming inputs.
+    copy_facts: serde_json::Value,
+}
+
+/// Recheck the catalog facts used to plan one held import, keeping them stable
+/// through the claim. A missing manager link is no longer a usable source.
+pub async fn lock_rule_copy(
+    conn: &mut sqlx::PgConnection,
+    copy: i64,
+    include_demand: bool,
+) -> Result<Option<ImportCopy>, sqlx::Error> {
+    sqlx::query_as::<_,ImportCopy>(
+        // The planner can fill the probe cache on the first read of a restored mount.
+        // Keep the actual title tag and assessed edition in the comparison.
+        concat!("SELECT CASE WHEN $2 THEN ",recent_demand!()," ELSE 0 END AS demand, to_jsonb(c) - 'edition_probe_path' - 'edition_probe_mtime' AS copy_facts,
+                jsonb_build_array(c.engine,c.engine_title_id,c.engine_file_id,t.kind,t.tmdb_id) AS import_identity,
+                c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
+                te.path AS folder, c.relative_path, c.size_bytes, c.held, c.indexer_flags, c.media_info,
+                c.languages, t.original_language, COALESCE(te.tags, '{}') AS tags
+         FROM copies c
+         JOIN titles t ON t.id = c.title_id
+         JOIN title_engines te ON te.engine=c.engine AND te.engine_title_id=c.engine_title_id
+              AND te.title_id=c.title_id
+         WHERE c.id=$1 FOR SHARE OF c,t,te")
+    ).bind(copy).bind(include_demand).fetch_optional(conn).await
 }
 
 /// Yield copies in catalog order from a single PostgreSQL snapshot.
@@ -406,21 +550,37 @@ pub fn rule_file_rows<'p>(
     after: i64,
     through: i64,
     limit: Option<i64>,
+    include_demand: bool,
 ) -> futures::stream::BoxStream<'p, Result<RuleFileRow, sqlx::Error>> {
     sqlx::query_as::<_, RuleFileRow>(
-        "SELECT c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
+        // Count once per distinct title in this page, in the same snapshot.
+        // The false branch never reads the events or scans candidate copies.
+        concat!("WITH demand AS MATERIALIZED (
+            SELECT t.id, ",recent_demand!()," AS reports
+            FROM titles t JOIN (
+                SELECT DISTINCT title_id FROM (
+                    SELECT title_id FROM copies
+                    WHERE $5 AND ($1::bigint[] IS NULL OR id = ANY($1)) AND id > $2 AND id <= $3
+                    ORDER BY id LIMIT $4
+                ) page
+            ) wanted ON wanted.title_id=t.id
+         )
+         SELECT COALESCE(d.reports,0) AS demand, c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
+                jsonb_build_array(c.engine,c.engine_title_id,c.engine_file_id,t.kind,t.tmdb_id) AS import_identity,
                 te.path AS folder, c.relative_path, c.size_bytes, c.held, c.indexer_flags, c.media_info,
                 c.languages, t.original_language, COALESCE(te.tags, '{}') AS tags
          FROM copies c
          JOIN titles t ON t.id = c.title_id
+         LEFT JOIN demand d ON d.id=t.id
          LEFT JOIN title_engines te
                 ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
          WHERE ($1::bigint[] IS NULL OR c.id = ANY($1)) AND c.id > $2 AND c.id <= $3
-         ORDER BY c.id LIMIT $4",
+         ORDER BY c.id LIMIT $4"),
     )
     .bind(copies.map(<[i64]>::to_vec))
     .bind(after)
     .bind(through)
     .bind(limit)
+    .bind(include_demand)
     .fetch(pool)
 }

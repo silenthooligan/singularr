@@ -590,6 +590,7 @@
     "group": "TAoE",
     "id": "q-1",
     "indexer": "TorrentLeech",
+    "instance": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "kind": "movie",
     "manager": "Radarr",
     "peers": 20,
@@ -597,6 +598,7 @@
     "progress": 23,
     "quality": "1080p BluRay",
     "release": "Clayface.2026.1080p.BluRay.DDP5.1.x265.10bit-TAoE",
+    "removal": "pending",
     "request": "r-7",
     "resolution": 1080,
     "score": 600,
@@ -638,7 +640,11 @@
       "points": 100,
       "why": "A copy from a Blu-ray disc beats a stream from the same tier of group."
      }
-    ]
+    ],
+    "clientId": "qbittorrent",
+    "managerId": "radarr",
+    "reportedAt": "2026-11-23T04:49:20Z",
+    "deliveryAct": 3
    },
    {
     "added": "2026-11-21T16:24:00Z",
@@ -713,7 +719,10 @@
       "points": 100,
       "why": "Apple TV+ has the highest 1080p bitrate of the services measured, about 10.5 Mbps."
      }
-    ]
+    ],
+    "clientId": "qbittorrent",
+    "managerId": "sonarr",
+    "reportedAt": "2026-11-22T21:51:03Z"
    },
    {
     "added": "2026-11-22T15:28:00Z",
@@ -776,7 +785,10 @@
       "points": 50,
       "why": "Surround audio beats stereo. The points stay well under the gaps between tiers."
      }
-    ]
+    ],
+    "clientId": "qbittorrent",
+    "managerId": "sonarr",
+    "reportedAt": "2026-11-22T15:28:20Z"
    },
    {
     "added": "2026-11-23T12:52:00Z",
@@ -866,7 +878,10 @@
        "x265 (HD)"
       ]
      }
-    }
+    },
+    "clientId": "qbittorrent",
+    "managerId": "radarr",
+    "reportedAt": "2026-11-23T17:48:49Z"
    }
   ],
   "history": [

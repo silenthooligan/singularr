@@ -112,7 +112,13 @@ pub async fn append_events(
 /// The kinds of subject whose events only the owner reads: the keys' (`key_created`,
 /// `key_revoked`) and the owner's sign-in (the account and its codes, the sessions). A key reads
 /// none of them, in the list of events, the journal or the stream (`api::hidden_for`).
-pub const OWNER_ONLY_SUBJECTS: &[&str] = &["key", "owner_account", "owner_session"];
+pub const OWNER_ONLY_SUBJECTS: &[&str] = &[
+    "key",
+    "owner_account",
+    "owner_session",
+    "recording_run",
+    "native_replacement",
+];
 
 /// Project before filtering, counting or ordering, so a search cannot recover an audit
 /// identity that the response would hide.
@@ -435,6 +441,20 @@ pub async fn api_key(pool: &PgPool, id: i64) -> Result<Option<ApiKeyRow>, sqlx::
     )))
     .bind(id)
     .fetch_optional(pool)
+    .await
+}
+
+/// Hold an active key's current grants through a local commit. Revocation
+/// either wins the row first or waits until the caller finishes.
+pub async fn active_key_locked(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Option<ApiKeyRow>, sqlx::Error> {
+    sqlx::query_as::<_, ApiKeyRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {KEY_COLUMNS} FROM api_keys WHERE id = $1 AND revoked_at IS NULL FOR SHARE"
+    )))
+    .bind(id)
+    .fetch_optional(conn)
     .await
 }
 

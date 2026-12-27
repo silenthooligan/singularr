@@ -6,7 +6,8 @@
 //! The kinds are the page's words, `<subject>.<verb>` (`request.created`, `file.upgraded`); the
 //! stored kind is `code`. `GET /api/v1/events` and the event stream keep the stored kinds.
 
-use super::routes::ApiQuery;
+mod duration;
+use super::routes::{ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::catalog::store::{self as catalog_store, TitleRef};
 use crate::core::auth::Caller;
@@ -218,6 +219,26 @@ fn episode_part(b: &Value) -> Option<String> {
 }
 
 /// A setting's value in words.
+fn setting_words(key: Option<&str>, v: Option<&Value>) -> String {
+    let v = v.unwrap_or(&Value::Null);
+    if key == Some(crate::processing::setup::ROOTS)
+        && let Some(rows) = v.as_array()
+        && !rows.is_empty()
+    {
+        return rows
+            .iter()
+            .map(|row| {
+                let id = text(row, "id").unwrap_or("Unknown root");
+                let path = text(row, "path").unwrap_or("unknown folder");
+                let cache = text(row, "cache").unwrap_or("unknown cache");
+                format!("{id} at {path} (cache {cache})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    value_words(v)
+}
+
 fn value_words(v: &Value) -> String {
     match v {
         Value::Null => "none".to_string(),
@@ -303,7 +324,13 @@ pub const KINDS: &[(&str, &str)] = &[
     ("notification_channel_changed", "notification.changed"),
     ("notification_channel_removed", "notification.removed"),
     ("notification_channel_tested", "notification.tested"),
+    (
+        "notification_delivery_requeued",
+        "notification.delivery_requeued",
+    ),
     ("processing_worker_changed", "processing.worker"),
+    ("processing_protection_set", "processing.protected"),
+    ("processing_protection_cleared", "processing.unprotected"),
     ("processing_rule_saved", "rule.saved"),
     ("processing_rule_removed", "rule.removed"),
     ("processing_flow_saved", "flow.saved"),
@@ -314,8 +341,20 @@ pub const KINDS: &[(&str, &str)] = &[
     ("policy_loaded", "policy.changed"),
     ("policy_model_saved", "policy.saved"),
     ("guides_updated", "guide.updated"),
+    ("owner_setup_code_made", "signin.setup"),
+    ("owner_reset_code_made", "signin.reset-code"),
+    ("owner_account_created", "signin.created"),
+    ("owner_signed_in", "signin.started"),
+    ("owner_signed_out", "signin.ended"),
+    ("owner_session_ended", "signin.session"),
+    ("owner_password_reset", "signin.reset"),
+    ("owner_password_changed", "signin.password"),
+    ("owner_second_factor_on", "signin.factor-on"),
+    ("owner_second_factor_off", "signin.factor-off"),
+    ("owner_recovery_codes_made", "signin.codes"),
     ("key_created", "key.created"),
     ("key_revoked", "key.revoked"),
+    ("demand_reported", "demand.reported"),
     ("request_added", "request.created"),
     ("request_status_changed", "request.approved"),
     ("request_status_changed", "request.processing"),
@@ -483,7 +522,14 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
     };
     match e.subject_type.as_str() {
         "title" | "copy" => {
-            let id = int(b, "title_id").or_else(|| own_title(e));
+            // Protection and demand belong to the saved kind and TMDB id. An in-place
+            // correction to a show's catalog mapping cannot move that decision.
+            let id = match e.kind.as_str() {
+                "demand_reported"
+                | "processing_protection_set"
+                | "processing_protection_cleared" => None,
+                _ => int(b, "title_id").or_else(|| own_title(e)),
+            };
             let (page_id, label) = title_id(id, b, names);
             let mut label = label.unwrap_or_else(|| "A title".to_string());
             if let Some(ep) = episode_part(b) {
@@ -509,6 +555,8 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
                 None => "Policy".to_string(),
             },
         ),
+        "owner_account" => make("signin", e.subject_id.clone(), "Owner account".to_string()),
+        "owner_session" => make("signin", e.subject_id.clone(), "Owner session".to_string()),
         "key" => make(
             "key",
             e.subject_id.clone(),
@@ -584,7 +632,7 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
             text(b, "action").unwrap_or("An act").to_string(),
         ),
         // A run no title holds, named by its file.
-        "processing_run" => make(
+        "processing_run" | "recording_run" => make(
             "run",
             e.subject_id.clone(),
             text(b, "file").unwrap_or("A run").to_string(),
@@ -671,6 +719,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
             .to_string()
     };
     match e.kind.as_str() {
+        "demand_reported" => "Reported demand for this title".to_string(),
         "title_added" if flag(b, "arrived") => format!("Listed by {}", integration("engine")),
         "title_added" if text(b, "source") == Some("monitoring") => {
             format!("Added when monitored in {}", library())
@@ -894,6 +943,8 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 None => format!("Access changed to {to}"),
             }
         }
+        "processing_protection_set" => "Protected from processing".to_string(),
+        "processing_protection_cleared" => "Processing protection removed".to_string(),
         // A processing rule the owner added or saved again, or removed.
         "processing_rule_saved" => {
             let name = text(b, "name").unwrap_or("A rule");
@@ -1145,6 +1196,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
             }
         }
         "notification_channel_removed" => "Deleted".to_string(),
+        "notification_delivery_requeued" => "Queued a webhook replay".to_string(),
         "notification_channel_tested" => {
             let kind = text(b, "type")
                 .and_then(crate::notify::model::ChannelType::parse)
@@ -1223,6 +1275,43 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 }
             }
         }
+        "owner_setup_code_made" => "Made a setup code".to_string(),
+        "owner_reset_code_made" => "Made a password reset code".to_string(),
+        "owner_account_created" => "Created the owner account".to_string(),
+        "owner_signed_in" => match text(b, "how") {
+            Some("setup") => "Signed in after setup",
+            Some("reset") => "Signed in after resetting the password",
+            Some("password") => "Signed in with a password",
+            _ => "Signed in to Singularr",
+        }
+        .to_string(),
+        "owner_signed_out" => "Signed out of Singularr".to_string(),
+        "owner_session_ended" => "Ended a sign-in session".to_string(),
+        "owner_password_changed" | "owner_password_reset" => {
+            let mut line = if e.kind == "owner_password_changed" {
+                "Changed the owner password"
+            } else {
+                "Reset the owner password"
+            }
+            .to_string();
+            if let Some(n) = int(b, "sessions_ended").filter(|n| *n > 0) {
+                line.push_str(&format!(
+                    " and ended {n} session{}",
+                    if n == 1 { "" } else { "s" }
+                ));
+            }
+            if e.kind == "owner_password_reset" && flag(b, "second_factor_removed") {
+                line.push_str(". Turned off two-factor authentication");
+            }
+            line
+        }
+        "owner_second_factor_on" => "Turned on two-factor authentication".to_string(),
+        "owner_second_factor_off" => "Turned off two-factor authentication".to_string(),
+        "owner_recovery_codes_made" => match int(b, "recovery_codes") {
+            Some(1) => "Made 1 new recovery code".to_string(),
+            Some(n) if n > 1 => format!("Made {n} new recovery codes"),
+            _ => "Made new recovery codes".to_string(),
+        },
         "key_created" => match b.get("grants").and_then(Value::as_array) {
             // A key made with grants: each area, narrowed or whole.
             Some(grants) if grants.is_empty() => "Created read-only".to_string(),
@@ -1306,8 +1395,13 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ => "",
             };
             let what = asked_for(b).map(|w| format!(", {w}")).unwrap_or_default();
+            let status = if flag(b, "queued") {
+                "Queued for delivery"
+            } else {
+                "Recorded, not sent"
+            };
             format!(
-                "Recorded, not sent: {} on {}{what}{gate}",
+                "{status}: {} on {}{what}{gate}",
                 text(b, "requested_by").unwrap_or("someone"),
                 names.portal
             )
@@ -1364,8 +1458,9 @@ pub fn summary(e: &Event, names: &Names) -> String {
         }
         "setting_changed" => {
             let own = text(b, "scope") == Some("user");
-            let to = value_words(&b.get("to").cloned().unwrap_or(Value::Null));
-            let from = value_words(&b.get("from").cloned().unwrap_or(Value::Null));
+            let key = text(b, "key");
+            let to = setting_words(key, b.get("to"));
+            let from = setting_words(key, b.get("from"));
             match (own, flag(b, "reset")) {
                 (false, true) => format!("Reset to default: {to}"),
                 (true, true) => format!("Personal value reset: {to}"),
@@ -1375,6 +1470,52 @@ pub fn summary(e: &Event, names: &Names) -> String {
         }
         other => humanize(other),
     }
+}
+
+/// The drawer shows the event body too. Keep only the known, typed facts
+/// recorded by sign-in. A recovery code count can never be a list of codes.
+fn journal_body(e: &Event) -> Value {
+    if !matches!(e.subject_type.as_str(), "owner_session" | "owner_account")
+        && !e.kind.starts_with("owner_")
+    {
+        return e.body.clone();
+    }
+    let mut body = serde_json::json!({});
+    let input = &e.body;
+    match e.kind.as_str() {
+        "owner_signed_in" => {
+            if let Some(method @ ("setup" | "reset" | "password")) = text(input, "how") {
+                body["how"] = Value::from(method);
+            }
+        }
+        "owner_setup_code_made" | "owner_reset_code_made" => {
+            if let Some(command @ ("start" | "setup-code" | "reset-password")) =
+                text(input, "command")
+            {
+                body["command"] = Value::from(command);
+            }
+            if let Some(at) =
+                text(input, "expires_at").and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            {
+                body["expires_at"] = Value::from(at.to_rfc3339());
+            }
+        }
+        "owner_password_reset" | "owner_password_changed" => {
+            if let Some(n) = input["sessions_ended"].as_u64() {
+                body["sessions_ended"] = Value::from(n);
+            }
+            if let Some(removed) = input["second_factor_removed"].as_bool() {
+                body["second_factor_removed"] = Value::from(removed);
+            }
+        }
+        "owner_second_factor_on" | "owner_recovery_codes_made" => {
+            if let Some(n) = input["recovery_codes"].as_u64() {
+                body["recovery_codes"] = Value::from(n);
+            }
+        }
+        _ => {}
+    }
+    body
 }
 
 /// An event as the Journal page reads it.
@@ -1389,7 +1530,7 @@ pub fn journal_event(e: &Event, names: &Names) -> JournalEvent {
         subject: subject(e, names),
         summary: summary(e, names),
         cause: e.cause.map(|c| format!("e-{c}")),
-        body: e.body.clone(),
+        body: journal_body(e),
     }
 }
 
@@ -1405,7 +1546,7 @@ fn seq(text: &str) -> Option<i64> {
 
 /// The journal, newest first, as the Journal page draws it: each event with its actor, its
 /// subject and a line in plain words. Paged with `before` (the answer's `next`); filtered by
-/// `kind`, `actor` and words (`q`). A key reads every event but the keys' own.
+/// `kind`, `actor` and words (`q`). Only the owner can read API key and owner sign-in events.
 #[utoipa::path(get, path = "/api/v1/journal", tag = "journal", params(JournalQuery),
     responses((status = 200, body = JournalPage), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn journal(
@@ -1543,13 +1684,61 @@ async fn journal(
     }))
 }
 
+/// Measure the currently mounted file for a recorded movie import preview.
+#[utoipa::path(get, path = "/api/v1/journal/{id}/movie-duration", tag = "journal",
+    params(("id" = i64, Path, description = "Journal sequence number")),
+    responses((status = 200, body = duration::MovieDuration),
+              (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc),
+              (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc)))]
+async fn movie_duration(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<duration::MovieDuration>, AppError> {
+    Ok(Json(duration::measure(&state, id).await?))
+}
+
+/// Check one catalog entry against its manager's most recent history.
+/// The history can relate a grab to an import but cannot identify today's bytes.
+#[utoipa::path(get, path = "/api/v1/journal/{id}/movie-history", tag = "journal",
+    params(("id" = i64, Path, description = "Journal sequence number")),
+    responses((status = 200, body = duration::history::MovieHistory),
+              (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
+              (status = 404, body = ProblemDoc), (status = 502, body = ProblemDoc)))]
+async fn movie_history(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<duration::history::MovieHistory>, AppError> {
+    Ok(Json(duration::history::check(&state, id).await?))
+}
+
+/// Read only whether the preview's movie manager reports a recycle bin location.
+/// This check does not test storage access or change a rule.
+#[utoipa::path(get, path = "/api/v1/journal/{id}/movie-recycle-bin", tag = "journal",
+    params(("id" = i64, Path, description = "Journal sequence number")),
+    responses((status = 200, body = duration::MovieRecycleBin),
+              (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
+              (status = 404, body = ProblemDoc), (status = 502, body = ProblemDoc)))]
+async fn movie_recycle_bin(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<impl axum::response::IntoResponse, AppError> {
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(duration::recycle_bin(&state, id).await?),
+    ))
+}
+
 /// The journal route, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/journal", get(journal))
+    Router::new()
+        .route("/journal", get(journal))
+        .route("/journal/{id}/movie-duration", get(movie_duration))
+        .route("/journal/{id}/movie-history", get(movie_history))
+        .route("/journal/{id}/movie-recycle-bin", get(movie_recycle_bin))
 }
 
 #[derive(OpenApi)]
-#[openapi(paths(journal))]
+#[openapi(paths(journal, movie_duration, movie_history, movie_recycle_bin))]
 struct JournalDoc;
 
 /// The journal route's part of the OpenAPI document.

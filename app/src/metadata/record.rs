@@ -261,12 +261,48 @@ pub struct TraceLine {
     pub why: String,
 }
 
+/// Subtitle facts read from the names beside one verified file, without exposing paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Sidecar {
+    pub language: Option<String>,
+    pub codec: String,
+    pub forced: bool,
+    pub sdh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarScan {
+    /// None when the directory or identity cannot be verified. Empty means checked.
+    pub tracks: Option<Vec<Sidecar>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PlacedVideo {
+    /// The owner can follow this exact download while waiting for the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_act: Option<i64>,
+    pub file_name: String,
+    pub library: String,
+    pub edition: Option<String>,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    pub sidecars: SidecarScan,
+}
+
 /// What a file is, one name per fact (`singularr_core::media`), from the media info its manager
 /// reports. A fact the manager's probe does not give is null.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct FileMedia {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecars: Option<SidecarScan>,
     /// The main video's codec: `H.264`, `HEVC`, `AV1`, `VC-1`, `MPEG-2`, `MPEG-4 Part 2`, `VP9`,
     /// or the manager's own word for another.
     pub video: Option<String>,
@@ -282,6 +318,9 @@ pub struct FileMedia {
     /// The audio tracks' languages as the manager names them, each once.
     #[serde(default)]
     pub languages: Vec<String>,
+    /// Absent when only a language summary or no stream listing was provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_tracks: Option<Vec<singularr_sdk::kinds::SubtitleTrack>>,
 }
 
 /// One file of a movie in the library.
@@ -317,6 +356,15 @@ pub struct LibraryFile {
     pub scene_name: Option<String>,
     pub added: Option<DateTime<Utc>>,
     pub score: Option<i32>,
+    #[serde(default)]
+    pub score_pending: bool,
+    /// The local profile behind this verdict, separate from the manager profile.
+    pub scoring_profile_id: Option<String>,
+    pub scoring_profile: Option<String>,
+    pub min_score: Option<i32>,
+    pub cutoff_score: Option<i32>,
+    pub cutoff_quality: Option<String>,
+    pub upgrade_step: Option<i32>,
     pub formats: Vec<String>,
     pub cutoff_met: bool,
     pub trace: Vec<TraceLine>,
@@ -498,6 +546,9 @@ pub struct PlexLink {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryFacts {
+    /// The local catalog title whose files and counts are shown, including TVDB matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<i64>,
     /// Plex inventory observations by library and edition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_holdings: Vec<crate::catalog::model::NativeHolding>,
@@ -566,6 +617,9 @@ pub struct SeasonSummary {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct TitleRecord {
+    /// Read back after placement, awaiting media server discovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placed_files: Vec<PlacedVideo>,
     /// `movie-<tmdb>` or `show-<tmdb>`.
     pub id: String,
     pub kind: String,
@@ -582,6 +636,12 @@ pub struct TitleRecord {
     pub genres: Vec<String>,
     pub poster: Option<String>,
     pub backdrop: Option<String>,
+    /// Base64 ThumbHash of the current locally stored poster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_hash: Option<String>,
+    /// Base64 ThumbHash of the current locally stored backdrop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backdrop_hash: Option<String>,
     pub ratings: Ratings,
     #[serde(default, rename = "ratingSources")]
     pub rating_sources: Vec<RatingSource>,
@@ -711,6 +771,8 @@ pub struct PlayPerson {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EpisodeFile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub library: String,
     /// The catalog copy id and manager to use when searching from this file.
     pub copy_id: Option<i64>,
     pub manager: Option<String>,
@@ -725,6 +787,17 @@ pub struct EpisodeFile {
     pub size: i64,
     pub group: Option<String>,
     pub score: Option<i32>,
+    #[serde(default)]
+    pub score_pending: bool,
+    pub profile: Option<String>,
+    pub scoring_profile_id: Option<String>,
+    pub scoring_profile: Option<String>,
+    pub min_score: Option<i32>,
+    pub cutoff_score: Option<i32>,
+    pub cutoff_quality: Option<String>,
+    pub upgrade_step: Option<i32>,
+    #[serde(default)]
+    pub trace: Vec<TraceLine>,
     pub added: Option<DateTime<Utc>>,
     /// Path in this copy's own library, including the season folder when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1109,6 +1182,9 @@ pub struct RunInWorker {
     pub state: Option<String>,
     /// The same in the worker's own words.
     pub words: Option<String>,
+    /// The worker's hold deadline for a processing file, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_until: Option<DateTime<Utc>>,
     /// When the worker was asked.
     pub checked_at: Option<DateTime<Utc>>,
 }
@@ -1119,6 +1195,8 @@ pub struct RunInWorker {
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessingRun {
+    /// A retained trial cannot replace a library file.
+    pub trial: bool,
     /// `<integration id>:<the service's id of the job>`.
     pub id: String,
     /// The integration id of the service whose job it is.

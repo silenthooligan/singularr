@@ -1,526 +1,284 @@
-//! The Radarr and Sonarr adapters (API v3): read, and act where the owner allows it.
-//!
-//! Endpoints read, all GET: `/rootfolder`, `/remotepathmapping`, `/system/status`, `/tag`, `/qualityprofile`, `/movie`,
-//! `/moviefile?movieId=` (repeated), `/series`, `/episodefile?seriesId=`, `/queue`,
-//! `/history?eventType=1`, `/parse?title=`, for naming `/config/naming` and `/customformat`,
-//! and for the pages (asked on demand, kept a short
-//! time by the caller) `/calendar`, `/history`, `/wanted/missing` and `/wanted/cutoff`. On a
-//! person's click: `/release?movieId=`, `?episodeId=` or `?seriesId=&seasonNumber=` (the
-//! interactive search, which asks every indexer), `/episode?seriesId=`, `/manualimport?downloadId=`.
-//!
-//! The acts ([`RADARR_ACTIONS`], [`SONARR_ACTIONS`], each in the one form [`calls`] declares,
-//! passed by `core::outbound` only while the integration's access for it is `act`): grab a
-//! release (`POST /release`), search (`POST /command` with a search command and its ids, nothing
-//! else), import a refused download as it is (`POST /command` with the manual import), remove a
-//! download from the queue (`DELETE /queue/{id}`), import one processed file (`import-file`: the
-//! manual import of one path with the title's ids, the processing controller's hand-back), and on
-//! Radarr change a movie's profile, folder, tags or monitoring (`edit`: `PUT /movie/{id}` with
-//! `moveFiles`). Never, whatever is asked: shutting down, restarting or restoring the manager,
-//! deleting a movie, a series or a file, editing a series or a file, any setting or profile.
-//!
-//! The `/movie` and `/series` lists also give what a title is (overview, genres, runtime,
-//! certification, studio or network, rating, images, dates, and a show's seasons with their
-//! episode counts). Those are read leniently: a surprise in one of them is no value, never a
-//! failed listing.
-//!
-//! Radarr's `/movie` list carries each movie's file but not the file's custom formats or
-//! their score. Those come from `/moviefile`, asked in batches and only for files that are
-//! new or changed since the last pass, with a full refresh every few hours.
-
-use super::access::Action;
-use super::model::ArrParse;
-use super::{
-    ArrNaming, CalendarEntry, CompanionFile, DownloadPathMapping, EngineError, EngineInfo,
-    EpisodeRef, FormatBook, FormatChanges, FoundRelease, GrabPage, HistoryEntry, ImportFile,
-    ImportMode, KnownFormats, LibraryEngine, ManagerAct, ManagerActed, ManagerCommand,
-    ManagerEpisode, QueueEntry, QueueItem, ReleaseScope, ReportedFolder, WantedEntry, WantedPage,
-};
-use crate::catalog::ingest::{EngineRef, FileFacts, SeasonFacts, TitleFacts};
-use crate::catalog::model::{TitleAbout, TitleKind};
-use crate::core::config::{ArrConfig, ArrKind};
+//! The host owns each manager's credentials, approved transport and grants.
+use crate::core::config::ArrConfig;
 use crate::core::outbound::{
-    Body, BodyRule, Calls, Method, OutRequest, OutResponse, Outbound, QueryValue, encode_component,
+    AccessSwitch, Body, CallKind, Class, Method, OutRequest, OutResponse, Outbound, SendCheck,
     expect_ok,
 };
-use async_trait::async_trait;
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
-use singularr_core::guide::{App, tables};
-use singularr_core::naming::parse_library_name;
-use singularr_sdk::model::RatingSource;
-use std::collections::HashMap;
-use std::time::Duration;
+use serde_json::Value;
+pub use singularr_connector_managers::*;
+use singularr_sdk::{
+    async_trait,
+    kinds::{EngineError, LibraryEngine},
+};
+use std::sync::Arc;
 
-mod acts;
-mod client;
-mod facts;
-mod movies;
-mod releases;
-mod series;
-
-pub use acts::*;
-pub use client::*;
-pub use movies::*;
-pub use releases::*;
-pub use series::*;
-
-use facts::*;
-
-/// The lenient readers: the SDK's, at their old paths.
-pub(super) use singularr_sdk::read::{lenient, null_as_default};
-
-// What the arrs send. Every field is optional or defaulted: a field an arr version does not
-// send must not fail the whole listing.
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawStatus {
-    app_name: Option<String>,
-    version: Option<String>,
+struct Configured {
+    id: String,
+    base: String,
+    api_key: String,
+    out: Outbound,
 }
 
-#[derive(Deserialize)]
-struct RawTag {
-    id: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    label: String,
+fn configured(config: &ArrConfig, out: Outbound) -> Option<Arc<dyn Endpoint>> {
+    let endpoint = Configured {
+        id: config.id.clone(),
+        base: config.url.clone()?,
+        api_key: config.api_key.clone()?,
+        out,
+    };
+    Some(Arc::new(endpoint))
 }
 
-#[derive(Deserialize)]
-struct RawProfile {
-    id: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    name: String,
+pub fn connect(config: &ArrConfig, out: Outbound) -> Option<ArrClient> {
+    Some(ArrClient::new(
+        config.id.clone(),
+        config.library.clone(),
+        config.kind,
+        configured(config, out)?,
+    ))
 }
 
-/// `/config/naming`: Radarr's fields or Sonarr's, every one optional.
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct RawNaming {
-    rename_movies: Option<bool>,
-    rename_episodes: Option<bool>,
-    /// Radarr writes a word (`smart`), Sonarr a number (`4`).
-    colon_replacement_format: Option<serde_json::Value>,
-    standard_movie_format: Option<String>,
-    movie_folder_format: Option<String>,
-    standard_episode_format: Option<String>,
-    series_folder_format: Option<String>,
-    season_folder_format: Option<String>,
+pub fn adapter(config: &ArrConfig, out: &Outbound) -> Option<Arc<dyn LibraryEngine>> {
+    Some((registration(config.kind).connect)(
+        config.id.clone(),
+        config.library.clone(),
+        configured(config, out.clone())?,
+    ))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawFormat {
-    #[serde(default, deserialize_with = "null_as_default")]
-    name: String,
-    include_custom_format_when_renaming: Option<bool>,
+struct FolderAuthority {
+    access: AccessSwitch,
+    assigning: bool,
 }
 
-#[derive(Deserialize, Default)]
-struct Named {
-    name: Option<String>,
-}
+#[async_trait]
+impl SendCheck for FolderAuthority {
+    async fn allows(&self) -> bool {
+        self.granted_at_dispatch()
+    }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawImage {
-    cover_type: Option<String>,
-    remote_url: Option<String>,
-}
-
-/// One source's rating. The arrs write 0 for "not rated".
-#[derive(Deserialize, Default)]
-struct RawRating {
-    #[serde(default, deserialize_with = "lenient")]
-    votes: Option<i64>,
-    #[serde(default, deserialize_with = "lenient")]
-    value: Option<f64>,
-}
-
-/// Radarr's native fields use two scales. Its Rotten Tomatoes field is the Tomatometer.
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct RawMovieRatings {
-    #[serde(default, deserialize_with = "lenient")]
-    imdb: Option<RawRating>,
-    #[serde(default, deserialize_with = "lenient")]
-    tmdb: Option<RawRating>,
-    #[serde(default, deserialize_with = "lenient")]
-    trakt: Option<RawRating>,
-    #[serde(default, deserialize_with = "lenient")]
-    metacritic: Option<RawRating>,
-    #[serde(default, deserialize_with = "lenient")]
-    rotten_tomatoes: Option<RawRating>,
-}
-
-/// The collection a movie belongs to. Newer Radarr versions call its name `title`, older
-/// ones `name`.
-#[derive(Deserialize, Default)]
-struct RawCollection {
-    title: Option<String>,
-    name: Option<String>,
-    #[serde(default, rename = "tmdbId")]
-    tmdb_id: Option<i64>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct RawRevision {
-    version: Option<i32>,
-    is_repack: Option<bool>,
-}
-
-#[derive(Deserialize, Default)]
-struct RawQuality {
-    quality: Option<Named>,
-    revision: Option<RawRevision>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawFile {
-    id: i64,
-    #[serde(default)]
-    indexer_flags: Value,
-    season_number: Option<i32>,
-    relative_path: Option<String>,
-    path: Option<String>,
-    size: Option<i64>,
-    date_added: Option<String>,
-    scene_name: Option<String>,
-    release_group: Option<String>,
-    /// Radarr sends a string, empty for no edition. Sonarr does not send the field.
-    edition: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    languages: Vec<Named>,
-    quality: Option<RawQuality>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    custom_formats: Vec<Named>,
-    custom_format_score: Option<i32>,
-    media_info: Option<serde_json::Value>,
-    original_file_path: Option<String>,
-}
-
-/// A command as `/api/v3/command/{id}` answers it.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawCommand {
-    id: Option<i64>,
-    name: Option<String>,
-    status: Option<String>,
-    message: Option<String>,
-    #[serde(default)]
-    body: Value,
-    queued: Option<String>,
-}
-
-/// A command as the manager answers it. `id` stands in when it names none.
-fn manager_command(raw: RawCommand, id: i64) -> ManagerCommand {
-    let queued = date(&raw.queued);
-    ManagerCommand {
-        id: raw.id.unwrap_or(id),
-        name: raw.name.unwrap_or_default(),
-        status: raw.status.unwrap_or_default().to_ascii_lowercase(),
-        message: raw.message.filter(|m| !m.trim().is_empty()),
-        body: raw.body,
-        queued,
+    fn granted_at_dispatch(&self) -> bool {
+        if self.assigning {
+            self.access.allows_all(&[FOLDERS, EDIT])
+        } else {
+            self.access.allows(FOLDERS)
+        }
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawMovie {
-    id: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    title: String,
-    sort_title: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    original_title: Option<String>,
-    year: Option<i32>,
-    tmdb_id: Option<i64>,
-    imdb_id: Option<String>,
-    original_language: Option<Named>,
-    status: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    monitored: bool,
-    quality_profile_id: Option<i64>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    tags: Vec<i64>,
-    path: Option<String>,
-    added: Option<String>,
-    size_on_disk: Option<i64>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    images: Vec<RawImage>,
-    movie_file: Option<RawFile>,
-    #[serde(default, deserialize_with = "lenient")]
-    overview: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    genres: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "lenient")]
-    runtime: Option<i32>,
-    #[serde(default, deserialize_with = "lenient")]
-    certification: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    studio: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    collection: Option<RawCollection>,
-    #[serde(default, deserialize_with = "lenient")]
-    ratings: Option<RawMovieRatings>,
-    #[serde(default, deserialize_with = "lenient")]
-    in_cinemas: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    digital_release: Option<String>,
+struct Authority<'a> {
+    access: AccessSwitch,
+    check: &'a dyn SendCheck,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct RawStats {
-    episode_file_count: Option<i32>,
-    /// Monitored and aired, or held: what the arr counts toward completion.
-    episode_count: Option<i32>,
-    total_episode_count: Option<i32>,
-    size_on_disk: Option<i64>,
+impl Authority<'_> {
+    fn granted(&self) -> bool {
+        self.access.allows_all(&[EDIT, IMPORT_EDIT])
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawSeason {
-    season_number: i32,
-    #[serde(default, deserialize_with = "null_as_default")]
-    monitored: bool,
-    statistics: Option<RawStats>,
+#[async_trait]
+impl SendCheck for Authority<'_> {
+    async fn allows(&self) -> bool {
+        self.granted() && self.check.allows().await && self.granted()
+    }
+
+    fn granted_at_dispatch(&self) -> bool {
+        self.check.granted_at_dispatch() && self.granted()
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawSeries {
-    id: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    title: String,
-    sort_title: Option<String>,
-    year: Option<i32>,
-    tvdb_id: Option<i64>,
-    tmdb_id: Option<i64>,
-    imdb_id: Option<String>,
-    original_language: Option<Named>,
-    status: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    monitored: bool,
-    quality_profile_id: Option<i64>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    tags: Vec<i64>,
-    path: Option<String>,
-    added: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    images: Vec<RawImage>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    seasons: Vec<RawSeason>,
-    statistics: Option<RawStats>,
-    #[serde(default, deserialize_with = "lenient")]
-    overview: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    genres: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "lenient")]
-    runtime: Option<i32>,
-    #[serde(default, deserialize_with = "lenient")]
-    certification: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    network: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    ratings: Option<RawRating>,
-    #[serde(default, deserialize_with = "lenient")]
-    first_aired: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    next_airing: Option<String>,
+impl Configured {
+    fn refused(&self) -> EngineError {
+        EngineError::NotSent {
+            engine: self.id.clone(),
+            message: "Check the manager, import settings and permissions.".into(),
+        }
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Body,
+        class: Class,
+    ) -> Result<OutRequest, EngineError> {
+        if !path.starts_with("/api/v3/") || path.contains(['#', '\\']) {
+            return Err(self.refused());
+        }
+        let req = OutRequest {
+            method,
+            url: format!("{}{path}", self.base),
+            body,
+            headers: vec![],
+            timeout: None,
+            kind: CallKind::Other,
+        };
+        self.out
+            .admit_integration(&req, &self.id, &self.base, Some(class))?;
+        Ok(req.header("X-Api-Key", self.api_key.clone()))
+    }
 }
 
-#[derive(Deserialize)]
-struct RawStatusMessage {
-    title: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    messages: Vec<String>,
-}
+#[async_trait]
+impl Endpoint for Configured {
+    async fn read(&self, path: &str, kind: Read) -> Result<OutResponse, EngineError> {
+        let mut req = self.request(Method::Get, path, Body::None, Class::Read)?;
+        if kind == Read::Interactive {
+            req = req.timeout(SEARCH_TIMEOUT);
+        }
+        let url = req.url.clone();
+        let mut res = self.out.send(req).await?;
+        if kind != Read::Optional || res.status != 404 {
+            expect_ok(&url, &res)?;
+        }
+        if path == "/api/v3/system/status" {
+            // Both Test and scheduled reads publish this status. Keep the key
+            // at the transport boundary, even if the server echoes it in JSON.
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Status {
+                app_name: Option<String>,
+                version: Option<String>,
+            }
+            let status: Status =
+                serde_json::from_slice(&res.body).map_err(|_| EngineError::Decode {
+                    engine: self.id.clone(),
+                    what: "system status",
+                    message: "Invalid manager status".into(),
+                })?;
+            let version = status.version.filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 48
+                    && v.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+                    && !v.contains(&self.api_key)
+            });
+            let app = status.app_name.map(|name| {
+                if name.eq_ignore_ascii_case("radarr") {
+                    "Radarr"
+                } else if name.eq_ignore_ascii_case("sonarr") {
+                    "Sonarr"
+                } else {
+                    "Unknown manager"
+                }
+            });
+            res.body = serde_json::json!({"appName":app,"version":version})
+                .to_string()
+                .into_bytes();
+        }
+        res.headers.clear();
+        Ok(res)
+    }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawQueueItem {
-    id: i64,
-    episode_id: Option<i64>,
-    movie_id: Option<i64>,
-    series_id: Option<i64>,
-    title: Option<String>,
-    status: Option<String>,
-    tracked_download_status: Option<String>,
-    tracked_download_state: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    status_messages: Vec<RawStatusMessage>,
-    error_message: Option<String>,
-    download_id: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    indexer: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    protocol: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    download_client: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    download_client_has_post_import_category: Option<bool>,
-}
+    async fn act(
+        &self,
+        action: &'static str,
+        method: Method,
+        path: &str,
+        body: Body,
+    ) -> Result<OutResponse, EngineError> {
+        if matches!(action, DELETE_FILE | MARK_FAILED | IMPORT_EDIT | FOLDERS) {
+            return Err(self.refused());
+        }
+        let req = self.request(method, path, body, Class::Act(action))?;
+        let url = req.url.clone();
+        let mut res = self.out.send(req).await?;
+        if !matches!(res.status, 400 | 404 | 409 | 422) {
+            expect_ok(&url, &res)?;
+        }
+        res.headers.clear();
+        Ok(res)
+    }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawQueuePage {
-    #[serde(default, deserialize_with = "null_as_default")]
-    records: Vec<RawQueueItem>,
-    total_records: Option<i64>,
-}
+    async fn save_folder(&self, movie: Option<i64>, record: Value) -> Result<(), EngineError> {
+        let guard = FolderAuthority {
+            access: self
+                .out
+                .allowlist()
+                .switch_at(&self.id, &self.base)
+                .ok_or_else(|| self.refused())?,
+            assigning: movie.is_some(),
+        };
+        let (action, method, path) = match movie {
+            Some(id) => (
+                EDIT,
+                Method::Put,
+                format!("/api/v3/movie/{id}?moveFiles=false"),
+            ),
+            None => (FOLDERS, Method::Post, "/api/v3/rootfolder".to_owned()),
+        };
+        if !guard.granted_at_dispatch() {
+            return Err(self.refused());
+        }
+        let req = self.request(
+            method,
+            &path,
+            Body::Json(record.to_string()),
+            Class::Act(action),
+        )?;
+        let url = req.url.clone();
+        let res = self.out.send_checked(req, &guard).await?;
+        expect_ok(&url, &res)?;
+        Ok(())
+    }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawHistoryRecord {
-    id: Option<i64>,
-    download_id: Option<String>,
-}
+    fn may_edit_import(&self) -> bool {
+        self.out
+            .allowlist()
+            .switch_at(&self.id, &self.base)
+            .is_some_and(|access| access.allows_all(&[EDIT, IMPORT_EDIT]))
+    }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawHistoryPage {
-    #[serde(default, deserialize_with = "null_as_default")]
-    records: Vec<RawHistoryRecord>,
-    total_records: Option<i64>,
-}
+    async fn edit_import(
+        &self,
+        path: &str,
+        record: Value,
+        check: &dyn SendCheck,
+    ) -> Result<(), EngineError> {
+        let access = self
+            .out
+            .allowlist()
+            .switch_at(&self.id, &self.base)
+            .ok_or_else(|| self.refused())?;
+        let guard = Authority { access, check };
+        if !guard.granted() {
+            return Err(self.refused());
+        }
+        let req = self.request(
+            Method::Put,
+            path,
+            Body::Json(record.to_string()),
+            Class::Act(EDIT),
+        )?;
+        let url = req.url.clone();
+        let res = self.out.send_checked(req, &guard).await?;
+        expect_ok(&url, &res)?;
+        Ok(())
+    }
 
-/// An episode as the calendar, the history and the wanted lists send it.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawEpisode {
-    id: Option<i64>,
-    series_id: Option<i64>,
-    tvdb_id: Option<i64>,
-    season_number: Option<i32>,
-    episode_number: Option<i32>,
-    title: Option<String>,
-    air_date: Option<String>,
-    air_date_utc: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    has_file: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
-    monitored: bool,
-    #[serde(default, deserialize_with = "lenient")]
-    last_search_time: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    episode_file: Option<RawFileQuality>,
-    #[serde(default, deserialize_with = "lenient")]
-    episode_file_id: Option<i64>,
-}
+    fn may_recover(&self, action: &'static str, method: Method, path: &str) -> bool {
+        matches!(action, DELETE_FILE | MARK_FAILED)
+            && self
+                .request(method, path, Body::None, Class::Act(action))
+                .is_ok()
+    }
 
-/// A file record, read for its quality alone.
-#[derive(Deserialize)]
-struct RawFileQuality {
-    #[serde(default, deserialize_with = "lenient")]
-    quality: Option<RawQuality>,
-}
-
-/// A movie as the calendar and the wanted lists send it, read for its dates and file.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawMovieDates {
-    id: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    monitored: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
-    has_file: bool,
-    #[serde(default, deserialize_with = "lenient")]
-    in_cinemas: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    digital_release: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    physical_release: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    release_date: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    last_search_time: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    movie_file: Option<RawFileQuality>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawMoviePage {
-    #[serde(default, deserialize_with = "null_as_default")]
-    records: Vec<RawMovieDates>,
-    total_records: Option<i64>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawEpisodePage {
-    #[serde(default, deserialize_with = "null_as_default")]
-    records: Vec<RawEpisode>,
-    total_records: Option<i64>,
-}
-
-/// One record of the full history. `data` holds the event's details, all as text.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawHistoryItem {
-    #[serde(default, deserialize_with = "lenient")]
-    download_id: Option<String>,
-    id: i64,
-    movie_id: Option<i64>,
-    series_id: Option<i64>,
-    source_title: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    quality: Option<RawQuality>,
-    date: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    event_type: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    data: Option<HashMap<String, serde_json::Value>>,
-    #[serde(default, deserialize_with = "lenient")]
-    episode: Option<RawEpisode>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawHistoryList {
-    #[serde(default, deserialize_with = "null_as_default")]
-    records: Vec<RawHistoryItem>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct RawParsedInfo {
-    #[serde(default, deserialize_with = "null_as_default")]
-    movie_titles: Vec<String>,
-    series_title: Option<String>,
-    year: Option<i32>,
-    season_number: Option<i32>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    episode_numbers: Vec<i32>,
-    quality: Option<RawQuality>,
-    release_group: Option<String>,
-    edition: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    languages: Vec<Named>,
-}
-
-#[derive(Deserialize, Default)]
-struct RawTitled {
-    title: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawParse {
-    parsed_movie_info: Option<RawParsedInfo>,
-    parsed_episode_info: Option<RawParsedInfo>,
-    movie: Option<RawTitled>,
-    series: Option<RawTitled>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    custom_formats: Vec<Named>,
-    custom_format_score: Option<i32>,
+    async fn recover(
+        &self,
+        action: &'static str,
+        method: Method,
+        path: &str,
+        check: &dyn SendCheck,
+    ) -> Result<u16, EngineError> {
+        if !matches!(action, DELETE_FILE | MARK_FAILED) {
+            return Err(self.refused());
+        }
+        let req = self.request(method, path, Body::None, Class::Act(action))?;
+        let url = req.url.clone();
+        let res = self.out.send_checked(req, check).await?;
+        expect_ok(&url, &res)?;
+        Ok(res.status)
+    }
 }
 
 #[cfg(test)]

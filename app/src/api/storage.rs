@@ -32,6 +32,7 @@ struct PreflightQuery {
     responses((status=200,body=StorageReport),(status=400,body=ProblemDoc),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
 async fn preflight(
     State(state): State<AppState>,
+    axum::Extension(caller): axum::Extension<crate::core::auth::Caller>,
     ApiQuery(query): ApiQuery<PreflightQuery>,
 ) -> AppResult<Response> {
     if query.required_bytes == Some(0) {
@@ -49,6 +50,7 @@ async fn preflight(
             .into_iter()
             .map(|l| (l.name, l.folders))
             .collect();
+    let at = chrono::Utc::now();
     let (workspace, connected) = tokio::join!(
         storage::local_observations(&state.config, path == "native", &folders),
         crate::engines::storage::observations(&state.engines, &state.config.downloads, || async {
@@ -59,6 +61,9 @@ async fn preflight(
             )
         })
     );
+    if matches!(caller, crate::core::auth::Caller::Owner { .. }) {
+        state.engines.preflight.record(at, &workspace, &connected);
+    }
     let report = storage::assess(path, query.required_bytes, workspace, connected);
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(report)).into_response())
 }

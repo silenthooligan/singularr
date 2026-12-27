@@ -41,6 +41,22 @@ async fn discovered_library_configuration_survives_sync_conflicts_and_machine_ch
     )
     .await;
     let app = routes::router(state);
+    sqlx::query("UPDATE libraries SET locations=ARRAY['/private-mount'] WHERE id='one'")
+        .execute(p)
+        .await
+        .unwrap();
+    for path in ["/api/v1/workspace", "/api/v1/libraries"] {
+        assert!(
+            get_ok(&app, path)
+                .await
+                .to_string()
+                .contains("/private-mount")
+        );
+        let (status, _, data) =
+            call(&app, "GET", path, &[("authorization", &read_key)], None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!data.to_string().contains("/private-mount"));
+    }
     let first = get_ok(&app, ROUTE).await;
     assert_eq!(first["revision"], 0);
     assert!(first["configurationId"].is_null());
@@ -291,6 +307,15 @@ async fn owned_libraries_round_trip_without_changing_files_or_discovered_section
         vec![Grant::only(Area::Library, &[])],
     )
     .await;
+    let (editor, _) = granted(
+        &state,
+        "Limited editor",
+        vec![Grant::only(
+            Area::Library,
+            &[("singularr", &["configuration"])],
+        )],
+    )
+    .await;
     let app = routes::router(state);
     let base = "/api/v1/libraries";
     let folder = get_ok(&app, "/api/v1/libraries/folders?kind=movie").await;
@@ -369,8 +394,22 @@ async fn owned_libraries_round_trip_without_changing_files_or_discovered_section
         StatusCode::CONFLICT
     );
     let edit = json!({"revision":1,"definition":d}).to_string();
-    let saved = call(&app, "PATCH", &path, OWNER, Some(&edit)).await;
+    let auth = [("authorization", editor.as_str())];
+    let (_, _, mut limited) = call(&app, "GET", &path, &auth, None).await;
+    assert_eq!(limited["definition"]["destinations"], json!([]));
+    limited["definition"]["choices"]["displayName"] = json!("Weekend renamed");
+    let rename = json!({"revision":1,"definition":limited["definition"]}).to_string();
+    let saved = call(&app, "PATCH", &path, &auth, Some(&rename)).await;
     assert_eq!(saved.0, StatusCode::OK);
+    assert_eq!(saved.2["definition"]["destinations"], json!([]));
+    assert_eq!(
+        get_ok(&app, &path).await["definition"]["destinations"],
+        d["destinations"]
+    );
+    let same = json!({"revision":2,"definition":limited["definition"]}).to_string();
+    let echoed = call(&app, "PATCH", &path, &auth, Some(&same)).await;
+    assert_eq!(echoed.0, StatusCode::OK);
+    assert_eq!(echoed.2["definition"]["destinations"], json!([]));
     assert_eq!(saved.2["revision"], 2);
     assert_eq!(
         call(&app, "PATCH", &path, OWNER, Some(&edit)).await.0,
@@ -415,7 +454,19 @@ async fn owned_libraries_round_trip_without_changing_files_or_discovered_section
         assert!(rows.iter().all(|r| r["id"] != id));
         assert!(rows.iter().any(|r| r["id"] == created.2["id"]));
     }
+    for route in [path.clone(), format!("{path}?revision=1")] {
+        let (status, _, limited) =
+            call(&app, "GET", &route, &[("authorization", &reader)], None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(limited["definition"]["destinations"], json!([]));
+    }
     let original = get_ok(&app, &format!("{path}?revision=1")).await;
+    assert!(
+        !original["definition"]["destinations"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(original["definition"]["choices"]["displayName"], "Weekend");
     assert_eq!(original["archived"], false);
     assert_eq!(std::fs::read(family.join("held.mkv")).unwrap(), b"held");
@@ -443,6 +494,78 @@ async fn defined_library_revision_history_survives_the_0052_rollback() {
     singularr::core::db::MIGRATOR.run_to(52, p).await.unwrap();
     let history:Vec<(i64,bool)>=sqlx::query_as("SELECT revision,archived FROM defined_library_revisions WHERE library_id='sample' ORDER BY revision").fetch_all(p).await.unwrap();
     assert_eq!(history, vec![(1, false), (2, true)]);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn guided_library_checks_discovery_inside_the_save_transaction() {
+    let Some(db) = TestDb::new("guided_library").await else {
+        return;
+    };
+    let pool = &db.pool;
+    sqlx::raw_sql(
+        "INSERT INTO engine_state(engine,kind) VALUES ('plex','plex');
+        INSERT INTO libraries(id,name,kind,integration,section_key,machine_id)
+        VALUES ('one','Cinema','movie','plex','1','A');",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let app = routes::router(state_on(pool, Journal::new(), &[], Recorded::new()));
+    let first = get_ok(&app, ROUTE).await;
+    let choices = json!({"displayName":"Cinema","mode":"catalog","visible":true});
+    let d =
+        json!({"kind":"movie","choices":choices,"destinations":[],"plexSource":first["binding"]});
+    let payload = d.to_string();
+    let key = [OWNER[0], ("idempotency-key", "guided")];
+    let create = "/api/v1/libraries?sourceLibrary=one&sourceRevision=0";
+    // A different tab changes visibility after the editor's last read.
+    let change = patch(
+        &first,
+        json!({"displayName":"Cinema","mode":"catalog","visible":false}),
+    );
+    assert_eq!(
+        call(&app, "PATCH", ROUTE, OWNER, Some(&change)).await.0,
+        StatusCode::OK
+    );
+    for stale in [
+        create,
+        "/api/v1/libraries?sourceLibrary=two&sourceRevision=1",
+        "/api/v1/libraries?sourceLibrary=one",
+    ] {
+        assert_eq!(
+            call(&app, "POST", stale, &key, Some(&payload)).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    let fresh = "/api/v1/libraries?sourceLibrary=one&sourceRevision=1";
+    let created = call(&app, "POST", fresh, &key, Some(&payload)).await;
+    assert_eq!(created.0, StatusCode::CREATED);
+    let id = created.2["id"].as_str().unwrap();
+    let path = format!("/api/v1/libraries/{id}?sourceLibrary=one&sourceRevision=1");
+    let edit = json!({"revision":1,"definition":d}).to_string();
+    sqlx::query(
+        "INSERT INTO libraries(id,name,kind,integration,section_key,machine_id,updated_at)
+        VALUES ('other','New','movie','plex','2','A',now()+interval '1 minute')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        call(&app, "PATCH", &path, OWNER, Some(&edit)).await.0,
+        StatusCode::CONFLICT
+    );
+    sqlx::query("UPDATE libraries SET machine_id='replacement' WHERE id='one'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&app, "PATCH", &path, OWNER, Some(&edit)).await.0,
+        StatusCode::CONFLICT
+    );
+    let replay = call(&app, "POST", fresh, &key, Some(&payload)).await;
+    assert_eq!(replay.0, StatusCode::OK);
+    assert_eq!(replay.2["id"], id);
     db.drop_db().await;
 }
 

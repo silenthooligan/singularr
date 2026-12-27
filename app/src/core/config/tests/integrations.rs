@@ -267,7 +267,8 @@ fn media_servers_of_every_type_come_from_their_addresses_and_keys() {
     );
     assert_eq!(c.media_servers[2].web_url, None);
     assert!(
-        c.warnings.iter().any(|w| w.starts_with("EMBY_WEB_URL=")),
+        c.warnings.iter().any(|w| w
+            == "EMBY_WEB_URL is not an http:// or https:// address; item links open at EMBY_URL"),
         "{:?}",
         c.warnings
     );
@@ -640,4 +641,46 @@ fn request_rules_take_user_ids_and_the_older_site_form() {
     assert!(Config::from(&e).unwrap().request_rules.season_gate);
     e.insert("SINGULARR_REQUEST_SEASON_GATE", "off");
     assert!(!Config::from(&e).unwrap().request_rules.season_gate);
+}
+
+#[test]
+fn workspace_keys_require_a_read_only_manager_and_fixed_endpoint() {
+    let file = r#"
+        [[integration]]
+        id = "cinema"
+        type = "radarr"
+        access = "read"
+        url = "http://cinema:7878"
+        workspace_key = true
+    "#;
+    let config = Config::with_instance(&env(), Some(("test.toml", file))).unwrap();
+    let i = config.integration("cinema").unwrap();
+    assert!(!i.configured() && i.workspace_key.as_ref().unwrap().name_editable);
+    for invalid in [
+        file.replace("radarr", "prowlarr"),
+        file.replace("read", "act"),
+        file.replace("access = \"read\"", ""),
+        file.replace("http://cinema:7878", ""),
+        file.replace("http://cinema:7878", "https://user@cinema"),
+        file.replace("http://cinema:7878", "https://cinema/?token=hidden"),
+        format!("{file}\nsecret = \"OTHER_KEY\""),
+    ] {
+        assert!(Config::with_instance(&env(), Some(("test.toml", &invalid))).is_err());
+    }
+    let mut vars = env();
+    let other = file
+        .replace("cinema", "second")
+        .replace("http://second:7878", "http://CINEMA:7878/");
+    for duplicate in [other.clone(), other.replace("workspace_key = true", "")] {
+        assert!(
+            Config::with_instance(&env(), Some(("test.toml", &format!("{file}\n{duplicate}"))))
+                .is_err()
+        );
+    }
+    let sibling = other.replace("7878/", "7878/movies");
+    assert!(
+        Config::with_instance(&env(), Some(("test.toml", &format!("{file}\n{sibling}")))).is_ok()
+    );
+    vars.insert("CINEMA_API_KEY", "fixture");
+    assert!(Config::with_instance(&vars, Some(("test.toml", file))).is_err());
 }

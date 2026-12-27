@@ -178,6 +178,14 @@ pub struct Integration {
     /// Its type runs without a secret (its manifest's `secret.optional`): an address alone is a
     /// usable integration.
     pub secret_optional: bool,
+    /// Opt-in from an instance file. The endpoint and read-only access stay fixed.
+    pub workspace_key: Option<WorkspaceKey>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct WorkspaceKey {
+    pub name_editable: bool,
+    pub revision: i64,
 }
 
 impl Integration {
@@ -203,27 +211,39 @@ impl Integration {
         } else if !self.usable_url() {
             Some("Use a Plex base address without credentials, a query or a fragment".into())
         } else if self.secret.is_none() && !self.secret_optional {
-            Some(format!("{} is not set", self.secret_var))
+            Some(if self.workspace_key.is_some() {
+                "Set the API key in Manage and restart Singularr".to_owned()
+            } else {
+                format!("{} is not set", self.secret_var)
+            })
         } else {
             None
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArrKind {
-    Radarr,
-    Sonarr,
-}
-
-impl ArrKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ArrKind::Radarr => "radarr",
-            ArrKind::Sonarr => "sonarr",
+pub(crate) fn integration_warnings(path: &str, entries: &[Integration]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if path == "connected" && !entries.iter().any(Integration::configured_manager) {
+        warnings.push(
+            "SINGULARR_MANAGEMENT_PATH is connected, but neither Radarr nor Sonarr is configured: \
+             the Connected stack needs one for the catalog, search and import"
+                .into(),
+        );
+    }
+    for i in entries {
+        if let Some(why) = i.missing() {
+            warnings.push(format!(
+                "Integration {} ({}) not configured: {why}",
+                i.id,
+                i.kind.as_str()
+            ));
         }
     }
+    warnings
 }
+
+pub use singularr_connector_managers::ArrKind;
 
 /// One Radarr or Sonarr integration, as the arr adapter takes it. `url` and `api_key` are both
 /// set or the engine is not configured.
@@ -1041,6 +1061,8 @@ struct FileIntegration {
     /// Where people open a Jellyfin or Emby server's web app.
     web_url: Option<String>,
     user: Option<String>,
+    #[serde(default)]
+    workspace_key: bool,
     /// The name of the environment variable that holds the secret.
     secret: Option<String>,
     /// What Singularr may do with it: `read` or `act`.
@@ -1164,6 +1186,27 @@ fn parse_instance(
                 )));
             }
         }
+        let workspace_key = if entry.workspace_key {
+            if !kind.external_manager()
+                || entry.secret.is_some()
+                || entry.access.as_deref() != Some("read")
+                || url.as_deref().is_none_or(|u| {
+                    reqwest::Url::parse(u).is_err()
+                        || u.contains(['?', '#', '@', '\\'])
+                        || u.chars().any(char::is_whitespace)
+                })
+            {
+                return Err(bad(format!(
+                    "integration {id} needs Radarr or Sonarr, a fixed base URL, access = \"read\" and no secret variable to use workspace_key"
+                )));
+            }
+            Some(WorkspaceKey {
+                name_editable: entry.name.is_none(),
+                revision: 0,
+            })
+        } else {
+            None
+        };
         let secret_var = match entry.secret.map(|s| s.trim().to_string()) {
             Some(var) if valid_var(&var) => var,
             Some(_) => {
@@ -1173,6 +1216,11 @@ fn parse_instance(
             }
             None => default_secret_var(&id, m),
         };
+        if workspace_key.is_some() && set(env, &secret_var).is_some() {
+            return Err(bad(format!(
+                "integration {id} cannot have both a deployment key and a workspace key"
+            )));
+        }
         // A word that is none of them is an error, as a typo anywhere in the file is: a
         // permission is never guessed. So is an action the type does not declare.
         let access = match entry.access.as_deref().map(str::trim) {
@@ -1220,6 +1268,7 @@ fn parse_instance(
             id,
             kind,
             source: "instance file",
+            workspace_key,
             secret_optional: m.secret.optional,
         });
     }
@@ -1331,10 +1380,28 @@ fn env_integrations(
             id,
             kind,
             source: "environment",
+            workspace_key: None,
             secret_optional: m.secret.optional,
         });
     }
     out
+}
+
+/// Reserve every opt-in address even while a credential is missing or pending restart.
+pub(crate) fn workspace_addresses_distinct(entries: &[Integration]) -> bool {
+    entries
+        .iter()
+        .filter(|i| i.workspace_key.is_some())
+        .all(|i| {
+            i.url.as_deref().is_some_and(|base| {
+                entries.iter().all(|other| {
+                    i.id == other.id
+                        || other.url.as_deref().is_none_or(|url| {
+                            !singularr_sdk::http::same_integration_base(base, url)
+                        })
+                })
+            })
+        })
 }
 
 impl Config {
@@ -1384,9 +1451,17 @@ impl Config {
         };
         let from_env = env_integrations(env, &integrations, &mut warnings, manifests);
         integrations.extend(from_env);
+        if !workspace_addresses_distinct(&integrations) {
+            return Err(ConfigError::Invalid(
+                "workspace_key",
+                "each workspace manager needs a unique base address, including pending integrations".into(),
+            ));
+        }
         let manager = integrations.iter().find(|i| i.configured_manager());
         let management_path = match set(env, "SINGULARR_MANAGEMENT_PATH").as_deref() {
-            Some("native") if manager.is_some() => {
+            Some("native")
+                if manager.is_some() || integrations.iter().any(|i| i.workspace_key.is_some()) =>
+            {
                 return Err(ConfigError::Invalid(
                     "SINGULARR_MANAGEMENT_PATH",
                     "native conflicts with a configured manager; choose connected or remove the manager configuration".into(),
@@ -1403,24 +1478,7 @@ impl Config {
             None if manager.is_some() => "connected",
             None => "native",
         };
-        // A pin to the Connected stack starts without a manager (an earlier version took Seerr for
-        // one); the configuration check says what the path lacks.
-        if management_path == "connected" && manager.is_none() {
-            warnings.push(
-                "SINGULARR_MANAGEMENT_PATH is connected, but neither Radarr nor Sonarr is configured: \
-                 the Connected stack needs one for the catalog, search and import"
-                    .into(),
-            );
-        }
-        for i in &integrations {
-            if let Some(why) = i.missing() {
-                warnings.push(format!(
-                    "Integration {} ({}) not configured: {why}",
-                    i.id,
-                    i.kind.as_str()
-                ));
-            }
-        }
+        warnings.extend(integration_warnings(management_path, &integrations));
 
         let arrs: Vec<ArrConfig> = integrations
             .iter()

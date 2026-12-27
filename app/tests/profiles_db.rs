@@ -1003,6 +1003,604 @@ async fn seed_library(pool: &PgPool, movies: i64, shows: i64, per_season: i64, o
 }
 
 /// A line the gate's summary keeps, as `requests-speed` writes its own.
+async fn compare_profile(
+    app: &axum::Router,
+    profile: &Value,
+    title: Option<&str>,
+    releases: &[&str],
+) -> Value {
+    let (status, result, _) = call(
+        app,
+        "POST",
+        "/api/v1/profiles/preview",
+        &[OWNER_HEADER],
+        Some(json!({"profile": profile, "title": title, "releases": releases})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    result
+}
+
+fn input(preview: &Value, number: i64) -> &Value {
+    preview["ranking"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["input"] == number)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn profile_comparison_keeps_ranking_separate_from_replacement() {
+    let Some(t) = TestDb::new("profiles_compare").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let out = Outbound::with_transport(Allowlist::with_metadata_providers(), recorded.clone());
+    let app = routes::router(app_state_over(
+        &t.pool,
+        Journal::new(),
+        &[
+            ("SINGULARR_POLICY", product_policy()),
+            ("SINGULARR_TMDB_TOKEN", "fixture"),
+        ],
+        &out,
+    ));
+    seed_library(&t.pool, 1, 1, 2, 0).await;
+    let (status, selected, _) = call(
+        &app,
+        "GET",
+        "/api/v1/titles?kind=movie&q=Movie&per_page=6",
+        &[OWNER_HEADER],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(selected["items"][0]["id"].is_number(), "{selected}");
+    assert!(recorded.urls_seen().is_empty());
+    let (_, saved, _) = call(&app, "GET", "/api/v1/profiles", &[OWNER_HEADER], None).await;
+    let profiles = saved["profiles"].as_array().unwrap();
+    let profile = |id: &str| profiles.iter().find(|p| p["id"] == id).unwrap();
+    let movie = profile("movies-hd");
+    let title = Some("movie-1");
+    let names = [
+        "Movie.1.1951.1080p.WEB-DL.x264-GRP",
+        "Movie.1.1951.1080p.BluRay.REMUX.x265-GRP",
+    ];
+    let sample = compare_profile(&app, movie, None, &[]).await;
+    assert_eq!(sample["sample"], true);
+    assert!(sample["ranking"][0]["current"].is_null());
+    let plain = compare_profile(&app, movie, None, &names).await;
+    assert_eq!(plain["sample"], false);
+    assert!(input(&plain, 1)["current"].is_null());
+    let original = input(&plain, 1);
+    assert_eq!(original["saved"]["score"], original["score"]);
+    let mut changed = movie.clone();
+    let minimum = original["floor"].as_i64().unwrap();
+    changed["scores"]["minimum"] = json!(minimum);
+    let boundary =
+        compare_profile(&app, &changed, None, &[names[0], names[0], "Unidentified"]).await;
+    assert_eq!(input(&boundary, 1)["accepted"], true, "{boundary}");
+    assert_eq!(input(&boundary, 2)["floor"], json!(minimum));
+    assert_eq!(input(&boundary, 3)["why"], "Quality unknown");
+    assert!(input(&boundary, 3)["rank"].is_null());
+    changed["scores"]["minimum"] = json!(minimum + 1);
+    let rejected = compare_profile(&app, &changed, None, &names).await;
+    assert_eq!(input(&rejected, 1)["accepted"], false);
+    assert_eq!(input(&rejected, 1)["saved"]["accepted"], true);
+    assert_eq!(input(&rejected, 1)["saved"]["score"], original["score"]);
+
+    // A name without audio evidence cannot outrank an otherwise equal
+    // release by dodging a format penalty. No preference changes are saved.
+    let mut risk = movie.clone();
+    risk["sound"]["formats"] = json!([{"key":"aac","stance":"avoid","points":-75}]);
+    risk["scores"]["minimum"] = json!(-500_000);
+    let audio = compare_profile(
+        &app,
+        &risk,
+        None,
+        &[
+            "Movie.1.1951.1080p.WEB-DL.x264-GRP",
+            "Movie.1.1951.1080p.WEB-DL.DTS.x264-GRP",
+            "Movie.1.1951.1080p.WEB-DL.AAC.x264-GRP",
+        ],
+    )
+    .await;
+    let unknown = input(&audio, 1);
+    assert!(
+        unknown["uncertain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["points"] == -75),
+        "{unknown}"
+    );
+    assert!(unknown["floor"].as_i64().unwrap() <= unknown["score"].as_i64().unwrap() - 75);
+    assert!(
+        input(&audio, 3)["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["points"] == -75)
+    );
+    assert!(input(&audio, 2)["floor"].as_i64() > unknown["floor"].as_i64());
+
+    let ranked = compare_profile(&app, movie, title, &names).await;
+    assert_eq!(ranked["ranking"][0]["input"], 2, "{ranked}");
+    let first = &input(&ranked, 1)["current"];
+    assert_eq!(first["decision"], "keep", "{first}");
+    assert_eq!(first["reason"], "Lower quality", "{first}");
+    let second = &input(&ranked, 2)["current"];
+    assert_eq!(second["decision"], "upgrade", "{second}");
+    assert!(second["score"].is_number());
+    assert!(second["quality"].is_string());
+    assert!(second["file"].as_str().unwrap().ends_with(".mkv"));
+
+    // A better source still ranks first when the held file has reached both cutoffs.
+    let mut draft = movie.clone();
+    draft["scores"]["cutoff"] = json!(0);
+    draft["scores"]["cutoffQuality"] = json!("Bluray-1080p");
+    let ranked = compare_profile(&app, &draft, title, &names).await;
+    assert_eq!(ranked["ranking"][0]["input"], 2);
+    assert_eq!(input(&ranked, 2)["current"]["decision"], "keep", "{ranked}");
+    assert_eq!(input(&ranked, 2)["current"]["reason"], "Cutoff met");
+    assert_eq!(input(&ranked, 2)["saved"]["current"]["decision"], "upgrade");
+
+    let wrong = compare_profile(
+        &app,
+        movie,
+        title,
+        &[
+            "Other.1951.1080p.BluRay.REMUX.x265-GRP",
+            "Movie.1.1951.Directors.Cut.1080p.BluRay.REMUX.x265-GRP",
+        ],
+    )
+    .await;
+    for i in [1, 2] {
+        assert_eq!(
+            input(&wrong, i)["current"]["decision"],
+            "unknown",
+            "{wrong}"
+        );
+    }
+
+    sqlx::query("UPDATE copies SET edition_label = 'Unrated Extended' WHERE engine = 'radarr'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let combined = compare_profile(
+        &app,
+        movie,
+        title,
+        &["Movie.1.1951.Unrated.Extended.1080p.BluRay.REMUX.x265-GRP"],
+    )
+    .await;
+    assert_eq!(
+        input(&combined, 1)["current"]["decision"],
+        "upgrade",
+        "{combined}"
+    );
+
+    let show = profile("shows-hd");
+    let episodes = [
+        "Show.1.1991.S01E02.1080p.BluRay.x265-GRP",
+        "Show.1.1991.S01E08.1080p.BluRay.x265-GRP",
+    ];
+    // A change of media type has no saved decision for the new kind of file.
+    let mut switched = show.clone();
+    switched["id"] = movie["id"].clone();
+    let cross = compare_profile(&app, &switched, Some("show-500001"), &episodes).await;
+    assert_eq!(cross["differentKind"], true);
+    assert_eq!(input(&cross, 1)["current"]["decision"], "upgrade");
+    assert!(
+        cross["ranking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["saved"].is_null())
+    );
+    let narrow = json!({"profile":show,"title":"show-500001","limit":1,"releases":episodes});
+    let (_, later, _) = call(
+        &app,
+        "POST",
+        "/api/v1/profiles/preview",
+        &[OWNER_HEADER],
+        Some(narrow.clone()),
+    )
+    .await;
+    assert_eq!(later["ranking"].as_array().unwrap().len(), 3);
+    assert_eq!(input(&later, 1)["current"]["decision"], "upgrade");
+    let ranked = compare_profile(&app, show, Some("show-500001"), &episodes).await;
+    let current = &input(&ranked, 1)["current"];
+    assert_eq!(current["decision"], "upgrade", "{current}");
+    let name = current["file"].as_str().unwrap();
+    assert!(name.contains("S01E02") && !name.contains('/'), "{name}");
+    assert_eq!(input(&ranked, 2)["current"]["decision"], "unknown");
+    sqlx::query(
+        "UPDATE copies SET episode_numbers = ARRAY[2,3]
+         WHERE engine = 'sonarr' AND season_number = 1 AND episode_numbers = ARRAY[2]",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let shared = compare_profile(&app, show, Some("show-500001"), &episodes).await;
+    assert_eq!(
+        input(&shared, 1)["current"]["reason"],
+        "Shared episode file"
+    );
+    sqlx::query("UPDATE copies SET episode_numbers = ARRAY[2] WHERE engine = 'sonarr' AND season_number = 1")
+        .execute(&t.pool).await.unwrap();
+    let (_, duplicate, _) = call(
+        &app,
+        "POST",
+        "/api/v1/profiles/preview",
+        &[OWNER_HEADER],
+        Some(narrow),
+    )
+    .await;
+    assert_eq!(
+        input(&duplicate, 1)["current"]["reason"],
+        "Multiple matching files"
+    );
+    let (_, after, _) = call(&app, "GET", "/api/v1/profiles", &[OWNER_HEADER], None).await;
+    assert_eq!(after["profiles"], saved["profiles"]);
+    assert_eq!(after["version"], saved["version"]);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn profile_comparison_uses_tags_from_every_manager_and_refuses_conflicting_ids() {
+    let Some(t) = TestDb::new("profiles_context").await else {
+        return;
+    };
+    let policy = singularr_core::policy::Policy::from_toml(
+        r#"
+name = "Preview"
+version = "1"
+[[traits]]
+id = "tag.favorite"
+label = "Favorite titles"
+category = "custom"
+why = "The title carries the favorite tag."
+when = { title_tag = ["favorite"] }
+
+[[lanes]]
+id = "movies-hd"
+label = "Movies"
+ladder = [["Remux-1080p"], ["Bluray-1080p"]]
+min_score = 50
+upgrade_step = 1
+points = { "tag.favorite" = 100 }
+
+[[protections]]
+id = "keep"
+label = "Protected title"
+why = "Keep the current file."
+tags = ["keep"]
+"#,
+    )
+    .unwrap();
+    let journal = Journal::new();
+    let config = Config::from(&env(&[])).unwrap();
+    let seed = saved::imported(&policy, &config, None);
+    saved::change(
+        &t.pool,
+        &journal,
+        what("seeded", "policy"),
+        || seed,
+        |_| Ok(()),
+    )
+    .await
+    .unwrap();
+    let app = routes::router(app_state(&t.pool, journal, &[]));
+    seed_library(&t.pool, 1, 0, 0, 0).await;
+    let (_, view, _) = call(&app, "GET", "/api/v1/profiles", &[OWNER_HEADER], None).await;
+    let profile = &view["profiles"][0];
+    let names = ["Movie.1.1951.1080p.BluRay.REMUX.x265-GRP"];
+    let local: i64 = sqlx::query_scalar("SELECT id FROM titles WHERE tmdb_id = 1")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO title_engines (engine, engine_title_id, title_id, library_id, tags)
+         VALUES ('second', 99, $1, 'seed-movies', ARRAY['favorite','keep'])",
+    )
+    .bind(local)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let plain = compare_profile(&app, profile, None, &names).await;
+    assert_eq!(input(&plain, 1)["score"], 0);
+    let result = compare_profile(&app, profile, Some("movie-1"), &names).await;
+    let given = input(&result, 1);
+    assert_eq!(given["score"], 100, "{given}");
+    assert_eq!(given["accepted"], true);
+    assert_eq!(given["current"]["reason"], "Protected", "{given}");
+    assert_eq!(given["current"]["decision"], "keep");
+    assert!(
+        result["ranking"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["score"] == 100)
+    );
+
+    sqlx::query(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, year)
+         VALUES ('duplicate:1', 'movie', 1, 'Other', 'other', 2020)",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/api/v1/profiles/preview",
+        &[OWNER_HEADER],
+        Some(json!({"profile": profile, "title": "movie-1", "releases": names})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let exact = compare_profile(&app, profile, Some(&local.to_string()), &names).await;
+    assert_eq!(input(&exact, 1)["current"]["reason"], "Protected");
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn rename_preview_covers_physical_files_and_keeps_the_full_episode_set() {
+    let Some(t) = TestDb::new("rename_season").await else {
+        return;
+    };
+    seed_library(&t.pool, 1, 1, 51, 0).await;
+    sqlx::raw_sql(
+        "DELETE FROM copies WHERE season_number = 2;
+         UPDATE copies SET episode_numbers = ARRAY[51,52] WHERE episode_numbers = ARRAY[51];",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let app = routes::router(app_state(&t.pool, Journal::new(), &[]));
+    let owner = [OWNER_HEADER];
+    let path = "/api/v1/titles/show-500001/rename-preview";
+    let (status, result, text) = call(&app, "GET", path, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(result["source"], "detailed");
+    assert_eq!(result["checked"], 51);
+    assert_eq!(result["partial"], false);
+    assert!(!text.contains("Season 01/") && !text.contains("/tv/"));
+    let rows = result["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 51);
+    let shared: Vec<_> = rows
+        .iter()
+        .filter(|r| r["episodes"] == json!([51, 52]))
+        .collect();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0]["status"], "changed", "{}", shared[0]);
+    assert!(
+        shared[0]["proposed"]
+            .as_str()
+            .unwrap()
+            .contains("S01E51E52")
+    );
+    // The title page can resolve a show by TVDB alone and return its local id.
+    let local: i64 =
+        sqlx::query_scalar("UPDATE titles SET tmdb_id = NULL WHERE tvdb_id = 300001 RETURNING id")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    let local_path = format!("/api/v1/titles/title-{local}/rename-preview");
+    let (status, local_result, _) = call(&app, "GET", &local_path, &owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(local_result["checked"], 51);
+    assert_eq!(local_result["items"][0]["copyId"], rows[0]["copyId"]);
+    assert_eq!(
+        call(&app, "GET", path, &owner, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    for id in [
+        "movie-500001",
+        "movie-900001",
+        "show-1",
+        "title-0",
+        "missing",
+    ] {
+        let path = format!("/api/v1/titles/{id}/rename-preview");
+        let (status, _, _) = call(&app, "GET", &path, &owner, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+    }
+    let (status, _, _) = call(&app, "GET", path, &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn rename_preview_checks_neighbors_in_each_folder_and_preserves_editions() {
+    let Some(t) = TestDb::new("rename_movie").await else {
+        return;
+    };
+    seed_library(&t.pool, 1, 0, 0, 0).await;
+    sqlx::raw_sql(
+        "INSERT INTO engine_state (engine, kind) VALUES ('plex-a', 'plex');
+         INSERT INTO libraries (id, name, kind, integration, section_key, machine_id)
+           VALUES ('m1', 'Movies', 'movie', 'plex-a', '1', 'server');
+         UPDATE copies SET relative_path = 'private/movie.mkv';
+         INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             relative_path, release_name, name_source, parsed, held)
+         SELECT c.title_id, c.library_id, c.engine, c.engine_title_id, x.id, x.path,
+                c.release_name, c.name_source, c.parsed, c.held
+         FROM copies c, (VALUES (501, 'private/Movie 1 (1951).mkv'), (502, 'other/second.mkv'),
+           (503, 'private/a.mp4'), (504, 'private/b.mp4'), (505, 'private/disc.iso'),
+           (506, 'private/long.mkv'), (507, 'private/short.mkv'), (508, 'native/old.MKV')) x(id,path);
+         UPDATE copies SET edition_marked = true, edition_label =
+           CASE engine_file_id WHEN 506 THEN 'Extended' ELSE 'Theatrical' END
+           WHERE engine_file_id IN (506,507);
+         UPDATE copies SET engine = 'plex-a', library_id = 'm1' WHERE engine_file_id = 508;",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let app = routes::router(app_state(&t.pool, Journal::new(), &[]));
+    let owner = [OWNER_HEADER];
+    let (status, saved, _) = call(
+        &app,
+        "PUT",
+        "/api/v1/naming/movieFile",
+        &owner,
+        Some(json!({"template": "{Title} {(Year)}"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let path = "/api/v1/titles/movie-1/rename-preview";
+    let (status, result, text) = call(&app, "GET", path, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(result["source"], "saved");
+    assert_eq!(result["checked"], 9);
+    assert!(!text.contains("private/") && !text.contains("/movies/"));
+    let rows = result["items"].as_array().unwrap();
+    let file = |name: &str| rows.iter().find(|r| r["current"] == name).unwrap();
+    assert_eq!(file("movie.mkv")["owner"], "Manager");
+    assert_eq!(file("movie.mkv")["reason"], "Name already in use");
+    assert_eq!(file("Movie 1 (1951).mkv")["status"], "unchanged");
+    assert_eq!(file("second.mkv")["status"], "changed");
+    assert_eq!(file("a.mp4")["reason"], "Same proposed name");
+    assert_eq!(file("b.mp4")["status"], "conflict");
+    assert_eq!(file("disc.iso")["status"], "skipped");
+    assert_eq!(file("old.MKV")["owner"], "Native");
+    assert_eq!(file("old.MKV")["proposed"], "Movie 1 (1951).MKV");
+    for (name, edition) in [("long.mkv", "Extended"), ("short.mkv", "Theatrical")] {
+        assert_eq!(file(name)["edition"], edition);
+        assert!(file(name)["proposed"].as_str().unwrap().contains(edition));
+        assert_eq!(file(name)["status"], "changed");
+    }
+    // A file found by a folder scan also occupies a name. It is never
+    // actionable, even when its id is the same number as a tracked copy's.
+    sqlx::query(
+        "INSERT INTO untracked_files
+          (title_id, engine, library_id, path, file_name, edition_key, edition_label)
+         SELECT title_id, engine, library_id, path || '/other/Movie 1 (1951).mkv',
+                'Movie 1 (1951).mkv', 'default', 'Default'
+         FROM title_engines WHERE engine = 'radarr'",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (_, with_scan, text) = call(&app, "GET", path, &owner, None).await;
+    assert!(!text.contains("/other/") && !text.contains("/movies/"));
+    assert_eq!(with_scan["checked"], 10);
+    let rows = with_scan["items"].as_array().unwrap();
+    let tracked = rows.iter().find(|r| r["current"] == "second.mkv").unwrap();
+    assert_eq!(tracked["reason"], "Name already in use");
+    let extra = rows.iter().find(|r| r["owner"] == "Untracked").unwrap();
+    assert!(extra["copyId"].is_null() && extra["untrackedId"].is_number());
+    assert_eq!(extra["status"], "skipped");
+    assert!(extra["proposed"].is_null());
+    sqlx::query("UPDATE untracked_files SET path = replace(path, '/other/', '/separate/')")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, apart, _) = call(&app, "GET", path, &owner, None).await;
+    let tracked = apart["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["current"] == "second.mkv")
+        .unwrap();
+    assert_eq!(tracked["status"], "changed");
+    sqlx::raw_sql(
+        "UPDATE copies SET relative_path = '/videos/old.MKV' WHERE engine = 'plex-a';
+         INSERT INTO libraries (id, name, kind, integration, section_key, machine_id)
+           VALUES ('m2', 'Family films', 'movie', 'plex-a', '2', 'server');
+         INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             relative_path, release_name, name_source, parsed, held)
+         SELECT title_id, 'm2', engine, engine_title_id + 1, 509, '/videos/Movie 1 (1951).mkv',
+                release_name, name_source, parsed, held FROM copies WHERE engine = 'plex-a';",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (_, overlap, _) = call(&app, "GET", path, &owner, None).await;
+    let native = overlap["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["current"] == "old.MKV")
+        .unwrap();
+    assert_eq!(native["status"], "conflict");
+    sqlx::query(
+        "UPDATE copies SET relative_path = '/different/old.MKV' WHERE engine_file_id = 508",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (_, apart, _) = call(&app, "GET", path, &owner, None).await;
+    let native = apart["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["current"] == "old.MKV")
+        .unwrap();
+    assert_eq!(native["status"], "changed");
+    sqlx::query("UPDATE titles SET year = NULL")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (_, result, _) = call(&app, "GET", path, &owner, None).await;
+    assert!(
+        result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["status"] == "skipped")
+    );
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn rename_preview_limits_large_titles_and_never_queries_the_manager() {
+    let Some(t) = TestDb::new("rename_cap").await else {
+        return;
+    };
+    seed_library(&t.pool, 1, 1, 1001, 0).await;
+    let (state, radarr) = with_radarr(&t.pool, None, None);
+    let app = routes::router(state);
+    let owner = [OWNER_HEADER];
+    let path = "/api/v1/titles/show-500001/rename-preview";
+    let (status, result, _) = call(&app, "GET", path, &owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["checked"], 2000);
+    assert_eq!(result["partial"], true);
+    let rows = result["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2000);
+    assert!(rows.iter().all(|r| r["status"] != "changed"));
+    assert!(
+        rows.iter()
+            .any(|r| r["reason"] == "Incomplete collision check")
+    );
+    assert!(saved::latest(&t.pool).await.unwrap().is_none());
+
+    // Save the fixture before connecting a manager. Saving needs live settings.
+    let setup = routes::router(app_state(&t.pool, Journal::new(), &[]));
+    let (status, version, _) = call(
+        &setup,
+        "PUT",
+        "/api/v1/naming/movieFile",
+        &owner,
+        Some(json!({"template": "{Title} [{Custom Formats}]"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{version}");
+    let movie = "/api/v1/titles/movie-1/rename-preview";
+    let (status, result, _) = call(&app, "GET", movie, &owner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        result["items"][0]["reason"],
+        "Manager format settings required"
+    );
+    assert_eq!(saved::latest(&t.pool).await.unwrap().unwrap().version, 1);
+    assert!(radarr.calls.lock().unwrap().is_empty());
+    t.drop_db().await;
+}
+
 fn report(line: &str) {
     use std::io::Write;
     let mut out = std::io::stdout().lock();

@@ -13,11 +13,10 @@
 
 use super::panels::{
     self, CacheView, CheckEntry, IntegrationDetail, IntegrationPanel, IntegrationPanels,
-    IntegrationPatch, IntegrationTest, JobsPanel, LibraryFacts, LibraryPanels, PeoplePanel,
-    PersonView, ServiceView, Started, SystemLinks, SystemPaths, SystemView, check,
-    integration_name, integration_panel, libraries_panel, provider_panel, schedule_view,
+    IntegrationTest, LibraryFacts, LibraryPanels, PeoplePanel, PersonView, ServiceView,
+    SystemLinks, SystemPaths, SystemView, check, integration_name, integration_panel,
+    libraries_panel, provider_panel, schedule_view,
 };
-use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
 use crate::catalog::folders;
 use crate::catalog::store as catalog_store;
@@ -27,19 +26,16 @@ use crate::core::config::{Integration, IntegrationType};
 use crate::core::db;
 use crate::core::error::{AppError, AppResult};
 use crate::core::model::{Area, EventQuery, Need, Paging};
-use crate::core::outbound::Access;
+use crate::core::outbound::{Access, OutboundError};
 use crate::core::runtime;
 use crate::core::schema::ProblemDoc;
 use crate::core::store as core_store;
 use crate::core::units;
-use crate::engines::Protocol;
-use crate::engines::access::{AccessError, AccessState};
+use crate::engines::access::{AccessBook, AccessState};
 use crate::engines::service::integration_view;
 use crate::engines::store as engine_store;
-use crate::settings::PatchError;
-use crate::settings::model::{
-    FieldView, OptionView, SettingsPatch, SettingsRefused, SettingsSaved, SettingsView,
-};
+use crate::engines::{EngineError, Protocol};
+use crate::settings::model::{FieldView, OptionView, SettingsSaved};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -47,6 +43,8 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::Utc;
 use serde_json::json;
+use singularr_platform::api::administration;
+use singularr_platform::api::integrations::{self, AccessTarget};
 use singularr_sdk::indexers::IndexerInventory;
 use singularr_sdk::manifest::{Kind, Manifest};
 use utoipa::OpenApi;
@@ -59,123 +57,160 @@ pub fn setting(state: &AppState, key: &str) -> serde_json::Value {
     state.settings.value(key)
 }
 
-/// Every setting: the sections of the Settings page, their groups and fields, each field with
-/// its type, its value in force, its default, where the value comes from (`default`,
-/// `environment` with the variable, `file` with the instance file, `saved`) and whether it can
-/// be saved here. A secret is never sent: it says only whether it is set. Values each person sets
-/// for themselves (`scope: user`) are the caller's own, with the installation's next to them.
-#[utoipa::path(get, path = "/api/v1/settings", tag = "settings",
-    responses((status = 200, body = SettingsView), (status = 401, body = ProblemDoc)))]
-async fn settings_view(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-) -> Result<Json<SettingsView>, AppError> {
-    read_pins(&state).await;
-    Ok(Json(state.settings.fresh_view(&state.pool, &caller).await?))
-}
+#[async_trait::async_trait]
+impl administration::Administration for AppState {
+    type Config = crate::core::config::Config;
 
-/// The settings show what the flows folder's controller file pins as it was last read
-/// (`processing::setup`): read the folder first, again only when one of its files changed, so a
-/// view and a save know what the file names.
-async fn read_pins(state: &AppState) {
-    if state.config.flows_path.is_some() {
-        crate::processing::flows::setup(state.config.flows_path.as_deref(), &state.settings, false)
-            .await;
+    fn settings(&self) -> &crate::settings::Settings {
+        &self.settings
     }
-}
 
-/// Save settings: `{"values": {"general.name": "Home"}}`. `null` takes a saved value away.
-/// With `"scope": "user"` the values are the caller's own (appearance). All or nothing: a value
-/// that is refused stores none, and the answer is 422 with the reason per key. Every change is a
-/// `setting_changed` event; it takes effect at once unless `restart` says otherwise.
-#[utoipa::path(patch, path = "/api/v1/settings", tag = "settings", request_body = SettingsPatch,
-    responses((status = 200, body = SettingsSaved), (status = 422, description = "Nothing was saved: why, by key", body = SettingsRefused),
-        (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn settings_patch(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiJson(patch): ApiJson<SettingsPatch>,
-) -> Result<Response, AppError> {
-    read_pins(&state).await;
-    let saved = match state
-        .settings
-        .patch(&state.pool, &state.journal, &caller, &patch)
-        .await
-    {
-        Ok(saved) => saved,
-        Err(PatchError::Forbidden(why)) => return Err(AppError::Forbidden(why)),
-        Err(PatchError::Refused(errors)) => {
-            return Ok((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(SettingsRefused { errors }),
+    /// The settings show what the flows folder's controller file pins as it was last read
+    /// (`processing::setup`): read the folder first, again only when one of its files changed, so a
+    /// view and a save know what the file names.
+    async fn read_pins(&self) {
+        if self.config.flows_path.is_some() {
+            crate::processing::flows::setup(
+                self.config.flows_path.as_deref(),
+                &self.settings,
+                false,
             )
-                .into_response());
+            .await;
         }
-        Err(PatchError::Db(e)) => return Err(AppError::Db(e)),
-    };
-    // The portal links the owner to the workspace's address from its own table.
-    if saved.saved.iter().any(|k| k == "general.url") {
-        let rules = &state.requests.rules;
-        crate::requests::store::write_face_settings(
-            &state.pool,
-            i32::try_from(rules.max_seasons).unwrap_or(i32::MAX),
-            &rules.gated_sites(),
-            state.settings.text("general.url").as_deref(),
-        )
-        .await?;
     }
-    // The policy's source puts the policy file or the saved model in force at once.
-    if saved
-        .saved
-        .iter()
-        .any(|k| k == crate::policy::saved::SOURCE)
-    {
-        super::profiles::apply_source(&state).await?;
+
+    async fn apply_saved(&self, saved: &SettingsSaved) -> AppResult<()> {
+        // The portal links the owner to the workspace's address from its own table.
+        if saved.saved.iter().any(|k| k == "general.url") {
+            let rules = &self.requests.rules;
+            crate::requests::store::write_face_settings(
+                &self.pool,
+                i32::try_from(rules.max_seasons).unwrap_or(i32::MAX),
+                &rules.gated_sites(),
+                self.settings.text("general.url").as_deref(),
+            )
+            .await?;
+        }
+        // The policy's source puts the policy file or the saved model in force at once.
+        if saved
+            .saved
+            .iter()
+            .any(|k| k == crate::policy::saved::SOURCE)
+        {
+            super::profiles::apply_source(self).await?;
+        }
+        // The flows' source puts the flows folder in force at once: its changed flows are recorded.
+        if saved
+            .saved
+            .iter()
+            .any(|k| k == crate::processing::flows::SOURCE)
+        {
+            super::processing_flows::apply_source(self).await?;
+        }
+        // The location database's download, turned on or off: its job runs now.
+        if saved
+            .saved
+            .iter()
+            .any(|k| k == crate::plays::locations::DOWNLOAD)
+        {
+            crate::plays::locations::wake(&self.pool).await;
+        }
+        // The guide catalog's download, turned on or off: its job runs now.
+        if saved.saved.iter().any(|k| k == crate::guides::DOWNLOAD)
+            && let Err(e) = crate::guides::pass::wake(&self.pool).await
+        {
+            tracing::warn!(error = %e, "the guide catalog's job was not asked for");
+        }
+        // The histories' interval: their schedules take it now. The setting is saved either way: a
+        // schedule that does not take it takes it at the next start.
+        if saved
+            .saved
+            .iter()
+            .any(|k| k == crate::plays::model::HISTORY_EVERY)
+            && let Err(e) =
+                crate::lifecycle::jobs::retime_plays(&self.pool, &self.settings, &self.engines)
+                    .await
+        {
+            tracing::warn!(error = %e, "the plays' schedules did not take the saved interval: the next start applies it");
+        }
+        // Addresses turned off: the kept ones go now, not at the next housekeeping (which never
+        // runs with the sync off).
+        if saved
+            .saved
+            .iter()
+            .any(|k| k == crate::plays::model::KEEP_ADDRESSES)
+            && !crate::plays::service::keep_addresses(&self.settings)
+        {
+            crate::plays::store::forget_addresses(&self.pool).await?;
+        }
+        Ok(())
     }
-    // The flows' source puts the flows folder in force at once: its changed flows are recorded.
-    if saved
-        .saved
-        .iter()
-        .any(|k| k == crate::processing::flows::SOURCE)
-    {
-        super::processing_flows::apply_source(&state).await?;
+
+    fn sync_enabled(&self) -> bool {
+        self.config.sync.enabled
     }
-    // The location database's download, turned on or off: its job runs now.
-    if saved
-        .saved
-        .iter()
-        .any(|k| k == crate::plays::locations::DOWNLOAD)
-    {
-        crate::plays::locations::wake(&state.pool).await;
+
+    async fn cache(&self) -> AppResult<Vec<CacheView>> {
+        let mut cache = Vec::new();
+        if let Some((entries, size)) =
+            crate::settings::store::table_facts(&self.pool, "metadata_cache").await?
+        {
+            cache.push(CacheView {
+                id: "metadata".to_string(),
+                label: "Metadata".to_string(),
+                entries,
+                size,
+                detail: format!(
+                    "Records {} d, lists and searches {} d",
+                    crate::metadata::records::RECORD_TTL,
+                    crate::metadata::records::LIST_TTL
+                ),
+            });
+        }
+        if let Some((entries, size)) =
+            crate::settings::store::table_facts(&self.pool, "request_media").await?
+        {
+            cache.push(CacheView {
+                id: "lookups".to_string(),
+                label: "Title lookups".to_string(),
+                entries,
+                size,
+                detail: "Request titles from Seerr".to_string(),
+            });
+        }
+        cache.push(CacheView {
+            id: "images".to_string(),
+            label: "Artwork".to_string(),
+            entries: 0,
+            size: 0,
+            detail: "Not cached".to_string(),
+        });
+        Ok(cache)
     }
-    // The guide catalog's download, turned on or off: its job runs now.
-    if saved.saved.iter().any(|k| k == crate::guides::DOWNLOAD)
-        && let Err(e) = crate::guides::pass::wake(&state.pool).await
-    {
-        tracing::warn!(error = %e, "the guide catalog's job was not asked for");
+
+    fn job_keys(&self) -> Vec<String> {
+        crate::lifecycle::jobs::listed_keys(&self.config, &self.engines)
     }
-    // The histories' interval: their schedules take it now. The setting is saved either way: a
-    // schedule that does not take it takes it at the next start.
-    if saved
-        .saved
-        .iter()
-        .any(|k| k == crate::plays::model::HISTORY_EVERY)
-        && let Err(e) =
-            crate::lifecycle::jobs::retime_plays(&state.pool, &state.settings, &state.engines).await
-    {
-        tracing::warn!(error = %e, "the plays' schedules did not take the saved interval: the next start applies it");
+
+    fn job_view(&self, s: &runtime::ScheduleState) -> Option<panels::JobView> {
+        let pass = crate::lifecycle::jobs::listed(&s.key)?;
+        // A media server's sessions read no pass of the server: their label names it all the
+        // same.
+        let sessions = (pass == crate::plays::service::SESSIONS)
+            .then(|| s.key.rsplit_once(':').map(|(server, _)| server))
+            .flatten();
+        let of = s
+            .integration
+            .as_deref()
+            .or(sessions)
+            .map(|id| integration_name(&self.config, id))
+            .unwrap_or_default();
+        Some(schedule_view(s, pass, &of))
     }
-    // Addresses turned off: the kept ones go now, not at the next housekeeping (which never
-    // runs with the sync off).
-    if saved
-        .saved
-        .iter()
-        .any(|k| k == crate::plays::model::KEEP_ADDRESSES)
-        && !crate::plays::service::keep_addresses(&state.settings)
-    {
-        crate::plays::store::forget_addresses(&state.pool).await?;
+
+    fn listed_job(&self, key: &str) -> bool {
+        crate::lifecycle::jobs::listed(key).is_some()
     }
-    Ok(Json(saved).into_response())
 }
 
 // The panels ---------------------------------------------------------------------------------------
@@ -187,14 +222,15 @@ pub(super) fn conflict_of(title: &str, why: &str) -> Response {
     p.into_response()
 }
 
-/// A problem document for a request that cannot start anything now.
-fn conflict(why: &str) -> Response {
-    conflict_of("Not started", why)
-}
-
 /// Every integration's panel, the configured ones in the configuration's order, then the
 /// metadata providers.
 async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>> {
+    crate::engines::service::refresh_panel_access(
+        &state.pool,
+        &state.config,
+        &state.engines.access,
+    )
+    .await?;
     let rows = engine_store::list(&state.pool).await?;
     // An integration's jobs: its schedules in the job runtime, by id.
     let mut ids: std::collections::BTreeMap<String, Vec<String>> = Default::default();
@@ -241,49 +277,121 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
     }
     for p in state.metadata.list() {
         if matches!(p.id.as_str(), "tmdb" | "tvdb") && state.config.integration(&p.id).is_none() {
-            let mut panel =
-                provider_panel(&p.id, &p.name, p.configured, p.needs.as_deref(), &p.host);
-            let checks = checks::recent().of(&p.id);
-            if let Some(last) = checks.first() {
-                panel.last_check = Some(last.at);
-                panel.latency_ms = i32::try_from(last.ms).ok();
-            }
-            panel.latency = checks
-                .iter()
-                .rev()
-                .filter_map(|c| i32::try_from(c.ms).ok())
-                .collect();
+            let panel = provider_panel(
+                &p.id,
+                &p.name,
+                p.configured,
+                p.needs.as_deref(),
+                &p.host,
+                &checks::recent().of(&p.id),
+            );
             out.push(panel);
         }
     }
     Ok(out)
 }
 
-/// The configured integrations (and the metadata providers) with their group, their address
-/// without credentials, where they are configured, their health, the last contact and sync,
-/// latency, what their passes counted, what Singularr reads from each, and what it may do with
-/// each (`access`: `read`, or `act` for the `actions` the type has); the integration types
-/// this version knows and their groups, as data. A group Singularr fills itself says so
-/// (`native`): the managers' group while the management path is `native`; a type whose
-/// configuration selects the Connected path says so (`selectsConnected`). Whether the library
-/// placement worker is configured (`placementWorker`), and whether Singularr imports completed
-/// downloads into Native libraries itself (`nativeImport`, false in this version).
-#[utoipa::path(get, path = "/api/v1/integrations", tag = "system",
-    responses((status = 200, body = IntegrationPanels), (status = 401, body = ProblemDoc)))]
-async fn integrations(State(state): State<AppState>) -> ApiResult<IntegrationPanels> {
-    let management_path = state
-        .settings
-        .text("general.managementPath")
-        .unwrap_or_else(|| state.config.management_path.to_owned());
-    Ok(Json(IntegrationPanels {
-        editable: false,
-        file: state.config.bootstrap.instance_path.clone(),
-        groups: panels::groups_on(&management_path),
-        types: panels::kinds(),
-        integrations: integration_panels(&state).await?,
-        placement_worker: state.engines.placement_socket.is_some(),
-        native_import: panels::NATIVE_IMPORT,
-    }))
+#[async_trait::async_trait]
+impl integrations::Integrations for AppState {
+    async fn panels(&self) -> AppResult<IntegrationPanels> {
+        let management_path = self
+            .settings
+            .text("general.managementPath")
+            .unwrap_or_else(|| self.config.management_path.to_owned());
+        Ok(IntegrationPanels {
+            editable: false,
+            file: self.config.bootstrap.instance_path.clone(),
+            groups: panels::groups_on(&management_path),
+            types: panels::kinds(),
+            integrations: integration_panels(self).await?,
+            placement_worker: self.engines.placement_socket.is_some(),
+            native_import: panels::NATIVE_IMPORT,
+        })
+    }
+
+    async fn detail(&self, caller: &Caller, id: &str) -> AppResult<IntegrationDetail> {
+        integration_detail(self, caller, id).await
+    }
+
+    async fn indexers(&self, id: &str) -> AppResult<IndexerInventory> {
+        if !self
+            .config
+            .integration(id)
+            .is_some_and(|i| i.kind == IntegrationType::Prowlarr)
+        {
+            return Err(AppError::not_found(
+                "There is no indexer connector with this ID.",
+            ));
+        }
+        let source = self
+            .engines
+            .indexers
+            .iter()
+            .find(|s| s.id() == id)
+            .ok_or_else(|| {
+                AppError::bad_request("Configure the indexer address and API key first.")
+            })?;
+        source
+            .inventory()
+            .await
+            .map_err(|error| AppError::Upstream(indexer_failure(&error).into()))
+    }
+
+    async fn test_integration(&self, id: &str) -> AppResult<IntegrationTest> {
+        probe_integration(self, id).await
+    }
+
+    fn access_target(&self, id: &str) -> AppResult<AccessTarget> {
+        let worker = crate::engines::access::placement(&self.config).is_some_and(|w| w.id == id);
+        if self.config.integration(id).is_none() && !worker {
+            // A metadata provider is listed with the integrations: it is asked for records and
+            // nothing else.
+            let provider = self
+                .metadata
+                .list()
+                .into_iter()
+                .find(|p| p.id == id && matches!(p.id.as_str(), "tmdb" | "tvdb"));
+            return Err(match provider {
+                Some(p) => AppError::bad_request(format!("{} is read-only.", p.name)),
+                None => AppError::not_found(format!("There is no integration `{id}`.")),
+            });
+        }
+        Ok(if worker {
+            AccessTarget::Placement {
+                action: crate::engines::access::PLACE,
+            }
+        } else {
+            AccessTarget::Integration
+        })
+    }
+
+    fn access_book(&self) -> &AccessBook {
+        &self.engines.access
+    }
+
+    fn schedules(&self, id: &str) -> AppResult<Vec<String>> {
+        if self.config.integration(id).is_none() {
+            return Err(AppError::not_found(format!(
+                "There is no integration `{id}`."
+            )));
+        }
+        // The passes of an integration are schedules of the job runtime.
+        let scheduled: Vec<String> =
+            crate::lifecycle::jobs::integration_keys(&self.config, &self.engines)
+                .into_iter()
+                .filter(|(of, _)| *of == id)
+                .map(|(_, key)| key)
+                .collect();
+        Ok(scheduled)
+    }
+
+    fn sync_enabled(&self) -> bool {
+        self.config.sync.enabled
+    }
+
+    async fn system_report(&self, include_backup: bool) -> AppResult<SystemView> {
+        system_report(self, include_backup).await
+    }
 }
 
 /// A field of an integration's own configuration: read-only, with its source.
@@ -344,7 +452,18 @@ fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec
     let mut name = own_field(&i.id, "name", "Name", "text", "connection");
     name.value = Some(json!(i.name));
     name.default = Some(json!(i.kind.label()));
-    let named = from_file || i.name != i.kind.label();
+    let workspace_name = i.workspace_key.as_ref().is_some_and(|p| p.name_editable);
+    if workspace_name {
+        name.source = if i.workspace_key.as_ref().is_some_and(|p| p.revision > 0) {
+            "saved"
+        } else {
+            "default"
+        }
+        .into();
+        name.restart = true;
+        name.help = "Edit this display name in Manage.".into();
+    }
+    let named = !workspace_name && (from_file || i.name != i.kind.label());
     let name_var = format!(
         "{}_NAME",
         i.url_var.strip_suffix("_URL").unwrap_or(&i.url_var)
@@ -378,6 +497,11 @@ fn integration_fields(state: &AppState, caller: &Caller, i: &Integration) -> Vec
     } else {
         format!("Read from {} in the environment", i.secret_var)
     };
+    if i.workspace_key.is_some() {
+        secret.env = None;
+        secret.source = "saved".into();
+        secret.help = "Write-only workspace key. Restart Singularr after saving.".into();
+    }
     let mut out = vec![
         fixed(name, named, (!from_file).then_some(name_var)),
         fixed(address, i.url.is_some(), Some(i.url_var.clone())),
@@ -469,48 +593,6 @@ fn access_field(id: &str, access: &AccessState, may: bool) -> FieldView {
     let actions: Vec<&str> = access.actions.iter().map(|a| a.label).collect();
     f.help = format!("Write access allows: {}", actions.join("; "));
     f
-}
-
-/// One integration: its panel, its configuration as fields (each with its source; the secret
-/// only as set or not; how often it is read; what Singularr may do with it, for a type that has
-/// an action) and its recent checks, newest first.
-#[utoipa::path(get, path = "/api/v1/integrations/{id}", tag = "system", params(("id" = String, Path, description = "The integration's id")),
-    responses((status = 200, body = IntegrationDetail), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn integration_one(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiPath(id): ApiPath<String>,
-) -> ApiResult<IntegrationDetail> {
-    Ok(Json(integration_detail(&state, &caller, &id).await?))
-}
-
-/// The configured indexers, their movie and episode capabilities, and current readiness.
-#[utoipa::path(get, path = "/api/v1/integrations/{id}/indexers", tag = "system", params(("id" = String, Path)),
-    responses((status = 200, body = IndexerInventory), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc), (status = 502, body = ProblemDoc), (status = 400, body = ProblemDoc)))]
-async fn integration_indexers(
-    State(state): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> ApiResult<IndexerInventory> {
-    if !state
-        .config
-        .integration(&id)
-        .is_some_and(|i| i.kind == IntegrationType::Prowlarr)
-    {
-        return Err(AppError::not_found(
-            "There is no indexer connector with this ID.",
-        ));
-    }
-    let source = state
-        .engines
-        .indexers
-        .iter()
-        .find(|s| s.id() == id)
-        .ok_or_else(|| AppError::bad_request("Configure the indexer address and API key first."))?;
-    source
-        .inventory()
-        .await
-        .map(Json)
-        .map_err(|error| AppError::Upstream(indexer_failure(&error).into()))
 }
 
 fn indexer_failure(error: &singularr_sdk::kinds::EngineError) -> &'static str {
@@ -620,126 +702,17 @@ async fn integration_detail(
     })
 }
 
-/// Say what Singularr may do with an integration: every action at once (`{"access": "act"}`)
-/// or action by action (`{"actions": {"grab": "act"}}`). It is in force at once, without a
-/// restart. Each action that changes is an `integration_access_changed` event.
-/// 400 for a type Singularr has no action for, or an action the type does not have. 403 for a key
-/// that would switch the placement worker's `place` on: writing into a library is the owner's
-/// alone. 409 when the environment or the instance file fixes the access, naming the variable or
-/// the file.
-#[utoipa::path(patch, path = "/api/v1/integrations/{id}", tag = "system", request_body = IntegrationPatch,
-    params(("id" = String, Path, description = "The integration's id")),
-    responses((status = 200, body = IntegrationDetail), (status = 400, body = ProblemDoc),
-        (status = 403, description = "A key whose `settings` grant does not cover Singularr's `access`, or a key that would switch the placement worker's `place` on", body = ProblemDoc),
-        (status = 404, body = ProblemDoc), (status = 409, description = "The environment or the instance file fixes it", body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn integration_patch(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-    ApiPath(id): ApiPath<String>,
-    ApiJson(patch): ApiJson<IntegrationPatch>,
-) -> Result<Response, AppError> {
-    let word = |text: &str| {
-        Access::parse(text).ok_or_else(|| {
-            AppError::bad_request(format!(
-                "An access is `read` or `act`. `{}` is neither.",
-                text.trim()
-            ))
-        })
-    };
-    let asked = match (&patch.access, &patch.actions) {
-        (Some(all), None) => Asked::All(word(all)?),
-        (None, Some(each)) if !each.is_empty() => Asked::Each(
-            each.iter()
-                .map(|(action, text)| Ok((action.trim().to_string(), word(text)?)))
-                .collect::<Result<Vec<_>, AppError>>()?,
-        ),
-        _ => {
-            return Err(AppError::bad_request(
-                "Send `access` for every action, or `actions` for some.",
-            ));
-        }
-    };
-    let missing = || AppError::not_found(format!("There is no integration `{id}`."));
-    let worker = crate::engines::access::placement(&state.config).is_some_and(|w| w.id == id);
-    if state.config.integration(&id).is_none() && !worker {
-        // A metadata provider is listed with the integrations: it is asked for records and
-        // nothing else.
-        let provider = state
-            .metadata
-            .list()
-            .into_iter()
-            .find(|p| p.id == id && matches!(p.id.as_str(), "tmdb" | "tvdb"));
-        return Err(match provider {
-            Some(p) => AppError::bad_request(format!("{} is read-only.", p.name)),
-            None => missing(),
-        });
-    }
-    // Writing into a library is the owner's to switch on: a key may keep `place` read-only. The
-    // platform's owner check, as the import's reopening asks it (`api::imports`).
-    let place_on = match &asked {
-        Asked::All(access) => *access == Access::Act,
-        Asked::Each(each) => each.iter().any(|(action, access)| {
-            action == crate::engines::access::PLACE && *access == Access::Act
-        }),
-    };
-    if worker && place_on && caller.owner_only("Writing into a library").is_err() {
-        return Err(AppError::Forbidden(
-            "Writing into a library is the owner's to switch on: a key cannot set `place` to `act`."
-                .to_string(),
-        ));
-    }
-    let book = &state.engines.access;
-    let actor = caller.actor();
-    let set = match asked {
-        Asked::All(access) => book
-            .set(&state.pool, &state.journal, &actor, &id, access)
-            .await
-            .map(|_| ()),
-        Asked::Each(each) => book
-            .set_actions(&state.pool, &state.journal, &actor, &id, &each)
-            .await
-            .map(|_| ()),
-    };
-    match set {
-        Ok(()) => {}
-        Err(AccessError::Unknown(_)) => return Err(missing()),
-        Err(e @ (AccessError::NoActions { .. } | AccessError::UnknownAction { .. })) => {
-            return Err(AppError::bad_request(e.to_string()));
-        }
-        Err(e @ AccessError::Fixed { .. }) => {
-            return Ok(conflict_of("Set in configuration", &e.to_string()));
-        }
-        Err(AccessError::Db(e)) => return Err(AppError::Db(e)),
-    }
-    Ok(Json(integration_detail(&state, &caller, &id).await?).into_response())
-}
-
-/// What a change of access asks for: every action at once, or these.
-enum Asked {
-    All(Access),
-    Each(Vec<(String, Access)>),
-}
-
-/// One read-only call to an integration now, with the time it took: its status, its identity,
-/// its list of downloads, or TMDB's configuration. The answer says why when it cannot be asked.
-#[utoipa::path(post, path = "/api/v1/integrations/{id}/test", tag = "system", params(("id" = String, Path, description = "The integration's id")),
-    responses((status = 200, body = IntegrationTest), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn integration_test(
-    State(state): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> ApiResult<IntegrationTest> {
-    let refused = |detail: &str| {
-        Json(IntegrationTest {
-            ok: false,
-            ms: 0,
-            version: None,
-            detail: detail.to_string(),
-        })
+async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationTest> {
+    let refused = |detail: &str| IntegrationTest {
+        ok: false,
+        ms: 0,
+        version: None,
+        detail: detail.to_string(),
     };
     if (id == "plex"
         || state
             .config
-            .integration(&id)
+            .integration(id)
             .is_some_and(|i| i.kind == IntegrationType::Plex))
         && !state.plex_is_current().await?
     {
@@ -748,29 +721,46 @@ async fn integration_test(
         ));
     }
     let started = std::time::Instant::now();
-    let outcome: Result<(Option<String>, String), String> = match state.config.integration(&id) {
+    let outcome: Result<(Option<String>, String), String> = match state.config.integration(id) {
         Some(i) => {
             if let Some(why) = i.missing() {
                 return Ok(refused(&format!("Not configured: {why}")));
             }
             let label = i.kind.label();
             match test_route(i.kind.manifest()) {
-                Some(Kind::Manager) => match state.engines.arr(&id) {
+                Some(Kind::Manager) => match state.engines.arr(id) {
                     Some(engine) => engine
                         .status()
                         .await
-                        .map(|info| {
-                            let app = info.app.clone().unwrap_or_else(|| label.to_string());
-                            let detail = match &info.version {
-                                Some(v) => format!("{app} {v}"),
-                                None => app,
-                            };
-                            (info.version, detail)
+                        // Report a rejected credential without logging the manager's reply.
+                        .map_err(|error| match error {
+                            EngineError::Outbound(OutboundError::Status {
+                                status: 401 | 403,
+                                ..
+                            }) => "Unauthorized".to_string(),
+                            _ => {
+                                "Manager check failed. Verify the address and API key.".to_string()
+                            }
                         })
-                        .map_err(|e| e.to_string()),
+                        .and_then(|info| {
+                            if info
+                                .app
+                                .as_deref()
+                                .is_some_and(|app| !app.eq_ignore_ascii_case(i.kind.as_str()))
+                            {
+                                return Err(
+                                    "The address answered as a different manager type.".to_string()
+                                );
+                            }
+                            let version = info.version;
+                            let detail = version
+                                .as_ref()
+                                .map_or_else(|| label.to_string(), |v| format!("{label} {v}"));
+                            Ok((version, detail))
+                        }),
                     None => Err("Not configured".to_string()),
                 },
-                Some(Kind::DownloadClient) => match state.engines.download_client(&id) {
+                Some(Kind::DownloadClient) => match state.engines.download_client(id) {
                     Some(client) => client
                         .downloads()
                         .await
@@ -801,7 +791,7 @@ async fn integration_test(
                         None => Err("Only the first request source is used".to_string()),
                     }
                 }
-                Some(Kind::MediaServer) => match state.engines.media_server_of(&id) {
+                Some(Kind::MediaServer) => match state.engines.media_server_of(id) {
                     Some(server) => server
                         .identity()
                         .await
@@ -809,7 +799,7 @@ async fn integration_test(
                         .map_err(|e| e.to_string()),
                     None => Err("Not read: first of its type only".to_string()),
                 },
-                Some(Kind::Processor) => match state.engines.processor(&id) {
+                Some(Kind::Processor) => match state.engines.processor(id) {
                     Some(processor) => processor
                         .status()
                         .await
@@ -900,7 +890,7 @@ async fn integration_test(
         }
     };
     checks::recent().record(
-        &id,
+        id,
         Check {
             at: Utc::now(),
             ok,
@@ -909,60 +899,12 @@ async fn integration_test(
             detail: detail.clone(),
         },
     );
-    Ok(Json(IntegrationTest {
+    Ok(IntegrationTest {
         ok,
         ms,
         version,
         detail,
-    }))
-}
-
-/// Read an integration now: every job that reads it is woken. A job of the library, like a folder
-/// scan: it asks the integration more.
-#[utoipa::path(post, path = "/api/v1/integrations/{id}/sync", tag = "system", params(("id" = String, Path, description = "The integration's id")),
-    responses((status = 202, body = Started), (status = 404, body = ProblemDoc), (status = 409, description = "Nothing to start: the sync is off, nothing reads it, or its jobs are running", body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn integration_sync(
-    State(state): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Response, AppError> {
-    if state.config.integration(&id).is_none() {
-        return Err(AppError::not_found(format!(
-            "There is no integration `{id}`."
-        )));
-    }
-    // The passes of an integration are schedules of the job runtime.
-    let scheduled: Vec<String> =
-        crate::lifecycle::jobs::integration_keys(&state.config, &state.engines)
-            .into_iter()
-            .filter(|(of, _)| *of == id)
-            .map(|(_, key)| key)
-            .collect();
-    if scheduled.is_empty() {
-        return Ok(conflict(if state.config.sync.enabled {
-            "No job reads this integration."
-        } else {
-            "Integration sync is off (SINGULARR_SYNC_ENABLED)."
-        }));
-    }
-    let mut started: Vec<String> = Vec::new();
-    for key in scheduled {
-        if runtime::run_now(&state.pool, &key).await? == runtime::RunNow::Started {
-            started.push(key);
-        }
-    }
-    if started.is_empty() {
-        return Ok(conflict(
-            "The jobs of this integration are already running.",
-        ));
-    }
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(Started {
-            started: true,
-            jobs: started,
-        }),
-    )
-        .into_response())
+    })
 }
 
 /// The libraries: the media servers' sections with what each section's manager holds (titles,
@@ -1047,6 +989,20 @@ async fn libraries(
             _ => (record.titles, None, None, None),
         };
         libraries.push(super::panels::LibraryPanel {
+            source_library: record.section_library,
+            manager_library: c.manager.as_deref().and_then(|manager| {
+                rows.iter()
+                    .find(|l| {
+                        l.section_key.is_none()
+                            && l.integration.as_deref().unwrap_or(&l.id) == manager
+                    })
+                    .map(|l| l.id.clone())
+            }),
+            whole_section_scan: can_create
+                && c.mode == crate::catalog::configuration::Mode::Native
+                && matches!(d.kind.as_str(), "movie" | "show")
+                && d.plex_source.is_some()
+                && d.destinations.iter().any(|dest| dest.plex_folder.is_none()),
             owner_defined: true,
             can_configure: can_create,
             configured: true,
@@ -1076,6 +1032,15 @@ async fn libraries(
             scan_error: scan.filter(|s| !s.ok).and_then(|s| s.error.clone()),
             scan_refused: scan.and_then(|s| s.refusal()),
         });
+    }
+    if !caller.allows(Need::read(Area::Settings)) {
+        for library in &mut libraries {
+            library.locations.clear();
+            library.roots.clear();
+            library.scan_folders.clear();
+            library.scan_error = None;
+            library.scan_refused = None;
+        }
     }
     Ok(Json(LibraryPanels {
         can_create,
@@ -1184,111 +1149,7 @@ async fn people(
     }))
 }
 
-/// Every job this process lists from the job runtime's tables: the reads of each integration,
-/// the plays, the folder scans and the processing rules. Each with how often it runs, its last
-/// run, the result, how long it took, its runs since this start and when it runs next. And what
-/// Singularr keeps to answer faster.
-#[utoipa::path(get, path = "/api/v1/jobs", tag = "system",
-    responses((status = 200, body = JobsPanel), (status = 401, body = ProblemDoc)))]
-async fn jobs_list(State(state): State<AppState>) -> ApiResult<JobsPanel> {
-    let mut cache = Vec::new();
-    if let Some((entries, size)) =
-        crate::settings::store::table_facts(&state.pool, "metadata_cache").await?
-    {
-        cache.push(CacheView {
-            id: "metadata".to_string(),
-            label: "Metadata".to_string(),
-            entries,
-            size,
-            detail: format!(
-                "Records {} d, lists and searches {} d",
-                crate::metadata::records::RECORD_TTL,
-                crate::metadata::records::LIST_TTL
-            ),
-        });
-    }
-    if let Some((entries, size)) =
-        crate::settings::store::table_facts(&state.pool, "request_media").await?
-    {
-        cache.push(CacheView {
-            id: "lookups".to_string(),
-            label: "Title lookups".to_string(),
-            entries,
-            size,
-            detail: "Request titles from Seerr".to_string(),
-        });
-    }
-    cache.push(CacheView {
-        id: "images".to_string(),
-        label: "Artwork".to_string(),
-        entries: 0,
-        size: 0,
-        detail: "Not cached".to_string(),
-    });
-    let mut views = Vec::new();
-    let listed = crate::lifecycle::jobs::listed_keys(&state.config, &state.engines);
-    let keys: Vec<&str> = listed.iter().map(String::as_str).collect();
-    for s in runtime::states(&state.pool, state.settings.started(), &keys).await? {
-        if let Some(pass) = crate::lifecycle::jobs::listed(&s.key) {
-            // A media server's sessions read no pass of the server: their label names it all the
-            // same.
-            let sessions = (pass == crate::plays::service::SESSIONS)
-                .then(|| s.key.rsplit_once(':').map(|(server, _)| server))
-                .flatten();
-            let of = s
-                .integration
-                .as_deref()
-                .or(sessions)
-                .map(|id| integration_name(&state.config, id))
-                .unwrap_or_default();
-            views.push(schedule_view(&s, pass, &of));
-        }
-    }
-    views.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(Json(JobsPanel {
-        jobs: views,
-        cache,
-        sync_enabled: state.config.sync.enabled,
-        since: state.settings.started(),
-    }))
-}
-
-/// Run a job now: its schedule queues a run at once, then keeps its interval.
-#[utoipa::path(post, path = "/api/v1/jobs/{id}/run", tag = "system", params(("id" = String, Path, description = "The job's id: radarr:titles, folder:music")),
-    responses((status = 202, body = Started), (status = 404, body = ProblemDoc), (status = 409, description = "It is running now", body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
-async fn job_run(
-    State(state): State<AppState>,
-    ApiPath(id): ApiPath<String>,
-) -> Result<Response, AppError> {
-    let none = || AppError::not_found(format!("There is no job `{id}`."));
-    if crate::lifecycle::jobs::listed(&id).is_none() {
-        return Err(none());
-    }
-    let started = match runtime::run_now(&state.pool, &id).await? {
-        runtime::RunNow::Started => true,
-        runtime::RunNow::Running => false,
-        runtime::RunNow::Unknown => return Err(none()),
-    };
-    Ok(if started {
-        (
-            StatusCode::ACCEPTED,
-            Json(Started {
-                started: true,
-                jobs: vec![id],
-            }),
-        )
-            .into_response()
-    } else {
-        conflict("The job is already running.")
-    })
-}
-
-/// This build and this process: version, build, when it started, the mode; the platform
-/// services (database, search, cache, artwork) with what each runs on; what `singularrd doctor`
-/// checks, as data, from what the process knows (it asks no integration); paths and links.
-#[utoipa::path(get, path = "/api/v1/system", tag = "system",
-    responses((status = 200, body = SystemView), (status = 401, body = ProblemDoc)))]
-async fn system(State(state): State<AppState>) -> ApiResult<SystemView> {
+async fn system_report(state: &AppState, include_backup: bool) -> AppResult<SystemView> {
     let config = &state.config;
     let asked = std::time::Instant::now();
     let answered = core_store::ping(&state.pool).await;
@@ -1440,7 +1301,7 @@ async fn system(State(state): State<AppState>) -> ApiResult<SystemView> {
             format!("{web} has no index.html"),
         )
     });
-    let integrations = integration_panels(&state).await?;
+    let integrations = integration_panels(state).await?;
     // The processing services have a check each, below: one that is silent leaves files as
     // they were imported, and that is said by name.
     let asked_ones: Vec<&IntegrationPanel> = integrations
@@ -1517,7 +1378,13 @@ async fn system(State(state): State<AppState>) -> ApiResult<SystemView> {
         config,
         crate::settings::path_warning(&state.settings),
     ));
-    Ok(Json(SystemView {
+    let backup_history = if include_backup && answered.is_ok() {
+        crate::backup::history(&state.pool).await.ok()
+    } else {
+        None
+    };
+    Ok(SystemView {
+        backup_history,
         version: env!("CARGO_PKG_VERSION").to_string(),
         build: env!("SINGULARR_BUILD_ID").to_string(),
         started: state.settings.started(),
@@ -1534,24 +1401,95 @@ async fn system(State(state): State<AppState>) -> ApiResult<SystemView> {
             reference: "/api/docs".to_string(),
             openapi: "/api/v1/openapi.json".to_string(),
         },
-    }))
+    })
+}
+
+// Resolve only known service fields from the already loaded configuration. Never interpret
+// input as a variable name, follow a path or include an installation or session key.
+fn service_credential<'a>(config: &'a crate::core::config::Config, field: &str) -> Option<&'a str> {
+    match field {
+        "integrations.tmdbToken" => config.tmdb_token.as_deref(),
+        "integrations.tvdbKey" => config.tvdb_key.as_deref(),
+        "integrations.tmdb.token" if config.integration("tmdb").is_none() => {
+            config.tmdb_token.as_deref()
+        }
+        "integrations.tvdb.key" if config.integration("tvdb").is_none() => {
+            config.tvdb_key.as_deref()
+        }
+        _ => {
+            let (id, key) = field.strip_prefix("integrations.")?.split_once('.')?;
+            let service = config.integration(id)?;
+            if !matches!(key, "apiKey" | "token")
+                || key != panels::secret_key(service.kind)
+                || service.workspace_key.is_some()
+                || service.source == "saved"
+                || service.secret_var.starts_with("SINGULARR_")
+                || service.secret_var == "DATABASE_URL"
+            {
+                return None;
+            }
+            service.secret.as_deref()
+        }
+    }
+}
+
+/// Read one configured service API key or token on an explicit owner request.
+/// The request is a single settings field key. Normal settings and service reads stay redacted.
+#[utoipa::path(post, path = "/api/v1/settings/credential", tag = "settings",
+    request_body(content = String, content_type = "application/json"),
+    responses((status = 200, body = String, content_type = "application/json"),
+              (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc)))]
+async fn credential(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    headers: axum::http::HeaderMap,
+    Json(field): Json<String>,
+) -> AppResult<Response> {
+    credential_response(&state.config, &caller, &headers, &field)
+}
+
+fn credential_response(
+    config: &crate::core::config::Config,
+    caller: &Caller,
+    headers: &axum::http::HeaderMap,
+    field: &str,
+) -> AppResult<Response> {
+    caller.owner_only("Reading a service credential")?;
+    if !headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site == "same-origin")
+    {
+        return Err(AppError::Forbidden(
+            "Open the workspace to view a service key.".into(),
+        ));
+    }
+    let value = service_credential(config, field)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::not_found("Service credential unavailable."))?;
+    Ok((
+        [
+            ("cache-control", "private, no-store"),
+            ("x-content-type-options", "nosniff"),
+            ("cross-origin-resource-policy", "same-origin"),
+        ],
+        Json(value),
+    )
+        .into_response())
 }
 
 /// The configuration routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/settings", get(settings_view).patch(settings_patch))
-        .route("/integrations", get(integrations))
-        .route(
-            "/integrations/{id}",
-            get(integration_one).patch(integration_patch),
-        )
-        .route("/integrations/{id}/indexers", get(integration_indexers))
-        .route("/integrations/{id}/test", post(integration_test))
-        .route("/integrations/{id}/sync", post(integration_sync))
+        .route("/settings/credential", post(credential))
+        .merge(administration::router())
+        .merge(integrations::router())
         .route(
             "/libraries",
             get(libraries).post(super::defined_libraries::create_library),
+        )
+        .route(
+            "/libraries/readiness",
+            get(super::library_readiness::library_readiness),
         )
         .route(
             "/libraries/options",
@@ -1568,6 +1506,10 @@ pub fn router() -> Router<AppState> {
                 .delete(super::defined_libraries::archive_library),
         )
         .route(
+            "/libraries/{id}/routes",
+            get(super::library_routes::library_routes),
+        )
+        .route(
             "/libraries/{id}/configuration",
             get(super::library_configuration::read).patch(super::library_configuration::update),
         )
@@ -1576,28 +1518,111 @@ pub fn router() -> Router<AppState> {
             post(super::defined_libraries::apply_scan),
         )
         .route("/people", get(people))
-        .route("/jobs", get(jobs_list))
-        .route("/jobs/{id}/run", post(job_run))
-        .route("/system", get(system))
 }
 
 #[derive(OpenApi)]
-#[openapi(
-    paths(
-        settings_view, settings_patch, integrations, integration_one, integration_patch,
-        integration_test, integration_indexers, integration_sync, libraries, super::defined_libraries::create_library, super::defined_libraries::read_defined_library, super::defined_libraries::update_defined_library, super::defined_libraries::archive_library, super::defined_libraries::apply_scan, super::defined_libraries::library_editor_options, super::defined_libraries::library_folders, super::library_configuration::read, super::library_configuration::update, people, jobs_list, job_run, system
-    ),
-    tags((name = "settings", description = "Every setting with its value and its source, and saving them"))
-)]
+#[openapi(paths(
+    credential,
+    libraries,
+    super::defined_libraries::create_library,
+    super::defined_libraries::read_defined_library,
+    super::defined_libraries::update_defined_library,
+    super::defined_libraries::archive_library,
+    super::defined_libraries::apply_scan,
+    super::defined_libraries::library_editor_options,
+    super::defined_libraries::library_folders,
+    super::library_readiness::library_readiness,
+    super::library_configuration::read,
+    super::library_configuration::update,
+    super::library_routes::library_routes,
+    people
+))]
 struct ConfigDoc;
 
 /// The configuration routes' part of the OpenAPI document.
 pub fn openapi() -> utoipa::openapi::OpenApi {
     ConfigDoc::openapi()
+        .merge_from(administration::openapi())
+        .merge_from(integrations::openapi())
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_service_credential_requires_the_owner_and_a_same_origin_request() {
+        use super::{Caller, credential_response, service_credential};
+        use crate::core::config::Config;
+        use crate::core::model::{Area, Grant};
+        use axum::http::HeaderMap;
+        use std::collections::BTreeMap;
+
+        let env = BTreeMap::from([
+            ("DATABASE_URL", "postgres://user:example@localhost/test"),
+            ("SINGULARR_OWNER_EMAILS", "owner@example.org"),
+            ("SINGULARR_TMDB_TOKEN", "sample-movies"),
+            ("SINGULARR_TVDB_KEY", "sample-episodes"),
+            ("RADARR_URL", "http://radarr:7878"),
+            ("RADARR_API_KEY", "sample-manager"),
+            ("SINGULARR_METRICS_TOKEN", "private-example"),
+        ]);
+        let config = Config::from(&env).unwrap();
+        let owner = Caller::Owner {
+            email: "owner@example.org".into(),
+        };
+        let key = Caller::Key {
+            id: 1,
+            name: "test".into(),
+            grants: vec![Grant::whole(Area::All)],
+        };
+        let mut headers = HeaderMap::new();
+        let field = "integrations.tmdbToken";
+        assert!(credential_response(&config, &owner, &headers, field).is_err());
+        headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(credential_response(&config, &owner, &headers, field).is_err());
+        headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert!(credential_response(&config, &key, &headers, field).is_err());
+        for bad in [
+            "SINGULARR_TMDB_TOKEN",
+            "people.metricsToken",
+            "system.connectionKey",
+            "DATABASE_URL",
+            "integrations.radarr.token",
+            "integrations.absent.apiKey",
+            "integrations.radarr.apiKey.extra",
+        ] {
+            assert!(service_credential(&config, bad).is_none());
+        }
+        for (field, expected) in [
+            (field, "sample-movies"),
+            ("integrations.tmdb.token", "sample-movies"),
+            ("integrations.tvdbKey", "sample-episodes"),
+            ("integrations.tvdb.key", "sample-episodes"),
+            ("integrations.radarr.apiKey", "sample-manager"),
+        ] {
+            let response = credential_response(&config, &owner, &headers, field).unwrap();
+            assert_eq!(response.headers()["cache-control"], "private, no-store");
+            let body = axum::body::to_bytes(response.into_body(), 512)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<String>(&body).unwrap(), expected);
+        }
+
+        // The inventory gives a configured connection precedence over a provider alias.
+        let mut config = config;
+        let mut custom = config.integration("radarr").unwrap().clone();
+        custom.id = "tmdb".into();
+        custom.kind = crate::core::config::IntegrationType::Plex;
+        config.integrations.push(custom);
+        let read = |c: &Config| service_credential(c, "integrations.tmdb.token").map(str::to_owned);
+        assert_eq!(read(&config).as_deref(), Some("sample-manager"));
+        assert_eq!(service_credential(&config, field), Some("sample-movies"));
+        let custom = config.integrations.last_mut().unwrap();
+        custom.secret_var = "SINGULARR_METRICS_TOKEN".into();
+        assert!(read(&config).is_none());
+        config.integrations.last_mut().unwrap().id = "tvdb".into();
+        assert!(service_credential(&config, "integrations.tvdb.key").is_none());
+    }
+
     /// The Test of an integration asks the main kind of its type, as its manifest states it: a
     /// new type needs no other edit. A type that is listed and not read is not asked.
     #[test]
@@ -1626,6 +1651,7 @@ mod tests {
             ("/api/v1/integrations", "get"),
             ("/api/v1/integrations/{id}", "get"),
             ("/api/v1/integrations/{id}", "patch"),
+            ("/api/v1/integrations/{id}/indexers", "get"),
             ("/api/v1/integrations/{id}/test", "post"),
             ("/api/v1/integrations/{id}/sync", "post"),
             ("/api/v1/libraries", "get"),

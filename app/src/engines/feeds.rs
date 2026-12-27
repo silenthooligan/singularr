@@ -138,7 +138,7 @@ impl Saved {
             .transpose()
     }
 }
-fn address(config: &Config, input: &str) -> AppResult<reqwest::Url> {
+pub(crate) fn address(config: &Config, input: &str) -> AppResult<reqwest::Url> {
     let invalid = || {
         AppError::bad_request(
             "Enter the full HTTP or HTTPS API endpoint. Enter the API key in its own field.",
@@ -167,6 +167,19 @@ fn address(config: &Config, input: &str) -> AppResult<reqwest::Url> {
     }
     Ok(url)
 }
+/// Eligibility of a direct source for a live query of the requested media type.
+pub(crate) fn live_block(preferences: &IndexerPreferences, movie: bool) -> Option<&'static str> {
+    if !preferences.interactive {
+        Some("Live search disabled")
+    } else if movie && !preferences.movies {
+        Some("Movie search disabled")
+    } else if !movie && !preferences.episodes {
+        Some("Episode search disabled")
+    } else {
+        None
+    }
+}
+
 pub async fn list(pool: &PgPool) -> AppResult<Vec<Saved>> {
     Ok(sqlx::query_as("SELECT id::text,name,protocol,endpoint,enabled,revision,sealed_key,preferences FROM native_indexers ORDER BY lower(name),id")
         .fetch_all(pool)
@@ -382,7 +395,20 @@ impl Sources {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id.to_string(), (revision, source));
     }
+    /// An owner connection check always has a private, cold capabilities cache.
+    pub(crate) fn probe(pool: &PgPool, c: &Config, r: &Saved) -> AppResult<Arc<dyn IndexerSource>> {
+        Self::default().build(pool, c, r, true)
+    }
     pub fn get(&self, pool: &PgPool, c: &Config, r: &Saved) -> AppResult<Arc<dyn IndexerSource>> {
+        self.build(pool, c, r, false)
+    }
+    fn build(
+        &self,
+        pool: &PgPool,
+        c: &Config,
+        r: &Saved,
+        standalone: bool,
+    ) -> AppResult<Arc<dyn IndexerSource>> {
         let mut cache = self
             .0
             .lock()
@@ -400,7 +426,7 @@ impl Sources {
             .allow_integration(
                 &id,
                 &url.origin().ascii_serialization(),
-                singularr_connector_znab::calls(url.path()),
+                (singularr_connector_znab::REGISTRATION.calls)(url.path()),
             )
             .map_err(error)?;
         let timeout = r
@@ -412,11 +438,12 @@ impl Sources {
             .and_then(|o| o.with_direct_resolver(&id, timeout, super::connection::SavedEndpointDns))
             .map_err(error)?;
         let source: Arc<dyn IndexerSource> = Arc::new(
-            singularr_connector_znab::Feed::new(
+            (singularr_connector_znab::REGISTRATION.connect)(
                 id,
                 r.name.clone(),
                 r.protocol == "torznab",
                 Arc::new(crate::acquire::inbox::Budgeted {
+                    standalone,
                     pool: pool.clone(),
                     source: r.id.clone(),
                     endpoint: transport.feed_endpoint(url.to_string(), r.key(c)?),
@@ -456,15 +483,7 @@ impl Sources {
         let mut sources = Vec::new();
         let mut errors = Vec::new();
         for r in rows.into_iter().filter(|r| r.enabled) {
-            let reason = if !r.preferences.interactive {
-                Some("Live search disabled")
-            } else if movie && !r.preferences.movies {
-                Some("Movie search disabled")
-            } else if !movie && !r.preferences.episodes {
-                Some("Episode search disabled")
-            } else {
-                None
-            };
+            let reason = live_block(&r.preferences, movie);
             if let Some(reason) = reason {
                 errors.push((format!("feed-{}", r.id), r.name, reason));
                 continue;

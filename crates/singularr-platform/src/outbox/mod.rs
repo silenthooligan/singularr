@@ -743,6 +743,21 @@ impl Outbox {
         actor: &str,
         need: Need<'_>,
     ) -> Result<Option<Held>, sqlx::Error> {
+        Ok(Self::first_key_hold(pool, actor, &[need])
+            .await?
+            .map(|(_, held)| held))
+    }
+
+    /// Check one decision against one current key record. Fetch again for the
+    /// next decision, so a revoked key or a changed grant takes effect.
+    pub async fn first_key_hold<'a>(
+        pool: &PgPool,
+        actor: &str,
+        needs: &[Need<'a>],
+    ) -> Result<Option<(Need<'a>, Held)>, sqlx::Error> {
+        let Some(first) = needs.first().copied() else {
+            return Ok(None);
+        };
         let Some((id, _)) = crate::auth::key_of_actor(actor) else {
             return Ok(None);
         };
@@ -750,16 +765,19 @@ impl Outbox {
             Some(id) => store_keys::api_key(pool, id).await?,
             None => None,
         };
-        let why = match row {
-            None => Some("Key gone"),
-            Some(r) if r.revoked_at.is_some() => Some("Key revoked"),
+        let held = match row {
+            None => Some((first, "Key gone")),
+            Some(r) if r.revoked_at.is_some() => Some((first, "Key revoked")),
             Some(r) => match r.grants().filter(|_| r.reads()) {
-                None => Some("Key refused"),
-                Some(grants) if !covers(&grants, &need) => Some("Not in the key's grants"),
-                Some(_) => None,
+                None => Some((first, "Key refused")),
+                Some(grants) => needs
+                    .iter()
+                    .copied()
+                    .find(|need| !covers(&grants, need))
+                    .map(|need| (need, "Not in the key's grants")),
             },
         };
-        Ok(why.map(|w| Held::new(w, GRANT)))
+        Ok(held.map(|(need, w)| (need, Held::new(w, GRANT))))
     }
 
     /// The words of an act: what it is about, from its action's delivery. None for an action this
@@ -866,10 +884,10 @@ impl Outbox {
         };
         match cx
             .lease
-            .defer(&mut tx, wait, HELD, crate::hold::WAITING)
+            .defer_and_commit(tx, wait, HELD, crate::hold::WAITING)
             .await
         {
-            Ok(()) => tx.commit().await.map_err(db),
+            Ok(()) => Ok(()),
             // The job is not this run's any more: its next run looks again.
             Err(LeaseError::Lost) => Ok(()),
             Err(LeaseError::Db(e)) => Err(db(e)),

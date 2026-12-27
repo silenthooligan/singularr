@@ -8,10 +8,25 @@
   const { html, raw, icon, fmt, $, $$ } = MQ;
   /* The kinds are the server's own (the journal route's vocabulary); a kind this list does not know still reads,
      as its name in plain words. The last line holds kinds only the sample set uses. */
+  const SIGN_IN = {
+    'signin.setup': ['Setup code made', 'warn'],
+    'signin.reset-code': ['Reset code made', 'warn'],
+    'signin.created': ['Owner account created', 'ok'],
+    'signin.started': ['Signed in', 'ok'],
+    'signin.ended': ['Signed out', 'mute'],
+    'signin.session': ['Session ended', 'info'],
+    'signin.reset': ['Password reset', 'warn'],
+    'signin.password': ['Password changed', 'info'],
+    'signin.factor-on': ['Two-factor authentication enabled', 'ok'],
+    'signin.factor-off': ['Two-factor authentication disabled', 'warn'],
+    'signin.codes': ['Recovery codes made', 'info'],
+  };
   const KINDS = {
+    ...SIGN_IN,
     'request.created': ['Request made', 'warn'], 'request.asked': ['Requested here', 'warn'], 'request.pending': ['Request pending', 'warn'], 'request.approved': ['Request approved', 'info'], 'request.processing': ['Request processing', 'info'],
     'request.available': ['Request available', 'ok'], 'request.declined': ['Request declined', 'mute'], 'request.failed': ['Request failed', 'bad'], 'request.removed': ['Request removed', 'mute'], 'request.withdrawn': ['Request withdrawn', 'mute'], 'request.updated': ['Request updated', 'mute'],
     'account.removed': ['Account removed', 'mute'],
+    'processing.protected': ['Protection set', 'info'], 'processing.unprotected': ['Protection cleared', 'mute'],
     'download.added': ['Download added', 'info'], 'download.completed': ['Download completed', 'ok'], 'download.attention': ['Needs attention', 'bad'], 'download.orphaned': ['Download orphaned', 'warn'], 'download.removed': ['Download removed', 'mute'],
     'download.forced': ['Import anyway', 'warn'], 'download.dropped': ['Removed from queue', 'mute'], 'release.searched': ['Search accepted', 'info'], 'release.grabbed': ['Release grabbed', 'info'],
     'title.added': ['Title added', 'info'], 'title.arrived': ['Title arrived', 'info'], 'title.removed': ['Title removed', 'mute'], 'monitoring.changed': ['Monitoring changed', 'info'],
@@ -29,7 +44,7 @@
   const kindDot = k => { const [label, tone] = kindOf(k); return MQ.stateDot(TONE_KEY[tone], label); };
   /* Live, a helper list comes from its own route only (never the sample set's). */
   const lean = (name, route, mark) => (MQ.live ? MQ.api(route).then(j => (j && mark(j) ? j : null)) : MQ.maybe(name));
-  const SUBJECT = { title: ['Title', 'movie'], request: ['Request', 'requests'], account: ['Account', 'user'], integration: ['Integration', 'plug'], download: ['Download', 'download'], key: ['API key', 'api'], policy: ['Policy', 'rules'], album: ['Album', 'album'], tape: ['Recording', 'homevideo'], setting: ['Setting', 'sliders'], guide: ['Guide', 'layers'] };
+  const SUBJECT = { signin: ['Sign-in', 'lock'], title: ['Title', 'movie'], request: ['Request', 'requests'], account: ['Account', 'user'], integration: ['Integration', 'plug'], download: ['Download', 'download'], key: ['API key', 'api'], policy: ['Policy', 'rules'], album: ['Album', 'album'], tape: ['Recording', 'homevideo'], setting: ['Setting', 'sliders'], guide: ['Guide', 'layers'] };
 
   MQ.page({
     id: 'journal', title: 'Journal',
@@ -73,6 +88,7 @@
           else if (o.kind === 'rule') y = { kind: 'rule', label: o.name || fmt.cap(String(o.id || '').replace(/-/g, ' ')), icon: 'rules', href: to.rules(ruleTab(o.id)), group: 'Rules' };
           else if (o.kind === 'key') y = { kind: 'key', label: o.name || o.id, icon: 'api', href: to.api, group: 'API keys' };
           else if (o.kind === 'integration') y = { kind: 'integration', label: o.name || o.id, icon: 'plug', href: to.integrations, group: 'Integrations' };
+          else if (o.id === 'console') y = { kind: 'system', label: 'Console', icon: 'settings', group: 'Singularr' };
           else if (o.id === 'guides') y = { kind: 'system', label: o.name || 'Guide catalog', icon: 'layers', href: to.rules('guides'), group: 'Singularr' };
           else y = { kind: 'system', label: o.name || 'Sync', icon: 'refresh', href: to.integrations, group: 'Singularr' };
           actorCache.set(a, y); return y;
@@ -122,19 +138,24 @@
       /* The route's own parameters for a view: its words, kinds and actors. Empty when the view narrows nothing. */
       const narrowing = s => {
         const p = new URLSearchParams();
-        if (s.q) p.set('q', s.q);
+        // Sign-in searches include display labels and summaries that the stored event
+        // does not contain. Keep this text local over the paged sign-in results.
+        if (s.q && s.view !== 'signin') p.set('q', s.q);
         if (s.f?.kind?.length) p.set('kind', s.f.kind.join(','));
+        else if (s.view === 'signin') p.set('kind', Object.keys(SIGN_IN).join(','));
         if (s.f?.actor?.length) p.set('actor', s.f.actor.join(','));
         return p.toString().replace(/%3A/g, ':').replace(/%2C/g, ',');
       };
       const actorLabels = Object.fromEntries(events.map(e => [actorKey(e.actor), actorOf(e.actor).label]));
       const table = MQ.table($('#journal', root), {
         id: '', rows: events, pageSize: 50, virtual: true, noun: 'event', searchPlaceholder: 'Filter events', sort: { key: 'at', dir: 'desc' },
-        api: s => { const n = narrowing(s); return { req: `GET /api/v1/journal?limit=500${n ? '&' + n : ''}`, note: '500 per page, older pages with before=. Subject and tabs filter locally.' }; },
+        api: s => { const n = narrowing(s); return { req: `GET /api/v1/journal?limit=500${n ? '&' + n : ''}`, note: s.view === 'signin' ? 'Sign-in history is owner-only. The server filters event types. Search text filters the loaded rows.' : '500 per page, older pages with before=. Subject and view filters apply locally.' }; },
         search: e => `${e.subject?.label || ''} ${e.summary || ''} ${actorOf(e.actor).label} ${kindOf(e.kind)[0]} ${e.kind} ${e.id}`,
         views: [
           { id: 'all', label: 'All' },
           { id: 'problems', label: 'Needs attention', tone: 'bad', filter: e => kindOf(e.kind)[1] === 'bad' },
+          ...(matchMedia('(min-width: 721px)').matches
+            ? [{ id: 'signin', label: 'Sign-in', filter: e => Object.hasOwn(SIGN_IN, e.kind) }] : []),
           { id: 'people', label: 'People', filter: e => actorOf(e.actor).kind === 'person' },
           { id: 'automatic', label: 'Automatic', filter: e => actorOf(e.actor).kind !== 'person' },
         ],
@@ -148,7 +169,7 @@
           { key: 'kind', label: 'Event', width: '170px', m: 'side', value: e => kindOf(e.kind)[0], render: e => kindDot(e.kind) },
           { key: 'subject', label: 'Subject', width: '25%', m: 'hide', value: e => e.subject?.label || '', render: e => subjectCell(e.subject) },
           { key: 'actor', label: 'Actor', width: '170px', m: 'hide', value: e => actorOf(e.actor).label, render: e => actorCell(e.actor) },
-          { key: 'summary', label: 'Summary', m: 'main', sort: false, render: e => html`<span class="jr-phone">${e.subject?.label || ''}</span><span class="jr-summary" data-tip="${String(e.summary || '').length > 70 ? e.summary : ''}">${e.summary || ''}</span>${e.cause || effects.has(e.id) ? html`<span class="jr-chain" data-tip="Part of a chain">${icon('link', 'mq-icon--sm')}</span>` : ''}` },
+          { key: 'summary', label: 'Summary', m: 'main', sort: false, render: e => html`<span class="jr-phone">${e.subject?.label || ''}</span><span class="jr-summary${Object.hasOwn(SIGN_IN, e.kind) ? ' jr-signin' : ''}" data-tip="${String(e.summary || '').length > 70 ? e.summary : ''}">${e.summary || ''}</span>${e.cause || effects.has(e.id) ? html`<span class="jr-chain" data-tip="Part of a chain">${icon('link', 'mq-icon--sm')}</span>` : ''}` },
         ],
         rowAttrs: e => ` data-ev="${e.id}"`,
         onRow: e => MQ.hash.set({ ev: e.id }),
@@ -158,16 +179,27 @@
       /* the event drawer */
       let switching = false;
       const evRow = e => html`<button type="button" class="mq-list-row jr-evrow" data-open-ev="${e.id}">${kindDot(e.kind)}<div><b>${e.summary || kindOf(e.kind)[0]}</b><small>${MQ.join([e.subject?.label, actorOf(e.actor).label], ' · ')}</small></div><span class="mq-list-end"><time>${fmt.datetime(e.at)}</time>${icon('right', 'mq-icon--sm')}</span></button>`;
+      function queueChange(e) {
+        const body = e.body;
+        if (e.kind !== 'setting.changed' || body?.key !== 'integrations.processing.queueRoots'
+          || !matchMedia('(min-width: 721px)').matches) return null;
+        const rows = items => Array.isArray(items) && items.length
+          ? html`<dl class="jr-roots">${items.map(row => html`<dt>${row?.id || 'Unknown root'}</dt><dd>${row?.path || 'Unknown folder'}<small>Cache ${row?.cache || 'unknown'}</small></dd>`)}</dl>`
+          : html`<p class="muted">None</p>`;
+        return html`<h4>Before</h4>${rows(body.from)}<h4>${body.reset ? 'After reset' : 'After'}</h4>${rows(body.to)}`;
+      }
       function openEvent(e) {
+        const roots = queueChange(e);
+        const preview = MQ.moviePreview(e);
         const [label, tone] = kindOf(e.kind);
         const cause = e.cause ? byId.get(e.cause) : null;
         const led = (effects.get(e.id) || []).slice().sort((a, b) => new Date(a.at) - new Date(b.at));
         const chain = []; let c = cause; while (c && chain.length < 8) { chain.push(c); c = c.cause ? byId.get(c.cause) : null; }
         switching = true;
         const d = MQ.drawer({
-          title: e.summary || label, label, sub: MQ.join([fmt.datetime(e.at), actorOf(e.actor).label], ' · '), wide: true,
-          head: html`<div class="mq-row" style="margin-top:6px">${MQ.badge(TONE_KEY[tone], label)}${subjectCell(e.subject)}</div>`,
-          body: html`<h4>Caused by</h4>${chain.length ? html`<div class="mq-panel jr-list"><div class="mq-list">${chain.map(evRow)}</div></div>` : html`<p class="muted">None</p>`}
+          title: roots ? 'Queue roots' : e.summary || label, label, sub: MQ.join([fmt.datetime(e.at), actorOf(e.actor).label], ' · '), wide: true,
+          head: html`<div class="mq-row" style="margin-top:6px">${MQ.badge(TONE_KEY[tone], label)}${roots ? '' : subjectCell(e.subject)}</div>`,
+          body: html`${roots || ''}${preview ? html`<h4>Movie import preview</h4><p class="muted">No changes sent to Radarr</p>${preview}` : ''}<h4>Caused by</h4>${chain.length ? html`<div class="mq-panel jr-list"><div class="mq-list">${chain.map(evRow)}</div></div>` : html`<p class="muted">None</p>`}
             <h4>Led to</h4>${led.length ? html`<div class="mq-panel jr-list"><div class="mq-list">${led.map(evRow)}</div></div>` : html`<p class="muted">None</p>`}
             <h4>Event</h4><pre class="mq-code jr-json">${JSON.stringify(e, null, 2)}</pre>`,
           foot: html`${subjectHref(e.subject) ? html`<a class="mq-btn mq-btn--primary" href="${subjectHref(e.subject)}">Open ${String(SUBJECT[e.subject?.type]?.[0] || 'it').toLowerCase()}${icon('right', 'mq-icon--sm')}</a>` : ''}<button class="mq-btn" data-about>${icon('filter', 'mq-icon--sm')}Show related events</button><span class="mq-spacer"></span><button class="mq-btn mq-btn--ghost" data-copyjson>${icon('copy', 'mq-icon--sm')}Copy JSON</button>`,
@@ -178,14 +210,18 @@
         d.el.addEventListener('click', ev => {
           const o = ev.target.closest('[data-open-ev]'); if (o) { MQ.hash.set({ ev: o.dataset.openEv }); return; }
           if (ev.target.closest('[data-copyjson]')) { MQ.copy(JSON.stringify(e, null, 2), 'Event JSON'); return; }
-          if (ev.target.closest('[data-about]')) { d.close(); MQ.hash.set({ q: e.subject?.label || null, ev: null, page: null }); }
+          if (ev.target.closest('[data-about]')) {
+            const signin = e.subject?.type === 'signin' && matchMedia('(min-width: 721px)').matches;
+            d.close();
+            MQ.hash.set({ ...(signin ? { view: 'signin' } : {}), q: e.subject?.label || null, ev: null, page: null });
+          }
         });
         $$('tr[data-ev]', root).forEach(tr => (tr.dataset.ev === e.id ? (tr.dataset.open = '1') : tr.removeAttribute('data-open')));
       }
       /* ---- the rest of the journal, from the server ---- */
       const more = $('#jr-more', root);
-      const answered = new Map();   // a narrowed view the server answered -> whether it holds more than one answer
-      let busy = ''; let failed = false; let timer;
+      const answered = new Map();   // query -> next matching page, independent of the unfiltered cursor
+      let busy = ''; let failed = null; let timer;
       const take = list => {
         let added = 0;
         for (const e of list || []) if (e && e.id && !byId.has(e.id)) { byId.set(e.id, e); events.push(e); added += 1; }
@@ -201,11 +237,14 @@
         const n = narrowing(table.state());
         const back = events.length ? fmt.datetime(events[Math.min(run, events.length) - 1]?.at || events[events.length - 1].at) : '';
         let text; let button = '';
-        if (failed) { text = "Couldn't load events"; button = html`<button class="mq-btn mq-btn--sm" data-again>Retry</button>`; }
+        if (failed === n) { text = "Couldn't load events"; button = html`<button class="mq-btn mq-btn--sm" data-again>Retry</button>`; }
         else if (busy === 'find') text = 'Searching all events';
         else if (busy === 'older') text = 'Loading older events';
         else if (!next) text = `All ${MQ.plural(events.length, 'event')} loaded`;
-        else if (n && answered.has(n)) text = answered.get(n) ? 'Newest 500 matches loaded' : 'All matches loaded';
+        else if (n && answered.has(n)) {
+          text = answered.get(n) ? 'More matching events available' : 'All matches loaded';
+          if (answered.get(n)) button = html`<button class="mq-btn mq-btn--sm" data-older>${icon('clock', 'mq-icon--sm')}Load older</button>`;
+        }
         else {
           text = `Loaded through ${back}${events.length > run ? `, plus ${MQ.plural(events.length - run, 'older event')}` : ''}`;
           button = html`<button class="mq-btn mq-btn--sm" data-older>${icon('clock', 'mq-icon--sm')}Load older</button>`;
@@ -215,10 +254,10 @@
       };
       async function older() {
         if (!next || busy) return;
-        busy = 'older'; failed = false; foot();
+        busy = 'older'; failed = null; foot();
         const j = await MQ.api(`/journal?limit=500&before=${encodeURIComponent(next)}`);
         busy = '';
-        if (!j || !Array.isArray(j.events)) { failed = true; foot(); return; }
+        if (!j || !Array.isArray(j.events)) { failed = ''; follow(); return; }
         next = j.next || null; take(j.events);
         /* The unbroken run now reaches the oldest event of this page, whatever earlier views had already brought in. */
         const edge = j.events[j.events.length - 1]?.at;
@@ -226,26 +265,33 @@
         const m = $('.mq-head-meta', root); if (m) m.textContent = headMeta();
         follow();
       }
-      async function find(n) {
-        if (!next || busy || answered.has(n)) return;
-        busy = 'find'; failed = false; foot();
-        const j = await MQ.api(`/journal?limit=500&${n}`);
+      async function find(n, more = false) {
+        const cursor = answered.get(n);
+        if (!next || busy || (more ? !cursor : answered.has(n))) return;
+        busy = 'find'; failed = null; foot();
+        const page = cursor ? `&before=${encodeURIComponent(cursor)}` : '';
+        const j = await MQ.api(`/journal?limit=500&${n}${page}`);
         busy = '';
-        if (!j || !Array.isArray(j.events)) { failed = true; foot(); return; }
-        answered.set(n, !!j.next); take(j.events);
+        if (!j || !Array.isArray(j.events)) {
+          failed = n;
+          follow();
+          return;
+        }
+        answered.set(n, j.next || null); take(j.events);
         follow();
       }
-      /* A view that narrows is asked of the server once, a moment after the last keystroke. */
+      /* Start each search after the last keystroke. Later pages and retries use the button. */
       const follow = () => {
         if (!served) return;
         clearTimeout(timer);
         const n = narrowing(table.state());
-        if (n && next && !answered.has(n)) timer = setTimeout(() => find(n), 450);
+        if (n && next && failed !== n && !answered.has(n)) timer = setTimeout(() => find(n), 450);
         foot();
       };
       more.addEventListener('click', e => {
-        if (e.target.closest('[data-older]')) older();
-        else if (e.target.closest('[data-again]')) { failed = false; const n = narrowing(table.state()); if (n && !answered.has(n)) find(n); else older(); }
+        if (!e.target.closest('[data-older],[data-again]')) return;
+        const n = narrowing(table.state());
+        if (n) find(n, answered.has(n)); else older();
       });
 
       const sync = async () => {

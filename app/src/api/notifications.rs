@@ -2,10 +2,10 @@
 //! groups, the channels and what was sent to them; adding, changing, removing and testing a
 //! channel. `routes::router` merges them with one line.
 //!
-//! Every route needs a caller (the layer in `routes::router`); whatever changes or sends is the
-//! owner's, or a key's whose `settings` grant covers Singularr's `notifications` (`api::gates`). A
-//! secret (a webhook address, a token, a password) is write-only: an answer says whether it is
-//! set, never what it is.
+//! Every route requires a caller. The owner or a key with the appropriate settings
+//! grant can change channels and send tests. Only the owner can replay a delivery.
+//! Answers indicate whether a webhook address, token or password is set and keep
+//! those values private.
 //!
 //! The dispatcher in `notify` is handed a [`Describer`] from here: it turns journal events into
 //! notices with the journal route's words and the title cards.
@@ -27,7 +27,8 @@ use crate::notify::model::{
     self, Card, ChannelType, EVENTS, Fact, GROUPS, KINDS, Notice, label_of,
 };
 use crate::notify::service::{
-    ChangeError, ChannelInput, ChannelPatch, Describe, TestInput, TestOutcome, checked_of,
+    ChangeError, ChannelInput, ChannelPatch, Describe, ReplayDelivery, TestInput, TestOutcome,
+    checked_of,
 };
 use crate::notify::store::{ChannelRow, DeliveryRow};
 use crate::settings::Settings;
@@ -136,6 +137,9 @@ pub struct DeliveryView {
     /// The destination's own words, or why nothing reached it.
     pub detail: Option<String>,
     pub test: bool,
+    /// Owner confirmation for one replay of this signed delivery. Absent when unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplayDelivery>,
 }
 
 /// A channel as an answer shows it: its settings without its secrets, and which secrets are
@@ -213,6 +217,13 @@ pub struct ChannelRefused {
 #[derive(utoipa::ToSchema)]
 #[allow(dead_code)]
 pub struct WebhookDocument {
+    /// Webhook body format. Version 1 allows additional fields.
+    #[schema(rename = "schemaVersion")]
+    pub schema_version: u32,
+    /// Journal event ID shared by deliveries of this event on the same installation.
+    /// Null for a test or a stored notice with no event sequence.
+    #[schema(rename = "eventId")]
+    pub event_id: Option<String>,
     /// The event: `file.upgraded`, or `test`.
     pub event: String,
     pub label: String,
@@ -230,7 +241,7 @@ pub struct WebhookDocument {
     pub facts: Vec<Fact>,
     /// The title's page, when the workspace address is set.
     pub link: Option<String>,
-    /// The event as `GET /api/v1/journal` gives it; null for a test.
+    /// The journal event, or null for a test. Demand reports use a system actor to keep the reporter private.
     pub journal: Option<JournalEvent>,
 }
 
@@ -314,13 +325,13 @@ fn reads_words(caller: &Caller) -> bool {
 }
 
 /// A delivery as an answer shows it. `words`: its status and the destination's words are shown.
-fn delivery_view(d: &DeliveryRow, names: &HashMap<i64, String>, words: bool) -> DeliveryView {
+fn delivery_view(d: &DeliveryRow, channel: Option<&ChannelRow>, words: bool) -> DeliveryView {
     let shown = words;
     let notice: Option<Notice> = serde_json::from_value(d.notice.clone()).ok();
     DeliveryView {
         id: d.id,
         channel: d.channel_id,
-        channel_name: names.get(&d.channel_id).cloned(),
+        channel_name: channel.map(|c| c.name.clone()),
         event: d.event.clone(),
         label: label_of(&d.event).to_string(),
         headline: notice
@@ -336,15 +347,15 @@ fn delivery_view(d: &DeliveryRow, names: &HashMap<i64, String>, words: bool) -> 
         status: d.status.filter(|_| shown),
         detail: d.detail.clone().filter(|_| shown),
         test: d.test,
+        replay: if words {
+            channel.and_then(|c| ReplayDelivery::offered(c, d))
+        } else {
+            None
+        },
     }
 }
 
-fn channel_view(
-    row: &ChannelRow,
-    last: Option<&DeliveryRow>,
-    names: &HashMap<i64, String>,
-    words: bool,
-) -> ChannelView {
+fn channel_view(row: &ChannelRow, last: Option<&DeliveryRow>, words: bool) -> ChannelView {
     let kind = ChannelType::parse(&row.kind);
     let checked = checked_of(row);
     let state = match last {
@@ -367,7 +378,7 @@ fn channel_view(
             .map(|k| model::destination(k, &checked))
             .unwrap_or_default(),
         state: state.to_string(),
-        last_delivery: last.map(|d| delivery_view(d, names, words)),
+        last_delivery: last.map(|d| delivery_view(d, Some(row), words)),
         created_at: row.created_at,
         created_by: row.created_by.clone(),
         updated_at: row.updated_at,
@@ -376,26 +387,20 @@ fn channel_view(
     }
 }
 
-async fn channel_names(state: &AppState) -> AppResult<HashMap<i64, String>> {
+async fn channels_by_id(state: &AppState) -> AppResult<HashMap<i64, ChannelRow>> {
     Ok(state
         .notify
         .channels()
         .await?
         .into_iter()
-        .map(|c| (c.id, c.name))
+        .map(|c| (c.id, c))
         .collect())
 }
 
 /// One channel's record, with its last delivery.
 async fn one(state: &AppState, row: &ChannelRow, caller: &Caller) -> AppResult<ChannelView> {
     let last = state.notify.last_ended().await?;
-    let names = HashMap::from([(row.id, row.name.clone())]);
-    Ok(channel_view(
-        row,
-        last.get(&row.id),
-        &names,
-        reads_words(caller),
-    ))
+    Ok(channel_view(row, last.get(&row.id), reads_words(caller)))
 }
 
 // Routes -----------------------------------------------------------------------------------------
@@ -437,7 +442,7 @@ async fn overview(
     let words = reads_words(&caller);
     let rows = state.notify.channels().await?;
     let last = state.notify.last_ended().await?;
-    let names: HashMap<i64, String> = rows.iter().map(|c| (c.id, c.name.clone())).collect();
+    let channels: HashMap<_, _> = rows.iter().map(|c| (c.id, c)).collect();
     let newest = state.notify.deliveries(None, None, NEWEST).await?;
     let (types, groups, events, kinds) = catalog();
     Ok(Json(NotificationsView {
@@ -447,11 +452,11 @@ async fn overview(
         kinds,
         channels: rows
             .iter()
-            .map(|r| channel_view(r, last.get(&r.id), &names, words))
+            .map(|r| channel_view(r, last.get(&r.id), words))
             .collect(),
         deliveries: newest
             .iter()
-            .map(|d| delivery_view(d, &names, words))
+            .map(|d| delivery_view(d, channels.get(&d.channel_id).copied(), words))
             .collect(),
     }))
 }
@@ -503,10 +508,7 @@ async fn remove(
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Response, AppError> {
     match state.notify.remove(id, &caller.actor()).await {
-        Ok(row) => {
-            let names = HashMap::from([(row.id, row.name.clone())]);
-            Ok(Json(channel_view(&row, None, &names, reads_words(&caller))).into_response())
-        }
+        Ok(row) => Ok(Json(channel_view(&row, None, reads_words(&caller))).into_response()),
         Err(e) => refused(e),
     }
 }
@@ -550,6 +552,36 @@ async fn test_unsaved(
     }
 }
 
+/// Queue one additional attempt for a completed signed webhook. Use the replay
+/// confirmation from the delivery log. A stale or repeated confirmation cannot send twice.
+#[utoipa::path(post, path = "/api/v1/notifications/deliveries/{id}/replay", tag = "notifications",
+    params(("id" = i64, Path, description = "The original delivery ID")), request_body = ReplayDelivery,
+    responses((status = 202, description = "Queued for the original subscription"),
+        (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc),
+        (status = 403, body = ProblemDoc), (status = 409, body = ProblemDoc)))]
+async fn replay(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(input): ApiJson<ReplayDelivery>,
+) -> Result<Response, AppError> {
+    super::gates::replay_owner(&caller)?;
+    match state.notify.replay(id, &input, &caller.actor()).await {
+        Ok(true) => Ok(StatusCode::ACCEPTED.into_response()),
+        Ok(false) => {
+            let mut problem = Problem::new(
+                StatusCode::CONFLICT,
+                "singularr.replay_unavailable",
+                "Replay unavailable",
+            );
+            problem.detail =
+                Some("The delivery or its subscription changed. Refresh the delivery log.".into());
+            Ok(problem.into_response())
+        }
+        Err(e) => refused(e),
+    }
+}
+
 /// What was sent, newest first: of one channel or of all, a page at a time.
 #[utoipa::path(get, path = "/api/v1/notifications/deliveries", tag = "notifications", params(DeliveryQuery),
     responses((status = 200, body = DeliveriesPage), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
@@ -566,7 +598,7 @@ async fn deliveries(
         .await?;
     let more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
-    let names = channel_names(&state).await?;
+    let channels = channels_by_id(&state).await?;
     Ok(Json(DeliveriesPage {
         next: if more {
             rows.last().map(|d| d.id)
@@ -575,7 +607,7 @@ async fn deliveries(
         },
         deliveries: rows
             .iter()
-            .map(|d| delivery_view(d, &names, words))
+            .map(|d| delivery_view(d, channels.get(&d.channel_id), words))
             .collect(),
     }))
 }
@@ -589,11 +621,12 @@ pub fn router() -> Router<AppState> {
         .route("/notifications/channels/{id}/test", post(test_saved))
         .route("/notifications/test", post(test_unsaved))
         .route("/notifications/deliveries", get(deliveries))
+        .route("/notifications/deliveries/{id}/replay", post(replay))
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(overview, create, change, remove, test_saved, test_unsaved, deliveries),
+    paths(overview, create, change, remove, test_saved, test_unsaved, deliveries, replay),
     components(schemas(WebhookDocument)),
     tags((name = "notifications", description = "Channels (Slack, Discord, email, webhooks, ntfy, Telegram, Pushover, Gotify), the events they subscribe to, and what was sent to them"))
 )]
@@ -610,6 +643,10 @@ use super::artwork::provider_url as image;
 
 /// The catalog id of the title an event is about.
 fn title_of(e: &Event) -> Option<i64> {
+    // Demand belongs to the reported public title, even after a catalog correction.
+    if e.kind == "demand_reported" {
+        return None;
+    }
     e.body.get("title_id").and_then(Value::as_i64).or_else(|| {
         (e.subject_type == "title")
             .then(|| e.subject_id.parse().ok())
@@ -680,7 +717,15 @@ impl Describe for Describer {
         Ok(events
             .iter()
             .map(|(e, id)| {
-                let j = journal::journal_event(e, &names);
+                let mut j = journal::journal_event(e, &names);
+                if e.kind == "demand_reported" {
+                    // A delegated destination cannot read other keys or the owner's identity.
+                    j.actor = journal::JournalActor {
+                        kind: "system".into(),
+                        id: "system:demand".into(),
+                        name: "Demand reporting".into(),
+                    };
+                }
                 let text = |key: &str| e.body.get(key).and_then(Value::as_str).map(str::to_string);
                 // A title the catalog does not hold is named as its event names it.
                 let card = title_of(e)

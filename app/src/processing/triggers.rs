@@ -14,6 +14,7 @@
 //! ([`key_held`]). A title Protected from processing is skipped, on or in shadow
 //! (`super::protections`).
 
+use super::controller::Documents;
 use super::controller_acts::ENQUEUE;
 use super::flows::{self, Folder, Origin};
 use super::rules::{RuleFile, RuleRow};
@@ -79,15 +80,21 @@ pub async fn ready(
         return Ok(Err(NOT_RECORDED.to_string()));
     };
     let expected = description(key, &found.flow.steps_hash());
-    Ok(match store::last_apply(pool, key).await? {
-        Some(apply) if apply.flow["description"].as_str() == Some(expected.as_str()) => Ok(Ready {
-            key: key.to_string(),
-            name: found.flow.name.clone(),
-            version,
-            worker: apply.integration,
-        }),
-        _ => Err(NEEDS_APPLY.to_string()),
-    })
+    let Some(apply) = store::last_apply(pool, key).await? else {
+        return Ok(Err(NEEDS_APPLY.to_string()));
+    };
+    let launcher = controller.and_then(|c| c.launcher.as_deref());
+    if apply.flow["description"].as_str() != Some(expected.as_str())
+        || !Documents::of_apply(&apply).launcher_matches(launcher)
+    {
+        return Ok(Err(NEEDS_APPLY.to_string()));
+    }
+    Ok(Ok(Ready {
+        key: key.to_string(),
+        name: found.flow.name.clone(),
+        version,
+        worker: apply.integration,
+    }))
 }
 
 /// A rule's run of one file, made before the pass's transaction: the plan as Process makes it.
@@ -113,9 +120,9 @@ pub struct Prepared {
 
 impl Prepared {
     /// Whether the source's sampled print could not be taken when the file was read: its size is
-    /// not the catalog's, or it changed under the read. Only a flow that checks runs without one.
+    /// not the catalog's, or it changed under the read. Even check-only runs stage the file.
     pub fn unsampled(&self) -> bool {
-        self.planned_print.is_none() && self.plan.output.to != singularr_core::flow::To::CheckOnly
+        self.planned_print.is_none()
     }
 
     /// The run's start, in the class `rule`, in the name of `actor`.
@@ -127,6 +134,7 @@ impl Prepared {
             flow_version: self.flow_version,
             steps_hash: &self.steps_hash,
             class: RULE,
+            trial: None,
             plan: &self.plan,
             chosen,
             source_path: &self.source_path,
@@ -157,7 +165,7 @@ pub fn acting(rule: &RuleRow, asked: Option<&str>) -> String {
 }
 
 /// Why a run in a key's name may not be queued: the key is gone or revoked, or its grants leave
-/// out an act the run makes, as Process asks them of its caller (the worker's `enqueue`, then the
+/// out Runs or an act the run makes (the worker's `enqueue`, then the
 /// hand-back's acts, [`runs::handback_acts`]). `None` for the owner and a rule, whose acts no
 /// grant holds.
 pub async fn key_held(
@@ -172,13 +180,21 @@ pub async fn key_held(
         Ok(acts) => acts,
         Err(why) => return Ok(Some(why.to_string())),
     };
-    for (integration, action) in std::iter::once((p.worker.as_str(), ENQUEUE)).chain(handback) {
-        let need = Need::act(Area::Processing, integration, action);
-        if let Some(held) = Outbox::key_hold(pool, actor, need).await? {
-            return Ok(Some(format!("{} ({integration}: {action})", held.error)));
-        }
-    }
-    Ok(None)
+    let mut needs = vec![
+        Need::change(Area::Processing, "runs"),
+        Need::act(Area::Processing, &p.worker, ENQUEUE),
+    ];
+    needs.extend(
+        handback
+            .into_iter()
+            .map(|(integration, action)| Need::act(Area::Processing, integration, action)),
+    );
+    Ok(Outbox::first_key_hold(pool, actor, &needs)
+        .await?
+        .map(|(need, held)| match need.does {
+            Some((integration, action)) => format!("{} ({integration}: {action})", held.error),
+            None => held.error.to_string(),
+        }))
 }
 
 /// What makes the runs of a rule that names one of Singularr's flows: the API's, which plans a

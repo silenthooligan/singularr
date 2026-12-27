@@ -186,14 +186,20 @@ fn the_types_and_groups_are_data() {
         assert!(groups.contains(&k.group), "{}", k.kind);
         // Every type has a secret.
         assert!(k.fields.iter().any(|f| f.kind == "secret"), "{}", k.kind);
-        // Only the processing services, the managers, the download clients that add a
-        // release and Plex (asked to scan a library folder) have something Singularr can
-        // change in them.
+        // Only the listed integrations have actions. The request site
+        // still requires the owner's explicit request grant.
         assert_eq!(
             !k.writes.is_empty(),
             matches!(
                 k.kind.as_str(),
-                "hush" | "tdarr" | "radarr" | "sonarr" | "qbittorrent" | "sabnzbd" | "plex"
+                "hush"
+                    | "tdarr"
+                    | "radarr"
+                    | "sonarr"
+                    | "qbittorrent"
+                    | "sabnzbd"
+                    | "plex"
+                    | "seerr"
             ),
             "{}",
             k.kind
@@ -209,6 +215,11 @@ fn the_types_and_groups_are_data() {
         assert_eq!((k.group.as_str(), k.max), ("processing", None), "{id}");
         assert!(k.fields.iter().any(|f| f.key == "syncEvery"), "{id}");
     }
+    let seerr = kinds.iter().find(|k| k.kind == "seerr").unwrap();
+    assert_eq!(
+        seerr.writes,
+        vec!["Submit a movie or whole seasons for the requester"]
+    );
     let hush = kinds.iter().find(|k| k.kind == "hush").unwrap();
     assert_eq!(hush.label, "HUSH");
     assert_eq!(
@@ -228,7 +239,11 @@ fn the_types_and_groups_are_data() {
             "Import a refused download",
             "Remove a download",
             "Import a processed file",
-            "Change a movie's profile and folder"
+            "Change a movie's profile and folder",
+            "Edit movies from import rules (also requires movie editing)",
+            "Recycle a movie file from import rules",
+            "Mark a movie grab as failed from import rules",
+            "Add root folders and assign folders to missing movies"
         ]
     );
     let sonarr = kinds.iter().find(|k| k.kind == "sonarr").unwrap();
@@ -241,12 +256,39 @@ fn the_types_and_groups_are_data() {
         false,
         Some("SINGULARR_TMDB_TOKEN"),
         "api.themoviedb.org",
+        &[],
     );
     assert_eq!(
         (tmdb.state.as_str(), tmdb.group.as_str()),
         ("warn", "metadata")
     );
     assert!(tmdb.detail.contains("SINGULARR_TMDB_TOKEN"));
+}
+
+#[test]
+fn provider_health_requires_a_test_and_uses_the_latest_result() {
+    let panel =
+        |checks: &[Check]| provider_panel("tmdb", "TMDB", true, None, "example.org", checks);
+    let failed = Check {
+        at: "2026-12-21T15:05:00Z".parse().unwrap(),
+        ok: false,
+        via: "test".to_string(),
+        ms: 12,
+        detail: "private upstream error".to_string(),
+    };
+    assert_eq!(panel(&[]).detail, "Configured");
+    assert!(panel(&[]).last_check.is_none());
+    let prior = Check {
+        at: "2026-12-21T15:04:00Z".parse().unwrap(),
+        ok: true,
+        ..failed.clone()
+    };
+    assert_eq!(panel(std::slice::from_ref(&prior)).state, "ok");
+    let result = panel(&[failed.clone(), prior]);
+    assert_eq!(result.state, "down");
+    assert_eq!(result.detail, "Connection test failed");
+    assert_eq!(result.last_check, Some(failed.at));
+    assert!(result.last_sync.is_none());
 }
 
 /// The five download clients are types of one group, each read, any number of each, each with
@@ -694,4 +736,70 @@ fn a_schedule_reads_as_its_loop_did() {
         (v.id.as_str(), v.label.as_str(), v.integration.as_deref()),
         ("radarr:queue", "Radarr download queue", Some("radarr"))
     );
+}
+
+#[test]
+fn jobs_only_expose_dated_deadlines_from_known_reports() {
+    let view = |pass: &str, detail: &str, failed: bool| {
+        let s = ScheduleState {
+            key: format!("site:{pass}"),
+            kind: String::new(),
+            integration: None,
+            every: Duration::from_secs(600),
+            next_run_at: Utc::now(),
+            last_run_at: Some(Utc::now()),
+            last_error: failed.then(|| detail.to_string()),
+            last_detail: (!failed).then(|| detail.to_string()),
+            last_took_ms: Some(1),
+            open: None,
+            runs: 1,
+        };
+        serde_json::to_value(schedule_view(&s, pass, "")).unwrap()
+    };
+    let report = "2 with scores · 0 without scores · 1 waiting for the next read · Ratings reads paused until 2026-12-20 00:05 UTC";
+    let rating = view("ratings", report, false);
+    assert_eq!(rating["lastDetail"], report);
+    assert_eq!(rating["lastDeadline"]["at"], "2026-12-20T00:05:00Z");
+    assert_eq!(
+        rating["lastDeadline"]["label"],
+        report.split(" 2026-").next().unwrap()
+    );
+    let failure = "Publisher ratings not read: No connection · Ratings reads paused until 2026-03-08 07:00 UTC";
+    assert_eq!(
+        view("ratings", failure, true)["lastDeadline"]["at"],
+        "2026-03-08T07:00:00Z"
+    );
+    let limit =
+        "GitHub's limit of calls from this address is used up until 2026-03-08 06:59:35 UTC";
+    let guide = view("guides", limit, true);
+    assert_eq!(guide["lastDeadline"]["at"], "2026-03-08T06:59:35Z");
+    assert_eq!(guide["lastDetail"], limit);
+    for (pass, text, failed) in [
+        ("titles", report, false),
+        (
+            "ratings",
+            "Publisher ratings not read: No connection · Ratings reads paused until 08:00 UTC",
+            true,
+        ),
+        (
+            "ratings",
+            "remote error · Ratings reads paused until 2026-03-08 07:00 UTC",
+            true,
+        ),
+        (
+            "guides",
+            "GitHub's limit of calls from this address is used up until 11:25 UTC",
+            true,
+        ),
+        (
+            "guides",
+            "GitHub's limit of calls from this address is used up until 2026-02-30 06:01:00 UTC",
+            true,
+        ),
+        ("guides", limit, false),
+    ] {
+        let job = view(pass, text, failed);
+        assert_eq!(job["lastDetail"], text);
+        assert!(job["lastDeadline"].is_null(), "{job}");
+    }
 }

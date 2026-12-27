@@ -18,12 +18,12 @@ use crate::policy::{
     Action, Decision, EvalContext, Fact, Lane, MediaInfo, Policy, Truth, Verdict, compare, evaluate,
 };
 use crate::release::{self, EpisodeCoverage, MediaKind, ParsedRelease};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 /// What a search is for.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Wanted {
     pub title: String,
     pub year: Option<i32>,
@@ -57,7 +57,7 @@ impl Wanted {
 }
 
 /// One release as one source offers it.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
     pub name: String,
     pub size: Option<u64>,
@@ -76,7 +76,7 @@ pub struct Offer {
 }
 
 /// A file the library holds for what is searched, and what is known of it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeldFile {
     pub name: String,
     /// The release as held: the record first, the name for the rest.
@@ -87,7 +87,7 @@ pub struct HeldFile {
 }
 
 /// What the library holds for what is searched.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Holding {
     /// Nothing.
     Nothing,
@@ -143,7 +143,7 @@ pub struct Profile<'a> {
 }
 
 /// What a reason is about.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
     /// The title, the episode or the cut.
@@ -157,7 +157,7 @@ pub enum Kind {
 }
 
 /// Why a release is or is not taken, in a few words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reason {
     pub kind: Kind,
     pub code: String,
@@ -236,7 +236,7 @@ pub fn title_words(s: &str) -> String {
 
 /// The cuts a name names: its edition and every other cut it also names, leaving out the parts
 /// of a combined one (`Unrated Extended`) and presentations (IMAX, Open Matte, Remastered).
-fn cuts_named(editions: &EditionList, read: &EditionRead) -> Vec<String> {
+pub fn cuts_named(editions: &EditionList, read: &EditionRead) -> Vec<String> {
     if !read.marked {
         return Vec::new();
     }
@@ -451,6 +451,26 @@ pub struct Scored {
 }
 
 impl Scored {
+    /// Profile checks shared by the draft preview and the acquisition decision.
+    /// A missing size cannot clear a size rule. Other missing facts can stop
+    /// eligibility when their penalties together would cross the minimum.
+    pub fn profile_issues(
+        &self,
+        lane: &Lane,
+        parsed: &ParsedRelease,
+        parts: &mut Vec<Part>,
+    ) -> Vec<Reason> {
+        let mut issues = profile_reasons(lane, parsed, &self.verdict);
+        let under = self.floor() < lane.min_score;
+        not_passed(
+            Kind::Profile,
+            self.undecided.iter().filter(|u| under || u.size),
+            &mut issues,
+            parts,
+        );
+        issues
+    }
+
     /// The score with every undecided rule against the release held: the least it may be worth.
     pub fn floor(&self) -> i32 {
         self.undecided.iter().fold(self.verdict.score, |score, u| {
@@ -809,17 +829,8 @@ fn assess_in(
     }
     let scored = score(policy, lane, &c.parsed, &c.ctx);
     let floor = scored.floor();
-    let mut refused = profile_reasons(lane, &c.parsed, &scored.verdict);
     c.parts.clone_from(&scored.parts);
-    // The undecided rules together could put the release under the minimum: none is passed. A
-    // size range never is.
-    let under = floor < lane.min_score;
-    not_passed(
-        Kind::Profile,
-        scored.undecided.iter().filter(|u| under || u.size),
-        &mut refused,
-        &mut c.parts,
-    );
+    let mut refused = scored.profile_issues(lane, &c.parsed, &mut c.parts);
     if offer.minimum_seeders > 0 {
         match offer.seeders {
             Some(n) if n < offer.minimum_seeders => refused.push(

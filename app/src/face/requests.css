@@ -1,6 +1,6 @@
 /* Singularr Requests. The tokens come from tokens.css (put in front of this file when the
-   stylesheet is served): the Event Horizon palette of the workspace, and its fonts. Mobile first:
-   one column on a phone, more posters across on a wider screen. Dark only. */
+   stylesheet is served): the portal palette and fonts. Desktop sign-in uses
+   the workspace colors in the viewer's preferred scheme. */
 
 *, *::before, *::after { box-sizing: border-box; }
 html { color-scheme: dark; -webkit-text-size-adjust: 100%; }
@@ -120,6 +120,9 @@ p { margin: 0 0 var(--mq-3); }
 .rq-detail-hero--poster { grid-template-columns: clamp(68px, 18vw, 146px) minmax(0, 1fr); }
 .rq-title-backdrop { position: absolute; z-index: -1; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: .16; }
 .rq-title-poster { inline-size: 100%; height: auto; aspect-ratio: 2 / 3; object-fit: cover; border-radius: 6px; grid-row: 1 / 3; align-self: start; }
+.rq-preview { display: block; overflow: hidden; }
+.rq-preview:not(.rq-title-backdrop) { position: relative; }
+.rq-preview > svg, .rq-preview > .rq-loaded { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .rq-title-heading, .rq-title-action { min-inline-size: 0; }
 .rq-detail h1 { font-size: clamp(1.6rem, 4vw, 3.2rem); line-height: 1.08; margin-block: 4px 8px; overflow-wrap: anywhere; }
 .rq-detail-hero .rq-facts, .rq-type { margin: 0; }
@@ -183,3 +186,42 @@ p { margin: 0 0 var(--mq-3); }
 
 .rq-sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .rq-state[data-state="awaitingPlex"], .rq-state[data-state="importing"] { border: 1px solid var(--mq-line); color: var(--mq-text); }
+
+/* Requests sign-in, Plex confirmation and viewer access. */
+@media (min-width: 1024px) {
+  .rq-signin body {
+    min-height: 100dvh;
+    display: grid;
+    align-content: center;
+    justify-items: center;
+    gap: 24px;
+    padding: 40px 24px;
+  }
+  .rq-signin .rq-top { padding: 0; background: none; border: 0; }
+  .rq-signin .rq-brand img { height: 34px; }
+  .rq-signin .rq-main {
+    display: grid;
+    gap: 18px;
+    width: min(100%, 444px);
+    padding: 32px;
+    border: 1px solid var(--mq-line-strong);
+    border-radius: 12px;
+    background: var(--mq-surface);
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+  .rq-signin :is(h1, p, form) { margin: 0; }
+  .rq-signin h1 { font-size: 1.5rem; font-weight: 700; }
+  .rq-signin a { color: var(--mq-accent-text); text-underline-offset: 3px; }
+  .rq-signin .rq-main a { text-decoration: underline; }
+  .rq-signin :focus-visible { outline-offset: 4px; }
+  .rq-signin .rq-button { width: 100%; }
+  .rq-signin .rq-error {
+    background: var(--mq-head);
+    border-inline-start: 3px solid var(--mq-bad);
+    border-radius: 4px;
+    color: var(--mq-text);
+    padding: 12px 14px;
+    text-align: start;
+  }
+}

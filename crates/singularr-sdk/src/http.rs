@@ -41,6 +41,8 @@ use std::time::Duration;
 use url::Url;
 
 pub const TMDB_HOST: &str = "api.themoviedb.org";
+/// Public image files are a different origin and never use the metadata token.
+pub const TMDB_IMAGE_HOST: &str = "image.tmdb.org";
 pub const TVDB_HOST: &str = "api4.thetvdb.com";
 pub const TVMAZE_HOST: &str = "api.tvmaze.com";
 /// plex.tv: the Plex sign-in of Singularr Requests (PIN, then the account). The person's browser
@@ -289,11 +291,27 @@ impl Access {
 #[derive(Debug, Clone, Default)]
 pub struct AccessSwitch(Arc<RwLock<Acting>>);
 
-/// The actions that act: every one, or these alone.
+/// The blanket grant or a list of individual actions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Acting {
     all: bool,
     actions: std::collections::BTreeSet<String>,
+}
+
+/// Requests, import rules and recording outputs need an explicit choice.
+/// A blanket grant can predate these actions.
+pub fn requires_named_grant(action: &str) -> bool {
+    matches!(
+        action,
+        "request"
+            | "import-edit"
+            | "delete-file"
+            | "mark-failed"
+            | "manage-folders"
+            | "export-recording"
+            | "replace-recording"
+            | "replace-import"
+    )
 }
 
 impl AccessSwitch {
@@ -315,7 +333,7 @@ impl AccessSwitch {
         }
     }
 
-    /// Every action at once: `act` lets every act pass, `read` none.
+    /// A blanket grant never enables an action that requires a name.
     pub fn set(&self, access: Access) {
         let mut a = self.acting_mut();
         a.all = access == Access::Act;
@@ -331,8 +349,16 @@ impl AccessSwitch {
 
     /// Whether the act `action` passes.
     pub fn allows(&self, action: &str) -> bool {
+        self.allows_all(&[action])
+    }
+
+    /// Require every permission in a single snapshot of this integration.
+    pub fn allows_all(&self, actions: &[&str]) -> bool {
         let a = self.acting();
-        a.all || a.actions.contains(action)
+        !actions.is_empty()
+            && actions.iter().all(|&action| {
+                (a.all && !requires_named_grant(action)) || a.actions.contains(action)
+            })
     }
 }
 
@@ -342,8 +368,8 @@ impl PartialEq for AccessSwitch {
     }
 }
 
-/// What the environment or the instance file says an integration may do: read, act on every
-/// action, or act on these actions alone.
+/// What an integration may do under fixed configuration. A blanket grant
+/// skips the actions that require explicit permission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Grant {
     Read,
@@ -377,7 +403,7 @@ impl Grant {
     /// The access of one action under this grant.
     pub fn of(&self, action: &str) -> Access {
         match self {
-            Grant::Act => Access::Act,
+            Grant::Act if !requires_named_grant(action) => Access::Act,
             Grant::Actions(ids) if ids.iter().any(|id| id == action) => Access::Act,
             _ => Access::Read,
         }
@@ -881,6 +907,8 @@ pub struct ReadCall {
 /// A call that changes something in the service. It passes only while the access is `act`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActCall {
+    /// The last segment is a positive record id. No options or body are allowed.
+    pub record_only: bool,
     /// The action it is, by the id its manifest lists: `grab`, `send`.
     pub action: &'static str,
     pub method: Method,
@@ -899,6 +927,17 @@ pub struct ActCall {
 
 impl ActCall {
     fn matches(&self, method: Method, url: &Url, body: &Body) -> bool {
+        if self.record_only {
+            let segment = url.path().rsplit('/').next().unwrap_or_default();
+            if !matches!(body, Body::None)
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || segment.starts_with('0')
+                || !segment.parse::<i32>().is_ok_and(|id| id > 0)
+            {
+                return false;
+            }
+        }
         let parts_hold = match (&self.parts, body) {
             (None, Body::Multipart(_)) => false,
             (None, _) => true,
@@ -1040,11 +1079,27 @@ impl Calls {
     /// included: a service that takes a command on GET declares its GETs that read beside it.
     pub fn act(mut self, action: &'static str, method: Method, path: &str) -> Calls {
         self.acts.push(ActCall {
+            record_only: false,
             action,
             method,
             path: path.to_string(),
             body: None,
             query: None,
+            parts: None,
+        });
+        self
+    }
+
+    /// One record by its canonical positive number. The path is the
+    /// collection path without the trailing slash. No body or query.
+    pub fn act_record(mut self, action: &'static str, method: Method, collection: &str) -> Calls {
+        self.acts.push(ActCall {
+            record_only: true,
+            action,
+            method,
+            path: format!("{collection}/{{id}}"),
+            body: None,
+            query: Some(Vec::new()),
             parts: None,
         });
         self
@@ -1060,6 +1115,7 @@ impl Calls {
         rule: BodyRule,
     ) -> Calls {
         self.acts.push(ActCall {
+            record_only: false,
             action,
             method,
             path: path.to_string(),
@@ -1080,6 +1136,7 @@ impl Calls {
         keys: &[(&str, QueryValue)],
     ) -> Calls {
         self.acts.push(ActCall {
+            record_only: false,
             action,
             method,
             path: path.to_string(),
@@ -1105,6 +1162,7 @@ impl Calls {
         keys: &[(&str, QueryValue)],
     ) -> Calls {
         self.acts.push(ActCall {
+            record_only: false,
             action,
             method,
             path: path.to_string(),
@@ -1130,6 +1188,7 @@ impl Calls {
         parts: &[&str],
     ) -> Calls {
         self.acts.push(ActCall {
+            record_only: false,
             action,
             method,
             path: path.to_string(),
@@ -1148,6 +1207,12 @@ impl Calls {
 #[async_trait]
 pub trait SendCheck: Send + Sync {
     async fn allows(&self) -> bool;
+
+    /// Check additional mutable grants after dispatch admission. This
+    /// synchronous check can only deny a previously authorized action.
+    fn granted_at_dispatch(&self) -> bool {
+        true
+    }
 }
 
 /// How an integration is called: the largest answer, the calls at once and per period, the reads
@@ -1241,6 +1306,8 @@ pub fn retry_after(value: Option<&str>) -> Option<Duration> {
 /// What one listed host may be asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRule {
+    // A configured integration may share a provider's display label.
+    metadata_provider: bool,
     /// Who this is, for logs and errors: the integration's id (`radarr`), or `tmdb`.
     pub label: String,
     /// Only GET passes, plus `reads`, plus `acts` while the access is `act`. False for one of
@@ -1263,9 +1330,21 @@ pub struct HostRule {
 }
 
 impl HostRule {
+    fn provider(spec: &crate::metadata::ProviderSpec) -> Self {
+        let mut rule = Self::new(spec.id, true, spec.calls());
+        rule.metadata_provider = true;
+        rule
+    }
+
+    /// Provider credentials belong only to a built-in metadata rule.
+    pub fn is_provider(&self, id: &str) -> bool {
+        self.metadata_provider && self.label == id
+    }
+
     fn new(label: &str, read_only: bool, calls: Calls) -> HostRule {
         HostRule {
             label: label.to_string(),
+            metadata_provider: false,
             read_only,
             reads: calls.reads,
             acts: calls.acts,
@@ -1290,6 +1369,13 @@ fn host_key(url: &Url) -> Option<String> {
 /// `scheme://host:port`, the origin of a URL as the allowlist names it.
 fn origin_key(url: &Url) -> Option<String> {
     Some(format!("{}://{}", url.scheme(), host_key(url)?))
+}
+
+/// True when both addresses occupy the same allowlist slot, including
+/// equivalent default ports, host spellings and trailing slashes.
+pub fn same_integration_base(a: &str, b: &str) -> bool {
+    let key = |address: &str| Url::parse(address).ok().and_then(|url| rule_key(&url));
+    key(a).is_some_and(|left| Some(left) == key(b))
 }
 
 /// What a rule is listed by: the origin, then the path of the address without its last `/`
@@ -1317,6 +1403,16 @@ pub struct Allowlist {
 }
 
 impl Allowlist {
+    /// Is this the exact rule selected from this list at the configured base?
+    /// Nested registrations may have identical labels and even identical calls.
+    pub fn registered_at(&self, base: &str, selected: &HostRule) -> bool {
+        Url::parse(base)
+            .ok()
+            .and_then(|url| rule_key(&url))
+            .and_then(|key| self.rules.get(&key))
+            .is_some_and(|configured| std::ptr::eq(configured, selected))
+    }
+
     /// Does a registered authority cover this base address, or would the base cover a
     /// registered authority? Compare whole path segments on their canonical origin.
     pub fn overlaps(&self, url: &str) -> bool {
@@ -1331,16 +1427,20 @@ impl Allowlist {
     /// The metadata providers every installation may reach. Read-only, with the one login.
     pub fn with_metadata_providers() -> Self {
         let mut list = Allowlist::default();
-        for (host, label, sign_in) in [
-            (TMDB_HOST, "tmdb", None),
-            (TVDB_HOST, "tvdb", Some("/v4/login")),
-            (TVMAZE_HOST, "tvmaze", None),
-        ] {
+        for provider in crate::metadata::PROVIDERS {
             list.rules.insert(
-                format!("https://{host}:443"),
-                HostRule::new(label, true, posts(sign_in.as_slice())),
+                format!("https://{}:443", provider.host),
+                HostRule::provider(provider),
             );
         }
+        let images = Calls::default()
+            .get_exact("/t/p/w500/{any}", &[], &[])
+            .get_exact("/t/p/w1280/{any}", &[], &[]);
+        let mut rule = HostRule::new("singularr:tmdb-images", true, images);
+        rule.profile.max_body = 4 * 1024 * 1024;
+        rule.profile.in_flight = 2;
+        list.rules
+            .insert(format!("https://{TMDB_IMAGE_HOST}:443"), rule);
         list
     }
 
@@ -1351,7 +1451,7 @@ impl Allowlist {
         let mut list = Allowlist::default();
         list.rules.insert(
             format!("https://{TMDB_HOST}:443"),
-            HostRule::new("tmdb", true, Calls::default()),
+            HostRule::provider(&crate::metadata::TMDB),
         );
         list.rules.insert(
             format!("https://{PLEX_TV_HOST}:443"),
@@ -1481,6 +1581,16 @@ impl Allowlist {
         self.rules
             .values()
             .find(|rule| rule.label == label && !rule.acts.is_empty())
+            .map(|rule| rule.access.clone())
+    }
+
+    /// Use the live grants of this exact registration. A label can name
+    /// multiple base paths with independent permissions.
+    pub fn switch_at(&self, label: &str, base: &str) -> Option<AccessSwitch> {
+        let key = rule_key(&Url::parse(base).ok()?)?;
+        self.rules
+            .get(&key)
+            .filter(|rule| rule.label == label && rule.read_only && !rule.acts.is_empty())
             .map(|rule| rule.access.clone())
     }
 

@@ -18,7 +18,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -100,36 +100,7 @@ pub fn downloaded(dir: &Path) -> Vec<(String, PathBuf)> {
     found
 }
 
-/// The address in a text as the servers write it: an IPv4 or IPv6 address, with or without a
-/// port and brackets. An IPv4 address mapped into IPv6 is read as the IPv4 address.
-pub fn plain_address(text: &str) -> Option<IpAddr> {
-    let t = text.trim();
-    let ip = t
-        .parse::<IpAddr>()
-        .ok()
-        .or_else(|| t.parse::<SocketAddr>().ok().map(|s| s.ip()))
-        .or_else(|| {
-            t.strip_prefix('[')
-                .and_then(|rest| rest.split(']').next())
-                .and_then(|inner| inner.parse::<IpAddr>().ok())
-        })?;
-    Some(match ip {
-        IpAddr::V6(v6) => v6
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(v6)),
-        v4 => v4,
-    })
-}
-
-/// An address as the servers write it, in one form: the address alone when the text holds one
-/// ([`plain_address`]). `::ffff:198.51.100.7` and `198.51.100.7` are then one address. Other
-/// text stays as it is.
-pub fn address_text(text: String) -> String {
-    plain_address(&text)
-        .map(|ip| ip.to_string())
-        .unwrap_or(text)
-}
+pub use singularr_sdk::read::{address_text, plain_address};
 
 /// Whether an address is on a network of its own and not on the internet: private, loopback,
 /// link-local, shared (RFC 6598: a carrier's or a mesh network's), or unique local.

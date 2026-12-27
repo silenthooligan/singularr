@@ -159,6 +159,62 @@ async fn the_runtimes_jobs_leave_the_pass_rows_alone() {
     t.drop_db().await;
 }
 
+/// A bridge retry is for the chosen catalog row even when the title,
+/// filename and flow would otherwise be identical.
+#[tokio::test]
+async fn selected_copy_is_part_of_the_bridge_request() {
+    let Some(t) = TestDb::new("acts_selected_copy").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let st = sending_bridge(&t, &Journal::new(), &recorded).await;
+    let acts = acts_runtime(&st);
+    let app = routes::router(st.clone());
+    let copy: i64 = sqlx::query_scalar("SELECT id FROM copies WHERE engine_file_id=18475")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    let headers = [
+        ("x-auth-request-email", "owner@example.com"),
+        ("idempotency-key", "chosen-copy"),
+    ];
+    let runs = "/api/v1/processing/runs";
+    let mut body =
+        serde_json::json!({"title":"movie-763215","file":DAMSEL_FILE,"flow":"audio","copyId":copy});
+    // A second catalog row names the same source through a dot and
+    // redundant separators. A bridge must refuse it before staging.
+    let duplicate: i64 = sqlx::query_scalar(
+        "INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,
+           relative_path,release_name,name_source,parsed,held,size_bytes)
+         SELECT title_id,library_id,engine,engine_title_id,999991,'.//' || relative_path,
+           release_name,name_source,parsed,held,size_bytes FROM copies WHERE id=$1 RETURNING id",
+    )
+    .bind(copy)
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    let (status, _, refused) = call(&app, "POST", runs, &headers, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(staged_calls(&recorded), 0);
+    sqlx::query("DELETE FROM copies WHERE id=$1")
+        .bind(duplicate)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let (status, _, first) = call(&app, "POST", runs, &headers, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let (status, _, repeat) = call(&app, "POST", runs, &headers, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::CREATED, "{repeat}");
+    assert_eq!(first["act"], repeat["act"]);
+    body["copyId"] = serde_json::json!(copy + 1);
+    let (status, _, mismatch) = call(&app, "POST", runs, &headers, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{mismatch}");
+    assert_eq!(mismatch["code"], "singularr.idempotency_mismatch");
+    assert_eq!(staged_calls(&recorded), 1);
+    acts.stop().await;
+    t.drop_db().await;
+}
+
 /// An act's key is its request: two posts with one key send once. The key with another request
 /// is refused. A double click without a key sends once. `GET /api/v1/acts/{id}` reads the act,
 /// for the owner alone.
@@ -491,6 +547,7 @@ async fn an_act_is_refused_when_its_access_changed_or_cancelled_while_pending() 
     drop(conn);
     let entry = NewLog {
         claimed: false,
+        import_identity: None,
         rule_id: rule.id,
         rule_version: rule.version,
         event_id: None,

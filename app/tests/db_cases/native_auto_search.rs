@@ -55,6 +55,19 @@ struct Hooked {
     hook: Mutex<Option<(String, Hook)>>,
 }
 
+pub(super) fn with_hook(
+    recorded: Arc<Recorded>,
+    part: &str,
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Outbound {
+    let transport = Arc::new(Hooked {
+        recorded,
+        hook: Mutex::new(None),
+    });
+    transport.on(part, hook(work));
+    super::outbound_through(transport)
+}
+
 impl Hooked {
     fn on(&self, part: &str, hook: Hook) {
         *self.hook.lock().unwrap() = Some((part.to_string(), hook));
@@ -86,21 +99,96 @@ impl Transport for Hooked {
     }
 }
 
+/// One corpus, two routes. Direct discovery never falls through to the
+/// aggregator, and a second automatic search sees the existing grab first.
+#[tokio::test]
+async fn direct_and_aggregated_offers_keep_their_origin_and_one_download() {
+    let Some(fx) = setup("direct_aggregated").await else {
+        return;
+    };
+    let same = "Fixture.Film.1999.1080p.HDTV.x265-GRP";
+    let mut matching = offer("direct-answer", same, Some(603), None);
+    matching.size = Some(4294967296);
+    direct_offers(&fx, vec![matching]);
+    let searches = || {
+        fx.recorded
+            .calls_sent()
+            .iter()
+            .filter(|c| c.url.contains("/api/v1/search"))
+            .count()
+    };
+    let path = "/api/v1/titles/movie-603/native-releases?library=films&revision=1&source=";
+    let direct = get_ok(&fx.app, &format!("{path}direct")).await;
+    assert_eq!(searches(), 0);
+    let other = get_ok(&fx.app, &format!("{path}prowlarr")).await;
+    assert!(searches() > 0);
+    let matching_offer = |answer: &Value| {
+        answer["results"]["offers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["name"] == same)
+            .unwrap_or_else(|| panic!("{answer}"))
+            .clone()
+    };
+    let one = matching_offer(&direct);
+    let two = matching_offer(&other);
+    assert_ne!(one["connector"], two["connector"]);
+    assert_eq!(one["score"], two["score"]);
+    assert!(one["score"].is_number());
+    let before = searches();
+    let run = acts_runtime(&fx.st);
+    let (_, picked) = press(
+        &fx,
+        "movie-603",
+        json!({"library":"films","revision":1,"source":"direct"}),
+    )
+    .await;
+    assert_eq!(only(&picked)["grab"]["state"], "sent", "{picked}");
+    let (_, again) = press(
+        &fx,
+        "movie-603",
+        json!({"library":"films","revision":1,"source":"prowlarr"}),
+    )
+    .await;
+    run.stop().await;
+    assert!(only(&again)["held"].is_object(), "{again}");
+    assert_eq!(searches(), before);
+    assert_eq!((grabs(&fx.t.pool).await, adds(&fx.recorded)), (1, 1));
+    let decisions = decided(&fx.t.pool).await;
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].1["source"], "direct");
+    assert_eq!(decisions[0].1["release"], same);
+    fx.t.drop_db().await;
+}
+
 /// An indexer that answers every search with its offers.
-struct Offers(Vec<IndexerOffer>);
+struct Offers(Vec<IndexerOffer>, String);
 
 #[singularr_sdk::async_trait]
 impl IndexerSource for Offers {
     fn id(&self) -> &str {
-        "fixture-feed"
+        &self.1
     }
 
     async fn inventory(&self) -> Result<IndexerInventory, EngineError> {
         Ok(IndexerInventory {
-            connector_id: "fixture-feed".into(),
-            profiles_available: false,
-            status_available: false,
-            indexers: Vec::new(),
+            connector_id: self.id().into(),
+            profiles_available: true,
+            status_available: true,
+            indexers: vec![singularr_sdk::indexers::Indexer {
+                id: 1,
+                name: "Fixture torrents".into(),
+                protocol: Some("torrent".into()),
+                enabled: true,
+                profile_known: true,
+                movies: Some(true),
+                shows: Some(true),
+                episodes: Some(true),
+                unavailable_until: None,
+                interactive: Some(true),
+                automatic: None,
+            }],
         })
     }
 
@@ -246,11 +334,20 @@ pub(super) async fn setup(name: &str) -> Option<Fx> {
         200,
         r#"{"history":{"slots":[]}}"#,
     );
+    let mut calendar: Value = serde_json::from_str(&fixture("tmdb_tv_1396_season_1.json")).unwrap();
+    for (i, e) in calendar["episodes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        e["id"] = json!(60101 + i);
+    }
     recorded.answer(
         Method::Get,
         &format!("{TMDB}/tv/1396/season/1"),
         200,
-        &fixture("tmdb_tv_1396_season_1.json"),
+        &calendar.to_string(),
     );
     prowlarr(&recorded);
     let hooked = Arc::new(Hooked {
@@ -351,6 +448,19 @@ pub(super) fn offer(item: &str, name: &str, tmdb: Option<i64>, tvdb: Option<i64>
     offer
 }
 
+/// Keep the whole answer for a direct search through the saved fixture feed.
+pub(super) fn direct_offers(fx: &Fx, offers: Vec<IndexerOffer>) {
+    let source = inbox::Remember {
+        pool: fx.t.pool.clone(),
+        id: fx.feed.clone(),
+        revision: 1,
+        name: "Fixture feed".into(),
+        sealer: Sealer::of(&fx.st.config),
+        inner: Arc::new(Offers(offers, format!("feed-{}", fx.feed))),
+    };
+    fx.st.engines.feeds.hold(&fx.feed, 1, Arc::new(source));
+}
+
 /// Offers a direct search of the fixture's feed found: their observations and their links kept
 /// as such a search keeps them, so the collected releases of a title hold them.
 pub(super) async fn found(fx: &Fx, offers: Vec<IndexerOffer>) {
@@ -360,7 +470,7 @@ pub(super) async fn found(fx: &Fx, offers: Vec<IndexerOffer>) {
         revision: 1,
         name: "Fixture feed".into(),
         sealer: Sealer::of(&fx.st.config),
-        inner: Arc::new(Offers(offers)),
+        inner: Arc::new(Offers(offers, "fixture-feed".into())),
     };
     let query = IndexerQuery {
         indexer: 1,
@@ -477,6 +587,70 @@ fn only(answer: &Value) -> &Value {
     &searches[0]
 }
 
+/// The interactive list describes the same library revision as the verdict.
+/// A key can read the verdict without learning the owner's folder paths.
+#[tokio::test]
+async fn search_folders_belong_to_the_selected_revision_and_the_owner() {
+    let Some(fx) = setup("native_search_folders").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    let path = "/api/v1/titles/movie-603/native-releases?library=films&revision=1";
+    let empty = get_ok(&fx.app, path).await;
+    assert_eq!(empty["destinations"], json!([]));
+    let folders = json!([
+        {"root":"/media/a", "relative":"Films", "plexFolder":"/server/movies"},
+        {"root":"/media/b", "relative":""}
+    ]);
+    sqlx::query(
+        "UPDATE defined_libraries SET definition=jsonb_set(definition, '{destinations}', $1),
+                 revision=revision+1 WHERE id='films'",
+    )
+    .bind(folders)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (status, _, changed) = call(&fx.app, "GET", path, &OWNER, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{changed}");
+    let latest = path.replace("revision=1", "revision=2");
+    let answer = get_ok(&fx.app, &latest).await;
+    assert_eq!(answer["revision"], 2);
+    assert_eq!(answer["library"], "films");
+    assert_eq!(answer["profile"], empty["profile"]);
+    assert_eq!(
+        answer["destinations"],
+        json!(["/media/a/Films", "/media/b"])
+    );
+    assert!(!answer.to_string().contains("/server/movies"));
+    let (key, _) = granted(&fx.st, "Reader", vec![Grant::only(Area::Acquire, &[])]).await;
+    let (status, _, limited) = call(
+        &fx.app,
+        "GET",
+        &latest,
+        &[("authorization", key.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{limited}");
+    assert!(limited.get("destinations").is_none());
+    assert!(!limited.to_string().contains("/media/"));
+    assert_eq!(limited["decision"], answer["decision"]);
+    let id = answer["explanation"]["id"].as_str().unwrap();
+    let uri = format!("/api/v1/acquire/decisions/{id}/replay");
+    let (status, _, _) = call(
+        &fx.app,
+        "POST",
+        &uri,
+        &[("authorization", key.as_str())],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(grabs(pool).await, 0);
+    fx.t.drop_db().await;
+}
+
 /// A Native movie: the search the interactive list runs, its automatic choice taken and sent
 /// through the grab's act, the grab's record, the Activity row at once and the journal's entry by
 /// who started it. A scope no title can have is refused before anything is searched.
@@ -537,6 +711,10 @@ async fn a_movie_s_automatic_search_takes_the_choice_and_sends_it() {
     assert_eq!(answer["source"], "collected");
     let one = only(&answer);
     assert_eq!(one["candidates"], 2, "{answer}");
+    let first = super::native_decision::history(pool, &listed["explanation"], "interactive").await;
+    let second =
+        super::native_decision::history(pool, &one["decision"]["explanation"], "automatic").await;
+    assert_eq!(first, second);
     assert_eq!(one["decision"]["action"], "take");
     assert_eq!(
         one["decision"]["reason"]["code"],
@@ -607,6 +785,175 @@ async fn a_movie_s_automatic_search_takes_the_choice_and_sends_it() {
     fx.t.drop_db().await;
 }
 
+#[tokio::test]
+async fn a_movie_s_automatic_direct_search_recovers_a_late_release_after_a_gap() {
+    let Some(fx) = setup("backlog_late").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let (_, empty) = press(&fx, "movie-603", json!({"library":"films","revision":1})).await;
+    assert_eq!(only(&empty)["candidates"], 0, "{empty}");
+    assert!(only(&empty)["grab"].is_null());
+    assert_eq!(adds(&fx.recorded), 0);
+    sqlx::query(
+        "INSERT INTO native_monitoring(library_id,kind,tmdb_id,monitored,set_by)
+        VALUES ('films','movie',603,true,'owner')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    feed_gap(&fx, "movies").await;
+    let report = get_ok(&fx.app, "/api/v1/acquire/backlog?library=films").await;
+    assert!(report["collectionGap"].is_string(), "{report}");
+    assert_eq!(report["rows"][0]["lastSearch"]["queued"], false, "{report}");
+    direct_offers(
+        &fx,
+        vec![
+            offer(
+                "late",
+                "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+                Some(603),
+                None,
+            ),
+            offer(
+                "worse",
+                "Fixture.Film.1999.720p.HDTV.x264-GRP",
+                Some(603),
+                None,
+            ),
+        ],
+    );
+    let running = acts_runtime(&fx.st);
+    let (_, recovery) = press(
+        &fx,
+        "movie-603",
+        json!({"library":"films","revision":1,"source":"direct"}),
+    )
+    .await;
+    running.stop().await;
+    let one = only(&recovery);
+    assert_eq!(one["release"]["key"], "late", "{recovery}");
+    assert!(one["release"]["score"].is_number(), "{recovery}");
+    assert_eq!(one["decision"]["action"], "take");
+    let journal = decided(pool).await;
+    assert_eq!(journal.len(), 2);
+    assert!(journal.iter().any(|(_, e)| e["source"] == "direct"
+        && e["act"] == one["grab"]["act"]
+        && e["explanation"] == one["decision"]["explanation"]));
+    let report = get_ok(&fx.app, "/api/v1/acquire/backlog?library=films").await;
+    let stored = &report["rows"][0]["lastSearch"];
+    assert_eq!(stored["action"], one["decision"]["action"], "{report}");
+    assert_eq!(stored["reason"], one["decision"]["reason"]["label"]);
+    assert_eq!(stored["queued"], true);
+    assert_eq!(adds(&fx.recorded), 1);
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_busy_history_store_cannot_block_a_grab_or_its_journal() {
+    let Some(fx) = setup("native_busy_history").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![offer(
+            "rel-1",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('native_decisions'))")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let running = acts_runtime(&fx.st);
+    let (status, answer) = tokio::time::timeout(
+        Duration::from_secs(10),
+        press(&fx, "movie-603", json!({"library":"films","revision":1})),
+    )
+    .await
+    .unwrap();
+    lock.rollback().await.unwrap();
+    running.stop().await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let one = only(&answer);
+    assert_eq!(one["grab"]["state"], "sent", "{answer}");
+    assert_eq!(
+        one["decision"]["explanation"]["unavailable"],
+        "storageUnavailable"
+    );
+    assert_eq!((grabs(pool).await, decided(pool).await.len()), (1, 1));
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn settings_changed_while_enqueuing_cancel_the_private_send() {
+    let Some(fx) = setup("native_grab_revision").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    found(
+        &fx,
+        vec![offer(
+            "rel-1",
+            "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+            Some(603),
+            None,
+        )],
+    )
+    .await;
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE acts IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let edit = async {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_locks
+                    WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                      AND relation='acts'::regclass AND mode='RowExclusiveLock' AND NOT granted)",
+                )
+                .fetch_one(pool)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the grab never reached the outbox");
+        sqlx::query("UPDATE defined_libraries SET revision=revision+1 WHERE id='films'")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        lock.commit().await.unwrap();
+    };
+    let ((), (status, answer)) = tokio::join!(
+        edit,
+        press(&fx, "movie-603", json!({"library":"films","revision":1}))
+    );
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let one = only(&answer);
+    assert_eq!(one["notSent"]["reason"], "Verdict out of date", "{answer}");
+    assert_eq!(grabs(pool).await, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM acts")
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        0
+    );
+    fx.t.drop_db().await;
+}
+
 /// A Native episode: the search of that one episode, its release taken and sent under the show
 /// library's category. A season's wanted episodes (aired, without a file in the library) are
 /// searched one at a time, each sent; the episode that has not aired is not searched, and the one
@@ -646,6 +993,10 @@ async fn an_episode_and_a_season_s_wanted_episodes_are_taken_and_sent() {
     let one = only(&answer);
     assert_eq!((&one["season"], &one["episode"]), (&json!(1), &json!(2)));
     assert_eq!(one["decision"]["action"], "take", "{answer}");
+    let history =
+        super::native_decision::history(&fx.t.pool, &one["decision"]["explanation"], "automatic")
+            .await;
+    assert_eq!(history["decision"]["action"], "take");
     // The offer of the other episode is no candidate of this one.
     assert_eq!(one["candidates"], 1, "{answer}");
     assert_eq!(one["release"]["key"], "ep-2");
@@ -1462,6 +1813,9 @@ async fn a_season_episode_that_fails_is_reported_and_the_rest_go_on() {
         json!({"library": "series", "revision": 1, "season": 1}),
     )
     .await;
+    // The season ends when its decisions are in. The second episode's
+    // send can still be queued when the answer reaches us.
+    acts_rest(pool).await;
     running.stop().await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["state"], "done", "{answer}");
@@ -2015,6 +2369,8 @@ async fn a_press_answers_with_its_run_and_its_caller_follows_it() {
         "{now}"
     );
     let ended = follow(&fx.app, &OWNER, "show-1396", run).await;
+    // Count the season's sends only after the worker has delivered them.
+    acts_rest(&fx.t.pool).await;
     running.stop().await;
     assert_eq!(ended["state"], "done", "{ended}");
     assert_eq!(ended["searches"].as_array().unwrap().len(), 2, "{ended}");
@@ -2099,4 +2455,406 @@ async fn the_automatic_search_reads_the_file_plex_lists() {
     running.stop().await;
     assert_eq!((grabs(pool).await, adds(&fx.recorded)), (0, 0));
     fx.t.drop_db().await;
+}
+
+/// Discovery runs without a listener and the HTTP adapter preserves the same evidence.
+#[tokio::test]
+async fn discovery_is_the_same_operation_without_a_router() {
+    use singularr::acquire::eligibility::Block;
+    use singularr::core::auth::Caller;
+    use singularr::workflows::search::{Discovery, Search, interactive};
+    let Some(fx) = setup("native_application_search").await else {
+        return;
+    };
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    let owner = Caller::Owner {
+        email: OWNER[0].1.into(),
+    };
+    let denied = Caller::Key {
+        id: 42,
+        name: "Restricted".into(),
+        grants: vec![Grant::only(Area::Library, &[])],
+    };
+    let query = |revision| Search {
+        title: "movie-603".into(),
+        library: "films".into(),
+        revision,
+        source: None,
+        season: None,
+        episode: None,
+        edition: None,
+    };
+    assert!(matches!(
+        interactive(&fx.st, &denied, query(1)).await,
+        Err(singularr::core::error::AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        interactive(&fx.st, &owner, query(2)).await.unwrap(),
+        Discovery::Ineligible(Block::Changed)
+    ));
+    let Discovery::Found(direct) = interactive(&fx.st, &owner, query(1)).await.unwrap() else {
+        panic!("expected a movie search");
+    };
+    let direct = serde_json::to_value(direct).unwrap();
+    assert_eq!(direct["decision"]["action"], "take");
+    let routed = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1",
+    )
+    .await;
+    assert_eq!(direct, routed);
+    assert_eq!(grabs(&fx.t.pool).await, 0);
+    assert!(decided(&fx.t.pool).await.is_empty());
+    fx.t.drop_db().await;
+}
+
+/// Cancel after admission and before metadata returns. A later search can still
+/// use every slot, and cancellation cannot turn a preview into a submission.
+#[tokio::test]
+async fn cancelled_previews_give_their_slots_back() {
+    use singularr::core::auth::Caller;
+    use singularr::workflows::search::{Discovery, Search, interactive};
+    let Some(fx) = setup("native_search_cancelled").await else {
+        return;
+    };
+    let owner = Caller::Owner {
+        email: OWNER[0].1.into(),
+    };
+    let query = |tmdb| Search {
+        title: format!("movie-{tmdb}"),
+        library: "films".into(),
+        revision: 1,
+        source: None,
+        season: None,
+        episode: None,
+        edition: None,
+    };
+    // More interruptions than there are slots. The recorded transport signals
+    // that each permit has actually been taken before we drop the future.
+    for tmdb in 6010..6014 {
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        fx.hooked.on(
+            &format!("/movie/{tmdb}"),
+            hook(async move {
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            }),
+        );
+        tokio::select! {
+            reached = waiting => reached.unwrap(),
+            _ = interactive(&fx.st, &owner, query(tmdb)) => panic!("preview did not reach the provider"),
+            _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("provider wait timed out"),
+        }
+    }
+    assert!(matches!(
+        interactive(&fx.st, &owner, query(603)).await.unwrap(),
+        Discovery::Found(_)
+    ));
+    assert_eq!(grabs(&fx.t.pool).await, 0);
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_episode_override_during_discovery_cancels_only_that_new_grab() {
+    let Some(fx) = setup("native_episode_override").await else {
+        return;
+    };
+    found(
+        &fx,
+        vec![
+            offer(
+                "saved-1",
+                "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+            offer(
+                "saved-2",
+                "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+        ],
+    )
+    .await;
+    let pool = fx.t.pool.clone();
+    sqlx::query(
+        "INSERT INTO native_monitoring(library_id,kind,tmdb_id,monitored,set_by)
+        VALUES('series','show',1396,true,'owner')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut season: Value = serde_json::from_str(&fixture("tmdb_tv_1396_season_1.json")).unwrap();
+    season["episodes"][0]["id"] = json!(60101);
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{TMDB}/tv/1396/season/1"),
+        200,
+        &season.to_string(),
+    );
+    fx.hooked.on("/tv/1396/season/1",hook(async move{
+        sqlx::query("INSERT INTO native_monitoring(library_id,kind,tmdb_id,season,episode,episode_tmdb_id,monitored,set_by)
+            VALUES('series','show',1396,1,1,60101,false,'owner')").execute(&pool).await.unwrap();
+    }));
+    let run = acts_runtime(&fx.st);
+    let (status, result) = press(
+        &fx,
+        "show-1396",
+        json!({"library":"series","revision":1,"season":1,"episode":1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        only(&result)["notSent"]["reason"],
+        "Monitoring changed",
+        "{result}"
+    );
+    assert_eq!(grabs(&fx.t.pool).await, 0);
+    let (_, neighbor) = press(
+        &fx,
+        "show-1396",
+        json!({"library":"series","revision":1,"season":1,"episode":2}),
+    )
+    .await;
+    assert_eq!(only(&neighbor)["decision"]["action"], "take", "{neighbor}");
+    assert_eq!(adds(&fx.recorded), 1);
+    run.stop().await;
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_season_cannot_turn_removed_choices_into_one_off_presses() {
+    let Some(fx) = setup("removed_choice").await else {
+        return;
+    };
+    let pool = fx.t.pool.clone();
+    sqlx::query("INSERT INTO native_monitoring(library_id,kind,tmdb_id,season,episode,episode_tmdb_id,monitored,set_by)
+      VALUES('series','show',1396,1,1,60101,true,'owner'),('series','show',1396,1,2,60102,false,'owner')")
+        .execute(&pool).await.unwrap();
+    found(
+        &fx,
+        vec![
+            offer(
+                "wanted",
+                "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+            offer(
+                "off",
+                "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+        ],
+    )
+    .await;
+    fx.hooked.on(
+        "/tv/1396/season/1",
+        hook(async move {
+            sqlx::query("DELETE FROM native_monitoring WHERE tmdb_id=1396")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }),
+    );
+    let run = acts_runtime(&fx.st);
+    let (_, answer) = press(
+        &fx,
+        "show-1396",
+        json!({"library":"series","revision":1,"season":1}),
+    )
+    .await;
+    run.stop().await;
+    assert_eq!(
+        answer["searches"][0]["notSent"]["reason"], "Monitoring changed",
+        "{answer}"
+    );
+    assert_eq!(
+        answer["searches"][1]["held"]["reason"], "Monitoring off",
+        "{answer}"
+    );
+    assert_eq!((grabs(&fx.t.pool).await, adds(&fx.recorded)), (0, 0));
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_episode_with_stale_or_cross_show_evidence_is_never_sent() {
+    let Some(fx) = setup("unsafe_episode").await else {
+        return;
+    };
+    found(
+        &fx,
+        vec![offer(
+            "wanted",
+            "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+            None,
+            Some(SHOW_TVDB),
+        )],
+    )
+    .await;
+    let run = acts_runtime(&fx.st);
+    let path = format!("{TMDB}/tv/1396/season/1");
+    for case in ["show_id", "season_number", "episode_number", "stale"] {
+        let mut raw: Value = serde_json::from_str(&fixture("tmdb_tv_1396_season_1.json")).unwrap();
+        if case == "episode_number" {
+            raw["episodes"][1][case] = json!(1);
+        } else if case != "stale" {
+            raw["episodes"][0][case] = json!(800);
+        }
+        let records = fx.st.metadata.records(&fx.t.pool);
+        let key = singularr::metadata::records::localized(
+            &singularr::metadata::records::season_path(1396, 1),
+            &records.language,
+        );
+        singularr::metadata::store::put(&fx.t.pool, &key, Some(&raw))
+            .await
+            .unwrap();
+        if case == "stale" {
+            sqlx::query(
+                "UPDATE metadata_cache SET fetched_at=now()-interval '12 days' WHERE key=$1",
+            )
+            .bind(key)
+            .execute(&fx.t.pool)
+            .await
+            .unwrap();
+            fx.recorded.answer(Method::Get, &path, 503, "{}");
+        }
+        let (_, answer) = press(
+            &fx,
+            "show-1396",
+            json!({"library":"series","revision":1,"season":1,"episode":1}),
+        )
+        .await;
+        assert!(
+            answer["error"].is_string() || only(&answer)["error"].is_string(),
+            "{case} {answer}"
+        );
+        assert_eq!((grabs(&fx.t.pool).await, adds(&fx.recorded)), (0, 0));
+    }
+    run.stop().await;
+    fx.t.drop_db().await;
+}
+
+async fn feed_gap(fx: &Fx, account: &str) {
+    let pool = &fx.t.pool;
+    inbox::configure(
+        pool,
+        &fx.feed,
+        inbox::CollectorSettings {
+            mode: "recent".into(),
+            account: account.into(),
+            daily_limit: 120,
+            hourly_limit: None,
+            manual_reserve: 5,
+            interval_minutes: 30,
+            revision: 0,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE release_collectors SET gap_at=now()-interval '2 hours' WHERE source_id::text=$1",
+    )
+    .bind(&fx.feed)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_season_recovers_a_feed_gap_once_and_respects_the_off_neighbor() {
+    let Some(fx) = setup("series_gap").await else {
+        return;
+    };
+    sqlx::query("INSERT INTO native_monitoring(library_id,kind,tmdb_id,season,episode,episode_tmdb_id,monitored,set_by)
+      VALUES('series','show',1396,1,1,60101,true,'owner'),('series','show',1396,1,2,60102,false,'owner')")
+        .execute(&fx.t.pool).await.unwrap();
+    feed_gap(&fx, "series").await;
+    direct_offers(
+        &fx,
+        vec![
+            offer(
+                "wanted",
+                "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+            offer(
+                "off",
+                "Breaking.Bad.S01E02.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            ),
+        ],
+    );
+    let run = acts_runtime(&fx.st);
+    for _ in 0..2 {
+        let (_, result) = press(
+            &fx,
+            "show-1396",
+            json!({"library":"series","revision":1,"season":1,"source":"direct"}),
+        )
+        .await;
+        assert_eq!(
+            result["searches"][1]["held"]["reason"], "Monitoring off",
+            "{result}"
+        );
+    }
+    run.stop().await;
+    let saved = decided(&fx.t.pool).await;
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_eq!(saved[0].1["episodes"], json!([1]));
+    assert_eq!(saved[0].1["action"], "take");
+    assert_eq!((grabs(&fx.t.pool).await, adds(&fx.recorded)), (1, 1));
+    fx.t.drop_db().await;
+}
+
+#[tokio::test]
+async fn an_episode_checks_the_show_first_learned_during_discovery() {
+    for consistent in [false, true] {
+        let Some(fx) = setup("summary_on_miss").await else {
+            return;
+        };
+        sqlx::query("DELETE FROM titles WHERE tmdb_id=1396")
+            .execute(&fx.t.pool)
+            .await
+            .unwrap();
+        let mut title: Value = serde_json::from_str(&fixture("tmdb_tv_1396.json")).unwrap();
+        if consistent {
+            title["seasons"][1]["episode_count"] = json!(3);
+        }
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{TMDB}/tv/1396"),
+            200,
+            &title.to_string(),
+        );
+        found(
+            &fx,
+            vec![offer(
+                "one",
+                "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+                None,
+                Some(SHOW_TVDB),
+            )],
+        )
+        .await;
+        let run = acts_runtime(&fx.st);
+        let (_, answer) = press(
+            &fx,
+            "show-1396",
+            json!({"library":"series","revision":1,"season":1,"episode":1}),
+        )
+        .await;
+        run.stop().await;
+        assert_eq!(only(&answer)["decision"]["action"], "take", "{answer}");
+        assert_eq!(
+            (grabs(&fx.t.pool).await, adds(&fx.recorded)),
+            (i64::from(consistent), usize::from(consistent)),
+            "{answer}"
+        );
+        fx.t.drop_db().await;
+    }
 }

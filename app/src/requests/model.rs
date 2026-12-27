@@ -258,7 +258,7 @@ pub struct DiscoverResponse {
 // Singularr Requests (the public face) -----------------------------------------------------------
 
 /// A request asked for on Singularr Requests: an intent, and what the full process made of it.
-/// In R1 (shadow) nothing is sent: `outcome.would_send` is what would go to Seerr.
+/// A recorded preview alone does not establish delivery. See `outcome.connected` for a handoff.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema, sqlx::FromRow))]
 pub struct RequestIntent {
@@ -290,7 +290,7 @@ pub struct RequestIntent {
     pub state: String,
     pub processed_at: Option<DateTime<Utc>>,
     /// The season gate's outcome (`gate`), what would be sent (`would_send`, absent when the
-    /// gate declines everything) and `sent`, false in R1; `auto_approve` when its viewer was set to
+    /// gate declines everything) and `sent`, true only after confirmation. `auto_approve` when its viewer was set to
     /// automatic approval as it was read (a Native request, approved by the fulfillment).
     #[cfg_attr(feature = "ssr", schema(value_type = Option<Object>))]
     pub outcome: Option<serde_json::Value>,
@@ -321,6 +321,14 @@ pub struct RequestIntent {
     )]
     #[cfg_attr(feature = "ssr", sqlx(default))]
     pub native_seasons: Option<Vec<i32>>,
+    /// The movie edition chosen at approval. Only on the owner's workspace list.
+    #[serde(
+        default,
+        rename = "nativeEdition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "ssr", sqlx(skip))]
+    pub native_edition: Option<String>,
 }
 
 /// Filters of `GET /api/v1/requests/intents`.
@@ -328,6 +336,8 @@ pub struct RequestIntent {
 #[cfg_attr(feature = "ssr", derive(utoipa::IntoParams))]
 #[cfg_attr(feature = "ssr", into_params(parameter_in = Query))]
 pub struct IntentQuery {
+    /// One request by its stable intent id, within the selected scope.
+    pub id: Option<i64>,
     /// Limit the page and total to individual episodes with `scope=episode`, or to the requests
     /// fulfilled by Singularr Native with `scope=native`.
     pub scope: Option<String>,
@@ -392,6 +402,18 @@ pub struct FaceDiscoverItem {
     pub rating: Option<f64>,
     pub poster_path: Option<String>,
     pub backdrop_path: Option<String>,
+    #[serde(
+        default,
+        rename = "posterHash",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub poster_hash: Option<String>,
+    #[serde(
+        default,
+        rename = "backdropHash",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub backdrop_hash: Option<String>,
     pub fetched_at: DateTime<Utc>,
 }
 

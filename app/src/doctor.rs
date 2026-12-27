@@ -734,24 +734,19 @@ pub async fn run() -> ExitCode {
         .as_deref()
         .and_then(|path| std::fs::read_to_string(path).ok());
     let settings = Settings::new(&config, &ProcessEnv, instance_text.as_deref());
-    if let Some(pool) = backup_pool.as_ref()
-        && let Err(e) = settings.reload(pool).await
-    {
-        report.line(
-            Level::Warn,
-            "Queue roots",
-            &format!("The saved settings could not be read: {e}"),
-            Some("Check the database user's rights"),
-        );
-    }
+    let saved_roots_read = match backup_pool.as_ref() {
+        Some(pool) => settings.reload(pool).await.is_ok(),
+        None => false,
+    };
     let processing = flows::setup(config.flows_path.as_deref(), &settings, true).await;
     let processor = engines
         .processors
         .iter()
         .any(|p| p.kind() == singularr::processing::controller::WORKER);
-    for l in processing_setup::doctor_lines(
+    for l in processing_setup::checked_roots(
         &processing,
         processor,
+        saved_roots_read,
         &processing_setup::Mounts::read(),
         &processing_setup::own_folders(&config),
     ) {

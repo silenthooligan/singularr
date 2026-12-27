@@ -95,7 +95,7 @@ pub fn released(dates: &Dates, now: DateTime<Utc>) -> bool {
 
 /// A held file as a decision reads it: its name, its edition, the release as held, and what is
 /// known of it beyond its name, read with the title's tags.
-fn held_file(row: store::CopyRow, editions: &EditionList, tags: &[String]) -> HeldFile {
+pub(crate) fn held_file(row: store::CopyRow, editions: &EditionList, tags: &[String]) -> HeldFile {
     let parsed = row.held();
     HeldFile {
         name: row
@@ -120,8 +120,8 @@ fn held_file(row: store::CopyRow, editions: &EditionList, tags: &[String]) -> He
 }
 
 /// What a Native library holds for what is searched: the files of its media server section for
-/// the movie or the one episode, read with the title's tags; else, when the section holds the
-/// title, a current file that was not read; else nothing.
+/// the movie or the one episode, read with the title's tags. Without a matching file, a held
+/// movie or an incomplete episode inventory leaves the file unknown.
 pub async fn holding(
     pool: &PgPool,
     library: &DefinedLibrary,
@@ -129,6 +129,72 @@ pub async fn holding(
     episode: Option<(i32, i32)>,
     editions: &EditionList,
     tags: &[String],
+) -> AppResult<Holding> {
+    search_holding(pool, library, title_id, episode, editions, tags, None).await
+}
+
+/// A failed request may still need another edition. Require agreement
+/// between the catalog, Plex, explicit tags and every named cut. The
+/// winning display label alone hides secondary and conflicting names.
+fn clearly_different(row: &store::CopyRow, editions: &EditionList, wanted: &str) -> bool {
+    let key = &row.edition_key;
+    if !row.edition_marked
+        || key == wanted
+        || editions.get(wanted).is_none()
+        || editions.get(key).is_none()
+    {
+        return false;
+    }
+    let agrees = |read: &singularr_core::edition::EditionRead| {
+        let cuts = singularr_core::decision::cuts_named(editions, read);
+        cuts.len() == 1 && cuts[0] == *key
+    };
+    if !editions
+        .read_text(&row.edition_label)
+        .as_ref()
+        .is_some_and(agrees)
+    {
+        return false;
+    }
+    let name = row
+        .relative_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let mut evidence = false;
+    for read in [
+        row.arr_edition
+            .as_deref()
+            .and_then(|t| editions.read_text(t)),
+        row.edition_tag
+            .as_deref()
+            .and_then(|t| editions.read_text(t)),
+        Some(editions.read_release(&row.parsed())),
+        Some(editions.read_release(&row.held())),
+        Some(editions.read_file(name)),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|r| r.marked)
+    {
+        if !agrees(&read) {
+            return false;
+        }
+        evidence = true;
+    }
+    evidence
+}
+
+/// For a requested movie replacement the same check runs before
+/// searching, when making the decision and before queuing the grab.
+pub(crate) async fn search_holding(
+    pool: &PgPool,
+    library: &DefinedLibrary,
+    title_id: Option<i64>,
+    episode: Option<(i32, i32)>,
+    editions: &EditionList,
+    tags: &[String],
+    replacement: Option<&str>,
 ) -> AppResult<Holding> {
     let Some(title_id) = title_id else {
         return Ok(Holding::Nothing);
@@ -142,19 +208,34 @@ pub async fn holding(
             page: None,
             per_page: None,
         };
-        let (rows, _) =
-            store::title_copies(pool, title_id, &q, Paging::new(Some(1), Some(200))).await?;
-        for row in rows {
-            if episode.is_some_and(|(_, e)| !row.episode_numbers.contains(&e)) {
-                continue;
+        for page in 1.. {
+            let paging = Paging::new(Some(page), Some(200));
+            let (rows, total) = store::title_copies(pool, title_id, &q, paging).await?;
+            let read = i64::from(paging.page) * i64::from(paging.per_page);
+            let last = rows.len() < paging.per_page as usize || read >= total;
+            for row in rows {
+                if episode.is_some_and(|(_, e)| !row.episode_numbers.contains(&e)) {
+                    continue;
+                }
+                if replacement.is_some_and(|key| !clearly_different(&row, editions, key)) {
+                    return Ok(Holding::Unread);
+                }
+                files.push(held_file(row, editions, tags));
             }
-            files.push(held_file(row, editions, tags));
+            if last {
+                break;
+            }
         }
     }
     if !files.is_empty() {
         return Ok(Holding::Files(files));
     }
-    Ok(if store::native_holds(pool, &library.id, title_id).await? {
+    let unknown = if episode.is_some() {
+        store::episode_unknown(pool, &library.id, title_id, episode, None).await?
+    } else {
+        store::native_holds(pool, &library.id, title_id).await?
+    };
+    Ok(if unknown {
         Holding::Unread
     } else {
         Holding::Nothing
@@ -162,7 +243,7 @@ pub async fn holding(
 }
 
 /// What a Native library holds of a whole show, read once: each episode's files in its media
-/// server section, and whether the section holds the show.
+/// server section, and whether gaps in the listing are unverified.
 pub struct ShowHolding {
     files: BTreeMap<(i32, i32), Vec<HeldFile>>,
     held: bool,
@@ -222,7 +303,8 @@ pub async fn show_holding(
             }
         }
     }
-    out.held = store::native_holds(pool, &library.id, title_id).await?;
+    let read: Vec<_> = out.files.keys().copied().collect();
+    out.held = store::episode_unknown(pool, &library.id, title_id, None, Some(&read)).await?;
     Ok(out)
 }
 
@@ -331,9 +413,45 @@ pub fn movie_state(
     }
 }
 
+/// An ordinal by itself cannot transfer an override to a different episode.
+/// Keep both the old choice and any newly occupied slot visible for review.
+pub(crate) fn calendar_issue(
+    record: &crate::metadata::record::SeasonRecord,
+    choices: &[store::MonitoringRow],
+    library: &str,
+) -> Option<&'static str> {
+    let mut ids = BTreeMap::new();
+    let mut numbers = BTreeMap::new();
+    for row in &record.episodes {
+        if row.number <= 0
+            || numbers.insert(row.number, row.tmdb_episode_id).is_some()
+            || row
+                .tmdb_episode_id
+                .is_some_and(|id| ids.insert(id, row.number).is_some())
+        {
+            return Some("Episode identity is ambiguous");
+        }
+    }
+    for c in choices.iter().filter(|c| c.library_id == library) {
+        let (Some(n), Some(e)) = (c.season, c.episode) else {
+            continue;
+        };
+        if n == record.number
+            && (c.episode_tmdb_id.is_none() || numbers.get(&e) != Some(&c.episode_tmdb_id))
+            || c.episode_tmdb_id.is_some_and(|id| {
+                ids.get(&id)
+                    .is_some_and(|num| (n, e) != (record.number, *num))
+            })
+        {
+            return Some("Review episode order and saved overrides");
+        }
+    }
+    None
+}
+
 /// An episode's state in a library, as a movie's ([`movie_state`]) with its own words: Not aired
 /// ([`aired`]) without a file, whatever the media server holds of the show; Unverified for an
-/// aired episode of a show the media server holds.
+/// aired episode when the media server's inventory is incomplete.
 pub fn episode_state(
     monitored: bool,
     has_aired: bool,
@@ -447,6 +565,7 @@ mod tests {
             library_id: "series".into(),
             season,
             episode,
+            episode_tmdb_id: None,
             monitored,
             set_by: "user:owner@example.com".into(),
             set_at: Utc::now(),

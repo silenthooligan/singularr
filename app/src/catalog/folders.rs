@@ -196,7 +196,10 @@ fn one_scan(a: &str, b: &str) -> bool {
 /// scan reads with, carries why (`overlap`): its scan fails and changes nothing, and no folder
 /// is left out of a walk while its rows stay known. Add library and the editor refuse such
 /// folders; the data may hold them anyway.
-pub async fn active(pool: &PgPool, kinds: &[&str]) -> Result<Vec<FolderLibrary>, sqlx::Error> {
+pub async fn active<'e>(
+    pool: impl PgExecutor<'e>,
+    kinds: &[&str],
+) -> Result<Vec<FolderLibrary>, sqlx::Error> {
     let all = listed(pool, &FOLDER_KINDS).await?;
     let mut out = Vec::new();
     for (i, library) in all.iter().enumerate() {

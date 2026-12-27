@@ -1,0 +1,32 @@
+/* File name comparison on the title page. */
+@layer pages {
+  .mq-rename { font-size: var(--fs-md); overflow-wrap: anywhere; }
+  .mq-rename p + p { color: var(--text-2); margin-block-start: 4px; }
+  .mq-rename .mq-rename-limit, .mq-rename strong { color: var(--warn); }
+  .mq-rename-bar { display: flex; align-items: center; gap: 10px; margin-block: 16px 10px; }
+  .mq-rename-bar label { display: flex; flex: 1; min-width: 0; align-items: center; gap: 10px; }
+  .mq-rename-bar select { min-width: 0; inline-size: min(100%, 440px); text-overflow: ellipsis; }
+  .mq-rename-bar span, .mq-rename td span { color: var(--text-2); font-size: var(--fs-sm); }
+  .mq-rename-list { max-block-size: min(53dvh, 620px); overflow: auto; }
+  .mq-rename table { width: 100%; table-layout: fixed; text-align: start; border-spacing: 0; }
+  .mq-rename th { position: sticky; top: 0; background: var(--head); text-align: start; }
+  .mq-rename th:last-child { width: 18%; }
+  .mq-rename th, .mq-rename td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .mq-rename td span, .mq-rename strong { display: block; margin-bottom: 4px; }
+  .mq-rename tr[data-status="changed"] td:nth-child(2) { color: var(--ok); }
+  .mq-dialog:has(.mq-rename) { inline-size: min(1100px, calc(100vw - 48px)); }
+}
+
+@media (min-width: 901px) {
+  .mq-placed-files { display: grid; gap: 10px; padding: 14px 16px; margin-block: 12px; }
+  .mq-placed-files h3 { font-size: var(--fs-sm); color: var(--text-2); margin: 0; }
+  @media (min-width: 901px) {
+    .mq-ep .mq-copy-name, .mq-placed-files .mq-copy-name { min-width: 0; }
+    .mq-ep .mq-copy-name > small { min-width: 0; }
+    .mq-score-guide { padding-block: 12px; }
+    .mq-score-guide p { margin-block: 8px; }
+    .mq-score-guide strong { color: var(--text); }
+  }
+  .mq-placed-files > div { display: grid; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
+  .mq-placed-files .mq-copy-filename { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}

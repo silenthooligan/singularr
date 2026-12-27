@@ -174,7 +174,7 @@ fn refused(res: &OutResponse, config: &GuidesConfig, missing: String) -> Failure
                 error: match reset {
                     Some(at) => format!(
                         "GitHub's limit of calls from this address is used up until {} UTC",
-                        at.format("%H:%M")
+                        at.format("%Y-%m-%d %H:%M:%S")
                     ),
                     None => "GitHub's limit of calls from this address is used up".to_string(),
                 },
@@ -1264,7 +1264,7 @@ mod tests {
             limited.error,
             format!(
                 "GitHub's limit of calls from this address is used up until {} UTC",
-                reset.format("%H:%M")
+                reset.format("%Y-%m-%d %H:%M:%S")
             )
         );
         let wait = limited.again.unwrap();

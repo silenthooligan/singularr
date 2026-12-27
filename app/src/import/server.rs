@@ -283,7 +283,26 @@ pub(super) async fn placed(
     let (mut title, mut edition, mut unopened) = (false, false, false);
     let default = deps.editions.default_edition().key.clone();
     // A show's listings, read once for all its placed files.
-    let mut episodes: Option<plex::Episodes> = None;
+    let episodes = if row.show() {
+        let files: Vec<_> = wanted
+            .iter()
+            .filter(|f| f.state == "placed" && f.season.is_some() && !f.episodes.is_empty())
+            .filter_map(placed_file)
+            .collect();
+        if files.is_empty() {
+            None
+        } else {
+            match plex.episodes(&at.section, row.tmdb_id, &files).await {
+                Ok(listed) => Some(listed),
+                Err(e) => {
+                    tracing::debug!(import = row.id, error = %e, "Plex could not be read");
+                    return Ok(next.waiting(Wait::of("plex_unavailable", UNAVAILABLE_WORDS)));
+                }
+            }
+        }
+    } else {
+        None
+    };
     let mut files = next.files.clone();
     for f in files
         .iter_mut()
@@ -295,21 +314,10 @@ pub(super) async fn placed(
         let shown = match (row.show(), f.season, f.episodes.first()) {
             (false, _, _) => plex.movie_shown(&at.section, row.tmdb_id, file).await,
             (true, Some(season), Some(episode)) => {
-                if episodes.is_none() {
-                    match plex.episodes(&at.section, row.tmdb_id).await {
-                        Ok(listed) => episodes = Some(listed),
-                        Err(e) => {
-                            tracing::debug!(import = row.id, error = %e, "Plex could not be read");
-                            return Ok(
-                                next.waiting(Wait::of("plex_unavailable", UNAVAILABLE_WORDS))
-                            );
-                        }
-                    }
-                }
-                match &episodes {
-                    Some(listed) => plex.episode_shown(listed, season, *episode, file).await,
-                    None => continue,
-                }
+                let Some(listed) = &episodes else {
+                    continue;
+                };
+                plex.episode_shown(listed, season, *episode, file).await
             }
             (true, _, _) => continue,
         };

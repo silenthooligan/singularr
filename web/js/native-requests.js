@@ -1,4 +1,4 @@
-/* Requests fulfilled by Singularr Native: a viewer's request on a Native library. The owner
+/* Requests fulfilled by Singularr: a viewer's request on a Native library. The owner
    approves it (its scope monitored, searched at once) or declines it with a reason the viewer
    reads; one that holds or failed is searched again or retried under the same request. Its
    state is the one the viewer reads in My requests. */
@@ -25,12 +25,15 @@
     const scope = Array.isArray(i.nativeSeasons) ? i.nativeSeasons : i.seasons;
     const seasons = Array.isArray(scope) ? scope.filter(n => Number.isInteger(n) && n >= 0) : [];
     const gate = i.outcome?.gate;
-    const trimmed = gate?.result === 'trim' && typeof gate.reason === 'string' ? gate.reason : '';
+    const trimmed = gate?.result === 'trim' && typeof gate.reason === 'string' ? gate.reason : typeof i.trimmed === 'string' ? i.trimmed : '';
     const episode = i.kind === 'show' && seasons.length === 1 && positive(i.episode_number) ? i.episode_number : null;
     return {
       id: 'native-' + i.id, nativeId: i.id, kind: i.kind,
+      managerChoice: i.managerChoice === true, tmdbId: i.tmdb_id, season: seasons[0], episode,
+      intakeFailed: i.nativeState === 'failed' && i.state === 'failed' && !Array.isArray(i.nativeSeasons),
       title: { id: i.kind + '-' + i.tmdb_id, kind: i.kind, title: i.title || (i.kind === 'show' ? 'Show ' : 'Movie ') + i.tmdb_id, year: i.year },
       by: { name: i.requested_by }, at: i.asked_at, status: i.nativeState, reason: typeof i.nativeReason === 'string' ? i.nativeReason : '', trimmed,
+      edition: i.kind === 'movie' && typeof i.nativeEdition === 'string' ? i.nativeEdition : '',
       code: episode ? code(seasons[0], episode) : '',
       what: i.kind !== 'show' ? undefined : episode ? { type: 'episodes', items: [{ season: seasons[0], episodes: [episode] }] } : { type: 'seasons', seasons },
     };
@@ -69,54 +72,101 @@
   /* The drawer of one request: its state and reason, and what the owner may do now. */
   function open(row, changed, closed) {
     const id = row.nativeId;
-    const drawer = MQ.drawer({ title: 'Viewer request', sub: 'Singularr Native', cls: 'rq-native-drawer',
+    let busy = false;
+    const drawer = MQ.drawer({ title: 'Viewer request', sub: 'Singularr', cls: 'rq-native-drawer',
       body: html`<div data-native-body></div>`, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Close</button>`,
-      onClose: closed });
+      canClose: () => !busy, onClose: closed });
     const host = $('[data-native-body]', drawer.el);
-    let state = row.status, reason = row.reason, busy = false;
+    let state = row.status, reason = row.reason;
+    let edition = row.edition, choices = null, selected = '';
+    // Intake failed before approval. No search or import ran for this request.
+    const available = () => row.intakeFailed ? {} : actions(state);
     function render(message = '', focus = false) {
-      const can = actions(state);
+      const can = available();
       host.innerHTML = String(html`<section class="rq-native"><header><h3 tabindex="-1">${row.title.title}</h3>
           ${row.code ? html`<span class="ep-scope">${row.code}</span>` : ''}
           <a class="mq-link" href="${MQ.link(row.title.id)}">Open ${row.kind === 'show' ? 'show' : 'movie'}</a></header>
         <div class="rq-native-state">${badge(state)}${reason ? html`<p data-native-reason>${reason}</p>` : ''}</div>
         ${row.what?.type === 'seasons' ? html`<p data-native-scope>${row.what.seasons.length === 1 ? 'Season' : 'Seasons'} ${row.what.seasons.join(', ')}</p>` : ''}
         ${row.trimmed ? html`<p data-native-trim>${row.trimmed}</p>` : ''}
+        ${can.approve && row.kind === 'movie' ? html`<div class="rq-edition">
+          <label for="rq-native-edition">Movie edition</label>
+          <select class="mq-input" id="rq-native-edition" disabled aria-describedby="rq-edition-help"><option value="">Any edition</option></select>
+          <small id="rq-edition-help" class="faint" role="status">Loading editions…</small>
+        </div>` : edition ? html`<p class="rq-edition">Movie edition <strong data-native-edition>${edition}</strong></p>` : ''}
+        <div data-deliveries></div>
+        ${can.retry && MQ.delivery?.enabled() ? html`<dl class="rq-guidance" id="request-retry-hint">
+          <dt>Retry request</dt><dd>Recheck a failed import or start a new search.</dd>
+          <dt>Search again</dt><dd>Look for another release.</dd>
+          <dt>Retry import</dt><dd>Check the same download in Download history.</dd>
+        </dl>` : ''}
         <div class="rq-native-acts">
           ${can.approve ? html`<button type="button" class="mq-btn mq-btn--primary" data-native-act="approve">Approve</button>` : ''}
+          ${can.retry ? html`<button type="button" class="mq-btn" data-native-act="retry">Retry request</button>` : ''}
           ${can.search ? html`<button type="button" class="mq-btn" data-native-act="search">Search again</button>` : ''}
-          ${can.retry ? html`<button type="button" class="mq-btn" data-native-act="retry">Retry</button>` : ''}
         </div>
         ${can.decline ? html`<div class="rq-native-decline"><label for="rq-native-reason">Reason</label>
           <textarea id="rq-native-reason" class="mq-input" maxlength="500" rows="2"></textarea>
           <button type="button" class="mq-btn" data-native-act="decline" disabled>Decline</button></div>` : ''}
         <p role="status" aria-live="polite" data-native-note tabindex="-1">${message}</p></section>`);
+      if ($('#request-retry-hint', host)) {
+        for (const button of host.querySelectorAll('.rq-native-acts button')) button.setAttribute('aria-describedby', 'request-retry-hint');
+      }
+      MQ.delivery?.attach($('[data-deliveries]', host), {intent:id});
+      showEditions();
       const text = $('#rq-native-reason', host);
       text?.addEventListener('input', () => { $('[data-native-act="decline"]', host).disabled = !text.value.trim(); });
       if (focus) (message ? $('[data-native-note]', host) : $('h3', host)).focus();
     }
+    // Populate the field in place. A late response must not replace the
+    // owner's reason for declining or change a decision already in flight.
+    function showEditions() {
+      const select = $('#rq-native-edition', host);
+      if (!select || !choices || busy || !host.isConnected) return;
+      for (const item of choices) select.add(new Option(item.label, item.key));
+      select.value = selected;
+      select.disabled = !choices.length;
+      select.addEventListener('change', () => { selected = select.value; });
+      $('#rq-edition-help', host).textContent = choices.length
+        ? 'Choose a specific cut to request only that edition.'
+        : 'Couldn’t load editions. Approval will allow any edition.';
+    }
+    async function loadEditions() {
+      try {
+        const rules = await MQ.fetchJson('/rules', { tries: 1 });
+        choices = rules.editions.filter(e => typeof e?.key === 'string' && e.key && typeof e.label === 'string' && e.label);
+      } catch { choices = []; }
+      showEditions();
+    }
     async function act(action) {
-      if (busy || !actions(state)[action]) return;
+      if (busy || !available()[action]) return;
       const body = action === 'decline' ? { reason: $('#rq-native-reason', host)?.value.trim() || '' } : undefined;
       if (action === 'decline' && !body.reason) return;
       busy = true;
-      for (const control of host.querySelectorAll('button, textarea')) control.disabled = true;
+      const query = action === 'approve' && selected
+        ? '?' + new URLSearchParams({ edition: selected, editionLabel: choices.find(e => e.key === selected).label })
+        : '';
+      for (const control of host.querySelectorAll('button, textarea, select')) control.disabled = true;
+      for (const close of drawer.el.querySelectorAll('[data-close]')) close.disabled = true;
       $('[data-native-note]', host).textContent = 'Sending…';
-      const r = await MQ.send('POST', path + '/' + id + '/' + action, body, AbortSignal.timeout(45000), { redirect: 'error', mode: 'same-origin' });
+      const r = await MQ.send('POST', path + '/' + id + '/' + action + query, body, AbortSignal.timeout(45000), { redirect: 'error', mode: 'same-origin' });
       busy = false;
       if (!host.isConnected) return;
+      for (const close of drawer.el.querySelectorAll('[data-close]')) close.disabled = false;
       if (!r.ok || !valid(r.data, id)) {
         render(r.data?.detail || (r.status === 409 ? 'Request changed' : 'Couldn’t confirm the change'), true);
         return;
       }
       state = r.data.state; reason = r.data.reason || '';
-      changed({ ...row, status: state, reason });
+      if (row.kind === 'movie' && typeof r.data.edition === 'string') edition = r.data.edition;
+      changed({ ...row, status: state, reason, edition });
       render(label(state), true);
     }
     host.addEventListener('click', e => {
       const b = e.target.closest('[data-native-act]'); if (b && !b.disabled) act(b.dataset.nativeAct);
     });
     render();
+    if (available().approve && row.kind === 'movie') loadEditions();
   }
   MQ.nativeRequests = { enabled, list, mapped, label, badge, open };
 })();

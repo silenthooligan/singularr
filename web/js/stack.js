@@ -14,26 +14,26 @@
      fill or extend the role; types narrows them. adds: what adding one of those services changes, who decides and
      who writes files. */
   const ROLES = [
-    { id: 'server', label: 'Media server', note: 'Libraries, sessions and music', groups: ['server'] },
-    { id: 'downloads', label: 'Download clients', note: 'Torrent and Usenet clients for grabs', groups: ['downloads'] },
-    { id: 'indexers', label: 'Indexers', note: 'Newznab and Torznab feeds searched for releases', groups: ['indexers'],
+    { id: 'server', note: 'Libraries, sessions and music', groups: ['server'] },
+    { id: 'downloads', note: 'Torrent and Usenet clients for grabs', groups: ['downloads'] },
+    { id: 'indexers', note: 'Newznab and Torznab feeds searched for releases', groups: ['indexers'],
       adds: 'Indexers kept in an indexer manager' },
-    { id: 'catalog', label: 'Catalog', note: 'Titles, files and editions of each library', groups: ['managers'],
+    { id: 'catalog', note: 'Titles, files and editions of each library', groups: ['managers'],
       adds: 'A manager decides what to grab and upgrade' },
-    { id: 'search', label: 'Search', note: 'Release search and the choice of a release', groups: ['managers'],
+    { id: 'search', note: 'Release search and the choice of a release', groups: ['managers'],
       adds: 'A manager searches its own indexers and grabs' },
-    { id: 'import', label: 'Import', note: 'Completed downloads placed in a library', groups: ['managers', 'placement'],
+    { id: 'import', note: 'Completed downloads placed in a library', groups: ['managers', 'placement'],
       adds: 'A manager imports, renames and writes files' },
-    { id: 'requests', label: 'Request sources', note: 'Requests from viewers and their approval', groups: ['requests'],
+    { id: 'requests', note: 'Requests from viewers and their approval', groups: ['requests'],
       adds: 'A request service takes requests and decides approvals' },
-    { id: 'playback', label: 'Playback history', note: 'Plays, devices and delivery details', groups: ['playback'],
+    { id: 'playback', note: 'Plays, devices and delivery details', groups: ['playback'],
       adds: 'Earlier plays and devices, nothing written' },
-    { id: 'ratings', label: 'Ratings', note: 'Publisher scores on titles', groups: ['requests'], types: ['seerr'],
+    { id: 'ratings', note: 'Publisher scores on titles', groups: ['requests'], types: ['seerr'],
       adds: 'IMDb and Rotten Tomatoes scores, nothing written' },
-    { id: 'processing', label: 'Processing', note: 'Files processed after import', groups: ['processing'],
+    { id: 'processing', note: 'Files processed after import', groups: ['processing'],
       adds: 'A worker rewrites files after import' },
-    { id: 'metadata', label: 'Metadata providers', note: 'Titles, artwork, ratings and episode order', groups: ['metadata'] },
-  ];
+    { id: 'metadata', note: 'Titles, artwork, ratings and episode order', groups: ['metadata'] },
+  ].map(r => ({ ...r, label: MQ.roleLabels[r.id] }));
   /* What each path requires from outside, and what Singularr fills itself on it. Import is Singularr's own on Native
      only where the server imports (nativeImport). */
   const REQUIRED = { native: ['server', 'downloads', 'indexers'], connected: ['server', 'catalog', 'search', 'import'] };
@@ -56,9 +56,12 @@
   /** The path of an integrations answer: Native while the managers' group is Singularr's own. */
   const pathOf = d => ((d?.groups || []).some(g => g.id === 'managers' && g.native) ? 'native' : 'connected');
 
-  /** The state an integration shows in a role, on every page: Off where it is not configured and the role does not
-      require it, else its own (Healthy, Degraded, Offline). */
-  const stateOf = (r, i) => (configured(i) || r.required ? i.state : 'off');
+  /** Each instance has its own status. A required capability with no configured instance is a role gap. */
+  function stateOf(_role, i) {
+    if (!configured(i)) return 'off';
+    if (i.group === 'metadata' && i.state === 'ok' && !i.lastCheck) return 'configured';
+    return ['ok', 'down', 'warn'].includes(i.state) ? i.state : 'unverified';
+  }
 
   /** What Singularr does in a built-in role today, in one line; nothing where a fact it rests on is unknown. */
   function builtInLine(id, f, ctx) {
@@ -83,7 +86,7 @@
       actions), types, feeds (the direct indexers, null when unknown), placementWorker, nativeImport, portal}. */
   function build(f) {
     const path = f.path === 'connected' ? 'connected' : 'native';
-    const list = f.integrations || [];
+    const list = [...new Map((f.integrations || []).filter(i => i?.id).map(i => [i.id, i])).values()];
     const feeds = Array.isArray(f.feeds) ? f.feeds : [];
     const enabled = feeds.filter(x => x.enabled !== false).length;
     const live = group => list.filter(i => i.group === group && configured(i));
@@ -99,32 +102,40 @@
       const working = services.filter(configured);
       const builtIn = BUILT_IN[path].includes(r.id) && (r.id !== 'import' || !!f.nativeImport);
       const required = REQUIRED[path].includes(r.id);
-      /* A role on Native that only types selecting the Connected stack would fill (Import, while the server imports
+      /* A role on Native that only types selecting the External managers would fill (Import, while the server imports
          nothing): adding one leaves Native, so the role is Off here, not a step to take. */
       const fillers = (f.types || []).filter(t => r.groups.includes(t.group) && (!r.types || r.types.includes(t.type)));
       const leavesNative = path === 'native' && !builtIn && !required && fillers.length > 0 && fillers.every(t => t.selectsConnected);
       const roleFeeds = r.id === 'indexers' ? feeds : [];
       let line = builtIn ? builtInLine(r.id, f, ctx) : '';
-      let state = ['down', 'warn', 'ok'].find(s => working.some(i => i.state === s)) || '';
+      const health = working.map(i => stateOf(r, i));
+      let state = health.length ? (health.every(s => s === 'down') ? 'down'
+        : health.every(s => s === 'ok') ? 'ok'
+          : health.every(s => s === 'ok' || s === 'configured') ? 'configured' : 'warn') : '';
+      if (state === 'down' && (builtIn || (r.id === 'indexers' && enabled))) state = 'warn';
       if (r.id === 'downloads' && path === 'native' && working.length) {
         const able = working.filter(grab);
         const acting = able.filter(i => grab(i).access === 'act');
-        line = acting.length ? `Grabs sent to ${names(acting)}` : able.length ? 'Grabs need write access' : takers.length ? `Grabs need ${takers.join(' or ')}` : '';
+        line = acting.length ? (typeof matchMedia === 'function' && matchMedia('(min-width: 901px)').matches ? `Send access · ${names(acting)}` : `Grabs sent to ${names(acting)}`) : able.length ? 'Grabs need write access' : takers.length ? `Grabs need ${takers.join(' or ')}` : '';
         if (!able.length && state === 'ok') state = 'gap';
       }
       /* Native imports nothing until the server does: a completed download stays where the client put it. */
       if (r.id === 'import' && path === 'native' && !builtIn && !working.length) line = 'Downloads stay in the download client';
       /* The placement worker places a Native import's files once the owner allows its Place. */
       const worker = r.id === 'import' && path === 'native' ? working.find(i => i.type === 'placement') : null;
-      if (worker) line = (worker.actions || []).some(a => a.id === 'place' && a.access === 'act') ? 'Files placed by the placement worker' : 'Placing needs write access';
+      if (worker) {
+        const allowed = (worker.actions || []).some(a => a.id === 'place' && a.access === 'act');
+        const status = stateOf(r, worker);
+        line = allowed ? 'Placement permission on' : 'Placing needs write access';
+        line += status === 'ok' ? ' · Worker online' : status === 'down' ? ' · Worker offline' : ' · Check worker status';
+      }
       if (!state && roleFeeds.length) { state = enabled ? 'feeds' : 'paused'; line = enabled ? `${fmt.num(enabled)} enabled` : ''; }
       if (!state && r.id === 'indexers' && path === 'connected' && ctx.managers) { state = 'managed'; line = 'Indexers kept in each manager'; }
       if (!state) state = builtIn ? 'native' : required ? (r.id === 'indexers' && !ctx.feedsKnown ? 'unknown' : 'missing') : 'off';
       /* Direct indexers that could not be read are neither none nor some. */
       if (state === 'unknown') line = "Couldn't load indexers";
-      /* A role needs attention when what fills it fails, or when a required role is empty or incomplete. An
-         integration listed without its settings counts in a required role only (stateOf). */
-      const attention = ['down', 'warn', 'missing', 'gap', 'paused'].includes(state) || (required && services.some(i => !configured(i)));
+      /* Missing configuration belongs to the role. An unused instance alongside a working one is optional. */
+      const attention = ['down', 'warn', 'missing', 'gap', 'paused'].includes(state);
       return {
         ...r, path, services, working, feeds: roleFeeds, builtIn, required, leavesNative, line, state, attention,
         word: state in WORDS ? WORDS[state] : MQ.state(state).label,
@@ -143,6 +154,26 @@
       and are asked for once, under Catalog. Home lists these; the sidebar counts them. */
   const lacking = roles => (roles || []).filter(r => r.required && ['missing', 'gap', 'paused'].includes(r.state) && Object.values(PRIMARY).includes(r.id));
 
+  /** One entry per instance, with all its roles. A check and a successful sync are independent timestamps.
+      Keep unavailable readings separate from optional setup and a required role with no provider. */
+  function inventory(roles) {
+    const byId = new Map();
+    for (const r of roles) for (const i of r.services) {
+      let row = byId.get(i.id);
+      if (!row) {
+        const state = stateOf(r, i);
+        row = { ...i, state, primary: PRIMARY[i.group] || r.id, roles: [], attention: !['ok', 'off', 'configured'].includes(state) };
+        byId.set(i.id, row);
+      }
+      row.roles.push(r.id);
+    }
+    const services = [...byId.values()];
+    const issues = services.filter(i => i.attention);
+    const gaps = lacking(roles);
+    const unknown = roles.filter(r => r.state === 'unknown');
+    return { services, issues, gaps, unknown };
+  }
+
   /** The facts of an installation for build: the integrations answer (read when not given), the direct indexers
       and the portal of the workspace record. In the demo the sample answer stands for the server's. Null when the
       integrations cannot be read. */
@@ -151,22 +182,22 @@
       answer !== undefined ? answer : MQ.live ? MQ.fetchJson('/integrations').catch(() => null) : MQ.maybe('integrations.json'),
       MQ.live ? MQ.send('GET', '/indexers').then(r => (r.ok && Array.isArray(r.data) ? r.data : null), () => null) : Promise.resolve([]),
     ]);
-    if (!d || !Array.isArray(d.integrations)) return null;
+    if (!valid(d)) return null;
     const types = new Map((d.types || []).map(t => [t.type, t]));
     const integrations = d.integrations.map(i => ({ ...i, group: i.group || types.get(i.type)?.group || 'other', typeLabel: types.get(i.type)?.label || i.type }));
     return { path: pathOf(d), integrations, types: d.types || [], feeds, placementWorker: !!d.placementWorker, nativeImport: !!d.nativeImport, portal: ws?.portal || null, answer: d };
   }
 
-  /* A change of management path. The Connected stack needs a configured manager, as the server says; a switch is
+  /* A change of management path. The External managers needs a configured manager, as the server says; a switch is
      asked about first, in the words of who decides what to grab and who writes the files on the path taken. A change
      of path removes no title. */
   const NEEDS_MANAGER = 'Needs a configured Radarr or Sonarr';
-  /** The managers configured in an integrations answer: its integrations of a type that selects the Connected stack. */
+  /** The managers configured in an integrations answer: its integrations of a type that selects the External managers. */
   const managersOf = d => {
     const selecting = new Set((d?.types || []).filter(t => t.selectsConnected).map(t => t.type));
     return (d?.integrations || []).filter(i => selecting.has(i.type) && configured(i));
   };
-  /** The managers to add where the Connected stack has none, as Setup offers them: a link to each one's form in
+  /** The managers to add where the External managers has none, as Setup offers them: a link to each one's form in
       Settings. types: the integrations answer's types. */
   const managerLinks = types => (types || []).filter(t => t.selectsConnected)
     .map(t => MQ.html`<a class="mq-chip" href="${MQ.to('settings')}#tab=integrations&configure=${encodeURIComponent(t.type)}">${t.label}</a>`);
@@ -176,12 +207,15 @@
     && (i.actions || []).some(a => a.id === 'place' && a.access === 'act'));
   /** Asks before the management path changes to `to`; resolves true when the switch goes ahead. placed: the placement
       worker copies a completed download into the library (places); else it stays in the download client. */
-  const confirmPath = (to, placed) => MQ.ask(
-    to === 'connected' ? 'Switch to the Connected stack?' : 'Switch to Singularr Native?',
+  const confirmPath = (to, placed) => MQ.pathImpact?.enabled() ? MQ.pathImpact.review(to, placed) : MQ.ask(
+    to === 'connected' ? 'Use Radarr or Sonarr by default?' : 'Use Singularr by default?',
     `${to === 'connected' ? 'Radarr and Sonarr decide what to grab and write the files'
       : placed ? 'Built-in search decides what to grab and completed downloads are copied into the library'
         : 'Built-in search decides what to grab and completed downloads stay in the download client'}; no title is removed`,
     'Switch path');
 
-  MQ.stack = { ROLES, PRIMARY, NEEDS_MANAGER, build, facts, lacking, pathOf, status, stateOf, listWords, managersOf, managerLinks, places, confirmPath, role: id => ROLES.find(r => r.id === (ALIAS[id] || id)) };
+  const valid = d => Array.isArray(d?.integrations) && d.integrations.every(i => typeof i?.id === 'string' && i.id)
+    && Array.isArray(d.groups) && d.groups.every(g => g?.id);
+
+  MQ.stack = { valid, ROLES, PRIMARY, NEEDS_MANAGER, build, facts, inventory, lacking, pathOf, status, stateOf, listWords, managersOf, managerLinks, places, confirmPath, role: id => ROLES.find(r => r.id === (ALIAS[id] || id)) };
 })();

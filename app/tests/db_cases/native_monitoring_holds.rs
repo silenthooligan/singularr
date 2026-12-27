@@ -148,6 +148,15 @@ async fn a_choice_that_goes_off_keeps_its_title_and_reads_unmonitored() {
     let added = put_ok(&fx, "movie-605", films(true)).await;
     let brought = added["titleId"].as_i64();
     assert!(brought.is_some(), "{added}");
+    for (library, expected) in [("films", 1), ("another-library", 0)] {
+        let path = format!("/api/v1/titles?kind=movie&library={library}&q=tmdb:605");
+        let (status, _, page) = call(&fx.app, "GET", &path, &OWNER, None).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["total"], expected, "{page}");
+    }
+    let path = format!("/api/v1/titles/{}", brought.unwrap());
+    let (_, _, held) = call(&fx.app, "GET", &path, &OWNER, None).await;
+    assert_eq!(held["server_libraries"], json!([]));
     for (title, id) in [("movie-603", listed), ("movie-605", brought)] {
         let off = put_ok(&fx, title, films(false)).await;
         assert_eq!(off["titleId"].as_i64(), id, "{off}");

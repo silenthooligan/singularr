@@ -92,7 +92,7 @@ def check(browser, base, width):
     panel = page.get_by_role("region",name="Storage check")
     row = panel.get_by_role("row")
     expect(row.filter(has_text="/imports/tv")).to_contain_text("Mount the import folder read-write.")
-    expect(panel).to_contain_text("Singularr Native")
+    expect(panel).to_contain_text("Singularr")
     expect(panel).to_contain_text("1 blocked")
     expect(panel).to_contain_text("1 unverified")
     assert reads == [None]
@@ -101,7 +101,7 @@ def check(browser, base, width):
     page.goto(base + "/activity")
     tab = page.get_by_role("tab",name="Storage",exact=True)
     tab.press("Enter")
-    expect(panel).to_contain_text("Connected stack")
+    expect(panel).to_contain_text("External managers")
     expect(row.filter(has_text="Radarr")).to_contain_text("/library/movies")
     expect(row.filter(has_text="Radarr")).to_contain_text("Review the manager path mapping.")
     expect(row.filter(has_text="qBittorrent")).to_contain_text("Free space unknown")
@@ -116,6 +116,9 @@ def check(browser, base, width):
     expect(row.filter(has_text="/media/shows")).to_contain_text("Free space in the Shows library.")
     expect(row.filter(has_text="/media/shows")).to_contain_text("Blocked")
     assert reads[-1] == int(gib*2.5)
+    if width >= 901:
+        folders = panel.locator("[data-storage-route]")
+        expect(folders).to_have_attribute("href", "/settings#tab=folders&requiredBytes=" + str(int(gib*2.5)))
     layout("activity")
     if width <= 720:
         panel.get_by_role("combobox",name="Sort by").select_option("availableBytes")
@@ -149,10 +152,12 @@ def check(browser, base, width):
     size.fill("")
     refresh.press("Enter")
     expect(panel).to_contain_text("No storage folders reported")
+    if width >= 901:
+        expect(folders).to_have_attribute("href", "/settings#tab=folders")
     state["reply"] = "ok"
     refresh.press("Enter")
     expect(row.filter(has_text="/media/shows")).to_contain_text("Ready")
-    page.get_by_role("tab",name="History",exact=True).click()
+    page.get_by_role("tab",name="Download history" if width >= 901 else "History",exact=True).click()
     expect(panel).to_have_count(0)
     expect(page.get_by_role("searchbox",name="Filter",exact=True)).to_be_visible()
     page.get_by_role("tab",name="Queue",exact=False).click()
@@ -163,18 +168,26 @@ def check(browser, base, width):
     link.press("Enter")
     expect(row.filter(has_text="/media/shows")).to_contain_text("Blocked")
     assert reads[-1] == download["size"]
+    if width >= 901:
+        expect(folders).to_have_attribute("href", "/settings#tab=folders&requiredBytes=" + str(download["size"]))
+        size.fill("4.5")
+        size.press("Enter")
+        expect(folders).to_have_attribute("href", "/settings#tab=folders&requiredBytes=" + str(int(gib*4.5)))
+        expect(refresh).to_be_enabled()
+        folders.press("Enter")
+        expect(page).to_have_url(base + "/settings#tab=folders&requiredBytes=" + str(int(gib*4.5)))
     expect(page.get_by_role("dialog")).to_have_count(0)
     count = len(reads)
     state["kind"] = "key"
     page.goto("about:blank")
     page.goto(base + "/activity#tab=storage")
-    expect(page.get_by_role("tab",name="History",exact=True)).to_be_visible()
+    expect(page.get_by_role("tab",name="Download history" if width >= 901 else "History",exact=True)).to_be_visible()
     expect(tab).to_have_count(0)
     assert len(reads) == count
     for grant in ("library","all"):
         state["grants"] = [{"area":grant}]
         page.reload()
-        expect(panel).to_contain_text("Connected stack")
+        expect(panel).to_contain_text("External managers")
         expect(row.filter(has_text="Radarr")).to_contain_text("/library/movies")
     assert not errors, errors
     page.close()

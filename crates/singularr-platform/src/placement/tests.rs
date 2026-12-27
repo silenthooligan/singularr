@@ -591,13 +591,51 @@ fn served(roots: &WriterRoots) -> (Library, PathBuf) {
     let socket = dir.join("writer.sock");
     let (path, serving) = (socket.clone(), roots.clone());
     std::thread::spawn(move || super::socket::serve(&path, serving));
-    for _ in 0..150 {
-        if socket.exists() {
-            break;
+    let ipc = Library(dir);
+    wait_for_worker(std::time::Duration::from_secs(3), || {
+        super::socket::ping(&socket)
+    })
+    .expect("placement worker did not answer its startup ping");
+    (ipc, socket)
+}
+
+// The socket path may appear before the worker is listening.
+fn wait_for_worker(
+    timeout: std::time::Duration,
+    mut ping: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    use io::ErrorKind::{ConnectionRefused, NotFound};
+    let start = std::time::Instant::now();
+    loop {
+        match ping() {
+            Err(e) if matches!(e.kind(), NotFound | ConnectionRefused) => {
+                let delay = std::time::Duration::from_millis(20);
+                if timeout.saturating_sub(start.elapsed()) <= delay {
+                    return Err(e);
+                }
+                std::thread::sleep(delay);
+            }
+            result => return result,
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    (Library(dir), socket)
+}
+
+#[test]
+fn startup_waits_for_an_answer_even_after_the_socket_appears() {
+    use io::ErrorKind::{ConnectionRefused, NotFound, PermissionDenied};
+    use std::time::Duration;
+
+    let mut replies = [Err(NotFound.into()), Err(ConnectionRefused.into()), Ok(())].into_iter();
+    wait_for_worker(Duration::from_secs(3), || replies.next().unwrap()).unwrap();
+    assert_eq!(replies.len(), 0);
+
+    let mut refused = [Err(ConnectionRefused.into())].into_iter();
+    let err = wait_for_worker(Duration::ZERO, || refused.next().unwrap()).unwrap_err();
+    assert_eq!(err.kind(), ConnectionRefused);
+
+    let mut denied = [Err(PermissionDenied.into())].into_iter();
+    let err = wait_for_worker(Duration::from_secs(3), || denied.next().unwrap()).unwrap_err();
+    assert_eq!(err.kind(), PermissionDenied);
 }
 
 /// One request line to the worker and its answer line.
@@ -785,6 +823,82 @@ fn an_install_into_an_empty_slot_keeps_no_second_name_once_recorded() {
 }
 
 #[test]
+fn a_remount_after_folder_creation_holds_the_job_before_staging() {
+    let (_area, roots, _) = fixture();
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    let dir = job_dir(&roots, &job);
+    super::filesystem::look_after_folders(Box::new(|roots, request| {
+        super::filesystem::simulate_remount(Some(&job_dir(roots, request)));
+    }));
+    let refusal = place(&roots, &job).unwrap_err();
+    assert_eq!(refusal.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(refusal.to_string(), super::JOURNAL_MISMATCH);
+    assert_ne!(refusal.to_string(), super::MOUNT_MISMATCH);
+    assert!(dir.join("intent.json").exists());
+    for name in ["output.tmp", "ready", "placed"] {
+        assert!(!dir.join(name).exists());
+    }
+    assert!(!job.destination.exists());
+    assert_eq!(digest(&job.staged), job.output);
+
+    // Restart with the mismatch still present. The private temporary and
+    // the journal must survive. A retry with existing folders also refuses.
+    let partial = dir.join("output.tmp");
+    fs::write(&partial, b"pending").unwrap();
+    super::filesystem::recover(&roots).unwrap();
+    assert_eq!(fs::read(&partial).unwrap(), b"pending");
+    assert_eq!(
+        place(&roots, &job).unwrap_err().to_string(),
+        super::JOURNAL_MISMATCH
+    );
+    assert!(!job.destination.exists());
+    // When the job still shares the root handle's mount, the reopened
+    // destination alone can differ. Neither case may discard the temporary.
+    super::filesystem::simulate_remount(job.destination.parent());
+    super::filesystem::recover(&roots).unwrap();
+    assert_eq!(fs::read(&partial).unwrap(), b"pending");
+    super::filesystem::simulate_remount(None);
+    super::filesystem::recover(&roots).unwrap();
+    assert!(!partial.exists());
+    assert!(!job.destination.exists());
+    let receipt = place(&roots, &job).unwrap();
+    assert_eq!(digest(&job.destination), job.output);
+    assert_eq!(place(&roots, &job).unwrap(), receipt);
+}
+
+#[test]
+fn recovery_cannot_start_another_import_on_a_replacement_root() {
+    let (area, roots, _) = fixture();
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    let dir = job_dir(&roots, &job);
+    let receipt = place(&roots, &job).unwrap();
+    fs::remove_file(dir.join("placed")).unwrap();
+    fs::hard_link(&job.destination, dir.join("ready")).unwrap();
+    let library = &roots.libraries[0];
+    let saved = area.0.join("held");
+    let hold = saved.clone();
+    super::filesystem::look_after_folders(Box::new(move |roots, request| {
+        // Recovery already saw publication. Swap the library for an empty
+        // tree with the same relative path while the download still exists.
+        fs::rename(&roots.libraries[0], &hold).unwrap();
+        fs::create_dir_all(request.destination.parent().unwrap()).unwrap();
+    }));
+    super::filesystem::recover(&roots).unwrap();
+    assert!(saved.exists());
+    assert!(!job.destination.exists());
+    assert!(!library.join(".singularr-recovery").exists());
+    assert_eq!(digest(&job.staged), job.output);
+    fs::rename(library, area.0.join("replacement")).unwrap();
+    fs::rename(saved, library).unwrap();
+    assert!(!dir.join("placed").exists());
+    super::filesystem::recover(&roots).unwrap();
+    assert_eq!(
+        super::filesystem::receipt(&roots, &job).unwrap(),
+        Some(receipt)
+    );
+}
+
+#[test]
 fn a_status_read_while_the_folders_are_made_answers_pending() {
     let (_area, roots, _) = fixture();
     let (_ipc, socket) = served(&roots);
@@ -962,6 +1076,32 @@ fn sent(socket: &Path, job: &Placement) -> std::thread::JoinHandle<io::Result<Re
     std::thread::spawn(move || super::socket::submit(&socket, &job))
 }
 
+fn wait_for_placement(what: &str, mut ready: impl FnMut() -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready() {
+        assert!(
+            std::time::Instant::now() < until,
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+// A newly submitted intent may still be absent until the worker has read it.
+fn wait_for_pending(socket: &Path, job: &Placement) {
+    wait_for_placement(
+        "the worker to take the intent",
+        || match super::socket::receipt(socket, job) {
+            Ok(None) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => false,
+            other => panic!(
+                "expected a pending intent for {:?}, got {other:?}",
+                job.destination
+            ),
+        },
+    );
+}
+
 #[test]
 fn a_place_queued_behind_four_copies_reads_pending_while_reads_answer() {
     let (_area, roots, _) = fixture();
@@ -972,15 +1112,8 @@ fn a_place_queued_behind_four_copies_reads_pending_while_reads_answer() {
         .map(|n| import_job(&roots, &format!("Film {n} (2002)/Film {n} (2002).mkv"), 1))
         .collect();
     let answers: Vec<_> = jobs.iter().map(|job| sent(&socket, job)).collect();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    // Each is in the worker's hand: pending, never absent.
     for job in &jobs {
-        assert_eq!(
-            super::socket::receipt(&socket, job).unwrap(),
-            None,
-            "{}",
-            job.destination.display()
-        );
+        wait_for_pending(&socket, job);
     }
     // A ping, an import check and a status read have their own turn meanwhile.
     super::socket::ping(&socket).unwrap();
@@ -1004,33 +1137,56 @@ fn a_place_queued_behind_four_copies_reads_pending_while_reads_answer() {
 fn with_the_writers_queue_full_a_ping_answers_and_only_unread_connections_count() {
     let (_area, roots, _) = fixture();
     let (_ipc, socket) = served(&roots);
-    // Four Places in hand, sixteen queued and sixty-four read and waiting for the queue.
+    // Keep the previous 84-write burst. Four writers hold their copies and
+    // the remaining eighty wait. No other connection waits for a queue slot.
     super::socket::hold_writers(&socket, true);
-    // One after another, each read before the next connects.
-    let answers: Vec<_> = (0..84)
-        .map(|n| {
-            let job = import_job(&roots, &format!("Film {n} (2002)/Film {n} (2002).mkv"), 1);
-            let answer = sent(&socket, &job);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            answer
-        })
+    let jobs: Vec<_> = (0..84)
+        .map(|n| import_job(&roots, &format!("Film {n} (2002)/Film {n} (2002).mkv"), 1))
         .collect();
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut answers = Vec::new();
+    for (i, job) in jobs.iter().enumerate() {
+        answers.push(sent(&socket, job));
+        wait_for_pending(&socket, job);
+        if i == 3 {
+            wait_for_placement("four held writers", || {
+                super::socket::writers_held(&socket) == 4
+            });
+        }
+    }
+    let extra = import_job(&roots, "Extra (2004)/Extra (2004).mkv", 1);
+    for job in [&extra, &jobs[0]] {
+        let refused = sent(&socket, job);
+        wait_for_placement("the excess connection to close", || refused.is_finished());
+        assert!(refused.join().unwrap().is_err());
+    }
+    // A refused duplicate cannot cancel the first caller's pending status.
+    assert_eq!(super::socket::receipt(&socket, &jobs[0]).unwrap(), None);
+    assert_eq!(
+        super::socket::receipt(&socket, &extra).unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert!(!job_dir(&roots, &extra).exists());
     super::socket::ping(&socket).unwrap();
     // Sixty-four connections that send nothing: the next one is closed unread, until one of
     // them ends.
     let silent: Vec<_> = (0..64)
         .map(|_| std::os::unix::net::UnixStream::connect(&socket).unwrap())
         .collect();
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert!(super::socket::ping(&socket).is_err(), "closed unread");
+    wait_for_placement("the unread connection limit", || {
+        super::socket::ping(&socket).is_err()
+    });
     drop(silent);
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    super::socket::ping(&socket).unwrap();
+    wait_for_placement("a free reader", || super::socket::ping(&socket).is_ok());
     super::socket::hold_writers(&socket, false);
-    for answer in answers {
-        answer.join().unwrap().unwrap();
+    for (job, answer) in jobs.iter().zip(answers) {
+        let receipt = answer.join().unwrap().unwrap();
+        assert_eq!(super::socket::receipt(&socket, job).unwrap(), Some(receipt));
     }
+    let placed = super::socket::submit(&socket, &extra).unwrap();
+    assert_eq!(
+        super::socket::receipt(&socket, &extra).unwrap(),
+        Some(placed)
+    );
 }
 
 #[test]
@@ -1173,21 +1329,37 @@ fn a_slot_filled_between_its_check_and_the_link_is_never_replaced() {
 }
 
 #[test]
-fn an_import_check_refuses_a_folder_on_another_device_than_its_library() {
+fn a_failed_link_keeps_a_copy_that_already_has_another_name() {
+    use std::os::unix::fs::MetadataExt;
     let (_area, roots, _) = fixture();
-    let staged = roots.staging[0].join("processed.mkv");
-    fs::create_dir(roots.libraries[0].join("Mounted (2002)")).unwrap();
-    let slot = roots.libraries[0].join("Mounted (2002)/Mounted (2002).mkv");
-    // The title's folder a mount of its own: the journal's copy on the root could not be linked
-    // there.
-    super::filesystem::other_device_next();
-    let refused = super::filesystem::check_import(&roots, &staged, &slot, 24, 0).unwrap_err();
-    assert_eq!(
-        (refused.kind(), refused.to_string().as_str()),
-        (io::ErrorKind::InvalidInput, "Library folder unavailable")
+    let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 1);
+    super::filesystem::look_before_link(Box::new(|roots, request| {
+        fs::hard_link(job_dir(roots, request).join("ready"), &request.destination).unwrap();
+    }));
+    let refused = place(&roots, &job).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists, "{refused}");
+    let ready = job_dir(&roots, &job).join("ready");
+    assert!(ready.exists(), "a second name must keep the journal copy");
+    assert_eq!(fs::metadata(&ready).unwrap().nlink(), 2);
+    assert_eq!(digest(&ready), job.output);
+}
+
+#[test]
+fn an_import_check_refuses_a_real_mount_inside_the_library() {
+    use std::os::unix::fs::MetadataExt;
+    let (_area, mut roots, job) = fixture();
+    assert_ne!(
+        fs::metadata("/").unwrap().dev(),
+        fs::metadata("/proc").unwrap().dev()
     );
-    // On the root's own device, the same slot passes.
-    super::filesystem::check_import(&roots, &staged, &slot, 24, 0).unwrap();
+    roots.libraries = vec![PathBuf::from("/")];
+    let slot = Path::new("/proc/Film.mkv");
+    let refused = super::filesystem::check_import(&roots, &job.staged, slot, 24, 0).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        refused.to_string(),
+        "Library folder is on another mount. Add that mount as a separate library root."
+    );
 }
 
 #[test]

@@ -1,0 +1,15 @@
+[package]
+name = "singularr-connector-metadata"
+description = "TMDB, TVDB and TVmaze search and lookup protocols for Singularr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+singularr-sdk.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

@@ -90,6 +90,15 @@ fn torrent() -> String {
 }
 
 impl Download {
+    /// Identify this copy across queue reads. First seen distinguishes re-adds even
+    /// when the client omits its added time. Do not expose the client ID.
+    #[cfg(feature = "ssr")]
+    pub(crate) fn instance(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let copy = serde_json::json!([self.client, self.hash, self.first_seen_at, self.added_at]);
+        hex::encode(Sha256::digest(copy.to_string().as_bytes()))
+    }
+
     /// A usenet download. It ends once its client is done with it.
     pub fn usenet(&self) -> bool {
         self.protocol == "usenet"

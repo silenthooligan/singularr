@@ -1,17 +1,21 @@
-//! The platform's routes under `/api/v1`: the health of the program, who is calling, the journal
-//! (its history and its live stream) and the API keys with their grants.
+//! The platform's routes under `/api/v1`.
 //!
-//! - [`public`] holds `/health`: it needs no sign-in. [`router`] holds the rest. It applies no
-//!   guard itself: the app layers [`require_read`] over it. Every handler of it takes the caller
-//!   ([`Caller`]): a router merged without the check answers 401 to everyone. The app merges both
-//!   into its router and [`openapi`] into its document.
-//! - Their state is [`PlatformState`]: the pool, the journal, the owners and the [`Report`] the
-//!   health route shows. The app's state gives it (`FromRef`).
-//! - [`require_read`] identifies the caller once for every protected route and leaves it in the
-//!   request: a key, the owner the edge names, or the owner's password session (`signin`), whose
-//!   every write carries its CSRF token. The sign-in's own routes are in [`signin`]. The keys' routes are the owner's alone: a key never makes, widens or revokes a key
-//!   ([`Caller::owner_only`]).
+//! [`public`] serves health. [`signin`] owns sign-in, including the pre-session routes.
+//! [`router`] serves identity, events and keys. The host also mounts [`administration`]
+//! for settings and jobs, [`acts`] for pending work and settlement, and [`integrations`]
+//! for integration and system operations. The host merges their OpenAPI documents.
+//!
+//! The host applies [`require_read`] to the protected routers. Each protected handler
+//! requires a [`Caller`] and returns 401 without one, even when mounted on its own.
+//! The caller can be a key, an owner identified at the edge or a password session.
+//! A session write requires its CSRF token. Only an owner can manage keys.
+//!
+//! The host supplies [`PlatformState`] through `FromRef`. It holds the pool, journal,
+//! owners and the [`Report`] used by the health route.
 
+pub mod acts;
+pub mod administration;
+pub mod integrations;
 pub mod signin;
 
 use crate::auth::{self, Caller};
@@ -161,8 +165,8 @@ async fn whoami(caller: Caller) -> Json<Whoami> {
     Json(caller.whoami())
 }
 
-/// The journal: every change, newest first, filterable. A key reads every event but the keys'
-/// own.
+/// The journal: every change, newest first, filterable. Only the owner can read API key
+/// and owner sign-in events.
 #[utoipa::path(get, path = "/api/v1/events", tag = "journal", params(EventQuery),
     responses((status = 200, body = Page<Event>), (status = 401, body = ProblemDoc)))]
 async fn events(
@@ -215,8 +219,8 @@ fn frame(e: &Event) -> SseEvent {
 
 /// The journal as it happens (Server-Sent Events). Each event carries its journal id as
 /// the SSE id, its kind as the SSE event name and the journal entry as JSON data. A client
-/// that reconnects with `Last-Event-ID` gets everything it missed first. A key reads every
-/// event but the keys' own.
+/// that reconnects with `Last-Event-ID` gets everything it missed first. Only the owner can
+/// read API key and owner sign-in events.
 #[utoipa::path(get, path = "/api/v1/events/stream", tag = "journal", params(StreamQuery,
         ("Last-Event-ID" = Option<i64>, Header, description = "The id of the last event the client saw")),
     responses((status = 200, description = "An event stream", content_type = "text/event-stream", body = String), (status = 401, body = ProblemDoc)))]

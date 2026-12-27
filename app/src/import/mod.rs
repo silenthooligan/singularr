@@ -31,6 +31,7 @@
 //!   version at each pass: a download that changed is examined again.
 
 pub mod decide;
+pub mod evidence;
 pub mod examine;
 pub mod matching;
 pub mod model;
@@ -38,6 +39,7 @@ pub mod name;
 pub mod place;
 pub mod server;
 pub mod store;
+pub mod upgrade;
 
 use self::decide::{Found, Verdict};
 use self::examine::Exam;
@@ -221,7 +223,7 @@ impl ImportDeps {
                 config.sync.enabled,
             ),
         );
-        ImportDeps {
+        let mut deps = ImportDeps {
             pool,
             journal,
             downloads: config.native_storage.downloads.clone(),
@@ -240,7 +242,9 @@ impl ImportDeps {
             access,
             outbox,
             media: None,
-        }
+        };
+        deps.outbox = place::with_upgrade(deps.outbox.clone(), &deps, config.sync.enabled);
+        deps
     }
 
     /// The same, with the media server's part: the engines' Plex servers.
@@ -608,7 +612,11 @@ async fn fulfill(
 
 /// Where a download's content lies below the download root: the root, and the path below it.
 fn mapped(deps: &ImportDeps, content: Option<&str>) -> Option<(String, String)> {
-    let root = deps.downloads.as_deref()?;
+    mapped_content(deps.downloads.as_deref(), content)
+}
+
+fn mapped_content(root: Option<&str>, content: Option<&str>) -> Option<(String, String)> {
+    let root = root?;
     let content = content?.trim_end_matches('/');
     let below = content.strip_prefix(root)?.strip_prefix('/')?;
     (!below.is_empty() && folders::valid_relative(below))
@@ -643,7 +651,27 @@ async fn hold(
     listed: Option<&store::Listed>,
     content: Option<&str>,
 ) -> Result<Result<LibraryDefinition, Wait>, sqlx::Error> {
-    let mut conn = deps.pool.acquire().await?;
+    route_hold(
+        &deps.pool,
+        deps.downloads.as_deref(),
+        &deps.names,
+        row,
+        listed,
+        content,
+    )
+    .await
+}
+
+/// This is also the read-only rehearsal. No file, connector or worker call belongs here.
+async fn route_hold(
+    pool: &PgPool,
+    downloads: Option<&str>,
+    names: &HashMap<String, String>,
+    row: &ImportRow,
+    listed: Option<&store::Listed>,
+    content: Option<&str>,
+) -> Result<Result<LibraryDefinition, Wait>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
     let Some(now) = defined::read(&mut conn, &row.library_id)
         .await?
         .filter(|l| !l.archived)
@@ -662,7 +690,7 @@ async fn hold(
     }
     if let Some(l) = listed {
         if let Some(owner) = &l.owner {
-            let name = deps.names.get(owner).unwrap_or(owner);
+            let name = names.get(owner).unwrap_or(owner);
             return Ok(Err(Wait {
                 class: "claimed",
                 reason: format!("Claimed by {name}"),
@@ -678,7 +706,7 @@ async fn hold(
         }
     }
     let Some(content) = content
-        .filter(|_| mapped(deps, content).is_some())
+        .filter(|_| mapped_content(downloads, content).is_some())
         .map(|c| c.trim_end_matches('/'))
     else {
         return Ok(Err(Wait::of("not_mapped", NOT_MAPPED)));
@@ -691,7 +719,7 @@ async fn hold(
     if row.protocol == "torrent" && saved == Some(content) {
         return Ok(Err(Wait::of("no_own_folder", NO_OWN_FOLDER)));
     }
-    if store::shared(&deps.pool, row, content).await? {
+    if store::shared(pool, row, content).await? {
         return Ok(Err(Wait::of("shared_folder", SHARED)));
     }
     if at
@@ -1298,11 +1326,17 @@ pub async fn cancel(
     journal: &Journal,
     id: i64,
     actor: &str,
+    revision: Option<i64>,
 ) -> Result<Asked, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
     let Some(row) = store::lock(tx.conn(), id).await? else {
         return Ok(Asked::Missing);
     };
+    if revision.is_some_and(|r| r != row.revision) {
+        return Ok(Asked::Refused(
+            "The import changed. Check its current status.",
+        ));
+    }
     if !row.open() {
         return Ok(Asked::Refused("Import closed"));
     }
@@ -1350,11 +1384,76 @@ pub async fn retry(
     actor: &str,
     owner: bool,
     places: bool,
+    revision: Option<i64>,
+) -> Result<Asked, sqlx::Error> {
+    retry_scoped(
+        pool,
+        journal,
+        id,
+        actor,
+        owner,
+        places,
+        RetryGuard::Revision(revision),
+    )
+    .await
+}
+
+/// A request can retry only its own failed import. A canceled import can
+/// still be reopened from the owner's import controls.
+pub(crate) async fn retry_request(
+    pool: &PgPool,
+    journal: &Journal,
+    import: crate::requests::native::RetryImport,
+    actor: &str,
+    request: &crate::requests::native::NativeRow,
+) -> Result<Asked, sqlx::Error> {
+    retry_scoped(
+        pool,
+        journal,
+        import.id,
+        actor,
+        false,
+        true,
+        RetryGuard::Request(request, import),
+    )
+    .await
+}
+
+enum RetryGuard<'a> {
+    Revision(Option<i64>),
+    Request(
+        &'a crate::requests::native::NativeRow,
+        crate::requests::native::RetryImport,
+    ),
+}
+
+async fn retry_scoped(
+    pool: &PgPool,
+    journal: &Journal,
+    id: i64,
+    actor: &str,
+    owner: bool,
+    places: bool,
+    guard: RetryGuard<'_>,
 ) -> Result<Asked, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
     let Some(row) = store::lock(tx.conn(), id).await? else {
         return Ok(Asked::Missing);
     };
+    if let RetryGuard::Revision(Some(expected)) = guard
+        && row.revision != expected
+    {
+        return Ok(Asked::Refused(
+            "The import changed. Check its current status.",
+        ));
+    }
+    if let RetryGuard::Request(before, target) = guard
+        && (row.intent_id != Some(before.intent_id)
+            || !matches!(row.state.as_str(), "failed" | "refused")
+            || !crate::requests::native::still_failed(tx.conn(), before, target).await?)
+    {
+        return Ok(Asked::Refused("The request's import has changed."));
+    }
     if row.state == "imported" {
         return Ok(Asked::Refused("Import closed"));
     }

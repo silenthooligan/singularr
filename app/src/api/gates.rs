@@ -219,6 +219,12 @@ pub const GATES: &[Gate] = &[
     gate_of("post", "/acts/{id}/cancel", ACTS, Does::Act(&[])),
     gate_of("post", "/acts/{id}/not-sent", ACTS, Does::Act(&[])),
     gate_of("post", "/acts/{id}/done", ACTS, Does::Act(&[])),
+    gate_of(
+        "post",
+        "/processing/demand",
+        PROCESSING,
+        Does::Change("demand"),
+    ),
     // Processing: a send to a bridge (a run of the controller's worker needs `runs`).
     gate_of("post", "/processing/runs", PROCESSING, Does::Act(&["send"])),
     gate_of(
@@ -349,6 +355,12 @@ pub const GATES: &[Gate] = &[
         PROCESSING,
         Does::Act(&["send"]),
     ),
+    gate_of(
+        "post",
+        "/processing/rules/{id}/log/{entry}/retry",
+        PROCESSING,
+        Does::Change("runs"),
+    ),
     // Protected from processing: Singularr's own mark on a title.
     gate_of(
         "put",
@@ -364,6 +376,7 @@ pub const GATES: &[Gate] = &[
     ),
     // Library: the folder scans, the home movies, a job or an integration's read now.
     gate_of("get", "/storage/preflight", LIBRARY, Does::Read),
+    gate_of("get", "/library/subtitles", LIBRARY, Does::Read),
     gate_of("get", "/library/posters/{kind}/{tmdb}", LIBRARY, Does::Read),
     gate_of("post", "/music/scan", LIBRARY, Does::Change("scans")),
     gate_of("post", "/home-movies/scan", LIBRARY, Does::Change("scans")),
@@ -395,6 +408,7 @@ pub const GATES: &[Gate] = &[
         LIBRARY,
         Does::Change("configuration"),
     ),
+    gate_of("get", "/libraries/readiness", LIBRARY, Does::Read),
     gate_of("get", "/libraries/{id}", LIBRARY, Does::Read),
     gate_of(
         "patch",
@@ -408,6 +422,7 @@ pub const GATES: &[Gate] = &[
         LIBRARY,
         Does::Change("configuration"),
     ),
+    gate_of("get", "/libraries/{id}/routes", LIBRARY, Does::Read),
     gate_of("get", "/libraries/{id}/configuration", LIBRARY, Does::Read),
     gate_of(
         "post",
@@ -519,6 +534,7 @@ pub const GATES: &[Gate] = &[
     gate_of("get", "/stats/options", STATS, Does::Read),
     // Who watches what now: a person, a player, a title, live.
     gate_of("get", "/server/sessions", STATS, Does::Read),
+    gate_of("get", "/server/sessions/{id}/poster", STATS, Does::Read),
 ];
 
 /// The routes that read with a POST: every key may call them.
@@ -537,8 +553,25 @@ pub const PLAIN: &[(&str, &str)] = &[
 /// Installation setup and API key administration are the owner's alone. Who the owners are is
 /// the configuration's (`SINGULARR_OWNER_EMAILS`): no route changes it.
 pub const OWNER_ONLY: &[(&str, &str)] = &[
+    ("post", "/acquire/decisions/{id}/replay"),
+    ("get", "/acquire/backlog"),
+    ("get", "/acquire/series-backlog"),
+    ("get", "/activity/deliveries"),
+    ("get", "/home-movies/{id}/facts"),
+    ("post", "/home-movies/{id}/process"),
+    ("post", "/imports/{id}/upgrade"),
+    (
+        "get",
+        "/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}",
+    ),
+    ("get", "/processing/rules/movie-observations"),
+    ("get", "/processing/rules/movie-review"),
+    ("get", "/journal/{id}/movie-duration"),
+    ("get", "/journal/{id}/movie-history"),
+    ("get", "/journal/{id}/movie-recycle-bin"),
     ("get", "/requests/viewers"),
     ("put", "/requests/viewers/{plex_account_id}"),
+    ("post", "/notifications/deliveries/{id}/replay"),
     ("post", "/requests/removals"),
     ("get", "/requests/intents/{id}/episode"),
     ("post", "/requests/intents/{id}/episode/approve"),
@@ -548,11 +581,19 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/requests/intents/{id}/decline"),
     ("post", "/requests/intents/{id}/search"),
     ("post", "/requests/intents/{id}/retry"),
+    ("post", "/manager-folders/{id}/browse"),
+    ("post", "/manager-folders/{id}/save"),
+    ("get", "/manager-connections/{id}"),
+    ("put", "/manager-connections/{id}"),
     ("get", "/integrations/plex/connection"),
     ("put", "/integrations/plex/connection"),
     ("delete", "/integrations/plex/connection"),
+    ("get", "/setup/impact"),
+    ("get", "/setup/comparison"),
     ("get", "/setup"),
+    ("get", "/setup/managers"),
     ("patch", "/setup"),
+    ("post", "/settings/credential"),
     ("get", "/keys"),
     ("post", "/keys"),
     ("get", "/keys/grants"),
@@ -588,6 +629,7 @@ pub const CHANGES: &[(Area, &str, &str)] = &[
         "monitoring",
         "Choose what Native libraries want, which adds titles to the catalog; removing a library's choices removes the titles only they held",
     ),
+    (Area::Processing, "demand", "Report title demand"),
     (Area::Processing, "flows", "Change processing flows"),
     (Area::Processing, "rules", "Change processing rules"),
     (Area::Processing, "runs", "Start, retry and cancel runs"),
@@ -690,6 +732,12 @@ pub fn grantable(state: &AppState) -> Vec<GrantableArea> {
                 let actions: Vec<GrantableAction> = access
                     .actions
                     .iter()
+                    // The scheduled job acts on the viewer's behalf. A key
+                    // cannot submit or settle requests by managing this action.
+                    .filter(|a| {
+                        !(i.kind == crate::core::config::IntegrationType::Seerr
+                            && a.id == "request")
+                    })
                     .filter(|a| area_of_action(state, &i.id, a.id) == *area)
                     .map(|a| GrantableAction {
                         id: a.id.to_string(),
@@ -714,6 +762,8 @@ pub fn grantable(state: &AppState) -> Vec<GrantableArea> {
                     actions: worker
                         .actions
                         .iter()
+                        // Only the owner can run a recording. Keys may place downloads.
+                        .filter(|a| a.id == crate::engines::access::PLACE)
                         .map(|a| GrantableAction {
                             id: a.id.to_string(),
                             label: a.label.to_string(),
@@ -767,6 +817,59 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         return Ok(());
     }
     if OWNER_ONLY.contains(&(method, path)) {
+        if matches!(
+            path,
+            "/processing/rules/movie-observations" | "/processing/rules/movie-review"
+        ) {
+            return caller.owner_only("Movie import checks").map_err(|_| {
+                AppError::Forbidden("Only the owner can review movie import checks.".into())
+            });
+        }
+        if path == "/journal/{id}/movie-recycle-bin" {
+            return caller.owner_only("Movie recycle bin").map_err(|_| {
+                AppError::Forbidden("Only the owner may check the movie recycle bin.".to_owned())
+            });
+        }
+        if path == "/journal/{id}/movie-history" {
+            return caller.owner_only("Movie import history").map_err(|_| {
+                AppError::Forbidden("Only the owner may check movie import history.".to_owned())
+            });
+        }
+        if path == "/journal/{id}/movie-duration" {
+            return caller.owner_only("Movie file length").map_err(|_| {
+                AppError::Forbidden("Only the owner may measure a movie file.".to_owned())
+            });
+        }
+        if path == "/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}" {
+            return caller.owner_only("Title artwork").map_err(|_| {
+                AppError::Forbidden("Only the owner may read this title image.".to_owned())
+            });
+        }
+        if path == "/imports/{id}/upgrade" {
+            return caller.owner_only("Native replacements").map_err(|_| {
+                AppError::Forbidden("Only the owner can replace an imported file.".into())
+            });
+        }
+        if path == "/acquire/decisions/{id}/replay" {
+            return caller.owner_only("Native decision history");
+        }
+        if matches!(path, "/acquire/backlog" | "/acquire/series-backlog") {
+            return caller.owner_only("Native backlog");
+        }
+        if path == "/activity/deliveries" {
+            return caller.owner_only("Delivery history");
+        }
+        if path == "/home-movies/{id}/process" {
+            return caller.owner_only("Processing a recording");
+        }
+        if path == "/home-movies/{id}/facts" {
+            return caller.owner_only("Recording media details").map_err(|_| {
+                AppError::Forbidden("Only the owner may read recording media details.".to_owned())
+            });
+        }
+        if path == "/notifications/deliveries/{id}/replay" {
+            return replay_owner(caller);
+        }
         return caller.owner_only(if path.starts_with("/requests/intents/{id}/episode") {
             "Episode request fulfillment"
         } else if path.starts_with("/requests/intents/{id}/") {
@@ -775,9 +878,18 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Viewer portal access"
         } else if path == "/requests/removals" {
             "Request and account removals"
+        } else if path == "/settings/credential" {
+            "Reading a service credential"
+        } else if path.starts_with("/manager-folders/") {
+            "Manager folders"
+        } else if path == "/manager-connections/{id}" {
+            "Manager connection credentials"
         } else if path == "/integrations/plex/connection" {
             "Plex connection credentials"
-        } else if path == "/setup" {
+        } else if matches!(
+            path,
+            "/setup" | "/setup/managers" | "/setup/impact" | "/setup/comparison"
+        ) {
             "Installation setup"
         } else if path == "/signout" || path.starts_with("/account") {
             "The owner's account"
@@ -842,15 +954,79 @@ pub fn grant_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner's alone. The owner manages access to the viewer portal."
             .into();
     }
+    if path == "/notifications/deliveries/{id}/replay" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Replay preserves the signed delivery ID.".into();
+    }
     if path == "/requests/removals" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. A removed account's portal sessions end with it."
+            .to_owned();
+    }
+    if path == "/settings/credential" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's same-origin browser session only.".into();
+    }
+    if path.starts_with("/manager-folders/") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone. Save requires Radarr's manage-folders action. A movie assignment also requires edit.".to_string();
+    }
+    if path == "/manager-connections/{id}" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone can maintain a workspace manager credential."
             .to_owned();
     }
     if path == "/integrations/plex/connection" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages Plex connection credentials."
             .to_owned();
     }
-    if path == "/setup" && OWNER_ONLY.contains(&(method, path)) {
+    if matches!(
+        path,
+        "/processing/rules/movie-observations" | "/processing/rules/movie-review"
+    ) && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** the owner's alone. Only the owner can review movie import checks."
+            .to_string();
+    }
+    if path == "/journal/{id}/movie-recycle-bin" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Only the owner may check the movie recycle bin."
+            .to_string();
+    }
+    if path == "/journal/{id}/movie-history" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Only the owner may check movie import history."
+            .to_string();
+    }
+    if path == "/journal/{id}/movie-duration" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Only the owner may measure a movie file."
+            .to_string();
+    }
+    if path == "/metadata/titles/{kind}/{tmdb}/artwork/{role}/{revision}"
+        && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** the owner's alone. Only the owner may read this title image."
+            .to_owned();
+    }
+    if path == "/imports/{id}/upgrade" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Confirmation needs both placement actions, place and replace-import.".into();
+    }
+    if path == "/acquire/decisions/{id}/replay" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** only the owner may replay a Native decision.".to_owned();
+    }
+    if matches!(path, "/acquire/backlog" | "/acquire/series-backlog")
+        && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** only the owner may review the Native backlog.".into();
+    }
+    if path == "/activity/deliveries" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** only the owner may read delivery history.".to_string();
+    }
+    if path == "/home-movies/{id}/process" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** only the owner may process a recording.".to_string();
+    }
+    if path == "/home-movies/{id}/facts" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Only the owner may read recording media details."
+            .to_string();
+    }
+    if matches!(
+        path,
+        "/setup" | "/setup/managers" | "/setup/impact" | "/setup/comparison"
+    ) && OWNER_ONLY.contains(&(method, path))
+    {
         return "**Grant:** the owner's alone. The owner controls installation setup.".to_string();
     }
     if path.starts_with("/hold") && OWNER_ONLY.contains(&(method, path)) {
@@ -860,21 +1036,44 @@ pub fn grant_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner's alone. A key never makes, widens or revokes a key."
             .to_string();
     }
+    if method == "get"
+        && matches!(
+            path,
+            "/processing" | "/processing/runs" | "/processing/queue"
+        )
+    {
+        return "**Grant:** recording runs are visible only to the owner.".to_string();
+    }
+    if method == "get" && path == "/processing/runs/{id}/reports/{report}" {
+        return "**Grant:** only the owner may read recording reports.".to_string();
+    }
+    if method == "get" && path == "/processing/runs/{id}" {
+        return "**Grant:** only the owner may read trial or recording details. Every key may read other runs."
+            .into();
+    }
     let Some(g) = gate_for(method, path) else {
         return "**Grant:** none. The owner and every key may call it.".to_string();
     };
     let area = g.areas[0].as_str();
     match g.does {
         Does::Read if g.areas == ACTS => "**Grant:** the act's area: `acquire` for a manager's \
-            search, grab, import or removal, else `processing`; whole or narrowed."
+            search, grab, import or removal, else `processing`; whole or narrowed. Only the owner may read a trial or recording act."
             .to_string(),
         Does::Read => format!("**Grant:** `{area}`, whole or narrowed."),
+        Does::Change("runs") if path == "/processing/rules/{id}/log/{entry}/retry" => {
+            format!("**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: runs`, the worker's `enqueue` and the manager actions needed for the file.")
+        }
+        Does::Change("runs") if path.starts_with("/processing/runs/{id}/") => {
+            format!(
+                "**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: runs`. Only the owner may change a trial or recording run."
+            )
+        }
         Does::Change(change) => {
             format!("**Grant:** `{area}`, or `{area}` narrowed to `{SINGULARR}: {change}`.")
         }
         Does::Act([]) => "**Grant:** the act's area (`acquire` for a manager's search, grab, \
             import or removal, else `processing`), or that area narrowed to the act's own \
-            integration and action."
+            integration and action. Only the owner may settle a trial or recording act."
             .to_string(),
         Does::Act(actions) => {
             let listed: Vec<String> = actions.iter().map(|a| format!("`{a}`")).collect();
@@ -885,7 +1084,11 @@ pub fn grant_line(method: &str, path: &str) -> String {
             if path == "/processing/runs" {
                 line.push_str(&format!(
                     " A run of the processing controller's worker: `{area}`, or `{area}` \
-                     narrowed to `{SINGULARR}: runs`."
+                     narrowed to `{SINGULARR}: runs`. Only the owner may start a trial."
+                ));
+            } else if path == "/processing/rules/{id}/run" {
+                line.push_str(&format!(
+                    " The `send` action is for a bridge. For a controller flow, a narrowed grant must include `{SINGULARR}: runs` and the worker's `enqueue`. A file can also require manager actions for hand-back."
                 ));
             }
             line
@@ -915,6 +1118,12 @@ pub fn annotate(doc: &mut utoipa::openapi::OpenApi) {
             );
         }
     }
+}
+
+pub(super) fn replay_owner(caller: &Caller) -> Result<(), AppError> {
+    caller.owner_only("Webhook replays").map_err(|_| {
+        AppError::Forbidden("Only the owner can replay a webhook delivery.".to_string())
+    })
 }
 
 #[cfg(test)]
@@ -1060,6 +1269,9 @@ mod tests {
         );
         assert!(decide(&reader, "post", Some("/no-such-route")).is_err());
         assert!(decide(&everything, "post", Some("/no-such-route")).is_err());
+        let poster = Some("/server/sessions/{id}/poster");
+        assert!(decide(&reader, "get", poster).is_err());
+        assert!(decide(&key(vec![Grant::whole(Area::Stats)]), "get", poster).is_ok());
         // No route named: the fallback answers a read; a key's change is refused, the owner's not.
         assert!(decide(&reader, "get", None).is_ok(), "the fallback answers");
         assert!(decide(&everything, "post", None).is_err());
@@ -1088,5 +1300,10 @@ mod tests {
         );
         assert!(grant_line("post", "/api/v1/acts/{id}/cancel").contains("act's own"));
         assert!(grant_line("post", "/api/v1/processing/runs").contains("`singularr: runs`"));
+        let rule = grant_line("post", "/api/v1/processing/rules/{id}/run");
+        for grant in ["`send`", "`singularr: runs`", "`enqueue`"] {
+            assert!(rule.contains(grant), "{rule}");
+        }
+        assert!(!rule.contains("trial"));
     }
 }

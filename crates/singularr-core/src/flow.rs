@@ -210,6 +210,10 @@ pub enum Refusal {
     /// saves as a draft, and Apply refuses it ([`Flow::draft`]). `step` counts from 1; `None`
     /// for a step the compiler adds (`join`).
     NeedsRunner { step: Option<usize>, kind: StepKind },
+    /// A stored audio step needs speech recognition the selected worker lacks.
+    NeedsSpeech { step: usize },
+    /// A launcher cannot add a compatibility track to copied audio.
+    CopyWithCompat { step: usize },
     /// A flow the native form makes, whose video settings resolve more ways than
     /// [`native::MOST_VARIANTS`]: one Tdarr flow each is too many. `step` counts from 1.
     TooManyVariants { step: usize, count: usize },
@@ -238,6 +242,14 @@ impl fmt::Display for Refusal {
                 f.write_str("The output goes to a manager, and the flow serves a folder library.")
             }
             Refusal::NeedsRunner { .. } => f.write_str(NEEDS_RUNNER),
+            Refusal::NeedsSpeech { step } => write!(
+                f,
+                "Step {step}: `asr` needs an integration that offers speech recognition."
+            ),
+            Refusal::CopyWithCompat { step } => write!(
+                f,
+                "Step {step} copies audio. Remove the compatibility track or use native Tdarr plugins."
+            ),
             Refusal::TooManyVariants { step, count } => write!(
                 f,
                 "{}. Step {step} makes {count} variants; a stock Tdarr takes {} at most.",
@@ -260,6 +272,8 @@ impl Refusal {
             | Refusal::TooManyVariants { step, .. } => Spot::step(*step),
             // A step the compiler adds follows from the steps: the flow's `steps`.
             Refusal::NeedsRunner { step: None, .. } => Spot::field("steps"),
+            Refusal::NeedsSpeech { step } => Spot::in_step(*step, "", "asr"),
+            Refusal::CopyWithCompat { step } => Spot::in_step(*step, "", "compat"),
             Refusal::CopyWithScale { step } => Spot {
                 field: Some("scale".to_string()),
                 ..Spot::step(*step)
@@ -1495,13 +1509,32 @@ pub struct RunStep {
     pub step: Option<usize>,
 }
 
+/// What a worker can execute. The compiler's choice of toolkit or native plugins is separate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StepRunner {
+    #[default]
+    Unavailable,
+    Steps,
+    WithSpeech,
+}
+
+impl StepRunner {
+    pub fn available(self) -> bool {
+        self != Self::Unavailable
+    }
+
+    pub fn speech(self) -> bool {
+        self == Self::WithSpeech
+    }
+}
+
 /// What the installation offers a flow, for the checks at save.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Installation<'a> {
-    /// A Tdarr node runs the toolkit, so smart steps can run. The toolkit is the step runner of
-    /// today (contract 2): a step that runs in the step runner needs it, and it confirms a
-    /// track's language by speech (`asr`), which no integration of the product offers.
+    /// The compiler uses the toolkit form for conversions.
     pub toolkit: bool,
+    /// Step execution and optional speech recognition on the selected worker.
+    pub runner: StepRunner,
     /// The queue roots, each with the folders it holds already. A flow may name these alone, and
     /// its key may name none of the folders of a root it serves. An empty list is not checked.
     pub roots: &'a [compile::Root],
@@ -1953,16 +1986,45 @@ impl Flow {
         })
     }
 
-    /// The flow is a draft on this installation: a step of it runs in the step runner, and no
-    /// node runs it. It saves; Apply refuses it with [`NEEDS_RUNNER`]. A flow every step of
+    /// Apply refuses a stored flow if its worker lost speech recognition. Other steps that
+    /// need a missing runner save as drafts with [`NEEDS_RUNNER`]. A flow every step of
     /// which runs on Tdarr or in Singularr is no draft: the native form makes it, video, audio
     /// and subtitles in one ffmpeg command, so its parts need no join.
     pub fn draft(&self, at: &Installation<'_>) -> Option<Refusal> {
-        if at.toolkit || self.native() {
+        if let Some(problem) = self.launcher_audio_refusal(at) {
+            return Some(problem);
+        }
+        if let Some(problem) = self.speech_refusal(at.runner) {
+            return Some(problem);
+        }
+        if at.runner.available() || (!at.toolkit && self.native()) {
             return None;
         }
         self.needs_runner()
             .map(|(step, kind)| Refusal::NeedsRunner { step, kind })
+    }
+
+    fn launcher_audio_refusal(&self, at: &Installation<'_>) -> Option<Refusal> {
+        if !at.toolkit {
+            return None;
+        }
+        self.steps
+            .iter()
+            .position(|step| {
+                matches!(step, Step::Audio(a)
+            if a.codec == Some(AudioCodec::Copy) && a.compat.is_some())
+            })
+            .map(|i| Refusal::CopyWithCompat { step: i + 1 })
+    }
+
+    fn speech_refusal(&self, runner: StepRunner) -> Option<Refusal> {
+        if runner.speech() {
+            return None;
+        }
+        self.steps
+            .iter()
+            .position(|s| matches!(s, Step::Audio(a) if a.asr == Some(true)))
+            .map(|i| Refusal::NeedsSpeech { step: i + 1 })
     }
 
     /// Every step of the flow runs on Tdarr's own plugins or in Singularr
@@ -1988,7 +2050,7 @@ impl Flow {
             return Err(invalid_at(
                 "key",
                 format!(
-                    "`key` does not end in `-v` and eight hex digits, as `{}` does: Tdarr's ids of a variant end so.",
+                    "Choose another key. The ending of `{}` is reserved for worker variants. Use a key without -v followed by eight hexadecimal digits at the end.",
                     self.key
                 ),
             ));
@@ -2141,21 +2203,8 @@ impl Flow {
                 ));
             }
         }
-        // A track's language confirmed by speech needs speech recognition, which no integration
-        // of the product offers (D-2026-12-14-45); the toolkit's own still does.
-        if !at.toolkit
-            && let Some(i) = self
-                .steps
-                .iter()
-                .position(|s| matches!(s, Step::Audio(a) if a.asr == Some(true)))
-        {
-            return Err(FlowError::At(
-                Spot::in_step(i + 1, "", "asr"),
-                format!(
-                    "Step {}: `asr` needs an integration that offers speech recognition.",
-                    i + 1
-                ),
-            ));
+        if let Some(problem) = self.speech_refusal(at.runner) {
+            return Err(FlowError::At(problem.spot(), problem.to_string()));
         }
         if self.output.to == To::CheckOnly {
             self.stock_health()?;
@@ -2199,7 +2248,12 @@ impl Flow {
     }
 
     fn check_refusals(&self, at: &Installation<'_>) -> Result<(), Refusal> {
-        if !at.toolkit
+        if at.toolkit
+            && let Some(problem) = self.draft(at)
+        {
+            return Err(problem);
+        }
+        if !at.runner.available()
             && let Some((i, s)) = self.steps.iter().enumerate().find(|(_, s)| s.is_smart())
         {
             return Err(Refusal::SmartWithoutToolkit {
@@ -2212,6 +2266,9 @@ impl Flow {
 
     /// The refusals at save but the toolkit's.
     fn check_kept(&self, at: &Installation<'_>) -> Result<(), Refusal> {
+        if let Some(problem) = self.launcher_audio_refusal(at) {
+            return Err(problem);
+        }
         let mut dolby_vision_copied = false;
         for (i, step) in self.steps.iter().enumerate() {
             for v in step.video_settings() {
@@ -2234,11 +2291,11 @@ impl Flow {
             return Err(Refusal::QualitySearchWithDolbyVisionCopy { step: i + 1 });
         }
         let takes_folders = self.managers.as_ref().is_some_and(Vec::is_empty)
-            || self
-                .applies
-                .libraries
-                .iter()
-                .any(|l| at.folder_libraries.contains(l));
+            || self.applies.libraries.iter().any(|l| {
+                at.folder_libraries
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(l))
+            });
         if self.output.to == To::Manager && takes_folders {
             return Err(Refusal::ManagerForFolderLibrary);
         }

@@ -4,13 +4,14 @@
 #
 # Stages:
 #   builder   the release build, then the tests in the release profile
+#   site      the browser files and their manifest, within the size budget
 #   check     the gate (tools/gate.sh): fmt, clippy and every test, the database-backed ones against
 #             a throwaway PostgreSQL 18. Nothing depends on it, so a build without --target skips it:
 #               docker buildx build --target check --output type=cacheonly .
 #   ffmpeg-static   ffmpeg and ffprobe: FFmpeg-Builds' LGPL static build for the target
 #             architecture, pinned to one release and checked against its SHA-256, with its
 #             license and SOURCE.txt
-#   pg-client   pg_dump and pg_restore of PostgreSQL 18 (singularr::backup), from the PostgreSQL
+#   pg-client   pg_dump and pg_restore of PostgreSQL 19 (singularr::backup), from the PostgreSQL
 #             project's Debian repository, with the libraries they load that the runtime lacks
 #   runtime-base, media-static, media-distro   Debian slim with pg_dump and pg_restore, then with
 #             the media tools at /usr/local/bin too: the static build, or Debian's packages.
@@ -20,8 +21,8 @@
 #
 # The toolchain is the nightly that rust-toolchain.toml asks for, pinned to one date here so a build
 # does not change with the day it runs (RUSTUP_TOOLCHAIN wins over the file).
-ARG RUST_IMAGE=rust:1-trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401
-ARG RUNTIME_IMAGE=debian:trixie-slim@sha256:353279db7fe205451ab3aaf24621c31ce51c344b72fc8a1e9e8003dc03833747
+ARG RUST_IMAGE=rust:1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f
+ARG RUNTIME_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 ARG RUST_NIGHTLY=nightly-2026-11-21
 ARG FFMPEG=static
 
@@ -98,6 +99,23 @@ RUN --mount=type=cache,id=singularr-release-cargo-registry,target=/usr/local/car
     --mount=type=cache,id=singularr-release-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     cargo test --release --locked --workspace --no-default-features --features ssr
 
+# Keep the frontend tools out of the server, check and runtime stages.
+# Match the workspace metadata and singularr-ui's wasm-bindgen dependency.
+FROM toolchain AS site
+RUN rustup target add wasm32-unknown-unknown \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends binaryen \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,id=singularr-site-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    cargo install --locked --version 0.3.11 cargo-leptos \
+    && cargo install --locked --version 0.2.130 wasm-bindgen-cli
+COPY . .
+RUN --mount=type=cache,id=singularr-site-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=singularr-site-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    mkdir -p target/release \
+    && cargo leptos build --release --frontend-only --cargo-locked \
+    && bash tools/leptos_budget.sh target/site/pkg target/release/hash.txt
+
 FROM toolchain AS check
 RUN rustup component add --toolchain "${RUSTUP_TOOLCHAIN}" rustfmt clippy
 # PostgreSQL 18 from the PostgreSQL project's Debian repository, for the database-backed tests. No
@@ -130,13 +148,13 @@ RUN --mount=type=cache,id=singularr-cargo-registry,target=/usr/local/cargo/regis
     && bash tools/gate.sh
 
 # pg_dump and pg_restore for `singularrd backup`, `restore` and `restore-check`
-# (singularr::backup): PostgreSQL 18's client programs from the PostgreSQL project's Debian
+# (singularr::backup): PostgreSQL 19's client programs from the PostgreSQL project's Debian
 # repository. The package brings Perl for its wrappers: the runtime takes only the two programs
 # (at /usr/local/bin), the libraries they load that Debian slim lacks, at the paths they have
 # here, and the copyright files of their packages. A library Debian slim has is not copied: the
 # list is taken before anything is installed. Nothing records them as packages in the runtime,
 # so its `apt-get upgrade` does not update them and a scanner reading dpkg does not see them: a
-# rebuild of this stage is their update path, and the image takes PGDG's newest 18.x then. The
+# rebuild of this stage is their update path, and the image takes PGDG's newest 19.x then. The
 # packages and versions copied are in `versions` beside the copyright files, and printed here and
 # by the runtime's build (the image job's log).
 FROM ${RUNTIME_IMAGE} AS pg-client
@@ -145,12 +163,12 @@ RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates postgresql-common; \
     /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y; \
-    apt-get install -y --no-install-recommends postgresql-client-18; \
-    bin=/usr/lib/postgresql/18/bin; \
+    apt-get install -y --no-install-recommends postgresql-client-19; \
+    bin=/usr/lib/postgresql/19/bin; \
     licenses=/out/usr/local/share/licenses/postgresql-client; \
     mkdir -p /out/usr/local/bin "$licenses"; \
     install -p -m 0755 "$bin/pg_dump" "$bin/pg_restore" /out/usr/local/bin/; \
-    cp "/usr/share/doc/postgresql-client-18/copyright" "$licenses/postgresql-client-18.copyright"; \
+    cp "/usr/share/doc/postgresql-client-19/copyright" "$licenses/postgresql-client-19.copyright"; \
     ldd "$bin/pg_dump" "$bin/pg_restore" | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | sort -u \
       | while read -r lib; do \
           path="$(realpath "$(dirname "$lib")")/$(basename "$lib")"; \
@@ -166,7 +184,7 @@ RUN set -eu; \
           echo "pg-client: $path${pkg:+ ($pkg)}"; \
           if [ -n "$pkg" ]; then echo "$pkg" >> /tmp/pg-client-packages; fi; \
         done; \
-    { echo postgresql-client-18; cat /tmp/pg-client-packages 2>/dev/null || true; } | sort -u \
+    { echo postgresql-client-19; cat /tmp/pg-client-packages 2>/dev/null || true; } | sort -u \
       | xargs dpkg-query -W -f='${Package} ${Version}\n' > "$licenses/versions"; \
     cat "$licenses/versions"; \
     /out/usr/local/bin/pg_dump --version; \
@@ -181,7 +199,7 @@ RUN ldconfig \
     && sed 's/^/pg-client package: /' /usr/local/share/licenses/postgresql-client/versions \
     && for t in pg_dump pg_restore; do \
          if ldd "/usr/local/bin/$t" | grep -E 'not found'; then exit 1; fi; \
-         "/usr/local/bin/$t" --version | grep -E "^$t \(PostgreSQL\) 18\." || exit 1; \
+         "/usr/local/bin/$t" --version | grep -E "^$t \(PostgreSQL\) 19\." || exit 1; \
        done \
     && mkdir -p /backups && chown 10001:10001 /backups
 
@@ -220,6 +238,8 @@ COPY --from=builder --chown=10001:10001 /build/out/singularrd /app/singularrd
 COPY --from=builder --chown=10001:10001 /build/rules /app/rules
 # The web client: static files that read /api/v1.
 COPY --from=builder --chown=10001:10001 /build/web /app/web
+COPY --from=site --chown=10001:10001 /build/target/release/hash.txt /app/hash.txt
+COPY --from=site --chown=10001:10001 /build/target/site /app/site
 
 # glibc gives each busy thread a malloc arena of up to 64 MiB and keeps what an arena once held;
 # two arenas keep a long-running process from growing one arena at a time.
@@ -231,5 +251,13 @@ ENV SINGULARR_LISTEN="0.0.0.0:3000" \
 EXPOSE 3000
 RUN mkdir -p /run/singularr-placement && chown 10001:10001 /run/singularr-placement && chmod 2770 /run/singularr-placement
 USER 10001:10001
+# The development trial also checks the packaged files as the runtime user.
+RUN --network=none set -eu; \
+    test -s /app/hash.txt; \
+    for kind in js wasm css; do \
+        hash="$(sed -n "s/^$kind: *//p" /app/hash.txt)"; \
+        test -n "$hash"; \
+        test -s "/app/site/pkg/singularr.$hash.$kind"; \
+    done
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["/app/singularrd", "health"]
 CMD ["/app/singularrd"]

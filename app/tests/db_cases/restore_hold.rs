@@ -445,6 +445,7 @@ async fn only_the_owner_resumes_with_the_backup_time_shown() {
     let (status, refused) = resume(&app, &[("authorization", bearer.as_str())], &shown).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["code"], hold::CODE);
+    // A viewer is never an owner API caller. This checks that boundary alone.
     let cookie = format!("__Host-mq_session={viewer}");
     let (status, refused) = resume(&app, &[("cookie", cookie.as_str())], &shown).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
@@ -486,7 +487,9 @@ async fn only_the_owner_resumes_with_the_backup_time_shown() {
         .await
         .unwrap();
     assert_eq!(events, 1);
-    // The key reads again; the page's own address stays the owner's.
+    // Once resumed the key still has no access to either route.
+    let (status, refused) = resume(&app, &[("authorization", bearer.as_str())], &shown).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     let (status, _, refused) = call(
         &app,
         "GET",
@@ -496,6 +499,40 @@ async fn only_the_owner_resumes_with_the_backup_time_shown() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    t.drop_db().await;
+}
+
+/// The new restore replaces the hold that its backup carried. Two starts
+/// picking it up together close the first hold and create only one new row.
+#[tokio::test]
+async fn a_restore_replaces_a_carried_hold_once_across_two_starts() {
+    let Some(t) = TestDb::new("hold_carried").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let original = held_by_restore(&t.pool, &journal).await;
+    restore_asks(&t.pool, &journal).await;
+    let asked = hold::asked(&t.pool).await.unwrap().unwrap();
+    let (first, second) = tokio::try_join!(hold::take_up(&t.pool), hold::take_up(&t.pool)).unwrap();
+    assert_ne!(first.is_some(), second.is_some());
+    let replacement = first.or(second).unwrap();
+    assert_ne!(original.id, replacement.id);
+    assert_eq!(hold::held(&t.pool).await.unwrap(), Some(replacement));
+    assert_eq!(hold::asked(&t.pool).await.unwrap(), None);
+    let rows: Vec<(i64, bool, Option<String>, i64)> = sqlx::query_as(
+        "SELECT id, resumed_at IS NOT NULL, resumed_by, restored_event
+         FROM workspace_holds ORDER BY id",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, original.id);
+    assert!(rows[0].1);
+    assert_eq!(rows[0].2.as_deref(), Some("restore"));
+    assert!(!rows[1].1);
+    assert_eq!(rows[1].2, None);
+    assert_eq!(rows[1].3, asked.event);
     t.drop_db().await;
 }
 
@@ -663,6 +700,39 @@ async fn roll_back_0092(pool: &PgPool) -> Result<(), sqlx::Error> {
     done
 }
 
+/// After loading a backup and before recording its restore, only the
+/// unfinished restore marker protects the workspace. No hold exists yet.
+#[tokio::test]
+async fn the_down_script_of_0092_waits_for_an_unfinished_restore() {
+    let Some(t) = TestDb::bare("hold_loading").await else {
+        return;
+    };
+    db::MIGRATOR.run_to(92, &t.pool).await.unwrap();
+    sqlx::query(
+        "CREATE TABLE public.singularr_restore_open (started_at timestamptz NOT NULL DEFAULT now())",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert!(db::restore_finished(&t.pool).await.is_err());
+    assert_eq!(hold::asked(&t.pool).await.unwrap(), None);
+    assert_eq!(hold::held(&t.pool).await.unwrap(), None);
+    let refused = roll_back_0092(&t.pool)
+        .await
+        .expect_err("the down script refuses during a restore");
+    assert!(refused.to_string().contains("unfinished"), "{refused}");
+    let applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM _sqlx_migrations WHERE version = 92 AND success)",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert!(applied);
+    assert_eq!(hold::held(&t.pool).await.unwrap(), None);
+    assert!(db::restore_finished(&t.pool).await.is_err());
+    t.drop_db().await;
+}
+
 /// The down script of 0092 refuses while a hold is open, and once resumed drops the table; the
 /// upgrade then applies again and writes no hold for the restore that was resumed.
 #[tokio::test]
@@ -672,7 +742,15 @@ async fn the_down_script_of_0092_waits_for_the_resume_and_applies_again() {
     };
     db::MIGRATOR.run_to(92, &t.pool).await.unwrap();
     let journal = Journal::new();
-    let h = held_by_restore(&t.pool, &journal).await;
+    restore_asks(&t.pool, &journal).await;
+    let asked = hold::asked(&t.pool).await.unwrap().unwrap();
+    assert_eq!(hold::held(&t.pool).await.unwrap(), None);
+    let refused = roll_back_0092(&t.pool)
+        .await
+        .expect_err("the down script refuses before the first start writes the hold");
+    assert!(refused.to_string().contains("pending"), "{refused}");
+    assert_eq!(hold::asked(&t.pool).await.unwrap(), Some(asked));
+    let h = hold::take_up(&t.pool).await.unwrap().unwrap();
     let refused = roll_back_0092(&t.pool)
         .await
         .expect_err("the down script refuses while held");
@@ -693,6 +771,21 @@ async fn the_down_script_of_0092_waits_for_the_resume_and_applies_again() {
     assert!(gone);
     db::MIGRATOR.run_to(92, &t.pool).await.unwrap();
     assert_eq!(hold::take_up(&t.pool).await.unwrap(), None);
+    // The hold table has been recreated. The later resume in the journal
+    // must still allow rollback without a matching hold row.
+    roll_back_0092(&t.pool).await.unwrap();
+    db::MIGRATOR.run_to(92, &t.pool).await.unwrap();
+    restore_asks(&t.pool, &journal).await;
+    // A later restore that requested no hold supersedes the earlier request.
+    sqlx::query(
+        "INSERT INTO events (kind, subject_type, subject_id, actor, body)
+         VALUES ('workspace_restored', 'workspace', 'workspace', 'restore', '{}')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(hold::asked(&t.pool).await.unwrap(), None);
+    roll_back_0092(&t.pool).await.unwrap();
     t.drop_db().await;
 }
 

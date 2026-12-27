@@ -21,6 +21,11 @@ def check(browser, base, width):
                     authentication="sessionCookie", credentialSet=False, inherited=False, freeleechOnly=False)
     def route_api(route):
         key = urlsplit(route.request.url).path.removeprefix("/api/v1/")
+        if key == "release-inbox/sources":
+            return route.fulfill(json=[dict(id=feed["id"], account="fixture", mode="recent", revision=1,
+                coverage="Overlap observed", used=7, dailyLimit=40, hourlyLimit=4, hourlyUsed=3,
+                liveRemaining=1, collectionRemaining=0, manualReserve=3, intervalMinutes=60,
+                nextCheck="2031-01-01T04:00:00Z") for feed in feeds])
         if key == "indexer-accounts":
             return route.fulfill(json=[provider])
         if key in ("indexer-accounts/private", "indexer-accounts/private/test"):
@@ -76,6 +81,8 @@ def check(browser, base, width):
             page.screenshot(path=str(dest / f"integrations-{view}-{width}.png"))
     page.route("**/api/v1/**", route_api)
     page.goto(base + "/settings#tab=integrations")
+    if width > 900:
+        page.locator('.sv-views [data-view="roles"]').press("Enter")
     main = page.locator("[data-role-main]")
     nav = page.get_by_role("navigation", name="Integration roles")
     expect(main.get_by_role("heading", name="Overview")).to_be_visible()
@@ -105,7 +112,8 @@ def check(browser, base, width):
     expect(main.get_by_role("heading", name="Download clients")).to_be_visible()
     capture("downloads")
     page.reload()
-    expect(nav.locator("[data-role-nav=downloads]")).to_have_attribute("aria-current", "page")
+    current = page.locator('[data-nav="clients"] > .mq-nav-row a') if width > 900 else nav.locator("[data-role-nav=downloads]")
+    expect(current).to_have_attribute("aria-current", "page")
     service = next(i for i in answers["integrations"]["integrations"] if i["group"] == "downloads" and i["configured"])
     name, ident = service["name"], service["id"]
     main.get_by_role("button", name=f"Test {name}", exact=True).press("Enter")
@@ -117,7 +125,7 @@ def check(browser, base, width):
     capture("drawer")
     page.keyboard.press("Escape")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    page.get_by_role("button", name="Add integration").press("Enter")
+    page.get_by_role("button", name="Connect existing client" if width >= 901 else "Add integration").press("Enter")
     expect(page.get_by_role("dialog")).to_contain_text("qBittorrent")
     expect(page.get_by_role("dialog")).not_to_contain_text("Radarr")
     page.keyboard.press("Escape")
@@ -130,6 +138,16 @@ def check(browser, base, width):
     editor.get_by_label("API endpoint").fill("https://feed.example.org/api")
     editor.get_by_label("API key",exact=True).fill("fixture")
     editor.get_by_role("button",name="Save indexer").press("Enter")
+    expect(main).to_contain_text("1 query left now, up to 0 for polling")
+    main.get_by_role("button",name="Collection settings for Test feed").press("Enter")
+    limits=page.get_by_role("dialog",name="Edit Test feed")
+    expect(limits).to_contain_text("leaves at least two queries")
+    limits.locator("[name=hourlyLimit]").fill("1")
+    expect(limits).to_contain_text("A fresh search needs two queries")
+    limits.locator("[name=hourlyLimit]").fill("4")
+    limits.locator("[name=manualReserve]").fill("0")
+    expect(limits).to_contain_text("use the full account allowance")
+    page.keyboard.press("Escape")
     main.get_by_role("button",name="Test Test feed").press("Enter")
     expect(main).to_contain_text("Supports movies and individual episodes.")
     main.get_by_role("button",name="Edit Test feed").press("Enter")
@@ -187,7 +205,8 @@ def check(browser, base, width):
     expect(account).not_to_be_visible()
     assert not provider["credentialSet"]
     page.go_back()
-    expect(nav.locator("[data-role-nav=downloads]")).to_have_attribute("aria-current", "page")
+    current = page.locator('[data-nav="clients"] > .mq-nav-row a') if width > 900 else nav.locator("[data-role-nav=downloads]")
+    expect(current).to_have_attribute("aria-current", "page")
     page.goto(base + f"/settings#tab=integrations&role=downloads&open={ident}")
     expect(page.get_by_role("dialog")).to_contain_text(name)
     # A configured Prowlarr can be used with Native. Exercise a real drawer with a synthetic inventory.
@@ -205,8 +224,10 @@ def check(browser, base, width):
                      "shows":True,"episodes":True,"automatic":False,"interactive":False,"unavailableUntil":"2070-01-01T00:00:00Z"}]}
     for i in range(8, 13):
         answers[api_path]["indexers"].append(dict(answers[api_path]["indexers"][0], id=i, name="Archive " + str(i)))
+    # Start a fresh page with the new inventory. A same-document navigation
+    # can consume the open parameter before a subsequent reload.
+    page.goto("about:blank")
     page.goto(base + "/settings#tab=integrations&role=indexers&open=media-indexers")
-    page.reload()
     region = page.get_by_role("region", name="Prowlarr indexers")
     expect(region.get_by_text("Movie source", exact=True)).to_be_visible()
     expect(region.get_by_text("Season and episode search")).to_be_visible()
@@ -223,6 +244,23 @@ def check(browser, base, width):
     answers[api_path]["indexers"] = []
     region.get_by_role("button", name="Refresh indexers").press("Enter")
     expect(region.get_by_text("No indexers configured in Prowlarr.")).to_be_visible()
+    if width > 900:
+        page.goto(base + f"/settings?return=queue#tab=integrations&service={ident}&back=queue&filter=attention&media=movie&search=Fixture")
+        back = page.get_by_role("link", name="Back to queue", exact=True)
+        expect(back).to_be_visible()
+        address = back.get_attribute("href")
+        for field in ("tab=queue", "kind=movie", "q=Fixture", "state=attention"):
+            assert field in address, address
+        page.goto(base + "/settings?return=history#tab=integrations&service=retired-client&back=history&attempt=35")
+        expect(page.locator("[data-missing-service]")).to_contain_text("retired-client")
+        expect(page.locator(".sv-inspector")).to_be_hidden()
+        expect(page.locator('[data-pick][aria-pressed=true]')).to_have_count(0)
+        back = page.get_by_role("link", name="Back to download history", exact=True)
+        assert "delivery=35" in back.get_attribute("href")
+        page.locator("[data-pick]").first.click()
+        expect(page.locator("[data-missing-service]")).to_be_hidden()
+        expect(page.locator(".sv-inspector")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert not errors, errors
     page.close()
 

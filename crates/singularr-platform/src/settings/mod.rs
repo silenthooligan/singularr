@@ -61,8 +61,12 @@ pub trait Described: Clone + Send + Sync + 'static {
     /// Why the installed services refuse a value a caller may otherwise save, in a few words:
     /// a value they cannot serve. `None` lets it be saved. The value in force is never refused:
     /// sending it again changes nothing.
-    fn refuse(&self, _key: &str, _value: &Value) -> Option<String> {
-        None
+    fn refuse(
+        &self,
+        _key: &str,
+        _value: &Value,
+    ) -> impl std::future::Future<Output = Option<String>> + Send {
+        std::future::ready(None)
     }
 
     /// What saving a field's installation value needs: Singularr's `settings`, unless the
@@ -273,6 +277,30 @@ impl<C: Described> Settings<C> {
         self.refresh_scopes(pool, None).await
     }
 
+    /// Background workers also need changes saved on other replicas. Refresh
+    /// instance values under the save lock without loading per-user settings.
+    pub async fn fresh_instance_value(
+        &self,
+        pool: &PgPool,
+        key: &str,
+    ) -> Result<Value, sqlx::Error> {
+        self.with_fresh_instance(pool, |settings| settings.value(key))
+            .await
+    }
+
+    /// Resolve related values while the same instance read is held. A save or
+    /// another refresh on this replica cannot split a worker's configuration.
+    pub async fn with_fresh_instance<T>(
+        &self,
+        pool: &PgPool,
+        project: impl FnOnce(&Self) -> T,
+    ) -> Result<T, sqlx::Error> {
+        let _guard = self.save_lock.lock().await;
+        self.refresh_locked(pool, Some(&[INSTANCE.to_string()]))
+            .await?;
+        Ok(project(self))
+    }
+
     /// A live API read observes commits from other servers and then resolves the caller's
     /// effective values with the usual environment, file and integration precedence.
     pub async fn fresh_view(
@@ -294,6 +322,14 @@ impl<C: Described> Settings<C> {
         scopes: Option<&[String]>,
     ) -> Result<usize, sqlx::Error> {
         let _guard = self.save_lock.lock().await;
+        self.refresh_locked(pool, scopes).await
+    }
+
+    async fn refresh_locked(
+        &self,
+        pool: &PgPool,
+        scopes: Option<&[String]>,
+    ) -> Result<usize, sqlx::Error> {
         let rows = store::for_scopes(pool, scopes).await?;
         let saved: BTreeMap<_, _> = rows
             .into_iter()
@@ -755,19 +791,15 @@ impl<C: Described> Settings<C> {
         }
         // An installation value the installed services cannot serve, a value taken away by
         // its default. The value in force again is no change.
-        let refused: BTreeMap<String, String> = planned
-            .iter()
-            .filter(|(_, own, _)| !own)
-            .filter_map(|(f, _, new)| {
-                let value = new.clone().unwrap_or_else(|| self.fallback(f.default));
-                if value == self.instance(f).value {
-                    return None;
-                }
-                self.config
-                    .refuse(f.key, &value)
-                    .map(|why| (f.key.to_string(), why))
-            })
-            .collect();
+        let mut refused = BTreeMap::new();
+        for (f, _, new) in planned.iter().filter(|(_, own, _)| !own) {
+            let value = new.clone().unwrap_or_else(|| self.fallback(f.default));
+            if value != self.instance(f).value
+                && let Some(why) = self.config.refuse(f.key, &value).await
+            {
+                refused.insert(f.key.to_string(), why);
+            }
+        }
         if !refused.is_empty() {
             return Err(PatchError::Refused(refused));
         }
@@ -1067,10 +1099,19 @@ pub fn validate<C>(f: &Field<C>, raw: &Value) -> Result<Value, String> {
                     return Err("List of text expected".to_string());
                 };
                 plain(t, 500)?;
-                out.push(match f.check {
+                let checked = match f.check {
                     Some(check) => check(t)?,
                     None => t.to_string(),
-                });
+                };
+                if let Some(max) = f.distinct_max {
+                    if out.contains(&checked) {
+                        continue;
+                    }
+                    if out.len() >= max {
+                        return Err(format!("Choose at most {max} different entries."));
+                    }
+                }
+                out.push(checked);
             }
             return Ok(json!(out));
         }

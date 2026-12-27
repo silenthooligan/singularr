@@ -48,6 +48,49 @@ pub async fn all(pool: &PgPool) -> Result<Vec<Download>, sqlx::Error> {
     qb.build_query_as::<Download>().fetch_all(pool).await
 }
 
+/// A confirmed manager grab identifies the current download by owner, title and hash.
+pub async fn manager_grab_status(
+    pool: &PgPool,
+    hash: &str,
+    manager: &str,
+    title: i64,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    let rows = sqlx::query_as(
+        "SELECT client, status FROM downloads WHERE hash = upper($1) AND owner = $2
+         AND title_id = $3 AND absent_since IS NULL LIMIT 2",
+    )
+    .bind(hash)
+    .bind(manager)
+    .bind(title)
+    .fetch_all(pool)
+    .await?;
+    Ok(unique_status(rows))
+}
+
+/// A native grab names the client and its exact download identifier.
+pub async fn native_grab_status(
+    pool: &PgPool,
+    hash: &str,
+    client: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    let rows = sqlx::query_as(
+        "SELECT client, status FROM downloads WHERE hash = $1 AND client = $2
+         AND absent_since IS NULL LIMIT 2",
+    )
+    .bind(hash)
+    .bind(client)
+    .fetch_all(pool)
+    .await?;
+    Ok(unique_status(rows))
+}
+
+fn unique_status(rows: Vec<(String, Option<String>)>) -> Option<(String, String)> {
+    let [(client, Some(status))] = rows.as_slice() else {
+        return None;
+    };
+    Some((client.clone(), status.clone()))
+}
+
 /// Current downloads for the visible queue rows. The stored hash is normalized at ingestion.
 pub async fn current_by_hash(
     pool: &PgPool,
@@ -67,14 +110,38 @@ pub async fn request_queue(
     titles: &[i64],
 ) -> Result<Vec<(i64, String, f64)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT title_id, hash, progress FROM downloads
+        "SELECT title_id, hash, progress FROM downloads d
         WHERE absent_since IS NULL AND title_id = ANY($1)
+          AND NOT EXISTS (SELECT 1 FROM downloads other WHERE other.hash=d.hash
+              AND other.client<>d.client AND other.absent_since IS NULL)
           AND (progress < 1 OR queue_state IS NOT NULL OR stuck)
         ORDER BY title_id, hash, client",
     )
     .bind(titles)
     .fetch_all(pool)
     .await
+}
+
+/// Confirmed removals that still predate the next observation of that copy.
+/// Reconcile only refreshes a matching row if the listing actually includes it.
+pub(super) async fn awaiting_observation(
+    pool: &PgPool,
+    client: &str,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let copies: Vec<String> = sqlx::query_scalar(
+        "SELECT a.request->>'instance' FROM downloads d
+         JOIN acts a ON a.subject_type = 'download' AND a.subject_id = d.hash
+         WHERE d.client = $1 AND d.absent_since IS NULL
+           AND a.kind = 'manager' AND a.action = 'remove' AND a.state = 'confirmed'
+           AND a.settled_at >= d.updated_at AND a.settled_at < $2
+           AND a.request->>'instance' IS NOT NULL",
+    )
+    .bind(client)
+    .bind(observed_at)
+    .fetch_all(pool)
+    .await?;
+    Ok(copies.into_iter().collect())
 }
 
 /// Every stored download of one client. Its pass compares the client's list against this.
@@ -304,9 +371,9 @@ pub async fn upsert(conn: &mut PgConnection, d: &Download) -> Result<(), sqlx::E
                                 title_id, queue_status, queue_state, queue_health, queue_messages,
                                 stuck, stuck_reason, orphan, orphan_reason, speed_bytes,
                                 eta_seconds, seeds, peers, indexer, client, protocol, item_id,
-                                status, first_seen_at, content_path)
+                                status, first_seen_at, content_path, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-                 $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
+                 $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33)
          ON CONFLICT (client, hash) DO UPDATE SET
              absent_since = NULL, content_path = EXCLUDED.content_path,
              protocol = EXCLUDED.protocol, item_id = EXCLUDED.item_id, status = EXCLUDED.status,
@@ -321,7 +388,7 @@ pub async fn upsert(conn: &mut PgConnection, d: &Download) -> Result<(), sqlx::E
              queue_state = EXCLUDED.queue_state, queue_health = EXCLUDED.queue_health,
              queue_messages = EXCLUDED.queue_messages, stuck = EXCLUDED.stuck,
              stuck_reason = EXCLUDED.stuck_reason, orphan = EXCLUDED.orphan,
-             orphan_reason = EXCLUDED.orphan_reason, updated_at = now()",
+             orphan_reason = EXCLUDED.orphan_reason, updated_at = EXCLUDED.updated_at",
     )
     .bind(&d.hash)
     .bind(&d.name)
@@ -355,6 +422,7 @@ pub async fn upsert(conn: &mut PgConnection, d: &Download) -> Result<(), sqlx::E
     .bind(&d.status)
     .bind(d.first_seen_at)
     .bind(&d.content_path)
+    .bind(d.updated_at)
     .execute(conn)
     .await
     .map(|_| ())
@@ -493,4 +561,44 @@ pub async fn plex_unlock_exclusive(conn: &mut PgConnection) -> Result<(), sqlx::
         .execute(conn)
         .await?;
     Ok(())
+}
+
+/// The first active owner starts a fresh generation. Transfer the exclusive
+/// transaction lock to a shared session lock before commit. A second owner
+/// holds the same shared lock before reading the committed policy, so the
+/// generation lasts until the final matching replica releases its lease.
+pub(super) async fn request_run(
+    session: &mut PgConnection,
+    policy: &serde_json::Value,
+) -> Result<Option<String>, sqlx::Error> {
+    use sqlx::Connection;
+    const REQUEST_LOCK: i64 = 0x5350470052455153;
+    let mut tx = session.begin().await?;
+    let first: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(REQUEST_LOCK)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_lock_shared($1)")
+        .bind(REQUEST_LOCK)
+        .execute(&mut *tx)
+        .await?;
+    let run = if first {
+        let run = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO request_worker (run_id, policy) VALUES ($1,$2)
+             ON CONFLICT (singleton) DO UPDATE SET run_id=EXCLUDED.run_id, policy=EXCLUDED.policy",
+        )
+        .bind(&run)
+        .bind(policy)
+        .execute(&mut *tx)
+        .await?;
+        Some(run)
+    } else {
+        sqlx::query_scalar("SELECT run_id FROM request_worker WHERE policy=$1")
+            .bind(policy)
+            .fetch_optional(&mut *tx)
+            .await?
+    };
+    tx.commit().await?;
+    Ok(run)
 }

@@ -731,3 +731,189 @@ async fn rows_of_an_integration_the_configuration_no_longer_lists_are_removed() 
     assert_eq!(count(&kinds(&t.pool, 0).await, "title_added"), 3);
     t.drop_db().await;
 }
+
+#[tokio::test]
+async fn approved_4k_movies_preview_only_the_selected_manager_once() {
+    use serde_json::{Value, json};
+    let Some(t) = TestDb::new("approval4k").await else {
+        return;
+    };
+    let out = Recorded::new();
+    let st = state_on(
+        &t.pool,
+        Journal::new(),
+        &[
+            ("SEERR_API_KEY", "test-key"),
+            ("RADARR_API_KEY", "test-key"),
+        ],
+        out.clone(),
+    );
+    let library = &st
+        .config
+        .arrs
+        .iter()
+        .find(|a| a.id == "radarr")
+        .unwrap()
+        .library;
+    sqlx::query("INSERT INTO libraries(id,name) VALUES ($1,'Movies') ON CONFLICT DO NOTHING")
+        .bind(library)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let title: i64 = sqlx::query_scalar(
+        "INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title)
+         VALUES ('movie:tmdb:603','movie',603,'North Pier','North Pier') RETURNING id",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,profile,path)
+        VALUES ('radarr',31,$1,$2,'HD','/films/uhd-other/North'),
+               ('second',31,$1,$2,'Cinema','/films/uhd/North')",
+    )
+    .bind(title)
+    .bind(library)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let row = |id: i64, movie: i64, status: i32, media: i32| {
+        json!({
+            "id":id,"type":"movie","createdAt":"2026-01-01T00:00:00Z","is4k":true,
+            "status":status,"media":{"tmdbId":movie,"status":5,"status4k":media},
+            "requestedBy":{"id":7,"displayName":"Viewer"}
+        })
+    };
+    let mut items = vec![
+        row(1, 603, 2, 3),
+        row(2, 603, 1, 2),
+        row(3, 603, 1, 2),
+        row(4, 603, 1, 2),
+        row(5, 603, 1, 2),
+        row(6, 604, 1, 2),
+        row(7, 603, 1, 2),
+        row(8, 603, 1, 2),
+    ];
+    items[2]["is4k"] = json!(false);
+    items[3]["type"] = json!("tv");
+    items[6]["is4k"] = json!(false);
+    let run = |items: Vec<Value>| {
+        let pool = t.pool.clone();
+        record_seerr(&out, &json!({"results":items}), 100);
+        async move {
+            let result = runtime::run_and_wait(&pool, "seerr:requests", json!({}))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(result.ok(), "{result:?}");
+        }
+    };
+    let previews = || async {
+        sqlx::query_scalar::<_,Value>(
+            "SELECT body FROM events WHERE body ? 'approval4k' ORDER BY (body->>'seerr_id')::bigint"
+        ).fetch_all(&t.pool).await.unwrap()
+    };
+    let (jobs, sync) = start_sync_jobs(&st).await;
+    run(items.clone()).await;
+    assert!(previews().await.is_empty());
+    items[7]["status"] = json!(2);
+    run(items.clone()).await;
+    assert!(previews().await.is_empty());
+    sqlx::query(
+        "INSERT INTO settings(scope,key,value,saved_by)
+        VALUES ('instance','integrations.movieImports.approval4k',$1,'owner')",
+    )
+    .bind(json!([{"manager":"radarr","profile":"Cinema","root":"/films/uhd/"}]))
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    // A different replica saved the target. This worker has never loaded it.
+    let mut missing = row(11, 603, 1, 2);
+    missing["requestedBy"] = json!({"displayName":"First"});
+    items.push(missing);
+    items.push(row(12, 603, 1, 2));
+    run(items.clone()).await;
+    assert!(previews().await.is_empty());
+    for r in &mut items[1..=6] {
+        r["status"] = json!(2);
+        r["media"]["status4k"] = json!(3);
+    }
+    items[4]["media"]["status4k"] = json!(5);
+    items[6]["is4k"] = json!(true);
+    let mut fresh = row(9, 603, 2, 2);
+    fresh["createdAt"] = json!(chrono::Utc::now());
+    items.push(fresh);
+    items.push(row(10, 603, 2, 3));
+    items[8]["status"] = json!(2);
+    items[8]["requestedBy"]["displayName"] = json!("Second");
+    let mut historical = row(13, 603, 2, 3);
+    historical["createdAt"] = Value::Null;
+    historical["updatedAt"] = json!(chrono::Utc::now());
+    items.push(historical);
+    let mut anonymous = row(14, 603, 2, 3);
+    anonymous["createdAt"] = json!(chrono::Utc::now());
+    anonymous["requestedBy"]["id"] = json!(0);
+    items.push(anonymous);
+    run(items.clone()).await;
+    assert_eq!(
+        previews().await.len(),
+        3,
+        "new setting and complete approvals only"
+    );
+    // A duplicate can leave the reported total looking complete after deduplication.
+    items[9]["status"] = json!(2);
+    let mut conflicting = items.clone();
+    conflicting.push(row(12, 603, 3, 2));
+    record_seerr(&out, &json!({"results":items}), 100);
+    out.answer(
+        Method::Get,
+        &format!("{SEERR}/api/v1/request?take=100&skip=0"),
+        200,
+        &json!({"pageInfo":{"results":items.len(),"page":1},"results":conflicting}).to_string(),
+    );
+    let result = runtime::run_and_wait(&t.pool, "seerr:requests", json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.ok(), "{result:?}");
+    run(items.clone()).await;
+    // After the peer clears the setting a previously enabled worker cannot use it.
+    st.settings.reload(&t.pool).await.unwrap();
+    sqlx::query("DELETE FROM settings WHERE scope='instance' AND key='integrations.movieImports.approval4k'")
+        .execute(&t.pool).await.unwrap();
+    let mut disabled = row(15, 603, 2, 3);
+    disabled["createdAt"] = json!(chrono::Utc::now());
+    items.push(disabled);
+    run(items).await;
+    jobs.stop().await;
+    sync.stop();
+    let rows = previews().await;
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|r| r["seerr_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![2, 6, 9]);
+    for body in [&rows[0], &rows[2]] {
+        assert_eq!(
+            body["approval4k"],
+            json!({
+                "manager":"radarr","mode":"shadow","outcome":"preview","profile":"Cinema",
+                "changeProfile":true,"moveFolder":true,"search":true,
+            })
+        );
+        assert!(!body.to_string().contains("/films"));
+    }
+    assert_eq!(rows[1]["approval4k"]["outcome"], "missing");
+    assert!(rows[1]["approval4k"].get("search").is_none());
+    assert!(
+        out.calls_sent()
+            .iter()
+            .all(|call| call.method == Method::Get)
+    );
+    let acts: i64 = sqlx::query_scalar("SELECT count(*) FROM acts")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(acts, 0);
+    t.drop_db().await;
+}

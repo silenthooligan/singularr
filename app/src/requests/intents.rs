@@ -3,9 +3,9 @@
 //! The face only inserts an intent. This process picks it up (woken by `NOTIFY
 //! request_intents`, and by a poll every 15 seconds in case a notice was missed), applies the
 //! request rules (the season gate, the owner exemption by Seerr user id) and records what it
-//! would send to Seerr, on the requester's behalf (Seerr's `userId`). R1 is shadow: the
-//! intent's state becomes `shadow` with the outcome, and nothing reaches Seerr. HD only: what
-//! would be sent always says `is4k: false`.
+//! would send to Seerr on the requester's behalf. The scheduled job may attach
+//! a delivery to the recorded outcome for an authorized HD movie or whole
+//! seasons. Explicit previews and existing recorded outcomes stay previews.
 //!
 //! The portal's login cannot hold the worker: each intent is handled in a transaction whose lock
 //! waits are bounded ([`VIEWER_WAIT`]), so a portal transaction that holds a viewer stalls only
@@ -43,7 +43,7 @@ fn shadow_outcome(
     intent: &RequestIntent,
     rules: &Rules,
     others: &[RuleInput<'_>],
-    held: Vec<i32>,
+    held: Option<Vec<i32>>,
 ) -> Value {
     let input = RuleInput {
         // An intent has no Seerr id yet; a negative one never matches a stored request.
@@ -59,10 +59,11 @@ fn shadow_outcome(
         created_at: intent.asked_at,
         seasons: &intent.seasons,
     };
-    let mut gate = if intent.seerr_user_id.is_some() {
-        season_gate(rules, &input, others)
-    } else {
-        season_gate_with_held(rules, &input, held, intent.episode_number.is_some())
+    let mut gate = match held {
+        Some(seasons) => {
+            season_gate_with_held(rules, &input, seasons, intent.episode_number.is_some())
+        }
+        None => season_gate(rules, &input, others),
     };
     // A legacy or directly submitted season-zero row must never become a whole-season request.
     if intent.kind == "show" && intent.seasons.contains(&0) && intent.episode_number.is_none() {
@@ -149,25 +150,45 @@ pub async fn process(
     journal: &Journal,
     rules: &Rules,
 ) -> Result<Handled, sqlx::Error> {
+    process_with(pool, journal, rules, None).await
+}
+
+pub(super) async fn process_with(
+    pool: &PgPool,
+    journal: &Journal,
+    rules: &Rules,
+    delivery: Option<&super::connected::Delivery>,
+) -> Result<Handled, sqlx::Error> {
     let mut handled = Handled::default();
     let mut held_viewers: HashSet<i64> = HashSet::new();
-    let mut after = 0;
+    let mut after = None;
     loop {
         let ids = store::new_intent_ids(pool, after, 50).await?;
-        let Some(&(last, _)) = ids.last() else {
+        let Some(&(last, _, at)) = ids.last() else {
             return Ok(handled);
         };
-        after = last;
-        for (id, viewer) in ids {
+        after = Some((at, last));
+        for (id, viewer, _) in ids {
             if held_viewers.contains(&viewer) {
                 handled.waiting += 1;
                 continue;
             }
             let done = match store::intent(pool, id).await {
                 Ok(Some(intent)) if intent.state == "new" => {
-                    process_one(pool, journal, rules, &intent)
-                        .await
-                        .map(|n| handled.recorded += n)
+                    let prepared = match delivery {
+                        Some(d) => d.prepare(&intent).await?,
+                        None => None,
+                    };
+                    process_prepared(
+                        pool,
+                        journal,
+                        rules,
+                        &intent,
+                        prepared.as_ref(),
+                        delivery.is_some(),
+                    )
+                    .await
+                    .map(|n| handled.recorded += n)
                 }
                 // Settled meanwhile: by the owner, or with an earlier intent of its viewer.
                 Ok(_) => Ok(()),
@@ -223,6 +244,17 @@ pub async fn process_one(
     rules: &Rules,
     intent: &RequestIntent,
 ) -> Result<usize, sqlx::Error> {
+    process_prepared(pool, journal, rules, intent, None, false).await
+}
+
+async fn process_prepared(
+    pool: &PgPool,
+    journal: &Journal,
+    rules: &Rules,
+    intent: &RequestIntent,
+    prepared: Option<&super::connected::Prepared<'_>>,
+    single: bool,
+) -> Result<usize, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
     store::bound_lock_waits(tx.conn(), VIEWER_WAIT).await?;
     let pending = if intent.kind == "show" {
@@ -230,7 +262,21 @@ pub async fn process_one(
     } else {
         vec![intent.clone()]
     };
-    let stored = if intent.kind == "show" && pending.iter().any(|i| i.seerr_user_id.is_some()) {
+    // Another row could have committed since the page read. Leave
+    // both fresh for the next pass instead of consuming an earlier
+    // request without preparing it or giving a later one its slot.
+    // An immediate owner decision has no delivery preparation for earlier
+    // Connected seasons. Leave those rows to the scheduled worker in order.
+    let earlier_connected = pending
+        .iter()
+        .any(|r| r.id != intent.id && r.seerr_user_id.is_some() && r.episode_number.is_none());
+    if (single && pending.len() > 1) || earlier_connected {
+        return Ok(0);
+    }
+    let stored = if prepared.is_none()
+        && intent.kind == "show"
+        && pending.iter().any(|i| i.seerr_user_id.is_some())
+    {
         store::show_requests(tx.conn(), &[intent.tmdb_id]).await?
     } else {
         Vec::new()
@@ -238,12 +284,27 @@ pub async fn process_one(
     let others: Vec<RuleInput<'_>> = stored.iter().map(|s| rule_input(&s.facts)).collect();
     let mut handled = 0;
     for queued in pending {
-        let held = if queued.kind == "show" && queued.seerr_user_id.is_none() && rules.season_gate {
-            store::held_portal_seasons(tx.conn(), queued.id).await?
+        let held = if queued.seerr_user_id.is_none() {
+            Some(if queued.kind == "show" && rules.season_gate {
+                store::held_portal_seasons(tx.conn(), queued.id).await?
+            } else {
+                Vec::new()
+            })
+        } else if prepared.is_some() && queued.kind == "show" {
+            Some(super::connected::held_seasons(tx.conn(), queued.id).await?)
         } else {
-            Vec::new()
+            None
         };
         let mut outcome = shadow_outcome(&queued, rules, &others, held);
+        // Keep the receipt and season decision. Never substitute a newer account.
+        if !outcome["would_send"].is_null()
+            && !store::connected_requester_matches(tx.conn(), &queued).await?
+        {
+            outcome["would_send"] = Value::Null;
+            outcome["hold"] = json!("requester_changed");
+            outcome["note"] =
+                json!("Viewer access or the linked account changed. Nothing was sent.");
+        }
         // A request of a viewer set to automatic approval is marked to be approved at once: the
         // fulfillment, woken at the commit, reads the title's record (TMDB may take seconds, so
         // never in this transaction) and approves it under the rules' outcome, as the owner's
@@ -253,7 +314,8 @@ pub async fn process_one(
         if auto {
             outcome["auto_approve"] = Value::Bool(true);
         }
-        if record_outcome(&mut tx, &queued, outcome).await? {
+        let ready = prepared.filter(|_| queued.id == intent.id);
+        if record_outcome(&mut tx, &queued, outcome, ready, journal).await? {
             handled += 1;
             if auto {
                 sqlx::query("SELECT pg_notify($1, $2)")
@@ -272,8 +334,14 @@ async fn record_outcome(
     tx: &mut JournalTx,
     intent: &RequestIntent,
     outcome: Value,
+    ready: Option<&super::connected::Prepared<'_>>,
+    journal: &Journal,
 ) -> Result<bool, sqlx::Error> {
     if store::finish_intent(tx.conn(), intent.id, "shadow", &outcome).await? {
+        let queued = match ready {
+            Some(ready) => ready.enqueue(tx, journal).await?,
+            None => false,
+        };
         tx.append_one(event(
             "request_intent_shadowed",
             "request_intent",
@@ -290,6 +358,8 @@ async fn record_outcome(
                 "episode_number": intent.episode_number,
                 "gate": outcome["gate"]["result"],
                 "would_send": outcome["would_send"],
+                "hold": outcome["hold"],
+                "queued": queued,
             }),
         ))
         .await?;
@@ -304,10 +374,10 @@ pub const JOB: &str = "singularr:intents";
 /// The kind of the intents' job: its handler.
 pub const KIND: &str = "requests.intents";
 
-/// `requests.intents`: the new intents, handled ([`process_new`]). It runs every 15 s. A notice
+/// The intake job checks fresh requests every 15 seconds. A notice
 /// from the portal asks for a run at once ([`spawn_trigger`]).
 pub struct IntentsJob {
-    pub pool: PgPool,
+    pub delivery: super::connected::Delivery,
     pub journal: Journal,
     pub rules: Rules,
 }
@@ -319,13 +389,10 @@ impl crate::core::runtime::Handler for IntentsJob {
         cx: crate::core::runtime::Cx,
     ) -> Result<crate::core::runtime::Done, crate::core::runtime::Failed> {
         let journal = self.journal.fenced(std::sync::Arc::new(cx.lease));
-        match process(&self.pool, &journal, &self.rules).await {
+        match self.delivery.process(&journal, &self.rules).await {
             Ok(handled) => {
                 if handled.recorded > 0 {
-                    tracing::info!(
-                        intents = handled.recorded,
-                        "request intents recorded in shadow"
-                    );
+                    tracing::info!(intents = handled.recorded, "request intents recorded");
                 }
                 Ok(crate::core::runtime::Done::from(handled.line()))
             }
@@ -438,13 +505,14 @@ pub async fn list(
     page: Option<u32>,
     per_page: Option<u32>,
 ) -> AppResult<Page<RequestIntent>> {
-    list_scoped(pool, state, None, page, per_page).await
+    list_scoped(pool, state, None, None, page, per_page).await
 }
 
 pub async fn list_scoped(
     pool: &PgPool,
     state: Option<&str>,
     scope: Option<&str>,
+    id: Option<i64>,
     page: Option<u32>,
     per_page: Option<u32>,
 ) -> AppResult<Page<RequestIntent>> {
@@ -462,7 +530,7 @@ pub async fn list_scoped(
         )));
     }
     let paging = Paging::new(page, per_page);
-    let (items, total) = store::list_intents(pool, state, scope, paging).await?;
+    let (items, total) = store::list_intents(pool, state, scope, id, paging).await?;
     Ok(Page::new(items, paging, total))
 }
 
@@ -486,6 +554,7 @@ mod tests {
             native_state: None,
             native_reason: None,
             native_seasons: None,
+            native_edition: None,
             site: "plex".to_string(),
             requested_by: "Friend".to_string(),
             seerr_user_id: Some(user),
@@ -507,14 +576,14 @@ mod tests {
         for number in [0, 1] {
             let mut single = intent("show", &[number], 7);
             single.episode_number = Some(2);
-            let result = shadow_outcome(&single, &rules(), &[], Vec::new());
+            let result = shadow_outcome(&single, &rules(), &[], None);
             assert_ne!(result["gate"]["result"], "decline");
             assert_eq!(result["gate"]["approved"], json!([number]));
             assert_eq!(result["sent"], false);
             assert!(result["would_send"].is_null());
         }
         for scope in [vec![0], vec![0, 1]] {
-            let result = shadow_outcome(&intent("show", &scope, 1), &rules(), &[], Vec::new());
+            let result = shadow_outcome(&intent("show", &scope, 1), &rules(), &[], None);
             assert_eq!(result["gate"]["result"], "decline");
             assert!(result["would_send"].is_null());
         }
@@ -522,7 +591,7 @@ mod tests {
 
     #[test]
     fn a_movie_would_go_out_as_the_requester_in_hd() {
-        let o = shadow_outcome(&intent("movie", &[], 7), &rules(), &[], Vec::new());
+        let o = shadow_outcome(&intent("movie", &[], 7), &rules(), &[], None);
         assert_eq!(o["sent"], false);
         assert_eq!(o["gate"]["result"], "not_gated");
         let body = &o["would_send"]["body"];
@@ -555,7 +624,7 @@ mod tests {
             created_at: native.asked_at - chrono::Duration::days(1),
             seasons: &[1, 2],
         };
-        let outcome = shadow_outcome(&native, &rules(), &[namesake], Vec::new());
+        let outcome = shadow_outcome(&native, &rules(), &[namesake], Some(Vec::new()));
         assert_eq!(outcome["owner"], false);
         assert_eq!(outcome["gate"]["result"], "approve");
         assert_eq!(outcome["gate"]["held"], json!([]));
@@ -564,11 +633,11 @@ mod tests {
 
     #[test]
     fn the_season_gate_trims_a_friend_and_spares_the_owner() {
-        let friend = shadow_outcome(&intent("show", &[1, 2, 3], 7), &rules(), &[], Vec::new());
+        let friend = shadow_outcome(&intent("show", &[1, 2, 3], 7), &rules(), &[], None);
         assert_eq!(friend["gate"]["result"], "trim");
         assert_eq!(friend["would_send"]["body"]["seasons"], json!([1, 2]));
         assert_eq!(friend["owner"], false);
-        let owner = shadow_outcome(&intent("show", &[1, 2, 3], 1), &rules(), &[], Vec::new());
+        let owner = shadow_outcome(&intent("show", &[1, 2, 3], 1), &rules(), &[], None);
         assert_eq!(owner["gate"]["result"], "exempt");
         assert_eq!(owner["would_send"]["body"]["seasons"], json!([1, 2, 3]));
         assert_eq!(owner["owner"], true);
@@ -587,7 +656,7 @@ mod tests {
             created_at: Utc.with_ymd_and_hms(2026, 10, 1, 0, 0, 0).unwrap(),
             seasons: &held,
         };
-        let full = shadow_outcome(&intent("show", &[3], 7), &rules(), &[earlier], Vec::new());
+        let full = shadow_outcome(&intent("show", &[3], 7), &rules(), &[earlier], None);
         assert_eq!(full["gate"]["result"], "decline");
         assert!(full["would_send"].is_null(), "nothing would be sent");
     }

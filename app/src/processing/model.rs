@@ -106,6 +106,10 @@ pub struct Run {
     /// A run of the processing controller's own (`super::runs`). The fields below are its alone.
     #[sqlx(default)]
     pub controller: bool,
+    /// A manual native conversion whose output must remain in its run folder.
+    pub trial: bool,
+    /// A recording's evidence and file paths belong to the owner alone.
+    pub recording: bool,
     /// The flow and the version it runs with, and its queue class (`hand`, `rule`, `batch`).
     #[sqlx(default)]
     pub flow_key: Option<String>,
@@ -180,6 +184,8 @@ impl Run {
             first_seen_at: seen,
             last_seen_at: seen,
             controller: false,
+            trial: false,
+            recording: false,
             flow_key: None,
             flow_name: None,
             flow_version: None,
@@ -457,6 +463,7 @@ impl StateFilter {
 /// What `GET /api/v1/processing/runs` filters by, resolved to what the table knows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunFilter {
+    pub hide_recordings: bool,
     pub state: Option<StateFilter>,
     /// The run's own flow is one of these.
     pub flows: Option<Vec<String>>,

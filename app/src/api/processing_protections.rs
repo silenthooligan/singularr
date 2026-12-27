@@ -117,8 +117,15 @@ async fn protections_set(
     caller.may(Need::change(Area::Processing, CHANGE))?;
     let reason = protections::reason(body.reason.as_deref()).map_err(AppError::bad_request)?;
     let (kind, tmdb) = title_of(&state, &title).await?;
-    let set =
-        protections::set(&state.pool, &kind, tmdb, reason.as_deref(), &caller.actor()).await?;
+    let set = protections::set(
+        &state.pool,
+        &state.journal,
+        &kind,
+        tmdb,
+        reason.as_deref(),
+        &caller.actor(),
+    )
+    .await?;
     Ok(Json(ProtectionView::of(&set)))
 }
 
@@ -138,7 +145,16 @@ async fn protections_clear(
     caller.may(Need::change(Area::Processing, CHANGE))?;
     let (kind, tmdb) = title_of(&state, &title).await?;
     let unread = protections::unread(&state.pool, &state.engines).await?;
-    if protections::clear(&state.pool, &kind, tmdb, &unread, &caller.actor()).await? {
+    if protections::clear(
+        &state.pool,
+        &state.journal,
+        &kind,
+        tmdb,
+        &unread,
+        &caller.actor(),
+    )
+    .await?
+    {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::not_found(format!(

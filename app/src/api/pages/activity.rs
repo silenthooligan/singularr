@@ -6,8 +6,8 @@ use super::cards::Cards;
 use super::labels::{self, HeldFacts};
 use super::managers;
 use super::model::{
-    Activity, EpisodeLine, HistoryRow, Pack, QueueAttention, QueueRow, TimelineStep, TitleCard,
-    TraceStep, WantedRow,
+    Activity, EpisodeLine, HistoryRow, Pack, QueueAttention, QueueRemoval, QueueRow, TimelineStep,
+    TitleCard, TraceStep, WantedRow,
 };
 use crate::acquire::grabs::store::{self as grabs, GrabRow};
 use crate::acquire::refusal;
@@ -22,7 +22,6 @@ use crate::import::model::ImportRow;
 use crate::import::store as import_store;
 use crate::lifecycle::model::Download;
 use crate::lifecycle::store as downloads_store;
-use crate::requests::store as requests_store;
 use chrono::{DateTime, Utc};
 use singularr_core::EvalContext;
 use singularr_core::policy::evaluate;
@@ -324,6 +323,11 @@ async fn grab_rows(
         };
         out.push(Queued {
             row: QueueRow {
+                manager_id: None,
+                client_id: g.client.clone(),
+                native_library_id: Some(g.library_id.clone()),
+                delivery_act: Some(g.act_id),
+                reported_at: g.settled_at,
                 id: format!("g-{}", g.act_id),
                 kind: g.kind.clone(),
                 title: grab_card(&cards, g),
@@ -341,6 +345,8 @@ async fn grab_rows(
                 client: integration_name(state, Some(&g.client)),
                 manager: None,
                 stage: stage.to_string(),
+                instance: None,
+                removal: None,
                 attention,
                 refusal: None,
                 progress: 0.0,
@@ -377,6 +383,35 @@ pub async fn selected_queue(state: &AppState, hashes: &[String]) -> AppResult<Ac
     })
 }
 
+/// Only project the outcome, never the actor, raw manager response or action ID. Use the
+/// subject index for a single batch read, including downloads shown by the selected IDs route.
+async fn removal_states(
+    pool: &sqlx::PgPool,
+    downloads: &[Download],
+    instances: &[String],
+) -> AppResult<HashMap<String, (String, Option<DateTime<Utc>>)>> {
+    let hashes: Vec<_> = downloads.iter().map(|d| d.hash.as_str()).collect();
+    let outcomes: Vec<(String, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT d.hash, a.state, a.settled_at
+         FROM unnest($1::text[], $2::text[]) AS d(hash, instance)
+         CROSS JOIN LATERAL (
+             SELECT state, settled_at FROM acts
+             WHERE subject_type = 'download' AND subject_id = d.hash
+               AND kind = 'manager' AND action = 'remove'
+               AND request->>'instance' = d.instance
+             ORDER BY id DESC LIMIT 1
+         ) a",
+    )
+    .bind(hashes)
+    .bind(instances)
+    .fetch_all(pool)
+    .await?;
+    Ok(outcomes
+        .into_iter()
+        .map(|(hash, state, at)| (hash, (state, at)))
+        .collect())
+}
+
 async fn queue_rows(
     state: &AppState,
     full: bool,
@@ -407,19 +442,32 @@ async fn queue_rows(
             .cmp(&a.added_at)
             .then_with(|| a.hash.cmp(&b.hash))
     });
-    // The native grabs that name these downloads: the newest of each.
+    // A shared job must not acquire a second delivery or its actions.
     let pairs: Vec<(String, String)> = downloads
         .iter()
         .map(|d| (d.client.clone(), d.hash.clone()))
         .collect();
-    let mut grabbed: HashMap<(String, String), GrabRow> = HashMap::new();
+    let mut grabbed: HashMap<(String, String), Vec<GrabRow>> = HashMap::new();
     for g in grabs::of_downloads(pool, &pairs).await? {
         let key = (g.client.clone(), g.download_id.clone().unwrap_or_default());
-        grabbed.entry(key).or_insert(g);
+        grabbed.entry(key).or_default().push(g);
     }
-    let grab_of = |d: &Download| grabbed.get(&(d.client.clone(), d.hash.clone()));
-    // The failures recorded of those grabs (`acquire::failed`): each such download reads Failed.
-    let acts: Vec<i64> = grabbed.values().map(|g| g.act_id).collect();
+    let grab_of = |d: &Download| {
+        let mut candidates = grabbed
+            .get(&(d.client.clone(), d.hash.clone()))?
+            .iter()
+            .filter(|g| {
+                g.protocol == d.protocol
+                    && (g.protocol == "usenet" || g.download_added_at == d.added_at)
+            });
+        let first = candidates.next()?;
+        (candidates.next().is_none()
+            && d.owner.is_none()
+            && d.title_id.is_none_or(|id| first.title_id == Some(id)))
+        .then_some(first)
+    };
+    // Recorded failures stay in history after a download resumes.
+    let acts: Vec<i64> = grabbed.values().flatten().map(|g| g.act_id).collect();
     let failures: HashMap<i64, crate::acquire::failed::Failure> =
         crate::acquire::failed::of_acts(pool, &acts)
             .await?
@@ -438,7 +486,31 @@ async fn queue_rows(
         .iter()
         .map(|i| ((i.client.clone(), i.download_id.clone()), i))
         .collect();
-    let import_of = |d: &Download| imports.get(&(d.client.clone(), d.hash.clone())).copied();
+    let same_category = |d: &Download| {
+        grab_of(d).is_some_and(|g| {
+            g.category.as_deref().unwrap_or_default() == d.category.as_deref().unwrap_or_default()
+        })
+    };
+    let import_of = |d: &Download| {
+        let i = *imports.get(&(d.client.clone(), d.hash.clone()))?;
+        let g = grab_of(d)?;
+        (i.grab_act_id == Some(g.act_id)
+            && i.intent_id == g.intent_id
+            // A missing category cannot undo a recorded placement for the same job.
+            // Keep the stricter category check for the inspector and its actions.
+            && (same_category(d)
+                || (d.category.as_deref().unwrap_or_default().is_empty()
+                    && crate::acquire::failed::IMPORT_DONE.contains(&i.state.as_str())))
+            && i.library_id == g.library_id
+            && i.protocol == g.protocol
+            && i.tmdb_id == g.tmdb_id
+            && i.kind == g.kind
+            && i.season == g.season
+            && i.episodes == g.episodes
+            && i.edition == g.edition
+            && i.release == g.release)
+            .then_some(i)
+    };
     let title_ids: Vec<i64> = downloads
         .iter()
         .filter_map(|d| d.title_id.or_else(|| grab_of(d).and_then(|g| g.title_id)))
@@ -450,20 +522,26 @@ async fn queue_rows(
         .map(|d| d.hash.clone())
         .collect();
     let events = core_store::subject_events(pool, "download", &hashes, 20_000).await?;
+    let current: HashMap<_, _> = downloads.iter().map(|d| (d.hash.as_str(), d)).collect();
     let mut by_hash: HashMap<&str, Vec<&Event>> = HashMap::new();
     for e in &events {
+        let Some(d) = current.get(e.subject_id.as_str()) else {
+            continue;
+        };
+        if e.body
+            .get("client")
+            .and_then(|v| v.as_str())
+            .is_some_and(|c| c != d.client)
+            || d.added_at.is_some_and(|added| e.at < added)
+            || e.body
+                .get("import")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|id| import_of(d).is_none_or(|i| i.id != id))
+        {
+            continue;
+        }
         by_hash.entry(e.subject_id.as_str()).or_default().push(e);
     }
-    // The open request of each title, newest first.
-    let open: Vec<(String, i64, i64)> = if full {
-        let tmdb: Vec<i64> = title_ids
-            .iter()
-            .filter_map(|id| cards.row(*id).and_then(|r| r.tmdb_id))
-            .collect();
-        requests_store::open_requests(pool, &tmdb).await?
-    } else {
-        Vec::new()
-    };
     // A download a native grab names goes by the grab's release name: its client may name it
     // after the link its file came from.
     let release_of =
@@ -496,7 +574,20 @@ async fn queue_rows(
     let active = state.policy.current();
     let policy = &active.policy;
     let mut out = Vec::with_capacity(downloads.len());
-    for (d, p) in downloads.iter().zip(&parsed) {
+    let instances: Vec<_> = downloads.iter().map(Download::instance).collect();
+    let removals = removal_states(pool, &downloads, &instances).await?;
+    for ((d, p), instance) in downloads.iter().zip(&parsed).zip(instances) {
+        let removal = match removals.get(&d.hash).map(|(s, at)| (s.as_str(), *at)) {
+            Some(("pending" | "sending" | "sent", _)) => Some(QueueRemoval::Pending),
+            Some(("unknown", _)) => Some(QueueRemoval::Unconfirmed),
+            Some(("failed", _)) => Some(QueueRemoval::Failed),
+            Some(("cancelled", _)) => Some(QueueRemoval::Cancelled),
+            // A confirmed manager removal supersedes an older snapshot. Do not hide a
+            // download the client actually reports again after that confirmation.
+            Some(("confirmed", Some(at))) if d.updated_at <= at => continue,
+            Some(("confirmed", _)) => Some(QueueRemoval::StillListed),
+            _ => None,
+        };
         // The download client that lists it, by its name.
         let client = integration_name(state, Some(&d.client))
             .unwrap_or_else(|| "the download client".to_string());
@@ -532,7 +623,19 @@ async fn queue_rows(
                 let by = integration_name(state, Some(owner)).unwrap_or_default();
                 refusal::read(&by, &messages)
             });
-        let failure = failure_of(d);
+        // Only a later import of this same grab supersedes the download failure.
+        // A torrent can be at 100% but still in error. Starting an import from its
+        // progress alone does not clear that error. Placement is stronger evidence.
+        let import = import_of(d);
+        let failure = failure_of(d).filter(|f| {
+            !import.is_some_and(|i| {
+                i.grab_act_id == Some(f.act_id)
+                    && i.updated_at >= f.failed_at
+                    && i.state != "cancelled"
+                    && (d.status.as_deref() != Some("failed")
+                        || crate::acquire::failed::IMPORT_DONE.contains(&i.state.as_str()))
+            })
+        });
         let attention = if let Some(f) = failure {
             Some(QueueAttention {
                 reason: f.reason(),
@@ -562,7 +665,7 @@ async fn queue_rows(
                 message: None,
             })
         } else {
-            import_of(d).and_then(import_attention)
+            import.and_then(import_attention)
         };
         let facts = HeldFacts::from_release(p);
         let season = p.season.map(i32::from);
@@ -606,15 +709,7 @@ async fn queue_rows(
             }
             None => (None, Vec::new()),
         };
-        let request = d
-            .title_id
-            .and_then(|t| cards.row(t))
-            .and_then(|r| {
-                let tmdb = r.tmdb_id?;
-                open.iter().find(|(k, n, _)| *k == r.kind && *n == tmdb)
-            })
-            .map(|(_, _, id)| format!("r-{id}"))
-            .or_else(|| grab.and_then(|g| g.request_id).map(|id| format!("r-{id}")));
+        let request = grab.and_then(|g| g.request_id).map(|id| format!("r-{id}"));
         let mut steps = if full {
             timeline(evs, &client, d.owner.is_some(), d.usenet())
         } else {
@@ -626,6 +721,15 @@ async fn queue_rows(
         let progress = (d.progress * 1000.0).round() / 10.0;
         out.push(Queued {
             row: QueueRow {
+                manager_id: d.owner.clone(),
+                client_id: d.client.clone(),
+                delivery_act: grab.map(|g| g.act_id),
+                reported_at: Some(d.updated_at),
+                native_library_id: grab
+                    .filter(|g| {
+                        d.owner.is_none() && d.title_id.is_none_or(|id| g.title_id == Some(id))
+                    })
+                    .map(|g| g.library_id.clone()),
                 id: format!("q-{}", d.hash.to_ascii_lowercase()),
                 kind,
                 title,
@@ -647,7 +751,7 @@ async fn queue_rows(
                 manager: integration_name(state, d.owner.as_deref()),
                 stage: failure
                     .map(|_| "failed")
-                    .or_else(|| import_of(d).and_then(import_stage))
+                    .or_else(|| import.and_then(import_stage))
                     .unwrap_or_else(|| {
                         labels::queue_stage(
                             d.orphan,
@@ -658,6 +762,8 @@ async fn queue_rows(
                         )
                     })
                     .to_string(),
+                instance: Some(instance),
+                removal,
                 attention,
                 refusal,
                 progress,
@@ -676,7 +782,8 @@ async fn queue_rows(
                 trace,
                 timeline: steps,
                 request,
-                import: import_of(d)
+                import: import
+                    .filter(|_| same_category(d))
                     .and_then(|i| import_views.iter().find(|v| v.id == i.id))
                     .cloned(),
             },

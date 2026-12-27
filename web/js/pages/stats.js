@@ -10,6 +10,7 @@
   'use strict';
   const { html, raw, icon, fmt, $ } = MQ;
 
+  const desktop = matchMedia('(min-width: 901px)').matches;
   const RANGES = [['7', '7 days'], ['30', '30 days'], ['90', '90 days'], ['365', 'Year'], ['all', 'All']];
   const KINDS = [['all', 'All'], ['movie', 'Movies', 'movie'], ['show', 'Shows', 'show'], ['music', 'Music', 'music']];
   const TABS = [{ id: 'overview', label: 'Overview' }, { id: 'history', label: 'History' }, { id: 'users', label: 'Users' }, { id: 'libraries', label: 'Libraries' }, { id: 'players', label: 'Players' }, { id: 'graphs', label: 'Graphs' }];
@@ -91,6 +92,8 @@
       const since = s.range === 'all' ? null : new Date(MQ.now - (Number(s.range) - 1) * 864e5).setUTCHours(0, 0, 0, 0);
       const kinds = { movie: ['movie'], show: ['show'], music: ['track'] }[s.kind];
       const rows = d.plays.plays.filter(p => (!since || new Date(p.at) >= since) && (!kinds || kinds.includes(p.title.kind))
+        && (!f.title || p.title?.id === f.title)
+        && (f.episode == null || (p.episode?.season === f.season && p.episode?.number === f.episode))
         && (!f.decision || p.delivery?.decision === f.decision) && (f.person == null || (String(p.person?.id) === String(f.person) && (!f.of || p.server?.id === f.of)))
         && (!s.server || p.server?.id === s.server) && (!f.player || p.player === f.player) && (!f.platform || p.platform === f.platform)
         && (!f.product || p.product === f.product) && (!f.from || p.at.slice(0, 10) >= f.from) && (!f.to || p.at.slice(0, 10) <= f.to));
@@ -100,7 +103,7 @@
     const sort = SORT_PARAM[key] || 'date';
     const order = sort === 'date' && dir !== 'asc' ? { before } : { page, sort, dir };
     return MQ.api('/stats/plays?' + query(s, {
-      limit: PAGE, ...order, person: f.person, server: f.person != null ? f.of : null, player: f.player, platform: f.platform,
+      limit: PAGE, ...order, title:f.title, season:f.season, episode:f.episode, person: f.person, server: f.person != null ? f.of : null, player: f.player, platform: f.platform,
       product: f.product, decision: f.decision ? f.decision.replace(' ', '-') : null, from: f.from, to: f.to,
     }));
   }
@@ -249,7 +252,13 @@
   /** History: every play, sorted by any column on the server, filtered, a page at a time. */
   async function historyView(host, s, ctx) {
     const opts = ctx.options;
-    const f = () => ({ person: MQ.hash.get('user') ?? null, of: MQ.hash.get('of') || null, player: MQ.hash.get('player') || null, platform: MQ.hash.get('platform') || null, product: MQ.hash.get('app') || null, decision: MQ.hash.get('stream') || null, from: MQ.hash.get('from') || null, to: MQ.hash.get('to') || null, sort: MQ.hash.get('plays.sort') || null });
+    const episodeFilter = () => {
+      if (!/^show-[1-9]\d*$/.test(MQ.hash.get('title'))) return {};
+      const season = MQ.hash.get('season'), episode = MQ.hash.get('episode');
+      return /^\d+$/.test(season) && /^[1-9]\d*$/.test(episode)
+        ? { season: Number(season), episode: Number(episode) } : {};
+    };
+    const f = () => ({ ...episodeFilter(), title: /^(movie|show)-[1-9]\d*$/.test(MQ.hash.get('title')) ? MQ.hash.get('title') : null, person: MQ.hash.get('user') ?? null, of: MQ.hash.get('of') || null, player: MQ.hash.get('player') || null, platform: MQ.hash.get('platform') || null, product: MQ.hash.get('app') || null, decision: MQ.hash.get('stream') || null, from: MQ.hash.get('from') || null, to: MQ.hash.get('to') || null, sort: MQ.hash.get('plays.sort') || null });
     /* A person's option names their media server (`data-of`): a person is an account of one server. */
     const pick = (key, label, list, cur, of) => html`<label class="mq-inline"><span class="sr">${label}</span><select class="mq-select" data-filter="${key}" aria-label="${label}"><option value="">${label}</option>${(list || []).map(([v, l, srv]) => html`<option value="${v}" data-of="${srv || ''}"${raw(String(cur ?? '') === String(v) && (!srv || !of || of === srv) ? ' selected' : '')}>${l}</option>`)}</select></label>`;
     const cur = f();
@@ -260,7 +269,10 @@
       return at ? `${name} · ${at}` : name;
     };
     const people = (opts?.people || []).filter(p => !s.server || !p.server || p.server === s.server);
-    host.innerHTML = String(html`<div class="mq-toolbar st-filters">
+    host.innerHTML = String(html`<div class="st-play-scope" hidden>
+        <a class="mq-link" data-play-title hidden></a>
+        <button type="button" class="mq-btn mq-btn--sm" data-entire-show hidden>All episodes</button>
+      </div><div class="mq-toolbar st-filters">
         ${pick('user', 'All users', people.map(p => [p.id, personLabel(p), p.server]), cur.person, cur.of)}
         ${pick('player', 'All players', (opts?.players || []).map(v => [v, v]), cur.player)}
         ${pick('platform', 'All platforms', (opts?.platforms || []).map(v => [v, v]), cur.platform)}
@@ -293,20 +305,45 @@
     async function load(next) {
       const n = ++asked;
       const page = next ? loaded.page + 1 : 1;
+      const c = f();
+      for (const control of host.querySelectorAll('[data-filter]')) {
+        const key = control.dataset.filter;
+        const value = MQ.hash.get(key) || '';
+        if (key === 'user') {
+          const index = [...control.options].findIndex(o => o.value === value && (!c.of || o.dataset.of === c.of));
+          control.selectedIndex = Math.max(0, index);
+        } else if (control.value !== value) control.value = value;
+      }
+      const title = $('[data-play-title]', host);
+      const showScope = name => {
+        title.parentElement.hidden = !c.title;
+        title.hidden = !c.title;
+        if (c.title) title.href = MQ.link(c.title);
+        title.textContent = c.title ? 'Title · ' + (name || c.title) + (c.episode != null ? ' · ' + fmt.ep(c.season, c.episode) : '') : '';
+        $('[data-entire-show]', host).hidden = c.episode == null;
+        $('[data-clear-filters]', host).hidden = !(c.title || c.person != null || c.player || c.platform || c.product || c.decision || c.from || c.to);
+      };
+      if (!next) {
+        showScope();
+        ctx.meta('Loading history…');
+        $('#more', host).hidden = true;
+        $('#credit', host).replaceChildren();
+        $('#plays', host).hidden = true;
+      }
       let answer;
-      try { answer = await history(s, f(), page, next ? loaded.next : null); } catch { answer = null; }
+      try { answer = await history(s, c, page, next ? loaded.next : null); } catch { answer = null; }
       if (n !== asked) return;
       const more = $('#more', host);
-      if (!answer) { more.hidden = false; more.innerHTML = String(html`<span>Couldn't load History</span><button class="mq-btn mq-btn--sm" data-retry-history>Retry</button>`); return; }
+      if (!answer) { if (!next) ctx.meta('History unavailable'); more.hidden = false; more.innerHTML = String(html`<span>Couldn't load History</span><button class="mq-btn mq-btn--sm" data-retry-history>Retry</button>`); return; }
       const seen = new Set(next ? loaded.plays.map(p => p.id) : []);
       const added = answer.plays.filter(p => !seen.has(p.id));
       loaded = { plays: next ? [...loaded.plays, ...added] : answer.plays, total: answer.total, page: answer.page || page, next: answer.next ?? null };
+      $('#plays', host).hidden = false;
       table.update(loaded.plays);
       more.hidden = !loaded.total || loaded.plays.length >= loaded.total;
       more.innerHTML = String(html`<span>${fmt.num(loaded.plays.length)} of ${fmt.num(loaded.total)} loaded</span>${loaded.plays.length < loaded.total ? html`<button class="mq-btn mq-btn--sm" data-load>Load more</button>` : ''}`);
       $('#credit', host).innerHTML = String(loaded.plays.some(p => p.location && !p.location.local) ? credit(opts?.locations) : '');
-      const c = f();
-      $('[data-clear-filters]', host).hidden = !(c.person != null || c.player || c.platform || c.product || c.decision || c.from || c.to);
+      showScope(loaded.plays[0]?.title?.title);
       ctx.meta(`${MQ.plural(loaded.total, 'play')}`);
     }
     host.addEventListener('change', e => {
@@ -318,7 +355,11 @@
     host.addEventListener('click', e => {
       if (e.target.closest('[data-load]')) { load(true); return; }
       if (e.target.closest('[data-retry-history]')) { load(false); return; }
-      if (e.target.closest('[data-clear-filters]')) MQ.hash.set({ user: null, of: null, player: null, platform: null, app: null, stream: null, from: null, to: null });
+      if (e.target.closest('[data-entire-show]')) { MQ.hash.set({ season: null, episode: null }); $('[data-play-title]', host).focus(); }
+      if (e.target.closest('[data-clear-filters]')) {
+        MQ.hash.set({ title: null, season: null, episode: null, user: null, of: null, player: null, platform: null, app: null, stream: null, from: null, to: null });
+        $('[data-filter="user"]', host).focus();
+      }
     });
     let last = JSON.stringify(f());
     ctx.onHash(() => { const now = JSON.stringify(f()); if (now === last) return; last = now; load(false); });
@@ -471,20 +512,157 @@
     return MQ.plural(plays, 'play');
   }
 
-  const VIEWS = { overview: overviewView, history: historyView, users: usersView, libraries: librariesView, players: playersView, graphs: graphsView };
+  function elapsed(ms) {
+    const seconds = Math.floor(ms / 1000);
+    const pad = n => String(n).padStart(2, '0');
+    return [seconds >= 3600 ? Math.floor(seconds / 3600) : null, pad(Math.floor(seconds / 60) % 60), pad(seconds % 60)].filter(n => n != null).join(':');
+  }
+
+  function sessionCard(r, server) {
+    const track = r.kind === 'track';
+    const episode = r.kind === 'episode';
+    const title = (episode && r.show) || r.title || 'Unknown title';
+    const subtitle = episode ? MQ.join([r.season != null && r.episode != null ? fmt.ep(r.season, r.episode) : '', r.show ? r.title : ''], ' · ')
+      : MQ.join([track ? r.show || 'Music' : r.kind === 'movie' ? 'Movie' : fmt.cap(r.kind), r.year], ' · ');
+    const viewer = r.person || 'Unknown viewer';
+    const player = [...new Set([r.player, r.product, r.platform].filter(Boolean))].join(' · ');
+    const hasTime = Number.isFinite(r.offsetMs) && r.offsetMs >= 0 && Number.isFinite(r.durationMs) && r.durationMs > 0;
+    const ratio = Number.isFinite(r.progress) ? r.progress : hasTime ? r.offsetMs * 100 / r.durationMs : null;
+    const percent = ratio == null ? null : Math.max(0, Math.min(100, Math.round(ratio)));
+    const d = r.delivery || {};
+    const path = MQ.sessionPoster(r.poster);
+    const fact = (label, value) => value && String(value) ? html`<div><dt>${label}</dt><dd>${value}</dd></div>` : '';
+    const decision = r.decision || d.decision;
+    const decisions = [d.video && 'Video ' + d.video, d.audio && 'Audio ' + d.audio].filter(Boolean).join(' · ');
+    return html`<article class="st-session" aria-label="${title} · ${viewer}">
+      <div class="st-session-main">
+        <div class="st-cover${track ? ' st-cover--album' : ''}">${MQ.art(path, 'w342', fmt.initials(title))}</div>
+        <div class="st-playing">
+          <div class="st-playing-head"><span class="st-playing-state" data-state="${r.state || ''}">${fmt.cap(r.state) || 'Unknown state'}</span><span>${server}</span></div>
+          <div><h3>${title}</h3>${String(subtitle) ? html`<span class="st-episode">${subtitle}</span>` : ''}</div>
+          <div class="st-viewer">${MQ.avatar(viewer)}<div><strong>${viewer}</strong><small>${player || 'Unknown player'}</small></div></div>
+          <div class="st-position">
+            ${percent != null ? html`<progress max="100" value="${percent}" aria-label="Progress for ${title}"></progress>` : ''}
+            <div><span>${hasTime ? `${elapsed(r.offsetMs)} / ${elapsed(r.durationMs)}` : percent == null ? 'Progress unknown' : ''}</span><b>${percent == null ? '' : percent + '%'}</b></div>
+          </div>
+        </div>
+      </div>
+      <div class="st-delivery">${stream(decision) || 'Delivery unknown'}<span>${MQ.join([place(r.network), kbps(r.bandwidth) || 'Bandwidth unknown'], ' · ')}</span></div>
+      <dl class="st-stream-facts">
+        ${fact('Source', formatLine(d.source))}
+        ${fact('Output', formatLine(d.stream))}
+        ${fact('Delivery', decisions)}
+        ${fact('Reason', (d.reasons || []).join(' · '))}
+      </dl>
+    </article>`;
+  }
+
+  /* Every sample is one read of the same session list used on Home. A
+     successful empty server and a failed server have different meanings. */
+  async function streamsView(host, s, ctx) {
+    const action = html`<span role="status" data-reading></span>
+      <button type="button" class="mq-btn mq-btn--sm" data-refresh>${icon('refresh', 'mq-icon--sm')}Refresh</button>`;
+    host.innerHTML = String(html`${panel('Current streams', html`<div data-current></div>`, action)}
+      <nav class="st-history-links" aria-label="Recent history"><h3>${desktop ? 'Watch history' : 'History'}</h3>
+        ${more('Today', { tab: 'history', range: '1' })}
+        ${more('Last 7 days', { tab: 'history', range: '7' })}</nav>`);
+    const status = $('[data-reading]', host);
+    const list = $('[data-current]', host);
+    const refresh = $('[data-refresh]', host);
+    const name = id => ctx.options?.servers?.find(x => x.id === id)?.name || id;
+    const kind = { movie: 'movie', show: 'episode', music: 'track' }[s.kind];
+    const card = (title, value, note) => html`<div class="mq-stat"><span class="mq-stat-label">${title}</span>
+      <span class="mq-stat-value">${value}</span><span class="mq-stat-sub">${note}</span></div>`;
+    const row = r => {
+      const progress = Number.isFinite(r.progress) ? Math.min(100, Math.max(0, Math.round(r.progress))) : null;
+      const episode = r.kind === 'episode' && r.season != null && r.episode != null ? fmt.ep(r.season, r.episode) : '';
+      const title = r.show || r.title || 'Unknown title';
+      return html`<tr><td><b>${title}</b><small>${MQ.join([episode, r.show ? r.title : '', name(r.server)], ' · ')}</small></td>
+        <td>${r.player || r.product || 'Unknown'}</td><td>${r.state ? fmt.cap(r.state) : 'Unknown'}</td>
+        <td>${progress == null ? 'Unknown' : html`<div class="st-progress"><progress aria-label="Progress for ${title}" max="100" value="${progress}"></progress>${progress}%</div>`}</td>
+        <td>${stream(r.decision) || 'Unknown'}</td><td>${kbps(r.bandwidth) || 'Unknown'}</td></tr>`;
+    };
+    const show = data => {
+      if (!data.configured) return html`<p>No media server configured.</p>`;
+      const sources = data.sources.filter(x => !s.server || x.id === s.server);
+      if (!sources.length) return html`<p>This server is unavailable for live readings.</p>`;
+      const failed = sources.filter(x => !x.available).map(x => name(x.id));
+      if (failed.length === sources.length) return html`<p class="tone-warn">Unavailable · ${failed.join(', ')}</p>`;
+      const rows = data.sessions.filter(x => (!s.server || x.server === s.server) && (!kind || x.kind === kind));
+      const rates = rows.map(r => r.bandwidth).filter(Number.isFinite);
+      const partial = failed.length > 0;
+      const total = rates.length ? kbps(rates.reduce((sum, n) => sum + n, 0)) : rows.length ? 'Unknown' : '0 kbps';
+      return html`${partial ? html`<p class="st-notice tone-warn">Partial results. Unavailable · ${failed.join(', ')}</p>` : ''}
+        <div class="mq-stats st-tiles st-current-counts">
+          ${card('Streams', fmt.num(rows.length), partial ? 'Reporting servers only' : 'Current selection')}
+          ${card('Transcodes', fmt.num(rows.filter(r => r.decision === 'transcode').length), 'Active streams')}
+          ${card('Known bandwidth', total, rates.length === rows.length ? 'Reported usage' : `${rates.length} of ${rows.length} streams reporting`)}
+        </div>
+        ${rows.length && desktop ? html`<div class="st-sessions">${rows.map(r => sessionCard(r, name(r.server)))}</div>`
+          : rows.length ? html`<table class="st-current-table"><thead><tr><th>Title</th><th>Player</th><th>State</th><th>Progress</th><th>Stream</th><th>Bandwidth</th></tr></thead>
+          <tbody>${rows.map(row)}</tbody></table>` : html`<p>${partial ? 'No streams on reporting servers.' : 'Nothing playing.'}</p>`}`;
+    };
+    let timer;
+    let pending = false;
+    let last = '';
+    const poll = async () => {
+      if (pending || ctx.signal.aborted || document.hidden) return;
+      clearTimeout(timer);
+      pending = true;
+      refresh.disabled = true;
+      if (!last) status.textContent = 'Checking streams...';
+      let data;
+      let denied = false;
+      try {
+        data = await MQ.fetchJson('/server/sessions', { tries: 1, timeout: 12000, cache: 'no-store', signal: ctx.signal });
+      } catch (error) {
+        denied = error?.kind === 'auth' || error?.status === 403;
+      }
+      if (ctx.signal.aborted) return;
+      pending = false;
+      refresh.disabled = false;
+      if (denied) {
+        list.replaceChildren();
+        last = '';
+        status.textContent = 'No access to current streams.';
+        return;
+      }
+      const valid = Array.isArray(data?.sources) && Array.isArray(data?.sessions);
+      const failed = valid && s.server && data.sources.some(x => x.id === s.server && !x.available);
+      if (valid && !(failed && last)) {
+        list.innerHTML = String(show(data));
+        last = failed || !data.configured ? '' : new Date().toLocaleString();
+        status.textContent = last ? `Updated ${last}` : '';
+      } else {
+        const reason = failed ? `${name(s.server)} unavailable.` : 'Refresh failed.';
+        status.textContent = last ? `${reason} Showing reading from ${last}.` : 'Current streams unavailable.';
+      }
+      timer = setTimeout(poll, 15000);
+    };
+    const visibility = () => { if (document.hidden) clearTimeout(timer); else poll(); };
+    document.addEventListener('visibilitychange', visibility, { signal: ctx.signal });
+    ctx.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    refresh.onclick = poll;
+    await poll();
+  }
+
+  const VIEWS = { now: streamsView, overview: overviewView, history: historyView, users: usersView, libraries: librariesView, players: playersView, graphs: graphsView };
 
   /* ------------------------------------------------------------------ page */
   MQ.page({
-    id: 'stats', title: 'Statistics',
+    id: 'stats', title: desktop ? 'Playback' : 'Statistics',
     async render(root) {
+      const ranges = MQ.live ? [['1', 'Today'], ...RANGES] : RANGES;
+      const views = (MQ.live ? [{ id: 'now', label: 'Now playing' }, ...TABS] : TABS)
+        .map(t => desktop && t.id === 'history' ? { ...t, label: 'Watch history' } : t);
       const state = () => ({
-        range: RANGES.some(r => r[0] === MQ.hash.get('range')) ? MQ.hash.get('range') : '30',
+        range: ranges.some(r => r[0] === MQ.hash.get('range')) ? MQ.hash.get('range') : '30',
         kind: KINDS.some(k => k[0] === MQ.hash.get('kind')) ? MQ.hash.get('kind') : 'all',
         server: MQ.hash.get('server') || null,
         library: MQ.hash.get('library') || null,
       });
       root.innerHTML = String(html`<div class="mq-wrap st">
-        <header class="mq-head"><h1>Statistics<span class="mq-head-meta" id="meta"></span></h1><div class="mq-head-actions" id="range"></div></header>
+        <header class="mq-head"><h1>${desktop ? 'Playback' : 'Statistics'}<span class="mq-head-meta" id="meta"></span></h1><div class="mq-head-actions" id="range"></div></header>
         <div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div></div>
         <div class="mq-kindbar st-filterbar" id="kind"></div>
         <div id="view"></div></div>`);
@@ -492,21 +670,33 @@
       const view = $('#view', root);
       const meta = text => { $('#meta', root).textContent = text || ''; };
       let listeners = [];
-      const ctx = { options: opts, meta, onHash: fn => listeners.push(fn) };
+      let controller;
       let drawn = '';
       async function draw(tab) {
         const s = state();
         const key = JSON.stringify([tab, s, tab === 'users' ? [MQ.hash.get('person'), MQ.hash.get('of')] : null]);
         if (key === drawn) { listeners.forEach(fn => fn()); return; }
         drawn = key; listeners = [];
-        $('#range', root).replaceChildren(MQ.seg(RANGES.map(([id, label]) => ({ id, label })), s.range, v => MQ.hash.set({ range: v === '30' ? null : v }), 'Range'));
+        controller?.abort();
+        controller = new AbortController();
+        const { signal } = controller;
+        const ctx = { options: opts, signal, meta: text => { if (!signal.aborted) meta(text); }, onHash: fn => { if (!signal.aborted) listeners.push(fn); } };
+        meta('');
+        $('#range', root).hidden = tab === 'now';
+        $('#range', root).replaceChildren(MQ.seg(ranges.map(([id, label]) => ({ id, label })), s.range, v => MQ.hash.set({ range: v === '30' ? null : v }), 'Range'));
         const bar = $('#kind', root);
         bar.replaceChildren(MQ.seg(KINDS.map(([id, label, ic]) => ({ id, label, icon: ic })), s.kind, v => MQ.hash.set({ kind: v === 'all' ? null : v }), 'Media type'));
-        if ((opts?.servers || []).length > 1) {
-          bar.append(MQ.el(html`<label class="mq-inline"><span class="sr">Media server</span><select class="mq-select" data-server aria-label="Media server"><option value="">All media servers</option>${opts.servers.map(x => html`<option value="${x.id}"${raw(s.server === x.id ? ' selected' : '')}>${serverLine(x)}</option>`)}</select></label>`));
+        const servers = opts?.servers || [];
+        const missing = s.server && !servers.some(x => x.id === s.server);
+        if (servers.length > 1 || s.server) {
+          bar.append(MQ.el(html`<label class="mq-inline"><span class="sr">Media server</span><select class="mq-select" data-server aria-label="Media server">
+            <option value="">All media servers</option>
+            ${missing ? html`<option value="${s.server}" selected>${s.server} (unavailable)</option>` : ''}
+            ${servers.map(x => html`<option value="${x.id}"${raw(s.server === x.id ? ' selected' : '')}>${serverLine(x)}</option>`)}
+          </select></label>`));
           $('[data-server]', bar).addEventListener('change', e => MQ.hash.set({ server: e.target.value || null }));
         }
-        if (s.library) {
+        if (s.library && tab !== 'now') {
           const name = (opts?.libraries || []).find(l => l.id === s.library)?.name || s.library;
           bar.append(MQ.el(html`<button type="button" class="mq-chip" data-active="1" data-library-clear data-tip="Library">${icon('layers', 'mq-icon--sm')}${name}${icon('x', 'mq-icon--sm')}</button>`));
         }
@@ -514,16 +704,16 @@
         const host = MQ.el(html`<div></div>`); view.append(host);
         try {
           const said = await VIEWS[tab](host, { ...s, library: s.library }, ctx);
-          if (said != null && tab !== 'history') meta(said);
+          if (said != null && tab !== 'history') ctx.meta(said);
         } catch (e) {
-          host.innerHTML = String(MQ.empty("Couldn't load Statistics", '', 'alert', html`<button type="button" class="mq-btn mq-btn--primary" data-retry>${icon('refresh', 'mq-icon--sm')}Retry</button>`));
+          host.innerHTML = String(MQ.empty(desktop ? "Couldn't load playback" : "Couldn't load Statistics", '', 'alert', html`<button type="button" class="mq-btn mq-btn--primary" data-retry>${icon('refresh', 'mq-icon--sm')}Retry</button>`));
         }
       }
       root.addEventListener('click', e => {
         if (e.target.closest('[data-retry]')) { drawn = ''; draw(tabs.current()); }
         if (e.target.closest('[data-library-clear]')) MQ.hash.set({ library: null });
       });
-      const tabs = MQ.tabs.mount($('#tabs', root), TABS, tab => draw(tab));
+      const tabs = MQ.tabs.mount($('#tabs', root), views, tab => draw(tab));
       /* A tab chosen leaves a person's view: Users from a person lists everyone again. */
       $('#tabs', root).addEventListener('click', e => { if (e.target.closest('.mq-tab') && MQ.hash.get('person')) MQ.hash.set({ person: null, of: null }); });
       addEventListener('mq:hash', () => draw(tabs.current()));

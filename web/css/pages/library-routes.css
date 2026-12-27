@@ -1,0 +1,36 @@
+/* Library folders is a workspace page. Keep the ordered destination and its
+   corresponding Plex path on the same line of sight at desktop widths. */
+@layer pages {
+  .lr, .lr-body { display:grid; gap:16px; min-inline-size:0; }
+  .lr-controls, .lr-header { display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+  .lr-controls { align-items:end; }
+  .lr-controls label { min-inline-size:0; max-inline-size:520px; flex:1 1 280px; }
+  .lr-controls .mq-input { inline-size:100%; }
+  .lr-controls .mq-link { align-self:center; margin-block-start:20px; }
+  .lr-header h2 { margin:0; font-size:var(--fs-xl); }
+  .lr-header span { color:var(--text-2); margin-inline-end:auto; }
+  .lr-route, .lr-pair, .lr-destination { display:grid; gap:12px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .lr-route { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .lr-route > section, .lr-pair > div, .lr-targets, .lr-mounts {
+    display:grid; align-content:start; justify-items:start; gap:9px;
+    padding:16px; border:1px solid var(--line); background:var(--panel); border-radius:10px; min-inline-size:0;
+  }
+  .lr .lr-targets, .lr-mounts { display:block; justify-items:stretch; }
+  .lr-route section > div, .lr-destination > div { display:grid; align-content:start; gap:5px; min-inline-size:0; }
+  .lr h3 { font-size:var(--fs-base); font-weight:650; margin:0; }
+  .lr-destination { inline-size:100%; margin-block-start:12px; background:var(--raised); border-radius:6px; padding:12px; }
+  .lr :is(code, p, div, b) { overflow-wrap:anywhere; }
+  .lr code { font-size:var(--fs-sm); }
+  .lr small { color:var(--text-2); line-height:1.5; }
+  .lr-route section, .lr .lr-targets { border-block-start:2px solid var(--line-2); }
+  .lr-route section:has(.lr-warning), .lr .lr-targets:has(.lr-warning) { border-block-start-color:var(--warn); }
+  .lr-destination code { font-size:var(--fs-md); }
+  .lr-destination > div + div { padding-inline-start:16px; border-inline-start:1px solid var(--line-2); }
+  .lr-warning { color:var(--warn); margin:0; }
+  .lr-mounts summary { cursor:pointer; font-weight:600; }
+  .lr-mounts p { color:var(--text-2); margin-block:12px; }
+  .lr-mounts .lr-pair > div { background:var(--raised); }
+  @media (max-width:1150px) {
+    .lr-route { grid-template-columns:minmax(0,1fr); }
+  }
+}

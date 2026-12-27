@@ -44,6 +44,8 @@
       ${panel('Backup', MQ.kv([['Taken', fmt.datetime(hold.backupTakenAt)], ['Held since', fmt.datetime(hold.since)], ['SHA-256', html`<span class="mono rs-digest">${hold.backupSha256}</span>`]]))}
       ${panel('Waiting', MQ.kv([['Acts', fmt.num(w.acts)], ['Notifications', fmt.num(w.notifications)], ['Processing runs', fmt.num(w.runs)], ['API keys', fmt.num(w.keys)]]))}
       ${panel('API keys', html`${MQ.callout('Revoked after the backup', 'A key revoked after the backup was taken is active again. Revoke it here before resuming.', 'warn')}${keyTable(list)}`)}
+      ${panel('Viewer access', MQ.callout('Check who can make requests', 'Viewers removed after the backup have access again.', 'warn',
+        html`<a class="mq-btn mq-btn--sm" href="${MQ.to('requests', null, { tab: 'viewers' })}">Review viewers</a>`))}
       ${panel('Sign-in', MQ.callout('As of the backup', 'The owner password, two-factor authentication and sign-in settings are the backup\'s. Every session ended.'))}
       <div class="rs-act"><button class="mq-btn mq-btn--primary" type="button" data-resume>Resume</button></div>`);
   }

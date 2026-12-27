@@ -2,6 +2,448 @@
 use super::*;
 
 #[tokio::test]
+async fn artwork_rollback_preserves_links_if_a_later_migration_is_installed() {
+    use super::native_monitoring_down::applied;
+    let Some(t) = TestDb::new("artwork_down").await else {
+        return;
+    };
+    let mut conn = t.pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO artwork_references (source, artwork) VALUES (repeat('a',64),repeat('b',64));
+         INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+         SELECT max(version)+1, 'later', true, 'test'::bytea, 0 FROM _sqlx_migrations",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let err = sqlx::raw_sql(include_str!("../../rollback/0111_webhook_replays.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    assert!(
+        err.to_string()
+            .contains("Another migration was applied after 0111")
+    );
+    let err = sqlx::raw_sql(include_str!(
+        "../../rollback/0110_movie_rule_observations.sql"
+    ))
+    .execute(&mut *conn)
+    .await
+    .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    assert!(
+        err.to_string()
+            .contains("Another migration was applied after 0110")
+    );
+    let err = sqlx::raw_sql(include_str!("../../rollback/0109_viewer_artwork.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    assert!(
+        err.to_string()
+            .contains("Another migration was applied after 0109")
+    );
+    let err = sqlx::raw_sql(include_str!("../../rollback/0105_artwork_references.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    assert!(
+        err.to_string()
+            .contains("Another migration was applied after 0105")
+    );
+    assert!(applied(&t.pool, 105).await);
+    let links: i64 = sqlx::query_scalar("SELECT count(*) FROM artwork_references")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(links, 1);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn title_artwork_belongs_to_the_current_record_and_owner() {
+    use serde_json::json;
+    use singularr::catalog::model::TitleKind;
+    use singularr::metadata::{
+        records::{localized, title_path},
+        store,
+    };
+    let Some(t) = TestDb::new("title_art").await else {
+        return;
+    };
+    let data = Folder::new("title-art");
+    let env = [("SINGULARR_DATA_DIR", data.0.to_str().unwrap())];
+    let mock = Recorded::new();
+    let poster_color = [18, 80, 123];
+    let backdrop_color = [134, 50, 74];
+    let hash = |[r, g, b]: [u8; 3]| {
+        singularr_platform::smtp::base64(
+            &singularr::metadata::thumbhash::encode(20, 30, &[r, g, b, 255].repeat(600)).unwrap(),
+        )
+    };
+    let expected = hash(poster_color);
+    let wide = hash(backdrop_color);
+    assert_ne!(expected, wide);
+    for (image, color) in [
+        ("w500/dock.png", poster_color),
+        ("w1280/pier.png", backdrop_color),
+    ] {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let rgb = image::RgbImage::from_pixel(20, 30, image::Rgb(color));
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        mock.answer_bytes_with(
+            Method::Get,
+            &format!("https://image.tmdb.org/t/p/{image}"),
+            200,
+            bytes.get_ref(),
+            &[("content-type", "image/png")],
+        );
+    }
+    let state = state_on(&t.pool, Journal::new(), &env, mock.clone());
+    let (key, _) = granted(&state, "Library", vec![Grant::only(Area::Library, &[])]).await;
+    let app = routes::router(state);
+    let owner = &[("x-auth-request-email", "owner@example.com")];
+    let reader = &[("authorization", key.as_str())];
+    let title = "/api/v1/metadata/titles/movie/819";
+    let path = title_path(TitleKind::Movie, 819);
+    let mut raw =
+        json!({"id":819,"title":"Dock","poster_path":"/dock.png","backdrop_path":"/pier.png"});
+    store::put(&t.pool, &path, Some(&raw)).await.unwrap();
+    let (status, _, first) = call(&app, "GET", title, owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let poster = first["poster"].as_str().unwrap();
+    let backdrop = first["backdrop"].as_str().unwrap();
+    assert!(
+        poster.starts_with(&format!("{title}/artwork/poster/")),
+        "{poster}"
+    );
+    assert!(backdrop.starts_with(&format!("{title}/artwork/backdrop/")));
+    assert!(first.get("posterHash").is_none() && first.get("backdropHash").is_none());
+    assert_eq!(
+        call(&app, "GET", poster, reader, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, "GET", poster, &[], None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(mock.urls_seen().is_empty());
+    for (url, color) in [(poster, poster_color), (backdrop, backdrop_color)] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(url)
+                    .header(owner[0].0, owner[0].1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["cache-control"], "private, no-store");
+        assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+        let body = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap();
+        let picture = image::load_from_memory(&body).unwrap().to_rgb8();
+        assert_eq!(picture.dimensions(), (20, 30));
+        // Opaque images are rendered as JPEG. Compare the measured
+        // color with rounding tolerance, but require exact hash bytes.
+        for (actual, expected) in picture.get_pixel(0, 0).0.into_iter().zip(color) {
+            assert!(actual.abs_diff(expected) <= 2);
+        }
+    }
+    assert_eq!(mock.urls_seen().len(), 2);
+    let offline = Recorded::new();
+    let restart = routes::router(state_on(&t.pool, Journal::new(), &env, offline.clone()));
+    let (_, _, cached) = call(&restart, "GET", title, owner, None).await;
+    assert_eq!(cached["posterHash"], expected);
+    assert_eq!(cached["backdropHash"], wide);
+    // The same recorded images are eligible only through the viewer's own list.
+    use singularr::requests::store as rs;
+    let (role, face) = face_role(&t).await;
+    let viewer = |kind: &'static str, id: i64| {
+        let face = &face;
+        async move {
+            let art = rs::face_artwork(face, &[id]).await?;
+            Ok::<_, sqlx::Error>((
+                art.poster(kind, id, Some("/dock.png")).map(str::to_owned),
+                art.backdrop(kind, id, Some("/pier.png")).map(str::to_owned),
+            ))
+        }
+    };
+    assert_eq!(viewer("movie", 819).await.unwrap(), (None, None));
+    sqlx::query("INSERT INTO discover_items(list,position,kind,tmdb_id,title,poster_path,backdrop_path,fetched_at)
+         VALUES ('popular',0,'movie',819,'Dock','/dock.png','/pier.png',now()),
+                ('popular',1,'show',819,'Pier','/pier.png','/dock.png',now())")
+       .execute(&t.pool).await.unwrap();
+    let visible = rs::face_discover(&face).await.unwrap();
+    sqlx::query("UPDATE artwork_references SET thumbhash=NULL WHERE source=$1")
+        .bind(poster.rsplit('/').next().unwrap())
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        viewer("movie", 819).await.unwrap(),
+        (None, Some(wide.clone()))
+    );
+    assert_eq!(
+        call(&restart, "GET", poster, owner, None).await.0,
+        StatusCode::OK
+    );
+    assert!(offline.urls_seen().is_empty());
+    assert_eq!(visible.len(), 2);
+    let record = json!(visible[0]);
+    assert_eq!(record["posterHash"], expected);
+    assert_eq!(record["backdropHash"], wide);
+    assert!(record.get("source").is_none() && record.get("artwork").is_none());
+    assert_eq!(
+        viewer("movie", 819).await.unwrap(),
+        (Some(expected.clone()), Some(wide.clone()))
+    );
+    assert_eq!(viewer("movie", 820).await.unwrap(), (None, None));
+    assert_eq!(viewer("show", 819).await.unwrap(), (None, None));
+    assert!(visible[1].poster_hash.is_none() && visible[1].backdrop_hash.is_none());
+    sqlx::query("UPDATE discover_items SET poster_path='/changed.png' WHERE kind='movie'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        viewer("movie", 819).await.unwrap(),
+        (None, Some(wide.clone()))
+    );
+    sqlx::query("DELETE FROM discover_items")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(viewer("movie", 819).await.unwrap(), (None, None));
+    assert_eq!(
+        call(&restart, "GET", poster, owner, None).await.0,
+        StatusCode::OK
+    );
+    let (status, _, external) = call(&restart, "GET", title, reader, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(external["poster"], "/dock.png");
+    assert!(external.get("posterHash").is_none());
+    for (header, value) in [owner[0], reader[0]] {
+        let res = restart
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(title)
+                    .header(header, value)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+    }
+    let other = title_path(TitleKind::Show, 819);
+    store::put(&t.pool, &other, Some(&raw)).await.unwrap();
+    let show = poster.replace("/movie/", "/show/");
+    assert_eq!(
+        call(&restart, "GET", &show, owner, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    store::put(
+        &t.pool,
+        &other,
+        Some(&json!({"id":819,"name":"Pier","poster_path":"/dock.png"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call(&restart, "GET", &show, owner, None).await.0,
+        StatusCode::OK
+    );
+    // The movie index caches the base page across callers. Only the
+    // owner's returned rows can refer to the local title image.
+    sqlx::raw_sql("INSERT INTO movie_browse_titles(title_id,sort_title,sort_key,item,facets,search_text)
+        VALUES (819,'dock',NULL,'{\"title\":\"Dock\",\"id\":\"movie-819\",\"poster\":\"/dock.png\",\"state\":\"available\",\"files\":1,\"size\":10}', '{}','dock');
+        UPDATE movie_browse_state SET ready=true, generation=generation+1;
+        INSERT INTO titles(ext_key,kind,title,sort_title,tmdb_id,poster_url)
+          VALUES ('pier','show','Pier','pier',819,'/dock.png');")
+        .execute(&t.pool).await.unwrap();
+    let movies = "/api/v1/library/movies/browse";
+    let shows = "/api/v1/library/shows/browse";
+    for (uri, local) in [(movies, poster), (shows, show.as_str())] {
+        let mut previous = None;
+        for (auth, owned) in [
+            (reader, false),
+            (owner, true),
+            (reader, false),
+            (owner, true),
+        ] {
+            let (status, _, page) = call(&restart, "GET", uri, auth, None).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            let rows = table_rows(&page);
+            assert_eq!(rows.len(), 1, "{page}");
+            let row = &rows[0];
+            if owned {
+                assert_eq!(row["poster"], local, "{row:?}");
+                assert_eq!(row["posterHash"], expected);
+            } else {
+                assert_eq!(row["poster"], "/dock.png");
+                assert!(row.get("posterHash").is_none());
+            }
+            assert!(row["selectionId"].is_string());
+            if let Some(first) = previous.as_ref() {
+                assert_eq!(first, &row["selectionId"]);
+            }
+            previous = Some(row["selectionId"].clone());
+        }
+    }
+    let mut translated = raw.clone();
+    translated["poster_path"] = json!("/spanish.png");
+    store::put(&t.pool, &localized(&path, "es-ES"), Some(&translated))
+        .await
+        .unwrap();
+    for language in ["es-ES", "en-US"] {
+        let body = json!({"values":{"general.language":language}}).to_string();
+        let (status, _, saved) =
+            call(&restart, "PATCH", "/api/v1/settings", owner, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let (_, _, local) = call(&restart, "GET", title, owner, None).await;
+        if language == "es-ES" {
+            let (_, _, movies_page) = call(&restart, "GET", movies, owner, None).await;
+            let rows = table_rows(&movies_page);
+            assert_eq!(rows[0]["poster"], "/dock.png");
+            assert!(rows[0].get("posterHash").is_none());
+            assert_ne!(local["poster"], poster);
+            assert!(local.get("posterHash").is_none());
+            assert_eq!(
+                call(&restart, "GET", poster, owner, None).await.0,
+                StatusCode::NOT_FOUND
+            );
+        } else {
+            assert_eq!(local["poster"], poster);
+            assert_eq!(local["posterHash"], expected);
+        }
+        assert_eq!(local["backdropHash"], wide);
+    }
+    // A retained reference whose bytes were evicted must not cause a
+    // provider request from a browse page.
+    let gone = sqlx::query("UPDATE artwork_references SET artwork=repeat('0',64) WHERE source=$1")
+        .bind(poster.rsplit('/').next().unwrap())
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(gone.rows_affected(), 1);
+    for uri in [movies, shows] {
+        let (status, _, page) = call(&restart, "GET", uri, owner, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = table_rows(&page);
+        assert_eq!(rows[0]["poster"], "/dock.png");
+        assert!(rows[0].get("posterHash").is_none());
+        for (header, value) in [owner[0], reader[0]] {
+            let res = restart
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header, value)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                res.headers()
+                    .get("cache-control")
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store")
+            );
+        }
+    }
+    assert!(offline.urls_seen().is_empty());
+    raw["poster_path"] = json!("/boat.png");
+    store::put(&t.pool, &path, Some(&raw)).await.unwrap();
+    assert_eq!(
+        call(&restart, "GET", poster, owner, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, _, changed) = call(&restart, "GET", title, owner, None).await;
+    assert!(changed.get("posterHash").is_none());
+    assert_eq!(changed["backdropHash"], wide);
+    assert!(offline.urls_seen().is_empty());
+    let absent = changed["poster"].as_str().unwrap();
+    offline.answer(
+        Method::Get,
+        "https://image.tmdb.org/t/p/w500/boat.png",
+        503,
+        "{}",
+    );
+    assert_eq!(
+        call(&restart, "GET", absent, owner, None).await.0,
+        StatusCode::BAD_GATEWAY
+    );
+    assert_eq!(
+        call(&restart, "GET", backdrop, owner, None).await.0,
+        StatusCode::OK
+    );
+    raw["poster_path"] = json!("//example.org/file.png");
+    store::put(&t.pool, &path, Some(&raw)).await.unwrap();
+    let (_, _, invalid) = call(&restart, "GET", title, owner, None).await;
+    assert!(invalid["poster"].is_null());
+    assert!(invalid.get("posterHash").is_none());
+    assert_eq!(invalid["backdropHash"], wide);
+    assert_eq!(
+        call(&restart, "GET", absent, owner, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    raw["id"] = json!(900);
+    store::put(&t.pool, &path, Some(&raw)).await.unwrap();
+    assert_eq!(
+        call(&restart, "GET", backdrop, owner, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // A custom viewer role retains its original SELECT and no access to the table.
+    let mut conn = t.pool.acquire().await.unwrap();
+    sqlx::raw_sql(super::support::BACK_TO_0110)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../../rollback/0110_movie_rule_observations.sql"
+    ))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0109_viewer_artwork.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+    assert!(!super::native_monitoring_down::applied(&t.pool, 109).await);
+    sqlx::query("SELECT poster_path,backdrop_path FROM face_discover LIMIT 0")
+        .execute(&face)
+        .await
+        .unwrap();
+    assert!(denied(
+        &sqlx::query("SELECT * FROM artwork_references")
+            .execute(&face)
+            .await
+            .unwrap_err()
+    ));
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
 async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
     let Some(t) = TestDb::new("metadata").await else {
         return;

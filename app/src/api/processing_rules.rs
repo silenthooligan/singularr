@@ -36,7 +36,7 @@ use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
 /// Files a preview lists, at most; `count` says how many match.
@@ -182,6 +182,10 @@ pub struct ServiceDid {
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LogView {
+    /// The receipt of a held import that can be checked again. The server
+    /// rechecks the rule, file and the caller when a retry is requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_entry: Option<String>,
     pub at: DateTime<Utc>,
     /// `shadow`, `held`, `skipped`, `sending`, `sent`, `queued`, `refused` or `failed`.
     pub outcome: String,
@@ -214,6 +218,9 @@ pub struct LogView {
 /// `GET /api/v1/processing/rules/{id}/log`.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct LogPage {
+    /// Use as the before parameter for the next page of older decisions.
+    #[serde(skip_serializing_if = "Option::is_none", rename = "nextBefore")]
+    pub next_before: Option<String>,
     pub entries: Vec<LogView>,
     pub counts: OutcomeCounts,
 }
@@ -221,6 +228,8 @@ pub struct LogPage {
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct LogQuery {
+    /// The entry returned as nextBefore on the previous page.
+    pub before: Option<i64>,
     /// Entries, newest first: 100 when left out, at most 500.
     #[param(value_type = Option<i64>)]
     pub limit: Option<String>,
@@ -231,11 +240,15 @@ pub struct LogQuery {
 pub struct RunAnswer {
     /// Matching files counted at the start of this sweep.
     pub matched: usize,
-    /// The ones this run took: each is an entry of the log.
+    /// Files evaluated and logged in this request, up to 100.
     pub logged: usize,
-    /// Of those, the files claimed with their send queued: each an act of the outbox.
+    /// Files queued for a run or send in this request, up to 50.
     pub sent: usize,
-    /// Estimated matches left in this sweep. Zero when no further eligible file was found.
+    /// Files skipped in this request, counted by reason.
+    pub skipped: BTreeMap<String, usize>,
+    /// Files held in this request, counted by reason.
+    pub held: BTreeMap<String, usize>,
+    /// Estimated matches still to check in this sweep. Eligibility is unknown.
     pub left: usize,
 }
 
@@ -441,6 +454,32 @@ async fn journaled(
 
 // Handlers ------------------------------------------------------------------------------------
 
+/// Review all movie import checks, including missing settings, schedules
+/// and inventories. Reads the local database only. Owner only.
+#[utoipa::path(get,path="/api/v1/processing/rules/movie-review",tag="processing",
+    responses((status=200,body=crate::catalog::movie_imports::observations::MovieCheckReview),
+    (status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn movie_review(
+    State(state): State<AppState>,
+) -> AppResult<Json<crate::catalog::movie_imports::observations::MovieCheckReview>> {
+    Ok(Json(
+        crate::catalog::movie_imports::observations::review(&state.pool, &state.settings).await?,
+    ))
+}
+
+/// Successful automatic reads and previews for each current movie import
+/// check and source. A quiet read counts only as a read. Owner only.
+#[utoipa::path(get,path="/api/v1/processing/rules/movie-observations",tag="processing",
+    responses((status=200,body=Vec<crate::catalog::movie_imports::observations::Observation>),
+    (status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn movie_observations(
+    State(state): State<AppState>,
+) -> AppResult<Json<Vec<crate::catalog::movie_imports::observations::Observation>>> {
+    Ok(Json(
+        crate::catalog::movie_imports::observations::current(&state.pool, &state.settings).await?,
+    ))
+}
+
 /// Every processing rule, oldest first, with what its log holds.
 #[utoipa::path(get, path = "/api/v1/processing/rules", tag = "processing",
     responses((status = 200, body = RuleList), (status = 401, body = ProblemDoc)))]
@@ -575,6 +614,8 @@ async fn rules_remove(
 }
 
 /// The library files a draft's conditions match now, with a count. Nothing is sent or saved.
+///
+/// A minimum demand count includes accepted reports for each title in the last seven days.
 #[utoipa::path(post, path = "/api/v1/processing/rules/preview", tag = "processing", request_body = PreviewRequest,
     responses((status = 200, body = PreviewAnswer), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn rules_preview(
@@ -644,7 +685,7 @@ async fn rules_log(
     ApiPath(id): ApiPath<i64>,
     ApiQuery(q): ApiQuery<LogQuery>,
 ) -> AppResult<Json<LogPage>> {
-    store::rule(&state.pool, id)
+    let rule = store::rule(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found(format!("There is no rule {id}.")))?;
     let limit = match q.limit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -654,7 +695,18 @@ async fn rules_log(
             .map_err(|_| AppError::bad_request(format!("`limit` is a whole number, not `{n}`.")))?,
     }
     .clamp(1, LOG_MAX);
-    let rows = store::rule_log(&state.pool, id, limit).await?;
+    let mut rows = store::rule_log_before(&state.pool, id, limit + 1, q.before).await?;
+    let next_before = if rows.len() > limit as usize {
+        rows.pop();
+        rows.last().map(|r| r.id.to_string())
+    } else {
+        None
+    };
+    let receipts = {
+        let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        let mut conn = state.pool.acquire().await?;
+        store::held_imports(&mut conn, &rule, &ids).await?
+    };
     let mut counts = OutcomeCounts::default();
     for n in store::log_counts(&state.pool)
         .await?
@@ -669,11 +721,16 @@ async fn rules_log(
     let cards = super::processing::run_titles(&state, &titles).await?;
     let did = service_runs(store::of_titles(&state.pool, &titles, 2000).await?);
     Ok(Json(LogPage {
+        next_before,
         entries: rows
             .into_iter()
             .map(|r| {
                 let file = file_name(&r.path).to_string();
                 LogView {
+                    retry_entry: receipts
+                        .iter()
+                        .find(|e| e.id == r.id)
+                        .map(|e| e.id.to_string()),
                     service_did: r
                         .title_id
                         .and_then(|t| did.get(&(t, file.clone())))
@@ -700,8 +757,7 @@ async fn rules_log(
     }))
 }
 
-/// Run a rule now for the files it matches: the ones not sent before, at most fifty, each
-/// decided and logged like an import. For a rule that is on, while Singularr may act on its
+/// Check up to 100 unclaimed matches now. Queue at most 50 files and log each decision. For a rule that is on, while Singularr may act on its
 /// service, and for a key whose `processing` grant covers the service's `send`; for a rule on one
 /// of Singularr's flows, its `runs` and the worker's `enqueue`.
 #[utoipa::path(post, path = "/api/v1/processing/rules/{id}/run", tag = "processing",
@@ -747,8 +803,7 @@ async fn rules_run(
         }
     }
     // A manager tag a processing service names protects its titles once, before any rule runs.
-    let unread = protections::unread(&state.pool, &state.engines).await?;
-    protections::read_tags(&state.pool, &unread).await?;
+    protections::read_ready_tags(&state.pool, &state.engines).await?;
     let active = state.policy.current();
     let starter = super::processing_runs::RuleStarter(state.clone());
     let ran = match rules::request_run_with(
@@ -775,14 +830,85 @@ async fn rules_run(
         }
         Err(error) => return Err(AppError::Internal(error.to_string())),
     };
-    debug_assert!(ran.logged <= REQUEST_MAX);
+    debug_assert!(ran.sent <= REQUEST_MAX);
+    debug_assert!(ran.logged <= rules::REQUEST_DECISIONS);
     Ok(Json(RunAnswer {
         matched: ran.matched,
         logged: ran.logged,
         sent: ran.sent,
+        skipped: ran.skipped,
+        held: ran.held,
         left: ran.left,
     })
     .into_response())
+}
+
+/// The run opened for a single import.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ImportRetry {
+    pub run: String,
+}
+
+/// Check a held import again without replaying the rest of the rule. Use only
+/// the receipt returned in `retryEntry`. The same import cannot be claimed twice.
+#[utoipa::path(post,path="/api/v1/processing/rules/{id}/log/{entry}/retry",tag="processing",
+    params(("id" = i64,Path,description = "The rule's id"),("entry" = i64,Path,description = "The held import receipt")),
+    responses((status = 200,body = ImportRetry),(status = 401,body = ProblemDoc),
+        (status = 403,body = ProblemDoc),(status = 404,body = ProblemDoc),
+        (status = 409,description = "The entry changed or the file cannot be queued",body = ProblemDoc)))]
+async fn retry_import(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath((id, entry)): ApiPath<(i64, i64)>,
+) -> AppResult<Response> {
+    let rule = store::rule(&state.pool, id)
+        .await?
+        .ok_or_else(|| AppError::not_found(format!("There is no rule {id}.")))?;
+    let changed = || {
+        problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Import changed",
+            "This import is no longer available to retry. Reload the rule log.",
+        )
+    };
+    if !rule.enabled || rule.run_on != ON_IMPORT || !triggers::names_a_flow(&rule) {
+        return Ok(changed());
+    }
+    let info = flow_info(&state).await?;
+    may_start(&caller, &rule.service, &rule.flow, &info)?;
+    let active = state.policy.current();
+    let starter = super::processing_runs::RuleStarter(state.clone());
+    match rules::retry_import(
+        &state.pool,
+        &state.journal,
+        &state.engines,
+        &active.policy,
+        &rule,
+        entry,
+        state.config.sync.enabled,
+        &state.outbox(),
+        &caller.actor(),
+        &starter,
+    )
+    .await
+    {
+        Ok(Some(run)) => Ok(Json(ImportRetry { run }).into_response()),
+        Ok(None) => Ok(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Import still held",
+            "The file could not be queued. Check the rule conditions, title protection, active runs, the source file and processing access.",
+        )),
+        Err(rules::RequestRunError::Changed) => Ok(changed()),
+        Err(e @ rules::RequestRunError::Demand) => Ok(problem(
+            StatusCode::CONFLICT,
+            "singularr.conflict",
+            "Import still held",
+            e.to_string(),
+        )),
+        Err(e) => Err(AppError::Internal(e.to_string())),
+    }
 }
 
 /// The processing rules routes, relative to `/api/v1`.
@@ -790,24 +916,36 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/processing/rules", get(rules_list).post(rules_add))
         .route("/processing/rules/preview", post(rules_preview))
+        .route("/processing/rules/movie-review", get(movie_review))
+        .route(
+            "/processing/rules/movie-observations",
+            get(movie_observations),
+        )
         .route(
             "/processing/rules/{id}",
             get(rules_one).put(rules_save).delete(rules_remove),
         )
         .route("/processing/rules/{id}/log", get(rules_log))
         .route("/processing/rules/{id}/run", post(rules_run))
+        .route(
+            "/processing/rules/{id}/log/{entry}/retry",
+            post(retry_import),
+        )
 }
 
 #[derive(OpenApi)]
 #[openapi(paths(
     rules_list,
+    movie_observations,
+    movie_review,
     rules_one,
     rules_add,
     rules_save,
     rules_remove,
     rules_preview,
     rules_log,
-    rules_run
+    rules_run,
+    retry_import
 ))]
 struct RulesDoc;
 

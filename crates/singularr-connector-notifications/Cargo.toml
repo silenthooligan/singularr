@@ -1,0 +1,17 @@
+[package]
+name = "singularr-connector-notifications"
+description = "Notification channel definitions and message formats for Singularr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+url = "2"
+utoipa = { version = "6", features = ["chrono"], optional = true }
+
+[features]
+openapi = ["dep:utoipa"]

@@ -1,0 +1,42 @@
+.lo { margin:4px 0 22px; border-radius:var(--r-lg); background:var(--panel); border:1px solid var(--line); font-size:var(--fs-sm); overflow:hidden; }
+.lo-head, .lo-next, .lo nav, .lo-head label { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+.lo-head, .lo-next { justify-content:space-between; }
+.lo-head { padding:12px 18px; background:var(--head); border-bottom:1px solid var(--line); }
+.lo-head label { font-weight:600; font-size:var(--fs-md); min-width:0; flex:1 1 300px; }
+.lo-head select { width:min(100%,430px); min-width:0; }
+.lo [data-overview-body] { padding:16px 18px; overflow-wrap:anywhere; }
+.lo-info { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1.5fr); gap:20px; }
+.lo small { display:block; color:var(--text-2); font-size:var(--fs-xs); margin-bottom:4px; }
+.lo-info code { white-space:normal; overflow-wrap:anywhere; }
+.lo-next { margin:16px 0; padding:14px 18px; background:var(--head); border-left:3px solid var(--accent); border-radius:var(--r-sm); }
+.lo-next > div { flex:1 1 345px; }
+.lo-next h3 { margin:2px 0 4px; font-size:1.1rem; }
+.lo-next p { color:var(--text-2); margin:0; }
+.lo .lo-note { margin-top:12px; }
+.lo nav { padding-top:12px; margin-top:14px; border-top:1px solid var(--line); gap:10px 20px; }
+.lo .mq-link { white-space:normal; overflow-wrap:anywhere; }
+
+.lo-owner, .lo-actions {display:flex; gap:12px; flex-wrap:wrap; align-items:center}
+.lo-owner {justify-content:space-between; margin:3px 0 20px; padding-bottom:18px; border-bottom:1px solid var(--line)}
+.lo-owner > div:first-child {flex:1 1 340px; max-width:65ch}
+.lo-owner h2 {font-size:var(--fs-xl,1.35rem); font-weight:650; margin:0 0 5px}
+.lo-owner p {color:var(--text-2); margin:0; line-height:1.5}
+.lo-actions {gap:8px}
+.lo .lo-next {border-left-color:var(--line)}
+.lo-info > div {min-width:0}
+.lo .lo-info code {overflow-wrap:anywhere; line-height:1.45}
+.lo-info .mq-link {font-weight:600}
+
+.lc-controls:not([hidden]) {display:flex; align-items:center; justify-content:space-between; gap:18px}
+.lc-controls p {margin:0; color:var(--text-2); font-size:var(--fs-md)}
+.lo-head > a {white-space:nowrap; font-weight:600}
+.lo-head label {flex:0 1 430px}
+.lo-head select {font-size:var(--fs-md)}
+.lo-owner h2 {font-size:1.45rem}
+.lo-owner p {font-size:var(--fs-md)}
+.lo .lo-info small {font-weight:550; margin-bottom:6px}
+.lo .lo-info {font-size:var(--fs-md)}
+.lo .lo-next {margin-top:22px; margin-bottom:22px}
+[data-libs] [data-select-library] {font-size:var(--fs-md); font-weight:600}
+[data-libs] .st-folder-actions {flex-wrap:wrap; justify-content:flex-end}
+[data-libs] .st-paths code {overflow-wrap:anywhere}

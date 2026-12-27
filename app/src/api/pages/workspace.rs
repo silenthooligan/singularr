@@ -13,6 +13,7 @@ use crate::catalog::store::{self as catalog_store, LibraryTotals};
 use crate::core::auth::Caller;
 use crate::core::config::{Config, IntegrationType};
 use crate::core::error::AppResult;
+use crate::core::model::{Area, Need};
 use crate::engines::model::IntegrationView;
 use crate::engines::service as engines;
 use crate::engines::store as engine_store;
@@ -61,6 +62,7 @@ pub fn sections(
                 .as_deref()
                 .and_then(|m| totals.iter().find(|t| t.library_id == m));
             let mut lib = WorkspaceLibrary {
+                management: None,
                 native_search_revision: None,
                 owner_defined: false,
                 id: l.id.clone(),
@@ -148,8 +150,8 @@ pub fn profiles(policy: &Policy, config: &Config) -> Vec<Profile> {
 
 /// The processing runs that need attention, as items of the list: runs that are stuck (`warn`)
 /// and runs that failed or were refused in the last days (`bad`).
-pub async fn run_attention(state: &AppState) -> AppResult<Vec<Attention>> {
-    Ok(crate::api::processing::alerts(state)
+pub async fn run_attention(state: &AppState, caller: &Caller) -> AppResult<Vec<Attention>> {
+    Ok(crate::api::processing::alerts(state, caller)
         .await?
         .into_iter()
         .map(|r| Attention {
@@ -159,6 +161,7 @@ pub async fn run_attention(state: &AppState) -> AppResult<Vec<Attention>> {
             detail: r.detail,
             tone: r.tone.to_string(),
             since: r.since,
+            hold_until: r.hold_until,
             act: None,
             page: None,
             holds: Vec::new(),
@@ -169,9 +172,9 @@ pub async fn run_attention(state: &AppState) -> AppResult<Vec<Attention>> {
 /// What else needs the owner's look: the processing runs of [`run_attention`], the acts of
 /// [`crate::api::acts::attention`], the flows of [`crate::api::processing_flows::attention`]
 /// and the request site's removals on hold ([`crate::api::portal_viewers::attention`]).
-pub async fn more_attention(state: &AppState) -> AppResult<Vec<Attention>> {
-    let mut out = run_attention(state).await?;
-    out.extend(crate::api::acts::attention(state).await?);
+pub async fn more_attention(state: &AppState, caller: &Caller) -> AppResult<Vec<Attention>> {
+    let mut out = run_attention(state, caller).await?;
+    out.extend(crate::api::acts::attention(state, caller).await?);
     out.extend(crate::api::processing_flows::attention(state).await?);
     out.extend(crate::api::portal_viewers::attention(state).await?);
     Ok(out)
@@ -205,6 +208,7 @@ pub fn attention(
                 since: a.since,
                 act: None,
                 page: None,
+                hold_until: None,
                 holds: Vec::new(),
             })
         })
@@ -216,6 +220,7 @@ pub fn attention(
             title: i.name.clone(),
             detail: i.detail.clone(),
             tone: "bad".to_string(),
+            hold_until: None,
             since: down_since
                 .iter()
                 .find(|(id, _)| *id == i.id)
@@ -282,7 +287,7 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
         &queue,
         &integrations,
         &down_since(state).await?,
-        more_attention(state).await?,
+        more_attention(state, caller).await?,
     );
     // Names and addresses are settings: the value in force may come from the environment, the
     // instance file, or what was saved in the interface.
@@ -300,7 +305,19 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
         },
         libraries: {
             let mut items = sections(&libraries, &totals, music);
+            let management = |mode| {
+                use crate::catalog::configuration::Mode;
+                match mode {
+                    Mode::Discovery => None,
+                    Mode::Connected => Some("connected".into()),
+                    Mode::Catalog => Some("catalog".into()),
+                    Mode::Native => Some("native".into()),
+                }
+            };
             for item in &mut items {
+                item.management = configurations
+                    .get(&item.id)
+                    .and_then(|s| management(s.mode));
                 item.sidebar_hidden = configurations.get(&item.id).is_some_and(|s| !s.visible);
             }
             let albums = music_store::library_totals(pool).await?;
@@ -312,6 +329,7 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
                 let d = record.definition;
                 let c = d.choices;
                 let mut item = WorkspaceLibrary {
+                    management: management(c.mode),
                     native_search_revision: (c.mode == crate::catalog::configuration::Mode::Native)
                         .then_some(record.revision),
                     owner_defined: true,
@@ -349,6 +367,50 @@ pub async fn workspace(state: &AppState, caller: &Caller) -> AppResult<Workspace
                     _ => {}
                 }
                 items.push(item);
+            }
+            // Before any media server is connected, the manager's own catalog is
+            // a valid browse destination. Never substitute a retired instance.
+            for adapter in &state.engines.arrs {
+                let engine = adapter.engine();
+                let Some(library) = libraries.iter().find(|l| {
+                    l.section_key.is_none()
+                        && l.id == engine.library
+                        && l.integration.as_deref().unwrap_or(&l.id) == engine.id
+                }) else {
+                    continue;
+                };
+                if items.iter().any(|l| l.id == library.id)
+                    || libraries.iter().any(|l| {
+                        l.section_key.is_some()
+                            && l.managed_by.as_deref() == Some(library.id.as_str())
+                    })
+                {
+                    continue;
+                }
+                items.push(WorkspaceLibrary {
+                    management: Some("connected".into()),
+                    native_search_revision: None,
+                    owner_defined: false,
+                    sidebar_hidden: false,
+                    id: library.id.clone(),
+                    kind: engine.kind.as_str().into(),
+                    name: library.name.clone(),
+                    plex_key: None,
+                    manager: Some(engine.id.clone()),
+                    locations: vec![],
+                    titles: Some(library.titles),
+                    have: None,
+                    size: Some(library.size_bytes),
+                    episodes: None,
+                    albums: None,
+                    artists: None,
+                    tracks: None,
+                });
+            }
+            if !caller.allows(Need::read(Area::Settings)) {
+                for item in &mut items {
+                    item.locations.clear();
+                }
             }
             // By kind, the media server's sections of a kind first: a stable sort.
             items.sort_by_key(|item| kind_order(&item.kind));

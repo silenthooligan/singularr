@@ -24,3 +24,54 @@ pub mod schema;
 pub mod storage;
 #[cfg(feature = "ssr")]
 pub mod units;
+
+/// Reject transport details in upstream labels before retaining observations
+/// or displaying explanations. Check the full label before any truncation.
+#[cfg(feature = "ssr")]
+pub(crate) fn safe_label(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    !s.contains('\0')
+        && !s.contains(":/")
+        && !s.contains(":\\")
+        && !s.contains("\\\\")
+        && !s
+            .split(|c: char| c.is_whitespace() || "([{'\"=".contains(c))
+            .any(|word| word.starts_with('/') && word.len() > 1)
+        && !s.split_once('?').is_some_and(|(_, q)| q.contains('='))
+        && ![
+            "://",
+            "magnet:",
+            "%2f",
+            "%3a",
+            "bearer ",
+            "token=",
+            "token:",
+            "passwd",
+            "x-api-key",
+            "key=",
+            "signed=",
+            "sig=",
+            "basic ",
+            "oauth ",
+            "cookie=",
+            "session=",
+            "sessionid=",
+            "auth=",
+            "jwt=",
+            "apikey",
+            "api_key",
+            "api-key",
+            "password",
+            "passkey",
+            "authorization",
+            "secret=",
+            "signature=",
+            "cookie:",
+            "x-amz-",
+            "access_token",
+            "private key",
+        ]
+        .iter()
+        .any(|part| lower.contains(part) || compact.contains(part))
+}

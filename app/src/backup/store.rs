@@ -415,6 +415,18 @@ pub async fn sealed_count(conn: &mut PgConnection, column: &str) -> Result<i64, 
     .await
 }
 
+/// The credentials bound to this installation and each manager's fixed identity.
+pub async fn manager_keys(
+    conn: &mut PgConnection,
+) -> Result<Vec<crate::engines::manager_connection::Saved>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT installation::text, manager, kind, m.endpoint, display_name, m.revision, sealed_key
+                  FROM manager_connections m CROSS JOIN plex_connection p WHERE p.singleton",
+    )
+    .fetch_all(conn)
+    .await
+}
+
 /// The saved Plex token: the installation, the address, the revision and the sealed token.
 pub type PlexToken = (String, String, i64, Vec<u8>);
 
@@ -551,6 +563,18 @@ END $$;"#,
         ],
     ),
     (89, &[r#"REVOKE ALL ON native_fulfillments FROM PUBLIC;"#]),
+    (
+        115,
+        &[r#"REVOKE ALL ON TABLE section_evidence FROM PUBLIC;"#],
+    ),
+    (
+        114,
+        &[r#"REVOKE ALL ON TABLE native_decisions FROM PUBLIC;"#],
+    ),
+    (
+        113,
+        &[r#"REVOKE ALL ON TABLE manager_connections FROM PUBLIC;"#],
+    ),
 ];
 
 /// The privileges of the migrations among `versions`, set again in the caller's transaction.
@@ -568,6 +592,9 @@ pub async fn set_privileges(conn: &mut PgConnection, versions: &[i64]) -> Result
 
 /// The relations the migrations take every privilege of from PUBLIC.
 const CLOSED_RELATIONS: &[&str] = &[
+    "section_evidence",
+    "native_decisions",
+    "manager_connections",
     "plex_connection",
     "episode_fulfillments",
     "episode_fulfillment_facts",
@@ -715,6 +742,43 @@ pub async fn record_check(conn: &mut PgConnection, r: CheckRecord<'_>) -> Result
 /// When it finished, and what: a backup's folder, or why an attempt or a check failed.
 pub type Run = (DateTime<Utc>, String);
 
+pub use singularr_platform::api::integrations::BackupHistory;
+
+/// A successful check can refer to a different backup. Use the dump identity
+/// even when the owner moved its folder. Keep only failures after a success.
+pub async fn history(pool: &sqlx::PgPool) -> Result<BackupHistory, sqlx::Error> {
+    sqlx::query_as(
+        "WITH made AS (
+             SELECT id, finished_at, dump_sha256 FROM backups WHERE result = 'made'
+             ORDER BY finished_at DESC, id DESC LIMIT 1
+         ), verified AS (
+             SELECT id, finished_at, dump_sha256 FROM restore_checks WHERE result = 'verified'
+             ORDER BY finished_at DESC, id DESC LIMIT 1
+         )
+         SELECT m.finished_at AS made_at, v.finished_at AS verified_at,
+                (SELECT b.finished_at FROM backups b
+                 WHERE b.result = 'made' AND b.dump_sha256 = v.dump_sha256
+                   AND b.finished_at <= v.finished_at
+                 ORDER BY b.finished_at DESC, b.id DESC LIMIT 1) AS verified_backup_at,
+                (SELECT b.finished_at FROM backups b WHERE b.result = 'failed'
+                   AND (m.id IS NULL OR (b.finished_at, b.id) > (m.finished_at, m.id))
+                 ORDER BY b.finished_at DESC, b.id DESC LIMIT 1) AS failed_at,
+                (SELECT c.finished_at FROM restore_checks c WHERE c.result = 'failed'
+                   AND (v.id IS NULL OR (c.finished_at, c.id) > (v.finished_at, v.id))
+                 ORDER BY c.finished_at DESC, c.id DESC LIMIT 1) AS check_failed_at,
+                CASE WHEN recent.result = 'failed' THEN recent.finished_at END AS latest_check_failed_at,
+                coalesce(recent.result = 'verified', false) AS latest_verified
+         FROM (SELECT 1) one LEFT JOIN made m ON true LEFT JOIN verified v ON true
+         LEFT JOIN LATERAL (
+             SELECT c.result, c.finished_at FROM restore_checks c
+             WHERE c.dump_sha256 = m.dump_sha256 AND c.finished_at >= m.finished_at
+             ORDER BY c.finished_at DESC, c.id DESC LIMIT 1
+         ) recent ON true",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 /// What the doctor reads of the record.
 pub struct LastRuns {
     /// The last backup made.
@@ -796,6 +860,33 @@ mod tests {
             .filter(|w| !w.is_empty())
             .map(str::to_ascii_lowercase)
             .collect()
+    }
+
+    /// pg_restore skips comments. Review this choice before adding
+    /// a migration whose schema relies on one.
+    #[test]
+    fn no_migration_writes_comments_a_restore_would_drop() {
+        let comments = regex::Regex::new(r"(?s)/\*.*?\*/").unwrap();
+        let writes_comment = |sql: &str| {
+            words(&comments.replace_all(sql, " "))
+                .windows(2)
+                .any(|pair| pair == ["comment", "on"])
+        };
+        assert!(writes_comment(
+            "CoMmEnT -- note\n ON TABLE items IS 'note';"
+        ));
+        assert!(writes_comment(
+            "COMMENT /* note */ ON COLUMN items.name IS NULL;"
+        ));
+        assert!(!writes_comment("/* COMMENT ON TABLE items */ SELECT 1;"));
+        assert!(!writes_comment("-- COMMENT ON TABLE items\nSELECT 1;"));
+        for m in MIGRATOR.iter() {
+            assert!(
+                !writes_comment(m.sql.as_str()),
+                "migration {} writes COMMENT ON, which a restore would omit",
+                m.version
+            );
+        }
     }
 
     /// The privilege statements of the migrations a restore does not run again, each with why.

@@ -21,8 +21,10 @@
 
   function mount(host, initialBytes) {
     let downloadBytes = Number.isSafeInteger(initialBytes) && initialBytes > 0 ? initialBytes : null;
+    const folderUrl = bytes => MQ.to('settings', MQ.face === 'setup' ? {from:'setup',step:'libraries'} : null, {tab:'folders', requiredBytes:bytes});
     const section = MQ.el(html`<section class="sc-panel" aria-labelledby="sc-title">
-      <header><h2 id="sc-title">Storage check</h2><p>Compare the folders and free space reported by Singularr and your services before an import.</p></header>
+      <header><h2 id="sc-title">Storage check</h2>
+        ${MQ.folderRoutes() && matchMedia('(min-width: 901px)').matches ? html`<a class="mq-link" data-storage-route href="${folderUrl(downloadBytes)}">Library folders</a>` : ''}<p>Compare the folders and free space reported by Singularr and your services before an import.</p></header>
       <form class="sc-form"><label for="sc-size">Size to import <small>(GiB, optional)</small></label>
         <div><input class="mq-input" id="sc-size" type="number" inputmode="decimal" step="any" min="0" placeholder="e.g. 4.5">
         <button type="submit" class="mq-btn">${icon('refresh', 'mq-icon--sm')}Check folders</button></div>
@@ -58,10 +60,19 @@
         empty: { title: 'No storage folders reported', text: 'Check the library and download folder configuration for this installation.', icon: 'disk' },
       });
     }
+    const route = $('[data-storage-route]', section);
+    const requiredSize = () => downloadBytes ?? (size.value !== '' ? Math.ceil(size.valueAsNumber * 1024 ** 3) : null);
+    const syncRoute = () => {
+      if (!route) return;
+      const bytes = requiredSize();
+      if (size.validity.badInput || (bytes !== null && (!Number.isSafeInteger(bytes) || bytes <= 0))) route.removeAttribute('href');
+      else route.setAttribute('href', folderUrl(bytes));
+    };
     async function check(e) {
       e?.preventDefault();
       if (button.disabled) return;
-      const required = downloadBytes ?? (size.value !== '' ? Math.ceil(size.valueAsNumber * 1024 ** 3) : null);
+      const required = requiredSize();
+      syncRoute();
       if (required !== null && (!Number.isSafeInteger(required) || required <= 0)) {
         size.setCustomValidity('Enter a positive file size in GiB.');
         size.reportValidity(); return;
@@ -77,7 +88,7 @@
         show(data.rows);
         const blocked = data.rows.filter(r => r.status === 'blocked').length;
         const unknown = data.rows.filter(r => r.status === 'unknown').length;
-        message.textContent = [data.managementPath === 'native' ? 'Singularr Native' : 'Connected stack',
+        message.textContent = [data.managementPath === 'native' ? 'Singularr' : 'External managers',
           required === null ? '' : capacity(required) + ' to import',
           blocked ? blocked + ' blocked' : '', unknown ? unknown + ' unverified' : ''].filter(Boolean).join(' · ');
       } catch (error) {
@@ -94,6 +105,7 @@
     size.addEventListener('input', () => {
       size.setCustomValidity('');
       downloadBytes = null;
+      syncRoute();
       $('[data-download-size]', form)?.remove();
     });
     check();

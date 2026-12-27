@@ -138,9 +138,61 @@ async fn library_movies(
     responses((status = 200, body = browse::MovieBrowse), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn browse_movies(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiQuery(query): ApiQuery<browse::BrowseQuery>,
-) -> ApiResult<browse::MovieBrowse> {
-    Ok(Json(browse::answer(&state, query).await?))
+) -> Result<impl IntoResponse, AppError> {
+    // Only decorate the returned page. The cached base page is shared.
+    let mut page = browse::answer(&state, query, caller.allows(Need::read(Area::Acquire))).await?;
+    super::metadata::title_art::posters(
+        &state,
+        &caller,
+        TitleKind::Movie,
+        &mut page.columns,
+        &mut page.rows,
+    )
+    .await;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)))
+}
+
+/// One page of the show library with counts for the entire chosen library.
+/// With `select=ids`, return every matching local ID and omit rows and facet counts.
+#[utoipa::path(get, path = "/api/v1/library/shows/browse", tag = "pages", params(browse::BrowseQuery),
+    responses((status = 200, body = browse::shows::ShowBrowse), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn browse_shows(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiQuery(query): ApiQuery<browse::BrowseQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let mut page =
+        browse::shows::answer(&state, query, caller.allows(Need::read(Area::Acquire))).await?;
+    super::metadata::title_art::posters(
+        &state,
+        &caller,
+        TitleKind::Show,
+        &mut page.columns,
+        &mut page.rows,
+    )
+    .await;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)))
+}
+
+/// Resolve section membership and Native choices on every scoped request, including ID reads.
+async fn show_scope(state: &AppState, id: &str, acquire: bool) -> Result<Vec<i64>, AppError> {
+    Ok(sqlx::query_scalar(
+        "SELECT title_id FROM defined_plex_titles WHERE id=$1
+            UNION SELECT t.title_id FROM title_server t JOIN linkable_plex_sections s
+              ON s.library=t.library_id AND s.source=t.server
+            WHERE s.library=$1 AND s.kind='show'
+            UNION SELECT t.id FROM native_monitoring m
+              JOIN titles t ON t.kind=m.kind AND t.tmdb_id=m.tmdb_id
+              JOIN defined_libraries d ON d.id=m.library_id AND NOT d.archived
+               AND d.definition->'choices'->>'mode'='native'
+            WHERE $2 AND m.library_id=$1 AND m.kind='show'",
+    )
+    .bind(id)
+    .bind(acquire)
+    .fetch_all(&state.pool)
+    .await?)
 }
 
 #[derive(serde::Deserialize)]
@@ -156,6 +208,7 @@ struct ShowLibraryQuery {
     responses((status = 200, body = LibraryTable), (status = 304, description = "The tag sent is current"), (status = 401, body = ProblemDoc)))]
 async fn library_shows(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiQuery(query): ApiQuery<ShowLibraryQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
@@ -163,20 +216,7 @@ async fn library_shows(
         // A scoped read never reuses the global show-table cache or falls back to a display name.
         // What the library's section holds, and the shows an active Native library has a
         // choice for (`native_monitoring`), held or not.
-        let ids: Vec<i64> = sqlx::query_scalar(
-            "SELECT title_id FROM defined_plex_titles WHERE id=$1
-            UNION SELECT t.title_id FROM title_server t JOIN linkable_plex_sections s
-              ON s.library=t.library_id AND s.source=t.server
-            WHERE s.library=$1 AND s.kind='show'
-            UNION SELECT t.id FROM native_monitoring m
-              JOIN titles t ON t.kind=m.kind AND t.tmdb_id=m.tmdb_id
-              JOIN defined_libraries d ON d.id=m.library_id AND NOT d.archived
-               AND d.definition->'choices'->>'mode'='native'
-            WHERE m.library_id=$1 AND m.kind='show'",
-        )
-        .bind(id)
-        .fetch_all(&state.pool)
-        .await?;
+        let ids = show_scope(&state, &id, caller.allows(Need::read(Area::Acquire))).await?;
         let table = library::table(
             &state.pool,
             TitleKind::Show,
@@ -257,10 +297,10 @@ async fn requests_route(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     ApiQuery(query): ApiQuery<inbox::InboxQuery>,
-) -> ApiResult<RequestsPage> {
+) -> Result<Response, AppError> {
     let episodes_visible =
         super::gates::decide(&caller, "get", Some("/requests/intents/{id}/episode")).is_ok();
-    match (query.view.as_deref(), query.person.as_deref()) {
+    let response = match (query.view.as_deref(), query.person.as_deref()) {
         (Some("window"), _) => Ok(Json(inbox::page(&state, episodes_visible, query).await?)),
         (None, None) => Ok(Json(requests::requests(&state, true).await?)),
         (Some("inbox"), None) => Ok(Json(requests::requests(&state, false).await?)),
@@ -280,7 +320,8 @@ async fn requests_route(
         _ => Err(AppError::bad_request(
             "Choose window, inbox or people for the request view",
         )),
-    }
+    }?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], response).into_response())
 }
 
 /// Episodes airing and movies releasing between two days, from the managers' calendars, each
@@ -301,7 +342,7 @@ async fn calendar_route(
 #[utoipa::path(get, path = "/api/v1/home", tag = "pages",
     responses((status = 200, body = Home), (status = 401, body = ProblemDoc)))]
 async fn home_route(State(state): State<AppState>, caller: Caller) -> ApiResult<Home> {
-    let mut home = home::home(&state).await?;
+    let mut home = home::home(&state, &caller).await?;
     if !caller.allows(Need::read(Area::Stats)) {
         for playing in &mut home.now_playing {
             playing.user = None;
@@ -318,6 +359,7 @@ pub fn router() -> Router<AppState> {
         .route("/library/movies", get(library_movies))
         .route("/library/movies/browse", get(browse_movies))
         .route("/library/shows", get(library_shows))
+        .route("/library/shows/browse", get(browse_shows))
         .route("/activity/queue", get(activity_queue))
         .route("/activity/history", get(activity_history))
         .route("/activity/wanted", get(activity_wanted))
@@ -329,7 +371,7 @@ pub fn router() -> Router<AppState> {
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        workspace_route, library_movies, browse_movies, library_shows, activity_queue, activity_history,
+        workspace_route, library_movies, browse_movies, library_shows, browse_shows, activity_queue, activity_history,
         activity_wanted, requests_route, calendar_route, home_route
     ),
     tags((name = "pages", description = "What the workspace's pages read, in the shapes of the web client's data"))
@@ -352,6 +394,7 @@ mod tests {
             "/api/v1/library/movies",
             "/api/v1/library/movies/browse",
             "/api/v1/library/shows",
+            "/api/v1/library/shows/browse",
             "/api/v1/activity/queue",
             "/api/v1/activity/history",
             "/api/v1/activity/wanted",

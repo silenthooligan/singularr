@@ -41,7 +41,7 @@ pub struct Inner {
     pub pages: super::pages::PageCache,
     /// The Native searches' slots, and the runs of the automatic search: going on (the same
     /// caller's second press joins the first), and ended within minutes, read by their caller.
-    pub native_searches: super::native_auto::Running,
+    pub native_searches: crate::workflows::automatic::Running,
     /// Search: built in, or Meilisearch when configured.
     pub search: Arc<crate::search::Search>,
     /// The notification channels: their changes, their tests and their deliveries.
@@ -98,6 +98,11 @@ impl AppState {
     /// Credential changes and their acknowledgments outlive the retired worker pool.
     pub fn connection_pool(&self) -> &PgPool {
         self.1.as_ref().map_or(&self.pool, |u| &u.pool)
+    }
+
+    /// The shared, applied generation used to qualify short-lived media references.
+    pub(super) fn applied_revision(&self) -> i64 {
+        self.1.as_ref().map_or(0, |u| *u.applied.borrow())
     }
 
     /// Another owner replica may have just saved a revision and still be draining this one.
@@ -284,6 +289,53 @@ impl PruneReport {
     }
 }
 
+/// A worker can be the only configured service. Retire its permissions on a
+/// trusted removal even when general pruning would erase unrelated history.
+pub async fn prune_worker_access(
+    pool: &PgPool,
+    journal: &Journal,
+    config: &Config,
+) -> Result<PruneReport, sqlx::Error> {
+    let mut tx = journal.begin(pool).await?;
+    let report = PruneReport {
+        access: prune_worker_rows(tx.conn(), config).await?,
+        ..PruneReport::default()
+    };
+    if !report.is_empty() {
+        tx.append_one(event(
+            "integrations_pruned",
+            "config",
+            "integrations",
+            "config",
+            serde_json::to_value(&report).unwrap_or_default(),
+        ))
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(report)
+}
+
+async fn prune_worker_rows(
+    conn: &mut sqlx::PgConnection,
+    config: &Config,
+) -> Result<u64, sqlx::Error> {
+    let worker = crate::engines::access::placement(config);
+    Ok(sqlx::query(
+        "DELETE FROM integration_access WHERE integration = $1 AND (action = ANY($2)) <> $3",
+    )
+    .bind(crate::engines::access::PLACEMENT)
+    .bind(
+        crate::engines::access::PLACEMENT_ACTIONS
+            .iter()
+            .map(|a| a.id)
+            .collect::<Vec<_>>(),
+    )
+    .bind(worker.is_some())
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// The read models follow the configuration: rows that came from an integration it no longer
 /// lists are removed (copies, untracked files, title links, the titles only it held, the
 /// downloads it owned, the requests and accounts of a request site that is gone, its engine
@@ -301,15 +353,9 @@ pub async fn prune_unconfigured(
     journal: &Journal,
     config: &Config,
 ) -> Result<PruneReport, sqlx::Error> {
-    if config.integrations.iter().all(|i| {
-        matches!(
-            i.kind.manifest().kinds,
-            [singularr_sdk::manifest::Kind::Indexer]
-        )
-    }) {
-        return Ok(PruneReport::default());
-    }
-    let keep = config.integration_ids();
+    let Some(keep) = config.catalog_keep(None) else {
+        return prune_worker_access(pool, journal, config).await;
+    };
     let mut tx = journal.begin(pool).await?;
     let mut report = PruneReport {
         catalog: catalog_store::prune_engines(tx.conn(), &keep).await?,
@@ -327,7 +373,16 @@ pub async fn prune_unconfigured(
     let (requests, accounts) = crate::requests::store::prune_sites(tx.conn(), site).await?;
     (report.requests, report.accounts) = (requests, accounts.len() as u64);
     report.engine_state = crate::engines::store::prune(tx.conn(), &keep).await?;
-    report.access = crate::engines::store::prune_access(tx.conn(), &keep).await?;
+    // Placement has a permission but no catalog rows or downloads. A remote
+    // connector may use the same ID. Never transfer its legacy all-actions
+    // grant to the worker, or carry a worker grant through that connector.
+    let mut access_ids = keep;
+    let worker = crate::engines::access::placement(config);
+    if let Some(entry) = &worker {
+        access_ids.push(entry.id.clone());
+    }
+    report.access = crate::engines::store::prune_access(tx.conn(), &access_ids).await?;
+    report.access += prune_worker_rows(tx.conn(), config).await?;
     if !report.is_empty() {
         let mut events = vec![event(
             "integrations_pruned",
@@ -375,5 +430,39 @@ impl Deref for AppState {
 
     fn deref(&self) -> &Inner {
         &self.0
+    }
+}
+
+impl crate::workflows::Runtime for AppState {
+    fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    fn engines(&self) -> &Arc<EngineSet> {
+        &self.engines
+    }
+
+    fn metadata(&self) -> &ProviderSet {
+        &self.metadata
+    }
+
+    fn policy(&self) -> &PolicyHandle {
+        &self.policy
+    }
+
+    fn native_searches(&self) -> &crate::workflows::automatic::Running {
+        &self.native_searches
+    }
+
+    fn outbox(&self) -> crate::core::outbox::Outbox {
+        AppState::outbox(self)
     }
 }

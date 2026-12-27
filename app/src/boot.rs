@@ -132,8 +132,6 @@ async fn serve_owner() -> Result<(), String> {
     // The install sets the recorder, so it comes before anything records a metric.
     let metrics = front::Metrics::install();
     let config = Config::from_env().map_err(|e| e.to_string())?;
-    // The whole configuration, with every secret replaced.
-    println!("{config}");
     if config.bootstrap.edge_token_placeholder {
         // The identity middleware would take the placeholder for the token, which anyone can
         // guess.
@@ -166,6 +164,11 @@ async fn serve_owner() -> Result<(), String> {
         .await
         .map_err(|e| format!("the migrations could not be applied: {e}"))?;
     tracing::info!("database migrations are applied");
+    let config = singularr::engines::manager_connection::apply(&pool, config)
+        .await
+        .map_err(|_| "Could not resolve saved manager connections".to_owned())?;
+    // Print the redacted startup diagnostics after resolving workspace keys.
+    println!("{config}");
     // The portal's role, when a portal password is set (requests::role). A refusal is one
     // warning. The start goes on.
     singularr::requests::role::keep(&pool, &config.portal_role)
@@ -312,8 +315,10 @@ async fn serve_owner() -> Result<(), String> {
         // HTTP handlers before replacing the read model or acknowledging the new revision.
         current.write().await.replacing = true;
         updates.applied.send_replace(-1);
-        if let Some(old) = installed.take() {
-            old.stop().await;
+        if let Some(old) = installed.take()
+            && !old.drain(&mut shutdown).await
+        {
+            break;
         }
         let result = async {
             let (next, config, trusted) = effective_connection(&pool, &updates.bootstrap).await?;
@@ -409,8 +414,8 @@ struct Generation {
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
     fenced: Option<sqlx::PgPool>,
     /// The Plex calls' permits (`plex_runtime::permits`). The old router keeps a handle until
-    /// the next generation is in place: `stop` closes it, so a connection change never holds
-    /// the old pool beside the new one (#250).
+    /// the next generation is in place. After `stop` only calls already holding
+    /// a permit can still use the old pool (#250, #270).
     permits: Option<sqlx::PgPool>,
     plex_id: Option<String>,
 }
@@ -425,6 +430,12 @@ impl Generation {
     }
 
     async fn stop(self) {
+        self.drain(std::future::ready(())).await;
+    }
+
+    /// Retire this generation. Only a process exit can leave a permit
+    /// outstanding. Return true when a replacement may start.
+    async fn drain(self, shutdown: impl std::future::Future<Output = ()>) -> bool {
         self.browse.abort();
         let _ = self.browse.await;
         if let Some(fulfillment) = self.fulfillment {
@@ -444,16 +455,34 @@ impl Generation {
         if let Some(pool) = self.fenced {
             pool.close().await;
         }
+        // Closing stops new borrowers immediately. An outstanding call can
+        // keep its permit longer than the shutdown grace. Its connection
+        // closes on return even if this generation has stopped waiting.
+        let mut drained = true;
         if let Some(pool) = self.permits {
-            pool.close().await;
+            let mut close = std::pin::pin!(pool.close());
+            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut close)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Plex permits are still in use after three seconds");
+                // A replacement would open a second pool and exceed the
+                // connection ceiling. Keep draining unless the process exits.
+                tokio::select! {
+                    biased;
+                    _ = shutdown => drained = false,
+                    _ = close => {}
+                }
+            }
         }
-        // The authority's session ends with its lease. The generation's pools are gone: their
-        // gauges read 0 until the next start reports what it opened.
+        // The authority's session ends with its lease. No further calls can
+        // borrow from these pools. Clear their gauges until the next start.
         drop(self.lease);
         singularr::lifecycle::pools::stopped();
         if let Some(id) = self.plex_id {
             singularr::core::checks::recent().forget(&id);
         }
+        drained
     }
 }
 
@@ -547,7 +576,7 @@ async fn owner_generation(
     metrics: front::Metrics,
     sign_in: SignIn,
 ) -> Result<Generation, String> {
-    let lease = if trusted {
+    let mut lease = if trusted {
         Some(singularr::lifecycle::plex_runtime::Lease::acquire(&config, revision).await?)
     } else {
         None
@@ -573,11 +602,41 @@ async fn owner_generation(
         .iter()
         .find(|s| s.kind == singularr::core::config::MediaServerKind::Plex)
         .map(|s| s.id.clone());
+    let allow = allowlist(&config).map_err(|e| e.to_string())?;
+    for (origin, rule) in allow.hosts() {
+        tracing::info!(target: "singularr::outbound", origin = %origin, label = %rule.label, read_only = rule.read_only, reads = rule.reads.len(), acts = rule.acts.len(), gets = rule.gets.len(), "outbound allowlist");
+    }
+    let outbound =
+        singularr::engines::connection::outbound(&config, allow).map_err(|e| e.to_string())?;
+    // The Plex server's calls take their permits from a pool of their own.
+    let (outbound, permits) = match (&lease, &plex_id) {
+        (Some(lease), Some(id)) => {
+            let permits = singularr::lifecycle::plex_runtime::permits(&outbound, id, &config)
+                .map_err(|e| e.to_string())?;
+            (
+                lease.authority.guard_with(outbound, id, permits.clone()),
+                Some(permits),
+            )
+        }
+        _ => (outbound, None),
+    };
+    let engines = Arc::new(EngineSet::from_config(&config, &outbound));
+    // Refuse an incompatible replica before it can prune another owner's
+    // requests, saved permissions or accounts. Fixed policy is already known.
+    if let Some(owner) = &mut lease {
+        owner
+            .start_requests(&engines, config.sync.enabled, &config.request_rules)
+            .await?;
+    }
     // General deployment pruning runs once at startup. Saving Plex only refreshes Plex data.
     let pruned = if starting && trusted && !updates.bootstrap.integrations.is_empty() {
         singularr::api::state::prune_unconfigured(&pool, &journal, &config)
             .await
             .map_err(|e| format!("the rows of removed integrations could not be removed: {e}"))?
+    } else if starting && trusted {
+        singularr::api::state::prune_worker_access(&pool, &journal, &config)
+            .await
+            .map_err(|e| format!("placement permissions could not be checked: {e}"))?
     } else {
         Default::default()
     };
@@ -630,25 +689,6 @@ async fn owner_generation(
         .map_err(|e| format!("the saved settings could not be read: {e}"))?;
     tracing::info!(saved, "settings loaded");
 
-    let allow = allowlist(&config).map_err(|e| e.to_string())?;
-    for (origin, rule) in allow.hosts() {
-        tracing::info!(target: "singularr::outbound", origin = %origin, label = %rule.label, read_only = rule.read_only, reads = rule.reads.len(), acts = rule.acts.len(), gets = rule.gets.len(), "outbound allowlist");
-    }
-    let outbound =
-        singularr::engines::connection::outbound(&config, allow).map_err(|e| e.to_string())?;
-    // The Plex server's calls take their permits from a pool of their own.
-    let (outbound, permits) = match (&lease, &plex_id) {
-        (Some(lease), Some(id)) => {
-            let permits = singularr::lifecycle::plex_runtime::permits(&outbound, id, &config)
-                .map_err(|e| e.to_string())?;
-            (
-                lease.authority.guard_with(outbound, id, permits.clone()),
-                Some(permits),
-            )
-        }
-        _ => (outbound, None),
-    };
-    let engines = Arc::new(EngineSet::from_config(&config, &outbound));
     // What Singularr may do with each integration: what the configuration fixes is in force
     // already, what the owner saved in the interface is put in force here.
     engines
@@ -817,17 +857,19 @@ async fn owner_generation(
             settings.clone(),
         )
     });
-    // Singularr Requests: what it states about the rules. The job that records its intents (in R1
-    // as shadow: nothing reaches Seerr) runs whether or not the sync does.
+    // The portal shows these request rules even when sync is off. Intake still
+    // records previews then. Connected delivery requires sync and a named grant.
     let rules = Requests::new(&config.request_rules).rules;
-    singularr::requests::store::write_face_settings(
-        &pool,
-        i32::try_from(rules.max_seasons).unwrap_or(i32::MAX),
-        &rules.gated_sites(),
-        settings.text("general.url").as_deref(),
-    )
-    .await
-    .map_err(|e| format!("the request face's settings could not be written: {e}"))?;
+    if trusted {
+        singularr::requests::store::write_face_settings(
+            &pool,
+            i32::try_from(rules.max_seasons).unwrap_or(i32::MAX),
+            &rules.gated_sites(),
+            settings.text("general.url").as_deref(),
+        )
+        .await
+        .map_err(|e| format!("the request face's settings could not be written: {e}"))?;
+    }
     let music_library = Arc::new(MusicLibrary::new(&config.music.root));
     let home_movies = Arc::new(HomeMovies::new(
         &config.home_movies.root,
@@ -980,11 +1022,11 @@ async fn owner_generation(
     // The requests' fulfillment runs where the jobs run: one process at a time.
     let fulfillment = jobs
         .is_some()
-        .then(|| singularr::api::native_requests::spawn(state.clone()));
+        .then(|| singularr::workflows::fulfillment::spawn(state.clone()));
     // So do the searches again of failed downloads.
     let failed_searches = jobs
         .is_some()
-        .then(|| singularr::api::failed_releases::spawn(state.clone()));
+        .then(|| singularr::workflows::recovery::spawn(state.clone()));
     let router = front::workspace(state, admission, &metrics, client);
     Ok(Generation {
         router,
@@ -1004,9 +1046,98 @@ async fn owner_generation(
 mod tests {
     use super::*;
 
+    fn generation_with_pools(fenced: sqlx::PgPool, permits: sqlx::PgPool) -> Generation {
+        Generation {
+            router: Router::new(),
+            browse: tokio::spawn(async {}),
+            jobs: None,
+            fulfillment: None,
+            failed_searches: None,
+            sync: None,
+            lease: None,
+            fenced: Some(fenced),
+            permits: Some(permits),
+            plex_id: None,
+        }
+    }
+
+    async fn test_permits() -> Option<sqlx::PgPool> {
+        use sqlx::postgres::PgPoolOptions;
+
+        let Ok(url) = std::env::var("SINGULARR_TEST_DATABASE_URL") else {
+            assert!(std::env::var("SINGULARR_TEST_DATABASE").as_deref() != Ok("required"));
+            return None;
+        };
+        Some(
+            PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_plex_permit_cannot_keep_a_generation_alive() {
+        use sqlx::postgres::PgPoolOptions;
+        use std::time::Duration;
+
+        let Some(permits) = test_permits().await else {
+            return;
+        };
+        let held = permits.acquire().await.unwrap();
+        let fenced =
+            PgPoolOptions::new().connect_lazy_with(permits.connect_options().as_ref().clone());
+        let generation = generation_with_pools(fenced.clone(), permits.clone());
+        tokio::time::timeout(Duration::from_secs(6), generation.stop())
+            .await
+            .expect("a borrowed Plex permit held up shutdown");
+        assert!(fenced.is_closed());
+        assert!(permits.is_closed());
+        assert!(matches!(
+            permits.acquire().await,
+            Err(sqlx::Error::PoolClosed)
+        ));
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), permits.close())
+            .await
+            .expect("returned permit did not finish closing");
+    }
+
+    #[tokio::test]
+    async fn replacement_waits_for_the_last_permit_unless_the_process_stops() {
+        use sqlx::postgres::PgPoolOptions;
+        use tokio::time::{Duration, timeout};
+
+        for exit in [false, true] {
+            let Some(permits) = test_permits().await else {
+                return;
+            };
+            let held = permits.acquire().await.unwrap();
+            let fenced =
+                PgPoolOptions::new().connect_lazy_with(permits.connect_options().as_ref().clone());
+            let generation = generation_with_pools(fenced, permits.clone());
+            let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+            let mut drain = std::pin::pin!(generation.drain(async { stopping.await.unwrap() }));
+            assert!(
+                timeout(Duration::from_secs(4), &mut drain).await.is_err(),
+                "replacement was allowed while a permit was still borrowed"
+            );
+            assert!(permits.is_closed());
+            if exit {
+                stop.send(()).unwrap();
+                assert!(!timeout(Duration::from_secs(3), &mut drain).await.unwrap());
+                drop(held);
+            } else {
+                drop(held);
+                assert!(timeout(Duration::from_secs(3), &mut drain).await.unwrap());
+            }
+        }
+    }
+
     /// A stopped generation closes the Plex permits' pool beside its fenced pool (#250): the old
-    /// router keeps a handle to it until the next generation is in place, and a closed pool holds
-    /// no connection there.
+    /// router keeps a handle until the next generation is in place. It cannot borrow from
+    /// the closed pool.
     #[tokio::test]
     async fn a_stopped_generation_closes_its_permits_pool() {
         let lazy = || {
@@ -1016,18 +1147,7 @@ mod tests {
                 .unwrap()
         };
         let (fenced, permits) = (lazy(), lazy());
-        let generation = Generation {
-            router: Router::new(),
-            browse: tokio::spawn(async {}),
-            jobs: None,
-            fulfillment: None,
-            failed_searches: None,
-            sync: None,
-            lease: None,
-            fenced: Some(fenced.clone()),
-            permits: Some(permits.clone()),
-            plex_id: None,
-        };
+        let generation = generation_with_pools(fenced.clone(), permits.clone());
         generation.stop().await;
         assert!(
             fenced.is_closed(),

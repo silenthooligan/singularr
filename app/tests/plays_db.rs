@@ -412,6 +412,168 @@ fn session(state: &str, offset: i64) -> String {
 }
 
 #[tokio::test]
+async fn current_streams_history_starts_at_workspace_midnight() {
+    let Some(t) = TestDb::new("streams_history").await else {
+        return;
+    };
+    let app = app(&t.pool, &Journal::new(), &Recorded::new());
+    // Select a non-UTC zone well away from a day change while this test runs.
+    let zone = if (14..=15).contains(&chrono::Timelike::hour(&Utc::now())) {
+        "Pacific/Honolulu"
+    } else {
+        "Asia/Tokyo"
+    };
+    let (status, saved) = owner_send(
+        &app,
+        "PATCH",
+        "/api/v1/settings",
+        json!({"values":{"general.timeZone":zone}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    sqlx::query(
+        "INSERT INTO plays (server, kind, title, started_at)
+         SELECT 'plex', 'movie', 'Play ' || n,
+            (date_trunc('day', now() AT TIME ZONE $1) - n * interval '1 second') AT TIME ZONE $1
+         FROM unnest(ARRAY[0,1,518400,518401]) n",
+    )
+    .bind(zone)
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    for (days, count) in [(1, 1), (7, 3)] {
+        let path = format!("/api/v1/stats/plays?server=plex&kind=movie&days={days}");
+        let history = owner_get(&app, &path).await;
+        assert_eq!(history["total"], count, "{history}");
+    }
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn live_sessions_distinguish_empty_partial_and_recovered_servers() {
+    let Some(t) = TestDb::new("live_sources").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let first = format!("{PLEX}/status/sessions");
+    let second = "http://10.0.0.31:32400";
+    let east = format!("{second}/status/sessions");
+    let none = r#"{"MediaContainer":{"size":0,"Metadata":[]}}"#;
+    recorded.answer(Method::Get, &first, 200, none);
+    recorded.answer(Method::Get, &east, 502, "unavailable");
+    let journal = Journal::new();
+    let app = app_with_servers(&t.pool, &journal, &recorded, Some(second)).0;
+    let path = "/api/v1/server/sessions";
+    let reading = owner_get(&app, path).await;
+    assert_eq!(reading["sessions"], json!([]));
+    assert_eq!(
+        reading["sources"],
+        json!([{"id":"plex","available":true},{"id":"east","available":false}])
+    );
+    for body in [
+        "{}",
+        r#"{"MediaContainer":{}}"#,
+        r#"{"MediaContainer":{"size":"1"}}"#,
+        r#"{"MediaContainer":{"size":1,"Metadata":[]}}"#,
+        r#"{"MediaContainer":{"size":"bad","Metadata":[]}}"#,
+    ] {
+        recorded.answer(Method::Get, &east, 200, body);
+        let malformed = owner_get(&app, path).await;
+        assert_eq!(malformed["sources"][1]["available"], false, "{body}");
+    }
+    recorded.answer(Method::Get, &east, 200, r#"{"MediaContainer":{"size":0}}"#);
+    let idle = owner_get(&app, path).await;
+    assert_eq!(idle["sources"][1]["available"], true);
+    assert_eq!(idle["sessions"], json!([]));
+    recorded.answer(Method::Get, &east, 200, &session("paused", 12));
+    let reading = owner_get(&app, path).await;
+    assert_eq!(reading["sources"][1]["available"], true);
+    assert_eq!(reading["sessions"][0]["server"], "east");
+    assert_eq!(reading["sessions"][0]["state"], "paused");
+    recorded.answer(Method::Get, &first, 502, "unavailable");
+    recorded.answer(Method::Get, &east, 502, "unavailable");
+    assert_eq!(get(&app, path, &[OWNER]).await.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(get(&app, path, &[]).await.0, StatusCode::UNAUTHORIZED);
+    t.drop_db().await;
+}
+
+#[tokio::test]
+async fn live_session_posters_are_private_and_do_not_follow_connection_replacement() {
+    let Some(t) = TestDb::new("live_poster").await else {
+        return;
+    };
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let make = |endpoint: &str| {
+        recorded.answer(
+            Method::Get,
+            &format!("{endpoint}/status/sessions"),
+            200,
+            &session("playing", 12),
+        );
+        app_with_servers(&t.pool, &journal, &recorded, Some(endpoint)).0
+    };
+    let png = include_bytes!("fixtures/native_poster.png");
+    recorded.answer_bytes_with(
+        Method::Get,
+        "/photo/:/transcode",
+        200,
+        png,
+        &[("content-type", "image/png")],
+    );
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/status/sessions"),
+        200,
+        r#"{"MediaContainer":{"size":0}}"#,
+    );
+    let path = "/api/v1/server/sessions";
+    let app = make("http://10.0.0.31:32400");
+    let reading = owner_get(&app, path).await;
+    let row = &reading["sessions"][0];
+    assert_eq!(row["server"], "east");
+    assert_eq!(row["offsetMs"], 12000);
+    assert_eq!(row["durationMs"], 7480000);
+    let poster = row["poster"].as_str().unwrap();
+    assert!(poster.starts_with("/api/v1/server/sessions/"));
+    assert_eq!(get(&app, poster, &[]).await.0, StatusCode::UNAUTHORIZED);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(poster)
+                .header(OWNER.0, OWNER.1)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(
+        response.headers()["content-security-policy"],
+        "default-src 'none'"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), png.len())
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), png);
+
+    let replica = make("http://10.0.0.31:32400");
+    assert_eq!(get(&replica, poster, &[OWNER]).await.0, StatusCode::OK);
+    let replaced = make("http://10.0.0.32:32400");
+    let now = owner_get(&replaced, path).await;
+    let current = now["sessions"][0]["poster"].as_str().unwrap();
+    assert_ne!(current, poster);
+    assert_eq!(
+        get(&replaced, poster, &[OWNER]).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(get(&replaced, current, &[OWNER]).await.0, StatusCode::OK);
+    t.drop_db().await;
+}
+
+#[tokio::test]
 async fn live_sessions_share_delivery_but_only_the_owner_sees_a_retained_network() {
     let Some(t) = TestDb::new("plays_session_privacy").await else {
         return;
@@ -449,6 +611,8 @@ async fn live_sessions_share_delivery_but_only_the_owner_sees_a_retained_network
     assert_eq!(status, StatusCode::OK);
     let owner = owner_get(&app, path).await;
     assert_eq!(owner["sessions"][0]["network"], "outside");
+    assert_eq!(owner["sessions"][0]["server"], "plex");
+    assert_eq!(owner["sources"], json!([{"id":"plex","available":true}]));
     assert_eq!(
         delegated["sessions"][0]["title"],
         owner["sessions"][0]["title"]
@@ -531,6 +695,11 @@ async fn who_watches_now_needs_the_stats_grant() {
     );
 
     let mine = owner_get(&app, sessions).await;
+    let poster = mine["sessions"][0]["poster"].as_str().unwrap();
+    assert_eq!(
+        get(&app, poster, &[(h, v.as_str())]).await.0,
+        StatusCode::FORBIDDEN
+    );
     assert!(mine["sessions"][0]["person"].is_string(), "{mine}");
     let my_home = owner_get(&app, "/api/v1/home").await;
     assert!(
@@ -897,8 +1066,23 @@ fn app_with(
     journal: &Journal,
     recorded: &Arc<Recorded>,
 ) -> (axum::Router, Arc<EngineSet>) {
+    app_with_servers(pool, journal, recorded, None)
+}
+
+fn app_with_servers(
+    pool: &PgPool,
+    journal: &Journal,
+    recorded: &Arc<Recorded>,
+    second: Option<&str>,
+) -> (axum::Router, Arc<EngineSet>) {
     let env = env(&[("SINGULARR_TMDB_TOKEN", "tmdb-token")]);
-    let config = Config::from(&env).unwrap();
+    let mut config = Config::from(&env).unwrap();
+    if let Some(url) = second {
+        let mut east = config.media_servers[0].clone();
+        east.id = "east".into();
+        east.url = Some(url.into());
+        config.media_servers.push(east);
+    }
     let out = Outbound::with_transport(allowlist(&config).unwrap(), recorded.clone());
     let settings = Arc::new(Settings::new(&config, &env, None));
     let engines = Arc::new(EngineSet::from_config(&config, &out));
@@ -1471,6 +1655,46 @@ async fn statistics_are_the_owner_s_and_a_title_carries_its_plays() {
     let page = owner_get(&app, "/api/v1/stats/plays?title=movie-603").await;
     assert_eq!(page["total"], 3);
     assert_eq!(page["plays"][0]["title"]["id"], "movie-603");
+
+    // Match within the show before counting, sorting or paging. Specials use season zero.
+    sqlx::raw_sql(
+        "INSERT INTO titles (ext_key,kind,tmdb_id,title,sort_title)
+          VALUES ('test:watch','show',9101,'Test show','test show'),
+                 ('test:other','show',9102,'Other show','other show');
+         INSERT INTO plays (server,kind,title,show_title,title_id,season,episode,started_at)
+          SELECT 'plex','episode','Test',t.title,t.id,s,e,now()-n*interval '1 hour'
+          FROM titles t CROSS JOIN (VALUES (0,2,1),(1,1,2),(1,2,3),(1,2,4),(2,2,5)) AS x(s,e,n)
+          WHERE t.ext_key IN ('test:watch','test:other')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let path = "/api/v1/stats/plays?title=show-9101&season=1&episode=2&limit=1";
+    let first = owner_get(&app, path).await;
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["plays"].as_array().unwrap().len(), 1);
+    assert_eq!(first["plays"][0]["episode"]["number"], 2);
+    assert_eq!(first["plays"][0]["episode"]["season"], 1);
+    assert_eq!(first["plays"][0]["title"]["id"], "show-9101");
+    let special = owner_get(&app, &path.replace("season=1", "season=0")).await;
+    assert_eq!(special["total"], 1);
+    let missing = owner_get(&app, &path.replace("episode=2", "episode=3")).await;
+    assert_eq!(missing["total"], 0);
+    for invalid in [
+        "season=1&episode=2",
+        "title=movie-603&season=1&episode=2",
+        "title=show-9101&episode=2",
+        "title=show-9101&season=1",
+        "title=show-9101&season=-1&episode=2",
+        "title=show-9101&season=1&episode=0",
+    ] {
+        assert_eq!(
+            get(&app, &format!("/api/v1/stats/plays?{invalid}"), &[OWNER])
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
     t.drop_db().await;
 }
 
@@ -4733,17 +4957,27 @@ async fn the_down_script_of_0071_refuses_what_the_version_before_cannot_hold() {
         (72, "a later version"),
         (below, "another branch's, after 71"),
     ] {
+        // Separate the two reasons. The higher number predates 71, and the
+        // lower number can only be detected by when it was installed.
         sqlx::query(
             "INSERT INTO _sqlx_migrations (version, description, success, checksum,
-                                           execution_time)
-             VALUES ($1, 'another branch', true, '\\x00'::bytea, 0)",
+                                           execution_time, installed_on)
+             SELECT $1, 'another branch', true, '\\x00'::bytea, 0,
+                    installed_on + CASE WHEN $1 > 71 THEN interval '-1 minute'
+                                        ELSE interval '1 minute' END
+             FROM _sqlx_migrations WHERE version = 71",
         )
         .bind(version)
         .execute(p)
         .await
         .unwrap();
         let refused = roll_back_0071(p).await.expect_err(why);
-        assert!(refused.to_string().contains("0071"), "{why}: {refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains("a migration was applied after 71"),
+            "{why}: {refused}"
+        );
         sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
             .bind(version)
             .execute(p)
@@ -4788,7 +5022,12 @@ async fn the_down_script_of_0071_refuses_what_the_version_before_cannot_hold() {
     let refused = roll_back_0071(p)
         .await
         .expect_err("two plays of one server share a Tautulli row");
-    assert!(refused.to_string().contains("0071"), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("two plays of one server share an entry of its history or a Tautulli row"),
+        "{refused}"
+    );
     assert_eq!(plays_state(p).await, shared);
     t.drop_db().await;
 }
@@ -5401,6 +5640,18 @@ async fn the_saved_copies_of_0071_follow_the_address_and_retention_settings() {
     .execute(&t.pool)
     .await
     .unwrap();
+    // One session address per repair copy. No top-level or Tautulli address
+    // can make these rows match if the query misses one of the three paths.
+    sqlx::query(
+        r#"UPDATE plays SET raw = raw || CASE id
+             WHEN 3 THEN '{"live": {"Player": {"address": "192.0.2.3"}}}'::jsonb
+             WHEN 4 THEN '{"live": {"Player": {"remotePublicAddress": "192.0.2.4"}}}'::jsonb
+             WHEN 5 THEN '{"live": {"RemoteEndPoint": "192.0.2.5"}}'::jsonb
+           END WHERE id IN (3, 4, 5)"#,
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
     db::migrate(&t.pool).await.expect("the migrations apply");
     // Each copy that holds an address, with the places it holds one in.
     let addressed = || async {
@@ -5433,8 +5684,13 @@ async fn the_saved_copies_of_0071_follow_the_address_and_retention_settings() {
     ];
     assert_eq!(
         addressed().await,
-        vec![(2, all.map(String::from).to_vec())],
-        "the copy of play 2 holds its addresses"
+        vec![
+            (2, all.map(String::from).to_vec()),
+            (3, vec!["live.Player.address".to_string()]),
+            (4, vec!["live.Player.remotePublicAddress".to_string()]),
+            (5, vec!["live.RemoteEndPoint".to_string()]),
+        ],
+        "each session address is also the only address in a separate copy"
     );
 
     singularr::plays::store::forget_addresses(&t.pool)
@@ -5442,7 +5698,8 @@ async fn the_saved_copies_of_0071_follow_the_address_and_retention_settings() {
         .unwrap();
     assert_eq!(addressed().await, Vec::<(i64, Vec<String>)>::new());
 
-    singularr::plays::store::forget_before(&t.pool, at_hour(1))
+    // Copies 3 and 4 started at the cutoff. Only earlier copies may go.
+    singularr::plays::store::forget_before(&t.pool, at_hour(2))
         .await
         .unwrap();
     let copies: Vec<i64> = sqlx::query_scalar("SELECT id FROM plays_repair_0071 ORDER BY id")
@@ -5450,6 +5707,95 @@ async fn the_saved_copies_of_0071_follow_the_address_and_retention_settings() {
         .await
         .unwrap();
     assert_eq!(copies, [3, 4, 5, 9, 12, 13]);
+    t.drop_db().await;
+}
+
+/// A history entry is dated near the end of a viewing. In the first
+/// order the second start is closer than the first start to the first entry.
+#[tokio::test]
+async fn consecutive_viewings_of_an_episode_keep_their_own_history_entries() {
+    let Some(t) = TestDb::new("plays_consecutive").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let deps = make_deps(&t.pool, &recorded);
+    let day = Utc::now() - chrono::Duration::days(1);
+    let at = |minutes: i64| day + chrono::Duration::minutes(minutes);
+    for (key, offset, order) in [("41", 0, [0, 1]), ("42", 2, [1, 0])] {
+        let told = |n| {
+            let mut r = sitting(
+                7601 + offset + n,
+                OWNER_IN_TAUTULLI,
+                "owner",
+                ("episode", key, "Episode"),
+                Some(("Series", "11", 1, 2)),
+                at(n * 21),
+                20,
+                ("direct play", "lan", "Desktop", "TV"),
+            );
+            r.server = "tautulli".to_string();
+            r.account_id = Some(1);
+            r
+        };
+        let alone = plays::absorb_all(&deps, vec![told(0), told(1)])
+            .await
+            .unwrap();
+        assert_eq!(alone.new, 2);
+        for n in order {
+            let mut entry = plex_entry(9100 + offset + n, key, "Episode", at(n * 21 + 19));
+            entry.kind = "episode".to_string();
+            let batch = plays::absorb_all(&deps, vec![entry]).await.unwrap();
+            assert_eq!((batch.new, batch.changed), (0, 1));
+        }
+        let links: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT history_id, tautulli_id FROM plays WHERE rating_key = $1 ORDER BY history_id",
+        )
+        .bind(key)
+        .fetch_all(&t.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            links,
+            vec![
+                (9100 + offset, 7601 + offset),
+                (9101 + offset, 7602 + offset)
+            ]
+        );
+    }
+    t.drop_db().await;
+}
+
+/// The twelve-hour limit is measured from the same time as the
+/// ordering. Without a stop, the start is still the available time.
+#[tokio::test]
+async fn the_history_uses_the_stop_window_and_keeps_a_play_without_a_stop() {
+    let Some(t) = TestDb::new("plays_stop_window").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let deps = make_deps(&t.pool, &recorded);
+    let day = Utc::now() - chrono::Duration::days(1);
+    for (key, n, minutes) in [("41", 0, 800), ("42", 1, 0)] {
+        let mut r = sitting(
+            7601 + n,
+            OWNER_IN_TAUTULLI,
+            "owner",
+            ("movie", key, "Movie"),
+            None,
+            day,
+            20,
+            ("direct play", "lan", "Desktop", "TV"),
+        );
+        r.server = "tautulli".to_string();
+        r.account_id = Some(1);
+        let mark = day + chrono::Duration::minutes(minutes);
+        r.stopped_at = (minutes != 0).then_some(mark);
+        let alone = plays::absorb_all(&deps, vec![r]).await.unwrap();
+        assert_eq!(alone.new, 1);
+        let entry = plex_entry(9100 + n, key, "Movie", mark);
+        let batch = plays::absorb_all(&deps, vec![entry]).await.unwrap();
+        assert_eq!((batch.new, batch.changed), (0, 1));
+    }
     t.drop_db().await;
 }
 

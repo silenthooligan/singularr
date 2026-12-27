@@ -697,6 +697,9 @@ async fn worker_cancel(
                         .into_response()
                 }));
             };
+            if worker_acts::private_cancel(&state.pool, processor.as_ref(), &on).await {
+                return Err(not_allowed("Use the recording run controls.").into());
+            }
             let job = worker_acts::job_of(&on);
             if seen.is_some() && seen != job {
                 return Err(Stop::from(moved_on()));
@@ -713,6 +716,18 @@ async fn worker_cancel(
         }
         .await,
     )
+}
+
+/// Keep the run as the only place to change a recording job. Its own
+/// cancellation checks the owner and records a private event.
+async fn ordinary_job(state: &AppState, service: &str, path: Option<&str>) -> Result<(), Stop> {
+    let files = store::recording_files(&state.pool, path.into_iter().collect(), None)
+        .await
+        .map_err(AppError::from)?;
+    if files.private(service, path) {
+        return Err(not_allowed("Use the recording run controls.").into());
+    }
+    Ok(())
 }
 
 /// Put one file back in the worker's transcode queue: by its path in the worker (it lies in the
@@ -756,6 +771,9 @@ async fn worker_requeue(
                         .ok_or_else(|| {
                             AppError::not_found(format!("There is no run `{id}`.")).into_response()
                         })?;
+                    if found.recording {
+                        return Err(not_allowed("Use the recording run controls.").into());
+                    }
                     let path = queue_of(&found).map(str::to_string).ok_or_else(|| {
                         AppError::bad_request("This run waits at no path.").into_response()
                     })?;
@@ -767,6 +785,7 @@ async fn worker_requeue(
                     ));
                 }
             };
+            ordinary_job(&state, &service, Some(&path)).await?;
             let ask = worker_acts::asks::requeue(&path);
             if let Some(r) = named(&state, &headers, &caller, &processor, &name, |a| {
                 same_change(a, worker_acts::REQUEUE, &ask)
@@ -1067,6 +1086,7 @@ fn periods(history: &crate::engines::WorkerHistory) -> Vec<PeriodView> {
     responses((status = 200, body = WorkerPage), (status = 404, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn worker_page(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(service): ApiPath<String>,
 ) -> Result<Json<WorkerPage>, AppError> {
     let processor = state
@@ -1077,7 +1097,7 @@ async fn worker_page(
         .ok_or_else(|| AppError::not_found(format!("There is no worker service `{service}`.")))?;
     let live = super::processing::live_now(&state).await;
     let listed = super::processing::service_views(&state, &live).await?;
-    let view = listed
+    let mut view = listed
         .into_iter()
         .find(|s| s.id == service)
         .ok_or_else(|| AppError::not_found(format!("There is no worker service `{service}`.")))?;
@@ -1094,8 +1114,19 @@ async fn worker_page(
         );
         match (status, busy) {
             (Ok(status), Ok(busy)) => {
+                let private = if matches!(caller, Caller::Key { .. }) {
+                    store::recording_files(
+                        &state.pool,
+                        busy.iter().filter_map(|w| w.file.as_deref()).collect(),
+                        live.at,
+                    )
+                    .await?
+                } else {
+                    store::RecordingFiles::default()
+                };
                 let live_workers: Vec<_> = busy
                     .iter()
+                    .filter(|w| !private.private_worker(&service, w, &live.files))
                     .map(|w| crate::processing::model::LiveWorker {
                         service: service.clone(),
                         worker: w.clone(),
@@ -1149,6 +1180,22 @@ async fn worker_page(
         match kept {
             Ok(h) => history = h.as_ref().map(periods),
             Err(_) => unread.push("History".to_string()),
+        }
+    }
+    if matches!(caller, Caller::Key { .. }) {
+        let paths = queue
+            .iter()
+            .chain(view.queue.iter())
+            .flat_map(|q| q.files.iter().map(|f| f.path.as_str()))
+            .collect();
+        let snapshot = queue
+            .iter()
+            .chain(view.queue.iter())
+            .map(|q| q.read_at)
+            .min();
+        let private = store::recording_files(&state.pool, paths, snapshot).await?;
+        for q in queue.iter_mut().chain(view.queue.iter_mut()) {
+            q.hide_recordings(&private, &service);
         }
     }
     let access = state.engines.access.of(&service);

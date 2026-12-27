@@ -17,16 +17,43 @@
   const EVENT = { grabbed: ['Grabbed', 'info'], imported: ['Imported', 'ok'], upgraded: ['Upgraded', 'ok'], processed: ['Processed', 'proc'], failed: ['Failed', 'bad'], removed: ['Removed', 'mute'] };
   const epLine = x => (x.episode ? html`<span class="mq-cell-two"><b class="mq-coord">${fmt.ep(x.episode.season, x.episode.number)}</b><small>${x.episode.title || ''}</small></span>` : x.pack ? html`<span class="mq-cell-two"><b style="font-weight:550">Season ${x.pack.season}</b><small>Full season</small></span>` : '');
   const epText = x => (x.episode ? `${fmt.ep(x.episode.season, x.episode.number)} ${x.episode.title || ''}` : x.pack ? `Season ${x.pack.season}` : '');
-  const more = () => html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-queue-actions aria-label="More actions">${icon('more')}</button>`;
+  /* A removal is about one copy of a download. Keep the normal stage and any import reason intact. */
+  const downloadKey = q => JSON.stringify([q.id, q.instance, q.client, q.added]);
+  const submitting = new Set();
+  const removalOf = q => submitting.size && submitting.has(downloadKey(q)) ? 'pending' : q.removal;
+  const locked = q => ['pending', 'unconfirmed'].includes(removalOf(q));
+  const REMOVAL = {
+    pending: ['Removing', 'info', 'Waiting for the manager to confirm removal.'],
+    unconfirmed: ['Removal unconfirmed', 'warn', 'Check the manager to see if the download was removed.'],
+    failed: ['Removal failed', 'bad', 'The manager did not remove this download. Check the queue before trying again.'],
+    cancelled: ['Removal canceled', 'mute', 'The removal was canceled.'],
+    stillListed: ['Still in client', 'warn', 'The manager removed its entry, but the download client still lists this download.'],
+  };
+  const removal = q => REMOVAL[removalOf(q)];
+  const more = q => html`<button class="mq-btn mq-btn--ghost mq-btn--icon mq-btn--sm" data-queue-actions aria-label="More actions"${raw(locked(q) ? ' disabled' : '')}>${icon('more')}</button>`;
   const kindOf = q => (q.kind === 'show' ? 'show' : 'movie');
 
   /* What is asked of a download's manager: asked first, said in a toast, and the queue read again (the page sets
      reread). */
   let reread = () => {};
+  let currentDownload = () => null;
+  let updateRemoval = () => {};
+  let queueVersion = 0;
+  /* A menu or confirmation can outlive its row. Recheck the current copy before sending. */
+  function actionable(q) {
+    const row = currentDownload(q);
+    if (!row || row.manager !== q.manager || row.managerId !== q.managerId || row.clientId !== q.clientId
+        || row.deliveryAct !== q.deliveryAct || row.import?.id !== q.import?.id) {
+      MQ.toast('This download changed. Check the queue.', 'warn');
+      return false;
+    }
+    if (locked(row)) { MQ.toast(removal(row)[2], 'info'); return false; }
+    return true;
+  }
   /* An act that outlasts the route's wait: followed until it rests, then answered as the route would. The reads end
      with `el`, what shows the act: a drawer, the page's view. */
   async function rested(r, el) {
-    const unclear = { ok:false, data:{ detail:"Couldn't confirm the request. Check Activity." } };
+    const unclear = { ok:false, data:{ detail:"Couldn't confirm the request. Check " + MQ.downloadsLabel() + "." } };
     if (r.status !== 202) {
       if (!r.ok) return r;
       const receipts = r.data?.sent ?? [r.data];
@@ -66,6 +93,7 @@
   }
 
   async function importAnyway(q, d) {
+    if (!actionable(q)) return;
     const base = `/activity/queue/${encodeURIComponent(q.id)}/import`;
     let url = base;
     if (kindOf(q) === 'movie') {
@@ -77,20 +105,36 @@
       if (!token) return;
       url += '?selection=' + encodeURIComponent(token);
     } else if (!(await MQ.ask('Import this download anyway?', 'Replaces the file in the library', 'Import anyway'))) return;
+    if (!actionable(q)) return;
     const r = await rested(await MQ.send('POST', url), d?.el);
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't import", 'bad'); return; }
     MQ.toast(`${r.data?.state === 'confirmed' ? 'Imported by' : 'Import requested from'} ${q.manager || 'the manager'}`, 'ok');
     d?.close(); reread();
   }
   async function removeDownload(q, blocklist, d) {
+    if (!actionable(q)) return;
     const asked = blocklist
       ? await MQ.ask('Remove and blocklist this download?', 'Its release is not grabbed again', 'Remove and blocklist', { danger: true })
       : await MQ.ask('Remove this download?', 'Removes it from the queue and the download client', 'Remove', { danger: true });
-    if (!asked) return;
-    const r = await rested(await MQ.send('DELETE', `/activity/queue/${encodeURIComponent(q.id)}?blocklist=${blocklist}`), d?.el);
-    if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't remove", 'bad'); return; }
-    MQ.toast(r.data?.state === 'confirmed' ? (blocklist ? 'Removed and blocklisted' : 'Removed') : 'Removal requested', 'ok');
-    d?.close(); reread();
+    if (!asked || !actionable(q)) return;
+    d?.close();
+    const key = downloadKey(q);
+    submitting.add(key);
+    updateRemoval(q);
+    const instance = q.instance ? '&instance=' + encodeURIComponent(q.instance) : '';
+    const r = await MQ.send('DELETE', `/activity/queue/${encodeURIComponent(q.id)}?blocklist=${blocklist}${instance}`);
+    submitting.delete(key);
+    /* Queue reads follow the same outbox record through reloads. Never repeat the DELETE to poll it. */
+    const waiting = r.status === 202 && Number.isSafeInteger(r.data?.id) && r.data.id > 0;
+    if (waiting || (r.ok && MQ.managerReceipt(r.data))) {
+      const gone = !waiting && r.data.state === 'confirmed';
+      updateRemoval(q, gone ? 'confirmed' : 'pending');
+      MQ.toast(gone ? (blocklist ? 'Removed and blocklisted' : 'Removed') : 'Removal requested', gone ? 'ok' : 'info');
+    } else {
+      const uncertain = r.ok || !r.status || r.status === 504 || r.data?.code === 'singularr.unconfirmed';
+      updateRemoval(q, uncertain ? 'unconfirmed' : null);
+      MQ.toast(r.data?.detail || r.data?.title || "Couldn't confirm removal. Check the queue.", 'bad');
+    }
   }
   /* The actions of a download's drawer and menu: Import anyway for a download its manager refused, and Remove with or
      without blocklist for one a manager owns. Each acts while Singularr may act on the manager. */
@@ -106,7 +150,7 @@
   };
 
   /* ------------------------------------------------------------------ import */
-  /* The Native import of a download: where it stands, each file to import with its match, its decision and its target
+  /* The Singularr import of a download: where it stands, each file to import with its match, its decision and its target
      name, the files set aside, and the owner's Retry, Cancel import and Use current settings; while it waits for Plex,
      Scan again (with write access to Plex) and Check again. */
   const KIND = { video: 'Video', sample: 'Sample', extra: 'Extra', subtitle: 'Subtitle', archive: 'Archive', disc: 'Disc image', executable: 'Executable',
@@ -135,7 +179,12 @@
   const placement = f => html`${path('Source', f.source)}${path('Destination', f.destination)}${f.receipt
     ? path('Receipt', `${fmt.size(f.receipt.bytes)} · SHA-256 ${f.receipt.sha256.slice(0, 16)}${f.placedAt ? ` · ${fmt.datetime(f.placedAt)}` : ''}`) : ''}${f.inServerAt
     ? path('In Plex', `${f.plexEdition ? `Edition ${f.plexEdition} · ` : ''}${fmt.datetime(f.inServerAt)}`) : ''}`;
-  const importFile = (f, imp) => {
+  const importLocation = f => {
+    if (f.mode && f.destination) return placement(f);
+    if (f.state === 'named' && f.destination) return path('Planned destination', f.destination);
+    return f.target ? path('Target name', f.target) : '';
+  };
+  const importFile = (f, imp, history) => {
     const [word, tone, why] = fileState(f, imp);
     const d = f.decision;
     const facts = [['Size', f.size != null ? fmt.size(f.size) : '', ''], [imp.kind === 'show' ? 'Episode' : 'Edition', imp.kind === 'show' ? episodes(f) : f.edition || '', ''],
@@ -144,18 +193,26 @@
       <div class="mq-file-head"><div class="mq-file-id"><b>${KIND[f.kind] || f.kind}</b>${dot(word, tone)}</div></div>
       <div class="mq-file-name">${icon('file', 'mq-icon--sm')}<code>${f.name}</code></div>
       ${facts.length ? html`<dl class="mq-facts-row">${facts.map(x => html`<div class="mq-fact"><dt>${x[0]}</dt><dd><b>${x[1]}</b><small>${x[2]}</small></dd></div>`)}</dl>` : ''}
-      ${f.mode && f.destination ? placement(f) : f.target ? path('Target name', f.target) : ''}
+      ${importLocation(f)}
+      ${f.mode === 'Replace' && MQ.caller?.kind === 'owner' ? html`${path('Previous path', d?.replaced?.path)}
+        <div data-recovery="${f.ordinal}" role="status">Checking recovery details…</div>` : ''}
+      ${!history && MQ.caller?.kind === 'owner' && imp.wait === 'upgrade_held' && f.reason === 'Upgrade held' && matchMedia('(min-width: 901px)').matches
+        ? d?.replaced ? html`${path('Current file', d.replaced.path)}
+          <button type="button" class="mq-btn mq-btn--sm" data-review-upgrade="${f.ordinal}">Review replacement</button>`
+          : html`<p>Keep the current file. Singularr needs one matching movie cut or exact episode to offer replacement.</p>` : ''}
       ${why ? html`<p class="ac-import-why" data-tone="${tone}">${why}</p>` : ''}
     </article>`;
   };
-  const importSection = (q, imp) => {
+  const importSection = (q, imp, history = false) => {
     const placed = imp.files.filter(f => !setAside(f));
     const aside = imp.files.filter(setAside);
-    const changed = imp.actions.includes('use-current');
+    const changed = !history && imp.actions.includes('use-current');
+    const revision = Number.isSafeInteger(imp.library.revision) && Number.isSafeInteger(imp.library.current)
+      ? `Using revision ${imp.library.revision}. Current revision ${imp.library.current}.` : '';
     return html`<h4>Import</h4>
       ${MQ.kv([['Status', html`${dot(imp.status, importTone(imp))}${imp.expected && imp.reason ? html`<small class="ac-import-reason">${imp.reason}</small>` : ''}`], ['Library', imp.library.name], ['Quality profile', q.profile]])}
-      ${changed ? html`<div class="ac-import-note">${MQ.callout('Library changed', '', 'info', html`<button type="button" class="mq-btn mq-btn--sm" data-import-act="use-current">Use current settings</button>`)}</div>` : ''}
-      ${placed.length ? html`<div class="mq-files ac-import-files">${placed.map(f => importFile(f, imp))}</div>` : ''}
+      ${changed ? html`<div class="ac-import-note">${MQ.callout('Library changed', revision, 'info', html`<button type="button" class="mq-btn mq-btn--sm" data-import-act="use-current">Use current settings</button>`)}</div>` : ''}
+      ${placed.length ? html`<div class="mq-files ac-import-files">${placed.map(f => importFile(f, imp, history))}</div>` : ''}
       ${aside.length ? html`<details class="mq-why ac-import-aside"><summary>${MQ.plural(aside.length, 'file set aside', 'files set aside')}</summary>
         <ul>${aside.map(f => html`<li><code>${f.name}</code><small>${f.reason || KIND[f.kind] || f.kind}</small></li>`)}</ul></details>` : ''}`;
   };
@@ -167,11 +224,79 @@
     .map(a => (a === 'scan'
       ? MQ.actBtn(IMPORT_ACT.scan[0], { icon: IMPORT_ACT.scan[1], primary: true, needs: 'plex', action: 'scan', data: 'data-import-act="scan"' })
       : html`<button type="button" class="mq-btn${a === 'retry' && imp.reason && !imp.expected ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`)));
+  async function reviewUpgrade(q, button, drawer) {
+    if (!actionable(q) || MQ.caller?.kind !== 'owner') return;
+    const ordinal = Number(button.dataset.reviewUpgrade);
+    const url = `/imports/${encodeURIComponent(q.import.id)}/upgrade`;
+    button.disabled = true;
+    const result = await MQ.send('POST', url, {ordinal});
+    button.disabled = false;
+    if (!button.isConnected) return;
+    if (!result.ok) { MQ.toast(result.data?.detail || 'Could not verify the upgrade', 'bad'); return; }
+    const review = result.data;
+    let sending = false;
+    const dialog = MQ.dialog({title:'Review replacement', canClose:() => !sending,
+      body:html`<div class="mq-stack">
+        <h4>${review.title} · ${review.season != null ? episodes(review) : review.edition || 'Movie'}</h4>
+        ${MQ.kv([['Library', q.import.library.name], ['Profile', review.profile], ['Upgrade', review.reason]])}
+        ${path(`Current · ${fmt.size(review.original.size)}`, review.original.path)}
+        ${path(`Incoming · ${fmt.size(review.bytes)}`, review.source)}
+        ${path('After replacement', review.destination)}
+        <p>Singularr verifies the new file and keeps the original in the placement worker’s recovery folder. The receipt includes its recovery ID.</p>
+        <p role="alert"></p></div>`,
+      foot:html`<button class="mq-btn" type="button" data-close>Cancel</button><button class="mq-btn mq-btn--primary" type="button" data-replace>Replace and keep original</button>`});
+    const confirm = dialog.el.querySelector('[data-replace]');
+    confirm.addEventListener('click', async () => {
+      if (!actionable(q) || !button.isConnected) { dialog.close(); return; }
+      sending = true;
+      dialog.el.querySelectorAll('button').forEach(b => { b.disabled = true; });
+      confirm.textContent = 'Verifying files…';
+      const r = await MQ.send('POST', url, {ordinal, confirm:review});
+      if (!r.ok || !r.data?.queued) {
+        const refused = [400, 401, 403, 404, 409].includes(r.status);
+        const latest = await MQ.api(`/imports/${encodeURIComponent(q.import.id)}`);
+        const current = latest?.files?.find(f => f.ordinal === ordinal);
+        const message = refused ? (r.data?.detail || 'Replacement refused.') :
+          'Confirmation was interrupted. The replacement may still be running. Check the import before trying again.';
+        const alert = dialog.el.querySelector('[role="alert"]');
+        alert.textContent = message + (current ? ` Current status · ${current.result || current.reason || latest.status}` : '');
+        if (current?.recoveryFolder) alert.append(document.createTextNode(` · Recovery folder · ${current.recoveryFolder}`));
+        sending = false;
+        confirm.hidden = true;
+        dialog.el.querySelectorAll('[data-close]').forEach(b => { b.disabled = false; });
+        dialog.el.querySelector('footer [data-close]').textContent = 'Close';
+        drawer.close();
+        reread();
+        return;
+      }
+      sending = false;
+      dialog.close(); drawer.close(); reread();
+      MQ.toast('Replacement queued. Check the import for its receipt.', 'ok');
+    });
+  }
+  const changingImports = new Set();
+  const importUrl = (imp, action) => '/imports/' + encodeURIComponent(imp.id) + '/' + action
+    + (['retry','cancel'].includes(action) && Number.isSafeInteger(imp.revision) ? '?revision=' + imp.revision : '');
   async function importAct(q, act, d) {
-    const r = await MQ.send('POST', `/imports/${encodeURIComponent(q.import.id)}/${act}`);
+    if (!actionable(q) || !q.import?.actions.includes(act) || changingImports.has(q.import.id)) return;
+    const latest = currentDownload(q).import;
+    if (latest.updatedAt !== q.import.updatedAt || !latest.actions.includes(act)) {
+      MQ.toast('This import changed. Open its details again.', 'warn');
+      return;
+    }
+    changingImports.add(q.import.id);
+    let r;
+    try { r = await MQ.send('POST', importUrl(q.import,act)); }
+    finally { changingImports.delete(q.import.id); }
     if (!r.ok) { MQ.toast(r.data?.title || r.data?.detail || "Couldn't change the import", 'bad'); return; }
     MQ.toast(act === 'use-current' ? 'Current settings in use' : IMPORT_ACT[act][2], 'ok');
-    d?.close(); reread();
+    const current = d?.el.isConnected && MQ.drawer.current === d;
+    if (current) d.close();
+    reread();
+    if (q.deliveryAct && MQ.delivery?.enabled()) {
+      refreshHistory();
+      if (current) deliveryDrawer(q.deliveryAct);
+    }
   }
 
   /* ------------------------------------------------------------------- queue */
@@ -183,7 +308,8 @@
       kind === 'show' && { key: 'episode', label: 'Episode', width: '17%', m: 'sub', value: r => epText(r), sortValue: r => (r.episode ? r.episode.season * 1000 + r.episode.number : r.pack ? r.pack.season * 1000 : 0), render: epLine },
       kind === 'movie' && { key: 'edition', label: 'Edition', cls: 'hide-lg', value: r => r.edition || 'Theatrical', render: r => (r.edition && r.edition !== 'Theatrical' ? r.edition : html`<span class="faint">Theatrical</span>`) },
       { key: 'quality', label: 'Quality', value: r => `${r.resolution || ''} ${r.source || ''}`, sortValue: r => r.resolution || 0, render: r => MQ.quality(r) },
-      { key: 'stage', label: 'Status', value: r => MQ.state(stageOf(r)).label, render: r => MQ.stateDot(stageOf(r)) },
+      { key: 'stage', label: 'Status', value: r => removal(r)?.[0] || MQ.state(stageOf(r)).label,
+        render: r => { const status = removal(r); return status ? dot(status[0], status[1]) : MQ.stateDot(stageOf(r)); } },
       { key: 'progress', label: 'Progress', type: 'progress', live: true, width: '150px', value: r => r.progress, render: r => MQ.progress(r.progress, TONE[stageOf(r)]) },
       { key: 'size', label: 'Size', type: 'size' },
       { key: 'speed', label: 'Speed', align: 'end', live: true, cls: 'hide-lg', value: r => r.speed || 0, render: r => (r.speed ? fmt.speed(r.speed) : '') },
@@ -197,8 +323,34 @@
       { key: 'actions', label: '', sort: false, always: true, m: 'sub', td: 'c-actions', render: more },
     ].filter(Boolean);
   }
+  function showRecovery(host,item) {
+    for (const line of host.querySelectorAll('[data-recovery]')) {
+      const f = item?.files?.find(file => file.ordinal === Number(line.dataset.recovery));
+      const folder = f?.recoveryFolder;
+      if (!folder) { line.textContent = 'Recovery details unavailable. Check the placement worker.'; continue; }
+      line.innerHTML = String(html`${path('Recovery ID', folder.split('/').pop())}
+        ${f.receipt ? html`${path('Original kept at', folder + '/original')}${path('Receipt', f.receipt.sha256)}`
+          : html`${path('Recovery folder to check', folder)}<small>Placement unconfirmed. Check the previous path and this folder.</small>`}`);
+    }
+  }
+  function serviceStatus(q) {
+    const service = id => MQ.workspace?.integrations?.find(i => i.id === id);
+    const manager = service(q.managerId);
+    const client = service(q.clientId);
+    const target = [manager,client].find(i => i?.state === 'down') || manager || client;
+    const id = target?.id || q.managerId || q.clientId;
+    if (!id) return '';
+    const stamp = target?.lastCheck || q.reportedAt;
+    const offline = target?.state === 'down';
+    const step = offline ? 'Check the connection before retrying.' : q.stage === 'unassigned'
+      ? 'Check the client category and library mapping.' : q.attention ? 'Check the service and its path mapping.' : 'Follow progress here.';
+    return html`<section class="dl-summary"><header><strong>${MQ.delivery.service(id,target?.name)}${offline ? ' · Offline' : ''}</strong>
+      <small>${stamp ? fmt.datetime(stamp) : 'No report yet'}</small></header><p>${step}</p></section>`;
+  }
   function queueDrawer(q) {
+    if (!actionable(q)) return;
     const st = stageOf(q);
+    const status = removal(q);
     const kind = q.kind === 'show' ? 'show' : 'movie';
     const t = q.title;
     const imp = q.import;
@@ -208,10 +360,12 @@
       label: t.title,
       sub: MQ.join([q.kind === 'show' ? epText(q) : q.edition && q.edition !== 'Theatrical' ? q.edition : 'Movie', MQ.quality(q)], raw(' · ')),
       art: MQ.art(t.poster, 'w154', t.title),
-      head: html`<div class="mq-row" style="margin-top:6px">${MQ.badge(st)}${q.request ? html`<a class="mq-tag" href="${MQ.to('requests', null, { q: t.title })}">Requested</a>` : ''}<a class="mq-link" style="font-size:13px" href="${MQ.link(t.id)}">Open title</a></div>`,
+      head: html`<div class="mq-row" style="margin-top:6px">${MQ.badge(st)}${q.request || q.managerId ? html`<a class="mq-tag" href="${MQ.to('requests',null,{kind:q.kind,q:t.title})}">Requests for title</a>` : ''}<a class="mq-link" style="font-size:13px" href="${MQ.link(t.id)}">Open title</a></div>`,
       body: html`
+        ${status ? MQ.callout(status[0], status[2], status[1]) : ''}
         ${q.attention ? html`<div style="margin-top:14px">${MQ.callout(q.attention.reason, html`${q.attention.fix || ''} ${q.attention.since ? html`<span class="nowrap">Since ${fmt.rel(q.attention.since)}</span>` : ''}`, q.stage === 'unassigned' ? 'warn' : 'bad')}${q.attention.message ? html`<details class="mq-why"><summary>Details</summary><code>${q.attention.message}</code></details>` : ''}</div>` : ''}
         ${q.refusal ? refusalFacts(q.refusal) : ''}
+        ${MQ.delivery?.enabled() ? html`<div data-job>${q.deliveryAct ? 'Reading delivery…' : serviceStatus(q)}</div>` : ''}
         ${imp ? importSection(q, imp) : ''}
         <h4>Progress</h4>
         <div class="mq-stack">${raw(String(MQ.progress(q.progress, TONE[st])).replace('mq-progress"', 'mq-progress mq-progress--lg"'))}
@@ -226,7 +380,16 @@
         : html`${q.refusal ? '' : MQ.act(st === 'attention' ? 'Search again' : 'Pause', { icon: st === 'attention' ? 'refresh' : 'pause', primary: st === 'attention', needs: st === 'attention' ? 'manager' : 'downloads', kind })}${queueActs(q)}`,
       onClose: MQ.table.unmark,
     });
+    if (q.deliveryAct) MQ.delivery?.attach($('[data-job]', d.el), {act:q.deliveryAct});
+    if (imp && d.el.querySelector('[data-recovery]')) {
+      MQ.api(`/imports/${encodeURIComponent(imp.id)}`).then(item => {
+        if (!d.el.isConnected) return;
+        showRecovery(d.el,item);
+      });
+    }
     d.el.addEventListener('click', e => {
+      const upgrade = e.target.closest('[data-review-upgrade]');
+      if (upgrade) { reviewUpgrade(q, upgrade, d); return; }
       const ia = e.target.closest('[data-import-act]'); if (ia) { importAct(q, ia.dataset.importAct, d); return; }
       if (e.target.closest('[data-storage-size]')) { d.close(); return; }
       if (e.target.closest('[data-qimport]')) { importAnyway(q, d); return; }
@@ -234,6 +397,7 @@
     });
   }
   const rowMenu = (btn, q) => {
+    if (!actionable(q)) return;
     const kind = kindOf(q);
     const canImport = !!q.manager && MQ.mayAct('manager', kind, 'import');
     const canRemove = !!q.manager && MQ.mayAct('manager', kind, 'remove');
@@ -247,12 +411,83 @@
   };
 
   /* ----------------------------------------------------------------- history */
+  // History remains useful when the client has removed the job. Re-read the
+  // exact attempt and import before offering any existing recovery action.
+  async function deliveryDrawer(act) {
+    if (!MQ.delivery.enabled() || !Number.isSafeInteger(act) || act < 1) return;
+    const drawer = MQ.drawer({wide:true, title:'Delivery details', sub:'Download history',
+      body:html`<div data-attempt role="status">Reading delivery…</div>`,
+      foot:html`<span data-recovery-actions class="mq-row"></span><button class="mq-btn" type="button" data-refresh-delivery>Refresh status</button>
+        <span class="mq-spacer"></span><button class="mq-btn" type="button" data-close>Close</button>`,
+      onClose:() => { MQ.table.unmark(); if (MQ.hash.get('delivery') === String(act)) MQ.hash.set({delivery:null}); }});
+    drawer.el.dataset.attemptId = String(act);
+    const host = $('[data-attempt]', drawer.el);
+    const controls = $('[data-recovery-actions]', drawer.el);
+    let busy = false, current = null;
+    async function read() {
+      const {items} = await MQ.delivery.page({act});
+      const d = items[0];
+      if (!d) throw new Error();
+      const imp = d.importId ? await MQ.api('/imports/' + d.importId) : null;
+      const valid = imp && imp.id === d.importId && imp.client === d.client && imp.downloadId === d.downloadId
+        && imp.library?.id === d.libraryId && imp.release === d.release && imp.tmdbId === d.tmdbId
+        && imp.kind === d.kind && imp.season === d.season && JSON.stringify(imp.episodes) === JSON.stringify(d.episodes);
+      return {d, imp:valid ? imp : null};
+    }
+    async function refresh(message = '') {
+      if (busy) return;
+      busy = true;
+      controls.replaceChildren();
+      try {
+        current = await read();
+        if (!host.isConnected) return;
+        const {d,imp} = current;
+        const actions = !d.conflict && imp && imp.state === d.importState
+          ? ['retry','cancel'].filter(a => imp.actions.includes(a)) : [];
+        host.innerHTML = String(html`${message ? html`<p role="status" data-result>${message}</p>` : ''}
+          <h3>${d.title}</h3>${MQ.delivery.summary(d,true)}
+          ${d.importId && !imp ? html`<p>Couldn’t verify the current import. Refresh before taking action.</p>` : ''}
+          ${actions.length ? html`<p class="dl-recovery" id="recovery-hint">${actions.includes('retry') ? 'Retry checks this import again and may place missing files. ' : ''}${actions.includes('cancel') ? 'Cancel stops this import. ' : ''}The download and placed files stay in place.</p>` : ''}
+          ${imp ? html`<div class="dl-files">${importSection({profile:imp.profile}, imp, true)}</div>` : ''}`);
+        controls.innerHTML = String(MQ.join(actions.map(a => html`<button class="mq-btn${a === 'retry' ? ' mq-btn--primary' : ''}" type="button"
+          aria-describedby="recovery-hint" data-recover="${a}">${a === 'retry' ? 'Retry import' : IMPORT_ACT[a][0]}</button>`)));
+        if (imp) showRecovery(host,imp);
+      } catch { current = null; host.textContent = (message + ' Delivery details unavailable. Refresh to check the current state.').trim(); }
+      finally { busy = false; }
+    }
+    drawer.el.addEventListener('click', async e => {
+      if (busy) return;
+      if (e.target.closest('[data-refresh-delivery]')) { refresh(); return; }
+      const button = e.target.closest('[data-recover]');
+      if (!button || !current?.imp) return;
+      const action = button.dataset.recover;
+      if (!['retry','cancel'].includes(action) || !current.imp.actions.includes(action) || changingImports.has(current.imp.id)) return;
+      changingImports.add(current.imp.id);
+      busy = true;
+      controls.querySelectorAll('button').forEach(b => { b.disabled = true; });
+      let message = 'The import changed. Check its current status.';
+      try {
+        const {imp, d} = await read();
+        if (button.isConnected && MQ.delivery.enabled() && !d.conflict && imp && imp.id === current.imp.id
+            && imp.state === d.importState && imp.revision === current.imp.revision && imp.updatedAt === current.imp.updatedAt && imp.actions.includes(action)) {
+          const result = await MQ.send('POST', importUrl(imp,action));
+          message = result.ok ? IMPORT_ACT[action][2]
+            : result.data?.detail || 'No confirmation. Check status before trying again.';
+          reread();
+          refreshHistory();
+        }
+      } catch { message = 'No confirmation. Check status before trying again.'; }
+      finally { changingImports.delete(current.imp.id); busy = false; if (host.isConnected) refresh(message); }
+    });
+    await refresh();
+  }
+  let refreshHistory = () => {};
   function historyColumns(kind) {
     return [
       { key: 'at', label: 'Date', type: 'rel', always: true, width: '96px', cls: 'c-dim', m: 'sub' },
       { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, m: 'main', value: r => r.title.title, width: '26%', render: r => MQ.titleCell(r.title, r.group || '') },
       kind === 'show' && { key: 'episode', label: 'Episode', value: r => epText(r), render: epLine },
-      { key: 'event', label: 'Event', value: r => (EVENT[r.event] || [r.event])[0], render: r => { const e = EVENT[r.event] || [r.event, 'mute']; return html`<span class="mq-state" data-tone="${e[1]}"><span class="mq-dot"></span>${e[0]}</span>`; } },
+      { key: 'event', label: 'Event', value: r => r.label || (EVENT[r.event] || [r.event])[0], render: r => { const e = r.delivery ? [r.label,r.tone] : EVENT[r.event] || [r.event, 'mute']; return html`<span class="mq-state" data-tone="${e[1]}"><span class="mq-dot"></span>${e[0]}</span>`; } },
       { key: 'quality', label: 'Quality', value: r => fmt.quality(r.quality), render: r => (r.from ? html`<span class="mq-inline" style="gap:5px"><span class="muted">${fmt.quality(r.from)}</span>${icon('right', 'mq-icon--sm')}<b style="font-weight:550">${fmt.quality(r.quality)}</b></span>` : fmt.quality(r.quality)) },
       { key: 'source', label: 'Source', cls: 'hide-lg c-dim' },
       { key: 'detail', label: 'Detail', cls: 'hide-md c-dim', sort: false },
@@ -260,6 +495,7 @@
     ].filter(Boolean);
   }
   function historyDrawer(h) {
+    if (h.delivery) { MQ.hash.set({delivery:h.delivery.act}); return; }
     const e = EVENT[h.event] || [h.event, 'mute'];
     MQ.drawer({
       title: h.title.title, sub: MQ.join([h.kind === 'show' ? epText(h) : h.title.year, fmt.datetime(h.at)], raw(' · ')), art: MQ.art(h.title.poster, 'w154', h.title.title),
@@ -271,6 +507,209 @@
   }
 
   /* ------------------------------------------------------------------ wanted */
+  function movieBacklog(host) {
+    let generation = 0, timer = null;
+    const labels = { unmonitored: 'Monitoring off', missing: 'Missing', unreleased: 'Release pending',
+      inPlex: 'Check Plex files', upgrade: 'Below target', available: 'Available' };
+    function row(r, library) {
+      const title = r.name || 'TMDB ' + r.tmdb;
+      const href = MQ.to('title', { id: 'movie-' + r.tmdb, library }, { at: 'library' });
+      const search = r.lastSearch;
+      const action = search && (search.notSent || (search.queued ? 'Grab queued' : search.action === 'hold' ? 'Held' : 'Decision only'));
+      return html`<tr>
+        <td>${r.name ? html`<a class="mq-link" href="${href}">${title}</a>` : title}
+          <small>${[r.year, 'TMDB ' + r.tmdb].filter(Boolean).join(' · ')}</small></td>
+        <td><b>${labels[r.state] || 'Review'}</b><small>${r.reason || (r.monitored ? 'Monitored' : 'Kept in library')}</small>
+          <small>${[r.digital && 'Digital ' + r.digital, r.physical && 'Disc ' + r.physical,
+            !r.digital && !r.physical && r.theatrical && 'Theaters ' + r.theatrical].filter(Boolean).join(' · ')}</small></td>
+        <td>${r.files.map(f => html`<div>${f.edition} · ${f.quality || 'Quality unknown'}
+          <small>${f.score} points · Target ${r.cutoff} ${f.protections.length ? ' · Protected by ' + f.protections.join(', ') : ''}</small></div>`)}
+          ${r.files.length ? '' : r.state === 'missing' ? 'No file listed' : 'No verified file score'}</td>
+        <td>${search ? html`${action} · ${search.reason || 'Review the search'}
+          <small>${search.edition || 'Any cut'} · ${fmt.datetime(search.at)}</small>` : 'No decision recorded'}</td>
+      </tr>`;
+    }
+    async function load() {
+      const seq = ++generation;
+      const query = new URLSearchParams();
+      const text = MQ.hash.get('q', '');
+      if (text) query.set('q', text);
+      const lib = MQ.hash.get('backlogLibrary');
+      if (lib) query.set('library', lib);
+      const page = MQ.hash.get('backlogPage');
+      if (page) query.set('page', page);
+      host.setAttribute('aria-busy', 'true');
+      try {
+        const result = await MQ.fetchJson('/acquire/backlog?' + query, { tries: 1 });
+        if (seq !== generation || host.hidden) return;
+        const current = result.libraries.find(l => l.id === result.library);
+        host.innerHTML = String(html`<div class="mq-toolbar"><h2>Movies managed by Singularr</h2>
+          ${current ? html`<select class="mq-input" aria-label="Singularr movie library">${result.libraries.map(l =>
+            html`<option value="${l.id}">${l.name} · ${l.id}</option>`)}</select>
+            ${current.profile ? html`<a class="mq-link" href="${MQ.to('rules', null, { tab: 'profiles', profile: current.profile })}">${current.profile}</a>` : 'No profile'}` : ''}
+          <button type="button" class="mq-btn mq-btn--sm" data-repeat>Refresh</button></div>
+          ${current ? html`<p>Open a title to review monitoring or search for a cut. A saved choice tracks the movie. Feed collection alone does not search the backlog.</p>
+            <details><summary>Check a movie list</summary>
+              <p>Paste up to 100 TMDB movie IDs. Exclusions apply to this preview only. Nothing is added or saved.</p>
+              <form class="mq-toolbar" data-preview-list>
+                <label>Movie IDs <input class="mq-input" required name="proposed" maxlength="1500" placeholder="603, 604"></label>
+                <label>Exclude IDs <input class="mq-input" name="exclude" maxlength="1500"></label>
+                <button type="submit" class="mq-btn">Check list</button>
+                <output role="status"></output>
+              </form>
+            </details>
+            ${result.collectionGap ? html`<p role="status">Feed gap since ${fmt.datetime(result.collectionGap)}. Check indexer limits and use live search for missing titles.</p>` : ''}
+            ${result.rows.length ? html`<table><thead><tr><th>Movie</th><th>Library status</th><th>File scores</th><th>Last automatic search</th></tr></thead>
+              <tbody>${result.rows.map(r => row(r, current.id))}</tbody></table>` : html`<p>${text ? 'No matching choices.' : 'No saved monitoring choices. Open a movie to add it to this library.'}</p>`}
+            <div class="mq-toolbar">
+              ${result.page > 1 ? html`<button class="mq-btn mq-btn--sm" data-bpage="${result.page - 1}">Previous</button>` : ''}
+              <span>Page ${result.page}</span>
+              ${result.more ? html`<button class="mq-btn mq-btn--sm" data-bpage="${result.page + 1}">Next</button>` : ''}
+            </div>` : html`<p>Choose a movie library in <a class="mq-link" href="${MQ.to('settings', null, { tab: 'libraries' })}">Settings → Libraries</a> to start monitoring.</p>`}`);
+        if (current) {
+          const form = $('[data-preview-list]', host);
+          form.onsubmit = async event => {
+            event.preventDefault();
+            const output = $('output', form);
+            const clean = field => form.elements.namedItem(field).value.trim().split(/[,\s]+/).filter(Boolean).join(',');
+            const list = clean('proposed');
+            const exclude = clean('exclude');
+            const valid = ids => ids.split(',').length <= 100 && ids.split(',').every(id =>
+              /^[1-9][0-9]{0,9}$/.test(id) && Number(id) <= 2147483647);
+            if (!valid(list) || (exclude && !valid(exclude))) {
+              output.textContent = 'Enter up to 100 numeric TMDB IDs in each field.';
+              return;
+            }
+            const submit = $('button', form);
+            submit.disabled = true;
+            output.textContent = 'Checking list…';
+            try {
+              const params = new URLSearchParams({ library: current.id, list });
+              if (exclude) params.set('exclude', exclude);
+              const check = await MQ.fetchJson('/acquire/backlog?' + params, { tries: 1 });
+              if (check.library !== current.id) throw Error();
+              output.innerHTML = String(html`<ul>${check.list.map(t => html`<li>${t.title || 'TMDB'} · ${t.tmdb} · ${t.outcome}</li>`)}</ul>`);
+            } catch {
+              output.textContent = 'Cannot check this list. Check the library and enter up to 100 numeric IDs.';
+            } finally { submit.disabled = false; }
+          };
+          const picker = $('select', host);
+          picker.value = current.id;
+          picker.onchange = () => MQ.hash.set({ backlogLibrary: picker.value, backlogPage: null });
+        }
+      } catch {
+        if (seq === generation) host.innerHTML = String(html`<p>Movie backlog unavailable. Check the library and retry.</p><button type="button" class="mq-btn" data-repeat>Retry</button>`);
+      } finally {
+        if (seq === generation) host.removeAttribute('aria-busy');
+      }
+    }
+    host.onclick = event => {
+      const btn = event.target.closest('button');
+      if (!btn) return;
+      if (btn.dataset.bpage) MQ.hash.set({ backlogPage: btn.dataset.bpage });
+      if ('repeat' in btn.dataset) {
+        if (!$('select', host) && MQ.hash.get('backlogLibrary')) MQ.hash.set({ backlogPage: null, backlogLibrary: null });
+        else load();
+      }
+    };
+    let key;
+    return visible => {
+      host.hidden = !visible;
+      const next = visible && JSON.stringify(['q', 'backlogLibrary', 'backlogPage'].map(k => MQ.hash.get(k)));
+      if (key === next) return;
+      key = next;
+      clearTimeout(timer);
+      generation++;
+      if (!visible) return;
+      host.textContent = 'Reading movies managed by Singularr…';
+      timer = setTimeout(load, 160);
+    };
+  }
+
+  function seriesBacklog(host) {
+    const keys = { q: 'q', library: 'seriesLibrary', page: 'seriesPage', show: 'seriesChoice', season: 'seriesSeason' };
+    const states = { unmonitored: 'Monitoring off', missing: 'Missing', unaired: 'Upcoming',
+      unverified: 'Check Plex files', available: 'Available', upgrade: 'Below target' };
+    const seasonLabel = n => n === 0 ? 'Specials' : 'Season ' + n;
+    let timer, generation = 0, current;
+    const reset = { seriesPage: null, seriesChoice: null, seriesSeason: null };
+    async function load(params, seq) {
+      try {
+        const r = await MQ.fetchJson('/acquire/series-backlog?' + params, { tries: 1 });
+        if (seq !== generation || host.hidden) return;
+        const lib = r.libraries.find(l => l.id === r.library);
+        const active = r.shows.find(t => t.tmdb === r.show);
+        const chosen = r.seasons.find(s => s.number === r.season);
+        const title = active && MQ.to('title', { id: 'show-' + active.tmdb, library: r.library }, { at: 'library', season: r.season == null ? null : String(r.season) });
+        host.innerHTML = String(html`<div class="mq-toolbar"><h2>Series managed by Singularr</h2>
+          ${lib ? html`<select class="mq-input" aria-label="Singularr series library" data-s-library>${r.libraries.map(l =>
+            html`<option value="${l.id}">${l.name} · ${l.id}</option>`)}</select>
+            ${lib.profile ? html`<a class="mq-link" href="${MQ.to('rules',null,{tab:'profiles',profile:lib.profile})}">${lib.profile}</a>` : 'No profile'}` : ''}
+          <button class="mq-btn mq-btn--sm" data-s-refresh>Refresh</button></div>
+          ${!lib ? html`<p>Choose a series library in <a class="mq-link" href="${MQ.to('settings', null, { tab: 'libraries' })}">Settings → Libraries</a> to start monitoring.</p>` : html`
+          <div class="mq-toolbar">
+            ${active ? html`<select class="mq-input" aria-label="Series" data-s-show>${r.shows.map(t =>
+              html`<option value="${t.tmdb}">${t.name || 'Unknown series'} · TMDB ${t.tmdb}</option>`)}</select>
+              ${chosen ? html`<select class="mq-input" aria-label="Season" data-s-season>${r.seasons.map(s =>
+                html`<option value="${s.number}">${seasonLabel(s.number)} · ${s.monitored ? 'Monitored' : 'Off'}${s.airDate ? ' · ' + s.airDate : ''}</option>`)}</select>` : ''}
+              ${active.name ? html`<a class="mq-link" href="${title}">Open series</a>` : ''}` : 'No series with saved choices on this page.'}
+            ${r.page > 1 ? html`<button class="mq-btn mq-btn--sm" data-s-page="${r.page - 1}">Previous series</button>` : ''}
+            ${r.more ? html`<button class="mq-btn mq-btn--sm" data-s-page="${r.page + 1}">Next series</button>` : ''}
+          </div>
+          ${active ? html`<p>${r.status || 'Schedule unknown'}${r.recordedAt ? ' · Season checked ' + fmt.datetime(r.recordedAt) : ''}
+            ${r.reason ? '' : html` · <b>${r.verified} of ${r.episodes.length} episodes with verified files</b>`}</p>
+            ${r.reason ? html`<p role="status">${r.reason} Review the calendar before searching. Saved overrides stay on their original slots.</p>`
+              : html`<p>Open the series to adjust monitoring or search for missed episodes. Specials need their own choice.</p>`}
+            ${r.episodes.length ? html`<details${MQ.raw(MQ.hash.get('kind') === 'show' ? ' open' : '')}>
+              <summary>${seasonLabel(r.season)} · ${r.episodes.length} episodes</summary>
+              <table aria-label="Season coverage"><thead><tr><th>Episode</th><th>Air date</th><th>Monitoring</th><th>Coverage</th></tr></thead>
+              <tbody>${r.episodes.map(e => html`<tr><td><b>E${e.number}</b> ${e.title || 'Title unknown'}
+                  ${e.savedId && e.savedId !== e.currentId ? html`<small>Saved TMDB ${e.savedId} · Current ${e.currentId || 'unknown'}</small>` : ''}</td>
+                <td>${e.airDate || 'Unscheduled'}</td><td>${e.monitored ? 'On' : 'Off'}<small>${e.source}</small></td>
+                <td>${states[e.state] || 'Review order'}<small>${e.copies ? e.copies + (e.copies === 1 ? ' file' : ' files') : e.reason || ''}</small></td></tr>`)}</tbody></table></details>` : ''}` : ''}`}`);
+        for (const [key, value, change] of [
+          ['library', r.library, id => ({ ...reset, seriesLibrary: id })],
+          ['show', r.show, id => ({ seriesChoice: id, seriesSeason: null })],
+          ['season', r.season, id => ({ seriesChoice: String(r.show), seriesSeason: id })],
+        ]) {
+          const select = $('[data-s-' + key + ']', host);
+          if (!select) continue;
+          select.value = String(value);
+          select.onchange = () => MQ.hash.set(change(select.value));
+        }
+      } catch {
+        if (seq === generation) host.innerHTML = String(html`<p>Series calendar unavailable. Check the library and try again.</p><button class="mq-btn" data-s-reset>Reset series view</button>`);
+      } finally {
+        if (seq === generation) host.removeAttribute('aria-busy');
+      }
+    }
+    host.onclick = event => {
+      const btn = event.target.closest('button');
+      if (!btn) return;
+      if (btn.dataset.sPage) MQ.hash.set({ ...reset, seriesPage: btn.dataset.sPage });
+      else if ('sReset' in btn.dataset) { MQ.hash.set({ ...reset, seriesLibrary: null }); draw(true, true); }
+      else if ('sRefresh' in btn.dataset) draw(true, true);
+    };
+    function draw(visible, force = false) {
+      host.hidden = !visible;
+      const params = new URLSearchParams();
+      for (const [name, key] of Object.entries(keys)) {
+        const value = MQ.hash.get(key);
+        if (value) params.set(name, value);
+      }
+      const key = visible && params.toString() + ':' + MQ.hash.get('kind', 'all');
+      if (key === current && !force) return;
+      current = key;
+      clearTimeout(timer);
+      const seq = ++generation;
+      if (!visible) return;
+      host.textContent = 'Reading series managed by Singularr…';
+      host.setAttribute('aria-busy', 'true');
+      timer = setTimeout(() => load(params, seq), 160);
+    }
+    return draw;
+  }
+
   function wantedColumns(kind) {
     return [
       { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, value: r => r.title.title, width: '30%', render: r => MQ.titleCell(r.title, r.monitored === false ? 'Unmonitored' : '') },
@@ -302,7 +741,7 @@
   const SHARED_ROWS = 10;
 
   MQ.page({
-    id: 'activity', title: 'Activity',
+    id: 'activity', title: MQ.downloadsLabel(),
     async render(root) {
       /* The page does not wait for its records. Live, each tab reads its own part of the activity record (queue,
          history, wanted): the shown tab's first, the others after it, so a slow or failed part stays inside its tab
@@ -321,12 +760,112 @@
         return MQ.join([queueRead ? `${moving} active` : '', queueRead && attention ? `${attention} need attention` : '', queueRead && speed ? fmt.speed(speed) : '', proc?.counts?.open ? `${proc.counts.open} processing` : ''], ', ');
       };
       root.innerHTML = String(html`<div class="mq-wrap">
-        <header class="mq-head"><h1>Activity<span class="mq-head-meta">${headMeta()}</span></h1>
-          <div class="mq-head-actions">${MQ.act('Search missing', { icon: 'search', needs: 'manager' })}${MQ.act('Pause all', { icon: 'pause', ghost: true, needs: 'downloads' })}</div></header>
+        <header class="mq-head"><h1>${MQ.downloadsLabel()}<span class="mq-head-meta">${headMeta()}</span></h1>
+          <div class="mq-head-actions"><button class="mq-btn mq-btn--ghost" data-jump-requests hidden>Viewer requests</button>${MQ.act('Search missing', { icon: 'search', needs: 'manager' })}${MQ.act('Pause all', { icon: 'pause', ghost: true, needs: 'downloads' })}</div></header>
         <div class="mq-kindbar" id="kind"></div>
         <div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title, release, indexer" aria-label="Filter"></div></div>
-        <div id="view"></div><section class="ep-activity" data-episode-activity hidden></section></div>`);
+        <section data-series-backlog aria-label="Singularr series backlog" hidden></section>
+        <section data-movie-backlog aria-label="Singularr movie backlog" hidden></section>
+        <div id="view"></div>
+        <section class="ep-activity" data-viewer-requests aria-label="Viewer requests" hidden></section>
+        <section class="ep-activity" data-episode-activity hidden></section></div>`);
       const view = $('#view', root);
+      const nativeDesktop = live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches;
+      const hasManagers = MQ.workspace?.integrations?.some(i => ['radarr','sonarr'].includes(i.type) && i.configured !== false);
+      const showSeries = seriesBacklog($('[data-series-backlog]', root));
+      const showMovies = movieBacklog($('[data-movie-backlog]', root));
+      const receipts = $('[data-viewer-requests]', root);
+      const jump = $('[data-jump-requests]', root);
+      jump.onclick = () => {
+        const first = $('a,button', receipts);
+        first?.focus({preventScroll:true});
+        first?.scrollIntoView({block:'center'});
+      };
+      const size = 5;
+      let selection = '', version = 0, timer, reading = false, refreshed = 0;
+      let pages = { movie: 1, show: 1 };
+
+      function receiptList(kind, result) {
+        const count = result.window.counts.filter(c => c.kind === kind).reduce((n, c) => n + c.matched, 0);
+        if (!count) return '';
+        const label = kind === 'movie' ? 'Movie requests' : 'Show requests';
+        const last = Math.ceil(count / size);
+        const page = pages[kind] = Math.min(pages[kind], last);
+        const items = new Map(result.requests.filter(r => /^connected-[1-9]\d*$/.test(r.id) && r.title?.kind === kind).map(r => [r.id, r]));
+        const rows = result.window.order.map(id => items.get(id)).filter(Boolean);
+        if (!rows.length) return '';
+        return html`<section class="ep-activity" data-request-kind="${kind}">
+          <div class="mq-panel">
+          <div class="mq-panel-head"><span class="mq-kind-icon">${icon(kind)}</span><h3>${label}</h3><span class="mq-count">${fmt.num(count)}</span></div>
+          <div class="mq-list">${rows.map(r => {
+            const seasons = r.what?.seasons || [];
+            const scope = seasons.length ? (seasons.length === 1 ? 'Season ' : 'Seasons ') + seasons.join(', ') : '';
+            const title = MQ.join([r.title.title, scope], ' · ');
+            const note = MQ.join([r.by.name, fmt.rel(r.at), r.rules?.[0]?.detail], ' · ');
+            return html`<a class="mq-list-row" href="${MQ.to('requests', null, {kind, id:r.id})}">
+              ${icon(kind)}<div><b title="${title}">${title}</b><small title="${note}">${note}</small></div>
+              ${MQ.stateDot(r.status, r.note || 'Awaiting an update')}</a>`;
+          })}</div></div>
+          ${last > 1 ? html`<div class="ep-pages">
+            <span role="status">Page ${page} of ${last}</span>
+            ${page > 1 ? html`<button class="mq-btn mq-btn--sm" data-request-page="${page-1}" aria-label="Previous ${kind} requests">Previous</button>` : ''}
+            ${page < last ? html`<button class="mq-btn mq-btn--sm" data-request-page="${page+1}" aria-label="Next ${kind} requests">Next</button>` : ''}
+          </div>` : ''}
+        </section>`;
+      }
+
+      function showReceipts(force = false, button = null) {
+        if (!live || MQ.caller?.kind !== 'owner') return;
+        const kind = MQ.hash.get('kind', 'all'), q = MQ.hash.get('q', '').trim();
+        const next = draw.tab === 'queue' ? JSON.stringify([kind, q]) : '';
+        if (!force && next === selection) return;
+        if (next !== selection) {
+          pages = { movie: 1, show: 1 };
+          jump.hidden = receipts.hidden = true;
+          selection = next;
+        }
+        const token = ++version;
+        clearTimeout(timer);
+        reading = false;
+        if (!next) return;
+        reading = true;
+        const params = new URLSearchParams({view:'window', connected:true, q,
+          movie_size:kind === 'show' ? 0 : size, show_size:kind === 'movie' ? 0 : size,
+          movie_page:pages.movie, show_page:pages.show});
+        timer = setTimeout(async () => {
+          try {
+            const result = await MQ.api('/requests?' + params);
+            if (token !== version || !receipts.isConnected) return;
+            if (force && !button && receipts.contains(document.activeElement)) return;
+            const restore = button && document.activeElement === button;
+            const section = button?.closest('[data-request-kind]')?.dataset.requestKind;
+            if (!result?.window) throw new Error();
+            const blocks = ['movie', 'show'].filter(k => kind === 'all' || k === kind).map(k => receiptList(k, result)).filter(Boolean);
+            receipts.innerHTML = String(html`${blocks}`);
+            jump.hidden = receipts.hidden = !blocks.length;
+            const total = result.window.counts.filter(c => kind === 'all' || c.kind === kind).reduce((n, c) => n + c.matched, 0);
+            jump.textContent = 'Viewer requests (' + fmt.num(total) + ')';
+            if (restore) {
+              const host = section && $('[data-request-kind="' + section + '"]', receipts);
+              ($('a', host || receipts) || jump).focus();
+            }
+          } catch {
+            if (token !== version) return;
+            jump.hidden = receipts.hidden = false;
+            jump.textContent = 'Viewer requests';
+            receipts.innerHTML = String(html`<p role="status">Could not load viewer requests. <button class="mq-link" data-request-retry>Retry</button></p>`);
+          } finally {
+            if (token === version) { reading = false; refreshed = Date.now(); }
+          }
+        }, force ? 0 : 160);
+      }
+      receipts.onclick = e => {
+        const button = e.target.closest('[data-request-page],[data-request-retry]');
+        if (!button) return;
+        if (button.dataset.requestPage) pages[button.closest('[data-request-kind]').dataset.requestKind] = Number(button.dataset.requestPage);
+        showReceipts(true, button);
+      };
+
       const episodePanel = $('[data-episode-activity]', root);
       let episodeTable = null, episodeInbox = null;
       if (MQ.episodes.enabled()) episodeInbox = MQ.episodes.list(updateEpisodes);
@@ -369,8 +908,8 @@
         },
         history: {
           part: 'history', rows: data.history, dflt: 'all', api: 'GET /api/v1/activity/history',
-          chips: [['all', 'All', () => true], ...Object.entries(EVENT).map(([k, v]) => [k, v[0], h => h.event === k, k === 'failed' ? 'bad' : ''])],
-          columns: historyColumns, sort: { key: 'at', dir: 'desc' }, onRow: historyDrawer, search: h => `${h.title.title} ${epText(h)} ${h.detail} ${h.source} ${h.quality}`, pageSize: 50,
+          chips: [['all', 'All', () => true], ...(MQ.delivery?.enabled() ? [['native','Singularr',h => !!h.delivery]] : []), ...Object.entries(EVENT).map(([k, v]) => [k, v[0], h => h.event === k, k === 'failed' ? 'bad' : ''])],
+          columns: historyColumns, sort: { key: 'at', dir: 'desc' }, onRow: historyDrawer, search: h => `${h.title.title} ${epText(h)} ${h.detail} ${h.source} ${h.quality} ${h.delivery?.downloadId || ''} ${h.label || ''}`, pageSize: 50,
           summary: rows => { const last = rows.reduce((m, h) => (h.at > m ? h.at : m), ''); return [last ? `last event ${fmt.rel(last)}` : '', count(rows.filter(h => h.event === 'failed').length, 'failed', 'failed')]; },
           empty: { title: 'No history' },
         },
@@ -450,42 +989,143 @@
       /* A part of the record: read when its tab is shown or after the shown tab's part, and again on Retry. */
       const WHAT = { queue: 'the queue', history: 'history', wanted: 'the wanted list' };
       /* After an act on a download, the queue is read again. */
+      if (MQ.delivery?.enabled()) {
+        const set = SETS.history;
+        let epoch = 0;
+        const further = async () => {
+          if (set.loadingMore === epoch) return;
+          const started = epoch;
+          set.loadingMore = started;
+          try {
+            const {items,total} = await MQ.delivery.page({}, set.next);
+            if (started !== epoch) return;
+            const ids = new Set(set.rows.map(r => r.id));
+            set.rows.push(...items.map(MQ.delivery.row).filter(r => !ids.has(r.id)));
+            set.remaining = items.length ? Math.max(0,total - set.next * 50) : 0;
+            set.next++;
+            set.failed = false;
+          } catch { if (started === epoch) set.failed = true; }
+          finally { if (started === epoch) set.loadingMore = null; }
+        };
+        set.load = async () => { await further(); if (draw.tab === 'history') draw('history'); };
+        set.more = () => set.failed ? {text:'Singularr delivery history unavailable', button:'Try again'}
+          : set.remaining ? {text:set.remaining + ' older Singularr deliveries',button:'Load older'} : null;
+        set.start = async rows => {
+          ++epoch;
+          set.rows = rows;
+          set.next = 1;
+          await further();
+        };
+        refreshHistory = () => {
+          ++epoch;
+          if (set.pending) set.reload = true;
+          else loadPart(set);
+        };
+      }
       reread = () => { if (live && !SETS.queue.pending) loadPart(SETS.queue); };
       for (const set of Object.values(SETS)) if (set.part) set.state = live ? 'idle' : 'ready';
       let tabsCtl = null;
       const countTabs = () => {
         if (!tabsCtl) return;
         if (SETS.queue.state === 'ready') tabsCtl.setCount('queue', data.queue.filter(q => !done(q)).length, data.queue.some(q => q.attention) ? 'bad' : '');
-        if (SETS.wanted.state === 'ready') tabsCtl.setCount('wanted', data.wanted.filter(w => !notOut(w)).length);
+        if (SETS.wanted.state === 'ready' && !nativeDesktop) tabsCtl.setCount('wanted', data.wanted.filter(w => !notOut(w)).length);
+      };
+      currentDownload = q => data.queue.find(row => row.id === q.id && downloadKey(row) === downloadKey(q));
+      function repaintQueue() {
+        const m = $('.mq-head-meta', root);
+        if (m) m.innerHTML = String(headMeta());
+        countTabs();
+        if (draw.tables) draw.pick?.();
+      }
+      updateRemoval = (q, state) => {
+        queueVersion += 1;
+        const row = currentDownload(q);
+        if (!row) return;
+        if (state === 'confirmed') data.queue.splice(data.queue.indexOf(row), 1);
+        else if (state) row.removal = state;
+        repaintQueue();
       };
       function loadPart(set) {
         if (set.pending) return set.pending;
+        const version = set.part === 'queue' ? ++queueVersion : null;
         set.state = 'loading'; set.error = null;
         if (SETS[draw.tab] === set) draw(draw.tab);
         set.pending = (async () => {
           try {
-            const rows = (await MQ.fetchJson(`/activity/${set.part}`))?.[set.part];
-            if (!Array.isArray(rows)) throw Object.assign(new Error('Incomplete answer'), { kind: 'parse', url: `/api/v1/activity/${set.part}` });
-            data[set.part] = rows; set.rows = rows; set.state = 'ready';
+            let rows;
+            try {
+              rows = (await MQ.fetchJson(`/activity/${set.part}`))?.[set.part];
+              if (!Array.isArray(rows)) throw Object.assign(new Error('Incomplete answer'), { kind: 'parse', url: `/api/v1/activity/${set.part}` });
+              if (set.start) set.head = '';
+            } catch (error) {
+              if (!set.start) throw error;
+              rows = [];
+              set.head = html`<p role="status">Manager history unavailable. <button class="mq-btn mq-btn--sm" data-reload-history>Try again</button></p>`;
+            }
+            if (set.start && !set.reload) await set.start(rows);
+            // An import can start a reread before a simultaneous removal finishes.
+            // Its older answer cannot restore a confirmed row or clear a pending one.
+            if (version == null || version === queueVersion) {
+              data[set.part] = rows;
+              set.rows = rows;
+            }
+            set.state = 'ready';
             if (set.part === 'queue') { queueRead = true; const m = $('.mq-head-meta', root); if (m) m.innerHTML = String(headMeta()); }
           } catch (e) {
             console.error(e);
             set.state = 'error'; set.error = e;
           }
           set.pending = null;
+          if (set.reload) {
+            set.reload = false;
+            return loadPart(set);
+          }
           countTabs();
           if (SETS[draw.tab] === set) draw(draw.tab);
         })();
         return set.pending;
       }
 
+      const q = $('#q', root);
+      q.oninput = () => MQ.hash.set({ q: q.value.trim() || null, backlogPage: null, seriesPage: null, seriesChoice: null, seriesSeason: null });
+      function syncSearch() {
+        const words = MQ.hash.get('q', '');
+        if (words !== q.value.trim()) q.value = words;
+      }
+      function kinds(kind, count = () => null) {
+        $('#kind', root).replaceChildren(MQ.seg([
+          { id: 'all', label: 'All', count: count('all') },
+          ...KINDS.map(([id, label]) => ({id, label, icon:id, count:count(id)})),
+        ], kind, v => MQ.hash.set({ kind: v === 'all' ? null : v }), 'Type'));
+      }
+      function pickRequests() {
+        syncSearch();
+        if (!episodePanel.hidden) updateEpisodes();
+        showReceipts();
+      }
+
       function draw(tab) {
         const set = SETS[tab];
         const kind = MQ.hash.get('kind', 'all');
+        syncSearch();
         showEpisodes(tab, kind);
+        showReceipts();
+        const backlog = nativeDesktop && tab === 'wanted';
+        const showBacklogs = () => {
+          showMovies(backlog && kind !== 'show');
+          showSeries(backlog && kind !== 'movie');
+        };
+        showBacklogs();
+        view.hidden = backlog && !hasManagers;
+        q.parentElement.hidden = tab === 'storage';
+        $('#kind', root).hidden = tab === 'storage';
+        if (view.hidden) {
+          draw.tables = null; draw.kind = kind;
+          draw.pick = () => { syncSearch(); showBacklogs(); };
+          kinds(kind);
+          return;
+        }
         const storage = tab === 'storage';
-        $('#q', root).parentElement.hidden = storage;
-        $('#kind', root).hidden = storage;
         if (storage) {
           draw.tables = null; draw.pick = null; draw.kind = kind;
           view.onclick = null;
@@ -495,16 +1135,21 @@
         /* A part not read yet is asked for now; while it is on its way, or when it failed, the tab says so. */
         if (set.part && set.state !== 'ready') {
           draw.tables = null; draw.pick = null; draw.kind = kind;
+          if (nativeDesktop && tab === 'wanted') {
+            kinds(kind);
+            draw.pick = () => { syncSearch(); showBacklogs(); };
+          }
           if (set.state === 'idle') { loadPart(set); return; }
-          $('#kind', root).replaceChildren();
+          if (tab === 'queue' && live && MQ.caller?.kind === 'owner') {
+            kinds(kind);
+            draw.pick = pickRequests;
+          } else if (!draw.pick) $('#kind', root).replaceChildren();
           view.innerHTML = String(set.state === 'error' ? MQ.failed(set.error, WHAT[set.part]) : html`<div class="mq-loading" role="status">Loading</div>`);
           view.onclick = e => { if (e.target.closest('[data-retry]:not([data-signin])')) loadPart(set); };
           return;
         }
         view.innerHTML = String(html`${set.head || ''}<div class="mq-toolbar"><span id="chips" class="mq-row" style="gap:6px"></span><button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" id="clear" hidden>${icon('x', 'mq-icon--sm')}Clear filters</button></div><div id="tables"></div><div class="mq-more" id="more" hidden></div>`);
         if (set.open && !set.opened) { set.opened = true; set.open().then(() => draw.pick?.()); }
-        const q = $('#q', root);
-        q.value = MQ.hash.get('q', '');
         const tables = {};
         for (const [k, label] of KINDS) {
           if (kind !== 'all' && kind !== k) continue;
@@ -512,6 +1157,7 @@
              so "Select all on this page" picks a page, as many as Search takes at a time. */
           tables[k] = MQ.table($('#tables', view), {
             id: `${tab}-${k}`, toolbar: 'mini', rows: [], columns: set.columns(k), sort: set.sort,
+            transitionId: tab === 'queue' ? downloadKey : undefined,
             title: html`<span class="mq-kind-icon">${icon(k)}</span>${label}`,
             extra: html`<span class="mq-kind-meta" data-meta></span>${kind === 'all' ? html`<a class="mq-link mq-kind-only" href="#kind=${k}" data-only="${k}">View all</a>` : ''}`,
             pageSize: kind === 'all' ? SHARED_ROWS : set.pageSize ?? 0, virtual: kind !== 'all' && !set.selectable,
@@ -521,17 +1167,13 @@
           tables[k].el.dataset.kind = k;
         }
         const pick = () => {
-          if (!episodePanel.hidden) updateEpisodes();
+          pickRequests();
           const chip = set.chips.find(c => c[0] === MQ.hash.get('state')) || set.chips.find(c => c[0] === set.dflt);
           const words = q.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
           const base = set.rows.filter(r => !words.length || words.every(w => set.search(r).toLowerCase().includes(w)));
           const by = k => base.filter(r => r.kind === k);
           /* The kind switch and the chips, with counts for the current search. */
-          $('#kind', root).replaceChildren(MQ.seg([
-            { id: 'all', label: 'All', count: base.filter(chip[2]).length },
-            { id: 'movie', label: 'Movies', icon: 'movie', count: by('movie').filter(chip[2]).length },
-            { id: 'show', label: 'Shows', icon: 'show', count: by('show').filter(chip[2]).length },
-          ], kind, v => MQ.hash.set({ kind: v === 'all' ? null : v }), 'Type'));
+          kinds(kind, nativeDesktop && tab === 'wanted' ? undefined : k => (k === 'all' ? base : by(k)).filter(chip[2]).length);
           const inKind = kind === 'all' ? base : by(kind);
           /* A set that knows the server's totals shows them, as long as nothing narrows the view to what is loaded. */
           const whole = set.counts && !words.length && kind === 'all';
@@ -549,16 +1191,16 @@
           if (note) { more.dataset.view = chip[0]; more.dataset.words = words.join(' '); more.innerHTML = String(html`<span>${note.text}</span>${note.button ? html`<button class="mq-btn mq-btn--sm" data-load>${note.button}</button>` : ''}`); }
         };
         view.onclick = e => {
+          if (e.target.closest('[data-reload-history]')) { refreshHistory(); return; }
           const c = e.target.closest('[data-chip]'); if (c) { MQ.hash.set({ state: c.dataset.chip === set.dflt ? null : c.dataset.chip }); return; }
-          if (e.target.closest('#clear')) { q.value = ''; MQ.hash.set({ q: null, state: null, kind: null }); return; }
+          if (e.target.closest('#clear')) { q.value = ''; MQ.hash.set({ q: null, state: null, kind: null, seriesPage: null, seriesChoice: null, seriesSeason: null, backlogPage: null }); return; }
           const only = e.target.closest('[data-only]'); if (only) { e.preventDefault(); MQ.hash.set({ kind: only.dataset.only }); scrollTo({ top: 0 }); return; }
           const wk = e.target.closest('[data-worker]'); if (wk && proc) { const sv = (proc.services || []).find(x => x.id === wk.dataset.worker); if (sv) MQ.proc.workerDrawer(sv); return; }
           const load = e.target.closest('[data-load]'); if (load && set.load) { const m = load.closest('#more'); set.load(m.dataset.view, m.dataset.words); return; }
           const ws = e.target.closest('[data-wsearch]'); if (ws) { const w = data.wanted.find(x => x.id === ws.dataset.wsearch); if (w) searchWanted([w]); return; }
           const m = e.target.closest('[data-queue-actions]'); if (m) { const tr = m.closest('tr'); const k = m.closest('[data-table]').dataset.kind; rowMenu(m, tables[k].visible()[tr.dataset.i]); }
         };
-        q.oninput = () => MQ.hash.set({ q: q.value.trim() || null });
-        draw.pick = pick;
+        draw.pick = () => { showBacklogs(); pick(); };
         draw.kind = kind;
         draw.tables = tab === 'queue' ? tables : null;
         pick();
@@ -572,17 +1214,22 @@
       if (MQ.live) {
         /* One reading at a time, only while the queue is on screen and the page is visible. The pace follows the
            link: the next reading waits four times as long as the last one took, between 10 and 60 seconds. */
+        if (MQ.caller?.kind === 'owner') {
+          setInterval(() => {
+            if (draw.tab === 'queue' && !document.hidden && !reading && Date.now() - refreshed >= 30000 &&
+                !receipts.contains(document.activeElement)) showReceipts(true);
+          }, 15000);
+        }
         let pace = 10000;
         const tick = async () => {
           if (draw.tables && !document.hidden && SETS.queue.state === 'ready') {
             const t0 = performance.now();
+            const version = queueVersion;
             const fresh = await MQ.api('/activity/queue');
             pace = Math.min(60000, Math.max(10000, (performance.now() - t0) * 4));
-            if (Array.isArray(fresh?.queue)) {
+            if (version === queueVersion && Array.isArray(fresh?.queue)) {
               data.queue.splice(0, data.queue.length, ...fresh.queue);
-              const m = $('.mq-head-meta', root); if (m) m.innerHTML = String(headMeta());
-              countTabs();
-              draw.pick?.();
+              repaintQueue();
             }
           }
           setTimeout(tick, pace);
@@ -604,11 +1251,23 @@
       const wsc = MQ.workspace?.counts || {};
       tabsCtl = MQ.tabs.mount($('#tabs', root), [
         { id: 'queue', label: 'Queue', count: live ? wsc.queue ?? null : data.queue.filter(q => !done(q)).length, tone: (live ? wsc.attention : data.queue.some(q => q.attention)) ? 'bad' : '' },
-        { id: 'history', label: 'History' },
+        { id: 'history', label: matchMedia('(min-width: 901px)').matches ? 'Download history' : 'History' },
         { id: 'wanted', label: 'Wanted', count: live ? null : data.wanted.filter(w => !notOut(w)).length },
         MQ.storageCheck.available() && { id: 'storage', label: 'Storage' },
         proc && { id: 'processing', label: 'Processing', count: proc.counts?.open || 0, tone: proc.counts?.stuck ? 'warn' : '' },
       ].filter(Boolean), tab => { if (draw.tab) MQ.hash.set({ state: null }); draw.tab = tab; draw(tab); });
+      // A link from a queue drawer changes only the hash on the live page.
+      function followDelivery() {
+        const wanted = MQ.hash.get('delivery');
+        const drawer = MQ.drawer.current;
+        if (MQ.hash.get('tab') !== 'history' || !/^[1-9]\d*$/.test(wanted) || !MQ.delivery?.enabled()) {
+          if (drawer?.el.dataset.attemptId) drawer.close();
+          return;
+        }
+        if (drawer?.el.dataset.attemptId !== wanted) deliveryDrawer(Number(wanted));
+      }
+      addEventListener('mq:hash', followDelivery);
+      followDelivery();
       /* After the shown tab's part, the others are read in turn: a later tab then opens at once, and Wanted shows its count. */
       if (live) {
         (async () => {

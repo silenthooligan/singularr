@@ -22,8 +22,15 @@ singularr-sdk = { workspace = true, features = ["testkit"] }
 # jobs, ffmpeg runs, the settings mechanism, the access book, the integrations' rows and the
 # metrics' names. `core`, `settings` and `engines` re-export its modules.
 singularr-platform = { workspace = true, optional = true }
+singularr-connector-downloads = { workspace = true, optional = true }
+singularr-connector-managers = { workspace = true, optional = true }
+singularr-connector-metadata = { workspace = true, optional = true }
+singularr-connector-notifications = { workspace = true, optional = true, features = ["openapi"] }
+singularr-connector-processing = { workspace = true, optional = true }
 singularr-connector-znab = { workspace = true, optional = true }
 singularr-connector-prowlarr = { workspace = true, optional = true }
+singularr-connector-requests = { workspace = true, optional = true }
+singularr-connector-servers = { workspace = true, optional = true }
 singularr-connector-tautulli = { workspace = true, optional = true }
 # The Leptos interface the server renders, behind its flag (`client`, SINGULARR_LEPTOS_SHELL).
 singularr-ui = { workspace = true, optional = true }
@@ -67,7 +74,7 @@ flate2 = { version = "1", optional = true }
 # The process's allocator (main.rs): mimalloc v3, the crate's default (without its `v2`
 # feature). It gives freed memory back to the system after its purge delay, 1 s by default in
 # v3, where glibc's thread arenas keep what they once held. MIT, C built by cc.
-mimalloc = { version = "0.1", default-features = false, optional = true }
+mimalloc = { version = "3.0", default-features = false, optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
@@ -92,8 +99,15 @@ ssr = [
     "dep:regex",
     "dep:image",
     "dep:singularr-platform",
+    "dep:singularr-connector-downloads",
+    "dep:singularr-connector-managers",
+    "dep:singularr-connector-metadata",
+    "dep:singularr-connector-notifications",
+    "dep:singularr-connector-processing",
     "dep:singularr-connector-prowlarr",
     "dep:singularr-connector-znab",
+    "dep:singularr-connector-requests",
+    "dep:singularr-connector-servers",
     "dep:singularr-connector-tautulli",
     "dep:axum",
     "dep:tower",
@@ -131,4 +145,4 @@ ssr = [
 bridge-parity = ["ssr"]
 
 # An alternative build can register additional adapters behind the same media-server port.
-alternate-media-servers = ["ssr"]
+alternate-media-servers = ["ssr", "singularr-connector-servers/alternate-media-servers"]

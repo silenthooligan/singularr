@@ -33,6 +33,55 @@ impl Lease {
         })?
     }
 
+    /// Only a trusted owner holds this lease. Replicas taking jobs from the
+    /// same queue must agree about the request site, sync and fixed access.
+    /// Startup retires placement grants only after every active owner agrees
+    /// about the worker's role. A replica can mount the socket elsewhere.
+    /// Editable grants are compared to the original saved row on every send.
+    pub async fn start_requests(
+        &mut self,
+        engines: &crate::engines::service::EngineSet,
+        sync: bool,
+        rules: &crate::core::config::RequestRulesConfig,
+    ) -> Result<(), String> {
+        let mut sites: Vec<_> = engines
+            .request_sites
+            .iter()
+            .map(|site| {
+                let access = engines.access.of(site.id());
+                (
+                    site.site(),
+                    site.id(),
+                    site.request_endpoint(),
+                    access.fixed().then(|| access.allows("request")),
+                )
+            })
+            .collect();
+        sites.sort_unstable();
+        let mut owners = rules.owners.clone();
+        owners.sort_unstable();
+        owners.dedup();
+        let policy = serde_json::json!({
+            "placement":engines.placement_socket.is_some(),
+            "sync":sync,"sites":sites,"gate":rules.season_gate,
+            "limit":rules.max_seasons,"owners":owners,
+        });
+        let run = tokio::time::timeout(
+            Duration::from_secs(10),
+            store::request_run(&mut self.session, &policy),
+        )
+        .await
+        .map_err(|_| {
+            "The request worker did not release its previous configuration in time.".to_string()
+        })?
+        .map_err(|e| format!("Request intake could not start: {e}"))?
+        .ok_or("Owner replicas must have the same request sites, rules, sync, access and placement worker configuration.")?;
+        engines
+            .request_run
+            .set(run)
+            .map_err(|_| "Request intake already started.".to_string())
+    }
+
     pub async fn alive(&mut self) -> bool {
         matches!(
             tokio::time::timeout(Duration::from_secs(2), self.session.ping()).await,

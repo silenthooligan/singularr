@@ -8,6 +8,7 @@
 //! variable and no instance file key fixes it. Every other field is a read-only view of the
 //! configuration, shown with its source, so the Settings page shows the whole configuration.
 
+use crate::catalog::movie_imports as imports;
 use crate::core::config::{Config, redact_url};
 use crate::processing::setup;
 use serde_json::{Value, json};
@@ -131,6 +132,27 @@ const PORTAL_SIGN_IN: &[Choice] = &[choice("plex", "Plex")];
 
 /// A queue root's columns: the id its libraries are named by, the folder runs wait in for
 /// Tdarr, and Tdarr's cache on the same volume.
+const MOVIE_PROFILE: &[Column] = &[
+    column("profile", "Quality profile", Cell::Text),
+    column("root", "Root folder", Cell::Path),
+];
+
+const MOVIE_APPROVAL: &[Column] = &[
+    column("manager", "Radarr ID", Cell::Text),
+    column("profile", "Quality profile", Cell::Text),
+    column("root", "Root folder", Cell::Path),
+];
+
+const MOVIE_TAG: &[Column] = &[
+    column("group", "Release group", Cell::Text),
+    column("tag", "Tag", Cell::Text),
+];
+
+const EDITION_TAG: &[Column] = &[
+    column("edition", "Edition", Cell::Text),
+    column("tag", "Tag", Cell::Text),
+];
+
 const QUEUE_ROOT: &[Column] = &[
     column("id", "ID", Cell::Text),
     column("path", "Path", Cell::Path),
@@ -346,10 +368,11 @@ pub static SECTIONS: &[Section] = &[
                         setup::CONTAINERS,
                         "Containers scanned",
                         Kind::List,
-                        "File extensions a library picks up",
+                        "Up to 64 different file extensions for the library to scan",
                     )
                     .by_default(Fallback::List(setup::CONTAINERS_DEFAULT))
                     .check(setup::container)
+                    .distinct(setup::MOST_CONTAINERS)
                     .saves(),
                     Field::new(
                         setup::SCAN_THREADS,
@@ -376,6 +399,77 @@ pub static SECTIONS: &[Section] = &[
                         "",
                     )
                     .by_default(Fallback::Bool(false))
+                    .saves(),
+                ],
+            },
+            Group {
+                id: "movieImports",
+                label: "Movie import checks",
+                help: "Preview Radarr imports and 4K approvals without changing movies or tags",
+                fields: &[
+                    Field::new(
+                        imports::RUNTIME,
+                        "Check movie length",
+                        Kind::Bool,
+                        "Report unusually short files using the duration from Radarr",
+                    )
+                    .by_default(Fallback::Bool(false))
+                    .saves(),
+                    Field::new(
+                        imports::MINIMUM,
+                        "Minimum movie length",
+                        Kind::Number {
+                            min: 1,
+                            max: 1440,
+                            unit: Some("minutes"),
+                        },
+                        "Skip shorter movies",
+                    )
+                    .by_default(Fallback::Int(imports::MINIMUM_MINUTES as i64))
+                    .saves(),
+                    Field::new(
+                        imports::PERCENT,
+                        "Short file threshold",
+                        Kind::Number {
+                            min: 1,
+                            max: 99,
+                            unit: Some("%"),
+                        },
+                        "Report files below this share of the expected length",
+                    )
+                    .by_default(Fallback::Int(imports::SHORT_PERCENT as i64))
+                    .saves(),
+                    Field::new(
+                        imports::PROFILES,
+                        "Profile folders",
+                        Kind::Rows { columns: MOVIE_PROFILE, max: 64 },
+                        "Preview folder changes for these profiles only",
+                    )
+                    .by_default(Fallback::List(&[]))
+                    .saves(),
+                    Field::new(
+                        imports::APPROVAL,
+                        "4K movie approvals",
+                        Kind::Rows { columns: MOVIE_APPROVAL, max: 1 },
+                        "Preview profile, folder and search changes. Remove the row to disable",
+                    )
+                    .by_default(Fallback::List(&[]))
+                    .saves(),
+                    Field::new(
+                        imports::GROUPS,
+                        "Release group tags",
+                        Kind::Rows { columns: MOVIE_TAG, max: 64 },
+                        "Preview tags for matching release groups",
+                    )
+                    .by_default(Fallback::List(&[]))
+                    .saves(),
+                    Field::new(
+                        imports::EDITIONS,
+                        "Edition tags",
+                        Kind::Rows { columns: EDITION_TAG, max: 64 },
+                        "Preview tags for matching editions",
+                    )
+                    .by_default(Fallback::List(&[]))
                     .saves(),
                 ],
             },

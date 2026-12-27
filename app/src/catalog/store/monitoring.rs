@@ -24,6 +24,7 @@ pub struct MonitoringRow {
     pub library_id: String,
     pub season: Option<i32>,
     pub episode: Option<i32>,
+    pub episode_tmdb_id: Option<i64>,
     pub monitored: bool,
     pub set_by: String,
     pub set_at: DateTime<Utc>,
@@ -37,7 +38,7 @@ pub async fn monitoring_rows(
     tmdb: i64,
 ) -> Result<Vec<MonitoringRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT library_id, season, episode, monitored, set_by, set_at FROM native_monitoring
+        "SELECT library_id, season, episode, episode_tmdb_id, monitored, set_by, set_at FROM native_monitoring
          WHERE kind = $1 AND tmdb_id = $2
          ORDER BY library_id, season NULLS FIRST, episode NULLS FIRST",
     )
@@ -45,6 +46,19 @@ pub async fn monitoring_rows(
     .bind(tmdb)
     .fetch_all(pool)
     .await
+}
+
+/// Include explicit overrides in other seasons. Identifiers can move across
+/// season boundaries and must never silently move an override with them.
+pub async fn show_choices(
+    conn: &mut PgConnection,
+    library: &str,
+    tmdb: i64,
+) -> Result<Vec<MonitoringRow>, sqlx::Error> {
+    sqlx::query_as("SELECT library_id, season, episode, episode_tmdb_id, monitored, set_by, set_at FROM native_monitoring
+        WHERE library_id=$1 AND kind='show' AND tmdb_id=$2
+        ORDER BY season NULLS FIRST, episode NULLS FIRST")
+        .bind(library).bind(tmdb).fetch_all(conn).await
 }
 
 /// A choice to make: the library, the title and the scope.
@@ -55,6 +69,7 @@ pub struct Choice<'a> {
     pub tmdb: i64,
     pub season: Option<i32>,
     pub episode: Option<i32>,
+    pub episode_tmdb_id: Option<i64>,
     pub monitored: bool,
 }
 
@@ -82,8 +97,8 @@ pub async fn set_monitoring(
     c: &Choice<'_>,
     actor: &str,
 ) -> Result<Option<ChoiceMade>, sqlx::Error> {
-    let before: Option<bool> = sqlx::query_scalar(
-        "SELECT monitored FROM native_monitoring
+    let previous: Option<(bool, Option<i64>)> = sqlx::query_as(
+        "SELECT monitored, episode_tmdb_id FROM native_monitoring
          WHERE library_id = $1 AND kind = $2 AND tmdb_id = $3
            AND season IS NOT DISTINCT FROM $4 AND episode IS NOT DISTINCT FROM $5 FOR UPDATE",
     )
@@ -110,7 +125,8 @@ pub async fn set_monitoring(
     .bind(c.episode)
     .fetch_all(&mut *conn)
     .await?;
-    if before == Some(c.monitored) && replaced.is_empty() {
+    let before = previous.map(|x| x.0);
+    if previous == Some((c.monitored, c.episode_tmdb_id)) && replaced.is_empty() {
         return Ok(None);
     }
     if !replaced.is_empty() {
@@ -129,10 +145,10 @@ pub async fn set_monitoring(
         .await?;
     }
     sqlx::query(
-        "INSERT INTO native_monitoring (library_id, kind, tmdb_id, season, episode, monitored, set_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        "INSERT INTO native_monitoring (library_id, kind, tmdb_id, season, episode, monitored, set_by, episode_tmdb_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT ON CONSTRAINT native_monitoring_scope
-         DO UPDATE SET monitored = EXCLUDED.monitored, set_by = EXCLUDED.set_by, set_at = now()",
+         DO UPDATE SET episode_tmdb_id = EXCLUDED.episode_tmdb_id, monitored = EXCLUDED.monitored, set_by = EXCLUDED.set_by, set_at = now()",
     )
     .bind(c.library)
     .bind(c.kind)
@@ -141,6 +157,7 @@ pub async fn set_monitoring(
     .bind(c.episode)
     .bind(c.monitored)
     .bind(actor)
+    .bind(c.episode_tmdb_id)
     .execute(&mut *conn)
     .await?;
     Ok(Some(ChoiceMade { before, replaced }))
@@ -342,6 +359,52 @@ pub async fn native_holds(
     )
     .bind(library)
     .bind(title_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// A linked show alone does not say whether an episode exists. A single
+/// current show listing with a count that all the distinct episode numbers
+/// on its files account for can establish a gap. Count shared parts once
+/// per episode, multiple versions of the same episode just once.
+pub async fn episode_unknown(
+    pool: &PgPool,
+    library: &str,
+    title_id: i64,
+    episode: Option<(i32, i32)>,
+    read: Option<&[(i32, i32)]>,
+) -> Result<bool, sqlx::Error> {
+    // A new inventory can replace one episode with another between pages.
+    // Verify membership as well as the count before treating a gap as real.
+    let (seasons, numbers): (Vec<_>, Vec<_>) = read.unwrap_or_default().iter().copied().unzip();
+    sqlx::query_scalar(
+        "WITH held AS (
+             SELECT d.source, d.library, t.listed_episodes
+             FROM defined_plex_sections d JOIN title_server t
+               ON t.server=d.source AND t.library_id=d.library
+             WHERE d.id=$1 AND d.kind='show' AND t.title_id=$2
+         ), listed AS (
+             SELECT DISTINCT c.season_number AS season, e.number AS episode
+             FROM held h JOIN copies c ON c.engine=h.source AND c.library_id=h.library
+             CROSS JOIN LATERAL unnest(c.episode_numbers) AS e(number)
+             WHERE c.title_id=$2 AND c.season_number>=0 AND e.number>0
+         )
+         SELECT EXISTS(SELECT FROM held) AND (
+             (SELECT count(*) FROM held) <> 1
+             OR (SELECT min(listed_episodes) FROM held) IS DISTINCT FROM (SELECT count(*) FROM listed)
+             OR EXISTS(SELECT FROM listed WHERE season=$3 AND episode=$4)
+             OR ($5 AND (
+                 cardinality($6::integer[]) <> (SELECT count(*) FROM listed)
+                 OR EXISTS (SELECT season, episode FROM listed
+                            EXCEPT SELECT * FROM unnest($6::integer[], $7::integer[])))))",
+    )
+    .bind(library)
+    .bind(title_id)
+    .bind(episode.map(|p| p.0))
+    .bind(episode.map(|p| p.1))
+    .bind(read.is_some())
+    .bind(seasons)
+    .bind(numbers)
     .fetch_one(pool)
     .await
 }

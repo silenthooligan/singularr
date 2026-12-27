@@ -15,6 +15,7 @@ use crate::core::model::{Page, ScanReport};
 use crate::core::schema::ProblemDoc;
 use crate::core::store as core_store;
 use crate::engines::service::statuses;
+use crate::homemovies::facts::{self, VideoFacts};
 use crate::homemovies::model::{InboxQuery, Tape, TapePage, TapePatch, TapeQuery};
 use crate::homemovies::service as homemovies;
 use crate::lifecycle::service as downloads;
@@ -34,24 +35,77 @@ type ApiResult<T> = Result<Json<T>, AppError>;
 // `GET /api/v1/requests` is the Requests page's list, in `api::pages`.
 
 /// The requests asked for on Singularr Requests (intents), newest first, each with what the full
-/// process made of it. R1 is shadow: `outcome.would_send` is what would go to Seerr, and
-/// nothing did.
+/// process made of it. The preview in `outcome.would_send` is distinct from delivery.
+/// `outcome.connected` tracks an authorized handoff and `sent` requires confirmation.
 #[utoipa::path(get, path = "/api/v1/requests/intents", tag = "requests", params(IntentQuery),
     responses((status = 200, body = Page<RequestIntent>), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn request_intents(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<IntentQuery>,
-) -> ApiResult<Page<RequestIntent>> {
-    Ok(Json(
-        crate::requests::intents::list_scoped(
-            &state.pool,
-            q.state.as_deref(),
-            q.scope.as_deref(),
-            q.page,
-            q.per_page,
-        )
-        .await?,
-    ))
+) -> Result<Response, AppError> {
+    let mut page = crate::requests::intents::list_scoped(
+        &state.pool,
+        q.state.as_deref(),
+        q.scope.as_deref(),
+        q.id,
+        q.page,
+        q.per_page,
+    )
+    .await?;
+    // The viewer reads their own reason in the portal. Only the owner
+    // needs those reasons on the workspace list.
+    if caller.owner_only("Reading request reasons").is_err() {
+        for item in &mut page.items {
+            // A synced site row is visible to a reader. The local receipt, service
+            // number and individual decisions belong to the owner and the viewer.
+            if item
+                .outcome
+                .as_ref()
+                .is_some_and(|o| o.get("connected").is_some())
+            {
+                item.outcome = None;
+            }
+            // A portal request without a decision row can lose its
+            // Native status when the last matching library is archived.
+            if item.native_state.is_none() && item.seerr_user_id.is_some() {
+                continue;
+            }
+            item.native_reason = None;
+            // Rule decisions and intake failures also supply the reason
+            // through the stored outcome. Redact the response copy only.
+            if let Some(outcome) = item
+                .outcome
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                outcome.remove("error");
+                if let Some(gate) = outcome
+                    .get_mut("gate")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    gate.remove("reason");
+                }
+            }
+        }
+    } else if !page.items.is_empty() {
+        // Read owner choices in one batch without expanding the portal view.
+        let ids: Vec<i64> = page.items.iter().map(|item| item.id).collect();
+        let mut choices: std::collections::HashMap<i64, String> =
+            sqlx::query_as::<_, (i64, String)>(
+                "SELECT intent_id, approved_edition FROM native_requests
+             WHERE intent_id = ANY($1) AND approved_edition IS NOT NULL",
+            )
+            .bind(ids)
+            .fetch_all(&state.pool)
+            .await?
+            .into_iter()
+            .collect();
+        for item in &mut page.items {
+            item.native_edition = choices.remove(&item.id);
+        }
+    }
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response())
 }
 
 /// One request, with the other requests for the same title on either site.
@@ -153,6 +207,39 @@ async fn home_movie(State(state): State<AppState>, ApiPath(id): ApiPath<i64>) ->
     Ok(Json(homemovies::get(&state.pool, id).await?))
 }
 
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct RecordingQuery {
+    /// Check the placement paths of this matching flow using default options.
+    #[serde(rename = "checkFlow")]
+    check_flow: Option<String>,
+}
+
+/// Read the current file's media tracks for the owner, without changing the recording.
+#[utoipa::path(get, path = "/api/v1/home-movies/{id}/facts", tag = "home_movies", params(("id" = i64, Path, description = "Recording id"), RecordingQuery),
+    responses((status = 200, body = VideoFacts), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 404, body = ProblemDoc)))]
+async fn video_facts(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<i64>,
+    ApiQuery(q): ApiQuery<RecordingQuery>,
+) -> ApiResult<VideoFacts> {
+    let (mut details, input, source) = facts::facts(&state.pool, &state.config, id).await?;
+    let path = source.path();
+    details.flows = super::processing_runs::recording_flows(
+        &state,
+        &input,
+        q.check_flow
+            .as_deref()
+            .zip(path.to_str())
+            .map(|(key, path)| (key, path, id, &source)),
+    )
+    .await;
+    if q.check_flow.is_some() {
+        source.recheck(&state.pool, &state.config, id).await?;
+    }
+    Ok(Json(details))
+}
+
 /// Annotate a tape: title, years, uncertain, chapters, people, places, private, notes. A
 /// field left out keeps its value, `null` goes back to what the file name says. Any patch, an
 /// empty one too, takes the tape out of the inbox. Writes only to
@@ -237,6 +324,11 @@ pub fn router() -> Router<AppState> {
         .route("/home-movies/inbox", get(home_movies_inbox))
         .route("/home-movies/scan", post(home_movies_scan))
         .route("/home-movies/{id}", get(home_movie).patch(home_movie_patch))
+        .route("/home-movies/{id}/facts", get(video_facts))
+        .route(
+            "/home-movies/{id}/process",
+            post(super::processing_runs::recording::process_recording),
+        )
         .route("/summary", get(summary))
 }
 
@@ -244,7 +336,8 @@ pub fn router() -> Router<AppState> {
 #[openapi(
     paths(
         request_intents, request_one, music_artists, music_albums, music_cover, music_scan,
-        home_movies_list, home_movies_inbox, home_movie,
+        home_movies_list, home_movies_inbox, home_movie, video_facts,
+        super::processing_runs::recording::process_recording,
         home_movie_patch, home_movies_scan, summary
     ),
     tags(
@@ -279,6 +372,8 @@ mod tests {
             ("/api/v1/home-movies", "get"),
             ("/api/v1/home-movies/inbox", "get"),
             ("/api/v1/home-movies/{id}", "get"),
+            ("/api/v1/home-movies/{id}/facts", "get"),
+            ("/api/v1/home-movies/{id}/process", "post"),
             ("/api/v1/home-movies/{id}", "patch"),
             ("/api/v1/home-movies/scan", "post"),
             ("/api/v1/summary", "get"),

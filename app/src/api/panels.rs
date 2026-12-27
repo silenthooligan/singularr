@@ -10,220 +10,29 @@ use crate::core::config::{Config, Integration, IntegrationType};
 use crate::core::model::Grant;
 use crate::core::outbound::short_reason;
 use crate::core::runtime::ScheduleState;
-use crate::engines::model::{ActionView, IntegrationView};
+use crate::engines::model::IntegrationView;
 use crate::engines::store::EngineStateRow;
-use crate::settings::model::FieldView;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use singularr_core::Policy;
+pub use singularr_platform::api::administration::{
+    CacheView, JobDeadline, JobView, JobsPanel, Started,
+};
 use singularr_sdk::manifest::{Group, Manifest};
 use std::collections::BTreeMap;
 
 // Integrations -----------------------------------------------------------------------------------
 
-/// One integration, as the Settings page lists it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct IntegrationPanel {
-    pub id: String,
-    /// `plex`, `radarr`, `sonarr`, the download clients `qbittorrent`,
-    /// `transmission`, `deluge`, `sabnzbd` and `nzbget`, `prowlarr`, `tdarr`, `hush`, `seerr`,
-    /// `tautulli`, and the metadata providers `tmdb`, `tvdb`.
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// The group of its type: `server`, `managers`, `downloads`, `indexers`, `processing`,
-    /// `requests`, `metadata`.
-    pub group: String,
-    pub name: String,
-    pub role: String,
-    /// `ok`, `warn` or `down`.
-    pub state: String,
-    pub detail: String,
-    pub version: Option<String>,
-    /// Its address, without credentials.
-    pub address: Option<String>,
-    /// `environment` (the environment form) or `file` (the instance file).
-    pub source: String,
-    /// With `environment`: the variable that sets it.
-    pub env: Option<String>,
-    /// With `file`: the instance file.
-    pub file: Option<String>,
-    /// Always false in this version: integrations are configuration.
-    pub editable: bool,
-    /// Its address and (where its type needs one) its secret are set, so it is asked.
-    pub configured: bool,
-    /// The last contact: a pass of its jobs or a test.
-    pub last_check: Option<DateTime<Utc>>,
-    /// The last pass that succeeded.
-    pub last_sync: Option<DateTime<Utc>>,
-    pub latency_ms: Option<i32>,
-    /// The last round trips, oldest first.
-    pub latency: Vec<i32>,
-    /// What its passes counted: `{"titles": 4470, "queue": 3}`.
-    #[schema(value_type = Object)]
-    pub counts: Value,
-    /// What Singularr reads from it, in words.
-    pub reads: Vec<String>,
-    /// What Singularr can change in it, in words: the labels of `actions`. It changes nothing
-    /// while `access` is `read`.
-    pub writes: Vec<String>,
-    /// Why its last call failed.
-    pub error: Option<String>,
-    /// The ids of the jobs that read it (`GET /api/v1/jobs`).
-    pub jobs: Vec<String>,
-    /// What Singularr may do with it: `read`, or `act` (read it and do what `actions` lists).
-    /// The owner changes it with `PATCH /api/v1/integrations/{id}`.
-    pub access: String,
-    /// Where `access` comes from, in the words of a setting's source: `default`,
-    /// `environment`, `file` or `saved`. The environment and the file fix it; the variable or
-    /// the file is named by the field `integrations.<id>.access` of the integration's own
-    /// record.
-    pub access_source: String,
-    /// What Singularr can do to an integration of this type beyond reading it. Empty: it can
-    /// only be read.
-    pub actions: Vec<ActionView>,
-}
-
-/// A group of integration types.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct IntegrationGroup {
-    pub id: String,
-    pub label: String,
-    pub description: String,
-    /// Singularr fills this role itself: `managers` while the management path is `native`
-    /// (`general.managementPath`). False for every role an integration fills.
-    pub native: bool,
-}
-
-/// A field an integration of a type has: what an instance file entry or the environment form
-/// gives it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct TypeField {
-    pub key: String,
-    pub label: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub placeholder: Option<String>,
-    pub help: String,
-    /// `connection` or `schedule`.
-    pub part: String,
-}
-
-/// A type of integration this version knows.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct IntegrationKind {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub label: String,
-    pub group: String,
-    pub description: String,
-    /// How many of the type this version reads; absent for no limit.
-    pub max: Option<u32>,
-    /// This version reads it. A type it only lists says false.
-    pub available: bool,
-    pub reads: Vec<String>,
-    /// What Singularr can change in an integration of the type once its access is `act`, in
-    /// words.
-    pub writes: Vec<String>,
-    pub fields: Vec<TypeField>,
-    /// A configured integration of this type selects the Connected management path: a
-    /// manager (`IntegrationType::external_manager`).
-    pub selects_connected: bool,
-}
+pub use singularr_platform::api::integrations::{
+    AccessWord, CheckEntry, IntegrationDetail, IntegrationGroup, IntegrationKind, IntegrationPanel,
+    IntegrationPanels, IntegrationPatch, IntegrationTest, TypeField,
+};
 
 /// Whether this version imports a completed download into a Native library itself. False
 /// until Native import lands: on the Native path a completed download stays in the download
 /// client.
 pub const NATIVE_IMPORT: bool = false;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct IntegrationPanels {
-    /// Always false in this version: integrations are added in the environment or the instance
-    /// file.
-    pub editable: bool,
-    /// The instance file, when one is read.
-    pub file: Option<String>,
-    pub groups: Vec<IntegrationGroup>,
-    pub types: Vec<IntegrationKind>,
-    pub integrations: Vec<IntegrationPanel>,
-    /// The library placement worker is configured (`SINGULARR_PLACEMENT_SOCKET`): the one
-    /// writer of library files, which the import of a Native library needs. Configured, not
-    /// asked: the doctor checks that it answers.
-    pub placement_worker: bool,
-    /// Singularr imports completed downloads into Native libraries itself: false in this
-    /// version, where a completed download stays in the download client. The pages say what
-    /// fills Import from it.
-    pub native_import: bool,
-}
-
-/// One check of an integration: a pass of one of its jobs, a test, or a change between up and
-/// down from the journal.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct CheckEntry {
-    pub at: DateTime<Utc>,
-    /// `ok` or `down`.
-    pub state: String,
-    pub detail: String,
-    /// What was asked: a job's pass (`titles`), `test`, or `journal`.
-    pub via: String,
-    pub ms: Option<i64>,
-}
-
-/// `GET /api/v1/integrations/{id}`: the integration, its fields and its recent checks.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct IntegrationDetail {
-    #[serde(flatten)]
-    pub integration: IntegrationPanel,
-    /// Its configuration as settings fields (`integrations.<id>.address`, the secret only as
-    /// set or not, how often it is read), each with its source and its `part`.
-    pub settings: Vec<FieldView>,
-    /// Recent checks, newest first.
-    pub log: Vec<CheckEntry>,
-}
-
-/// `PATCH /api/v1/integrations/{id}`: what Singularr may do with the integration.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct IntegrationPatch {
-    /// Every action at once. `read`: Singularr reads it and changes nothing in it. `act`: it may
-    /// also do every action the integration's `actions` list.
-    #[serde(default)]
-    #[schema(value_type = Option<AccessWord>)]
-    pub access: Option<String>,
-    /// Action by action: `{"grab": "act", "remove": "read"}`. The actions it leaves out keep
-    /// their access.
-    #[serde(default)]
-    #[schema(value_type = Option<BTreeMap<String, AccessWord>>)]
-    pub actions: Option<BTreeMap<String, String>>,
-}
-
-/// What Singularr may do with an action: `read` (it is not done) or `act`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum AccessWord {
-    Read,
-    Act,
-}
-
-/// `POST /api/v1/integrations/{id}/test`: one read-only call now.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct IntegrationTest {
-    pub ok: bool,
-    /// How long it took.
-    pub ms: i64,
-    pub version: Option<String>,
-    pub detail: String,
-}
-
-/// A run asked for: the jobs woken.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct Started {
-    pub started: bool,
-    pub jobs: Vec<String>,
-}
 
 /// The groups of integration types, in the page's order. None is marked as Singularr's own.
 pub fn groups() -> Vec<IntegrationGroup> {
@@ -478,15 +287,32 @@ pub fn integration_panel(
 }
 
 /// A metadata provider as an integration: configured by its variable, asked when a page needs
-/// a record, so it has no jobs and no recorded state.
+/// a record, so it has no sync jobs. Only an explicit test establishes health.
 pub fn provider_panel(
     id: &str,
     name: &str,
     configured: bool,
     needs: Option<&str>,
     host: &str,
+    checks: &[Check],
 ) -> IntegrationPanel {
     let kind = kinds().into_iter().find(|k| k.kind == id);
+    let checks = if configured { checks } else { &[] };
+    let last = checks.first();
+    let (state, detail) = match last {
+        Some(c) if c.ok => ("ok", "Connection verified".to_string()),
+        Some(_) => ("down", "Connection test failed".to_string()),
+        // The API keeps its existing three states. A configured provider without a check
+        // has no last_check and the desktop displays Configured, not a health verdict.
+        None if configured => ("ok", "Configured".to_string()),
+        None => (
+            "warn",
+            needs.map_or_else(
+                || "Not configured".to_string(),
+                |var| format!("Not configured: {var} is not set"),
+            ),
+        ),
+    };
     IntegrationPanel {
         id: id.to_string(),
         kind: id.to_string(),
@@ -496,15 +322,8 @@ pub fn provider_panel(
             .as_ref()
             .map(|k| k.description.clone())
             .unwrap_or_default(),
-        state: if configured { "ok" } else { "warn" }.to_string(),
-        detail: if configured {
-            "Configured".to_string()
-        } else {
-            match needs {
-                Some(var) => format!("Not configured: {var} is not set"),
-                None => "Not configured".to_string(),
-            }
-        },
+        state: state.to_string(),
+        detail,
         version: None,
         address: Some(format!("https://{host}")),
         source: if configured { "environment" } else { "default" }.to_string(),
@@ -512,10 +331,14 @@ pub fn provider_panel(
         file: None,
         editable: false,
         configured,
-        last_check: None,
+        last_check: last.map(|c| c.at),
         last_sync: None,
-        latency_ms: None,
-        latency: Vec::new(),
+        latency_ms: last.and_then(|c| i32::try_from(c.ms).ok()),
+        latency: checks
+            .iter()
+            .rev()
+            .filter_map(|c| i32::try_from(c.ms).ok())
+            .collect(),
         counts: Value::Object(Default::default()),
         reads: kind.map(|k| k.reads).unwrap_or_default(),
         writes: Vec::new(),
@@ -571,6 +394,15 @@ pub fn placement_panel(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryPanel {
+    /// The catalog's underlying server section, independent of an owner's display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_library: Option<String>,
+    /// The library id of the assigned manager in the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_library: Option<String>,
+    /// An editable Native library has a destination without a Plex scan folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_section_scan: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner_defined: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -691,6 +523,9 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
         let manager = l.integration.clone().unwrap_or_else(|| l.id.clone());
         let profiles = profiles_of(facts.policy, &manager);
         LibraryPanel {
+            source_library: section.map(|s| s.id.clone()),
+            manager_library: Some(l.id.clone()),
+            whole_section_scan: false,
             owner_defined: false,
             can_configure: false,
             configured: false,
@@ -739,6 +574,9 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
                     .then_some(facts.albums)
                     .flatten();
                 out.push(LibraryPanel {
+                    source_library: Some(s.id.clone()),
+                    manager_library: None,
+                    whole_section_scan: false,
                     owner_defined: false,
                     can_configure: false,
                     configured: false,
@@ -930,53 +768,6 @@ pub fn roles() -> Vec<RoleView> {
 
 // Jobs -------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct JobView {
-    /// `radarr:titles`, `folder:music`.
-    pub id: String,
-    pub label: String,
-    pub description: String,
-    /// The integration it reads, when it reads one.
-    pub integration: Option<String>,
-    /// Seconds between runs.
-    pub every: u64,
-    pub last_run: Option<DateTime<Utc>>,
-    /// `ok` or `failed`; absent before its first run.
-    pub last_result: Option<String>,
-    pub last_detail: Option<String>,
-    /// How long the last run took, in milliseconds.
-    pub took: Option<i64>,
-    pub next_run: Option<DateTime<Utc>>,
-    pub running: bool,
-    pub can_run: bool,
-    /// Runs since the process started.
-    pub runs: u64,
-}
-
-/// Something Singularr keeps to answer faster.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct CacheView {
-    pub id: String,
-    pub label: String,
-    /// PostgreSQL's estimate of its rows.
-    pub entries: i64,
-    /// Bytes on disk.
-    pub size: i64,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct JobsPanel {
-    pub jobs: Vec<JobView>,
-    pub cache: Vec<CacheView>,
-    /// The integrations are read (`SINGULARR_SYNC_ENABLED`); off, their jobs do not run.
-    pub sync_enabled: bool,
-    /// What a job knows is since this start.
-    pub since: DateTime<Utc>,
-}
-
 /// A job's words: its label, and what it reads in a few words.
 fn job_words(pass: &str, of: &str) -> (String, String) {
     let (label, reads) = match pass {
@@ -1052,11 +843,52 @@ pub fn integration_name(config: &Config, id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
+/// Schedules persist text. Only the two reports written here by Singularr
+/// give their final UTC date a meaning. Never infer a day from the run time.
+fn job_deadline(pass: &str, failed: bool, text: &str) -> Option<JobDeadline> {
+    let line = text.strip_suffix(" UTC")?;
+    let (stamp, format) = match pass {
+        "guides" if failed => (
+            line.strip_prefix("GitHub's limit of calls from this address is used up until ")?,
+            "%Y-%m-%d %H:%M:%S",
+        ),
+        "ratings" => {
+            let (summary, stamp) = line.rsplit_once(" · Ratings reads paused until ")?;
+            if failed {
+                summary.strip_prefix("Publisher ratings not read: ")?;
+            } else {
+                let (count, _) = summary.split_once(" with scores · ")?;
+                count.parse::<u64>().ok()?;
+            }
+            (stamp, "%Y-%m-%d %H:%M")
+        }
+        _ => return None,
+    };
+    let at = chrono::NaiveDateTime::parse_from_str(stamp, format)
+        .ok()?
+        .and_utc();
+    if at.format(format).to_string() != stamp {
+        return None;
+    }
+    Some(JobDeadline {
+        label: line.strip_suffix(stamp)?.trim_end().to_string(),
+        at,
+    })
+}
+
 /// One schedule of the job runtime as the Jobs page shows it, named by the pass its loop had and
 /// the name of the integration it reads (`of`, empty for a job of no integration). Pure.
 pub fn schedule_view(s: &ScheduleState, pass: &str, of: &str) -> JobView {
     let (label, description) = job_words(pass, of);
     let failed = s.last_error.is_some();
+    // Keep the short failure description for both the text and the dated view.
+    let last_detail = if failed {
+        s.last_error
+            .as_deref()
+            .map(|e| short_reason(e).unwrap_or(e).to_string())
+    } else {
+        s.last_detail.clone()
+    };
     JobView {
         id: s.key.clone(),
         label,
@@ -1067,15 +899,10 @@ pub fn schedule_view(s: &ScheduleState, pass: &str, of: &str) -> JobView {
         last_result: s
             .last_run_at
             .map(|_| if failed { "failed" } else { "ok" }.to_string()),
-        // A failed call in short: the way-out error names a host, a status or a path.
-        last_detail: if failed {
-            s.last_error.as_deref().map(|e| match short_reason(e) {
-                Some(why) => why.to_string(),
-                None => e.to_string(),
-            })
-        } else {
-            s.last_detail.clone()
-        },
+        last_deadline: last_detail
+            .as_deref()
+            .and_then(|text| job_deadline(pass, failed, text)),
+        last_detail,
         took: s.last_took_ms.map(i64::from),
         next_run: s.open.is_none().then_some(s.next_run_at),
         running: s.open.as_deref() == Some("running"),
@@ -1086,66 +913,9 @@ pub fn schedule_view(s: &ScheduleState, pass: &str, of: &str) -> JobView {
 
 // System -----------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct ServiceChoice {
-    pub id: String,
-    pub label: String,
-    /// What it needs.
-    pub needs: String,
-}
-
-/// A platform service Singularr uses.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct ServiceView {
-    /// `database`, `search`, `cache`, `artwork`.
-    pub id: String,
-    pub label: String,
-    /// The choice in use.
-    pub provider: String,
-    pub choices: Vec<ServiceChoice>,
-    /// `ok`, `warn` or `down`.
-    pub state: String,
-    pub detail: String,
-}
-
-/// One check, as `singularrd doctor` makes it, from what the process knows (no new call to an
-/// integration).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct CheckView {
-    pub id: String,
-    pub label: String,
-    /// `ok`, `warn` or `down`.
-    pub state: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct SystemPaths {
-    pub web: String,
-    pub policy: String,
-    pub editions: String,
-    pub instance: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct SystemLinks {
-    pub reference: String,
-    pub openapi: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
-pub struct SystemView {
-    pub version: String,
-    pub build: String,
-    pub started: DateTime<Utc>,
-    /// `observe` while Singularr may act on no integration: it reads them and changes none of
-    /// them. `act` once the access of one of them is `act`.
-    pub mode: String,
-    pub services: Vec<ServiceView>,
-    pub checks: Vec<CheckView>,
-    pub paths: SystemPaths,
-    pub links: SystemLinks,
-}
+pub use singularr_platform::api::integrations::{
+    CheckView, ServiceChoice, ServiceView, SystemLinks, SystemPaths, SystemView,
+};
 
 pub fn check(id: &str, label: &str, state: &str, detail: impl Into<String>) -> CheckView {
     CheckView {

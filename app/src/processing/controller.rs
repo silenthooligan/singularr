@@ -149,6 +149,22 @@ impl Documents {
         })
     }
 
+    /// A toolkit Apply keeps its launcher path even when the same steps could run
+    /// natively. Every such node must still have its original launcher. Native and
+    /// stock graphs have no toolkit nodes.
+    pub fn launcher_matches(&self, launcher: Option<&str>) -> bool {
+        self.flows().all(|flow| {
+            flow["flowPlugins"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|node| node["pluginName"] == "runCli")
+                .all(|node| {
+                    launcher.is_some() && node["inputsDB"]["customCliPath"].as_str() == launcher
+                })
+        })
+    }
+
     /// Its flows: the first variant's, then the others'.
     pub fn flows(&self) -> impl Iterator<Item = &Value> {
         std::iter::once(&self.flow).chain(self.more.iter())
@@ -343,6 +359,16 @@ pub(super) async fn applied_graph(pool: &PgPool, run: &Run) -> Result<Option<Val
         return Ok(None);
     };
     let docs = Documents::of_apply(&applied);
+    // A reapply between planning and delivery must not switch a saved
+    // run between a native graph and the launcher, even for a non-trial.
+    let papers = store::papers(pool, &run.id).await?;
+    let saved = papers.as_ref().and_then(|p| p.plan.as_ref());
+    if saved.is_some_and(|p| super::runs::native_plan(p) != docs.native())
+        || (run.trial || saved.is_some_and(super::runs::native_plan))
+            && (!docs.native() || !docs.launcher_matches(None))
+    {
+        return Ok(None);
+    }
     let Some(version) = run.flow_version else {
         return Ok(None);
     };
@@ -666,6 +692,7 @@ pub struct Ask<'a> {
 pub enum Outcome {
     /// A queued or running native job still depends on this graph and its libraries.
     StockRunOpen,
+    OverlappingFlow,
     AdoptionChanged,
     /// Every act confirmed: what Tdarr holds after, read again, against what was written. `None`:
     /// Tdarr could not be read back.
@@ -705,6 +732,9 @@ pub async fn write(
     let hash = ask.written.hash();
     let mut tx = journal.begin(pool).await?;
     store::lock_flow(tx.conn(), ask.key).await?;
+    if store::overlapping_flow(tx.conn(), ask.key, ask.service).await? {
+        return Ok(Outcome::OverlappingFlow);
+    }
     let restoring = (ask.kind == "restore").then_some((ask.version, hash.as_str()));
     let usage = store::stock_use(tx.conn(), ask.key, ask.service, restoring).await?;
     if usage.blocks_restore || (usage.open && restoring.is_none()) {
@@ -1034,11 +1064,12 @@ fn runs_in(open: &[Run], folders: &[String]) -> bool {
 async fn removal_act(
     sender: &Outbox,
     tx: &mut JournalTx,
-    act: NewAct,
+    mut act: NewAct,
     kind: DocumentKind,
     id: &str,
     step: &str,
 ) -> Result<RemovalStep, sqlx::Error> {
+    act.request["retiring"] = json!(true);
     let what = label_of(&act.action, &act.request);
     Ok(match sender.enqueue(tx, act).await {
         Ok(Enqueued::New(a)) => RemovalStep::of(kind, id, step, Some(a.id), None),
@@ -1090,9 +1121,8 @@ pub async fn removal_pass(
         .filter(|id| flow_variant(key, id).is_some())
         .map(str::to_string)
         .collect();
-    let written: BTreeMap<String, Value> = store::last_apply(pool, key)
+    let written: BTreeMap<String, Value> = store::worker_apply(pool, key, service)
         .await?
-        .filter(|a| a.integration == service)
         .map(|a| {
             Documents::of_apply(&a)
                 .libraries
@@ -1127,6 +1157,12 @@ pub async fn removal_pass(
         true,
     );
     let mut tx = journal.begin(pool).await?;
+    store::lock_flow(tx.conn(), key).await?;
+    if !store::still_removed(tx.conn(), key).await?
+        || store::overlapping_flow(tx.conn(), key, service).await?
+    {
+        return Ok(Vec::new());
+    }
     let mut steps = Vec::new();
     for l in &held {
         let id = l["_id"].as_str().unwrap_or_default();
@@ -1288,6 +1324,23 @@ mod tests {
                 json!({"_id": "singularr-a-plex", "folder": "/q/a", "flowId": "singularr-a"}),
             )],
         }
+    }
+
+    #[test]
+    fn an_applied_toolkit_graph_still_needs_the_launcher_it_names() {
+        let mut docs = written();
+        docs.flow["flowPlugins"] = json!([
+            {"pluginName":"inputFile"},
+            {"pluginName":"runCli","inputsDB":{"customCliPath":"/tools/run"}}
+        ]);
+        assert!(docs.launcher_matches(Some("/tools/run")));
+        assert!(!docs.launcher_matches(None));
+        assert!(!docs.launcher_matches(Some("/tools/other")));
+        docs.flow["flowPlugins"] = json!([{"pluginName":"runHealthCheck"}]);
+        assert!(docs.launcher_matches(None));
+        docs.flow["flowPlugins"] = json!([{"pluginName":singularr_core::flow::native::MOVE}]);
+        assert!(docs.native());
+        assert!(docs.launcher_matches(None));
     }
 
     #[test]

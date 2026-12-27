@@ -10,7 +10,7 @@
 //! | NZBGet | usenet | `POST /jsonrpc` with `listgroups`, `history`, `status` | basic |
 //!
 //! qBittorrent and SABnzbd declare one act, `grab`: adding a release the client fetches by its
-//! link, passed only while that action's access is `act` ([`super::access`]). Every other call
+//! link, passed only while that action's access is `act` (`access`). Every other call
 //! reads. Transmission, Deluge and NZBGet declare no act: they are read-only whatever their
 //! access says.
 //!
@@ -18,45 +18,30 @@
 //! [`HISTORY_DAYS`] days, at most a limit of them ([`history_window`]). The listing carries the
 //! window's edge. A job past the edge is not listed. Its absence is no removal.
 
+use super::DownloadClient;
 use super::access::Action;
-use super::deluge::Deluge;
-use super::nzbget::Nzbget;
-use super::qbit::Qbit;
-use super::sabnzbd::Sabnzbd;
-use super::transmission::Transmission;
-use super::{ClientDownload, DownloadClient};
 use crate::core::config::{ClientKind, DownloadClientConfig};
 use crate::core::outbound::{Calls, Outbound};
-use chrono::{DateTime, TimeDelta, Utc};
-use std::cmp::Reverse;
+use singularr_connector_downloads as family;
+pub use singularr_connector_downloads::{HISTORY_DAYS, history_window};
 use std::sync::Arc;
 
-/// How far back a usenet client's history is read, in days. A job that finished earlier is past
-/// the window.
-pub const HISTORY_DAYS: i64 = 7;
-
-/// The calls the adapter of a type declares: what its host takes beyond GET, and which GETs
-/// where the service takes only some.
-pub fn calls(kind: ClientKind) -> Calls {
+fn registration(kind: ClientKind) -> &'static family::Registration {
     match kind {
-        ClientKind::Qbittorrent => super::qbit::calls(),
-        ClientKind::Transmission => super::transmission::calls(),
-        ClientKind::Deluge => super::deluge::calls(),
-        ClientKind::Sabnzbd => super::sabnzbd::calls(),
-        ClientKind::Nzbget => super::nzbget::calls(),
+        ClientKind::Qbittorrent => &family::QBITTORRENT,
+        ClientKind::Transmission => &family::TRANSMISSION,
+        ClientKind::Deluge => &family::DELUGE,
+        ClientKind::Sabnzbd => &family::SABNZBD,
+        ClientKind::Nzbget => &family::NZBGET,
     }
 }
 
-/// The actions the adapter of a type declares: `grab` for qBittorrent and SABnzbd, none for the
-/// others.
+pub fn calls(kind: ClientKind) -> Calls {
+    (registration(kind).calls)()
+}
+
 pub fn actions(kind: ClientKind) -> &'static [Action] {
-    match kind {
-        ClientKind::Qbittorrent => super::qbit::ACTIONS,
-        ClientKind::Transmission => super::transmission::ACTIONS,
-        ClientKind::Deluge => super::deluge::ACTIONS,
-        ClientKind::Sabnzbd => super::sabnzbd::ACTIONS,
-        ClientKind::Nzbget => super::nzbget::ACTIONS,
-    }
+    registration(kind).manifest.actions
 }
 
 impl DownloadClientConfig {
@@ -72,42 +57,43 @@ pub fn adapter(config: &DownloadClientConfig, out: &Outbound) -> Option<Arc<dyn 
     if !config.configured() {
         return None;
     }
-    let out = out.clone();
-    let made: Arc<dyn DownloadClient> = match config.kind {
-        ClientKind::Qbittorrent => Arc::new(Qbit::new(config, out)?),
-        ClientKind::Transmission => Arc::new(Transmission::new(config, out)?),
-        ClientKind::Deluge => Arc::new(Deluge::new(config, out)?),
-        ClientKind::Sabnzbd => Arc::new(Sabnzbd::new(config, out)?),
-        ClientKind::Nzbget => Arc::new(Nzbget::new(config, out)?),
-    };
-    Some(made)
+    let endpoints = Configured(config, out);
+    (registration(config.kind).connect)(config.id.clone(), &endpoints)
 }
 
-/// The jobs of a usenet client's history that its window holds, and the window's edge.
-///
-/// A job still being worked on (no completion time) is kept. Of the finished jobs, those that
-/// completed in the last [`HISTORY_DAYS`] days are kept, newest first and at most `limit`. The
-/// edge is the start of the window. When the client's answer held only part of its history
-/// (`cut`) or `limit` left jobs out, the edge is the oldest finished job kept, if that is later.
-pub fn history_window(
-    jobs: Vec<ClientDownload>,
-    now: DateTime<Utc>,
-    limit: usize,
-    cut: bool,
-) -> (Vec<ClientDownload>, DateTime<Utc>) {
-    let start = now - TimeDelta::days(HISTORY_DAYS);
-    let (mut finished, mut kept): (Vec<ClientDownload>, Vec<ClientDownload>) =
-        jobs.into_iter().partition(|j| j.completed_at.is_some());
-    finished.retain(|j| j.completed_at.is_some_and(|t| t >= start));
-    finished.sort_by_key(|j| Reverse(j.completed_at));
-    let cut = cut || finished.len() > limit;
-    finished.truncate(limit);
-    let edge = match finished.last().and_then(|j| j.completed_at) {
-        Some(oldest) if cut => oldest.max(start),
-        _ => start,
-    };
-    kept.extend(finished);
-    (kept, edge)
+struct Configured<'a>(&'a DownloadClientConfig, &'a Outbound);
+
+impl family::Endpoints for Configured<'_> {
+    fn qbit(&self) -> Option<Arc<dyn family::qbit::Endpoint>> {
+        Some(Arc::new(super::qbit::Configured::new(
+            self.0,
+            self.1.clone(),
+        )?))
+    }
+    fn transmission(&self) -> Option<Arc<dyn family::transmission::Endpoint>> {
+        Some(Arc::new(super::transmission::Configured::new(
+            self.0,
+            self.1.clone(),
+        )?))
+    }
+    fn deluge(&self) -> Option<Arc<dyn family::deluge::Endpoint>> {
+        Some(Arc::new(super::deluge::Configured::new(
+            self.0,
+            self.1.clone(),
+        )?))
+    }
+    fn sabnzbd(&self) -> Option<Arc<dyn family::sabnzbd::Endpoint>> {
+        Some(Arc::new(super::sabnzbd::Configured::new(
+            self.0,
+            self.1.clone(),
+        )?))
+    }
+    fn nzbget(&self) -> Option<Arc<dyn family::nzbget::Endpoint>> {
+        Some(Arc::new(super::nzbget::Configured::new(
+            self.0,
+            self.1.clone(),
+        )?))
+    }
 }
 
 /// The readers of a client's answers: the SDK's, at their old paths.
@@ -115,8 +101,57 @@ pub use singularr_sdk::read::{count, number, safe_name, text, tracker_host, unix
 
 #[cfg(test)]
 mod tests {
+    use super::super::ClientDownload;
     use super::*;
     use crate::core::outbound::Allowlist;
+    use chrono::{DateTime, TimeDelta, Utc};
+
+    #[tokio::test]
+    async fn a_download_client_never_uses_another_integrations_registration() {
+        use crate::core::outbound::Method;
+        use crate::core::outbound::recorded::Recorded;
+        for kind in ClientKind::ALL {
+            let base = "http://192.0.2.42:8080/downloads";
+            let config = DownloadClientConfig {
+                id: "chosen".into(),
+                kind,
+                url: Some(base.into()),
+                user: Some("fixture".into()),
+                secret: Some("test-only".into()),
+            };
+            let recorded = Recorded::new();
+            let mut rules = Allowlist::default();
+            rules.allow_integration("other", base, calls(kind)).unwrap();
+            let client =
+                adapter(&config, &Outbound::with_transport(rules, recorded.clone())).unwrap();
+            let _ = client.downloads().await;
+            assert!(recorded.calls_sent().is_empty(), "{}", kind.as_str());
+            // A nested registration can even use the same display label.
+            if matches!(kind, ClientKind::Sabnzbd | ClientKind::Qbittorrent) {
+                let mut rules = Allowlist::default();
+                let path = if kind == ClientKind::Sabnzbd {
+                    "/api"
+                } else {
+                    "/api/v2/torrents/info"
+                };
+                rules
+                    .allow_integration("chosen", base, calls(kind))
+                    .unwrap();
+                rules
+                    .allow_integration("chosen", &format!("{base}{path}"), Calls::default())
+                    .unwrap();
+                recorded.answer(Method::Get, path, 200, "[]");
+                let open = DownloadClientConfig {
+                    user: None,
+                    ..config
+                };
+                let shadowed =
+                    adapter(&open, &Outbound::with_transport(rules, recorded.clone())).unwrap();
+                assert!(shadowed.downloads().await.is_err());
+                assert!(recorded.calls_sent().is_empty());
+            }
+        }
+    }
 
     #[test]
     fn readings_are_lenient_and_say_nothing_for_nothing() {

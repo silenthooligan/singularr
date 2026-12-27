@@ -314,7 +314,7 @@ async fn a_movie_and_one_episode_of_a_season_pack_are_copied_into_empty_slots() 
         return;
     };
     switch_on(&fx).await;
-    feature_download(&fx, "films", "PAPA1").await;
+    let movie_act = feature_download(&fx, "films", "PAPA1").await;
     library(&fx, "series", "show", "Series", true).await;
     for n in 1..=3 {
         video(&fx.downloads.join(SHOW).join(format!(
@@ -326,7 +326,7 @@ async fn a_movie_and_one_episode_of_a_season_pack_are_copied_into_empty_slots() 
         .join("Series/Fixture Show (2001) {tvdb-74343}/Season 01");
     let neighbor = season.join("Fixture Show (2001) - S01E01 - Episode 1 [WEBDL-1080p]-OLD.mkv");
     video(&neighbor);
-    grab(&fx, &show_grab("PAPA2"), "confirmed", true).await;
+    let episode_act = grab(&fx, &show_grab("PAPA2"), "confirmed", true).await;
     download(&fx, "PAPA2", &fx.content(SHOW), 1.0).await;
     let (downloads, held) = (
         entries(&fx.downloads),
@@ -383,6 +383,62 @@ async fn a_movie_and_one_episode_of_a_season_pack_are_copied_into_empty_slots() 
         .await
         .unwrap();
     assert_eq!(states, ["placed", "placed"], "open for the media server");
+    // While the media server has not listed the videos, verify each placement
+    // by the worker receipt and sampled content. Only the test writes captions.
+    let titles: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM titles WHERE tmdb_id IN (4242,4343)")
+            .fetch_one(fx.pool())
+            .await
+            .unwrap();
+    assert_eq!(titles, 0);
+    let app = routes::router(fx.st.clone());
+    let (reader, _) = granted(&fx.st, "Library only", vec![Grant::whole(Area::Library)]).await;
+    let (operator, _) = granted(
+        &fx.st,
+        "Library and downloads",
+        vec![Grant::whole(Area::Library), Grant::whole(Area::Acquire)],
+    )
+    .await;
+    for (kind, tmdb, destination, act) in [
+        ("movie", 4242, &files[0].0, movie_act),
+        ("show", 4343, &files[1].0, episode_act),
+    ] {
+        let path = format!("/api/v1/metadata/titles/{kind}/{tmdb}");
+        let caption = Path::new(destination).with_extension("en.forced.sdh.srt");
+        std::fs::write(&caption, b"fixture").unwrap();
+        let answer = super::get_ok(&app, &path).await;
+        let placed = &answer["placedFiles"];
+        assert_eq!(placed.as_array().map(Vec::len), Some(1), "{answer}");
+        assert_eq!(placed[0]["deliveryAct"], act);
+        let (status, _, limited) = call(
+            &app,
+            "GET",
+            &path,
+            &[("authorization", operator.as_str())],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(limited["placedFiles"][0]["fileName"], placed[0]["fileName"]);
+        assert!(limited["placedFiles"][0].get("deliveryAct").is_none());
+        assert_eq!(
+            placed[0]["sidecars"]["tracks"],
+            json!([{"language":"en","codec":"srt","forced":true,"sdh":true}])
+        );
+        let (status, _, body) = call(
+            &app,
+            "GET",
+            &path,
+            &[("authorization", reader.as_str())],
+            None,
+        )
+        .await;
+        assert!(matches!(status, StatusCode::OK | StatusCode::FORBIDDEN));
+        assert!(body["placedFiles"].is_null());
+        std::fs::remove_file(caption).unwrap();
+        let refreshed = super::get_ok(&app, &path).await;
+        assert_eq!(refreshed["placedFiles"][0]["sidecars"]["tracks"], json!([]));
+    }
     let acts = place_acts(&fx).await;
     assert_eq!(acts.len(), 2);
     assert!(
@@ -1166,6 +1222,430 @@ async fn a_slot_taken_between_the_check_and_the_link_is_never_written() {
     fx.db.drop_db().await;
 }
 
+/// Startup prunes retired integrations before the import pass reads its
+/// own access book. A socket is listed separately from remote clients.
+#[tokio::test]
+async fn restart_keeps_placement_only_while_the_worker_is_listed() {
+    use singularr::api::state::prune_unconfigured;
+
+    let Some(fx) = fixture_with(
+        "place_restart",
+        &[
+            ("SINGULARR_PLACEMENT_SOCKET", "/run/fixture/worker.sock"),
+            ("QBIT_URL", "http://downloads.example:8080"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let config = &fx.st.config;
+    let journal = &fx.st.journal;
+    assert!(!config.integrations.is_empty());
+    let fresh = || deps_of(&fx.st).access;
+    let initial = fresh();
+    initial.load(fx.pool()).await.unwrap();
+    assert!(!initial.allows("placement", "place"));
+
+    switch_on(&fx).await;
+    let kept = prune_unconfigured(fx.pool(), journal, config)
+        .await
+        .unwrap();
+    assert_eq!(kept.access, 0, "{kept:?}");
+    let restarted = fresh();
+    restarted.load(fx.pool()).await.unwrap();
+    assert!(restarted.allows("placement", "place"));
+
+    let mut without = config.clone();
+    without.placement_socket = None;
+    let removed = prune_unconfigured(fx.pool(), journal, &without)
+        .await
+        .unwrap();
+    assert_eq!(removed.access, 1, "{removed:?}");
+    // Listing the worker again must not restore the old grant.
+    let returned = fresh();
+    returned.load(fx.pool()).await.unwrap();
+    assert!(!returned.allows("placement", "place"));
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn a_remote_client_named_placement_cannot_share_the_workers_permission() {
+    use singularr::api::state::prune_unconfigured;
+    use singularr::engines::store;
+
+    let Some(fx) = fixture_with(
+        "place_shared_id",
+        &[
+            ("SINGULARR_PLACEMENT_SOCKET", "/run/fixture/worker.sock"),
+            ("QBIT_URL", "http://downloads.example:8080"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let journal = &fx.st.journal;
+    switch_on(&fx).await;
+    // A remote connector can use this ID in the instance file. Its own
+    // grant stays while it is listed, even if the socket is also configured.
+    let mut remote = fx.st.config.clone();
+    remote
+        .integrations
+        .iter_mut()
+        .find(|i| i.id == "qbittorrent")
+        .unwrap()
+        .id = "placement".to_string();
+    let mut conn = fx.pool().acquire().await.unwrap();
+    for action in ["export-recording", "replace-recording"] {
+        store::save_access(&mut conn, "placement", action, "act", "user:owner")
+            .await
+            .unwrap();
+    }
+    store::save_access(&mut conn, "placement", "grab", "act", "user:owner")
+        .await
+        .unwrap();
+    drop(conn);
+    let removed = prune_unconfigured(fx.pool(), journal, &remote)
+        .await
+        .unwrap();
+    assert_eq!(removed.access, 3);
+    let saved = store::saved_access(fx.pool()).await.unwrap();
+    assert_eq!(
+        saved,
+        vec![(
+            "placement".to_string(),
+            "grab".to_string(),
+            "act".to_string()
+        )]
+    );
+
+    // A legacy all-actions row predates the worker. It must never be
+    // expanded into permission to place files when the worker returns.
+    let mut conn = fx.pool().acquire().await.unwrap();
+    store::save_access(&mut conn, "placement", "*", "act", "user:owner")
+        .await
+        .unwrap();
+    drop(conn);
+    let clean = prune_unconfigured(fx.pool(), journal, &fx.st.config)
+        .await
+        .unwrap();
+    assert_eq!(clean.access, 2);
+    let returned = deps_of(&fx.st).access;
+    returned.load(fx.pool()).await.unwrap();
+    assert!(!returned.allows("placement", "place"));
+    assert!(store::saved_access(fx.pool()).await.unwrap().is_empty());
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn recording_outputs_require_separate_owner_permissions() {
+    use singularr::api::state::prune_unconfigured;
+    use singularr::engines::store;
+    let top = Folder::new("recording_permissions-worker");
+    let socket = socket_in(&top.0).display().to_string();
+    let Some(fx) = fixture_with(
+        "recording_permissions",
+        &[
+            ("SINGULARR_PLACEMENT_SOCKET", socket.as_str()),
+            ("QBIT_URL", "http://downloads.example:8080"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let _worker = start(&top.0, &[&fx.movies, &fx.shows], &fx.downloads);
+    let app = routes::router(fx.st.clone());
+    let path = "/api/v1/integrations/placement";
+    let (settings, _) = granted(&fx.st, "settings", vec![Grant::whole(Area::Settings)]).await;
+    let key: &[(&str, &str)] = &[("authorization", settings.as_str())];
+    let export = "export-recording";
+    let replace = "replace-recording";
+    let book = &fx.st.engines.access;
+    let peer = deps_of(&fx.st).access;
+    let (status, _, grants) = call(&app, "GET", "/api/v1/keys/grants", OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{grants}");
+    assert!(grants.to_string().contains("\"placement\""));
+    for action in [export, replace, "replace-import"] {
+        assert!(!grants.to_string().contains(action));
+        assert!(!book.allows("placement", action));
+    }
+    // A blanket choice predating recordings can only enable downloads.
+    let mut conn = fx.pool().acquire().await.unwrap();
+    store::save_access(&mut conn, "placement", "*", "act", "user:owner")
+        .await
+        .unwrap();
+    drop(conn);
+    peer.load(fx.pool()).await.unwrap();
+    for action in [export, replace, "replace-import"] {
+        assert!(!peer.allows("placement", action));
+    }
+    prune_unconfigured(fx.pool(), &fx.st.journal, &fx.st.config)
+        .await
+        .unwrap();
+    let (status, _, detail) = call(&app, "PATCH", path, OWNER, Some(r#"{"access":"act"}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(book.allows("placement", "place"));
+    for action in [export, replace, "replace-import"] {
+        assert!(!book.allows("placement", action));
+        assert!(detail.to_string().contains(action), "{detail}");
+        let body = json!({"actions":{(action):"act"}}).to_string();
+        let (status, _, problem) = call(&app, "PATCH", path, key, Some(&body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert!(!book.allows("placement", action));
+        let (status, _, detail) = call(&app, "PATCH", path, OWNER, Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert!(book.allows("placement", action));
+        assert!(
+            peer.refresh_named(fx.pool(), "placement", action)
+                .await
+                .unwrap()
+        );
+    }
+    let kept = prune_unconfigured(fx.pool(), &fx.st.journal, &fx.st.config)
+        .await
+        .unwrap();
+    assert_eq!(kept.access, 0);
+    let restarted = deps_of(&fx.st).access;
+    restarted.load(fx.pool()).await.unwrap();
+    assert!(restarted.allows("placement", export));
+    assert!(restarted.allows("placement", replace));
+    let (status, _, detail) = call(
+        &app,
+        "PATCH",
+        path,
+        OWNER,
+        Some(r#"{"actions":{"replace-recording":"read"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(
+        !peer
+            .refresh_named(fx.pool(), "placement", replace)
+            .await
+            .unwrap()
+    );
+    assert!(!peer.allows("placement", replace));
+    assert!(
+        peer.refresh_named(fx.pool(), "placement", export)
+            .await
+            .unwrap()
+    );
+    assert!(book.allows("placement", "place"));
+    let (status, _, detail) = call(&app, "PATCH", path, OWNER, Some(r#"{"access":"read"}"#)).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(
+        !peer
+            .refresh_named(fx.pool(), "placement", export)
+            .await
+            .unwrap()
+    );
+    assert!(!book.allows("placement", "place"));
+    let (status, _, detail) = call(
+        &app,
+        "PATCH",
+        path,
+        OWNER,
+        Some(r#"{"actions":{"export-recording":"act","replace-recording":"act"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let mut without = fx.st.config.clone();
+    without.placement_socket = None;
+    prune_unconfigured(fx.pool(), &fx.st.journal, &without)
+        .await
+        .unwrap();
+    restarted.load(fx.pool()).await.unwrap();
+    assert!(!restarted.allows("placement", export));
+    assert!(!restarted.allows("placement", replace));
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn recording_permissions_survive_conflicting_owners() {
+    use singularr::api::state::prune_unconfigured;
+    use singularr::engines::{service::EngineSet, store};
+    use singularr::lifecycle::plex_runtime::Lease;
+    use sqlx::ConnectOptions;
+    use std::collections::BTreeMap;
+    let Some(db) = super::TestDb::new("recording_leases").await else {
+        return;
+    };
+    let url = db.pool.connect_options().to_url_lossy();
+    let env = BTreeMap::from([("DATABASE_URL", url.as_str())]);
+    let gone = super::Config::from(&env).unwrap();
+    let mut owner = gone.clone();
+    owner.placement_socket = Some("/tmp/recording-test.sock".into());
+    let mut collision = super::Config::from(&BTreeMap::from([
+        ("DATABASE_URL", url.as_str()),
+        ("PROWLARR_URL", "http://indexers:9696"),
+        ("PROWLARR_API_KEY", "test-indexers"),
+    ]))
+    .unwrap();
+    collision.integrations.first_mut().unwrap().id = "placement".to_owned();
+    collision.placement_socket = owner.placement_socket.clone();
+    let out = super::outbound(super::Recorded::new());
+    let mut active = Lease::acquire(&owner, 0).await.unwrap();
+    active
+        .start_requests(
+            &EngineSet::from_config(&owner, &out),
+            true,
+            &owner.request_rules,
+        )
+        .await
+        .unwrap();
+    let mut conn = db.pool.acquire().await.unwrap();
+    for action in ["place", "export-recording", "replace-recording"] {
+        store::save_access(&mut conn, "placement", action, "act", "user:owner")
+            .await
+            .unwrap();
+    }
+    drop(conn);
+    let journal = super::Journal::new();
+    for (config, compatible) in [(&owner, true), (&gone, false), (&collision, false)] {
+        let mut peer = Lease::acquire(config, 0).await.unwrap();
+        let joined = peer
+            .start_requests(
+                &EngineSet::from_config(config, &out),
+                true,
+                &config.request_rules,
+            )
+            .await;
+        if joined.is_ok() {
+            prune_unconfigured(&db.pool, &journal, config)
+                .await
+                .unwrap();
+        }
+        assert_eq!(store::saved_access(&db.pool).await.unwrap().len(), 3);
+        assert_eq!(joined.is_ok(), compatible);
+    }
+    drop(active);
+    // Dropping a dedicated connection closes its socket. PostgreSQL releases
+    // the session locks when it processes that close. Wait for the same
+    // request lock used by lifecycle::store::request_run before changing roles.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(0x5350470052455153_i64)
+            .execute(&db.pool),
+    )
+    .await
+    .expect("previous owner leases did not release the request lock")
+    .unwrap();
+    let mut next = Lease::acquire(&gone, 0).await.unwrap();
+    next.start_requests(
+        &EngineSet::from_config(&gone, &out),
+        true,
+        &gone.request_rules,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        prune_unconfigured(&db.pool, &journal, &gone)
+            .await
+            .unwrap()
+            .access,
+        3
+    );
+    assert!(store::saved_access(&db.pool).await.unwrap().is_empty());
+    drop(next);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn recording_permissions_retire_without_a_download_client() {
+    use singularr::api::state::prune_unconfigured;
+    use singularr::engines::store;
+    let Some((fx, _top, _worker)) = with_worker("recording_retire").await else {
+        return;
+    };
+    let mut gone = fx.st.config.clone();
+    gone.integrations.clear();
+    gone.placement_socket = None;
+    let mut index = super::Config::from(&std::collections::BTreeMap::from([
+        ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
+        ("PROWLARR_URL", "http://indexers:9696"),
+        ("PROWLARR_API_KEY", "test-indexers"),
+    ]))
+    .unwrap();
+    index.integrations.first_mut().unwrap().id = "placement".to_owned();
+    for config in [&gone, &index] {
+        let mut conn = fx.pool().acquire().await.unwrap();
+        for action in ["export-recording", "replace-recording"] {
+            store::save_access(&mut conn, "placement", action, "act", "user:owner")
+                .await
+                .unwrap();
+        }
+        store::save_access(&mut conn, "other", "search", "act", "user:owner")
+            .await
+            .unwrap();
+        drop(conn);
+        let report = prune_unconfigured(fx.pool(), &fx.st.journal, config)
+            .await
+            .unwrap();
+        assert_eq!(report.access, 2);
+        let restored = deps_of(&fx.st).access;
+        restored.load(fx.pool()).await.unwrap();
+        assert!(!restored.allows("placement", "export-recording"));
+        assert!(!restored.allows("placement", "replace-recording"));
+        assert!(
+            store::saved_access(fx.pool())
+                .await
+                .unwrap()
+                .iter()
+                .any(|(id, _, _)| id == "other")
+        );
+    }
+    fx.db.drop_db().await;
+}
+
+#[tokio::test]
+async fn recording_permissions_follow_a_peer_in_settings() {
+    let Some((fx, top, _worker)) = with_worker("recording_peers").await else {
+        return;
+    };
+    let socket = socket_in(&top.0).display().to_string();
+    let app = routes::router(fx.st.clone());
+    let peer = routes::router(super::state_on(
+        fx.pool(),
+        super::Journal::new(),
+        &[("SINGULARR_PLACEMENT_SOCKET", socket.as_str())],
+        super::Recorded::new(),
+    ));
+    let path = "/api/v1/integrations/placement";
+    for (export, replace) in [("act", "read"), ("read", "act"), ("read", "read")] {
+        let patch =
+            json!({"actions":{"export-recording":export,"replace-recording":replace}}).to_string();
+        let (status, _, detail) = call(&app, "PATCH", path, OWNER, Some(&patch)).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        for url in ["/api/v1/integrations", path] {
+            let (status, _, panel) = call(&peer, "GET", url, OWNER, None).await;
+            assert_eq!(status, StatusCode::OK, "{panel}");
+            let worker = if url == path {
+                &panel
+            } else {
+                panel["integrations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|i| i["id"] == "placement")
+                    .unwrap()
+            };
+            for (key, expected) in [("export-recording", export), ("replace-recording", replace)] {
+                let row = worker["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["id"] == key)
+                    .unwrap();
+                assert_eq!(row["access"], expected, "{url} {key}");
+            }
+        }
+    }
+    fx.db.drop_db().await;
+}
+
 #[tokio::test]
 async fn switching_place_on_is_the_owner_s_alone() {
     let Some((fx, _top, _worker)) = with_worker("place_switch").await else {
@@ -1704,4 +2184,442 @@ fn the_import_code_writes_no_file() {
         read += 1;
     }
     assert!(read >= 5, "{read} files read");
+}
+
+pub(super) async fn allow_replacement(fx: &Fx, on: bool) {
+    let body = json!({"actions":{"place":"act","replace-import":if on {"act"}else{"read"}}});
+    let (status, _, detail) = call(
+        &routes::router(fx.st.clone()),
+        "PATCH",
+        "/api/v1/integrations/placement",
+        OWNER,
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+}
+
+pub(super) async fn upgrade_request(fx: &Fx, input: Value, expected: StatusCode) -> Value {
+    let (row, files) = only(fx.pool()).await;
+    let path = format!("/api/v1/imports/{}/upgrade", row.id);
+    let body =
+        json!({"ordinal":files.iter().find(|f|f.kind=="video").unwrap().ordinal,"confirm":input});
+    let (status, _, answer) = call(
+        &routes::router(fx.st.clone()),
+        "POST",
+        &path,
+        OWNER,
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, expected, "{answer} {row:?} {files:?}");
+    answer
+}
+
+pub(super) async fn upgrade_act(fx: &Fx) -> i64 {
+    sqlx::query_scalar("SELECT id FROM acts WHERE action='replace-import'")
+        .fetch_one(fx.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn replacement_is_owner_confirmed_and_the_worker_keeps_the_exact_original() {
+    for show in [false, true] {
+        let Some((fx, top, worker)) = with_worker(if show {
+            "upgrade_episode"
+        } else {
+            "upgrade_movie"
+        })
+        .await
+        else {
+            return;
+        };
+        switch_on(&fx).await;
+        let root = if show { &fx.shows } else { &fx.movies };
+        let original = if show {
+            library(&fx, "series", "show", "Series", true).await;
+            video(&fx.downloads.join(SHOW).join(episode_name(2)));
+            grab(&fx, &show_grab("UPGRADE2"), "confirmed", true).await;
+            download(&fx, "UPGRADE2", &fx.content(SHOW), 1.0).await;
+            root.join("Series/Fixture Show (2001) {tvdb-74343}/Season 01/Fixture Show (2001) - S01E02 - 1280x720 - Episode 2 [WEBDL-720p]-OLD.mkv")
+        } else {
+            feature_download(&fx, "films", "UPGRADE1").await;
+            root.join(
+                "Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv",
+            )
+        };
+        let neighbor = if show {
+            let path =
+                original.with_file_name("Fixture Show (2001) - S01E01 [WEBDL-720p]-KEEP.mkv");
+            video(&path);
+            let bytes = grow(&path, 244);
+            Some((path, bytes))
+        } else {
+            None
+        };
+        video(&original);
+        let old = grow(&original, 320);
+        settle(&fx.deps).await;
+        let (row, files) = only(fx.pool()).await;
+        assert_eq!(
+            row.wait_reason.as_deref(),
+            Some("Upgrade held"),
+            "{row:?} {files:?}"
+        );
+        let downloads = entries(&fx.downloads);
+        upgrade_request(&fx, Value::Null, StatusCode::FORBIDDEN).await;
+        allow_replacement(&fx, true).await;
+        let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::All)]).await;
+        let path = format!("/api/v1/imports/{}/upgrade", row.id);
+        let (status, _, _) = call(
+            &routes::router(fx.st.clone()),
+            "POST",
+            &path,
+            &[("authorization", &token)],
+            Some(r#"{"ordinal":0}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let review = upgrade_request(&fx, Value::Null, StatusCode::OK).await;
+        assert_eq!(review["queued"], false);
+        assert_eq!(review["original"]["path"], original.to_str().unwrap());
+        let mut stale = review.clone();
+        stale["destination"] = json!("another.mkv");
+        upgrade_request(&fx, stale, StatusCode::BAD_REQUEST).await;
+        assert_eq!(std::fs::read(&original).unwrap(), old);
+        assert_eq!(
+            upgrade_request(&fx, review.clone(), StatusCode::OK).await["queued"],
+            true
+        );
+        upgrade_request(&fx, review, StatusCode::BAD_REQUEST).await;
+        let id = upgrade_act(&fx).await;
+        let intent = intent_of(&fx).await;
+        assert_eq!(intent.original, original);
+        fx.deps.outbox.send(id).await.unwrap();
+        assert_eq!(act_state(&fx, id).await.0, "sent");
+        drop(worker);
+        let _again = start(&top.0, &[&fx.movies, &fx.shows], &fx.downloads);
+        let restarted = deps_of(&fx.st);
+        restarted.outbox.confirm(id, 1, 1).await.unwrap();
+        look_now(&fx).await;
+        settle(&restarted).await;
+        let (placed, files) = only(fx.pool()).await;
+        assert_eq!(placed.state, "placed", "{files:?}");
+        let f = files.iter().find(|f| f.state == "placed").unwrap();
+        let receipt = f.receipt.as_ref().unwrap();
+        assert_eq!(receipt["id"], intent.id.to_string());
+        let app = routes::router(fx.st.clone());
+        let path = format!("/api/v1/imports/{}", row.id);
+        let (status, _, item) = call(&app, "GET", &path, OWNER, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(item.to_string().contains(".singularr-recovery"));
+        assert!(item.to_string().contains(&intent.id.to_string()));
+        for endpoint in [&path[..], "/api/v1/events"] {
+            let (status, _, item) =
+                call(&app, "GET", endpoint, &[("authorization", &token)], None).await;
+            assert_eq!(status, StatusCode::OK, "{item}");
+            assert!(!item.to_string().contains(&intent.id.to_string()));
+            assert!(!item.to_string().contains("native_replacement"));
+        }
+        let leaked:i64=sqlx::query_scalar("SELECT count(*) FROM events WHERE body->>'act'=$1 AND subject_type<>'native_replacement'").bind(id.to_string()).fetch_one(fx.pool()).await.unwrap();
+        assert_eq!(leaked, 0);
+        let backup = root
+            .join(".singularr-recovery")
+            .join(intent.id.to_string())
+            .join("original");
+        assert_eq!(std::fs::read(&backup).unwrap(), old);
+        assert_eq!(
+            std::fs::read(&intent.destination).unwrap(),
+            std::fs::read(&intent.staged).unwrap()
+        );
+        assert_eq!(entries(&fx.downloads), downloads);
+        let before = entries(root);
+        let path = format!("/api/v1/imports/{}/retry", row.id);
+        call(&routes::router(fx.st.clone()), "POST", &path, OWNER, None).await;
+        settle(&restarted).await;
+        assert_eq!(act_state(&fx, id).await, ("confirmed".into(), 1));
+        assert_eq!(entries(root), before);
+        {
+            // Operator rehearsal only. Preserve both files and never overwrite
+            // an occupied destination. The worker exposes no restore command.
+            let recovery = backup.parent().unwrap();
+            let parked = recovery.join("replacement");
+            std::fs::hard_link(&intent.destination, &parked).unwrap();
+            assert_eq!(
+                std::fs::hard_link(&backup, &intent.destination)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            std::fs::remove_file(&intent.destination).unwrap();
+            std::fs::hard_link(&backup, &original).unwrap();
+            assert_eq!(std::fs::read(&original).unwrap(), old);
+            assert_eq!(
+                std::fs::read(&parked).unwrap(),
+                std::fs::read(&intent.staged).unwrap()
+            );
+            if let Some((path, bytes)) = neighbor {
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+            } else {
+                super::native_server::restored_movie(&fx, &original).await;
+            }
+            assert_eq!(entries(&fx.downloads), downloads);
+        }
+        fx.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_refuses_ambiguity_and_checks_permissions_and_identity_again_at_send() {
+    for case in [
+        "duplicate",
+        "editions",
+        "incoming_cut",
+        "incoming_id",
+        "changed",
+        "permission",
+        "revision",
+        "source",
+        "protected",
+        "profile",
+        "blocked",
+    ] {
+        let name = format!("upgrade_{case}");
+        let Some((fx, _top, _worker)) = with_worker(&name).await else {
+            return;
+        };
+        allow_replacement(&fx, true).await;
+        feature_download(&fx, "films", "UPGRADEN").await;
+        if matches!(case, "incoming_cut" | "incoming_id") {
+            let dir = fx.downloads.join(FILM);
+            let incoming = if case == "incoming_cut" {
+                "video {edition-Extended}.mkv"
+            } else {
+                "video {tmdb-9999}.mkv"
+            };
+            std::fs::rename(dir.join(format!("{FILM}.mkv")), dir.join(incoming)).unwrap();
+        }
+        let folder = fx.movies.join("Films/Fixture Film (1999) {tmdb-4242}");
+        let original = folder.join(if case == "editions" {
+            "Fixture Film (1999) {edition-Theatrical} {edition-Extended} [WEBDL-720p]-OLD.mkv"
+        } else {
+            "Fixture Film (1999) [WEBDL-720p]-OLD.mkv"
+        });
+        video(&original);
+        grow(&original, 220);
+        if case == "duplicate" {
+            video(&folder.join("Fixture Film (1999) [WEBDL-720p]-COPY.mkv"));
+        }
+        settle(&fx.deps).await;
+        if matches!(case, "editions" | "incoming_cut" | "incoming_id") {
+            upgrade_request(&fx, Value::Null, StatusCode::BAD_REQUEST).await;
+            assert!(original.exists());
+            fx.db.drop_db().await;
+            continue;
+        }
+        if case == "duplicate" {
+            upgrade_request(&fx, Value::Null, StatusCode::BAD_REQUEST).await;
+            assert_eq!(entries(&folder).len(), 2);
+            fx.db.drop_db().await;
+            continue;
+        }
+        let review = upgrade_request(&fx, Value::Null, StatusCode::OK).await;
+        upgrade_request(&fx, review.clone(), StatusCode::OK).await;
+        let id = upgrade_act(&fx).await;
+        match case {
+            "permission" => allow_replacement(&fx, false).await,
+            "protected" => {
+                sqlx::query("INSERT INTO processing_protections (kind,tmdb_id,reason,set_by) VALUES ('movie',4242,'Keep','user:owner')")
+                    .execute(fx.pool()).await.unwrap();
+            }
+            "profile" => {
+                let mut current = (*fx.deps.policy.current()).clone();
+                current.hash = "new policy".into();
+                fx.deps.policy.replace(current);
+            }
+            "changed" => rewrite(&original),
+            "source" => rewrite(Path::new(review["source"].as_str().unwrap())),
+            "revision" => {
+                sqlx::query("UPDATE defined_libraries SET revision=revision+1")
+                    .execute(fx.pool())
+                    .await
+                    .unwrap();
+            }
+            "blocked" => {
+                std::fs::write(review["destination"].as_str().unwrap(), b"another file").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = entries(&folder);
+        fx.deps.outbox.send(id).await.unwrap();
+        look_now(&fx).await;
+        settle(&fx.deps).await;
+        assert_eq!(entries(&folder), before, "{case}");
+        assert_eq!(act_state(&fx, id).await.0, "failed", "{case}");
+        assert_eq!(only(fx.pool()).await.0.state, "failed");
+        assert!(place_acts(&fx).await.is_empty());
+        fx.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_never_takes_a_neighboring_episode_with_it() {
+    let cases = [
+        "S01E01-02",
+        "S01E01-S01E02",
+        "S01E01-S01E03",
+        "S01E01E02",
+        "S01E02-03",
+        "S01E02-S01E03",
+        "S01E02.S02E01",
+        "S02E01-S01E02",
+        "S01E02-S01E03v2",
+        "1x02-1x03v2",
+        "S01E02-03v2",
+        "1x02-03",
+        "S01E02v2-03",
+        "S01E02 & 03",
+    ];
+    for (numbers, second_copy) in cases
+        .into_iter()
+        .map(|n| (n, false))
+        .chain([("S01E01-02", true), ("S01E01-S01E02", true)])
+    {
+        let Some((fx, _top, _worker)) = with_worker("upgrade_episodes").await else {
+            return;
+        };
+        allow_replacement(&fx, true).await;
+        library(&fx, "series", "show", "Series", true).await;
+        video(&fx.downloads.join(SHOW).join(episode_name(2)));
+        grab(&fx, &show_grab("UPGRADE3"), "confirmed", true).await;
+        download(&fx, "UPGRADE3", &fx.content(SHOW), 1.0).await;
+        let season = fx
+            .shows
+            .join("Series/Fixture Show (2001) {tvdb-74343}/Season 01");
+        video(&season.join(format!(
+            "Fixture Show (2001) - {numbers} [WEBDL-720p]-OLD.mkv"
+        )));
+        if second_copy {
+            video(&season.join("Fixture Show (2001) - S01E02 [WEBDL-720p]-OTHER.mkv"));
+        }
+        let before = entries(&season);
+        settle(&fx.deps).await;
+        upgrade_request(&fx, Value::Null, StatusCode::BAD_REQUEST).await;
+        assert_eq!(entries(&season), before);
+        assert!(place_acts(&fx).await.is_empty(), "{numbers}");
+        fx.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_respects_protection_added_while_dispatch_waits_for_the_library() {
+    use singularr::policy::{ActivePolicy, BUILTIN, PolicySource};
+    for tag in [false, true] {
+        let Some((fx, _top, _worker)) = with_worker("upgrade_late_protection").await else {
+            return;
+        };
+        allow_replacement(&fx, true).await;
+        feature_download(&fx, "films", "UPGRADE4").await;
+        if tag {
+            sqlx::raw_sql("INSERT INTO titles(ext_key,kind,title,sort_title,tmdb_id,year) VALUES ('movie:tmdb:4242','movie','Fixture Film','fixture film',4242,1999);
+            INSERT INTO engine_state(engine,kind) VALUES ('plex-a','plex');
+            INSERT INTO libraries(id,name,kind,integration,section_key,machine_id) VALUES ('s1','Cinema','movie','plex-a','1','m1');
+            INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,tags) SELECT 'radarr',44,id,'s1','{}' FROM titles WHERE tmdb_id=4242;")
+            .execute(fx.pool()).await.unwrap();
+            let text = format!(
+                "{BUILTIN}\n[[protections]]\nid = \"keep\"\nlabel = \"Keep this title\"\nwhy = \"Kept as imported.\"\ntags = [\"keep\"]\n"
+            );
+            fx.st
+                .policy
+                .replace(ActivePolicy::from_text(&text, PolicySource::Builtin).unwrap());
+        }
+        let original = fx
+            .movies
+            .join("Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv");
+        video(&original);
+        let old = grow(&original, 544);
+        settle(&fx.deps).await;
+        let review = upgrade_request(&fx, Value::Null, StatusCode::OK).await;
+        upgrade_request(&fx, review, StatusCode::OK).await;
+        let id = upgrade_act(&fx).await;
+        let mut guard = fx.pool().begin().await.unwrap();
+        let locker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM defined_libraries WHERE id='films' FOR UPDATE",
+        )
+        .fetch_one(&mut *guard)
+        .await
+        .unwrap();
+        let outbox = fx.deps.outbox.clone();
+        let send = tokio::spawn(async move { outbox.send(id).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(15),async {
+        loop {
+            let waiting:bool=sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)) AND query LIKE '%defined_libraries%FOR SHARE%')")
+                .bind(locker).fetch_one(fx.pool()).await.unwrap();
+            if waiting {break;}
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }).await.expect("dispatch reached the last library check");
+        if tag {
+            sqlx::query("UPDATE title_engines SET tags='{keep}' WHERE engine='radarr'")
+                .execute(fx.pool())
+                .await
+                .unwrap();
+        } else {
+            singularr::processing::protections::set(
+                fx.pool(),
+                &fx.st.journal,
+                "movie",
+                4242,
+                None,
+                "user:owner",
+            )
+            .await
+            .unwrap();
+        }
+        guard.commit().await.unwrap();
+        send.await.unwrap();
+        assert_eq!(act_state(&fx, id).await.0, "failed");
+        assert_eq!(std::fs::read(&original).unwrap(), old);
+        fx.db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn replacement_honors_unread_protecting_tags_even_if_the_catalog_arrives_late() {
+    let top = Folder::new("upgrade-tag-worker");
+    let socket = socket_in(&top.0).display().to_string();
+    let Some(fx) = fixture_with(
+        "upgrade_late_tag",
+        &[
+            ("SINGULARR_PLACEMENT_SOCKET", &socket),
+            ("HUSH_URL", super::HUSH),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let _worker = start(&top.0, &[&fx.movies, &fx.shows], &fx.downloads);
+    allow_replacement(&fx, true).await;
+    feature_download(&fx, "films", "UPGRADE5").await;
+    let original = fx
+        .movies
+        .join("Films/Fixture Film (1999) {tmdb-4242}/Fixture Film (1999) [WEBDL-720p]-OLD.mkv");
+    video(&original);
+    let old = grow(&original, 310);
+    settle(&fx.deps).await;
+    let (row, _) = only(fx.pool()).await;
+    assert!(row.title_id.is_none());
+    let before = upgrade_request(&fx, Value::Null, StatusCode::OK).await;
+    sqlx::raw_sql("INSERT INTO titles(ext_key,kind,title,sort_title,tmdb_id,year) VALUES ('movie:tmdb:4242','movie','Fixture Film','fixture film',4242,1999);
+        INSERT INTO engine_state(engine,kind) VALUES ('plex-a','plex');
+        INSERT INTO libraries(id,name,kind,integration,section_key,machine_id) VALUES ('s1','Cinema','movie','plex-a','1','m1');
+        INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,tags) SELECT 'radarr',44,id,'s1','{hush-keep}' FROM titles WHERE tmdb_id=4242;")
+        .execute(fx.pool()).await.unwrap();
+    let response = upgrade_request(&fx, Value::Null, StatusCode::BAD_REQUEST).await;
+    assert!(response.to_string().contains("protected"), "{response}");
+    upgrade_request(&fx, before, StatusCode::BAD_REQUEST).await;
+    assert_eq!(std::fs::read(&original).unwrap(), old);
+    fx.db.drop_db().await;
 }

@@ -319,6 +319,19 @@ pub async fn reconcile(
     listing: impl Into<ClientListing>,
     claims: &Claims,
 ) -> Result<DownloadsReport, sqlx::Error> {
+    reconcile_at(pool, journal, client, listing, claims, Utc::now()).await
+}
+
+/// Reconcile as of the start of a client read. A delayed response must not count
+/// as evidence that a later confirmed removal left the download in place.
+pub async fn reconcile_at(
+    pool: &PgPool,
+    journal: &Journal,
+    client: &str,
+    listing: impl Into<ClientListing>,
+    claims: &Claims,
+    observed_at: DateTime<Utc>,
+) -> Result<DownloadsReport, sqlx::Error> {
     let ClientListing {
         downloads,
         finished_since,
@@ -328,6 +341,7 @@ pub async fn reconcile(
         .into_iter()
         .map(|d| (d.hash.clone(), d))
         .collect();
+    let awaiting = store::awaiting_observation(pool, client, observed_at).await?;
     let mut seen: HashSet<String> = HashSet::new();
     let downloads: Vec<ClientDownload> = downloads
         .into_iter()
@@ -445,7 +459,7 @@ pub async fn reconcile(
                 None => before.and_then(|b| b.orphan_reason.clone()),
             },
             first_seen_at: before.map(|b| b.first_seen_at).unwrap_or(now),
-            updated_at: now,
+            updated_at: observed_at,
             // How it moves, only while it is not complete: a seeding torrent's row stays still,
             // and a usenet download past its download moves no more.
             speed_bytes: (t.progress < 1.0).then_some(t.speed).flatten(),
@@ -456,7 +470,13 @@ pub async fn reconcile(
             indexer: j.indexer.or_else(|| before.and_then(|b| b.indexer.clone())),
         };
         let events = events_for(before, &row);
-        if adopted.is_some() || before.is_none_or(|b| !same(b, &row)) || !events.is_empty() {
+        // Even an unchanged listing is new evidence after a manager confirmed removal.
+        // Advance updated_at once for this copy, never for an unlisted or retained row.
+        if adopted.is_some()
+            || before.is_none_or(|b| !same(b, &row))
+            || !events.is_empty()
+            || (!awaiting.is_empty() && awaiting.contains(&row.instance()))
+        {
             writes.push((row, events, adopted.map(|a| a.client.clone())));
         }
     }

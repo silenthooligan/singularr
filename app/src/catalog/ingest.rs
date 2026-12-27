@@ -57,7 +57,7 @@ pub fn file_facts_hash(file: &FileFacts, title: &TitleContext<'_>) -> String {
     hash_json(&(file, title.lane, title.tags, title.original_language))
 }
 
-fn hash_json<T: Serialize>(value: &T) -> String {
+pub(super) fn hash_json<T: Serialize>(value: &T) -> String {
     let text = serde_json::to_string(value).unwrap_or_default();
     hex::encode(Sha256::digest(text.as_bytes()))
 }

@@ -635,6 +635,12 @@ fn token_at(chars: &[char], i: usize) -> Option<Found> {
     })
 }
 
+/// Whether a template reads a particular fact, including decorated and padded tokens.
+pub fn uses_token(template: &str, name: &str) -> bool {
+    let chars: Vec<char> = template.chars().collect();
+    (0..chars.len()).any(|i| token_at(&chars, i).is_some_and(|token| token.name == name))
+}
+
 /// The names written like tokens (letters and spaces between braces) that are no token.
 pub fn unknown_tokens(template: &str) -> Vec<String> {
     let chars: Vec<char> = template.chars().collect();
@@ -1133,6 +1139,14 @@ mod tests {
             render(PRESETS[0].template(NameKind::SeasonFolder), &ep),
             "Season 01"
         );
+    }
+
+    #[test]
+    fn reads_only_real_tokens_with_their_decorations() {
+        assert!(uses_token("{Title} {(Year)}", "Year"));
+        assert!(uses_token("{Year:0000}", "Year"));
+        assert!(uses_token("{[Custom Formats]}", "Custom Formats"));
+        assert!(!uses_token("Custom Formats {Title}", "Custom Formats"));
     }
 
     #[test]
