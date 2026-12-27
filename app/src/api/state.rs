@@ -41,7 +41,7 @@ pub struct Inner {
     pub pages: super::pages::PageCache,
     /// The Native searches' slots, and the runs of the automatic search: going on (the same
     /// caller's second press joins the first), and ended within minutes, read by their caller.
-    pub native_searches: super::native_auto::Running,
+    pub native_searches: crate::workflows::automatic::Running,
     /// Search: built in, or Meilisearch when configured.
     pub search: Arc<crate::search::Search>,
     /// The notification channels: their changes, their tests and their deliveries.
@@ -436,5 +436,39 @@ impl Deref for AppState {
 
     fn deref(&self) -> &Inner {
         &self.0
+    }
+}
+
+impl crate::workflows::Runtime for AppState {
+    fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    fn engines(&self) -> &Arc<EngineSet> {
+        &self.engines
+    }
+
+    fn metadata(&self) -> &ProviderSet {
+        &self.metadata
+    }
+
+    fn policy(&self) -> &PolicyHandle {
+        &self.policy
+    }
+
+    fn native_searches(&self) -> &crate::workflows::automatic::Running {
+        &self.native_searches
+    }
+
+    fn outbox(&self) -> crate::core::outbox::Outbox {
+        AppState::outbox(self)
     }
 }

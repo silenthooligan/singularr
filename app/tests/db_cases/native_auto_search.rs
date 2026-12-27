@@ -2196,3 +2196,100 @@ async fn the_automatic_search_reads_the_file_plex_lists() {
     assert_eq!((grabs(pool).await, adds(&fx.recorded)), (0, 0));
     fx.t.drop_db().await;
 }
+
+/// Discovery runs without a listener and the HTTP adapter preserves the same evidence.
+#[tokio::test]
+async fn discovery_is_the_same_operation_without_a_router() {
+    use singularr::acquire::eligibility::Block;
+    use singularr::core::auth::Caller;
+    use singularr::workflows::search::{Discovery, Search, interactive};
+    let Some(fx) = setup("native_application_search").await else {
+        return;
+    };
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    let owner = Caller::Owner {
+        email: OWNER[0].1.into(),
+    };
+    let denied = Caller::Key {
+        id: 42,
+        name: "Restricted".into(),
+        grants: vec![Grant::only(Area::Library, &[])],
+    };
+    let query = |revision| Search {
+        title: "movie-603".into(),
+        library: "films".into(),
+        revision,
+        source: None,
+        season: None,
+        episode: None,
+        edition: None,
+    };
+    assert!(matches!(
+        interactive(&fx.st, &denied, query(1)).await,
+        Err(singularr::core::error::AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        interactive(&fx.st, &owner, query(2)).await.unwrap(),
+        Discovery::Ineligible(Block::Changed)
+    ));
+    let Discovery::Found(direct) = interactive(&fx.st, &owner, query(1)).await.unwrap() else {
+        panic!("expected a movie search");
+    };
+    let direct = serde_json::to_value(direct).unwrap();
+    assert_eq!(direct["decision"]["action"], "take");
+    let routed = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1",
+    )
+    .await;
+    assert_eq!(direct, routed);
+    assert_eq!(grabs(&fx.t.pool).await, 0);
+    assert!(decided(&fx.t.pool).await.is_empty());
+    fx.t.drop_db().await;
+}
+
+/// Cancel after admission and before metadata returns. A later search can still
+/// use every slot, and cancellation cannot turn a preview into a submission.
+#[tokio::test]
+async fn cancelled_previews_give_their_slots_back() {
+    use singularr::core::auth::Caller;
+    use singularr::workflows::search::{Discovery, Search, interactive};
+    let Some(fx) = setup("native_search_cancelled").await else {
+        return;
+    };
+    let owner = Caller::Owner {
+        email: OWNER[0].1.into(),
+    };
+    let query = |tmdb| Search {
+        title: format!("movie-{tmdb}"),
+        library: "films".into(),
+        revision: 1,
+        source: None,
+        season: None,
+        episode: None,
+        edition: None,
+    };
+    // More interruptions than there are slots. The recorded transport signals
+    // that each permit has actually been taken before we drop the future.
+    for tmdb in 6010..6014 {
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        fx.hooked.on(
+            &format!("/movie/{tmdb}"),
+            hook(async move {
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            }),
+        );
+        tokio::select! {
+            reached = waiting => reached.unwrap(),
+            _ = interactive(&fx.st, &owner, query(tmdb)) => panic!("preview did not reach the provider"),
+            _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("provider wait timed out"),
+        }
+    }
+    assert!(matches!(
+        interactive(&fx.st, &owner, query(603)).await.unwrap(),
+        Discovery::Found(_)
+    ));
+    assert_eq!(grabs(&fx.t.pool).await, 0);
+    fx.t.drop_db().await;
+}

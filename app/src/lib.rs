@@ -3,7 +3,7 @@
 //!
 //! The modules are layers, lowest first: `core`, `settings`, `policy`, `guides`, `catalog`, `releases`,
 //! `engines`, `metadata`, `lifecycle`, `acquire`, `processing`, `plays`, `requests`, `import`, `music`,
-//! `homemovies`, `search`, `notify`, `backup`, `face`, `api`, `client`. A module imports only the modules before it in that
+//! `homemovies`, `search`, `notify`, `backup`, `face`, `workflows`, `api`, `client`. A module imports only the modules before it in that
 //! list, `singularr-core`, `singularr-sdk`, `singularr-platform` and `singularr-api`; `client` also imports `singularr-ui`, the
 //! Leptos interface it renders. SQL lives only in a module's own `store.rs`. Every outbound HTTP
 //! call goes through `core::outbound`. See DESIGN.md.
@@ -77,6 +77,10 @@ pub mod backup;
 /// Singularr Requests, the public face (`SINGULARR_FACE=requests`).
 #[cfg(feature = "ssr")]
 pub mod face;
+
+/// Native acquisition shared by owner commands, request fulfillment and recovery.
+#[cfg(feature = "ssr")]
+pub mod workflows;
 
 pub mod api;
 

@@ -6,20 +6,20 @@
 //!   status takes the note off. A read [`CONFIRM_MINUTES`] or more after the note records the
 //!   failure, once for the grab however many reads follow (`failed_releases`), journaled as
 //!   `download_failed` by the client's read. A client that cannot be read gives no listing: nothing
-//!   is noted or recorded, and its grabs keep holding their scopes (`api::native_auto`). A grab
+//!   is noted or recorded, and its grabs keep holding their scopes (`workflows::automatic`). A grab
 //!   whose import placed its download is never recorded, whatever its client says of it later.
 //! - **The release** is the grab's: its offer at its source (the indexer's guid), its torrent's
 //!   info hash, the id of its job in the client, its name of the same protocol the last fallback
 //!   ([`Failure::matches`]); an offer's protocol is its kept link's when the offer names none.
 //! - **The refusal.** A release on its scope's failed list, not allowed again, is refused for that
 //!   scope ([`refuse`]): in the interactive list and in the automatic search alike, as both search
-//!   through `api::native_search::discover`. The first reason names the client.
+//!   through `workflows::search::discover`. The first reason names the client.
 //!   The title page formats the time from the failure record. Only the owner can confirm
 //!   a grab despite a refusal. Each list covers a movie and its cut or one episode.
 //!   Creating a grab from an accepted offer rechecks the list inside the journal transaction.
 //! - **The hold.** A recorded failure no longer holds its scope (`grabs::store::named_of_scope`).
 //!   Activity shows the failure until a later import of that grab takes over the row.
-//! - **The search again** (`api::failed_releases`): one automatic search of the scope a failure,
+//! - **The search again** (`workflows::recovery`): one automatic search of the scope a failure,
 //!   while the scope is wanted; [`SEARCHES_PER_DAY`] a scope in a day at most, then the failure
 //!   waits ([`SEARCH_CAPPED`]) and a press still searches. When a majority of a client's
 //!   listed Native downloads fail together, hold their searches until a fresh read shows

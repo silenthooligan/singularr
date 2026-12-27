@@ -1022,11 +1022,11 @@ async fn owner_generation(
     // The requests' fulfillment runs where the jobs run: one process at a time.
     let fulfillment = jobs
         .is_some()
-        .then(|| singularr::api::native_requests::spawn(state.clone()));
+        .then(|| singularr::workflows::fulfillment::spawn(state.clone()));
     // So do the searches again of failed downloads.
     let failed_searches = jobs
         .is_some()
-        .then(|| singularr::api::failed_releases::spawn(state.clone()));
+        .then(|| singularr::workflows::recovery::spawn(state.clone()));
     let router = front::workspace(state, admission, &metrics, client);
     Ok(Generation {
         router,

@@ -507,7 +507,7 @@ pub async fn unsettled(pool: &PgPool, client: &str) -> Result<Vec<GrabRow>, sqlx
 
 /// The grabs of a title's scope (their act's open key) confirmed with their download named,
 /// newest first, by act, client, download and release name: each holds the scope while its
-/// client lists the download (`api::native_auto`). A grab no read named, done by hand, holds
+/// client lists the download (`workflows::automatic`). A grab no read named, done by hand, holds
 /// nothing, nor one whose download's failure is recorded (`acquire::failed`).
 pub async fn named_of_scope(
     pool: &PgPool,

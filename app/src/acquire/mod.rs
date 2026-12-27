@@ -15,7 +15,7 @@
 //!   for the title's scope.
 
 pub mod acts;
-pub(crate) mod eligibility;
+pub mod eligibility;
 pub mod episode;
 pub mod failed;
 pub mod grabs;

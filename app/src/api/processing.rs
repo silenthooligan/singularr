@@ -1300,7 +1300,7 @@ pub enum StartAnswer {
 }
 
 /// How long a send waits for its act to rest before it answers `202 Accepted`.
-pub const SEND_WAIT: Duration = Duration::from_secs(30);
+pub const SEND_WAIT: Duration = crate::workflows::SEND_WAIT;
 /// How long a send the service took waits for the read that stores its run.
 pub const READ_WAIT: Duration = Duration::from_secs(5);
 

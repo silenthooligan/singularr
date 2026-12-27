@@ -8,7 +8,7 @@ use crate::catalog::{configuration::Mode, defined::DefinedLibrary, model::TitleK
 use singularr_core::policy::{Lane, Policy};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Block {
+pub enum Block {
     Changed,
     NotNative,
     WrongKind,
