@@ -361,8 +361,44 @@
     }
   }
 
+  // Only explain the selected offer in the recorded search. Row order in the
+  // table changes when sorted, but the original result index stays with it.
+  function scoreGuide(snapshot, r, data) {
+    const rules = snapshot?.historical;
+    const offer = rules?.offers?.[r.id];
+    if (snapshot?.version !== 1 || snapshot.unavailable || snapshot.library !== data.library ||
+        snapshot.revision !== data.revision || snapshot.episode !== data.episode || snapshot.season !== data.season ||
+        !data.policyHash || rules?.policyHash !== data.policyHash || !offer ||
+        !['name', 'source', 'score', 'accepted', 'quality', 'edition'].every(k => offer[k] === r[k]) ||
+        ![rules.minimumScore, rules.minimumGain, rules.cutoffScore, offer.floor].every(Number.isSafeInteger)) return null;
+
+    const cutoff = rules.cutoffQuality ? `At ${fmt.quality(rules.cutoffQuality)} or better, that score also stops quality upgrades.` : 'Better quality can still win.';
+    const file = rules.holding === 'files' && rules.files?.length === 1 && rules.files[0];
+    // A profile can group WEBRip and WEB-DL at one rank. Only the server can
+    // confirm that two different qualities shared that rank in this decision.
+    const sameRank = offer.outcome?.code === 'better_score' ||
+      offer.reasons?.some(x => x.kind === 'current' && x.code === 'not_better');
+    const sameFile = data.episode != null || (offer.edition && file?.edition === offer.edition && offer.outcome?.code !== 'edition_not_held');
+    const equal = file && Number.isSafeInteger(file.score) &&
+      (sameRank || (sameFile && file.quality && file.quality === offer.quality));
+    const diff = equal ? offer.score - file.score : 0;
+    const gain = equal ? `File ${fmt.num(file.score)} → release ${fmt.num(offer.score)} (${diff > 0 ? '+' : ''}${fmt.num(diff)}). ` : '';
+    return html`<p><strong>${data.profile} at search time</strong></p>
+      ${MQ.kv([
+        ['Release score', `${fmt.num(offer.score)} points · minimum ${fmt.num(rules.minimumScore)}`],
+        ['Lowest possible score', offer.floor < offer.score
+          ? `${fmt.num(offer.floor)} points if all uncertain penalties apply.${offer.floor < rules.minimumScore ? ' This falls below the minimum.' : ''}` : ''],
+        ['Same quality rank', `${gain}An upgrade needs a gain of ${fmt.num(rules.minimumGain)} points.`],
+        ['Cutoff', rules.cutoffScore === 2147483647 ? 'No score cutoff' : `A file at ${fmt.num(rules.cutoffScore)} points or more stops same-quality upgrades. ${cutoff}`],
+      ])}
+      <p>Only counted rules add or subtract points. A failed requirement still blocks the release. Check the verdict for the reason.</p>`;
+  }
+
   function nativeDetails(r, data, library) {
     const movie = library.kind === 'movie';
+    const ref = data.explanation;
+    const explain = matchMedia('(min-width: 901px)').matches && MQ.live && MQ.caller?.kind === 'owner' &&
+      Number.isSafeInteger(r.score) && data.library === library.id && ref?.version === 1 && !ref.unavailable && /^[a-f0-9]{64}$/.test(ref.id);
     const selection = movie && Number.isSafeInteger(data.revision) ? library.name + ' · Revision ' + data.revision : '';
     const d = MQ.dialog({
       title: 'Release details', wide: true,
@@ -374,10 +410,37 @@
           ['Library', selection], ['Library folders', movie ? nativeFolders(data) : '']])}
         <h4>Verdict</h4><div class="mq-release-chips">${verdictMark(r)}</div>
         ${r.reasons?.length ? html`<ul class="mq-native-reasons">${r.reasons.map(x => html`<li>${reasonText(x)}</li>`)}</ul>` : r.outcome ? html`<p>${reasonText(r.outcome)}</p>` : ''}
-        <h4>Score</h4>${r.score == null ? html`<p class="muted">Not scored</p>` : MQ.trace(parts(r), r.score) || html`<p class="muted">No rule matched</p>`}`,
+        <h4>Score${r.score == null || !matchMedia('(min-width: 901px)').matches ? '' : ` · ${fmt.num(r.score)} points`}</h4>
+        ${explain ? html`<section class="mq-score-guide">
+          <button type="button" class="mq-btn mq-btn--sm" data-explain aria-expanded="false">Explain this score</button>
+          <div role="status" data-explanation></div></section>` : ''}
+        ${r.score == null ? html`<p class="muted">Not scored</p>` : MQ.trace(parts(r), r.score) || html`<p class="muted">No rule matched</p>`}`,
       foot: html`<button type="button" class="mq-btn" data-close>Close</button>`,
     });
     $('[data-copy-name]', d.el)?.addEventListener('click', () => MQ.copy(r.name, 'Release name'));
+    $('[data-explain]', d.el)?.addEventListener('click', async e => {
+      const btn = e.currentTarget;
+      if (btn.getAttribute('aria-disabled') === 'true') return;
+      const out = $('[data-explanation]', d.el);
+      if (out.dataset.loaded) {
+        out.hidden = !out.hidden;
+      } else {
+        btn.setAttribute('aria-disabled', 'true');
+        out.textContent = 'Reading saved rules…';
+        const result = await MQ.send('POST', `/acquire/decisions/${ref.id}/replay`, {}, AbortSignal.timeout(20000), {cache:'no-store'});
+        if (!d.el.isConnected) return;
+        btn.removeAttribute('aria-disabled');
+        const guide = result.ok && scoreGuide(result.data, r, data);
+        if (!guide) {
+          out.textContent = 'Saved rules unavailable. Try again or run a new search.';
+          return;
+        }
+        out.innerHTML = String(guide);
+        out.dataset.loaded = '1';
+      }
+      btn.textContent = out.hidden ? 'Explain this score' : 'Hide explanation';
+      btn.setAttribute('aria-expanded', String(!out.hidden));
+    });
   }
 
   function nativeFolders(data) {

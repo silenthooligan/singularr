@@ -65,7 +65,7 @@ def check_file_alignment(table):
     assert not offsets, offsets
 
 
-def check(browser, base, width):
+def check(browser, base, width, observe=None):
     page = browser.new_page(viewport={"width": width, "height": 900})
     page.add_init_script("""localStorage.setItem('mq:files:show-names', 'false');
         localStorage.setItem('mq:epnames', '0');
@@ -268,6 +268,7 @@ def check(browser, base, width):
         pending = page.get_by_role("region", name="Placed files")
         expect(pending).to_contain_text("Awaiting server confirmation")
         expect(pending).to_contain_text("Spanish · ASS · Forced · SDH")
+        expect(pending.get_by_role("button", name="Copy file name")).to_have_attribute("data-copy", "Next.Extended.mkv")
         expect(pending).to_contain_text("Next.Extended.mkv")
         native.get_by_role("button", name="File details for " + long_name).click()
         expect(drawer).to_contain_text("English · SRT")
@@ -302,6 +303,8 @@ def check(browser, base, width):
         page.reload()
         expect(pending).to_have_count(0)
         expect(native.locator(".mq-copy-subs")).not_to_contain_text("Spanish")
+        if observe:
+            observe(page, native, drawer)
         native.get_by_role("button", name="File details for " + long_name).click()
         expect(drawer).to_contain_text("No matching subtitle files")
         expect(drawer).to_contain_text("Reported only")
@@ -337,6 +340,9 @@ def check(browser, base, width):
     expect(row).to_contain_text("S01E01")
     expect(row.locator(".mq-ep-file")).to_be_visible()
     expect(row.locator(".mq-ep-file")).to_have_text(episode["file"]["fileName"])
+    if width >= 901:
+        expect(row.get_by_role("button", name="Copy file name")).to_have_attribute("data-copy", long_name)
+        assert row.locator(".mq-ep-file").evaluate("e => e.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(e).lineHeight))")
     expect(row.locator(".mq-episode-video")).to_be_visible()
     if width >= 901:
         expect(row.locator(".mq-ep-subs")).to_contain_text("English, Spanish")

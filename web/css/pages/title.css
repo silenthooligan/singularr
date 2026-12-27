@@ -20,6 +20,13 @@
 @media (min-width: 901px) {
   .mq-placed-files { display: grid; gap: 10px; padding: 14px 16px; margin-block: 12px; }
   .mq-placed-files h3 { font-size: var(--fs-sm); color: var(--text-2); margin: 0; }
+  @media (min-width: 901px) {
+    .mq-ep .mq-copy-name, .mq-placed-files .mq-copy-name { min-width: 0; }
+    .mq-ep .mq-copy-name > small { min-width: 0; }
+    .mq-score-guide { padding-block: 12px; }
+    .mq-score-guide p { margin-block: 8px; }
+    .mq-score-guide strong { color: var(--text); }
+  }
   .mq-placed-files > div { display: grid; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
   .mq-placed-files .mq-copy-filename { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 }

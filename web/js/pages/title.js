@@ -802,6 +802,8 @@
     if (!rows.length) rows.push(['Tracks', main]);
     return {main,detail,rows};
   }
+  const copyableName = (name, label) => name && matchMedia('(min-width: 901px)').matches
+    ? html`<span class="mq-copy-name">${label}${copyBtn(name, 'File name', 'Copy file name')}</span>` : label;
   function placedFiles(t) {
     if (!t.placedFiles?.length || !matchMedia('(min-width: 901px)').matches) return '';
     return html`<section class="mq-panel mq-placed-files" aria-label="Placed files">
@@ -810,7 +812,7 @@
         const episodes = file.season == null ? '' : (file.episodes || []).map(n => 'S' + String(file.season).padStart(2,'0') + 'E' + String(n).padStart(2,'0')).join(', ');
         const tracks = file.sidecars?.tracks;
         return html`<div><strong>${MQ.join([file.library, file.edition, episodes].filter(Boolean), ' · ')}</strong>
-          <span class="mono mq-copy-filename" title="${file.fileName}">${filenameText(file.fileName)}</span>
+          ${copyableName(file.fileName, html`<span class="mono mq-copy-filename" title="${file.fileName}">${filenameText(file.fileName)}</span>`)}
           <span>Separate subtitles · ${tracks?.length ? tracks.map(trackWords).join(' / ') : 'None found'}</span></div>`;
       })}
     </section>`;
@@ -1172,7 +1174,7 @@
         <td class="c-check"><input type="checkbox" class="mq-check" data-ep aria-label="Select episode ${e.number}"${raw(on ? ' checked' : '')}></td>
         <td class="m-main"><span class="mq-ep"><span><b><button type="button" data-episode-open><span class="mq-episode-number">${fmt.ep(s.number, e.number)}</span> ${e.title || `Episode ${e.number}`}</button></b>
           <small>${[fmt.date(e.airDate, true), e.runtime ? `${e.runtime} min` : ''].filter(Boolean).join(' · ')}</small>
-          ${e.file?.fileName ? html`<small class="mono mq-ep-file" title="${e.file.fileName}">${filenameText(e.file.fileName)}</small>` : ''}${e.file && matchMedia('(min-width: 901px)').matches ? html`<small class="mq-copy-context">${[...new Set([e.file.library, fileSource(e.file), e.file.scoringProfile || e.file.profile].filter(Boolean))].join(' · ')}</small>` : ''}${e.file ? subtitleLine(e.file) : ''}</span></span></td>
+          ${e.file?.fileName ? copyableName(e.file.fileName, html`<small class="mono mq-ep-file" title="${e.file.fileName}">${filenameText(e.file.fileName)}</small>`) : ''}${e.file && matchMedia('(min-width: 901px)').matches ? html`<small class="mq-copy-context">${[...new Set([e.file.library, fileSource(e.file), e.file.scoringProfile || e.file.profile].filter(Boolean))].join(' · ')}</small>` : ''}${e.file ? subtitleLine(e.file) : ''}</span></span></td>
         <td class="m-side">${me ? monCell(s, me, { season: s.number, episode: e.number }, `${fmt.ep(s.number, e.number)} monitored`) : st ? MQ.stateDot(st) : ''}${procMark(t, s.number, e.number)}</td>
         <td class="mq-episode-video">${e.file ? twoLines(qualityName(e.file), video(e.file)) : ''}</td>
         <td class="hide-lg">${e.file ? twoLines(audio(e.file), soundLanguages(e.file)) : ''}</td>
