@@ -20,6 +20,7 @@
     const data = await MQ.fetchJson('/activity/deliveries?' + query, {tries:1});
     if (!Array.isArray(data?.items) || !data.items.every(d => positive(d.act) && positive(d.tmdbId)
         && (filters.intent == null || filters.intent === d.intent) && (filters.act == null || filters.act === d.act)
+        && (filters.library == null || filters.library === d.libraryId)
         && (filters.import == null || filters.import === d.importId))) throw new Error('Incomplete delivery history');
     return data;
   }

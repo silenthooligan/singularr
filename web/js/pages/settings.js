@@ -75,7 +75,7 @@
       const get = name => {
         if (!cache.has(name)) {
           const livePath = { 'integrations.json': '/integrations', 'libraries.json': '/libraries' }[name];
-          const data = MQ.live && livePath ? MQ.fetchJson(livePath).catch(() => name === 'integrations.json' ? null : MQ.maybe(name)) : MQ.maybe(name);
+          const data = MQ.live && livePath ? MQ.fetchJson(livePath).catch(() => name === 'integrations.json' || MQ.librarySetup.desktop() ? null : MQ.maybe(name)) : MQ.maybe(name);
           cache.set(name, data);
         }
         return cache.get(name);
@@ -1019,6 +1019,10 @@
       };
       PANELS.libraries = async slot => {
         const inventory = await get('libraries.json');
+        if (MQ.librarySetup.desktop() && !Array.isArray(inventory?.libraries)) {
+          slot.innerHTML = String(MQ.empty('Library list unavailable','Check access and reload Libraries.'));
+          return;
+        }
         const libs = inventory?.libraries || [];
         const intName = id => (ws.integrations || []).find(i => i.id === id)?.name || id;
         const profName = id => (ws.profiles || []).find(p => p.id === id)?.label || id;
@@ -1041,7 +1045,13 @@
         const mounts = inventory?.mounts || [];
         const mountOf = (kind, purpose = 'library') => mounts.find(m => m.kind === kind && m.purpose === purpose);
         const sourceOf = m => (!m ? '' : m.source === 'environment' ? html`<span class="st-src" data-src="environment">${icon('code', 'mq-icon--sm')}<span>Environment: </span><code>${m.variable}</code></span>` : m.source === 'default' ? html`<span class="st-src" data-src="default"><span>Default</span></span>` : '');
-        slot.innerHTML = String(html`${MQ.live && inventory?.canCreate ? html`<div class="st-folder-actions"><button class="mq-btn mq-btn--primary" type="button" data-add-library>Add library</button></div>` : ''}<div data-libs></div>`);
+        const overview = setup.desktop() && MQ.folderRoutes();
+        slot.innerHTML = String(html`${overview ? html`<div data-overview></div>` : ''}${MQ.live && inventory?.canCreate ? html`<div class="st-folder-actions"><button class="mq-btn ${overview && libs.some(setup.media) ? '' : 'mq-btn--primary'}" type="button" data-add-library>Add library</button></div>` : ''}<div data-libs></div>`);
+        if (overview) {
+          releaseView = MQ.libraryOverview($('[data-overview]',slot),inventory,intName,profName);
+          const add = $('[data-add-library]',slot);
+          if (add) $('.lo-head',slot)?.append(add.parentElement);
+        }
         $('[data-add-library]',slot)?.addEventListener('click',()=>configure(null));
         MQ.table($('[data-libs]', slot), {
           id: 'libs', rows: libs, toolbar: 'mini', title: 'Libraries', pageSize: 0, sticky: false, api: 'GET /api/v1/libraries',
@@ -1050,11 +1060,13 @@
             { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', td: 'c-wrap', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.ownerDefined ? (l.plexKey ? ` · Linked to Plex section ${l.plexKey}` : ' · Singularr library') : l.plexKey ? ` · Plex section ${l.plexKey}` : ''}${l.sidebarHidden ? ' · Hidden from sidebar' : ''}</small></span></span>` },
             ...(setup.desktop() ? [
               { key:'owner', label:'Managed by', td:'c-wrap', render:l => html`<span class="mq-cell-two"><b>${setup.owner(l, intName)}</b>
-                <small>${l.profile ? profName(l.profile) : setup.media(l) ? 'No profile' : ''}</small></span>` },
+                <small>${l.profile ? profName(l.profile) : setup.media(l) ? 'No profile' : ''}</small>
+                <small>${l.canConfigure ? 'Can edit' : 'Read-only'}</small></span>` },
               { key:'destination', label:'Folders', sort:false, td:'c-wrap', render:l => html`<span class="st-paths">
                 ${l.ownerDefined ? html`<small>${setup.media(l) ? 'Import destination' : 'Read from'}</small>${l.roots?.length ? l.roots.map(p => html`<code>${p}</code>`) : 'None assigned'}`
                   : html`<small>${l.plexKey ? 'Plex catalog' : 'Catalog'}</small>${(l.locations || []).map(p => html`<code>${p}</code>`)}${setup.media(l) ? 'No Native destination' : ''}`}</span>` },
               { key:'setup', label:'Setup', sort:false, always:true, render:l => html`<div class="st-folder-actions">
+                ${overview && setup.media(l) ? html`<a class="mq-btn mq-btn--sm" href="#tab=libraries&library=${encodeURIComponent(l.id)}">Overview</a>` : ''}
                 ${foldersLink(l)}${guideButton(l)}<button type="button" class="mq-btn mq-btn--ghost mq-btn--sm" data-folders-library="${l.id}">Details</button></div>` },
             ] : [
             { key: 'manager', label: 'Management', m: 'sub', value: l => l.manager ? intName(l.manager) : l.management || '', render: l => l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : l.management === 'native' ? 'Singularr Native' : l.management === 'catalog' ? 'Catalog only' : html`<span class="muted">Unassigned</span>` },
@@ -1321,7 +1333,7 @@
               for (const button of dlg.el.querySelectorAll('[data-close]')) button.disabled = false;
             }
             if (!dlg.el.isConnected) return;
-            if (r.ok) { dlg.close(); if (creating && r.data?.id) MQ.hash.set({open:r.data.id}); location.reload(); return; }
+            if (r.ok) { dlg.close(); if (creating && r.data?.id) MQ.hash.set({open:r.data.id,...(overview ? {library:r.data.id} : {})}); location.reload(); return; }
             box.textContent = r.status === 0 && guide ? 'Save could not be confirmed. Reload to check the current assignment.' : r.data?.detail || 'Could not save this library.';
             if ((r.status === 409 && (setup.desktop() || !creating)) || (guide && !r.status)) reloadAction();
             else save.disabled = false;

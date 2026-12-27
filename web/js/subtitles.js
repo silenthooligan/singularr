@@ -51,6 +51,7 @@
     return {all,known,state,reason,checked,reported,unconfirmed};
   }
 
+  MQ.subtitleAssessment = assess;
   MQ.subtitleWorkspace = async function(root) {
     const q = MQ.param('q') || '';
     const page = Number(MQ.param('page') || 1);

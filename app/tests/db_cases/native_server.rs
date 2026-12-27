@@ -2166,6 +2166,20 @@ async fn attempt(fx: &Fx) -> Value {
     let by_id = format!("/api/v1/activity/deliveries?import={}", row["importId"]);
     let (_, _, same) = call(&app, "GET", &by_id, OWNER, None).await;
     assert_eq!(same["items"][0], row);
+    let scoped = format!("{path}&library={}", row["libraryId"].as_str().unwrap());
+    let (_, _, selected) = call(&app, "GET", &scoped, OWNER, None).await;
+    assert_eq!(selected["total"], 1);
+    assert_eq!(selected["items"][0], row);
+    let (_, _, other) = call(
+        &app,
+        "GET",
+        &format!("{path}&library=other-library"),
+        OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(other["total"], 0);
+    assert_eq!(other["items"], json!([]));
     row
 }
 

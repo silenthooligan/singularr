@@ -13,6 +13,7 @@ pub(super) struct DeliveryQuery {
     act: Option<i64>,
     intent: Option<i64>,
     import: Option<i64>,
+    library: Option<String>,
     page: Option<u32>,
     per_page: Option<u32>,
 }
@@ -81,11 +82,12 @@ pub(super) async fn deliveries(
     let total: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM native_grabs g LEFT JOIN native_imports i ON i.grab_act_id=g.act_id
          WHERE ($1::bigint IS NULL OR g.act_id=$1) AND ($2::bigint IS NULL OR g.intent_id=$2)
-           AND ($3::bigint IS NULL OR i.id=$3)",
+           AND ($3::bigint IS NULL OR i.id=$3) AND ($4::text IS NULL OR g.library_id=$4)",
     )
     .bind(q.act)
     .bind(q.intent)
     .bind(q.import)
+    .bind(q.library.as_deref())
     .fetch_one(&state.pool)
     .await?;
     let rows = sqlx::query_as::<_, Delivery>(
@@ -93,7 +95,7 @@ pub(super) async fn deliveries(
             SELECT g.*, ({UNIQUE_JOB}) AS unique_job
             FROM native_grabs g LEFT JOIN native_imports i ON i.grab_act_id=g.act_id
             WHERE ($1::bigint IS NULL OR g.act_id=$1) AND ($2::bigint IS NULL OR g.intent_id=$2)
-              AND ($3::bigint IS NULL OR i.id=$3)
+              AND ($3::bigint IS NULL OR i.id=$3) AND ($7::text IS NULL OR g.library_id=$7)
             ORDER BY g.act_id DESC LIMIT $4 OFFSET $5
         )
         SELECT g.act_id AS act, r.id AS intent, i.id AS import_id, g.kind, g.tmdb_id, g.title,
@@ -143,7 +145,7 @@ pub(super) async fn deliveries(
         ) files ON true
         ORDER BY g.act_id DESC"#)),
     )
-    .bind(q.act).bind(q.intent).bind(q.import).bind(paging.limit()).bind(paging.offset()).bind(DONE_BY_HAND)
+    .bind(q.act).bind(q.intent).bind(q.import).bind(paging.limit()).bind(paging.offset()).bind(DONE_BY_HAND).bind(q.library.as_deref())
     .fetch_all(&state.pool).await?;
     Ok(Json(Page::new(rows, paging, total)))
 }

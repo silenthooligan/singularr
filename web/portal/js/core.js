@@ -1176,18 +1176,22 @@
         const scoped = (twins.length > 1 || l.ownerDefined) && ['movie', 'show'].includes(l.kind);
         return { id: libKey(l), label: l.name, icon: l.kind, page: libPage(l)[0], query: scoped ? { library: l.id } : libPage(l)[1], library: scoped ? l.id : null, first: !l.ownerDefined && twins[0] === l,
           children: [...views(l.kind), ...(desktop && MQ.folderRoutes() && ['movie','show'].includes(l.kind)
-            ? [{label: 'Folders', page: 'settings', hash: {tab:'folders', library:l.id}},
+            ? [{label:'Overview',page:'settings',hash:{tab:'libraries',library:l.id}},
+              {label: 'Folders', page: 'settings', hash: {tab:'folders', library:l.id}},
               ...((l.ownerDefined || l.plexKey) && MQ.permits('library', 'singularr', 'configuration')
                 ? [{label: l.ownerDefined && l.management === 'native' ? 'Edit Native' : 'Set up Native', page:'settings', hash:{tab:'libraries', native:l.id}}] : [])] : [])] };
       }),
-      ...(desktop && MQ.folderRoutes() ? [{id:'folders', label:'Library folders', icon:'disk', page:'settings', hash:{tab:'folders'}}] : []),
+      ...(desktop && MQ.folderRoutes() ? [{id:'overview',label:'Library overview',icon:'layers',page:'settings',hash:{tab:'libraries'}},
+        {id:'folders', label:'Library folders', icon:'disk', page:'settings', hash:{tab:'folders'}}] : []),
       ...(desktop && MQ.live && MQ.face==='workspace' && MQ.permits('library') ? [{ id:'subtitles', label:'Subtitles', icon:'subtitles', page:'library', query:{workspace:'subtitles',library:MQ.param('workspace')==='subtitles'?MQ.param('library'):null},
         children:[sub('Inventory'),sub('Preferences',{tab:'preferences'}),sub('Provider preview',{tab:'preview'})] }] : []),
       ...(desktop ? watching : []),
       { group: desktop ? 'Acquire' : 'Manage' },
       { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' }), ...(desktop && MQ.live && MQ.caller?.kind === 'owner' ? [sub('Viewer access', { tab: 'viewers' })] : [])] },
       ...(acquisition ? [
-        {id:'indexers', label:'Indexers', icon:'search', page:'settings', hash:{tab:'indexers'}},
+        {id:'indexers', label:'Indexers', icon:'search', page:'settings', hash:{tab:'indexers'},
+          children: MQ.permits('library') ? libraries.filter(l => ['movie','show'].includes(l.kind))
+            .map(l => sub(l.name, {tab:'indexers',library:l.id})) : []},
         {id:'clients', label:'Download clients', icon:'download', page:'settings', hash:{tab:'integrations', role:'downloads'}},
       ] : []),
       { id: 'activity', label: desktop ? 'Downloads' : 'Activity', icon: 'activity', page: 'activity', count: c.attention || c.queue, tone: c.attention ? 'bad' : 'quiet', children: desktop ? [...activity, ...kinds] : kinds },
@@ -1241,9 +1245,12 @@
   MQ.downloadsLabel = () => desktopNav?.matches ? 'Downloads' : 'Activity';
   function integrationLinks(parent, main) {
     const entry = (label, view) => html`<a class="mq-nav-nested" href="${childHref(parent, { hash: { tab: 'integrations', view } })}" data-destination="${view}">${label}</a>`;
-    const branch = (name, link, children) => html`<div class="mq-nav-branch">
-      <div>${link}<button type="button" aria-expanded="false" data-branch="${name}" aria-label="${name}">${icon('down', 'mq-icon--sm')}</button></div>
-      <div hidden>${children}</div></div>`;
+    const branch = (name, link, children) => {
+      const open = stored('mq:branch:' + name) === '1';
+      return html`<div class="mq-nav-branch">
+        <div>${link}<button type="button" aria-expanded="${String(open)}" data-branch="${name}" aria-label="${name}">${icon('down', 'mq-icon--sm')}</button></div>
+        <div${raw(open ? '' : ' hidden')}>${children}</div></div>`;
+    };
     return branch('Integration pages', main, [
       entry('Configuration', 'config'), entry('Connected vs Native', 'paths'),
       branch('Integration roles', entry('All roles', 'roles'),
@@ -1288,10 +1295,11 @@
   /* Which sub-page the address is on: the child whose hash keys all match; a child without keys stands for "none of them set". */
   function paintNav() {
     const h = readHash(); const here = herePage();
-    const destination = h.tab === 'folders' && MQ.folderRoutes() ? 'folders' :
+    const destination = h.tab === 'libraries' && MQ.folderRoutes() ? 'overview' :
+      h.tab === 'folders' && MQ.folderRoutes() ? 'folders' :
       h.tab === 'indexers' ? 'indexers' : h.tab === 'integrations' && h.role === 'downloads' ? 'clients' : 'settings';
     if (here === 'settings' && desktopNav?.matches && MQ.permits('settings')) {
-      for (const id of ['folders', 'indexers', 'clients', 'settings']) {
+      for (const id of ['overview', 'folders', 'indexers', 'clients', 'settings']) {
         const a = $('.mq-nav-group[data-nav="' + id + '"] .mq-nav-item');
         if (id === destination) a?.setAttribute('aria-current','page');
         else a?.removeAttribute('aria-current');
@@ -1312,23 +1320,29 @@
       let best = null; let most = -1;
       for (const a of subs) {
         if (a.dataset.page !== here || !active) continue;
+        if (here === 'settings' && desktopNav?.matches && g.dataset.nav === 'settings' &&
+            ['overview','folders','indexers','clients'].includes(destination) && MQ.permits('settings')) continue;
         const want = Object.entries(JSON.parse(a.dataset.hash));
         const ok = want.length ? want.every(([k, v]) => state[k] === v) : ![...keys].some(k => state[k]);
         if (ok && want.length > most) { best = a; most = want.length; }
       }
       const branch = $('.mq-nav-branch', g);
       if (branch) {
-        const inside = best && branch.contains(best);
-        const destination = inside && MQ.integrationDestination(h);
+        const inside = (best && branch.contains(best)) || (here === 'settings' && destination === 'clients');
+        const section = inside && MQ.integrationDestination(h);
         if (inside) expandBranch($('[data-branch]', branch), true);
         for (const a of $$('.mq-nav-nested', branch)) {
-          if (a.dataset.destination === destination) {
-            if (a.dataset.roleNav || destination === 'roles') expandBranch($('[data-branch="Integration roles"]', branch), true);
-            if (destination === 'downloads' && MQ.permits('settings')) a.removeAttribute('aria-current');
+          if (a.dataset.destination === section) {
+            if (a.dataset.roleNav || section === 'roles') expandBranch($('[data-branch="Integration roles"]', branch), true);
+            if (section === 'downloads' && MQ.permits('settings')) a.removeAttribute('aria-current');
             else a.setAttribute('aria-current', a.dataset.roleNav ? 'page' : 'true');
             best = null;
           } else a.removeAttribute('aria-current');
         }
+      }
+      if (best && desktopNav?.matches && here === 'settings' && ['indexers','overview','folders'].includes(destination)) {
+        g.dataset.open = '1';
+        if (!g.closest('[data-compact]')) $('[data-nav-toggle]',g)?.setAttribute('aria-expanded','true');
       }
       subs.forEach(a => (a === best ? a.setAttribute('aria-current', 'true') : a.removeAttribute('aria-current')));
     });
@@ -1356,6 +1370,15 @@
     const nav = $('.mq-nav');
     const side = $('.mq-side');
     const toggle = $('[data-rail-toggle]');
+    const navScroll = 'mq:nav-scroll';
+    if (desktopNav?.matches) {
+      const saveNav = () => {
+        if (!wideRail?.matches || app.dataset.rail === '1') return;
+        try { sessionStorage.setItem(navScroll,String(nav.scrollTop)); } catch { /* private mode */ }
+      };
+      nav.addEventListener('scroll', saveNav, {passive:true});
+      addEventListener('pagehide', saveNav);
+    }
     const compact = () => desktopNav?.matches && (!wideRail?.matches || app.dataset.rail === '1');
     // Scroll just the navigation list. Leave the workspace and its scroll position alone.
     const reveal = group => {
@@ -1364,6 +1387,8 @@
       const active = $('.mq-nav-sub [aria-current]', group);
       const branch = active?.closest('.mq-nav-branch');
       const target = group.offsetHeight <= nav.clientHeight ? group : branch && branch.offsetHeight <= nav.clientHeight ? branch : active || $('.mq-nav-row', group);
+      const focus = (active || $('.mq-nav-row', group)).getBoundingClientRect();
+      if (active && focus.height && focus.top >= box.top && focus.bottom <= box.bottom) return;
       const row = target.getBoundingClientRect();
       if (row.bottom > box.bottom) nav.scrollTop += row.bottom - box.bottom + 3;
       else if (row.top < box.top) nav.scrollTop -= box.top - row.top + 3;
@@ -1439,6 +1464,7 @@
       if (branch) {
         const open = branch.getAttribute('aria-expanded') !== 'true';
         expandBranch(branch, open);
+        store('mq:branch:' + branch.dataset.branch,open ? '1' : '0');
         if (open) {
           const tree = branch.closest('.mq-nav-branch');
           const target = tree.offsetHeight <= nav.clientHeight ? tree : $('a', branch.parentElement.nextElementSibling);
@@ -1473,10 +1499,14 @@
     };
     desktopNav?.addEventListener('change', rebuild);
     wideRail?.addEventListener('change', paintRail);
-    paintNav(); paintRail();
+    paintNav();
+    if (desktopNav?.matches && !compact()) {
+      try { nav.scrollTop = Number(sessionStorage.getItem(navScroll)) || 0; } catch { /* private mode */ }
+    }
+    paintRail();
     addEventListener('mq:hash', () => {
       paintNav();
-      if (herePage() === 'settings' && MQ.hash.get('tab') === 'integrations' && MQ.hash.get('role') !== 'downloads') reveal($('[data-nav="settings"]', nav));
+      if (herePage() === 'settings') reveal($('.mq-nav-item[aria-current]',nav)?.closest('.mq-nav-group'));
     });
     /* On a phone the sidebar is a sheet over the page. */
     $('[data-nav-open]')?.addEventListener('click', () => { app.dataset.nav = '1'; });

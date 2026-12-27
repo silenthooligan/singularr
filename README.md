@@ -219,6 +219,15 @@ from another site is refused. The proxy passes `Origin` and `Sec-Fetch-Site` thr
 HTTP behind a proxy that rewrites `Host`, set `SINGULARR_OWNER_URL` to the address the browser
 uses, or the owner's changes are refused.
 
+### Check your first library
+
+1. Open **Library overview** in the desktop sidebar. Select a movie or series library. **Add library** starts a new one. For a discovered Plex section, choose **Set up Native** to review its profile, destination and section before saving. Leave an existing Connected library with its manager until you are ready to switch.
+2. In **Library folders**, check the completed downloads mount, the import destination and the Plex folder. Your container administrator provides the mounts and the separate Native placement service.
+3. For Native, select the same library in **Indexers** and **Download clients**. Match a direct source to an external client that supports its protocol. For Connected, check the assigned Radarr or Sonarr instance. It handles search, submission and import.
+4. Return to **Library overview**. Follow the first blocker, then choose **Recheck**. **Check library** opens a title check. Verify one delivery in **Downloads** and playback in Plex. Review embedded tracks and separate files in **Subtitles**.
+
+Processing is optional. If you want it, open **Processing** and choose **Setup and guide**. Provide your own Tdarr server and node. Leave automation off until a disposable file passes verification.
+
 ## Security
 
 - Every action of an integration starts with read access. The owner grants write access per action

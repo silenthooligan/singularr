@@ -322,6 +322,7 @@
               <small>${l.ownerDefined && l.roots?.length ? 'Destination · ' + l.roots.join(', ') : 'No Native destination'}</small></span>` : html`<span class="su-paths">${(l.locations || []).map((p, n) => html`<code>${p}</code>${l.manager && l.roots?.[n] && l.roots[n] !== p ? html`<span class="muted"> as ${l.roots[n]}</span>` : ''}`)}</span>` },
             ...(setup.desktop() && MQ.permits('settings') ? [{key:'setup', label:'Setup', sort:false, render:l => html`<div class="st-folder-actions">
               <a class="mq-btn mq-btn--sm" href="${edit(setup.media(l) && MQ.folderRoutes() ? {tab:'folders', library:l.id} : {open:l.id})}">Folders</a>
+              ${setup.media(l) && MQ.folderRoutes() ? html`<a class="mq-btn mq-btn--sm" href="${edit({library:l.id})}">Check library</a>` : ''}
               ${setup.canGuide(l, inventory) ? html`<a class="mq-btn mq-btn--sm" href="${edit({native:l.id})}">${setup.label(l)}</a>` : ''}</div>`}] : []),
             { key: 'profile', label: 'Quality profile', m: 'hide', cls: 'hide-md', render: l => (l.profile ? profileName(l.profile) : html`<span class="faint">None</span>`) },
           ],
