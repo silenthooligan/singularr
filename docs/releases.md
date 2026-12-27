@@ -6,6 +6,17 @@ dependency audit, builds and checks the image for amd64 and arm64, pushes it to
 ([README, Verify an image](../README.md#verify-an-image)), then publishes the GitHub release with the
 changelog's section for that version.
 
+## Release notes
+
+The changelog's section is the release text, 300 words at most (`.github/scripts/test_changelog.py`).
+Use these headings, and only those that apply:
+
+- **Before upgrading**: what to do first, such as a backup, and what stops working without it.
+- **Your files and data**: what Singularr can now change, store, send or show, and what is off by default.
+- **Security**, **New** and **Fixed**: one short line each. Group small fixes.
+
+Settings, routes and internal changes belong in the documentation.
+
 ## Release lines
 
 A release tag names a commit of `main`, or, for a patch of an older line, a commit of
