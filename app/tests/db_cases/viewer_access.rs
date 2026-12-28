@@ -469,6 +469,12 @@ async fn only_the_owner_can_keep_an_inherited_viewer_without_seerr() {
     assert_eq!(body["source"], "native");
     assert_eq!(body["allowed"], true);
     assert_eq!(body["autoApprove"], false);
+    assert_eq!(body["seerrLinked"], true);
+    let toggle = Some(r#"{"allowed":true,"onlyApproval":true,"autoApprove":true}"#);
+    assert_eq!(
+        call(&app, "PUT", path, &owner, toggle).await.0,
+        StatusCode::CONFLICT
+    );
     assert_eq!(
         call(&app, "PUT", path, &owner, keep).await.0,
         StatusCode::CONFLICT
@@ -490,6 +496,29 @@ async fn only_the_owner_can_keep_an_inherited_viewer_without_seerr() {
         .execute(&t.pool)
         .await
         .unwrap();
+    let (ok, _, response) = call(&app, "PUT", path, &owner, toggle).await;
+    assert_eq!(ok, StatusCode::OK);
+    assert_eq!(response["autoApprove"], true);
+    assert_eq!(response["seerrLinked"], false);
+    rs::set_portal_viewer(&t.pool, 123456, "Fixture", true)
+        .await
+        .unwrap();
+    rs::set_portal_viewer(&t.pool, 123456, "Fixture", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            "/api/v1/requests/viewers/123456",
+            &owner,
+            toggle
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert!(rs::face_account(&face, 123456).await.unwrap().is_none());
     for session in [before, sign_viewer(&face, id).await.unwrap()] {
         let who = rs::face_session(&face, &session).await.unwrap().unwrap();
         assert_eq!(who.seerr_user_id, None);

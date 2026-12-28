@@ -35,6 +35,7 @@
 //!   looked up; what is left waits for the next round.
 
 mod request_mail;
+pub(crate) use request_mail::dedicated;
 
 use super::address::{self, Known, Network, Refusal, Scope};
 use super::message::{self, Message};

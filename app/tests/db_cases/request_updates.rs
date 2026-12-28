@@ -294,6 +294,16 @@ async fn request_updates_block_expired_reused_reassigned_and_revoked_mail() {
     assert_eq!(n.send_request_updates().await.unwrap(), 1);
     let refused = updates::feed(pool, 0).await.unwrap().pop().unwrap();
     assert_eq!(refused.mail_state, "refused");
+    assert_eq!(refused.can_replay, None);
+    assert_eq!(
+        updates::feed_for(pool, 0, true)
+            .await
+            .unwrap()
+            .last()
+            .unwrap()
+            .can_replay,
+        Some(true)
+    );
     assert!(
         updates::choose(&portal.face, &token, binding, None, false, true)
             .await

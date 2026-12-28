@@ -391,6 +391,10 @@ pub struct PortalViewer {
     pub allowed: bool,
     /// `native` for an explicit owner decision, `seerr` for synced access or `plex` for a verified share.
     pub source: String,
+    /// The account still has a Seerr route, independent of its source of admission.
+    #[serde(default)]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub seerr_linked: bool,
     /// Their requests are approved at once (Native requests, #66).
     #[serde(default)]
     #[cfg_attr(feature = "ssr", sqlx(default))]

@@ -3,7 +3,7 @@
 use super::*;
 use crate::requests::store::updates::{self, Invite, RequestLetter};
 
-fn dedicated(channel: &ChannelRow) -> bool {
+pub(crate) fn dedicated(channel: &ChannelRow) -> bool {
     channel.enabled
         && channel.kind == "email"
         && channel.events.is_empty()

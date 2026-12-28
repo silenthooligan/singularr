@@ -1231,6 +1231,7 @@ pub async fn face_session(pool: &PgPool, token: &str) -> Result<Option<FaceSessi
 pub async fn portal_viewers(pool: &PgPool) -> Result<Vec<PortalViewer>, sqlx::Error> {
     sqlx::query_as(
         "SELECT a.plex_account_id, a.display_name, a.allowed, a.source,
+                a.seerr_user_id IS NOT NULL AS seerr_linked,
                 COALESCE(g.auto_approve, false) AS auto_approve
          FROM request_viewer_access a
          LEFT JOIN request_viewer_grants g ON g.plex_account_id = a.plex_account_id
@@ -1259,7 +1260,7 @@ pub async fn retain_synced_viewer(
                 true, 0, false
          FROM request_viewer_access WHERE plex_account_id = $1 AND allowed AND source = 'seerr'
          ON CONFLICT (plex_account_id) DO NOTHING
-         RETURNING plex_account_id, display_name, allowed, 'native'::text AS source, auto_approve",
+         RETURNING plex_account_id, display_name, allowed, 'native'::text AS source, auto_approve, true AS seerr_linked",
     )
     .bind(plex_account_id)
     .fetch_optional(&mut *tx)
@@ -1298,6 +1299,35 @@ pub async fn set_portal_viewer(
     .bind(allowed)
     .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
+    Ok(viewer)
+}
+
+/// Approval is never a grant. Serialize with routing, household policy and account changes.
+pub async fn change_individual_approval(
+    pool: &PgPool,
+    id: i64,
+    value: bool,
+) -> Result<Option<PortalViewer>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    bound_lock_waits(&mut tx, std::time::Duration::from_secs(3)).await?;
+    sqlx::query("SELECT revision FROM request_portal_policy FOR SHARE")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT revision FROM request_approval_current FOR SHARE")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT lock_request_viewer($1)")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let viewer=sqlx::query_as("UPDATE request_viewer_grants g SET auto_approve=$2
+        FROM request_viewer_access a
+        WHERE g.plex_account_id=$1 AND g.allowed AND a.plex_account_id=g.plex_account_id
+        AND a.source='native' AND a.seerr_user_id IS NULL
+        AND EXISTS(SELECT FROM request_approval_current JOIN request_approval_versions USING(revision) WHERE NOT enabled)
+        RETURNING g.plex_account_id,g.display_name,g.allowed,a.source,false AS seerr_linked,g.auto_approve")
+        .bind(id).bind(value).fetch_optional(&mut *tx).await?;
     tx.commit().await?;
     Ok(viewer)
 }

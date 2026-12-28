@@ -147,6 +147,9 @@ pub struct DeliveryView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelView {
+    /// A dedicated recipient channel. Only returned to the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_mail: Option<bool>,
     pub id: i64,
     #[serde(rename = "type")]
     pub kind: String,
@@ -375,6 +378,7 @@ fn channel_view(row: &ChannelRow, last: Option<&DeliveryRow>, words: bool) -> Ch
         settings.remove("to");
     }
     ChannelView {
+        requester_mail: words.then(|| crate::notify::service::dedicated(row)),
         id: row.id,
         kind: row.kind.clone(),
         type_label: kind.map(|k| k.label()).unwrap_or("Unknown").to_string(),

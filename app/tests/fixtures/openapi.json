@@ -16444,6 +16444,15 @@
               "type": "integer",
               "format": "int64"
             }
+          },
+          {
+            "name": "include_replay",
+            "in": "query",
+            "description": "Owner only. Add transient email retry eligibility without changing the automation feed.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -24514,6 +24523,10 @@
             ],
             "description": "Optional label for this viewer. The verified Plex account ID controls admission."
           },
+          "onlyApproval": {
+            "type": "boolean",
+            "description": "Change only an existing local viewer's approval. Never creates a grant or removes a block."
+          },
           "onlyIfSynced": {
             "type": "boolean",
             "description": "Keep an existing Seerr viewer independently, with manual approval. Fail if access changed."
@@ -24720,6 +24733,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "requesterMail": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "A dedicated recipient channel. Only returned to the owner."
           },
           "secrets": {
             "type": "object",
@@ -46620,6 +46640,13 @@
             "type": "integer",
             "format": "int32"
           },
+          "canReplay": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Only provided on the owner feed. A retry rechecks consent and freshness."
+          },
           "cursor": {
             "type": "integer",
             "format": "int64"
@@ -54848,6 +54875,7 @@
           "displayName",
           "allowed",
           "source",
+          "seerrLinked",
           "autoApprove"
         ],
         "properties": {
@@ -54864,6 +54892,10 @@
           "plexAccountId": {
             "type": "string",
             "description": "Decimal Plex account ID. Strings preserve the full database ID in browser clients."
+          },
+          "seerrLinked": {
+            "type": "boolean",
+            "description": "Access can be retained locally while requests still route to Seerr."
           },
           "source": {
             "type": "string",

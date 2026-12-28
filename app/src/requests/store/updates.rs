@@ -127,6 +127,9 @@ pub struct RequestUpdate {
     pub seasons: Vec<i32>,
     pub kept: Vec<i32>,
     pub episode_number: Option<i32>,
+    /// Only provided on the owner feed. A retry rechecks consent and freshness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_replay: Option<bool>,
     pub mail_state: String,
     pub attempts: i32,
     pub attempted_at: Option<DateTime<Utc>>,
@@ -134,6 +137,8 @@ pub struct RequestUpdate {
 
 #[derive(sqlx::FromRow)]
 struct FeedRow {
+    #[sqlx(default)]
+    can_replay: Option<bool>,
     event_id: i64,
     #[sqlx(flatten)]
     update: Update,
@@ -143,9 +148,21 @@ struct FeedRow {
 }
 
 pub async fn feed(pool: &PgPool, after: i64) -> Result<Vec<RequestUpdate>, sqlx::Error> {
+    feed_for(pool, after, false).await
+}
+pub async fn feed_for(
+    pool: &PgPool,
+    after: i64,
+    owner: bool,
+) -> Result<Vec<RequestUpdate>, sqlx::Error> {
     let rows: Vec<FeedRow> =
-        sqlx::query_as("SELECT * FROM request_update_details WHERE id>$1 ORDER BY id LIMIT 100")
-            .bind(after)
+        sqlx::query_as("SELECT d.*,CASE WHEN $2 THEN d.mail_state='refused'
+             AND NOT EXISTS (SELECT FROM request_updates n WHERE n.intent_id=d.intent_id AND n.id>d.id)
+             AND EXISTS (SELECT FROM request_current_recipients r WHERE r.id=u.recipient_id AND r.verified_at IS NOT NULL
+             AND CASE WHEN u.stage IN ('available','unavailable','failed') THEN r.availability AND r.availability_revision=u.consent_revision
+             ELSE r.decisions AND r.decision_revision=u.consent_revision END) END AS can_replay
+             FROM request_update_details d JOIN request_updates u ON u.id=d.id WHERE d.id>$1 ORDER BY d.id LIMIT 100")
+            .bind(after).bind(owner)
             .fetch_all(pool)
             .await?;
     Ok(rows.into_iter().map(RequestUpdate::from).collect())
@@ -167,6 +184,7 @@ impl From<FeedRow> for RequestUpdate {
             seasons: u.seasons,
             kept: u.kept,
             episode_number: u.episode_number,
+            can_replay: r.can_replay,
             mail_state: r.mail_state,
             attempts: r.attempts,
             attempted_at: r.attempted_at,

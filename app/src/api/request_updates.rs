@@ -31,18 +31,28 @@ fn reply<T: Serialize>(data: T) -> Response {
 struct Feed {
     /// Last processed cursor. Omit on first read.
     after: Option<i64>,
+    /// Owner only. Add transient email retry eligibility without changing the automation feed.
+    include_replay: Option<bool>,
 }
 
 /// Read up to 100 changes in cursor order. Persist the last cursor only after
 /// processing the batch. No viewer name, message body, code or channel is exposed.
 #[utoipa::path(get,path="/api/v1/requests/updates",tag="requests",params(Feed),
     responses((status=200,body=[RequestUpdate]),(status=400,body=ProblemDoc),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
-async fn feed(State(s): State<AppState>, ApiQuery(q): ApiQuery<Feed>) -> AppResult<Response> {
+async fn feed(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiQuery(q): ApiQuery<Feed>,
+) -> AppResult<Response> {
     let after = q.after.unwrap_or_default();
     if after < 0 {
         return Err(AppError::bad_request("Use a nonnegative cursor."));
     }
-    Ok(reply(updates::feed(&s.pool, after).await?))
+    let replay = q.include_replay.unwrap_or(false);
+    if replay {
+        caller.owner_only("Request mail")?;
+    }
+    Ok(reply(updates::feed_for(&s.pool, after, replay).await?))
 }
 
 /// Preview the exact subject and plain text without attempting delivery.

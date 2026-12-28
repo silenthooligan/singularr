@@ -53,7 +53,7 @@
       ${button('linked', 'Seerr when linked', 'Include synced Seerr accounts. Existing permissions control forwarding. Other viewers use Singularr.')}
       </div>
       <p class="rq-access-scope">${!available ? 'Connect Plex and sync a movie or series library to enable automatic enrollment.' :
-        p.active ? 'Automatic enrollment is on for ' + serverLabel(p) + '. Sign-in checks the share every time. Shared sessions last up to one hour. Revoke access below to block someone immediately.' :
+        p.active ? 'Automatic enrollment is on for ' + serverLabel(p) + '. Sign-in checks the share every time. Shared sessions last up to one hour. Revoke access in People to block someone immediately.' :
         p.autoEnroll ? 'Automatic enrollment is paused. Verify ' + serverLabel(p) + ' before continuing.' :
         'Automatic enrollment is off. Review Plex shares to enable it for ' + serverLabel(p) + '.'}</p>`;
   }
@@ -67,14 +67,14 @@
       <ol>
         <li><b>Share the portal</b><p>Send the Requests link to a viewer. They choose <strong>Sign in with Plex</strong> using their own account.</p></li>
         ${p?.active ? html`<li><b>Plex verifies the share</b><p>Shared viewers enter automatically. A block always takes priority. Individual grants keep their own access.</p></li>` :
-          html`<li><b>Allow their account</b><p>If access is needed, ask for the numeric Plex account ID shown after sign-in. Verify the ID and enter it below.</p></li>`}
+          html`<li><b>Allow their account</b><p>If access is needed, ask for the numeric Plex account ID shown after sign-in. Verify the ID and enter it in People.</p></li>`}
         <li><b>Try one request</b><p>Ask for one movie or episode. Check the selected library and follow delivery in My requests.</p></li>
       </ol>
-      ${p?.singularrOnly ? '' : html`<p class="rq-access-scope">To keep an individual grant when leaving Seerr, choose <strong>Keep access without Seerr</strong> below.</p>`}
+      ${p?.singularrOnly ? '' : html`<p class="rq-access-scope">To keep an individual grant when leaving Seerr, choose <strong>Keep access without Seerr</strong> in People.</p>`}
     </section>`;
   }
 
-  MQ.portalViewers = function (view) {
+  MQ.portalViewers = function (view, peopleOnly = false, settingsOnly = false) {
     const desktop = matchMedia('(min-width: 901px)').matches;
     const url = portalAddress();
     const panel = MQ.el(html`<section class="rq-access" aria-labelledby="rq-access-heading">
@@ -94,6 +94,15 @@
       <div class="rq-access-message"><p role="status" tabindex="-1">Loading viewer access…</p><button type="button" class="mq-btn mq-btn--sm" data-refresh hidden>Refresh viewers</button></div>
       <p id="rq-auto-help">${desktop ? html`<strong>Approval applies to Singularr requests.</strong> ` : ''}With automatic approval, a viewer's requests can add titles to a Singularr library, start monitoring and send downloads without your review. Request rules still apply. The portal allows 10 new requests per viewer in a rolling hour.</p>
       <div data-directory></div></section>`);
+    if (settingsOnly) {
+      for (const selector of ['.rq-admit', '[data-directory]', '#rq-auto-help', 'header']) $(selector, panel).hidden = true;
+      panel.append(MQ.el(html`<a class="mq-link" href="#tab=members">Manage Plex accounts and blocks in People</a>`));
+    }
+    if (peopleOnly) {
+      $('[data-policy]', panel).hidden = true;
+      $('[data-steps]', panel).hidden = true;
+      $('#rq-access-heading', panel).textContent = 'Plex accounts';
+    }
     view.replaceChildren(panel);
     panel.addEventListener('click', e => {
       if (url && e.target.closest('[data-copy-portal]')) MQ.copy(url, 'Portal link');
@@ -107,7 +116,7 @@
     const refresh = $('[data-refresh]', panel);
     const directory = $('[data-directory]', panel);
     let viewers = new Map(), table = null, busy = false, policy = null;
-    const approval = viewer => desktop && !policy ? 'Refresh to check' :
+    const approval = viewer => desktop && viewer.seerrLinked ? 'Seerr' : desktop && !policy ? 'Refresh to check' :
       desktop && policy?.householdRules ? 'Household rules' : individualApproval(viewer);
     const policyHost = $('[data-policy]',panel);
     function renderPolicy(p) {
@@ -176,7 +185,7 @@
           { key: 'source', label: 'Access source', value: source, m: 'sub', render: v =>
             desktop && v.source === 'seerr' && v.allowed ? html`<span class="rq-inherited">${source(v)}
               <button type="button" class="mq-link" data-keep-viewer="${v.plexAccountId}">Keep access without Seerr</button></span>` : source(v) },
-          { key: 'approval', label: desktop ? 'Singularr approval' : 'Approval', value: approval, m: 'sub', render: v => v.allowed && v.source !== 'plex' && (!desktop || (policy && !policy.householdRules && v.source === 'native'))
+          { key: 'approval', label: desktop ? 'Singularr approval' : 'Approval', value: approval, m: 'sub', render: v => v.allowed && v.source !== 'plex' && (!desktop || (policy && !policy.householdRules && v.source === 'native' && !v.seerrLinked))
             ? html`<span class="rq-approval">${approval(v)} <button type="button" class="mq-link" aria-describedby="rq-auto-help" data-auto="${v.plexAccountId}">${v.autoApprove ? 'Require approval' : 'Approve automatically'}</button></span>`
             : html`<span class="faint">${approval(v)}</span>` },
           { key: 'manage', label: 'Action', always: true, sort: false, m: 'sub', render: v => html`<button type="button" class="mq-btn mq-btn--sm" data-change="${v.plexAccountId}">${v.allowed ? 'Revoke access' : 'Allow access'}</button>` },
@@ -224,7 +233,8 @@
       setBusy(true);
       report(onlyIfSynced ? 'Keeping viewer access…' : autoApprove !== undefined ? 'Saving approval…' : allowed ? 'Allowing viewer…' : 'Revoking access…');
       try {
-        const body = onlyIfSynced ? { allowed, onlyIfSynced } : { allowed, displayName: name || undefined, autoApprove };
+        const body = onlyIfSynced ? { allowed, onlyIfSynced } : autoApprove !== undefined ?
+          { allowed, onlyApproval:true, autoApprove } : { allowed, displayName: name || undefined };
         const response = await MQ.send('PUT', path + '/' + id, body);
         if (!panel.isConnected) return;
         const viewer = response.data;

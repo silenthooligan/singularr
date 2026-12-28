@@ -1213,7 +1213,12 @@
         children:[sub('Inventory'),sub('Preferences',{tab:'preferences'}),sub('Provider preview',{tab:'preview'})] }] : []),
       ...(desktop ? watching : []),
       { group: desktop ? 'Acquire' : 'Manage' },
-      { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' }), ...(desktop && MQ.live && MQ.caller?.kind === 'owner' ? [sub('Viewer access', { tab: 'viewers' })] : [])] },
+      { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: desktop && MQ.live && MQ.caller?.kind === 'owner' ? [
+        sub('Overview', { tab: 'overview' }), sub('Pending approval', { view: 'waiting' }), sub('All requests'),
+        sub('Needs attention', { view: 'attention' }), ...kinds, sub('People', { tab: 'members' }),
+        sub('Policies', { tab: 'policies' }), sub('Notifications', { tab: 'notices' }),
+        sub('Portal settings', { tab: 'portal' }), sub('Migration', { tab: 'migration' }),
+      ] : [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' })] },
       ...(acquisition ? [
         {id:'indexers', label:'Indexers', icon:'search', page:'settings', hash:{tab:'indexers'},
           children: MQ.permits('library') ? libraries.filter(l => ['movie','show'].includes(l.kind))
@@ -1340,6 +1345,12 @@
       if (here === 'processing' && h.tab === 'runs') delete state.tab;
       if (here === 'stats' && MQ.live && h.tab === 'now') delete state.tab;
       if (here === 'activity' && !h.tab && !h.kind) state.tab = 'queue';
+      if (here === 'requests' && desktopNav?.matches && MQ.live && MQ.caller?.kind === 'owner') {
+        if (h.tab === 'people') state.tab = 'members';
+        if (state.tab === 'requests') delete state.tab;
+        if (state.tab || !['attention', 'waiting'].includes(state.view)) delete state.view;
+        if (state.tab || state.view) delete state.kind;
+      }
       if (here === 'settings' && g.dataset.nav === 'settings' && desktopNav?.matches && destination === 'settings' && !subs.some(a => JSON.parse(a.dataset.hash).tab === state.tab)) {
         state.tab = JSON.parse(subs[0].dataset.hash).tab;
       }

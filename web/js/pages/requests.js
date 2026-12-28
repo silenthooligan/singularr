@@ -851,12 +851,17 @@
     id: 'requests', title: 'Requests',
     async render(root) {
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({ title: 'Requests' })}<p role="status">Loading requests…</p></div>`);
+      const admin = MQ.live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches && MQ.requestAdmin;
       currentWindow = windowParams().toString();
       const initial = new URLSearchParams(currentWindow);
       const focus = MQ.hash.get('id', '');
       if (/^r-[1-9]\d*$/.test(focus)) initial.set('focus', focus);
       data = MQ.live ? await MQ.api('/requests?' + initial) : await MQ.data('requests.json');
-      if (!Array.isArray(data?.requests)) throw new Error('Requests could not be loaded.');
+      const missingQueue = !Array.isArray(data?.requests);
+      if (missingQueue) {
+        if (!admin || !admin.sections.some(t => t.id === MQ.hash.get('tab'))) throw new Error('Requests could not be loaded.');
+        data = { requests: [], people: [] };
+      }
       directoryKnown = !MQ.live;
       requesterSummaries.clear();
       people = data.people || [];
@@ -902,7 +907,7 @@
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({
         title: 'Requests',
         meta: data.window || inbox || rows.length ? summary() : '',
-        actions: html`<a class="mq-btn mq-btn--primary" href="${MQ.to('discover')}">${icon('plus', 'mq-icon--sm')}Request</a><a class="mq-btn" href="${MQ.to('rules', null, { tab: 'requests' })}">${icon('rules', 'mq-icon--sm')}Request rules</a>`,
+        actions: html`<a class="mq-btn mq-btn--primary" href="${MQ.to('discover')}">${icon('plus', 'mq-icon--sm')}Request</a><a class="mq-btn" href="${admin ? '#tab=policies' : MQ.to('rules', null, { tab: 'requests' })}">${icon('rules', 'mq-icon--sm')}${admin ? 'Policies' : 'Request rules'}</a>`,
       })}<div class="mq-kindbar" id="kind"></div><div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap" id="qbox">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title or person" aria-label="Filter requests"></div></div><div id="view"></div><div class="ep-pages" data-intake-pages></div><div class="ep-pages" data-native-pages></div></div>`);
       const view = $('#view', root);
       const q = $('#q', root);
@@ -912,7 +917,17 @@
       let tab = null;
       const sections = [{ id: 'requests', label: 'Requests', count: total() }, { id: 'people', label: 'People', count: directoryKnown ? people.length : null }];
       if (MQ.live && MQ.caller?.kind === 'owner') sections.push({ id: 'viewers', label: 'Viewer access' });
+      if (admin) {
+        sections[1].label = 'People and history';
+        sections.push(...admin.sections);
+      }
+      const bar = $('#tabs', root).parentElement;
+      const heading = $('.mq-head', root);
       tabs = MQ.tabs.mount($('#tabs', root), sections, next => {
+        const area = admin && admin.sections.find(t => t.id === next);
+        bar.hidden = !!area;
+        if (heading) heading.hidden = !!area;
+        if (missingQueue && !area) { location.reload(); return; }
         MQ.drawer.current?.close();
         tab = next;
         $('[data-intake-pages]', root).hidden = next !== 'requests' || kindNow() === 'movie';
@@ -929,11 +944,18 @@
         view.onclick = null;
         drawRequests.pick = null;
         if (MQ.hash.get('kind')) MQ.hash.set({ kind: null });
+        if (area) {
+          admin.open(view, area, missingQueue ? null : { total: total(), waiting: overall('waiting'), attention: overall('attention'), moving: overall('moving') });
+          return;
+        }
         if (next === 'viewers') { MQ.portalViewers(view); return; }
         drawPeople(view);
         loadDirectory();
         checkWho();
       });
+      if (admin) {
+        for (const area of admin.sections) $(`[data-tab="${area.id}"]`, tabs.nav).hidden = true;
+      }
       addEventListener('mq:hash', () => {
         if (tab === 'requests') {
           $('[data-intake-pages]', root).hidden = kindNow() === 'movie';

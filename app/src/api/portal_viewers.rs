@@ -36,6 +36,8 @@ struct ViewerAccess {
     allowed: bool,
     /// `native` for owner-managed access, `seerr` for synced access or `plex` for a verified share.
     source: String,
+    /// Access can be retained locally while requests still route to Seerr.
+    seerr_linked: bool,
     /// Their requests are approved at once.
     auto_approve: bool,
 }
@@ -47,6 +49,7 @@ impl From<PortalViewer> for ViewerAccess {
             display_name: viewer.display_name,
             allowed: viewer.allowed,
             source: viewer.source,
+            seerr_linked: viewer.seerr_linked,
             auto_approve: viewer.auto_approve,
         }
     }
@@ -64,6 +67,9 @@ struct ChangeAccess {
     /// Keep an existing Seerr viewer independently, with manual approval. Fail if access changed.
     #[serde(default)]
     only_if_synced: bool,
+    /// Change only an existing local viewer's approval. Never creates a grant or removes a block.
+    #[serde(default)]
+    only_approval: bool,
 }
 
 fn label(id: i64, name: Option<&str>) -> AppResult<String> {
@@ -117,6 +123,22 @@ async fn update(
 ) -> AppResult<Response> {
     // Another site's page cannot make this change: `api::origin` refuses it first.
     caller.owner_only("Viewer portal access")?;
+    if change.only_approval {
+        let Some(value) = change.auto_approve.filter(|_| {
+            id > 0 && change.allowed && change.display_name.is_none() && !change.only_if_synced
+        }) else {
+            return Err(AppError::bad_request(
+                "Choose only the approval for an allowed account.",
+            ));
+        };
+        let Some(viewer) = store::change_individual_approval(&state.pool, id, value).await? else {
+            return Ok(super::config::conflict_of(
+                "Approval unchanged",
+                "The viewer, request service or policy changed. Refresh People before trying again.",
+            ));
+        };
+        return Ok(reply(ViewerAccess::from(viewer)));
+    }
     if change.only_if_synced {
         if id <= 0
             || !change.allowed
@@ -139,12 +161,13 @@ async fn update(
     let mut viewer = store::set_portal_viewer(&state.pool, id, &name, change.allowed).await?;
     if let Some(on) = change.auto_approve {
         store::set_auto_approve(&state.pool, id, on).await?;
-        viewer.auto_approve = on;
-    } else {
-        viewer.auto_approve = store::portal_viewers(&state.pool)
-            .await?
-            .into_iter()
-            .any(|v| v.plex_account_id == id && v.auto_approve);
+    }
+    if let Some(current) = store::portal_viewers(&state.pool)
+        .await?
+        .into_iter()
+        .find(|v| v.plex_account_id == id)
+    {
+        viewer = current;
     }
     Ok(reply(ViewerAccess::from(viewer)))
 }

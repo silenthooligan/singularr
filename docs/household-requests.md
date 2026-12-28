@@ -317,3 +317,49 @@ after either change, restore that backup. The older version cannot interpret
 imported decisions, outstanding reservations or separate 4K limits. A
 database restore discards changes since the backup. Use the policy rollback
 above for normal recovery.
+
+## Manage requests on the desktop
+
+Expand **Requests** in the sidebar. Sign in as the owner to see all controls.
+
+| Destination | What to do there |
+| --- | --- |
+| Overview | Check who handles requests and which HD and 4K libraries will receive movies and shows. Review library problems before binding a destination. |
+| Pending approval | Review a requested title, scope and viewer before deciding. |
+| All requests | Follow delivery, filter by title or requester and open receipts. Use **Needs attention** for stalled work. |
+| People | Allow or block a Plex account and keep a synced viewer's access before removing Seerr. **Request history** opens the activity directory. |
+| Policies | Edit household defaults, create groups and assign personal exceptions. Test the draft and review changes before saving. |
+| Notifications | Send a verification code, review consent, preview a message or retry a confirmed refusal. |
+| Portal settings | Choose linked accounts, invitations or automatic Plex enrollment and check the viewer URL. |
+| Migration | Preview a reduced Seerr file, compare decisions and open a receipt to release reservations, roll back or end the transfer. |
+
+For a two-season approval rule, choose **Policies**, select **Household
+defaults** and choose **Approve automatically** under Seasons and HD.
+Set **Seasons per show** to 2. For an exception choose a viewer and set
+that field to 0. Leave **4K seasons per show** empty to follow the regular
+cap on that layer, or enter an explicit override. Test three seasons as
+the viewer and compare them with the household example. The preview uses
+the usage you enter. No download starts during the test.
+
+Review the proposed changes and check whether **Use household policies**
+is selected before confirming. A saved but disabled policy has no effect on
+new approvals. If another owner session saves first, refresh and review its
+changes before reapplying your edits. Keep viewer access and library
+routing separate when you switch the request service.
+
+The owner's viewer list includes `seerrLinked`. A local access grant can
+coexist with a Seerr request route until you switch. For invitations the
+owner's notification channel includes `requesterMail` when it qualifies
+as a dedicated channel. Remove an existing invitation before replacing
+it. Add `?include_replay=true` to the owner update feed to see current
+`canReplay` eligibility. The normal feed and signed events omit this
+temporary field. A retry rechecks the latest update and recipient consent.
+
+An unbound 4K destination is off. Implicit HD selection requires exactly
+one compatible active Singularr library of that kind with no other
+Singularr library of the same kind. Bind each format explicitly in mixed
+libraries. A changed destination can require review of earlier approvals.
+
+### Correct a single approval safely
+
+When shared rules are off, **Requests > People** can change automatic approval for someone who already has access through Singularr. Integrations can use `PUT /api/v1/requests/viewers/{plex_account_id}` with `{"allowed":true,"autoApprove":true,"onlyApproval":true}` or set `autoApprove` to false. The owner must sign in. A conflicting block, inherited account, missing grant or active household policy returns 409. Refresh People and check the current manager and rule. A stale approval control cannot admit a viewer.
