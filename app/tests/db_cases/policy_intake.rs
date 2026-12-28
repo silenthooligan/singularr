@@ -1,6 +1,97 @@
 //! Approval settings through the real owner and viewer boundaries, with recorded engines.
 use super::*;
 
+// Build the evidence the actual owner and worker require. Keep the fixture roots
+// alive until the approval and its concurrent permission checks have finished.
+async fn ready(name: &str) -> Option<(monitoring::Fx, super::super::Folder)> {
+    let dir = super::super::Folder::new(name);
+    let movies = dir.0.join("movies");
+    let shows = dir.0.join("shows");
+    let done = dir.0.join("done");
+    for path in [&movies, &shows, &done] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let key = "42".repeat(32);
+    let fx = monitoring::setup_with(
+        name,
+        &[
+            ("QBIT_URL", super::super::QBIT),
+            ("QBIT_PASS", "fixture"),
+            ("SINGULARR_CONNECTION_KEY", &key),
+            ("SINGULARR_NATIVE_MOVIE_ROOT", movies.to_str().unwrap()),
+            ("SINGULARR_NATIVE_SHOW_ROOT", shows.to_str().unwrap()),
+            ("SINGULARR_NATIVE_DOWNLOAD_ROOT", done.to_str().unwrap()),
+            ("SINGULARR_PLACEMENT_SOCKET", "/run/fixture/worker.sock"),
+            ("SINGULARR_SYNC_ENABLED", "true"),
+        ],
+    )
+    .await?;
+    fx.recorded.answer_with(
+        Method::Post,
+        "/api/v2/auth/login",
+        200,
+        "Ok.",
+        &[("set-cookie", "SID=fixture; path=/")],
+    );
+    fx.recorded.answer(
+        Method::Get,
+        "/api/v2/app/defaultSavePath",
+        200,
+        done.to_str().unwrap(),
+    );
+    fx.recorded.answer(
+        Method::Get,
+        "/api/v2/sync/maindata",
+        200,
+        r#"{"server_state":{"free_space_on_disk":40000000000}}"#,
+    );
+    let pool = &fx.t.pool;
+    fx.st
+        .engines
+        .access
+        .set(
+            pool,
+            &fx.st.journal,
+            "user:owner@example.com",
+            "qbittorrent",
+            singularr::core::outbound::Access::Act,
+        )
+        .await
+        .unwrap();
+    let (status, _, body) = call(
+        &fx.app,
+        "PATCH",
+        "/api/v1/integrations/placement",
+        &OWNER,
+        Some(r#"{"actions":{"place":"act"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sqlx::raw_sql("INSERT INTO engine_state(engine,kind,last_sync_at,last_ok_at,ok)
+        VALUES ('qbittorrent','qbittorrent',now(),now(),true) ON CONFLICT(engine) DO UPDATE SET ok=true,last_sync_at=now(),last_ok_at=now();
+        INSERT INTO native_indexers(name,protocol,endpoint) VALUES ('Fixture','torznab','https://fictional.example/api');")
+        .execute(pool).await.unwrap();
+    for (library, root) in [("films", movies), ("series", shows)] {
+        sqlx::query(
+            "UPDATE defined_libraries SET revision=2, definition=definition || $2 WHERE id=$1",
+        )
+        .bind(library)
+        .bind(
+            json!({"destinations":[{"root":root,"relative":"Library"}],"downloadCategory":library}),
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let _ = get_ok(&fx.app, "/api/v1/storage/preflight").await;
+    let list = get_ok(&fx.app, "/api/v1/requests/targets").await;
+    assert!(
+        list.as_array().unwrap().iter().all(|t| t["ready"] == true),
+        "{list}"
+    );
+    Some((fx, dir))
+}
+
 const POLICIES: &str = "/api/v1/requests/policies";
 const DOWN: &str = include_str!("../../rollback/0120_request_approvals.sql");
 
@@ -114,6 +205,10 @@ async fn policies_are_owner_only_versioned_and_independent_of_admission() {
         );
     }
     // Downgrading with active policy cannot silently turn legacy automatic approvals back on.
+    sqlx::raw_sql(include_str!("../../rollback/0121_request_targets.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     let mut conn = pool.acquire().await.unwrap();
     let error = sqlx::raw_sql(DOWN).execute(&mut *conn).await.unwrap_err();
     assert!(
@@ -152,7 +247,7 @@ async fn policies_are_owner_only_versioned_and_independent_of_admission() {
 
 #[tokio::test]
 async fn rules_cover_automatic_approval_scope_quota_and_privacy() {
-    let Some(fx) = monitoring::setup("request_policies_approval").await else {
+    let Some((fx, _dir)) = ready("request_policies_approval").await else {
         return;
     };
     let portal = Portal::open(&fx.t).await;
@@ -364,6 +459,10 @@ async fn disabling_rules_does_not_reorder_or_promote_earlier_requests() {
         decision(&fx.app, ids[2]).await["decision"]["verdict"],
         "decline"
     );
+    sqlx::raw_sql(include_str!("../../rollback/0121_request_targets.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     let mut conn = pool.acquire().await.unwrap();
     let error = sqlx::raw_sql(DOWN).execute(&mut *conn).await.unwrap_err();
     assert!(
@@ -372,6 +471,7 @@ async fn disabling_rules_does_not_reorder_or_promote_earlier_requests() {
     );
     sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
     drop(conn);
+    super::super::db::MIGRATOR.run(pool).await.unwrap();
     intents::process_new(pool, &fx.st.journal, &request_rules())
         .await
         .unwrap();
@@ -381,7 +481,7 @@ async fn disabling_rules_does_not_reorder_or_promote_earlier_requests() {
 
 #[tokio::test]
 async fn retryable_failure_keeps_the_same_reservation_until_work_is_retired() {
-    let Some(fx) = monitoring::setup("request_policies_retry").await else {
+    let Some((fx, _dir)) = ready("request_policies_retry").await else {
         return;
     };
     let portal = Portal::open(&fx.t).await;
@@ -414,7 +514,7 @@ async fn retryable_failure_keeps_the_same_reservation_until_work_is_retired() {
 
 #[tokio::test]
 async fn shared_session_expiring_while_inventory_is_locked_rolls_back_the_approval() {
-    let Some(fx) = monitoring::setup("request_policies_expiry").await else {
+    let Some((fx, _dir)) = ready("request_policies_expiry").await else {
         return;
     };
     let portal = Portal::open(&fx.t).await;
@@ -481,5 +581,703 @@ async fn shared_session_expiring_while_inventory_is_locked_rolls_back_the_approv
     );
     assert!(bodies(pool, "monitoring_changed").await.is_empty());
     assert!(native::auto_due(pool, 10).await.unwrap().is_empty());
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn request_targets_separate_quality_permissions_receipts_and_delivery() {
+    let Some(fx) = monitoring::setup("request_target_quality").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let token = portal.viewer(pool, 5001, "First", false).await;
+    let other = portal.viewer(pool, 5002, "Second", false).await;
+    let mut config = change(1);
+    config["policy"]["defaults"]["movieQuota"]["limit"] = json!(0);
+    config["policy"]["groups"][0]["rules"]["movies4k"] = json!("automatic");
+    config["policy"]["viewers"][0]["rules"]["episodes4k"] = json!("review");
+    save(&fx.app, &config, StatusCode::OK).await;
+    let movie = asked("movie", 603, &[], None);
+    assert!(
+        rs::submit_for_quality(&portal.face, &token, &movie, 30, Some(1))
+            .await
+            .is_err()
+    );
+    // Deliberately simulate a formerly ready library whose policy has since changed.
+    sqlx::query("UPDATE request_targets SET library_id=CASE WHEN kind='movie' THEN 'films' ELSE 'series' END,
+        library_revision=1,revision=2,profile_hash='previous' WHERE is_4k").execute(pool).await.unwrap();
+    for table in ["request_targets", "request_plex_parts"] {
+        assert!(
+            sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM {table}")))
+                .fetch_all(&portal.face)
+                .await
+                .is_err()
+        );
+    }
+    let details = rs::targets::viewer(&portal.face, &token, "movie", 603, true)
+        .await
+        .unwrap();
+    assert_eq!(details.options.four_k, Some(2));
+    assert!(details.options.whole);
+    let denied = rs::targets::viewer(&portal.face, &other, "movie", 603, true)
+        .await
+        .unwrap();
+    assert_eq!(denied.options.four_k, None);
+    assert!(
+        rs::submit_for_quality(&portal.face, &other, &movie, 30, Some(2))
+            .await
+            .is_err()
+    );
+    assert!(
+        rs::submit_for_quality(&portal.face, &token, &movie, 30, Some(1))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        rs::submit_for_quality(&portal.face, &token, &movie, 30, Some(2))
+            .await
+            .unwrap(),
+        rs::Submitted::Recorded
+    );
+    assert_eq!(
+        rs::submit_for_quality(&portal.face, &token, &movie, 30, Some(2))
+            .await
+            .unwrap(),
+        rs::Submitted::Unchanged
+    );
+    intents::process_new(pool, &fx.st.journal, &request_rules())
+        .await
+        .unwrap();
+    let receipt = rs::face_my_requests(&portal.face, &token)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(receipt.is_4k);
+    assert_eq!(
+        decision(&fx.app, receipt.id).await["decision"]["verdict"],
+        "automatic"
+    );
+    assert_eq!(native_requests::approve_automatic(&fx.st).await.unwrap(), 0);
+    assert_eq!(
+        act(&fx.app, receipt.id, "approve", None).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(monitoring::rows(pool, 603).await.is_empty());
+    let hd = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+    assert!(!portal.mine(&token, hd).await.is_4k);
+    assert_eq!(portal.both(&fx.app, &token, receipt.id).await, "requested");
+    let show = rs::targets::viewer(&portal.face, &token, "show", 1396, true)
+        .await
+        .unwrap();
+    assert!(show.options.episode && !show.options.whole);
+    assert!(
+        rs::submit_for_quality(
+            &portal.face,
+            &token,
+            &asked("show", 1396, &[1], None),
+            30,
+            Some(2)
+        )
+        .await
+        .is_err()
+    );
+    let episode = asked("show", 1396, &[1], Some(1));
+    for quality in [None, Some(2)] {
+        assert_eq!(
+            rs::submit_for_quality(&portal.face, &token, &episode, 30, quality)
+                .await
+                .unwrap(),
+            rs::Submitted::Recorded
+        );
+    }
+    let path = "/api/v1/requests/targets/bindings";
+    // Once that exact episode has reached the old library it must not
+    // suppress a new receipt in a different, explicitly rebound destination.
+    let previous = rs::face_my_requests(&portal.face, &token)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.episode_number == Some(1) && r.is_4k)
+        .unwrap()
+        .id;
+    sqlx::query(
+        "INSERT INTO native_requests(intent_id,library_id,seasons,episode,state,decided_by)
+        VALUES ($1,'series',ARRAY[1],1,'available','owner')",
+    )
+    .bind(previous)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE request_targets SET revision=3 WHERE kind='show' AND is_4k")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        rs::submit_for_quality(&portal.face, &token, &episode, 30, Some(3))
+            .await
+            .unwrap(),
+        rs::Submitted::Recorded
+    );
+    let clear =
+        json!({"kind":"movie","revision":2,"quality":"4k","clear":true,"confirm":true}).to_string();
+    for expected in [StatusCode::OK, StatusCode::CONFLICT] {
+        let (status, _, body) = call(&fx.app, "PUT", path, &OWNER, Some(&clear)).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    assert_eq!(bodies(pool, "request_target_saved").await.len(), 1);
+    assert_eq!(
+        decision(&fx.app, receipt.id).await["automaticPending"],
+        false
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        sqlx::raw_sql(include_str!("../../rollback/0121_request_targets.sql"))
+            .execute(&mut *conn)
+            .await
+            .is_err()
+    );
+    sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
+    drop(conn);
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn request_targets_render_and_check_the_form_again_before_recording() {
+    use axum::{body::Body, http::Request};
+    use singularr::core::outbound::{Allowlist, Outbound};
+    use std::collections::BTreeMap;
+    use tower::ServiceExt;
+    let Some(fx) = monitoring::setup("request_target_form").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let first = portal.viewer(pool, 5001, "First", false).await;
+    let second = portal.viewer(pool, 5002, "Second", false).await;
+    let cookie = format!("{}={first}", singularr::face::session::SESSION_COOKIE);
+    let other = format!("{}={second}", singularr::face::session::SESSION_COOKIE);
+    let mut config = change(1);
+    config["policy"]["viewers"][0]["rules"]["movies4k"] = json!("review");
+    config["policy"]["groups"][0]["rules"]["episodes4k"] = json!("automatic");
+    save(&fx.app, &config, StatusCode::OK).await;
+    sqlx::query("UPDATE request_targets SET library_id=CASE WHEN kind='movie' THEN 'films' ELSE 'series' END,
+        library_revision=1,revision=3,profile_hash='fixture' WHERE is_4k").execute(pool).await.unwrap();
+    fx.recorded.answer(
+        Method::Get,
+        "/movie/603",
+        200,
+        &fixture("tmdb_movie_603.json"),
+    );
+    fx.recorded
+        .answer(Method::Get, "/tv/1396", 200, &fixture("tmdb_tv_1396.json"));
+    let config = singularr::core::config::RequestsFaceConfig::from(&BTreeMap::from([
+        (
+            "SINGULARR_REQUESTS_DATABASE_URL",
+            "postgres://x@127.0.0.1:1/x",
+        ),
+        (
+            "SINGULARR_REQUESTS_SESSION_SECRET",
+            "0123456789abcdef0123456789abcdef-test",
+        ),
+        ("SINGULARR_TMDB_TOKEN", "tmdb-test-token"),
+        (
+            "SINGULARR_REQUESTS_PUBLIC_URL",
+            "https://requests.example.org",
+        ),
+    ]))
+    .unwrap();
+    let out = Outbound::with_transport(Allowlist::for_requests_face(), fx.recorded.clone());
+    let app = singularr::face::routes::router(singularr::face::routes::FaceState::new(
+        config,
+        portal.face.clone(),
+        out,
+    ));
+    let send = |method: &str, path: &str, cookie: Option<&str>, body: Option<&str>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("origin", "https://requests.example.org")
+            .header("sec-fetch-site", "same-origin");
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        if body.is_some() {
+            req = req.header("content-type", "application/x-www-form-urlencoded");
+        }
+        let req = req
+            .body(Body::from(body.unwrap_or("").to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let res = app.oneshot(req).await.unwrap();
+            let status = res.status();
+            let headers = res.headers().clone();
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                headers,
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )
+        }
+    };
+
+    let (status, _, page) = send("GET", "/movie/603", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(page.contains("Switch to 4K"));
+    let (status, _, page) = send("GET", "/movie/603?format=4k", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page.contains("Request this movie in 4K") && page.contains(r#"name="request4k" value="3""#)
+    );
+    let (status, _, page) = send("GET", "/movie/603", Some(&other), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!page.contains("Switch to 4K"));
+    assert_eq!(
+        send("GET", "/movie/603?format=4k", Some(&other), None)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    for (actor, body) in [
+        (&other, "request4k=3"),
+        (&cookie, "request4k=03"),
+        (&cookie, "request4k=3&request4k=3"),
+        (&cookie, "request4k=2"),
+    ] {
+        assert_eq!(
+            send("POST", "/movie/603/request", Some(actor), Some(body))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+    }
+    assert!(
+        rs::face_my_requests(&portal.face, &first)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (status, _, page) = send(
+        "POST",
+        "/movie/603/request",
+        Some(&cookie),
+        Some("request4k=3"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    let receipt = rs::face_my_requests(&portal.face, &first)
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(receipt.is_4k);
+    let (status, _, page) = send("GET", "/movie/603?format=4k", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!page.contains("Request this movie in 4K"));
+    let (status, _, page) = send("GET", "/show/1396?format=4k", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page.contains("Choose a single episode for 4K") && page.contains("/season/1?format=4k"),
+        "{page}"
+    );
+    let (status, _, page) = send("GET", "/show/1396/season/1?format=4k", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page.contains("Episode identity unavailable") && !page.contains("name=\"request4k\""));
+    let (status, _, page) = send("GET", "/show/1396/season/2?format=4k", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        page.contains("Request episode in 4K") && page.contains("request4k"),
+        "{page}"
+    );
+    sqlx::query("UPDATE request_targets SET revision=4 WHERE is_4k")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(
+            "POST",
+            "/movie/603/request",
+            Some(&cookie),
+            Some("request4k=3")
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        rs::face_my_requests(&portal.face, &first)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        rs::face_my_requests(&portal.face, &second)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(app);
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn request_targets_real_4k_route_searches_once_and_waits_for_a_matching_plex_part() {
+    use super::super::Folder;
+    let dir = Folder::new("target_mounts");
+    let movie_dir = dir.0.join("movies");
+    let downloads = dir.0.join("downloads");
+    std::fs::create_dir_all(movie_dir.join("Films")).unwrap();
+    std::fs::create_dir_all(&downloads).unwrap();
+    let Some(fx) = auto::setup_with(
+        "target_fulfillment",
+        &[
+            ("SINGULARR_NATIVE_MOVIE_ROOT", movie_dir.to_str().unwrap()),
+            (
+                "SINGULARR_NATIVE_DOWNLOAD_ROOT",
+                downloads.to_str().unwrap(),
+            ),
+            ("SINGULARR_PLACEMENT_SOCKET", "/run/fixture/worker.sock"),
+            ("SINGULARR_SYNC_ENABLED", "true"),
+        ],
+    )
+    .await
+    else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let portal = Portal::open(&fx.t).await;
+    let first = portal.viewer(pool, 5001, "First", false).await;
+    let second = portal.viewer(pool, 5002, "Second", false).await;
+    let mut config = change(1);
+    config["policy"]["defaults"]["movies4k"] = json!("automatic");
+    save(&fx.app, &config, StatusCode::OK).await;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    fx.recorded.answer(
+        Method::Get,
+        "/api/v2/app/defaultSavePath",
+        200,
+        downloads.to_str().unwrap(),
+    );
+    fx.recorded.answer(
+        Method::Get,
+        "/api/v2/sync/maindata",
+        200,
+        r#"{"server_state":{"free_space_on_disk":40000000000}}"#,
+    );
+    let (status, _, body) = call(
+        &fx.app,
+        "PATCH",
+        "/api/v1/integrations/placement",
+        &OWNER,
+        Some(r#"{"actions":{"place":"act"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    sqlx::raw_sql("INSERT INTO engine_state(engine,kind,last_sync_at,last_ok_at,ok) VALUES ('plex-a','plex',now(),now(),true),('qbittorrent','qbittorrent',now(),now(),true)
+        ON CONFLICT(engine) DO UPDATE SET ok=true,last_sync_at=now(),last_ok_at=now();
+        INSERT INTO libraries(id,name,kind,integration,section_key,machine_id) VALUES ('s1','Cinema','movie','plex-a','1','m1');")
+        .execute(pool).await.unwrap();
+    let mut library = auto::native("movie", "Films", "movies-uhd", "movies");
+    library["plexSource"] = json!({"source":"plex-a","machine":"m1","section":"1","kind":"movie"});
+    library["destinations"] = json!([{"root":movie_dir,"relative":"Films"}]);
+    sqlx::query("UPDATE defined_libraries SET definition=$1,revision=2 WHERE id='films'")
+        .bind(library)
+        .execute(pool)
+        .await
+        .unwrap();
+    let hd = auto::offer("rel-2", WEB_DL, Some(603), None);
+    let uhd = auto::offer(
+        "rel-1",
+        "Fixture.Film.1999.2160p.WEB-DL.x265-GRP",
+        Some(603),
+        None,
+    );
+    auto::found(&fx, vec![hd, uhd]).await;
+    let _ = get_ok(&fx.app, "/api/v1/storage/preflight").await;
+    let list = get_ok(&fx.app, "/api/v1/requests/targets").await;
+    let movie = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["library"] == "films")
+        .unwrap();
+    assert_eq!(movie["quality"], "4k", "{movie}");
+    assert_eq!(movie["ready"], true, "{movie}");
+    let path = "/api/v1/requests/targets/bindings";
+    let mut select = json!({"kind":"movie","quality":"hd","confirm":true,"revision":1,
+        "selection":{"library":"films","revision":2,"profileHash":movie["profileHash"]}});
+    for (quality, expected) in [
+        ("hd", StatusCode::CONFLICT),
+        ("4k", StatusCode::OK),
+        ("4k", StatusCode::CONFLICT),
+    ] {
+        select["quality"] = json!(quality);
+        let (status, _, body) = call(&fx.app, "PUT", path, &OWNER, Some(&select.to_string())).await;
+        assert_eq!(status, expected, "{body}");
+    }
+    let write = asked("movie", 603, &[], None);
+    for person in [&first, &second] {
+        assert_eq!(
+            rs::submit_for_quality(&portal.face, person, &write, 30, Some(2))
+                .await
+                .unwrap(),
+            rs::Submitted::Recorded
+        );
+    }
+    intents::process_new(pool, &fx.st.journal, &request_rules())
+        .await
+        .unwrap();
+    let id = rs::face_my_requests(&portal.face, &first).await.unwrap()[0].id;
+    let other = rs::face_my_requests(&portal.face, &second).await.unwrap()[0].id;
+    assert_eq!(native_requests::approve_automatic(&fx.st).await.unwrap(), 2);
+    let running = acts_runtime(&fx.st);
+    pass(&fx.st).await;
+    super::super::acts_rest(pool).await;
+    running.stop().await;
+    let grabbed: Vec<(i64, String)> =
+        sqlx::query_as("SELECT g.act_id,g.library_id FROM native_grabs g WHERE tmdb_id=603")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        grabbed.len(),
+        1,
+        "{:?}",
+        bodies(pool, "search_decided").await
+    );
+    assert_eq!(grabbed[0].1, "films");
+    auto::confirm(&fx, grabbed[0].0, HASH_1).await;
+    file(
+        pool,
+        603,
+        "s1",
+        9603,
+        None,
+        "Fixture.Film.1999.2160p.WEB-DL.x265-GRP",
+    )
+    .await;
+    readable(pool, 603, &[9603]).await;
+    for (size, ok) in [
+        ("1920x1080", false),
+        ("unknown", false),
+        ("3840x1600", true),
+    ] {
+        sqlx::query("UPDATE copies SET media_info=jsonb_build_object('resolution',$1::text) WHERE engine_file_id=9603")
+            .bind(size).execute(pool).await.unwrap();
+        pass(&fx.st).await;
+        for (viewer, receipt) in [(&first, id), (&second, other)] {
+            assert_eq!(
+                portal.both(&fx.app, viewer, receipt).await == "available",
+                ok,
+                "{size}"
+            );
+        }
+    }
+    let hd = rs::targets::viewer(&portal.face, &first, "movie", 603, false)
+        .await
+        .unwrap();
+    assert!(hd.scoped && hd.movie().is_none());
+    let uhd = rs::targets::viewer(&portal.face, &first, "movie", 603, true)
+        .await
+        .unwrap();
+    assert_eq!(uhd.movie(), Some("available"));
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn request_targets_manual_hd_choice_is_bound_and_cannot_reopen_after_library_change() {
+    let Some((fx, _dir)) = ready("request_checked_hd").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let portal = Portal::open(&fx.t).await;
+    let token = portal.viewer(pool, 5001, "Viewer", false).await;
+    sqlx::query("INSERT INTO defined_libraries(id,creation_key,definition)
+        SELECT 'alternate','alternate',(definition-'plexSource') || '{\"destinations\":[]}'::jsonb FROM defined_libraries WHERE id='films'")
+        .execute(pool).await.unwrap();
+    let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+    let path = format!("/api/v1/requests/intents?scope=native&id={id}");
+    assert_eq!(
+        get_ok(&fx.app, &path).await["items"][0]["chooseLibrary"],
+        true
+    );
+    let (status, body) = act(&fx.app, id, "approve?library=films&revision=2", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        get_ok(&fx.app, &path).await["items"][0]["destination"],
+        "Films"
+    );
+    file(
+        pool,
+        603,
+        "s1",
+        9603,
+        None,
+        "Fixture.Film.1999.2160p.WEB-DL.x265-GRP",
+    )
+    .await;
+    readable(pool, 603, &[9603]).await;
+    sqlx::query("UPDATE copies SET media_info='{\"resolution\":\"3840x2160\"}'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        native::part(pool, "films", "movie", 603, None, None, id)
+            .await
+            .unwrap(),
+        native::Part::Waiting
+    );
+    let act_id = grabbed_and_imported(pool, 603, id, "found").await;
+    sqlx::query("UPDATE native_imports SET state='failed',library_revision=2,closed_at=now(),closed_why='Fixture failure' WHERE grab_act_id=$1")
+        .bind(act_id).execute(pool).await.unwrap();
+    sqlx::query(
+        "UPDATE native_requests SET state='failed',search_asked_at=NULL WHERE intent_id=$1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    // The same revision with a different active policy must block both retry URLs.
+    let import: i64 = sqlx::query_scalar("SELECT id FROM native_imports WHERE grab_act_id=$1")
+        .bind(act_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let history = format!("/api/v1/imports/{import}");
+    use super::super::{ActivePolicy, BUILTIN, PolicySource};
+    let previous = fx.st.policy.current();
+    fx.st
+        .policy
+        .replace(ActivePolicy::from_text(BUILTIN, PolicySource::Builtin).unwrap());
+    assert_ne!(previous.hash, fx.st.policy.current().hash);
+    sqlx::query(
+        "UPDATE native_requests SET searched_at=now()-interval '1 hour' WHERE intent_id=$1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (status, _, body) = call(&fx.app, "POST", &format!("{history}/retry"), &OWNER, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        act(&fx.app, id, "retry", None).await.0,
+        StatusCode::CONFLICT
+    );
+    fx.st.policy.replace((*previous).clone());
+    sqlx::query("UPDATE native_requests SET searched_at=NULL WHERE intent_id=$1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE defined_libraries SET revision=3,definition=jsonb_set(definition,'{choices,profile}','\"movies-uhd\"') WHERE id='films'").execute(pool).await.unwrap();
+    let (status, body) = act(&fx.app, id, "retry", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        act(&fx.app, id, "search", None).await.0,
+        StatusCode::CONFLICT
+    );
+    sqlx::query(
+        "UPDATE native_requests SET searched_at=now()-interval '1 hour' WHERE intent_id=$1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (status, body) = act(&fx.app, id, "retry", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM native_imports WHERE grab_act_id=$1")
+            .bind(act_id)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        "failed"
+    );
+    sqlx::query(
+        "UPDATE native_imports SET state='found',closed_at=NULL,closed_why=NULL WHERE id=$1",
+    )
+    .bind(import)
+    .execute(pool)
+    .await
+    .unwrap();
+    let (status, _, body) = call(
+        &fx.app,
+        "POST",
+        &format!("{history}/use-current"),
+        &OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT library_revision FROM native_imports WHERE id=$1")
+            .bind(import)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        2
+    );
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn request_targets_a_historical_hd_request_cannot_follow_a_changed_4k_profile() {
+    let Some((fx, _dir)) = ready("request_legacy_hd").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let portal = Portal::open(&fx.t).await;
+    let token = portal.viewer(pool, 5001, "Viewer", false).await;
+    let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+    approve(&fx.app, id).await;
+    sqlx::query("UPDATE request_intents SET target_revision=NULL,target_library=NULL,target_library_revision=NULL,target_profile_hash=NULL WHERE id=$1")
+        .bind(id).execute(pool).await.unwrap();
+    sqlx::query("UPDATE defined_libraries SET revision=3,definition=jsonb_set(definition,'{choices,profile}','\"movies-uhd\"') WHERE id='films'").execute(pool).await.unwrap();
+    assert_eq!(
+        act(&fx.app, id, "search", None).await.0,
+        StatusCode::CONFLICT
+    );
+    pass(&fx.st).await;
+    let (state, reason) = owner_reads(&fx.app, id).await;
+    assert_eq!(state.as_deref(), Some("failed"), "{reason:?}");
+    assert!(
+        reason.as_deref().is_some_and(|r| r.contains("destination")),
+        "{reason:?}"
+    );
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn request_targets_automatic_work_rotates_past_a_page_waiting_for_a_library() {
+    let Some(fx) = monitoring::setup("request_target_rotation").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let portal = Portal::open(&fx.t).await;
+    sqlx::query("INSERT INTO defined_libraries(id,creation_key,definition)
+        SELECT 'alternate','alternate',definition-'plexSource' FROM defined_libraries WHERE id='films'")
+        .execute(pool).await.unwrap();
+    for viewer in [5001, 5002] {
+        let token = portal.viewer(pool, viewer, "Waiting", true).await;
+        for _ in 0..25 {
+            rs::insert_intent(&portal.face, &token, &asked("movie", 603, &[], None))
+                .await
+                .unwrap();
+        }
+    }
+    let token = portal.viewer(pool, 5003, "Ready", true).await;
+    let id = portal.ask(&fx.st, &token, "show", 1396, &[1], None).await;
+    while intents::process_new(pool, &fx.st.journal, &request_rules())
+        .await
+        .unwrap()
+        > 0
+    {}
+    assert_eq!(native::auto_due(pool, 60).await.unwrap().len(), 51);
+    assert_eq!(native_requests::approve_automatic(&fx.st).await.unwrap(), 0);
+    assert_eq!(native_requests::approve_automatic(&fx.st).await.unwrap(), 1);
+    assert_eq!(portal.both(&fx.app, &token, id).await, "approved");
     portal.close(fx.t).await;
 }

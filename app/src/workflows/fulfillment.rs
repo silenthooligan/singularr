@@ -269,7 +269,32 @@ async fn search(s: &impl Runtime, taken: &NativeRow) -> AppResult<()> {
         None => Some(RequestSearch::Failed(
             "The library no longer exists".to_string(),
         )),
-        Some(library) => native_auto::for_request(s, &fulfiller(), library, taken).await,
+        Some(library) if taken.kind != library.definition.kind => Some(RequestSearch::Failed(
+            "The library and request have different media types".into(),
+        )),
+        Some(library) => {
+            let active = s.policy().current();
+            let stale = match crate::requests::targets::pin(s.pool(), taken.intent_id).await? {
+                None => !crate::requests::targets::legacy_hd(&library, &active),
+                Some(pin) => {
+                    !pin.current
+                        || pin.id != library.id
+                        || pin.revision != library.revision
+                        || pin.profile_hash != active.hash
+                        || pin.checked
+                            && !super::request_targets::inspect(s, &fulfiller(), &library, true)
+                                .await?
+                                .ready
+                }
+            };
+            if stale {
+                Some(RequestSearch::Failed(
+                    "The request destination must be checked before searching again.".to_string(),
+                ))
+            } else {
+                native_auto::for_request(s, &fulfiller(), library, taken).await
+            }
+        }
     };
     let Some(outcome) = outcome else {
         native::ask_again(s.pool(), taken.intent_id, RETRY_AFTER).await?;
@@ -369,7 +394,18 @@ pub(crate) async fn known(s: &impl Runtime, intent: &RequestIntent) -> AppResult
 /// decided.
 pub async fn approve_automatic(s: &impl Runtime) -> AppResult<usize> {
     let mut decided = 0;
-    for id in native::auto_due(s.pool(), AUTO_PER_PASS).await? {
+    let due = native::auto_due(s.pool(), AUTO_PER_PASS).await?;
+    if !due.is_empty() {
+        // Rotate deferred work too. A page full of stale profiles or unreadable
+        // metadata cannot keep the next page from reaching the worker.
+        sqlx::query(
+            "UPDATE request_intents SET auto_checked_at=statement_timestamp() WHERE id=ANY($1)",
+        )
+        .bind(&due)
+        .execute(s.pool())
+        .await?;
+    }
+    for id in due {
         let Some(intent) = native::intent(s.pool(), id).await? else {
             continue;
         };
@@ -381,14 +417,31 @@ pub async fn approve_automatic(s: &impl Runtime) -> AppResult<usize> {
                 continue;
             }
         };
+        let policy = s.policy().current();
+        let Ok(choice) = super::request_targets::approval(s, &fulfiller(), &intent, None).await?
+        else {
+            continue;
+        };
         let mut tx = s.journal().begin(s.pool()).await?;
-        let d = match native::approve_in(&mut tx, id, native::AUTO, &record).await? {
+        let d = match native::approve_edition_in(
+            &mut tx,
+            id,
+            native::AUTO,
+            &record,
+            None,
+            choice.as_ref(),
+        )
+        .await?
+        {
             Decision::Refused(r @ (Refusal::NotListed(_) | Refusal::TooMany)) => {
                 let (_, why) = r.words();
                 native::decline_in(&mut tx, id, &why, native::AUTO).await?
             }
             d => d,
         };
+        if choice.is_some() && policy.hash != s.policy().current().hash {
+            continue;
+        }
         if matches!(d, Decision::Made(_)) && !native::automatic_authority(tx.conn(), id).await? {
             // Dropping the transaction also discards the monitoring changes and journal events.
             continue;

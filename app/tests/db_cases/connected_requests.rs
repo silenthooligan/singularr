@@ -757,6 +757,7 @@ async fn viewer_page(face: &PgPool, cookie: &str) -> String {
     let mine = face_my_requests(face, cookie).await.unwrap();
     html::my_requests(
         &Shell {
+            quality: Default::default(),
             person: &person,
             owner_url: None,
             here: Here::MyRequests,

@@ -18,16 +18,18 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::http::Problem;
 use crate::core::schema::ProblemDoc;
 use crate::requests::native::{self, Decision, Part, Refusal};
+use crate::requests::targets::{self, TargetBinding, TargetChange};
 pub use crate::workflows::fulfillment::{
     FULFILLER, Passed, RETRY_AFTER, SEARCH_STALE, approve_automatic, pass, spawn,
 };
 use crate::workflows::fulfillment::{known, read_parts, scopes, settle_one};
+use crate::workflows::request_targets::{self, RequestTarget};
 use axum::{
     Extension, Json, Router,
     extract::State,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
@@ -118,6 +120,10 @@ struct ApprovalQuery {
     /// The label shown to the owner. A changed label requires a new choice.
     #[serde(rename = "editionLabel")]
     edition_label: Option<String>,
+    /// An owner-verified Singularr library from the request destinations check.
+    library: Option<String>,
+    /// Required with a library. Refresh after a library edit.
+    revision: Option<i64>,
 }
 
 /// Approve a Native request: its scope monitored in the Native library of its kind, the title
@@ -166,6 +172,17 @@ async fn approve(
     } else {
         None
     };
+    let selection = match (query.library, query.revision) {
+        (None, None) => None,
+        (Some(id), Some(revision)) if !id.is_empty() && id.len() <= 160 && revision > 0 => {
+            Some((id, revision))
+        }
+        _ => {
+            return Err(AppError::bad_request(
+                "Choose a library with its current positive revision.",
+            ));
+        }
+    };
     if intent.state == "new" {
         crate::requests::intents::process_one(&s.pool, &s.journal, &s.requests.rules, &intent)
             .await?;
@@ -185,9 +202,28 @@ async fn approve(
     } else {
         native::Record::default()
     };
+    let policy = s.policy.current();
+    let choice = if waiting {
+        match request_targets::approval(&s, &caller, &intent, selection).await? {
+            Ok(choice) => choice,
+            Err(reason) => return Ok(conflict_of("Request destination unavailable", reason)),
+        }
+    } else {
+        None
+    };
     let mut tx = s.journal.begin(&s.pool).await?;
-    let d = native::approve_edition_in(&mut tx, id, &caller.actor(), &record, edition.as_deref())
-        .await?;
+    let d = native::approve_edition_in(
+        &mut tx,
+        id,
+        &caller.actor(),
+        &record,
+        edition.as_deref(),
+        choice.as_ref(),
+    )
+    .await?;
+    if choice.is_some() && policy.hash != s.policy.current().hash {
+        return Ok(refused(&Refusal::ChooseLibrary));
+    }
     tx.commit().await?;
     decided(&s, id, d).await
 }
@@ -238,7 +274,7 @@ async fn search_again(
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
     let mut tx = s.journal.begin(&s.pool).await?;
-    let d = native::ask_search_in(&mut tx, id, &caller.actor()).await?;
+    let d = native::ask_search_in(&mut tx, id, &caller.actor(), &s.policy.current()).await?;
     tx.commit().await?;
     decided(&s, id, d).await
 }
@@ -285,7 +321,10 @@ async fn retry(
     };
     if let Some((_, Some(import))) = native::failure(&current) {
         let actor = caller.actor();
-        return match crate::import::retry_request(&s.pool, &s.journal, import, &actor, &row).await?
+        return match crate::import::retry_request(
+            &s.pool, &s.journal, import, &actor, &row, &s.policy,
+        )
+        .await?
         {
             crate::import::Asked::Done(_) => {
                 settle_one(&s, &row).await?;
@@ -312,13 +351,108 @@ async fn retry(
     {
         return Ok(changed());
     }
-    let d = native::ask_search_in(&mut tx, id, &caller.actor()).await?;
+    let d = native::ask_search_in(&mut tx, id, &caller.actor(), &s.policy.current()).await?;
     tx.commit().await?;
     decided(&s, id, d).await
 }
 
+/// Check movie and series library destinations using recorded evidence. No remote calls or reservations.
+#[utoipa::path(get,path="/api/v1/requests/targets",tag="requests",responses(
+    (status=200,body=[RequestTarget]),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc),
+    (status=404,body=ProblemDoc)))]
+async fn request_targets(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> AppResult<Response> {
+    caller.owner_only("Request targets")?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(request_targets::list(&s, &caller).await?),
+    )
+        .into_response())
+}
+
+/// Read the owner's four destination settings. A missing library means no saved selection.
+#[utoipa::path(get,path="/api/v1/requests/targets/bindings",tag="requests",responses(
+    (status=200,body=[TargetBinding]),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn target_bindings(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> AppResult<Response> {
+    caller.owner_only("Request targets")?;
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(targets::bindings(&s.pool).await?),
+    )
+        .into_response())
+}
+
+/// Confirm one destination after checking the library and profile. Clearing holds pending
+/// receipts. Neither action grants access, approves requests or changes a library.
+#[utoipa::path(put,path="/api/v1/requests/targets/bindings",tag="requests",request_body=TargetChange,responses(
+    (status=200,body=TargetBinding),(status=400,body=ProblemDoc),(status=401,body=ProblemDoc),
+    (status=403,body=ProblemDoc),(status=409,body=ProblemDoc)))]
+async fn bind_target(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(change): ApiJson<TargetChange>,
+) -> AppResult<Response> {
+    caller.owner_only("Request targets")?;
+    if !matches!(change.kind.as_str(), "movie" | "show")
+        || !change.confirm
+        || change.revision < 1
+        || change.clear == change.selection.is_some()
+    {
+        return Err(AppError::bad_request(
+            "Confirm a movie or show destination and its revision. Select a checked library or explicitly clear the choice.",
+        ));
+    }
+    let stale = || {
+        conflict_of(
+            "Request destination unavailable",
+            "Check the current request destinations and review the selection.",
+        )
+    };
+    if let Some(selection) = &change.selection {
+        let Some(target) = request_targets::list(&s, &caller)
+            .await?
+            .into_iter()
+            .find(|t| {
+                t.kind == change.kind
+                    && t.library == selection.library
+                    && t.revision == selection.revision
+                    && t.profile_hash == selection.profile_hash
+                    && t.quality == Some(change.quality)
+            })
+        else {
+            return Ok(stale());
+        };
+        if let Some(problem) = target.problems.first() {
+            return Ok(conflict_of("Request destination unavailable", problem.next));
+        }
+    }
+    let mut tx = s.journal.begin(&s.pool).await?;
+    let Some(saved) = targets::save(&mut tx, &caller.actor(), &change).await? else {
+        return Ok(stale());
+    };
+    if saved
+        .profile_hash
+        .as_ref()
+        .is_some_and(|h| h != &s.policy.current().hash)
+    {
+        return Ok(stale());
+    }
+    tx.commit().await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(saved)).into_response())
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/requests/targets", get(request_targets))
+        .route(
+            "/requests/targets/bindings",
+            get(target_bindings).put(bind_target),
+        )
         .route("/requests/intents/{id}/approve", post(approve))
         .route("/requests/intents/{id}/decline", post(decline))
         .route("/requests/intents/{id}/search", post(search_again))
@@ -327,8 +461,23 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(approve, decline, search_again, retry),
-    components(schemas(NativeRequestView, NativeActions, DeclineBody))
+    paths(
+        request_targets,
+        target_bindings,
+        bind_target,
+        approve,
+        decline,
+        search_again,
+        retry
+    ),
+    components(schemas(
+        RequestTarget,
+        TargetBinding,
+        TargetChange,
+        NativeRequestView,
+        NativeActions,
+        DeclineBody
+    ))
 )]
 struct NativeRequestsApi;
 

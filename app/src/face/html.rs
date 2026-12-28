@@ -48,11 +48,42 @@ pub enum Here {
 
 /// What every signed-in page carries.
 pub struct Shell<'a> {
+    pub quality: crate::requests::targets::QualityOptions,
     pub person: &'a FaceSession,
     /// The owner face, linked for the owner only.
     pub owner_url: Option<&'a str>,
     pub here: Here,
     pub poster_sources: Option<Vec<&'static str>>,
+}
+
+impl Shell<'_> {
+    fn format_link(&self) -> &'static str {
+        if self.quality.selected {
+            "?format=4k"
+        } else {
+            ""
+        }
+    }
+    fn quality_field(&self) -> String {
+        self.quality
+            .four_k
+            .filter(|_| self.quality.selected)
+            .map(|n| format!(r#"<input type="hidden" name="request4k" value="{n}">"#))
+            .unwrap_or_default()
+    }
+    fn quality_picker(&self, href: &str) -> String {
+        if self.quality.four_k.is_none() {
+            return String::new();
+        }
+        let (current, other, url) = if self.quality.selected {
+            ("4K", "HD", href.to_string())
+        } else {
+            ("HD", "4K", format!("{href}?format=4k"))
+        };
+        format!(
+            r#"<nav class="rq-quality" aria-label="Request quality"><span>Quality</span><strong aria-current="page">{current}</strong><a href="{url}">Switch to {other}</a></nav>"#
+        )
+    }
 }
 
 /// The words of a title's state. A title with no state is not here.
@@ -633,6 +664,11 @@ pub fn title(
     let note = message
         .map(|m| format!(r#"<p class="rq-note" role="status">{}</p>"#, esc(m)))
         .unwrap_or_default();
+    let picker = shell.quality_picker(&title_href(kind, t.tmdb_id));
+    let hidden = shell.quality_field();
+    let quality = shell.format_link();
+    let scope = if shell.quality.selected { " in 4K" } else { "" };
+    let whole = !shell.quality.selected || shell.quality.whole;
     let action = format!("{}/request", title_href(kind, t.tmdb_id));
     let request = if is_show {
         let open: Vec<&SeasonRow<'_>> = seasons
@@ -652,16 +688,16 @@ pub fn title(
                     String::new()
                 };
                 if s.number == 0 {
-                    return format!(r#"<div class="rq-season-row"><span class="rq-season"><span class="rq-season-name">{}{episodes}</span></span><a href="{}/season/0" aria-label="Choose an episode in Specials">Choose a special</a></div>"#, esc(&name), title_href("show", t.tmdb_id));
+                    return format!(r#"<div class="rq-season-row"><span class="rq-season"><span class="rq-season-name">{}{episodes}</span></span><a href="{}/season/0{quality}" aria-label="Choose an episode in Specials">Choose a special</a></div>"#, esc(&name), title_href("show", t.tmdb_id));
                 }
-                let input = if matches!(s.state, None | Some("partial")) {
+                let input = if whole && matches!(s.state, None | Some("partial")) {
                     let checked = if s.selected.unwrap_or(open.len() == 1) { " checked" } else { "" };
                     format!(r#"<input type="checkbox" name="seasons" value="{}" id="season-{}"{checked}>"#, s.number, s.number)
                 } else {
                     format!(r#"<input type="checkbox" disabled id="season-{}">"#, s.number)
                 };
                 format!(
-                    r#"<div class="rq-season-row"><label class="rq-season" for="season-{}">{input}<span class="rq-season-name">{}{episodes}</span>{}</label><a href="{}/season/{}" aria-label="{browse} in season {}">{browse}</a></div>"#,
+                    r#"<div class="rq-season-row"><label class="rq-season" for="season-{}">{input}<span class="rq-season-name">{}{episodes}</span>{}</label><a href="{}/season/{}{quality}" aria-label="{browse} in season {}">{browse}</a></div>"#,
                     s.number,
                     esc(&name),
                     state_badge(s.state), title_href("show", t.tmdb_id), s.number, s.number
@@ -679,6 +715,10 @@ pub fn title(
         };
         if seasons.is_empty() {
             r#"<p class="rq-facts">No seasons listed</p>"#.to_string()
+        } else if !whole {
+            format!(
+                r#"<p class="rq-facts">Choose a single episode for 4K.</p><div class="rq-seasons">{rows}</div>"#
+            )
         } else if open.is_empty() && seasons.iter().any(|s| s.number == 0) {
             format!(r#"<div class="rq-seasons">{rows}</div>"#)
         } else if open.is_empty() {
@@ -693,7 +733,7 @@ pub fn title(
                 "Request selected seasons"
             };
             format!(
-                r#"<form method="post" action="{action}"><fieldset class="rq-seasons"><legend>Choose seasons to request</legend>{rows}</fieldset><p class="rq-facts">{}</p><button class="rq-button" type="submit">{button}</button></form>"#,
+                r#"<form method="post" action="{action}">{hidden}<fieldset class="rq-seasons"><legend>Choose seasons to request</legend>{rows}</fieldset><p class="rq-facts">{}</p><button class="rq-button" type="submit">{button}{scope}</button></form>"#,
                 esc(&gate)
             )
         }
@@ -704,7 +744,7 @@ pub fn title(
                 state_label(s)
             ),
             _ => format!(
-                r#"<form method="post" action="{action}"><button class="rq-button" type="submit">Request this movie</button></form>"#
+                r#"<form method="post" action="{action}">{hidden}<button class="rq-button" type="submit">Request this movie{scope}</button></form>"#
             ),
         }
     };
@@ -838,7 +878,7 @@ pub fn title(
     };
     let kind_label = if is_show { "Show" } else { "Movie" };
     let main = format!(
-        r#"<article class="rq-detail"><header class="rq-detail-hero{visual}">{backdrop}{art}<div class="rq-title-heading"><p class="rq-type">{kind_label}{year}{}</p><h1>{}</h1></div><div class="rq-title-action">{action}{jumps}</div></header>{note}{REQUEST_GUIDANCE}{summary}{seasons}{cast}{related}</article>"#,
+        r#"<article class="rq-detail"><header class="rq-detail-hero{visual}">{backdrop}{art}<div class="rq-title-heading"><p class="rq-type">{kind_label}{year}{}</p><h1>{}</h1></div><div class="rq-title-action">{picker}{action}{jumps}</div></header>{note}{REQUEST_GUIDANCE}{summary}{seasons}{cast}{related}</article>"#,
         state_badge(state),
         esc(&t.title)
     );
@@ -853,6 +893,10 @@ pub fn episode_picker(
     season_state: Option<&str>,
 ) -> String {
     let back = title_href("show", tmdb);
+    let picker = shell.quality_picker(&format!("{back}/season/{}", season.number));
+    let hidden = shell.quality_field();
+    let quality = shell.format_link();
+    let scope = if shell.quality.selected { " in 4K" } else { "" };
     let number = season.number;
     let synopsis = season
         .overview
@@ -875,7 +919,7 @@ pub fn episode_picker(
         format!("Season {number} episodes")
     };
     let mut main = format!(
-        r#"<a href="{back}#seasons">Back to show</a><h1>{}</h1>{aired}{synopsis}<ul class="rq-list rq-episode-list">"#,
+        r#"<a href="{back}{quality}#seasons">Back to show</a><h1>{}</h1>{picker}{aired}{synopsis}<ul class="rq-list rq-episode-list">"#,
         esc(&heading)
     );
     for ep in &season.episodes {
@@ -889,6 +933,11 @@ pub fn episode_picker(
             .map(String::as_str)
             .or(season_state.filter(|s| matches!(*s, "requested" | "processing")));
         let action = match state {
+            None | Some("catalogOnly" | "needsIdentity" | "declined")
+                if shell.quality.selected && !shell.quality.episode =>
+            {
+                r#"<span class="rq-state">Choose the season for 4K</span>"#.to_owned()
+            }
             None | Some("catalogOnly" | "needsIdentity" | "declined") => {
                 let (caption, explanation) = match state {
                     Some("needsIdentity") => (
@@ -917,7 +966,7 @@ pub fn episode_picker(
                             "Request"
                         };
                         format!(
-                            r#"<form method="post" action="{back}/request"><input type="hidden" name="seasons" value="{number}"><input type="hidden" name="episode_id" value="{id}">{note}<button class="rq-button" name="episode" value="{n}" aria-label="{verb} S{number:02}E{n:02}">{caption}</button></form>"#
+                            r#"<form method="post" action="{back}/request">{hidden}<input type="hidden" name="seasons" value="{number}"><input type="hidden" name="episode_id" value="{id}">{note}<button class="rq-button" name="episode" value="{n}" aria-label="{verb} S{number:02}E{n:02}{scope}">{caption}{scope}</button></form>"#
                         )
                     }
                     None => "<span>Episode identity unavailable</span>".to_string(),
@@ -1098,8 +1147,13 @@ pub(super) fn history_page(
             let quality = if r.is_4k { ", 4K" } else { "" };
             let link = match r.tmdb_id {
                 Some(id) => format!(
-                    r#"<a href="{}">{}{}</a>"#,
+                    r#"<a href="{}{}">{}{}</a>"#,
                     title_href(&r.kind, id),
+                    if r.native && r.is_4k {
+                        "?format=4k"
+                    } else {
+                        ""
+                    },
                     esc(name),
                     esc(&year)
                 ),
@@ -1120,8 +1174,13 @@ pub(super) fn history_page(
                     } else {
                         "View"
                     };
+                    let quality = if r.is_4k && r.native {
+                        "?format=4k"
+                    } else {
+                        ""
+                    };
                     format!(
-                        r#" <a href="/show/{id}/season/{season}#episode-{ep}">{label} S{season:02}E{ep:02}</a>"#
+                        r#" <a href="/show/{id}/season/{season}{quality}#episode-{ep}">{label} S{season:02}E{ep:02}</a>"#
                     )
                 }
                 _ => String::new(),
@@ -1227,6 +1286,7 @@ mod tests {
         );
         let p = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &p,
             owner_url: Some("https://singularr.example.org"),
             poster_sources: None,
@@ -1241,6 +1301,7 @@ mod tests {
         );
         let o = person(true);
         let shell = Shell {
+            quality: Default::default(),
             person: &o,
             owner_url: Some("https://singularr.example.org"),
             poster_sources: None,
@@ -1253,6 +1314,7 @@ mod tests {
     fn pages_carry_no_script_and_the_stylesheet_has_the_tokens() {
         let p = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &p,
             owner_url: None,
             poster_sources: None,
@@ -1335,6 +1397,7 @@ mod tests {
         use crate::catalog::model::TitleKind;
         let p = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &p,
             owner_url: None,
             poster_sources: None,
@@ -1394,6 +1457,7 @@ mod tests {
     fn desktop_season_example() {
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1427,6 +1491,7 @@ mod tests {
         use crate::catalog::model::TitleKind;
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1471,6 +1536,7 @@ mod tests {
         use crate::catalog::model::TitleKind;
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1545,6 +1611,7 @@ mod tests {
     fn a_partial_season_offers_only_the_missing_episodes() {
         let person = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &person,
             owner_url: None,
             poster_sources: None,
@@ -1596,6 +1663,7 @@ mod tests {
     fn native_episode_requests_read_their_own_states() {
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1701,6 +1769,7 @@ mod tests {
     fn my_requests_explains_waiting_and_confirmed_site_decisions() {
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1753,6 +1822,7 @@ mod tests {
     fn viewer_episode_progress_distinguishes_import_from_plex() {
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1859,6 +1929,7 @@ mod tests {
         use crate::catalog::model::TitleKind;
         let person = person(false);
         let mut shell = Shell {
+            quality: Default::default(),
             person: &person,
             owner_url: None,
             here: Here::Discover,
@@ -1957,6 +2028,7 @@ mod tests {
         use serde_json::json;
         let person = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &person,
             owner_url: None,
             here: Here::Title,
@@ -2067,6 +2139,7 @@ mod tests {
     fn desktop_viewer_artwork() {
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,

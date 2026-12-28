@@ -302,6 +302,10 @@ pub(super) fn native(kind: &str, name: &str, profile: &str, category: &str) -> V
 }
 
 pub(super) async fn setup(name: &str) -> Option<Fx> {
+    setup_with(name, &[]).await
+}
+
+pub(super) async fn setup_with(name: &str, extra: &[(&str, &str)]) -> Option<Fx> {
     let t = TestDb::new(name).await?;
     let journal = Journal::new();
     let recorded = Recorded::new();
@@ -366,7 +370,7 @@ pub(super) async fn setup(name: &str) -> Option<Fx> {
         .unwrap();
     let out = Outbound::with_transport(allow, hooked.clone());
     let key = "34".repeat(32);
-    let env = [
+    let mut env = vec![
         ("QBIT_URL", QBIT),
         ("QBIT_PASS", "fixture"),
         ("SABNZBD_URL", SAB),
@@ -376,6 +380,7 @@ pub(super) async fn setup(name: &str) -> Option<Fx> {
         ("SINGULARR_CONNECTION_KEY", key.as_str()),
         ("SINGULARR_TMDB_TOKEN", "test-token"),
     ];
+    env.extend_from_slice(extra);
     let st = state_over(&t.pool, journal.clone(), &env, &out);
     for client in ["qbittorrent", "sabnzbd"] {
         access(&st, &t.pool, &journal, client, Access::Act).await;

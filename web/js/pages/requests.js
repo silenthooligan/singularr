@@ -262,7 +262,7 @@
     if (isRule(by)) return html`<a class="rq-user" href="${MQ.to('rules', null, { tab: 'requests' })}">${icon('wand', 'mq-icon--sm')}<span>${by.name}</span></a>`;
     return html`<a class="rq-user" href="#tab=people&who=${encodeURIComponent(by.id || '')}">${MQ.user(by)}</a>`;
   }
-  const target = r => (r.nativeId ? '' : r.target === '4K' ? html`<span class="mq-qual"><i data-k="uhd">4K</i></span>` : html`<span class="mq-qual"><b>${r.target || 'HD'}</b></span>`);
+  const target = r => (r.target === '4K' ? html`<span class="mq-qual"><i data-k="uhd">4K</i></span>` : html`<span class="mq-qual"><b>${r.target || 'HD'}</b></span>`);
   /* Movies show the pipeline as steps; a show request is several episodes, so its progress column tells it. */
   /* The request service words a show request by the whole show ("partly available"). When every episode that was
      asked for is in the library, the request itself is done, and the page says so. */

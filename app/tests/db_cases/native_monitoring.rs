@@ -86,6 +86,10 @@ fn season_answer(number: i64, episodes: &[(i64, Option<&str>)]) -> String {
 /// profile `movies-hd`, over the media server's section `s1`) and `series` (shows, `shows-hd`,
 /// over `s2`); each profile's cutoff is a score of 100 (an HEVC file). The catalog is empty.
 pub(super) async fn setup(name: &str) -> Option<Fx> {
+    setup_with(name, &[]).await
+}
+
+pub(super) async fn setup_with(name: &str, extra: &[(&str, &str)]) -> Option<Fx> {
     let t = TestDb::new(name).await?;
     let recorded = Recorded::new();
     let answer =
@@ -127,12 +131,9 @@ pub(super) async fn setup(name: &str) -> Option<Fx> {
         "/tv/1396/season/2",
         &season_answer(2, &[(1, Some("2009-03-08")), (2, Some("2009-03-15"))]),
     );
-    let st = state_on(
-        &t.pool,
-        Journal::new(),
-        &[("SINGULARR_TMDB_TOKEN", "test-token")],
-        recorded.clone(),
-    );
+    let mut env = vec![("SINGULARR_TMDB_TOKEN", "test-token")];
+    env.extend_from_slice(extra);
+    let st = state_on(&t.pool, Journal::new(), &env, recorded.clone());
     let text = BUILTIN
         .replacen(
             "id = \"movies-hd\"",

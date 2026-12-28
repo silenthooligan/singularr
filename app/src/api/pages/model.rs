@@ -304,6 +304,11 @@ pub struct InboxEpisode {
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema, sqlx::FromRow)]
 pub struct InboxNative {
     pub id: i64,
+    #[serde(rename = "is4k")]
+    pub is_4k: bool,
+    pub destination: Option<String>,
+    #[serde(rename = "chooseLibrary")]
+    pub choose_library: bool,
     pub kind: String,
     pub tmdb_id: i64,
     pub title: Option<String>,

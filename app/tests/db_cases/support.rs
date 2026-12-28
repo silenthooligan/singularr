@@ -3,6 +3,7 @@ use super::*;
 
 /// Undo later changes before exercising rollback 0110 and its predecessors.
 pub(super) const BACK_TO_0110: &str = concat!(
+    include_str!("../../rollback/0121_request_targets.sql"),
     include_str!("../../rollback/0120_request_approvals.sql"),
     include_str!("../../rollback/0119_monitoring_transfer.sql"),
     include_str!("../../rollback/0118_plex_enrollment.sql"),

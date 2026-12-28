@@ -535,6 +535,24 @@ pub(crate) async fn take(
                     "Verdict out of date. Search again.",
                 )));
             }
+            if let Some(id) = intent
+                && !crate::requests::targets::matches(
+                    tx.conn(),
+                    id,
+                    Some((&library.id, library.revision)),
+                    Some(policy),
+                    matches!(
+                        crate::requests::targets::resolution(&lane.ladder),
+                        Ok(crate::requests::policy::RequestQuality::Hd)
+                    ),
+                )
+                .await?
+            {
+                return Ok(Taken::Refused(conflict(
+                    "Request destination changed",
+                    "Check the selected library and quality before searching again.",
+                )));
+            }
             // Monitoring changes hold the same journal lock. Roll back the
             // new send and its job together, preserving idempotent replays.
             let choices_changed = if let Some(expected) = monitoring {

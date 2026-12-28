@@ -42,8 +42,7 @@ pub const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self' http
 /// New requests one person may make in an hour (the database refuses more than 30).
 pub const REQUESTS_PER_HOUR: usize = 10;
 
-/// Form and query keys that would ask for 4K. The face is HD only; a request that carries one
-/// is refused.
+/// Legacy aliases cannot stand in for the explicit revision on a 4K form.
 pub const FOUR_K_KEYS: &[&str] = &["4k", "is4k", "is_4k", "uhd", "quality", "tier"];
 
 /// Sign-in starts one client may make: 5 at once, one more every 2 minutes.
@@ -345,6 +344,7 @@ async fn rules(state: &FaceState) -> Option<FaceRules> {
 fn shell<'a>(person: &'a FaceSession, rules: Option<&'a FaceRules>, here: Here) -> Shell<'a> {
     Shell {
         person,
+        quality: Default::default(),
         owner_url: rules.and_then(|r| r.owner_url.as_deref()),
         here,
         poster_sources: None,
@@ -544,7 +544,7 @@ async fn title_page(
     tmdb_id: i64,
     message: Option<&str>,
 ) -> Response {
-    title_page_with_selection(state, headers, kind, tmdb_id, message, None).await
+    title_page_with_selection(state, headers, kind, tmdb_id, message, None, false).await
 }
 
 async fn title_page_with_selection(
@@ -554,10 +554,20 @@ async fn title_page_with_selection(
     tmdb_id: i64,
     message: Option<&str>,
     selection: Option<&[i32]>,
+    four_k: bool,
 ) -> Response {
-    let (me, _) = signed_in!(state, headers);
+    let (me, token) = signed_in!(state, headers);
+    let target =
+        match requests_store::targets::viewer(&state.pool, &token, kind.as_str(), tmdb_id, four_k)
+            .await
+        {
+            Ok(t) if !four_k || t.options.four_k.is_some() => t,
+            Ok(_) => return quality_changed(),
+            Err(e) => return failed(e, "the request quality could not be checked"),
+        };
     let rules = rules(state).await;
     let mut shell = shell(&me, rules.as_ref(), Here::Title);
+    shell.quality = target.options;
     shell.poster_sources = poster_sources(headers);
     let mut t = match state
         .tmdb
@@ -599,7 +609,11 @@ async fn title_page_with_selection(
         requests_store::face_artwork(&state.pool, &ids)
     );
     t.details.artwork = art.unwrap_or_default();
-    let title_state = marks.get(&key).cloned();
+    let title_state = if target.scoped {
+        target.movie().map(str::to_owned)
+    } else {
+        marks.get(&key).cloned()
+    };
     for card in t
         .details
         .recommended
@@ -624,7 +638,16 @@ async fn title_page_with_selection(
         &mut readings,
         RatingSource::tmdb(&key.0, tmdb_id, t.vote_average, t.vote_count),
     );
-    let season_states: HashMap<i32, String> = if kind == TitleKind::Show {
+    let season_states: HashMap<i32, String> = if target.scoped {
+        t.seasons
+            .iter()
+            .filter_map(|s| {
+                target
+                    .season(s.number, s.episodes)
+                    .map(|v| (s.number, v.to_string()))
+            })
+            .collect()
+    } else if kind == TitleKind::Show {
         match requests_store::face_seasons(&state.pool, tmdb_id).await {
             Ok(rows) => rows.into_iter().collect(),
             Err(e) => return failed(e, "the season availability could not be read"),
@@ -672,12 +695,37 @@ async fn title_page_with_selection(
     )
 }
 
+fn quality_changed() -> Response {
+    html_response(
+        StatusCode::CONFLICT,
+        html::message(
+            None,
+            "Check request quality",
+            "This quality is no longer available for your selection. Reopen the title to review your choices. Nothing was sent.",
+        ),
+    )
+}
+
+fn four_k_page(query: &[(String, String)]) -> bool {
+    matches!(query,[(key,value)] if key=="format" && value=="4k")
+}
+
 async fn movie_page(
     State(state): State<FaceState>,
     headers: HeaderMap,
     Path(tmdb): Path<i64>,
+    Query(query): Query<Vec<(String, String)>>,
 ) -> Response {
-    title_page(&state, &headers, TitleKind::Movie, tmdb, None).await
+    title_page_with_selection(
+        &state,
+        &headers,
+        TitleKind::Movie,
+        tmdb,
+        None,
+        None,
+        four_k_page(&query),
+    )
+    .await
 }
 
 async fn show_page(
@@ -686,6 +734,18 @@ async fn show_page(
     Path(tmdb): Path<i64>,
     Query(query): Query<Vec<(String, String)>>,
 ) -> Response {
+    if four_k_page(&query) {
+        return title_page_with_selection(
+            &state,
+            &headers,
+            TitleKind::Show,
+            tmdb,
+            None,
+            None,
+            true,
+        )
+        .await;
+    }
     // Only a single season parameter can propose a whole HD season.
     // An ambiguous link must also suppress the single-season default.
     let season = match query.as_slice() {
@@ -703,6 +763,7 @@ async fn show_page(
         tmdb,
         None,
         Some(season.as_slice()),
+        false,
     )
     .await
 }
@@ -786,10 +847,19 @@ async fn episode_page(
     State(state): State<FaceState>,
     headers: HeaderMap,
     Path((tmdb, number)): Path<(i64, i32)>,
+    Query(query): Query<Vec<(String, String)>>,
 ) -> Response {
     let (me, token) = signed_in!(state, headers);
     let rules = rules(&state).await;
-    let shell = shell(&me, rules.as_ref(), Here::Title);
+    let mut shell = shell(&me, rules.as_ref(), Here::Title);
+    let four_k = four_k_page(&query);
+    let target =
+        match requests_store::targets::viewer(&state.pool, &token, "show", tmdb, four_k).await {
+            Ok(t) if !four_k || t.options.four_k.is_some() => t,
+            Ok(_) => return quality_changed(),
+            Err(e) => return failed(e, "the episode quality could not be checked"),
+        };
+    shell.quality = target.options;
     let season = match season_metadata(&state, tmdb, number).await {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -809,6 +879,18 @@ async fn episode_page(
             );
         }
     };
+    if target.scoped {
+        return html_response(
+            StatusCode::OK,
+            html::episode_picker(
+                &shell,
+                tmdb,
+                &season,
+                &target.episodes(number),
+                target.season(number, season.episodes.len() as i32),
+            ),
+        );
+    }
     let episodes =
         match requests_store::face_episode_states(&state.pool, &token, tmdb, number).await {
             Ok(rows) => rows.into_iter().collect(),
@@ -829,7 +911,7 @@ async fn episode_page(
 }
 
 /// A request for a title from `who`, the signed-in person and their token: checked, then
-/// recorded as an intent. HD only.
+/// recorded as an intent. A 4K form carries the exact revision offered to this viewer.
 async fn request_title(
     state: &FaceState,
     headers: &HeaderMap,
@@ -844,7 +926,7 @@ async fn request_title(
     let query = form_pairs(raw_query.unwrap_or(""));
     if query
         .iter()
-        .any(|(key, _)| matches!(key.as_str(), "episode" | "seasons"))
+        .any(|(key, _)| matches!(key.as_str(), "episode" | "seasons" | "request4k" | "format"))
     {
         return html_response(
             StatusCode::BAD_REQUEST,
@@ -862,9 +944,26 @@ async fn request_title(
     {
         return html_response(
             StatusCode::BAD_REQUEST,
-            html::message(None, "HD only", "Requests are HD only."),
+            html::message(
+                None,
+                "Check request quality",
+                "Choose an available quality on the title page.",
+            ),
         );
     }
+    let mut choices = pairs.iter().filter(|(k, _)| k == "request4k");
+    let requested = match choices.next() {
+        None => None,
+        Some((_, value)) => match value.parse::<i64>() {
+            Ok(revision)
+                if revision > 0 && value == &revision.to_string() && choices.next().is_none() =>
+            {
+                Some(revision)
+            }
+            _ => return quality_changed(),
+        },
+    };
+    let four_k = requested.is_some();
     let mut episodes = pairs.iter().filter(|(k, _)| k == "episode");
     let episode_number = match episodes.next() {
         None => None,
@@ -887,6 +986,24 @@ async fn request_title(
             number
         }
     };
+    let target =
+        match requests_store::targets::viewer(&state.pool, token, kind.as_str(), tmdb_id, four_k)
+            .await
+        {
+            Ok(t)
+                if !four_k
+                    || (t.options.four_k == requested
+                        && if episode_number.is_some() {
+                            t.options.episode
+                        } else {
+                            t.options.whole
+                        }) =>
+            {
+                t
+            }
+            Ok(_) => return quality_changed(),
+            Err(e) => return failed(e, "the selected quality could not be checked"),
+        };
     let t = match state.tmdb.details(kind, tmdb_id).await {
         Ok(Some(t)) => t,
         Ok(None) => {
@@ -908,7 +1025,13 @@ async fn request_title(
         }
     };
     // Already here, or already asked for: say so, ask nothing.
-    let marks = states(state, &[tmdb_id]).await;
+    let present = if target.scoped {
+        target.movie().is_some()
+    } else {
+        states(state, &[tmdb_id])
+            .await
+            .contains_key(&(kind.as_str().to_owned(), tmdb_id))
+    };
     let mut seasons: Vec<i32> = Vec::new();
     let mut provider_ids = None;
     let mut reconfirm = false;
@@ -928,11 +1051,21 @@ async fn request_title(
             );
         }
         let listed: Vec<i32> = t.seasons.iter().map(|s| s.number).collect();
-        let taken: HashMap<i32, String> =
+        let taken: HashMap<i32, String> = if target.scoped {
+            t.seasons
+                .iter()
+                .filter_map(|s| {
+                    target
+                        .season(s.number, s.episodes)
+                        .map(|v| (s.number, v.to_string()))
+                })
+                .collect()
+        } else {
             match requests_store::face_seasons(&state.pool, tmdb_id).await {
                 Ok(rows) => rows.into_iter().collect(),
                 Err(e) => return failed(e, "the season availability could not be read"),
-            };
+            }
+        };
         let mut changed = false;
         for (_, value) in pairs.iter().filter(|(key, _)| key == "seasons") {
             let number = value.trim().parse::<i32>().ok().filter(|n| {
@@ -960,6 +1093,7 @@ async fn request_title(
                     "Some seasons could not be requested. Review your selection. Nothing was sent.",
                 ),
                 Some(&seasons),
+                four_k,
             )
             .await;
         }
@@ -971,6 +1105,7 @@ async fn request_title(
                 tmdb_id,
                 Some("Choose a season that is not available or requested."),
                 Some(&seasons),
+                four_k,
             )
             .await;
         }
@@ -989,7 +1124,12 @@ async fn request_title(
                 Ok(ids) => Some(ids),
                 Err((status, body)) => return html_response(status, body),
             };
-            match requests_store::face_episode_states(&state.pool, token, tmdb_id, season).await {
+            let readings = if target.scoped {
+                Ok(target.episodes(season).into_iter().collect::<Vec<_>>())
+            } else {
+                requests_store::face_episode_states(&state.pool, token, tmdb_id, season).await
+            };
+            match readings {
                 Ok(rows) => match rows
                     .iter()
                     .find(|(n, _)| *n == episode)
@@ -1004,7 +1144,10 @@ async fn request_title(
                     ) => {}
                     _ => {
                         return see_other(
-                            &format!("/show/{tmdb_id}/season/{season}#episode-{episode}"),
+                            &format!(
+                                "/show/{tmdb_id}/season/{season}{}#episode-{episode}",
+                                if four_k { "?format=4k" } else { "" }
+                            ),
                             &[],
                         );
                     }
@@ -1012,13 +1155,15 @@ async fn request_title(
                 Err(e) => return failed(e, "the episode availability could not be read"),
             }
         }
-    } else if marks.contains_key(&(kind.as_str().to_string(), tmdb_id)) {
-        return title_page(
+    } else if present {
+        return title_page_with_selection(
             state,
             headers,
             kind,
             tmdb_id,
             Some("Already available or requested."),
+            None,
+            four_k,
         )
         .await;
     }
@@ -1033,8 +1178,18 @@ async fn request_title(
         year: t.year,
     };
     use requests_store::Submitted;
-    match requests_store::submit_intent(&state.pool, token, &write, REQUESTS_PER_HOUR as i64).await
+    match requests_store::submit_for_quality(
+        &state.pool,
+        token,
+        &write,
+        REQUESTS_PER_HOUR as i64,
+        requested,
+    )
+    .await
     {
+        Err(e) if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("22023") => {
+            return quality_changed();
+        }
         Ok(Submitted::Recorded) => {}
         Ok(Submitted::Unchanged) if reconfirm => {}
         Ok(Submitted::Unchanged) => return see_other("/requests", &[]),

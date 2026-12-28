@@ -205,17 +205,23 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
             Vec::new()
         } else {
             sqlx::query_as::<_, InboxNative>(
-                "SELECT i.id,i.kind,i.tmdb_id,i.title,i.year,i.seasons,i.episode_number,
+                "SELECT i.id,i.kind,i.tmdb_id,i.title,i.year,i.seasons,i.episode_number,i.is_4k,
+                        coalesce(d.definition->'choices'->>'displayName',r.library_id,i.target_library) AS destination,
+                        (n.status='requested' AND i.target_revision IS NULL AND EXISTS (
+                            SELECT FROM defined_libraries candidate WHERE NOT candidate.archived AND
+                            candidate.definition->>'kind'=i.kind AND candidate.definition->'choices'->>'mode'='native'
+                            OFFSET 1)) AS choose_library,
                         i.display_name AS requested_by,i.created_at AS asked_at,i.state,
                         n.status AS native_state,n.reason AS native_reason,n.seasons AS native_seasons,
                         r.approved_edition AS native_edition,
-                        ($2 AND n.status='requested' AND i.kind='show' AND i.episode_number IS NOT NULL
+                        ($2 AND i.target_revision IS NULL AND n.status='requested' AND i.kind='show' AND i.episode_number IS NOT NULL
                             AND EXISTS (SELECT FROM episode_fulfillment_facts f WHERE f.id=i.id AND f.state='requested'))
                             AS manager_choice,
                         CASE WHEN i.outcome #>> '{gate,result}' = 'trim'
                              THEN i.outcome #>> '{gate,reason}' END AS trimmed
                  FROM request_intents i JOIN native_request_states n ON n.id=i.id
-                 LEFT JOIN native_requests r ON r.intent_id=i.id WHERE i.id=ANY($1)"
+                 LEFT JOIN native_requests r ON r.intent_id=i.id
+                 LEFT JOIN defined_libraries d ON d.id=coalesce(r.library_id,i.target_library) WHERE i.id=ANY($1)"
             ).bind(ids).bind(show_manager).fetch_all(&state.pool).await?
         })
     } else {

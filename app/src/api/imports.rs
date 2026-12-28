@@ -122,9 +122,12 @@ async fn import_retry(
         &state.journal,
         id,
         &caller.actor(),
-        owner,
-        places,
-        guard.revision,
+        import::RetryAccess {
+            owner,
+            places,
+            revision: guard.revision,
+            policy: &state.policy,
+        },
     )
     .await?;
     answered(&state, asked, id).await
@@ -170,8 +173,15 @@ async fn import_use_current(
 ) -> AppResult<Response> {
     // Deciding and naming again can lead to a placement: the import says whether it can.
     let places = caller.allows(Need::act(Area::Acquire, PLACEMENT, PLACE));
-    let asked =
-        import::use_current(&state.pool, &state.journal, id, &caller.actor(), places).await?;
+    let asked = import::use_current(
+        &state.policy,
+        &state.pool,
+        &state.journal,
+        id,
+        &caller.actor(),
+        places,
+    )
+    .await?;
     answered(&state, asked, id).await
 }
 

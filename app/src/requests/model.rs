@@ -267,6 +267,9 @@ pub struct RequestIntent {
     pub site: String,
     /// The requester's display name on the Plex site (never an address).
     pub requested_by: String,
+    /// Explicit quality of the viewer's request.
+    #[serde(default, rename = "is4k")]
+    pub is_4k: bool,
     /// The connected account a Seerr request would go out as, when one exists.
     pub seerr_user_id: Option<i64>,
     /// `movie` or `show`.
@@ -321,6 +324,16 @@ pub struct RequestIntent {
     )]
     #[cfg_attr(feature = "ssr", sqlx(default))]
     pub native_seasons: Option<Vec<i32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ssr", sqlx(skip))]
+    pub destination: Option<String>,
+    #[serde(
+        default,
+        rename = "chooseLibrary",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "ssr", sqlx(skip))]
+    pub choose_library: Option<bool>,
     /// The movie edition chosen at approval. Only on the owner's workspace list.
     #[serde(
         default,

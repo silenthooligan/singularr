@@ -29,6 +29,8 @@
     const episode = i.kind === 'show' && seasons.length === 1 && positive(i.episode_number) ? i.episode_number : null;
     return {
       id: 'native-' + i.id, nativeId: i.id, kind: i.kind,
+      target: i.is4k === true ? '4K' : 'HD', chooseLibrary: i.chooseLibrary === true,
+      destination: typeof i.destination === 'string' ? i.destination : '',
       managerChoice: i.managerChoice === true, tmdbId: i.tmdb_id, season: seasons[0], episode,
       intakeFailed: i.nativeState === 'failed' && i.state === 'failed' && !Array.isArray(i.nativeSeasons),
       title: { id: i.kind + '-' + i.tmdb_id, kind: i.kind, title: i.title || (i.kind === 'show' ? 'Show ' : 'Movie ') + i.tmdb_id, year: i.year },
@@ -79,6 +81,7 @@
     const host = $('[data-native-body]', drawer.el);
     let state = row.status, reason = row.reason;
     let edition = row.edition, choices = null, selected = '';
+    let targets = null, chosen = null;
     // Intake failed before approval. No search or import ran for this request.
     const available = () => row.intakeFailed ? {} : actions(state);
     function render(message = '', focus = false) {
@@ -86,9 +89,15 @@
       host.innerHTML = String(html`<section class="rq-native"><header><h3 tabindex="-1">${row.title.title}</h3>
           ${row.code ? html`<span class="ep-scope">${row.code}</span>` : ''}
           <a class="mq-link" href="${MQ.link(row.title.id)}">Open ${row.kind === 'show' ? 'show' : 'movie'}</a></header>
+        <p class="rq-native-target" data-native-target>${row.target || 'HD'}${row.destination ? ' · ' + row.destination : ''}</p>
         <div class="rq-native-state">${badge(state)}${reason ? html`<p data-native-reason>${reason}</p>` : ''}</div>
         ${row.what?.type === 'seasons' ? html`<p data-native-scope>${row.what.seasons.length === 1 ? 'Season' : 'Seasons'} ${row.what.seasons.join(', ')}</p>` : ''}
         ${row.trimmed ? html`<p data-native-trim>${row.trimmed}</p>` : ''}
+        ${can.approve && row.chooseLibrary ? html`<div class="rq-edition">
+          <label for="rq-native-library">Destination library</label>
+          <select class="mq-input" id="rq-native-library" disabled aria-describedby="rq-target-help"><option value="">Choose a library</option></select>
+          <small id="rq-target-help" class="faint" role="status">Checking destinations…</small>
+        </div>` : ''}
         ${can.approve && row.kind === 'movie' ? html`<div class="rq-edition">
           <label for="rq-native-edition">Movie edition</label>
           <select class="mq-input" id="rq-native-edition" disabled aria-describedby="rq-edition-help"><option value="">Any edition</option></select>
@@ -114,6 +123,7 @@
       }
       MQ.delivery?.attach($('[data-deliveries]', host), {intent:id});
       showEditions();
+      showTargets();
       const text = $('#rq-native-reason', host);
       text?.addEventListener('input', () => { $('[data-native-act="decline"]', host).disabled = !text.value.trim(); });
       if (focus) (message ? $('[data-native-note]', host) : $('h3', host)).focus();
@@ -138,14 +148,50 @@
       } catch { choices = []; }
       showEditions();
     }
+    function showTargets() {
+      const select = $('#rq-native-library', host);
+      if (!select || !host.isConnected || busy) return;
+      const button = $('[data-native-act="approve"]', host);
+      button.disabled = !chosen;
+      if (!targets) return;
+      const help = $('#rq-target-help', host);
+      const ready = targets.filter(item => item.ready);
+      for (const item of ready) {
+        const duplicate = ready.some(other => other !== item && other.name === item.name);
+        select.add(new Option(duplicate ? item.name + ' (' + item.library + ')' : item.name, item.library));
+      }
+      select.value = chosen?.library || '';
+      select.disabled = !ready.length;
+      help.textContent = ready.length ? 'Only verified destinations are listed.' :
+        targets[0]?.problems?.[0]?.next || 'Check library setup and run the storage check again.';
+      select.addEventListener('change', () => {
+        chosen = ready.find(item => item.library === select.value);
+        button.disabled = !chosen;
+        help.textContent = chosen ? chosen.profile + ' · ' + row.target : 'Choose a destination before approval.';
+      });
+    }
+    async function loadTargets() {
+      try {
+        const list = await MQ.fetchJson('/requests/targets', { tries: 1 });
+        targets = list.filter(item => item?.kind === row.kind && item.quality === row.target.toLowerCase());
+      } catch { targets = []; }
+      showTargets();
+    }
     async function act(action) {
       if (busy || !available()[action]) return;
       const body = action === 'decline' ? { reason: $('#rq-native-reason', host)?.value.trim() || '' } : undefined;
       if (action === 'decline' && !body.reason) return;
       busy = true;
-      const query = action === 'approve' && selected
-        ? '?' + new URLSearchParams({ edition: selected, editionLabel: choices.find(e => e.key === selected).label })
-        : '';
+      const params = new URLSearchParams();
+      if (action === 'approve' && selected) {
+        params.set('edition', selected);
+        params.set('editionLabel', choices.find(e => e.key === selected).label);
+      }
+      if (action === 'approve' && chosen) {
+        params.set('library', chosen.library);
+        params.set('revision', chosen.revision);
+      }
+      const query = params.size ? '?' + params : '';
       for (const control of host.querySelectorAll('button, textarea, select')) control.disabled = true;
       for (const close of drawer.el.querySelectorAll('[data-close]')) close.disabled = true;
       $('[data-native-note]', host).textContent = 'Sending…';
@@ -154,11 +200,13 @@
       if (!host.isConnected) return;
       for (const close of drawer.el.querySelectorAll('[data-close]')) close.disabled = false;
       if (!r.ok || !valid(r.data, id)) {
+        if (action === 'approve' && row.chooseLibrary) { targets = null; chosen = null; loadTargets(); }
         render(r.data?.detail || (r.status === 409 ? 'Request changed' : 'Couldn’t confirm the change'), true);
         return;
       }
       state = r.data.state; reason = r.data.reason || '';
       if (row.kind === 'movie' && typeof r.data.edition === 'string') edition = r.data.edition;
+      if (action === 'approve' && chosen) row = { ...row, destination: chosen.name };
       changed({ ...row, status: state, reason, edition });
       render(label(state), true);
     }
@@ -167,6 +215,7 @@
     });
     render();
     if (available().approve && row.kind === 'movie') loadEditions();
+    if (available().approve && row.chooseLibrary) loadTargets();
   }
   MQ.nativeRequests = { enabled, list, mapped, label, badge, open };
 })();

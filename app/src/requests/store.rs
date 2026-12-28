@@ -16,6 +16,7 @@ use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
 pub mod approvals;
 mod passes;
 mod portal;
+pub mod targets;
 
 pub use portal::*;
 
@@ -788,7 +789,7 @@ pub async fn write_face_settings(
     .map(|_| ())
 }
 
-const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind,
+const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind, is_4k,
         tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at,
         CASE WHEN jsonb_typeof(outcome) = 'object' THEN outcome - '_delivery' - 'policy' ELSE outcome END AS outcome,
         (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state,
@@ -1145,7 +1146,15 @@ pub const REQUEST_SESSIONS: FaceGrant = FaceGrant {
 /// Every view the portal reads: the one list its statements below, its readiness
 /// ([`face_ready`]), the role script's grants and the doctor's reading of the role
 /// ([`role_state`]) are made from or checked against.
-pub const FACE_READS: [FaceGrant; 10] = [
+pub const FACE_READS: [FaceGrant; 12] = [
+    FaceGrant {
+        relation: "face_target_parts",
+        columns: "kind, tmdb_id, is_4k, season_number, episode_number",
+    },
+    FaceGrant {
+        relation: "face_request_targets",
+        columns: "kind, is_4k, revision, whole, episode",
+    },
     FaceGrant {
         relation: "face_plex_enrollment",
         columns: "revision",
@@ -1412,7 +1421,7 @@ pub async fn face_episode_states(
                     CASE WHEN needs_identity THEN 'needsIdentity'
                          WHEN status IN ('new','shadow') THEN 'recorded' ELSE status END AS state
              FROM {mine}
-             WHERE tmdb_id=$1 AND seasons=ARRAY[$2] AND source='intent' AND episode_number IS NOT NULL
+             WHERE tmdb_id=$1 AND NOT is_4k AND seasons=ARRAY[$2] AND source='intent' AND episode_number IS NOT NULL
                AND (status IN ('new','shadow','requested','approved','importing','awaitingPlex','available')
                     OR (native AND status IN ('downloading','declined','failed') AND gate IS NOT NULL))
                AND gate IS DISTINCT FROM 'decline'
@@ -2000,7 +2009,21 @@ pub async fn submit_intent(
     w: &IntentWrite<'_>,
     limit: i64,
 ) -> Result<Submitted, sqlx::Error> {
+    submit_for_quality(pool, token, w, limit, None).await
+}
+
+pub async fn submit_for_quality(
+    pool: &PgPool,
+    token: &str,
+    w: &IntentWrite<'_>,
+    limit: i64,
+    four_k: Option<i64>,
+) -> Result<Submitted, sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
+    sqlx::query("SELECT set_config('singularr.request_4k',$1,true)")
+        .bind(four_k.map(|r| r.to_string()).unwrap_or_default())
+        .execute(&mut *tx)
+        .await?;
     if !record_intent(&mut tx, w).await? {
         tx.commit().await?;
         return Ok(Submitted::Unchanged);
@@ -2178,6 +2201,17 @@ mod tests {
         let mut listed: Vec<&str> = FACE_READS.iter().map(|r| r.relation).collect();
         listed.sort_unstable();
         assert_eq!(granted, listed);
+        let overlay = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tools/public/overlay/deploy/requests-role.sql");
+        if overlay.exists() {
+            let packaged = std::fs::read_to_string(overlay).unwrap();
+            let mut views = between(&packaged, "\nGRANT SELECT ON ", " TO ")
+                .split(',')
+                .map(str::trim)
+                .collect::<Vec<_>>();
+            views.sort_unstable();
+            assert_eq!(views, listed);
+        }
         for insert in FACE_INSERTS {
             let line = format!(") ON {} TO", insert.relation);
             let at = script

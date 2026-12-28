@@ -1385,6 +1385,24 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ => gone.to_string(),
             }
         }
+        "request_target_saved" => format!(
+            "{} {} request destination {}",
+            if text(b, "kind") == Some("movie") {
+                "Movie"
+            } else {
+                "Series"
+            },
+            if text(b, "quality") == Some("4k") {
+                "4K"
+            } else {
+                "HD"
+            },
+            if flag(b, "configured") {
+                "saved"
+            } else {
+                "cleared"
+            }
+        ),
         "request_policy_saved" => format!(
             "Request policies saved, revision {} ({})",
             int(b, "revision").unwrap_or_default(),

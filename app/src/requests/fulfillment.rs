@@ -145,7 +145,7 @@ async fn read(conn: &mut PgConnection, id: i64) -> Result<Facts> {
     let row = sqlx::query_as(
         "SELECT id,tmdb_id,season,episode,episode_tmdb_id,episode_tvdb_id,title,state,intent_state,
                 gate,version,act_id,act_state,download_id,selection,source,verified_source
-         FROM episode_fulfillment_facts WHERE id=$1",
+         FROM episode_fulfillment_facts WHERE id=$1 AND NOT EXISTS (SELECT FROM request_intents i WHERE i.id=$1 AND i.target_revision IS NOT NULL)",
     )
     .bind(id)
     .fetch_optional(&mut *conn)
@@ -159,7 +159,7 @@ async fn read(conn: &mut PgConnection, id: i64) -> Result<Facts> {
             .fetch_one(conn)
             .await?;
     Err(if exists {
-        conflict("This request does not name one HD episode.")
+        conflict("This route needs a single HD episode without a saved Singularr destination.")
     } else {
         AcquireError::NotFound("That request was not found.".into())
     })

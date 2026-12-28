@@ -69,6 +69,8 @@ pub enum Refusal {
     Failed,
     /// No active Native library of its kind.
     NoLibrary,
+    /// An unambiguous, current delivery path is required.
+    ChooseLibrary,
     /// Decided already: its state.
     Decided(String),
     /// The title's record does not list a season or the episode asked for: why.
@@ -100,6 +102,10 @@ impl Refusal {
             Refusal::NoLibrary => (
                 "No Native library",
                 "Add a Native library of this media type.".into(),
+            ),
+            Refusal::ChooseLibrary => (
+                "Choose a library",
+                "Check request destinations and choose a current library for this request.".into(),
             ),
             Refusal::Decided(state) => (
                 "Request decided",
@@ -308,21 +314,39 @@ pub async fn state_of(
         .await
 }
 
-/// The Native library of a kind a request is fulfilled in: the active one, the first by id when
-/// there are several; held until the caller's transaction ends.
-pub async fn library_of(
+/// The owner or routing rule chose a verified library at this revision.
+#[derive(Clone, Debug)]
+pub(crate) struct LibraryChoice {
+    pub id: String,
+    pub revision: i64,
+    pub hash: String,
+    pub checked: bool,
+}
+
+/// Hold the definition through the monitoring decision. An unbound receipt can
+/// use a single compatible installation. Never break a tie by name or SQL order.
+async fn library_of(
     conn: &mut PgConnection,
     kind: &str,
-) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(
+    choice: Option<&LibraryChoice>,
+) -> Result<Result<String, Refusal>, sqlx::Error> {
+    let mut ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM defined_libraries
          WHERE NOT archived AND definition ->> 'kind' = $1
            AND definition -> 'choices' ->> 'mode' = 'native'
-         ORDER BY id LIMIT 1 FOR SHARE",
+           AND ($2::text IS NULL OR (id=$2 AND revision=$3))
+         ORDER BY id LIMIT 2 FOR SHARE",
     )
     .bind(kind)
-    .fetch_optional(conn)
-    .await
+    .bind(choice.map(|c| &c.id))
+    .bind(choice.map(|c| c.revision))
+    .fetch_all(conn)
+    .await?;
+    Ok(match ids.len() {
+        0 if choice.is_none() => Err(Refusal::NoLibrary),
+        1 => Ok(ids.remove(0)),
+        _ => Err(Refusal::ChooseLibrary),
+    })
 }
 
 /// Only the same still-active grant can approve a receipt. Plex shares have a negative
@@ -358,8 +382,9 @@ pub async fn auto_due(pool: &PgPool, limit: i64) -> Result<Vec<i64>, sqlx::Error
     sqlx::query_scalar(
         "SELECT m.id FROM native_request_states m
          JOIN request_automatic_intents a ON a.id=m.id
+         JOIN request_intents i ON i.id=m.id
          WHERE m.status = 'requested'
-         ORDER BY m.id LIMIT $1",
+         ORDER BY coalesce(i.auto_checked_at,i.created_at),m.id LIMIT $1",
     )
     .bind(limit)
     .fetch_all(pool)
@@ -477,6 +502,7 @@ fn moved(
     json!({
         "intent_id": intent.id,
         "native": true,
+        "is_4k":intent.is_4k,
         "kind": intent.kind,
         "tmdb_id": intent.tmdb_id,
         "title_id": title_id,
@@ -564,7 +590,7 @@ pub async fn approve_in(
     actor: &str,
     record: &Record,
 ) -> Result<Decision, sqlx::Error> {
-    approve_edition_in(tx, id, actor, record, None).await
+    approve_edition_in(tx, id, actor, record, None, None).await
 }
 
 /// Store the validated owner choice in the same transaction as monitoring
@@ -575,6 +601,7 @@ pub(crate) async fn approve_edition_in(
     actor: &str,
     record: &Record,
     edition: Option<&str>,
+    choice: Option<&LibraryChoice>,
 ) -> Result<Decision, sqlx::Error> {
     let intent = match decidable(tx, id, actor).await? {
         Ok(intent) => intent,
@@ -604,9 +631,35 @@ pub(crate) async fn approve_edition_in(
     }
     // Archive also takes inventory before the library row.
     catalog::lock_inventory(tx.conn()).await?;
-    let Some(library) = library_of(tx.conn(), &intent.kind).await? else {
-        return Ok(Decision::Refused(Refusal::NoLibrary));
+    if !store::targets::matches(
+        tx.conn(),
+        id,
+        choice.map(|c| (c.id.as_str(), c.revision)),
+        choice.map(|c| c.hash.as_str()),
+        true,
+    )
+    .await?
+    {
+        return Ok(Decision::Refused(Refusal::ChooseLibrary));
+    }
+    let library = match library_of(tx.conn(), &intent.kind, choice).await? {
+        Ok(id) => id,
+        Err(refusal) => return Ok(Decision::Refused(refusal)),
     };
+    if let Some(c) = choice {
+        sqlx::query(
+            "UPDATE request_intents SET target_library=$2,target_library_revision=$3,
+                 target_profile_hash=$4,target_revision=CASE WHEN $5 THEN 0::bigint END
+             WHERE id=$1 AND target_library IS NULL AND NOT is_4k",
+        )
+        .bind(id)
+        .bind(&library)
+        .bind(c.revision)
+        .bind(&c.hash)
+        .bind(c.checked)
+        .execute(tx.conn())
+        .await?;
+    }
     let (seasons, episode) = scope_of(&intent);
     let mut events: Vec<NewEvent> = Vec::new();
     let ids = catalog::titles_by_tmdb(tx.conn(), &intent.kind, intent.tmdb_id).await?;
@@ -809,6 +862,7 @@ pub async fn ask_search_in(
     tx: &mut JournalTx,
     id: i64,
     actor: &str,
+    profile: &crate::policy::ActivePolicy,
 ) -> Result<Decision, sqlx::Error> {
     let Some(before) = row(tx.conn(), id).await? else {
         return Ok(Decision::Refused(match state_of(tx.conn(), id).await? {
@@ -827,6 +881,17 @@ pub async fn ask_search_in(
             "declined" => Refusal::Declined(before.reason),
             other => Refusal::Decided(other.to_string()),
         }));
+    }
+    if !store::targets::can_reopen(
+        tx.conn(),
+        id,
+        before.library_id.as_deref().unwrap_or_default(),
+        None,
+        profile,
+    )
+    .await?
+    {
+        return Ok(Decision::Refused(Refusal::ChooseLibrary));
     }
     sqlx::query(
         "UPDATE native_requests SET state = 'approved', reason = NULL, search_asked_at = now(),
@@ -952,10 +1017,21 @@ pub async fn part<'e>(
 ) -> Result<Part, sqlx::Error> {
     let (season, number) = episode.unzip();
     let row: PartRow = sqlx::query_as(
-        "SELECT EXISTS (SELECT 1 FROM copies c
+        "SELECT CASE WHEN receipt.target_revision IS NOT NULL THEN EXISTS (
+                   SELECT FROM request_plex_parts p JOIN defined_libraries d ON p.library=d.id
+                   WHERE p.library=$1 AND receipt.target_library=$1 AND NOT d.archived
+                     AND d.revision=receipt.target_library_revision AND p.kind=$2 AND p.tmdb_id=$3
+                     AND p.is_4k=receipt.is_4k AND ($4::integer IS NULL
+                          OR (p.season_number=$4 AND $5::integer=ANY(p.episode_numbers)))
+                     AND (own.cut IS NULL OR (lower(btrim(p.arr_edition))=lower(own.cut)
+                          AND lower(btrim(p.edition))=lower(own.cut)
+                          AND (own.approved IS NULL OR p.seen_at>=own.approved))))
+                ELSE (EXISTS (SELECT 1 FROM copies c
                         JOIN defined_plex_sections p ON p.library = c.library_id AND p.source = c.engine
                         JOIN titles t ON t.id = c.title_id
                         WHERE p.id = $1 AND t.kind = $2 AND t.tmdb_id = $3
+                          AND CASE WHEN c.media_info->>'resolution' ~ '^[1-9][0-9]{1,4}x[1-9][0-9]{1,4}$'
+                                   THEN split_part(c.media_info->>'resolution','x',1)::integer < 3200 ELSE true END
                           AND ((own.cut IS NULL AND EXISTS (
                                    SELECT 1 FROM title_server ts
                                    WHERE ts.server=c.engine AND ts.library_id=c.library_id AND ts.title_id=c.title_id
@@ -982,13 +1058,21 @@ pub async fn part<'e>(
                            WHERE f.reference = 'intent:' || $7::bigint
                              AND (own.cut IS NULL OR (n.state = 'imported' AND btrim(n.edition) = own.cut))
                              AND f.scope = CASE WHEN $4::integer IS NULL THEN 'movie'
-                                                ELSE 's' || $4::integer || 'e' || $5::integer END),
+                                                ELSE 's' || $4::integer || 'e' || $5::integer END))
+                 AND NOT (EXISTS (SELECT FROM request_plex_parts p
+                          WHERE p.library=$1 AND p.kind=$2 AND p.tmdb_id=$3 AND p.is_4k
+                            AND ($4::integer IS NULL OR (p.season_number=$4 AND $5=ANY(p.episode_numbers))))
+                     AND NOT EXISTS (SELECT FROM request_plex_parts p
+                          WHERE p.library=$1 AND p.kind=$2 AND p.tmdb_id=$3 AND NOT p.is_4k
+                            AND ($4::integer IS NULL OR (p.season_number=$4 AND $5=ANY(p.episode_numbers)))
+                            AND (own.cut IS NULL OR lower(btrim(p.edition))=lower(own.cut)))) END,
                 a.state, a.error, n.state, n.closed_why, n.wait_reason,
                 coalesce($6::timestamptz IS NOT NULL
                          AND coalesce(n.closed_at, a.settled_at, a.updated_at) >= $6, false),
                 CASE WHEN g.intent_id = $7 AND n.intent_id = $7 AND n.state IN ('failed', 'refused')
                      THEN n.id END
          FROM (SELECT 1) one
+         LEFT JOIN request_intents receipt ON receipt.id=$7
          LEFT JOIN (SELECT act_id, nullif(btrim(edition), '') AS cut FROM native_grabs
                     WHERE $2 = 'movie' AND intent_id = $7 AND library_id = $1
                       AND kind = $2 AND tmdb_id = $3
@@ -1316,6 +1400,7 @@ mod tests {
             site: "plex".to_string(),
             requested_by: "Friend".to_string(),
             seerr_user_id: None,
+            is_4k: false,
             kind: kind.to_string(),
             tmdb_id: 1396,
             seasons: seasons.to_vec(),
@@ -1331,6 +1416,8 @@ mod tests {
             native_reason: None,
             native_seasons: None,
             native_edition: None,
+            destination: None,
+            choose_library: None,
         }
     }
 

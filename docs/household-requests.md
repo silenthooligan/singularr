@@ -22,7 +22,7 @@ Open **Requests → Viewer access** in the owner workspace. Choose how to handle
 ## First visit
 
 1. Sign in with Plex, open Discover or Search and select a movie or show. Discovery describes what the server knows about the title. Check the exact edition or episode before requesting.
-2. Choose the movie, the listed seasons or an episode on its season page. Confirm the episode title if asked. The portal accepts HD requests. A separate 4K request and an edition picker for viewers are unavailable. An owner can select a movie cut at approval.
+2. Choose the movie, the listed seasons or an episode on its season page. Confirm the episode title if asked. The portal starts in HD. Choose **Switch to 4K** when available. Review the quality and scope before submitting. An owner can select a movie cut at approval.
 3. Open **My requests** to follow the result. Follow **Older requests** to see more than the first 40. Status changes appear when the page is refreshed. Requests show their own episode or approved seasons. Someone else's download and failure details stay private.
 4. A decline includes the viewer-facing reason when one can be shown safely. Ask the owner about a failed or incorrect request. A viewer cannot withdraw a submitted request or cancel a download here. The owner can decline a pending request and review a failed one in Activity.
 
@@ -118,3 +118,39 @@ For example, this replacement would automatically approve movies, keep up to two
 The rolling allowance counts accepted Singularr requests across titles, including earlier requests still in the window. A season counts once per show and quality while reserved. Episodes in that season share its slot. A refusal or intake failure consumes no slot. A failed download stays reserved because the same request can retry. Available seasons still occupy a slot. A rolling allowance can renew while those slots remain occupied. Older Seerr history is separate. A 4K rule alone cannot create a 4K destination.
 
 To undo an edit, preview the saved copy and submit its policy with the **current** revision and confirmation. To return to the older switches, check the automatic approvals on invited viewers first, then set `enabled` to false with confirmation. These actions leave finished decisions, downloads and existing viewer access in place. For a database downgrade, back up the database, stop new portal submissions, disable active rules and let intake finish before stopping the worker. The rollback refuses to discard active rules or unprocessed requests governed by them.
+
+## Check request destinations
+
+The owner can read `GET /api/v1/requests/targets` to check the available Singularr movie and show libraries without starting a search. Each entry includes the library ID and revision, profile, quality and the steps needed before choosing a destination. If several libraries could accept the request, Singularr leaves it for a choice. It never resolves a tie by folder or library name.
+
+- A 4K library uses a profile whose allowed qualities are all 2160p. A standard library can include lower resolution fallbacks. A mixed ladder cannot confirm which resolution the search will choose.
+- Check the matching Plex section, monitoring access and indexer first. A torrent source needs a torrent client. A Usenet source needs a Usenet client with a category. An external downloader that is visible in the queue can still lack permission to accept a grab.
+- Check the completed downloads mount and the destination. Fresh folder observations, placement access and a configured worker are separate checks. A route check cannot prove that an exact release is available, how large it will be or whether a future write will succeed.
+
+To approve a standard request for a particular ready library, use `POST /api/v1/requests/intents/{id}/approve?library=films&revision=3` with the ID and revision you just checked. A changed library or missing evidence returns a conflict. Review the destination again before retrying. A movie edition still requires the current edition key and label.
+
+### Choose separate HD and 4K libraries
+
+1. In the owner workspace, check your storage and refresh the download client. A client can report its download path without proving Singularr sees the same files. Confirm the completed download mapping on a test item. The request worker refreshes observations for configured routes when the stored evidence expires.
+2. As the owner, use `GET /api/v1/storage/preflight` followed by `GET /api/v1/requests/targets`. Resolve each item in `problems`. Confirm the intended library, profile and Plex section. The target list uses recorded evidence and never starts a search.
+3. Read `GET /api/v1/requests/targets/bindings`. Movies and shows each have an HD and a 4K choice. All four are empty after an upgrade. Copy the current binding revision and the chosen library's ID, revision and profile hash. Only the signed-in owner may read or change these settings.
+4. Send a confirmed `PUT /api/v1/requests/targets/bindings` for one choice at a time. This example uses placeholder values.
+
+```json
+{
+  "kind": "movie",
+  "quality": "4k",
+  "revision": 1,
+  "selection": {
+    "library": "films-uhd",
+    "revision": 3,
+    "profileHash": "replace-with-the-value-from-targets"
+  },
+  "confirm": true
+}
+```
+
+5. Preview and enable the corresponding household action. The 4K actions are `movies4k`, `seasons4k` and `episodes4k`. Start with `review` on one test account. Open a title on the viewer site and choose **Switch to 4K**. If only episodes are allowed, choose one episode instead of an entire season. A Seerr-linked account continues to use the existing route. It never sends a new 4K request through Seerr.
+6. In **Requests**, check the target and open the request. When a standard request has several possible destinations, choose a verified library before approval. Two viewers can follow the same download on separate receipts. For a saved destination, Singularr waits for a readable Plex file in the right section, at the requested quality and matching the chosen cut or episode. A Plex listing describes server inventory. Each viewer still needs access to that library in Plex.
+
+A changed route, revision or policy can prevent a pending request from proceeding. Refresh the evidence first. If its original destination is no longer valid, decline the request with an explanation and ask the viewer to submit a new one after setup. To clear one route, send its current kind, quality and binding revision with `"clear": true` and `"confirm": true`, omitting `selection`. This does not recall downloads or delete receipts. The database rollback refuses to erase configured routes and saved receipts. Restore a verified backup from before the change if a downgrade is necessary.

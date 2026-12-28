@@ -14673,6 +14673,25 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "library",
+            "in": "query",
+            "description": "An owner-verified Singularr library from the request destinations check.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "description": "Required with a library. Refresh after a library edit.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         ],
         "responses": {
@@ -15529,6 +15548,164 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RemovalsApplied"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/targets": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Check movie and series library destinations using recorded evidence. No remote calls or reservations.",
+        "description": "**Grant:** the owner's alone. Only the owner may check request destinations.",
+        "operationId": "request_targets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RequestTarget"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/targets/bindings": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Read the owner's four destination settings. A missing library means no saved selection.",
+        "description": "**Grant:** the owner's alone. Only the owner may check request destinations.",
+        "operationId": "target_bindings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TargetBinding"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Confirm one destination after checking the library and profile. Clearing holds pending\nreceipts. Neither action grants access, approves requests or changes a library.",
+        "description": "**Grant:** the owner's alone. Only the owner may check request destinations.",
+        "operationId": "bind_target",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TargetChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TargetBinding"
                 }
               }
             }
@@ -32045,6 +32222,8 @@
         "description": "Only the fields the owner needs for this page. Never project the full intake outcome.",
         "required": [
           "id",
+          "is4k",
+          "chooseLibrary",
           "kind",
           "tmdb_id",
           "seasons",
@@ -32059,6 +32238,15 @@
             "type": "string",
             "format": "date-time"
           },
+          "chooseLibrary": {
+            "type": "boolean"
+          },
+          "destination": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "episode_number": {
             "type": [
               "integer",
@@ -32069,6 +32257,9 @@
           "id": {
             "type": "integer",
             "format": "int64"
+          },
+          "is4k": {
+            "type": "boolean"
           },
           "kind": {
             "type": "string"
@@ -38831,6 +39022,18 @@
                   "type": "string",
                   "format": "date-time"
                 },
+                "chooseLibrary": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "destination": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "episodeState": {
                   "type": [
                     "string",
@@ -38848,6 +39051,10 @@
                 "id": {
                   "type": "integer",
                   "format": "int64"
+                },
+                "is4k": {
+                  "type": "boolean",
+                  "description": "Explicit quality of the viewer's request."
                 },
                 "kind": {
                   "type": "string",
@@ -44761,6 +44968,18 @@
             "type": "string",
             "format": "date-time"
           },
+          "chooseLibrary": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "destination": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "episodeState": {
             "type": [
               "string",
@@ -44778,6 +44997,10 @@
           "id": {
             "type": "integer",
             "format": "int64"
+          },
+          "is4k": {
+            "type": "boolean",
+            "description": "Explicit quality of the viewer's request."
           },
           "kind": {
             "type": "string",
@@ -45252,6 +45475,62 @@
           }
         },
         "additionalProperties": false
+      },
+      "RequestTarget": {
+        "type": "object",
+        "required": [
+          "library",
+          "revision",
+          "name",
+          "kind",
+          "profileHash",
+          "ready",
+          "problems"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "library": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TargetProblem"
+            }
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profileHash": {
+            "type": "string"
+          },
+          "quality": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestQuality"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "All recorded prerequisites passed. The worker repeats the checks before acting."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
       },
       "RequestVerdict": {
         "type": "string",
@@ -50556,6 +50835,140 @@
             "format": "int64"
           }
         }
+      },
+      "TargetBinding": {
+        "type": "object",
+        "required": [
+          "kind",
+          "is4k",
+          "revision"
+        ],
+        "properties": {
+          "is4k": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "library": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "libraryRevision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "profileHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "TargetBlock": {
+        "type": "string",
+        "enum": [
+          "libraryChanged",
+          "libraryUnavailable",
+          "profileMissing",
+          "mixedResolutions",
+          "plexSection",
+          "monitoring",
+          "search",
+          "indexer",
+          "downloadClient",
+          "downloadsFolder",
+          "placement",
+          "destination"
+        ]
+      },
+      "TargetChange": {
+        "type": "object",
+        "required": [
+          "kind",
+          "quality",
+          "revision",
+          "confirm"
+        ],
+        "properties": {
+          "clear": {
+            "type": "boolean"
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string",
+            "description": "movie or show."
+          },
+          "quality": {
+            "$ref": "#/components/schemas/RequestQuality"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current destination revision, even when clearing the selection."
+          },
+          "selection": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TargetSelection",
+                "description": "Supply a checked library, or null to clear the route."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "TargetProblem": {
+        "type": "object",
+        "required": [
+          "code",
+          "next"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/TargetBlock"
+          },
+          "next": {
+            "type": "string"
+          }
+        }
+      },
+      "TargetSelection": {
+        "type": "object",
+        "required": [
+          "library",
+          "revision",
+          "profileHash"
+        ],
+        "properties": {
+          "library": {
+            "type": "string"
+          },
+          "profileHash": {
+            "type": "string",
+            "description": "Policy snapshot returned by the destination check."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
       },
       "TdarrCard": {
         "type": "object",
