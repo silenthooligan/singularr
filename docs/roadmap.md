@@ -8,6 +8,10 @@ Singularr is built to manage a media library from one application. The public ed
 
 ## Releases
 
+### 0.4.3 beta
+
+Set [household rules](household-requests.md#apply-household-rules) for approvals, season limits and quotas, and choose separate libraries for HD and 4K requests. Preview and roll back a move from Seerr. Viewers can follow, withdraw and report on their own requests.
+
 ### 0.4.2 beta
 
 Choose [Plex share enrollment or individual invitations](household-requests.md) for Singularr Requests. Review direct indexer coverage, switch an eligible library between managers and transfer monitoring choices with recovery. Verify one complete delivery before retiring services.
@@ -88,13 +92,13 @@ The milestone also includes the existing processing, metadata and platform work.
 Singularr takes over each job separately. Run Singularr beside an existing setup and retire one app at
 a time.
 
-| Job | Available in 0.4.2 | Next checks |
+| Job | Available in 0.4.3 | Next checks |
 |---|---|---|
 | Catalog and playback | Plex libraries, movie editions, episode files, sessions and play history | More layouts and media server adapters |
 | Quality | Profile editor, format and list weights, release comparison, file score and upgrade decision | Verify more release names against owner expectations |
 | Search and download | Direct indexers, supported external clients and optional managers | More provider and client combinations |
 | Import | Destination mapping, placement checks and recovery for supported movie and episode imports | Large libraries, path mapping and duplicate editions |
-| Requests | Plex share enrollment, individual invitations and optional Seerr | More episode requests and failed delivery recovery |
+| Requests | Plex sign-in, household rules, HD and 4K destinations, viewer updates, a move from Seerr and optional Seerr | Watchlist checks between sign-ins, help from a second person with reports |
 | Subtitles | Embedded tracks, separate files and simulated provider results | Language coverage and provider workflows |
 | Processing | Manage supported workflows on a separate Tdarr server and node | Validate more worker environments and outputs |
 | Manager access | Library switching, monitoring transfer and limited Radarr folder changes | Expand supported edits with review and verification |
