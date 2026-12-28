@@ -97,6 +97,12 @@ def check_rehearsal(page):
     assert all(result["held"]), [i for i, v in enumerate(result["held"]) if not v]
 
 
+def confirm_default(page, width, question):
+    label = "Change default" if width >= 901 else "Switch path"
+    dialog = page.get_by_role("dialog", name=question, exact=True)
+    return dialog.get_by_role("button", name=label, exact=True)
+
+
 def check(browser, base, width, locked):
     page = browser.new_page(viewport={"width": width, "height": 850})
     errors = []
@@ -317,7 +323,7 @@ def check(browser, base, width, locked):
         page.goto(base + "/setup.html")
         expect(connected).to_be_checked()
         native.check()
-        switch = page.get_by_role("dialog", name="Use Singularr by default?").get_by_role("button", name="Change default")
+        switch = confirm_default(page, width, "Use Singularr by default?")
         go.click()
         switch.click()
         expect(page.get_by_role("alert")).to_have_text("Please retry")
@@ -650,7 +656,7 @@ def onboarding(browser, base, width):
     page.bring_to_front()
     page.get_by_role("radio",name="Keep Radarr or Sonarr",exact=False).check()
     state["fail"] = True
-    switch = page.get_by_role("dialog",name="Use Radarr or Sonarr by default?").get_by_role("button",name="Change default")
+    switch = confirm_default(page, width, "Use Radarr or Sonarr by default?")
     page.get_by_role("button",name="Continue").click()
     switch.click()
     expect(page.get_by_role("status")).to_contain_text("Could not save")
