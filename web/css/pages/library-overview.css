@@ -70,3 +70,24 @@
 .st-native-form > .lc-from span {color:var(--text);font-size:var(--fs-md);font-weight:600}
 .lc-summary dt,.lc-summary dd {min-width:0;overflow-wrap:anywhere}
 .lc-from strong {max-width:75%;text-align:right}
+
+@media (min-width:901px) {
+  .mt-review [data-step],.mt-review section {display:grid;gap:.85rem;min-width:0}
+  .mt-review p,.mt-review small {margin:0;color:var(--text-2);line-height:1.45}
+  .mt-review [role=status]:not(:empty) {color:var(--text);margin-top:.8rem}
+  .mt-review input[type=search] {width:min(50%,24rem)}
+  .mt-review h3:focus {outline:none}
+  .mt-review section {border-top:1px solid var(--line);padding-top:.9rem}
+  .mt-destination,.mt-ack,.mt-receipt,.mt-review [data-list] label {display:flex;align-items:center;gap:.75rem;overflow-wrap:anywhere}
+  .mt-destination {border-inline-start:3px solid var(--accent);padding:.5rem .9rem}
+  .mt-receipt {justify-content:space-between}
+  .mt-scroll {max-height:34vh;overflow:auto;overscroll-behavior:contain;border:1px solid var(--line);border-radius:.45rem}
+  .mt-review [data-list] label {padding:.55rem .8rem}
+  .mt-review [data-list] small {margin-inline-start:auto;flex-shrink:0}
+  .mt-review [data-list] label:has(:checked) {background:color-mix(in srgb,var(--accent) 13%,transparent)}
+  .mt-review table {width:100%;border-spacing:0;overflow-wrap:anywhere;table-layout:fixed}
+  .mt-review th,.mt-review td {padding:.52rem .75rem;text-align:start;border-bottom:1px solid var(--line)}
+  .mt-review th:first-child {width:40%}
+  .mt-review thead th {position:sticky;top:0;background:var(--surface, var(--bg))}
+  .mt-review td[data-different=true] {color:var(--accent);font-weight:600}
+}

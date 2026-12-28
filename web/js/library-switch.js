@@ -125,6 +125,7 @@
             <p>Back up first. Check both queues and stop competing imports.</p>
           </div>
           <p>Files and existing title records stay with their original service. Each app keeps its monitoring, rules and history. Pause external automation in the original app.</p>
+          ${local && MQ.pathImpact?.enabled() ? html`<p>After saving, open this Singularr library and choose <strong>Move monitoring</strong> to review choices from ${service(l)}. Keep the connection until you finish.</p>` : ''}
           <p class="lc-muted">To switch back, choose Switch manager and select the previous manager and profile.</p>
         </div>`,
         foot:html`<button type="button" class="mq-btn" data-close autofocus>Back</button>

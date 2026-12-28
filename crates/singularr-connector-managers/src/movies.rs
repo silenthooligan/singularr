@@ -544,6 +544,15 @@ impl LibraryEngine for Radarr {
         self.client.parse_record(name).await.map(Some)
     }
 
+    async fn monitoring_movies(
+        &self,
+    ) -> Result<Option<Vec<singularr_sdk::kinds::MovieWatch>>, EngineError> {
+        self.client
+            .get("movie monitoring", "/movie")
+            .await
+            .map(Some)
+    }
+
     async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {
         self.client
             .get("quality profiles", "/qualityprofile")

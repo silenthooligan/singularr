@@ -16459,6 +16459,74 @@
         }
       }
     },
+    "/api/v1/setup/monitoring-transfer": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "List sources, preview a batch, or confirm the exact reviewed changes. Only\nsaved local monitoring changes. No action is sent to a manager or downloader.",
+        "description": "**Grant:** the owner's alone. The owner controls installation setup.",
+        "operationId": "run",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Transfer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Local catalog, monitoring comparison or transfer receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/signin": {
       "get": {
         "tags": [
@@ -51467,6 +51535,50 @@
             "description": "The condition, as the policy writes it."
           }
         }
+      },
+      "Transfer": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "confirm": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finalize": {
+            "type": "boolean"
+          },
+          "importerPaused": {
+            "type": "boolean"
+          },
+          "manager": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "target": {
+            "type": "string"
+          },
+          "titles": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        },
+        "additionalProperties": false
       },
       "TrialComparison": {
         "type": "object",

@@ -67,9 +67,17 @@ Open **Settings → Libraries** to verify the manager of each library. Movies ca
 3. For the reverse direction, choose **Use Radarr** for movies or **Use Sonarr** for shows. Connect the service if prompted, then return to the same library. Choose the exact instance and its mapped profile. If no matching profile is available, open **Rules → Quality profiles**, edit the matching profile and find **Target → Manager profiles**. Saved Singularr destinations and download category stay inactive while the external manager handles imports.
 4. Choose **Review switch** and verify the library, manager, profile and destination. Confirm the switch, then check **Managed by**. To reverse it, repeat the steps with the previous manager and profile.
 
-The assignment changes inside Singularr. Files and existing title records stay in place. A search for a title or file from another manager is unavailable in the selected library. Check the destination manager's catalog before relying on it. Neither app copies rules, monitoring or history, changes permissions or stops the other app. Verify monitoring and folder ownership before resuming automation. Keep the previous manager available for recovery.
+The assignment changes inside Singularr. Files and existing title records stay in place. A search for a title or file from another manager is unavailable in the selected library. Check the destination manager's catalog before relying on it. Switching managers alone leaves rules, monitoring, history, permissions and automation unchanged. Verify monitoring and folder ownership before resuming automation. Keep the previous manager available for recovery.
 
 **Set up Singularr** on an external catalog creates a separate library. If the matching Plex section already appears in Libraries, switch that section instead. A separate library does not transfer the catalog.
+
+### Move monitoring to Singularr
+
+1. Keep the manager connected for read access. Back up first, finish pending work and pause competing importers and automation. Switch one library to Singularr, or create a separate Singularr library for this trial.
+2. Under **Settings → Libraries**, select the Singularr library and choose **Move monitoring**. Pick the source instance and library. Filter by title or TMDB ID. Review up to 500 movies or 10 shows together. A smaller batch makes it easier to isolate incomplete records.
+3. Choose **Review choices**. Check the destination, quality profile and each change. Singularr verifies the current Radarr movie switches or the Sonarr series, seasons and episodes. A disabled series stays off. Future regular seasons turn on only when Sonarr explicitly monitors all new items. For mixed settings each episode needs matching TMDB and TVDB identities. Resolve missing and ambiguous matches before retrying.
+4. Once both queues are clear and competing automation is paused, confirm **Apply monitoring**. Only monitoring in the selected Singularr library changes. Review lists, exclusions, profiles, naming rules, cutoffs, files, requests and history separately. A switch or transfer does not copy those.
+5. Check **Recovery → Review recovery** before editing the batch. Restore returns to the previous Singularr choices, including the absence of a choice. Later edits prevent a restore from overwriting newer decisions. Choose **End recovery** and confirm **Keep current choices** to retire an obsolete batch and allow another transfer. This permanently removes its undo option. Recovery can run without the old manager. It cannot undo downloads or file changes.
 
 ### Browse and change a folder
 

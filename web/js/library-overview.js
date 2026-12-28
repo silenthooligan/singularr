@@ -199,6 +199,7 @@
           'Choose who handles searches, downloads and imports.'}</p></div>
         <div class="lo-actions">
           ${MQ.librarySwitch.button(l,inventory)}
+          ${localManager && l.ownerDefined && MQ.pathImpact?.enabled() ? html`<button type="button" class="mq-btn" data-move-monitoring="${l.id}">Move monitoring</button>` : ''}
           ${managerReady && MQ.caller?.kind==='owner' ? html`<button class="mq-btn mq-btn--primary" data-manager-folders-open="${l.id}">${type} folders</button>` : ''}
           ${canEdit ? html`<button class="mq-btn ${localManager ? 'mq-btn--primary' : ''}" data-configure-library="${l.id}">${localManager ? 'Edit library' : 'Edit assignment'}</button>` : ''}
         </div></div>

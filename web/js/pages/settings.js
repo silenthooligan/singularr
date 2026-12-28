@@ -1187,8 +1187,9 @@
         });
         slot.addEventListener('click', e => { const b = e.target.closest('[data-configure-library]'); if (b) configure(libs.find(l => l.id === b.dataset.configureLibrary)); });
         slot.addEventListener('click', e => {
-          const b = e.target.closest('[data-native-library], [data-folders-library], [data-switch-library]');
+          const b = e.target.closest('[data-native-library], [data-folders-library], [data-switch-library], [data-move-monitoring]');
           if (b?.dataset.switchLibrary) switchManager(b.dataset.switchLibrary);
+          if (b?.dataset.moveMonitoring) MQ.transferMonitoring(libs.find(l=>l.id===b.dataset.moveMonitoring),intName);
           if (b?.dataset.nativeLibrary) startNative(b.dataset.nativeLibrary);
           if (b?.dataset.foldersLibrary) openLibrary(b.dataset.foldersLibrary);
         });
