@@ -963,3 +963,90 @@ async fn only_a_readable_version_of_the_episode_proves_delivery() {
     }
     fx.t.drop_db().await;
 }
+
+#[tokio::test]
+async fn request_inventory_proof_requires_a_complete_pass_and_expires_on_plex_failure() {
+    let Some((fx, server)) = plex_setup("request_inventory").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let mut movies: Value = serde_json::from_str(&fixture("plex_native_movies.json")).unwrap();
+    let mut shows: Value = serde_json::from_str(&fixture("plex_native_shows.json")).unwrap();
+    let mut episodes: Value = serde_json::from_str(&fixture("plex_native_episodes.json")).unwrap();
+    let answer = |path: &str, data: &Value| {
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}{path}"),
+            200,
+            &data.to_string(),
+        )
+    };
+    let proven = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT library_id FROM request_inventory_checks ORDER BY library_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    for v in [&mut movies, &mut episodes] {
+        for row in v["MediaContainer"]["Metadata"].as_array_mut().unwrap() {
+            if row["Media"].is_array() {
+                row["Media"][0]["Part"][0]["exists"] = json!(true);
+                row["Media"][0]["Part"][0]["accessible"] = json!(true);
+            }
+        }
+    }
+    answer(MOVIES, &movies);
+    answer(EPISODES, &episodes);
+    // Both sections contain a healthy neighbor and an item with no media.
+    for _ in 0..2 {
+        plex_pass(pool, &server, true).await.unwrap();
+        assert!(proven().await.is_empty());
+    }
+    for (v, index, len) in [(&mut movies, 2, 2), (&mut episodes, 1, 3)] {
+        let c = &mut v["MediaContainer"];
+        c["Metadata"].as_array_mut().unwrap().remove(index);
+        c["totalSize"] = json!(len);
+        c["size"] = json!(len);
+    }
+    answer(MOVIES, &movies);
+    answer(EPISODES, &episodes);
+    plex_pass(pool, &server, true).await.unwrap();
+    assert_eq!(proven().await, ["films"]); // episode count still disagrees
+    shows["MediaContainer"]["Metadata"][0]["leafCount"] = json!(3);
+    answer(SHOWS, &shows);
+    plex_pass(pool, &server, true).await.unwrap();
+    assert_eq!(proven().await, ["films", "series"]);
+    for container in [true, false] {
+        let mut wrong = movies.clone();
+        let c = &mut wrong["MediaContainer"];
+        if container {
+            c["librarySectionID"] = json!("8");
+        } else {
+            c["Metadata"][0]["librarySectionID"] = json!("8");
+        }
+        answer(MOVIES, &wrong);
+        assert!(plex_pass(pool, &server, true).await.is_err());
+        assert!(proven().await.is_empty());
+    }
+    for (path, listing) in [(MOVIES, &movies), (EPISODES, &episodes)] {
+        let mut mixed = listing.clone();
+        mixed["MediaContainer"]["Metadata"][0]["Media"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"width":3840,"height":2160,"Part":[]}));
+        answer(path, &mixed);
+    }
+    plex_pass(pool, &server, true).await.unwrap();
+    assert!(proven().await.is_empty());
+    answer(EPISODES, &episodes);
+    fx.recorded
+        .answer(Method::Get, &format!("{PLEX}{MOVIES}"), 503, "");
+    assert!(plex_pass(pool, &server, true).await.is_err());
+    assert!(proven().await.is_empty());
+    answer(MOVIES, &movies);
+    plex_pass(pool, &server, true).await.unwrap();
+    assert_eq!(proven().await, ["films", "series"]);
+    fx.t.drop_db().await;
+}

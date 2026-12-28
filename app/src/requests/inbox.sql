@@ -36,7 +36,7 @@
            i.year,i.display_name,i.seerr_user_id,i.created_at,CASE WHEN i.is_4k THEN '4K' ELSE 'HD' END,
            NULL,coalesce(n.seasons,i.seasons),
            i.episode_number,NULL,CASE WHEN EXISTS(SELECT FROM request_withdrawals w WHERE w.intent_id=i.id)
-              THEN 'withdrawn' ELSE n.status END
+              THEN 'withdrawn' WHEN n.status='removed' THEN 'missing' ELSE n.status END
       FROM request_intents i JOIN native_request_states n ON n.id=i.id
      WHERE $1 AND $15 AND NOT $14 AND i.tmdb_id>0 AND i.kind IN ('movie','show')
 ), indexed AS NOT MATERIALIZED (

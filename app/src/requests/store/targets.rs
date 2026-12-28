@@ -287,13 +287,24 @@ pub async fn viewer(
     four_k: bool,
 ) -> Result<ViewerTarget, sqlx::Error> {
     let mut tx = super::as_session(pool, token).await?;
+    let target = viewer_on(&mut tx, kind, tmdb, four_k).await?;
+    tx.commit().await?;
+    Ok(target)
+}
+
+pub(super) async fn viewer_on(
+    conn: &mut PgConnection,
+    kind: &str,
+    tmdb: i64,
+    four_k: bool,
+) -> Result<ViewerTarget, sqlx::Error> {
     let mut target = ViewerTarget::default();
     target.options.selected = four_k;
     let options: Vec<(bool, i64, bool, bool)> = sqlx::query_as(
         "SELECT is_4k,revision,whole,episode FROM face_request_targets WHERE kind=$1",
     )
     .bind(kind)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut *conn)
     .await?;
     for (quality, revision, whole, episode) in options {
         if quality && (whole || episode) {
@@ -308,14 +319,14 @@ pub async fn viewer(
     if target.scoped {
         let parts:Vec<(Option<i32>,Option<i32>)>=sqlx::query_as(
             "SELECT season_number,episode_number FROM face_target_parts WHERE kind=$1 AND tmdb_id=$2 AND is_4k=$3")
-            .bind(kind).bind(tmdb).bind(four_k).fetch_all(&mut *tx).await?;
+            .bind(kind).bind(tmdb).bind(four_k).fetch_all(&mut *conn).await?;
         target.movie = kind == "movie" && !parts.is_empty();
         target.parts = parts.into_iter().filter_map(|(s, e)| s.zip(e)).collect();
         target.mine=sqlx::query_as(sqlx::AssertSqlSafe(super::FACE_MY_REQUESTS.select(
             "WHERE kind=$1 AND tmdb_id=$2 AND is_4k=$3 AND source='intent'
-             AND gate IS DISTINCT FROM 'decline' AND status<>'available' AND (status<>'failed' OR (native AND gate IS NOT NULL)) ORDER BY id DESC")))
-            .bind(kind).bind(tmdb).bind(four_k).fetch_all(&mut *tx).await?;
+             AND gate IS DISTINCT FROM 'decline' AND status NOT IN ('available','removed') AND (status<>'failed' OR (native AND gate IS NOT NULL)) ORDER BY id DESC")))
+            .bind(kind).bind(tmdb).bind(four_k).fetch_all(&mut *conn).await?;
     }
-    tx.commit().await?;
+
     Ok(target)
 }

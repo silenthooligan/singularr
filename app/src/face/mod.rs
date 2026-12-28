@@ -19,3 +19,4 @@ pub mod html;
 pub mod plex;
 pub mod routes;
 pub mod session;
+mod watchlist;

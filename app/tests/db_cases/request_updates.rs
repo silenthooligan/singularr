@@ -366,6 +366,69 @@ async fn request_updates_block_expired_reused_reassigned_and_revoked_mail() {
 }
 
 #[tokio::test]
+async fn request_updates_skip_stale_availability_when_mail_is_delayed() {
+    let Some(fx) = monitoring::setup("late_mail").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let portal = Portal::open(&fx.t).await;
+    let token = portal.viewer(pool, 5001, "First", false).await;
+    let (n, mails, invite) = mail(&fx).await;
+    assert!(
+        n.invite_request_recipient(ACTOR, 5001, &invite)
+            .await
+            .unwrap()
+    );
+    let recipient = updates::recipients(pool).await.unwrap()[0].id;
+    assert!(
+        updates::choose(
+            &portal.face,
+            &token,
+            recipient,
+            Some(&code(&mails)),
+            false,
+            true
+        )
+        .await
+        .unwrap()
+    );
+    let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let insert="INSERT INTO events(kind,subject_type,subject_id,actor,body) VALUES
+            ('request_status_changed','request_intent',$1,'fixture',jsonb_build_object('from',$2::text,'to',$3::text,'reason','secret debug evidence'))";
+    for (from, to) in [
+        ("importing", "available"),
+        ("available", "removed"),
+        ("removed", "available"),
+    ] {
+        sqlx::query(insert)
+            .bind(id.to_string())
+            .bind(from)
+            .bind(to)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO request_updates(event_id,intent_id,stage,happened_at)
+        VALUES (9999,$1,'issueOpened',now())",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(n.send_request_updates().await.unwrap(), 3);
+    let feed = updates::feed(pool, 0).await.unwrap();
+    assert_eq!(feed[1].mail_state, "cancelled");
+    assert_eq!(feed[2].mail_state, "cancelled");
+    assert_eq!(feed[3].mail_state, "sent");
+    assert_eq!(feed[4].mail_state, "off");
+    assert_eq!(mails.sent().len(), 2);
+    drop(conn);
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
 async fn request_updates_follow_the_commit_and_keep_failed_handoffs_quarantined() {
     let Some(fx) = monitoring::setup("private_commit").await else {
         return;

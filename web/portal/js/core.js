@@ -1216,7 +1216,7 @@
       { group: desktop ? 'Acquire' : 'Manage' },
       { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: desktop && MQ.live && MQ.caller?.kind === 'owner' ? [
         sub('Overview', { tab: 'overview' }), sub('Pending approval', { view: 'waiting' }), sub('All requests'),
-        sub('Needs attention', { view: 'attention' }), ...kinds, sub('People', { tab: 'members' }),
+        sub('Needs attention', { view: 'attention' }), sub('Issues', { tab: 'issues' }), ...kinds, sub('People', { tab: 'members' }),
         sub('Policies', { tab: 'policies' }), sub('Notifications', { tab: 'notices' }),
         sub('Portal settings', { tab: 'portal' }), sub('Migration', { tab: 'migration' }),
       ] : [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' })] },

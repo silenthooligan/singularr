@@ -1108,6 +1108,9 @@ fn next_step(r: &FaceMyRequest) -> &'static str {
         return "";
     }
     match r.status.as_str() {
+        "removed" => {
+            "Plex no longer lists the full selection. Open the title to request missing items. If another edition or library prevents a request, use Report a problem here."
+        }
         "requested" => "Waiting for a decision.",
         "approved" => "Waiting for a matching release.",
         "downloading" => "Delivery is in progress.",
@@ -1129,10 +1132,55 @@ pub(super) fn updates_page(
     updates: &[crate::requests::store::updates::Update],
     mail: Option<&crate::requests::store::updates::MailSettings>,
     saved: bool,
+    watchlist: Option<&crate::requests::store::watchlists::Preference>,
+    watch_saved: bool,
 ) -> String {
     let mut body = String::from(r#"<a href="/requests">My requests</a><h1>Updates</h1>"#);
     if saved {
         body.push_str(r#"<p class="rq-note" role="status">Email preferences saved.</p>"#)
+    }
+    if watchlist.is_none() {
+        body.push_str(r#"<p class="rq-facts">Plex Watchlist requests are off. The server owner can allow them under Requests, then People.</p>"#);
+    }
+    if let Some(w) = watchlist {
+        if watch_saved {
+            body.push_str(r#"<p class="rq-note" role="status">Watchlist preferences saved.</p>"#);
+        }
+        let status = match w.last_result.as_deref() {
+            Some("baseline") => "Starting list saved. Existing titles were skipped.",
+            Some("paused") => {
+                "Some additions are waiting. Check your requests and try signing in again."
+            }
+            Some("incomplete") => "Plex did not return a complete list. Nothing was requested.",
+            Some("checked") => "Checked for new titles. See My requests for decisions.",
+            _ if w.follow_movies || w.follow_shows => {
+                "Sign in with Plex again to save your starting list."
+            }
+            _ => "Automatic requests are off.",
+        };
+        let mut choices = String::new();
+        for (enabled, follow, key, label) in [
+            (w.movies, w.follow_movies, "movie", "Movies"),
+            (
+                w.shows,
+                w.follow_shows,
+                "show",
+                "Series · missing regular seasons",
+            ),
+        ] {
+            if enabled {
+                choices.push_str(&format!(r#"<label><input type="checkbox" name="follow" value="{key}"{}> {label}</label>"#,if follow{" checked"}else{""}));
+            }
+        }
+        let when = w
+            .checked_at
+            .map(|t| format!(" Last check {} UTC.", t.format("%b %-d, %H:%M")))
+            .unwrap_or_default();
+        body.push_str(&format!(r#"<form class="rq-mail" method="post" action="/requests/watchlist">
+          <input type="hidden" name="revision" value="{}"><fieldset><legend>Plex Watchlist</legend>
+          <p>{status}{when}</p>
+          <span class="rq-facts">After saving, the next Plex sign-in skips existing titles. Later sign-ins can request up to five new HD titles under your usual approval rules and limits. You can turn this off by clearing both choices.</span>
+          {choices}<button class="rq-button" type="submit">Save Watchlist choices</button></fieldset></form>"#,w.revision));
     }
     if let Some(m) = mail {
         let proof = if m.verified {
@@ -1187,7 +1235,7 @@ pub(super) fn history_page(
     number: u32,
     more: bool,
 ) -> String {
-    personal_history(shell, items, message, number, more, &[])
+    personal_history(shell, items, message, number, more, &[], &[])
 }
 
 fn decision_details(
@@ -1258,6 +1306,36 @@ fn decision_details(
     text
 }
 
+fn report_form(issue: &crate::requests::store::updates::PersonalIssue) -> String {
+    let current = match issue.category.as_deref() {
+        Some("audio") => "Audio",
+        Some("video") => "Video",
+        Some("subtitles") => "Subtitles",
+        Some("missing") => "Missing file",
+        Some("wrongTitle") => "Wrong title",
+        _ => "",
+    };
+    if !current.is_empty() && issue.resolved_at.is_none() {
+        return format!(r#"<span class="rq-facts">{current} · Reported to the owner</span>"#);
+    }
+    let resolved = if current.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<span class="rq-facts">{current} · Resolved by the owner</span>"#)
+    };
+    format!(
+        r#"{resolved}<details class="rq-edition"><summary>Report a problem</summary>
+      <form method="post" action="/requests/report"><input type="hidden" name="request" value="{}">
+        <label>What went wrong? <select required name="category"><option value="">Choose a problem</option>
+          <option value="video">Video</option><option value="audio">Audio</option>
+          <option value="subtitles">Subtitles</option><option value="wrongTitle">Wrong title</option>
+          <option value="missing">Missing file</option></select></label>
+        <button class="rq-button" type="submit">Report to owner</button>
+      </form></details>"#,
+        issue.intent_id
+    )
+}
+
 pub(super) fn personal_history(
     shell: &Shell<'_>,
     items: &[FaceMyRequest],
@@ -1265,6 +1343,7 @@ pub(super) fn personal_history(
     number: u32,
     more: bool,
     decisions: &[crate::requests::store::updates::ViewerDecision],
+    issues: &[crate::requests::store::updates::PersonalIssue],
 ) -> String {
     let note = message
         .map(|m| format!(r#"<p class="rq-note" role="status">{}</p>"#, esc(m)))
@@ -1348,7 +1427,12 @@ pub(super) fn personal_history(
                 .iter()
                 .find(|d| r.source == "intent" && d.intent_id == r.id);
             let withdrawn = info.is_some_and(|d| d.withdrawn);
-            let details = info.map(|d| decision_details(d, r)).unwrap_or_default();
+            let mut details = info.map(|d| decision_details(d, r)).unwrap_or_default();
+            if info.is_some()
+                && let Some(issue) = issues.iter().find(|i| i.intent_id == r.id)
+            {
+                details.push_str(&report_form(issue));
+            }
             let (episode_link, reason, step) = if withdrawn {
                 (String::new(), String::new(), String::new())
             } else {
@@ -1395,7 +1479,7 @@ pub(super) fn personal_history(
         shell,
         "My requests",
         &format!(
-            r#"<div class="rq-section-links"><h1>My requests</h1><a href="/requests/updates">Updates and email</a></div>{note}{list}{nav}"#
+            r#"<div class="rq-section-links"><h1>My requests</h1><a href="/requests/updates">Updates, Watchlist and email</a></div>{note}{list}{nav}"#
         ),
     )
 }

@@ -4,20 +4,23 @@ use super::{
     routes::{ApiJson, ApiPath, ApiQuery},
     state::AppState,
 };
+use crate::requests::store::watchlists::{self, WatchlistChange, WatchlistPermission};
 use crate::{
     core::{
         auth::Caller,
         error::{AppError, AppResult},
         schema::ProblemDoc,
     },
-    requests::store::updates::{self, Invite, RequestLetter, RequestRecipient, RequestUpdate},
+    requests::store::updates::{
+        self, Invite, RequestIssue, RequestLetter, RequestRecipient, RequestUpdate,
+    },
 };
 use axum::{
     Extension, Json, Router,
     extract::State,
     http::header,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, OpenApi, ToSchema};
@@ -153,8 +156,87 @@ async fn remove(
     ))
 }
 
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in=Query)]
+struct IssueQuery {
+    /// Last open issue ID returned by the previous page.
+    after: Option<i64>,
+}
+/// List up to 100 open reports. Viewer identities are visible to the owner only.
+#[utoipa::path(get,path="/api/v1/requests/issues",tag="requests",params(IssueQuery), responses(
+    (status=200,body=Vec<RequestIssue>),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn issues(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiQuery(q): ApiQuery<IssueQuery>,
+) -> AppResult<Response> {
+    caller.owner_only("Request issues")?;
+    Ok(reply(
+        updates::issues(&s.pool, q.after.unwrap_or_default()).await?,
+    ))
+}
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Resolution {
+    request_id: i64,
+    confirm: bool,
+}
+/// Close one viewer report without changing a request, a file or an engine.
+#[utoipa::path(post,path="/api/v1/requests/issues/{id}/resolve",tag="requests",params(("id"=i64,Path)),
+    request_body=Resolution,responses((status=200,body=bool),(status=400,body=ProblemDoc),
+    (status=401,body=ProblemDoc),(status=403,body=ProblemDoc),(status=409,body=ProblemDoc)))]
+async fn resolve(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(change): ApiJson<Resolution>,
+) -> AppResult<Response> {
+    caller.owner_only("Request issues")?;
+    if change.confirm
+        && updates::resolve(&s.pool, &s.journal, &caller.actor(), id, change.request_id).await?
+    {
+        return Ok(reply(true));
+    }
+    Ok(super::config::conflict_of(
+        "Report changed",
+        "Refresh Issues and select the open report to resolve.",
+    ))
+}
+/// List owner permissions and refresh health. The viewer's titles and token stay private.
+#[utoipa::path(get,path="/api/v1/requests/watchlists",tag="requests",responses(
+ (status=200,body=Vec<WatchlistPermission>),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn subscriptions(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> AppResult<Response> {
+    caller.owner_only("Watchlist access")?;
+    Ok(reply(watchlists::permissions(&s.pool).await?))
+}
+/// Allow a viewer to opt in. Changing a permission clears existing consent and past matches.
+#[utoipa::path(put,path="/api/v1/requests/watchlists/{account}",tag="requests",params(("account"=i64,Path)),
+    request_body=WatchlistChange,responses((status=200,body=bool),(status=400,body=ProblemDoc),
+    (status=401,body=ProblemDoc),(status=403,body=ProblemDoc),(status=409,body=ProblemDoc)))]
+async fn permission(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(account): ApiPath<i64>,
+    ApiJson(c): ApiJson<WatchlistChange>,
+) -> AppResult<Response> {
+    caller.owner_only("Watchlist access")?;
+    if watchlists::change(&s.pool, &s.journal, &caller.actor(), account, &c).await? {
+        return Ok(reply(true));
+    }
+    Ok(super::config::conflict_of(
+        "Permission unchanged",
+        "Refresh People and choose an admitted Singularr viewer.",
+    ))
+}
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/requests/watchlists", get(subscriptions))
+        .route("/requests/watchlists/{account}", put(permission))
+        .route("/requests/issues", get(issues))
+        .route("/requests/issues/{id}/resolve", post(resolve))
         .route("/requests/updates", get(feed))
         .route("/requests/updates/{id}/preview", get(preview))
         .route("/requests/updates/{id}/replay", post(replay))
@@ -164,8 +246,29 @@ pub fn router() -> Router<AppState> {
 }
 #[derive(OpenApi)]
 #[openapi(
-    paths(feed, preview, replay, recipients, invite, remove),
-    components(schemas(RequestUpdate, RequestLetter, RequestRecipient, Replay, Invite))
+    paths(
+        subscriptions,
+        permission,
+        issues,
+        resolve,
+        feed,
+        preview,
+        replay,
+        recipients,
+        invite,
+        remove
+    ),
+    components(schemas(
+        WatchlistChange,
+        WatchlistPermission,
+        RequestIssue,
+        Resolution,
+        RequestUpdate,
+        RequestLetter,
+        RequestRecipient,
+        Replay,
+        Invite
+    ))
 )]
 struct UpdatesApi;
 pub fn openapi() -> utoipa::openapi::OpenApi {

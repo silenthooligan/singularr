@@ -1445,13 +1445,30 @@ impl Allowlist {
     }
 
     /// The hosts Singularr Requests may reach, and nothing else: TMDB (search and title facts,
-    /// GET) and plex.tv (GET, the POST that makes a sign-in PIN and the DELETE that signs the
+    /// GET), two read-only Plex Watchlist endpoints and plex.tv (GET, the POST that makes a sign-in PIN and the DELETE that signs the
     /// sign-in's token out).
     pub fn for_requests_face() -> Self {
         let mut list = Allowlist::default();
         list.rules.insert(
             format!("https://{TMDB_HOST}:443"),
             HostRule::provider(&crate::metadata::TMDB),
+        );
+        list.rules.insert(
+            "https://discover.provider.plex.tv:443".to_owned(),
+            HostRule::new(
+                "plex.watchlist",
+                true,
+                Calls::default()
+                    .get_exact(
+                        "/library/sections/watchlist/all",
+                        &[
+                            ("X-Plex-Container-Start", "0"),
+                            ("X-Plex-Container-Size", "500"),
+                        ],
+                        &[],
+                    )
+                    .get_exact("/library/metadata/{any}", &[], &[]),
+            ),
         );
         list.rules.insert(
             format!("https://{PLEX_TV_HOST}:443"),

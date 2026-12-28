@@ -40,7 +40,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 pub const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self' https://image.tmdb.org; font-src 'self'; manifest-src 'self'; form-action 'self' https://app.plex.tv; base-uri 'none'; frame-ancestors 'none'";
 
 /// New requests one person may make in an hour (the database refuses more than 30).
-pub const REQUESTS_PER_HOUR: usize = 10;
+pub use requests_store::REQUESTS_PER_HOUR;
 
 /// Legacy aliases cannot stand in for the explicit revision on a 4K form.
 pub const FOUR_K_KEYS: &[&str] = &["4k", "is4k", "is_4k", "uhd", "quality", "tier"];
@@ -200,6 +200,8 @@ pub fn router(state: FaceState) -> Router {
         .route("/show/{tmdb}/request", post(show_request))
         .route("/requests", get(my_requests))
         .route("/requests/withdraw", post(withdraw))
+        .route("/requests/report", post(report_issue))
+        .route("/requests/watchlist", post(choose_watchlist))
         .route(
             "/requests/updates",
             get(request_updates).post(save_request_mail),
@@ -1302,6 +1304,51 @@ async fn request_form(
     request_title(state, headers, &who, query.as_deref(), &body, kind, tmdb_id).await
 }
 
+async fn choose_watchlist(
+    State(state): State<FaceState>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    if !is_same_origin(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (_, token) = signed_in!(state, headers);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 512).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let pairs = form_pairs(&String::from_utf8_lossy(&body));
+    let mut revisions = pairs.iter().filter(|(k, _)| k == "revision");
+    let Some(revision) = revisions
+        .next()
+        .and_then(|(_, v)| v.parse::<i64>().ok())
+        .filter(|v| *v > 0 && revisions.next().is_none())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let items: Vec<_> = pairs
+        .iter()
+        .filter(|(k, v)| k == "follow" && matches!(v.as_str(), "movie" | "show"))
+        .map(|(_, v)| v.clone())
+        .collect();
+    if items.len() + 1 != pairs.len() || items.len() > 2 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match requests_store::watchlists::submit(&state.pool, &token, revision, "choose", &items, None)
+        .await
+    {
+        Ok(requests_store::Submitted::Recorded) => see_other("/requests/updates?watchlist", &[]),
+        Ok(_) => html_response(
+            StatusCode::CONFLICT,
+            html::message(
+                None,
+                "Watchlist unchanged",
+                "Refresh Updates and check what you can follow.",
+            ),
+        ),
+        Err(e) => failed(e, "watchlist choices could not be saved"),
+    }
+}
+
 async fn request_updates(
     State(state): State<FaceState>,
     headers: HeaderMap,
@@ -1313,6 +1360,10 @@ async fn request_updates(
         rules(&state),
         requests_store::updates::inbox(&state.pool, &token, before)
     );
+    let prefs = match requests_store::watchlists::preference(&state.pool, &token).await {
+        Ok(p) => p,
+        Err(e) => return failed(e, "watchlist preferences could not be read"),
+    };
     let (updates, mail) = match items {
         Ok(items) => items,
         Err(e) => return failed(e, "request updates could not be read"),
@@ -1324,6 +1375,8 @@ async fn request_updates(
             &updates,
             mail.as_ref(),
             q.contains_key("saved"),
+            prefs.as_ref(),
+            q.contains_key("watchlist"),
         ),
     )
 }
@@ -1365,6 +1418,51 @@ async fn save_request_mail(
             ),
         ),
         Err(e) => failed(e, "email settings could not be saved"),
+    }
+}
+
+async fn report_issue(
+    State(state): State<FaceState>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    if !is_same_origin(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (_, token) = signed_in!(state, headers);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 512).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let pairs = form_pairs(&String::from_utf8_lossy(&body));
+    let id = pairs
+        .iter()
+        .find(|(k, _)| k == "request")
+        .and_then(|(_, v)| v.parse::<i64>().ok())
+        .filter(|v| *v > 0);
+    let category = pairs
+        .iter()
+        .find(|(k, _)| k == "category")
+        .map(|(_, v)| v.as_str())
+        .filter(|v| {
+            matches!(
+                *v,
+                "audio" | "video" | "subtitles" | "missing" | "wrongTitle"
+            )
+        });
+    let (Some(id), Some(category), 2) = (id, category, pairs.len()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match requests_store::updates::report(&state.pool, &token, id, category).await {
+        Ok(true) => see_other("/requests", &[]),
+        Ok(false) => html_response(
+            StatusCode::CONFLICT,
+            html::message(
+                None,
+                "Report unchanged",
+                "Refresh My requests. Check for an open report or try later.",
+            ),
+        ),
+        Err(e) => failed(e, "report could not be confirmed"),
     }
 }
 
@@ -1460,6 +1558,10 @@ async fn my_requests(
         Ok(list) => list,
         Err(e) => return failed(e, "request decisions could not be read"),
     };
+    let issues = match requests_store::updates::personal_issues(&state.pool, &token, &ids).await {
+        Ok(list) => list,
+        Err(e) => return failed(e, "viewer reports could not be read"),
+    };
     let message = asked.as_deref().or_else(|| q.contains_key("withdrawn").then_some("Check your request below. Withdrawing a request leaves other viewers' deliveries alone."));
     html_response(
         StatusCode::OK,
@@ -1470,6 +1572,7 @@ async fn my_requests(
             page,
             more,
             &decisions,
+            &issues,
         ),
     )
 }
@@ -1758,50 +1861,81 @@ async fn signin_back(
             html::signin(Some("Plex returned no account. Start again.")),
         )),
     };
+    // Bind the session before reading any optional watchlist. Always release
+    // the Plex token, including on rejected or replayed admissions.
+    let session = async {
+        let (account_id, shares) =
+            access.map_err(|r| with_cookies(r, std::slice::from_ref(&clear_pin)))?;
+        let token = session::new_token();
+        let lifetime = if shares.is_some() {
+            3600
+        } else {
+            SESSION_DAYS * 86_400
+        };
+        let expires = Utc::now() + chrono::Duration::seconds(lifetime);
+        let hash = token_sha256(&token);
+        let pin_hash = token_sha256(&pin.client_id);
+        let started = if let Some(proof) = shares {
+            requests_store::start_shared_session(
+                &state.pool,
+                &hash,
+                account_id,
+                expires,
+                &pin_hash,
+                &proof,
+            )
+            .await
+        } else {
+            requests_store::start_session(&state.pool, &hash, account_id, expires, &pin_hash).await
+        };
+        if let Err(e) = started {
+            match e.as_database_error().and_then(|db| db.code()).as_deref() {
+                // Admission can change between the lookup and the database's final check.
+                Some("28000") => {
+                    return Err(with_cookies(
+                        html_response(StatusCode::FORBIDDEN, html::admission_required(account_id)),
+                        std::slice::from_ref(&clear_pin),
+                    ));
+                }
+                // This sign-in started a session already (another portal process, or one before a
+                // restart).
+                Some("23505") => return Err(sign_in_expired()),
+                _ => return Err(failed(&e, "a session could not be started")),
+            }
+        }
+        Ok::<_, Response>((account_id, token, lifetime))
+    }
+    .await;
+    let mut watch = None;
+    if let Ok((_, ref session_token, _)) = session
+        && let Ok(Some(p)) =
+            requests_store::watchlists::preference(&state.pool, session_token).await
+        && (p.follow_movies || p.follow_shows)
+    {
+        let snapshot = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            super::watchlist::read(&state, &pin.client_id, &token, &p),
+        )
+        .await
+        .ok()
+        .flatten();
+        watch = Some((p.revision, snapshot));
+    }
     if let Err(e) = state.plex.sign_out(&pin.client_id, token).await {
         tracing::warn!(error = %e, "plex.tv did not sign out the token of a sign-in");
     }
     drop(turn);
-    let (account_id, shares) = match access {
-        Ok(a) => a,
-        Err(response) => return with_cookies(response, &[clear_pin]),
+    let (account_id, token, lifetime) = match session {
+        Ok(s) => s,
+        Err(r) => return r,
     };
-    let token = session::new_token();
-    let lifetime = if shares.is_some() {
-        3600
-    } else {
-        SESSION_DAYS * 86_400
-    };
-    let expires = Utc::now() + chrono::Duration::seconds(lifetime);
-    let hash = token_sha256(&token);
-    let pin_hash = token_sha256(&pin.client_id);
-    let started = if let Some(proof) = shares {
-        requests_store::start_shared_session(
-            &state.pool,
-            &hash,
-            account_id,
-            expires,
-            &pin_hash,
-            &proof,
-        )
-        .await
-    } else {
-        requests_store::start_session(&state.pool, &hash, account_id, expires, &pin_hash).await
-    };
-    if let Err(e) = started {
-        match e.as_database_error().and_then(|db| db.code()).as_deref() {
-            // Admission can change between the lookup and the database's final check.
-            Some("28000") => {
-                return with_cookies(
-                    html_response(StatusCode::FORBIDDEN, html::admission_required(account_id)),
-                    &[clear_pin],
-                );
-            }
-            // This sign-in started a session already (another portal process, or one before a
-            // restart).
-            Some("23505") => return sign_in_expired(),
-            _ => return failed(&e, "a session could not be started"),
-        }
+    if let Some((revision, snapshot)) = watch {
+        tokio::spawn(super::watchlist::apply(
+            state.clone(),
+            token.clone(),
+            revision,
+            snapshot,
+        ));
     }
     tracing::info!(plex_account = account_id, "signed in");
     see_other(

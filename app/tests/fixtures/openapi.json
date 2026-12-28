@@ -15303,6 +15303,138 @@
         }
       }
     },
+    "/api/v1/requests/issues": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "List up to 100 open reports. Viewer identities are visible to the owner only.",
+        "description": "**Grant:** the owner alone may review and resolve viewer reports.",
+        "operationId": "issues",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Last open issue ID returned by the previous page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RequestIssue"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/issues/{id}/resolve": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Close one viewer report without changing a request, a file or an engine.",
+        "description": "**Grant:** the owner alone may review and resolve viewer reports.",
+        "operationId": "resolve",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Resolution"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests/migrations/seerr/apply": {
       "post": {
         "tags": [
@@ -16818,6 +16950,126 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ViewerAccess"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/watchlists": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "List owner permissions and refresh health. The viewer's titles and token stay private.",
+        "description": "**Grant:** the owner alone may manage Watchlist permissions.",
+        "operationId": "subscriptions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/WatchlistPermission"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/watchlists/{account}": {
+      "put": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Allow a viewer to opt in. Changing a permission clears existing consent and past matches.",
+        "description": "**Grant:** the owner alone may manage Watchlist permissions.",
+        "operationId": "permission",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WatchlistChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "boolean"
                 }
               }
             }
@@ -40229,7 +40481,7 @@
                     "string",
                     "null"
                   ],
-                  "description": "A Native request's state (`requested`, `approved`, `downloading`, `importing`,\n`available`, `declined`, `failed`), as the viewer's My requests reads it; absent for a\nrequest fulfilled another way (Seerr, an episode imported through a manager)."
+                  "description": "A Native request's state (`requested`, `approved`, `downloading`, `importing`,\n`available`, `removed`, `declined`, `failed`), as the viewer's My requests reads it; absent for a\nrequest fulfilled another way (Seerr, an episode imported through a manager)."
                 },
                 "outcome": {
                   "type": [
@@ -46070,7 +46322,7 @@
               "string",
               "null"
             ],
-            "description": "A Native request's state (`requested`, `approved`, `downloading`, `importing`,\n`available`, `declined`, `failed`), as the viewer's My requests reads it; absent for a\nrequest fulfilled another way (Seerr, an episode imported through a manager)."
+            "description": "A Native request's state (`requested`, `approved`, `downloading`, `importing`,\n`available`, `removed`, `declined`, `failed`), as the viewer's My requests reads it; absent for a\nrequest fulfilled another way (Seerr, an episode imported through a manager)."
           },
           "outcome": {
             "type": [
@@ -46141,6 +46393,72 @@
               "null"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "RequestIssue": {
+        "type": "object",
+        "required": [
+          "id",
+          "requestId",
+          "category",
+          "kind",
+          "is4k",
+          "seasons",
+          "viewer",
+          "reportedAt"
+        ],
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "episode": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "is4k": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "reportedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "requestId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "resolvedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "viewer": {
+            "type": "string"
           }
         }
       },
@@ -46856,6 +47174,23 @@
             "type": "string"
           }
         }
+      },
+      "Resolution": {
+        "type": "object",
+        "required": [
+          "requestId",
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean"
+          },
+          "requestId": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
       },
       "Resolutions": {
         "type": "object",
@@ -55157,6 +55492,72 @@
             "items": {
               "$ref": "#/components/schemas/WatchOffer"
             }
+          }
+        }
+      },
+      "WatchlistChange": {
+        "type": "object",
+        "required": [
+          "revision",
+          "movies",
+          "shows",
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean"
+          },
+          "movies": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "shows": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "WatchlistPermission": {
+        "type": "object",
+        "required": [
+          "account",
+          "revision",
+          "movies",
+          "shows",
+          "current"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "checkedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "current": {
+            "type": "boolean"
+          },
+          "lastResult": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "movies": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "shows": {
+            "type": "boolean"
           }
         }
       },

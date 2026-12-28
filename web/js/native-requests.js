@@ -8,7 +8,7 @@
   const path = '/requests/intents';
   const states = {
     requested: 'Requested', approved: 'Approved', downloading: 'Downloading', importing: 'Importing',
-    available: 'Available', declined: 'Declined', failed: 'Failed',
+    available: 'Available', removed: 'No longer available', missing: 'No longer available', declined: 'Declined', failed: 'Failed',
   };
   const enabled = () => MQ.live && MQ.caller?.kind === 'owner';
   const positive = n => Number.isSafeInteger(n) && n > 0;
@@ -34,7 +34,7 @@
       managerChoice: i.managerChoice === true, tmdbId: i.tmdb_id, season: seasons[0], episode,
       intakeFailed: i.nativeState === 'failed' && i.state === 'failed' && !Array.isArray(i.nativeSeasons),
       title: { id: i.kind + '-' + i.tmdb_id, kind: i.kind, title: i.title || (i.kind === 'show' ? 'Show ' : 'Movie ') + i.tmdb_id, year: i.year },
-      by: { name: i.requested_by }, at: i.asked_at, withdrawn: i.withdrawn === true, status: i.withdrawn ? 'declined' : i.nativeState, reason: i.withdrawn ? 'Withdrawn by the requester.' : typeof i.nativeReason === 'string' ? i.nativeReason : '', trimmed,
+      by: { name: i.requested_by }, at: i.asked_at, withdrawn: i.withdrawn === true, status: i.withdrawn ? 'declined' : i.nativeState === 'removed' ? 'missing' : i.nativeState, reason: i.withdrawn ? 'Withdrawn by the requester.' : typeof i.nativeReason === 'string' ? i.nativeReason : '', trimmed,
       preference: i.kind === 'movie' && typeof i.preferredEdition === 'string' ? i.preferredEdition : '',
       edition: i.kind === 'movie' && typeof i.nativeEdition === 'string' ? i.nativeEdition : '',
       code: episode ? code(seasons[0], episode) : '',

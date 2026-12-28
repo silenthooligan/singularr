@@ -178,6 +178,21 @@ impl PlexSignIn {
             .collect())
     }
 
+    pub(super) async fn watchlist_read(
+        &self,
+        client: &str,
+        token: &str,
+        path: &str,
+    ) -> Result<serde_json::Value, PlexError> {
+        let url = format!("https://discover.provider.plex.tv{path}");
+        let res = self
+            .out
+            .send(Self::headers(client, OutRequest::get(&url)).header("X-Plex-Token", token))
+            .await?;
+        expect_ok(&url, &res)?;
+        Self::decode(&res.body)
+    }
+
     /// Sign the token out at plex.tv: it is good for nothing after this. The token is dropped
     /// here.
     pub async fn sign_out(&self, client: &str, token: String) -> Result<(), PlexError> {

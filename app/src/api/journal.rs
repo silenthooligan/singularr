@@ -374,6 +374,11 @@ pub const KINDS: &[(&str, &str)] = &[
     ("seerr_reservation_released", "request.reservation_released"),
     ("request_recipient_invited", "request.recipient_invited"),
     ("request_recipient_removed", "request.recipient_removed"),
+    ("request_issue_changed", "request.issue_changed"),
+    (
+        "request_watchlist_permission",
+        "request.watchlist_permission",
+    ),
     ("request_mail_retried", "request.mail_retried"),
     ("request_account_removed", "account.removed"),
     ("album_added", "album.added"),
@@ -1394,6 +1399,11 @@ pub fn summary(e: &Event, names: &Names) -> String {
         }
         "request_recipient_invited" => "Sent a viewer an email verification code".into(),
         "request_recipient_removed" => "Removed a request email recipient".into(),
+        "request_issue_changed" => match text(b, "stage") {
+            Some("issueResolved") => "Resolved a request problem".into(),
+            _ => "A viewer reported a request problem".into(),
+        },
+        "request_watchlist_permission" => "Changed a viewer's Plex Watchlist permission".into(),
         "request_mail_retried" => "Queued a refused request email for another attempt".into(),
         "seerr_transfer_applied" => "Imported request settings and history".into(),
         "seerr_transfer_retired" => {

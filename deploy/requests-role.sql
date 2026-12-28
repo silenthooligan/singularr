@@ -50,7 +50,11 @@ END $$;
 GRANT USAGE ON SCHEMA public TO singularr_requests;
 
 GRANT SELECT ON face_session, face_account, face_availability, face_seasons, face_episodes, face_discover, face_rating_sources,
-    face_rules, face_my_requests, face_request_targets, face_target_parts, face_plex_enrollment, face_request_mail, face_request_updates, face_request_decisions TO singularr_requests;
+    face_rules, face_my_requests, face_request_targets, face_target_parts, face_plex_enrollment, face_request_mail, face_request_updates, face_request_decisions, face_request_issues, face_watchlist TO singularr_requests;
+GRANT INSERT (revision, command, items) ON request_watchlist_choices TO singularr_requests;
+GRANT USAGE ON SEQUENCE request_watchlist_choices_id_seq TO singularr_requests;
+GRANT INSERT (intent_id, category) ON request_issues TO singularr_requests;
+GRANT USAGE ON SEQUENCE request_issues_id_seq TO singularr_requests;
 GRANT INSERT (intent_id) ON request_withdrawals TO singularr_requests;
 GRANT USAGE ON SEQUENCE request_withdrawals_id_seq TO singularr_requests;
 

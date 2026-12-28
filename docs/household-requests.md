@@ -189,9 +189,10 @@ Each version 1 entry identifies the media kind, TMDB number, quality, selection,
 | `request.reopened` | An approved request can be searched again. This does not send a second approval. |
 | `request.downloading`, `request.importing` | The approved selection is on its way. |
 | `request.available`, `request.unavailable` | The server lists the selection or no longer lists it in full. |
+| `request.issueOpened`, `request.issueResolved` | A viewer reported a problem or the owner closed it. These updates appear in the inbox and the signed feed. |
 | `request.failed` | The owner needs to check fulfillment. This is separate from an email failure. |
 
-A local episode fulfilled through Sonarr also records approval, import and Plex verification. Withdrawal is reserved for the viewer cancellation workflow. A failed recheck of a previously confirmed episode can report unavailable. Automatic removal checks for an entire Singularr library are still pending.
+A local episode fulfilled through Sonarr also records approval, import and Plex verification. Withdrawal is reserved for the viewer cancellation workflow. A failed recheck of a previously confirmed episode can report unavailable. For Singularr libraries, see **Check for missing files** below.
 
 For optional push delivery, subscribe a signed webhook to **Singularr request updates** (`request.updates`). Its version 1 envelope carries the same entries in `journal.updates`. A single decision can create two entries, such as received and declined. A channel subscribed to both the timeline and an overlapping request notification receives one timeline delivery for that journal event. The saved webhook can be replayed independently. Neither notification route starts fulfillment.
 
@@ -327,7 +328,8 @@ Expand **Requests** in the sidebar. Sign in as the owner to see all controls.
 | Overview | Check who handles requests and which HD and 4K libraries will receive movies and shows. Review library problems before binding a destination. |
 | Pending approval | Review a requested title, scope and viewer before deciding. |
 | All requests | Follow delivery, filter by title or requester and open receipts. Use **Needs attention** for stalled work. |
-| People | Allow or block a Plex account and keep a synced viewer's access before removing Seerr. **Request history** opens the activity directory. |
+| Issues | Check an open viewer report, verify the fix and mark the report resolved. |
+| People | Manage Watchlist permission. Allow or block a Plex account and keep a synced viewer's access before removing Seerr. **Request history** opens the activity directory. |
 | Policies | Edit household defaults, create groups and assign personal exceptions. Test the draft and review changes before saving. |
 | Notifications | Send a verification code, review consent, preview a message or retry a confirmed refusal. |
 | Portal settings | Choose linked accounts, invitations or automatic Plex enrollment and check the viewer URL. |
@@ -375,3 +377,29 @@ To stop a request still waiting for Singularr approval, expand **Withdraw reques
 The same-origin viewer form posts to `/requests/withdraw` with a current session, receipt number and confirmation. A receipt from another viewer or a stale decision returns a conflict. The owner's `GET /api/v1/requests?view=window&native=true&status=withdrawn` lists withdrawn receipts. `withdrawn` takes priority over the internal delivery state, which settles to declined. The decision at `GET /api/v1/requests/policies/decisions/{id}` preserves the rule outcome and reports withdrawal separately. Movie receipts distinguish `preferredEdition` from `nativeEdition`. No additional automation access is required.
 
 Before upgrading, back up the database. For a downgrade, stop both services after the intake worker has settled all withdrawals. Once a viewer has used an edition preference, recover from the backup taken before the upgrade. Older workers cannot preserve the review requirement or interpret its saved reason. The rollback script refuses to discard this information.
+
+## Check for missing files
+
+A delivered request can return to **Needs attention**. Singularr records the files Plex could read for the requested quality and edition, including the episode numbers for each granted season. After this first observation, two fresh complete passes that no longer show the full selection trigger one `request.unavailable` update. A repeated pass, another server or section, an incomplete inventory or an unknown resolution cannot prove removal. An empty library needs manual verification. The owner API reports `nativeState` as `removed` and the viewer can request missing items. If another edition or library prevents a new request, choose **Report a problem** on the original receipt.
+
+A missing season releases its reservation. The rolling charge still expires on its original schedule. Reappearance sends one availability update without charging again, reopening a job or reinstating the old reservation. A different resolution or movie cut cannot satisfy a specific target. Monitoring and the library quality profile still govern upgrades. Losing a file alone never authorizes a replacement.
+
+## Report a playback problem
+
+In **My requests**, expand **Report a problem** on a delivered or failed Singularr request. Choose video, audio, subtitles, the wrong title or a missing file. One report may be open per request. You can submit up to ten per hour. Check **Updates** for a reply. After the owner closes the report, try the title again. You can report it again if necessary.
+
+Owners use **Requests > Issues**. Confirm the file and playback before marking a problem resolved. This records the decision without modifying a file or starting a download. The viewer form posts to `/requests/report` and accepts only that viewer's receipt. There is no public discussion or delegated moderator role.
+
+- List open reports with the owner session at `GET /api/v1/requests/issues?after=0`. Continue with the last report ID when the page contains 100 items.
+- Send `{"requestId":42,"confirm":true}` to `POST /api/v1/requests/issues/{id}/resolve` using the report ID in the URL and its request number in the body. On 409, refresh the list. Each report has one opening and one resolution in the request timeline. Issue updates do not change email preferences or send email.
+
+## Follow a Plex Watchlist
+
+1. The owner enables household rules in **Requests > Policies** and selects an explicit HD destination in **Overview**. In **People**, choose a Singularr viewer under **Plex Watchlist**. Allow movies or series and save the permission.
+2. The viewer opens **My requests > Updates, Watchlist and email**, checks the desired types and saves. Sign in with Plex again to establish the starting list. Existing titles are skipped.
+3. Add a movie or series to the Plex Watchlist. At the next Plex sign-in Singularr checks up to five additions. It requests a missing HD movie or missing regular seasons using the same approvals, limits and receipts as an interactive request. Clear both choices to stop. Removing a title from Plex does not withdraw a request.
+4. Check the last result in **People** or **Updates**. A paused or incomplete check calls for reviewing access, Plex availability, title identity and the selected HD library. Wait for a complete, nonempty Plex scan of the selected library within the last two hours and try another sign-in. A failed scan pauses automatic requests. No Watchlist access token is retained. Unlike [Seerr's periodic check](https://docs.seerr.dev/using-seerr/plex/watchlist-auto-request/), this checks only at sign-in. There is no background polling, 4K choice or episode subscription. Lists over 500 entries need manual requests. After 2,000 distinct followed items, save choices again to reset the starting list.
+
+The owner's `GET /api/v1/requests/watchlists` returns permissions and last check results. Use `PUT /api/v1/requests/watchlists/{account}` with a Plex account number and `{"revision":0,"movies":true,"shows":false,"confirm":true}` for a first permission. For updates, use the current revision. Both flags false revoke permission. On conflict, refresh People. The viewer chooses independently through the signed-in form at `/requests/watchlist`. Changing permissions or admission requires fresh consent. Historical Seerr preferences cannot grant access.
+
+Back up before upgrade. Reapply the supplied portal role script after migration or recovery. A database restore clears Watchlist permissions. The owner and viewer must opt in again. For a downgrade after a report or a released reservation, restore the verified pre-upgrade backup. Stop both services before attempting recovery.

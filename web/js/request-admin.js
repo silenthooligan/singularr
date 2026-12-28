@@ -3,10 +3,10 @@
   'use strict';
   const { html, $, $$, raw, icon } = MQ;
   const sections = [
-    ['overview', 'Overview'], ['members', 'People'], ['policies', 'Policies'],
+    ['overview', 'Overview'], ['issues', 'Issues'], ['members', 'People'], ['policies', 'Policies'],
     ['portal', 'Portal settings'], ['notices', 'Notifications'], ['migration', 'Migration'],
   ].map(([id, label]) => ({ id, label }));
-  const checks = { overview, members, notices, portal: root => MQ.portalViewers(root, false, true) };
+  const checks = { overview, issues: (root, status) => issues(root, status), members, notices, portal: root => MQ.portalViewers(root, false, true) };
   const link = (href, text, primary = false) => html`<a class="mq-btn${primary ? ' mq-btn--primary' : ''}" href="${href}">${text}</a>`;
   const get = path => MQ.fetchJson('/requests/' + path, { tries: 1, cache: 'no-store' });
   const put = (node, body) => { node.innerHTML = String(body); };
@@ -65,8 +65,63 @@
       if (root.isConnected) report(status, 'Could not load these settings. Check owner access and refresh to try again.', true);
     });
   }
-  function members(root) {
-    MQ.portalViewers(root, true);
+  async function members(root, status) {
+    put(root, html`<div data-people></div><section class="ra-section" data-follow></section>`);
+    const host = $('[data-follow]', root);
+    let people = [], generation = 0;
+    const paint = async () => {
+      const version = ++generation;
+      const grants = await get('watchlists');
+      if (!host.isConnected || version !== generation) return;
+      const eligible = people.filter(v => v.allowed && !v.seerrLinked && v.source !== 'seerr');
+      const byId = new Map(grants.map(g => [g.account, g]));
+      const names = new Map(eligible.map(v => [v.plexAccountId, v.displayName]));
+      for (const grant of grants) if (!names.has(grant.account) && (grant.movies || grant.shows)) names.set(grant.account, 'Inactive Plex account');
+      put(host, html`<h2>Plex Watchlist</h2>
+        <p>Let viewers opt in to HD requests at Plex sign-in. A viewer chooses what to follow under My requests → Updates. Their first sync skips existing titles. Set an HD destination on Overview for each allowed type.</p>
+        ${names.size ? html`<form class="ra-actions" data-watchlist>
+          <label>Viewer<select class="mq-input" name="account" required>${option('', 'Select a viewer', true)}
+          ${[...names].map(([id, name]) => option(id, name + ' · ' + id, false))}</select></label>
+          <label><input type="checkbox" name="movies"> Movies</label><label><input type="checkbox" name="shows"> Series</label>
+          <button type="submit" class="mq-btn">Save permission</button>
+        </form><p data-health></p>` : 'Admit a viewer to Singularr first.'}`);
+      const form = $('form', host);
+      if (!form) return;
+      const {account, movies, shows} = form.elements;
+      const save = $('button', form);
+      const render = () => {
+        const grant = byId.get(account.value);
+        const active = eligible.some(v => v.plexAccountId === account.value);
+        movies.checked = !!(active && grant?.current && grant.movies);
+        shows.checked = !!(active && grant?.current && grant.shows);
+        movies.disabled = shows.disabled = !active;
+        save.disabled = !account.value;
+        $('[data-health]', host).textContent = !account.value ? '' : !active ? 'This permission can only be removed.' :
+          !grant?.current || !(grant.movies || grant.shows) ? 'Off. Your permission alone does not start requests.' :
+          grant.lastResult === 'checked' ? 'Last sign-in checked new items.' : grant.lastResult === 'baseline' ?
+          'Initial list saved. Existing titles skipped.' : grant.lastResult ? 'Check the HD destination and Plex access. Some items could not be checked.' :
+          'Waiting for viewer opt-in and Plex sign-in.';
+      };
+      account.onchange = render;
+      render();
+      form.onsubmit = e => {
+        e.preventDefault();
+        task(host, save, status, async () => {
+          const id = account.value, old = byId.get(id), change = {revision: old?.revision || 0, movies: movies.checked, shows: shows.checked, confirm: true};
+          if (!id || !await MQ.ask('Change Watchlist permission?', names.get(id) + ' · ' + id +
+            '. This clears the previous choice and starting list. The viewer must opt in again. Existing requests stay in place.', 'Save permission') || !form.isConnected || version !== generation) return;
+          await send('PUT', 'watchlists/' + id, change);
+          await paint();
+          report(status, 'Watchlist permission saved. Existing requests are unchanged.');
+        });
+      };
+    };
+    host.textContent = 'Loading Watchlist permissions…';
+    MQ.portalViewers($('[data-people]', root), true, false, rows => {
+      people = rows;
+      host.replaceChildren();
+      paint().catch(() => { host.textContent = 'Watchlist permissions unavailable. Refresh viewers to retry.'; });
+    });
   }
   async function overview(root, status, counts) {
     const [portal, rules, viewers, targets, routes] = await Promise.all([
@@ -89,7 +144,8 @@
     <section class="ra-section"><h2>Delivery destinations</h2>
       <p>${rules.enabled ? 'These destinations apply to new Singularr requests.' : 'Destinations are inactive until household policies are enabled.'} 4K needs an explicit choice. HD can use a single compatible library.</p>
       <div data-destinations></div></section>
-    <div class="ra-grid2">${step('notices', 'Notifications', 'Check requester updates', 'Verify email and inspect delivery')}
+    <div class="ra-grid3">${step('issues', 'Issues', 'Viewer reports', 'Check playback, files and subtitles')}
+      ${step('notices', 'Notifications', 'Check requester updates', 'Verify email and inspect delivery')}
       ${step('migration', 'Migration', 'Compare with Seerr', 'Preview settings and outstanding work')}</div>`);
     destinations($('[data-destinations]', root), status, targets, routes);
   }
@@ -133,6 +189,33 @@
         $(`[data-route="${index}"]`, root).focus();
       });
     }
+  }
+
+  async function issues(root, status, after = 0) {
+    const rows = await get('issues?after=' + after);
+    if (!root.isConnected) return;
+    const labels = { audio: 'Audio', video: 'Video', subtitles: 'Subtitles', missing: 'Missing file', wrongTitle: 'Wrong title' };
+    const scope = item => [item.kind === 'show' ? 'Series' : 'Movie', item.is4k ? '4K' : 'HD',
+      item.seasons?.length ? 'Season ' + item.seasons.join(', ') : '', item.episode ? 'Episode ' + item.episode : ''].filter(Boolean).join(' · ');
+    put(root, html`<section class="ra-section"><h2>Open viewer reports</h2>
+      <p>Check the file or playback before resolving. The viewer sees your decision in My requests.</p>
+      ${rows.length ? rows.map(item => html`<article class="ra-issue">
+        <div><strong>${labels[item.category]}</strong><small>${new Date(item.reportedAt).toLocaleDateString()}</small></div>
+        <div><a class="mq-link" href="#id=native-${item.requestId}">${item.title || 'Request ' + item.requestId}</a><small>${scope(item)}</small></div>
+        <div>${item.viewer}<small>Reported by</small></div>
+        <button type="button" class="mq-btn" data-resolve="${item.id}">Resolve</button></article>`) :
+        html`<p>${after ? 'No further reports.' : 'No open reports. Viewers can report a problem from My requests.'}</p>`}
+        <div class="ra-actions">${after ? button('first', 'First page') : ''}${rows.length === 100 ? button('next', 'More reports') : ''}</div></section>`);
+    for (const control of $$('[data-resolve]', root)) control.onclick = () => task(root, control, status, async () => {
+      const item = rows.find(r => r.id === Number(control.dataset.resolve));
+      if (!item || !await MQ.ask('Resolve ' + labels[item.category].toLowerCase() + ' report?', 'Mark the report from ' + item.viewer +
+          ' as resolved in their inbox. Delivery and files stay unchanged.', 'Mark resolved') || !root.isConnected) return;
+      await send('POST', 'issues/' + item.id + '/resolve', { requestId: item.requestId, confirm: true });
+      report(status, 'Report resolved. The viewer can check the title again.');
+      await issues(root, status, after);
+    });
+    for (const control of $$('[data-action]', root)) control.onclick = () => task(root, control, status, () =>
+      issues(root, status, control.dataset.action === 'next' ? rows.at(-1).id : 0));
   }
 
   async function notices(root, status) {

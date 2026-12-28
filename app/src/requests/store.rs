@@ -19,6 +19,9 @@ mod portal;
 pub mod targets;
 pub mod transfer;
 pub mod updates;
+pub mod watchlists;
+
+pub const REQUESTS_PER_HOUR: usize = 10;
 
 pub use portal::*;
 
@@ -984,6 +987,8 @@ pub(super) async fn held_policy_seasons(
            AND e.outcome->'gate'->>'result' IN ('approve','trim','exempt','not_gated')
            AND (e.outcome->'gate'->'approved') @> to_jsonb(ARRAY[h.season])
            AND n.state IS DISTINCT FROM 'declined'
+           AND NOT EXISTS (SELECT FROM request_availability ra WHERE ra.intent_id=e.id
+              AND ra.season=h.season AND ra.retired)
          UNION
          SELECT unnest(h.seasons) AS season FROM request_intents i
          JOIN seerr_transfer_reservations h USING(plex_account_id,tmdb_id,kind,is_4k)
@@ -1013,6 +1018,8 @@ pub(super) async fn held_portal_seasons(
            AND earlier.state = 'shadow'
            AND earlier.outcome -> 'gate' ->> 'result' IN ('approve', 'trim', 'exempt', 'not_gated')
            AND (earlier.outcome -> 'gate' -> 'approved') @> to_jsonb(ARRAY[h.season])
+           AND NOT EXISTS (SELECT FROM request_availability ra WHERE ra.intent_id=earlier.id
+              AND ra.season=h.season AND ra.retired)
            AND NOT EXISTS (SELECT FROM native_requests n
                            WHERE n.intent_id = earlier.id AND n.state = 'declined')
          ORDER BY h.season",
@@ -1156,7 +1163,15 @@ pub const REQUEST_SESSIONS: FaceGrant = FaceGrant {
 /// Every view the portal reads: the one list its statements below, its readiness
 /// ([`face_ready`]), the role script's grants and the doctor's reading of the role
 /// ([`role_state`]) are made from or checked against.
-pub const FACE_READS: [FaceGrant; 15] = [
+pub const FACE_READS: [FaceGrant; 17] = [
+    FaceGrant {
+        relation: "face_watchlist",
+        columns: "revision, movies, shows, follow_movies, follow_shows, baseline, seen, scan_offset, checked_at, last_result",
+    },
+    FaceGrant {
+        relation: "face_request_issues",
+        columns: "intent_id, category, resolved_at",
+    },
     FaceGrant {
         relation: "face_request_decisions",
         columns: "intent_id, withdrawn, can_withdraw, verdict, charged, remaining, days, season_cap, preferred_edition, approved_edition, asked, kept",
@@ -1193,7 +1208,15 @@ pub const FACE_READS: [FaceGrant; 15] = [
 ];
 
 /// Every table the portal inserts into, each from a sequence `<table>_id_seq`.
-pub const FACE_INSERTS: [FaceGrant; 4] = [
+pub const FACE_INSERTS: [FaceGrant; 6] = [
+    FaceGrant {
+        relation: "request_watchlist_choices",
+        columns: "revision, command, items",
+    },
+    FaceGrant {
+        relation: "request_issues",
+        columns: "intent_id, category",
+    },
     FaceGrant {
         relation: "request_withdrawals",
         columns: "intent_id",

@@ -57,6 +57,9 @@ def exercise(browser, base, width, scheme):
       "requests/migrations/seerr/apply":{"id":4},
       "requests/migrations/seerr/4":{"appliedRevision":2,"lastRevision":2,"revertedRevision":None},
       "requests/migrations/seerr/4/history":[],
+      "requests/watchlists":[],
+      "requests/issues":[dict(id=19,requestId=61,viewer="Riley",title="A long title <fixture>",kind="show",
+                              seasons=[1],episode=3,category="subtitles",is4k=True,reportedAt=sample["at"])],
     }
     if width == 1440:
         replies["requests/updates"].extend(dict(delivered,cursor=i,requestId=i+50) for i in range(4,101))
@@ -71,6 +74,12 @@ def exercise(browser, base, width, scheme):
         if route.request.method != "GET":
             body = route.request.post_data_json
             writes.append((key,body))
+            if key == "requests/watchlists/"+account:
+                replies["requests/watchlists"]=[dict(body,account=account,current=True,revision=1)]
+                return route.fulfill(json=True)
+            if key == "requests/issues/19/resolve":
+                replies["requests/issues"]=[]
+                return route.fulfill(json=True)
             if key.endswith("/invite"):
                 replies["requests/recipients"].append({"id":7,"account":account,"channelId":2,"current":True})
                 return route.fulfill(json=True)
@@ -111,7 +120,22 @@ def exercise(browser, base, width, scheme):
     assert writes[-1][1]["selection"]["profileHash"] == "snapshot"
     go("People")
     expect(page.get_by_text("Blocked viewer", exact=True)).to_be_visible()
+    watch=page.locator("form[data-watchlist]")
+    expect(watch).to_be_visible()
+    expect(watch.locator("option")).to_have_count(2)
+    replies["requests/viewers"].append(dict(example,plexAccountId="71",displayName="New viewer"))
+    page.get_by_role("button",name="Refresh viewers",exact=True).click()
+    expect(watch.locator("option")).to_have_count(3)
+    replies["requests/viewers"].pop()
+    page.get_by_role("button",name="Refresh viewers",exact=True).click()
+    expect(watch.locator("option")).to_have_count(2)
+    watch.get_by_label("Viewer").select_option(account)
+    watch.get_by_label("Movies").check()
     ensure_fit("members")
+    watch.get_by_role("button", name="Save permission").click()
+    page.get_by_role("dialog").get_by_role("button",name="Save permission").click()
+    expect(page.get_by_text("Watchlist permission saved.",exact=False)).to_be_visible()
+    assert writes[-1] == ("requests/watchlists/"+account,{"revision":0,"movies":True,"shows":False,"confirm":True})
     assert page.locator("[data-change]").evaluate_all("els => els.length && els.every(x => x.getBoundingClientRect().right <= innerWidth)")
     go("Policies")
     expect(page.get_by_text("Test a request",exact=True)).to_be_visible()
@@ -137,6 +161,8 @@ def exercise(browser, base, width, scheme):
     expect(page.get_by_text("Decline seasons 3",exact=True)).to_be_visible()
     assert writes[-1][1]["scenario"]["admission"] == "seerr"
     go("Overview")
+    # Keyboard activation can return before hash navigation commits to history.
+    expect(page.get_by_text("How requests work here",exact=True)).to_be_visible()
     page.go_back()
     expect(page.get_by_text("Unsaved policy draft restored.",exact=True)).to_be_visible()
     expect(page.locator("select[name=assignment]")).to_have_value(group)
@@ -168,6 +194,14 @@ def exercise(browser, base, width, scheme):
     dialog.get_by_role("button",name="Send code").click()
     expect(page.get_by_text("Awaiting verification",exact=True)).to_be_visible()
     expect(page.get_by_role("button",name="Send verification code")).to_be_disabled()
+    go("Issues")
+    expect(page.get_by_text("Series · 4K · Season 1 · Episode 3",exact=True)).to_be_visible()
+    expect(page.get_by_text("A long title <fixture>",exact=True)).to_be_visible()
+    ensure_fit("issues")
+    page.get_by_role("button",name="Resolve",exact=True).click()
+    page.get_by_role("dialog").get_by_role("button",name="Mark resolved").click()
+    expect(page.get_by_text("No open reports.",exact=False)).to_be_visible()
+    assert writes[-1] == ("requests/issues/19/resolve",{"confirm":True,"requestId":61})
     go("Migration")
     picker = page.locator("input[type=file]")
 

@@ -298,7 +298,7 @@ pub struct RequestIntent {
     #[cfg_attr(feature = "ssr", schema(value_type = Option<Object>))]
     pub outcome: Option<serde_json::Value>,
     /// A Native request's state (`requested`, `approved`, `downloading`, `importing`,
-    /// `available`, `declined`, `failed`), as the viewer's My requests reads it; absent for a
+    /// `available`, `removed`, `declined`, `failed`), as the viewer's My requests reads it; absent for a
     /// request fulfilled another way (Seerr, an episode imported through a manager).
     #[serde(
         default,

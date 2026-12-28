@@ -74,7 +74,7 @@
     </section>`;
   }
 
-  MQ.portalViewers = function (view, peopleOnly = false, settingsOnly = false) {
+  MQ.portalViewers = function (view, peopleOnly = false, settingsOnly = false, onPeople = null) {
     const desktop = matchMedia('(min-width: 901px)').matches;
     const url = portalAddress();
     const panel = MQ.el(html`<section class="rq-access" aria-labelledby="rq-access-heading">
@@ -168,6 +168,7 @@
 
     function updateTable() {
       const rows = [...viewers.values()];
+      onPeople?.(rows);
       if (table) { table.update(rows); return; }
       table = MQ.table(directory, {
         id: 'viewers', rows, rowId: v => v.plexAccountId, noun: 'viewer', pageSize: 25,

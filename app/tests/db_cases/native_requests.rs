@@ -26,6 +26,8 @@ mod backlog;
 
 #[path = "policy_intake.rs"]
 mod policy_intake;
+#[path = "request_availability.rs"]
+mod request_availability;
 #[path = "request_updates.rs"]
 mod request_updates;
 #[path = "seerr_migration.rs"]

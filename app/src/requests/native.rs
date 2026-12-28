@@ -36,12 +36,13 @@ pub const CHANNEL: &str = "native_requests";
 pub const AUTO: &str = "requests:auto";
 
 /// The states a Native request reads, in the product's order.
-pub const STATES: [&str; 7] = [
+pub const STATES: [&str; 8] = [
     "requested",
     "approved",
     "downloading",
     "importing",
     "available",
+    "removed",
     "declined",
     "failed",
 ];
@@ -128,6 +129,7 @@ pub fn label(state: &str) -> &'static str {
         "downloading" => "Downloading",
         "importing" => "Importing",
         "available" => "Available",
+        "removed" => "No longer available",
         "declined" => "Declined",
         "failed" => "Failed",
         _ => "Unknown",
@@ -1316,6 +1318,67 @@ async fn settle_in(
         .await?;
     }
     Ok(moved_now)
+}
+
+/// Follow complete Plex passes, including ones after an interrupted worker.
+/// The inventory and any transitions commit together. Nothing asks for a new search.
+pub async fn reconcile_availability(
+    tx: &mut JournalTx,
+    server: &str,
+    sections: &[String],
+    observed: DateTime<Utc>,
+) -> Result<usize, sqlx::Error> {
+    if sections.is_empty() {
+        return Ok(0);
+    }
+    let changed: Vec<(i64, bool, bool)> = sqlx::query_as(include_str!("availability.sql"))
+        .bind(server)
+        .bind(sections)
+        .bind(observed)
+        .fetch_all(tx.conn())
+        .await?;
+    let mut events = Vec::new();
+    for (id, was_missing, missing) in changed {
+        if missing {
+            sqlx::query("UPDATE request_intents SET availability_retired=true WHERE id=$1 AND NOT availability_retired")
+                .bind(id).execute(tx.conn()).await?;
+        }
+        if missing == was_missing {
+            continue;
+        }
+        let intent = store::intent_on(tx.conn(), id)
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?;
+        let receipt = row(tx.conn(), id).await?.ok_or(sqlx::Error::RowNotFound)?;
+        let (from, to) = if missing {
+            ("available", "removed")
+        } else {
+            ("removed", "available")
+        };
+        let title_id = catalog::titles_by_tmdb(tx.conn(), &intent.kind, intent.tmdb_id)
+            .await?
+            .first()
+            .copied();
+        events.push(event(
+            "request_status_changed",
+            "request_intent",
+            id,
+            "requests:inventory",
+            moved(
+                &intent,
+                title_id,
+                from,
+                to,
+                None,
+                receipt.library_id.as_deref(),
+            ),
+        ));
+    }
+    let count = events.len();
+    if count > 0 {
+        tx.append(events).await?;
+    }
+    Ok(count)
 }
 
 /// Settle the viewer's already reserved decisions inside the fenced journal.

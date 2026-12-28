@@ -208,6 +208,14 @@ pub async fn close_restore(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
 pub async fn end_sessions(conn: &mut PgConnection) -> Result<(u64, u64), sqlx::Error> {
     // A newer installation may already have sent a restored queue entry.
     // Keep the private timeline. Reverify recipients before any new mail.
+    if has_table(conn, "request_watchlists").await? {
+        sqlx::query("DELETE FROM request_inventory_checks")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM request_watchlists")
+            .execute(&mut *conn)
+            .await?;
+    }
     if has_table(conn, "request_recipients").await? {
         sqlx::query("UPDATE request_updates SET mail_state='cancelled' WHERE mail_state IN ('pending','refused')")
             .execute(&mut *conn).await?;
@@ -620,6 +628,28 @@ END $$;"#,
             r#"REVOKE ALL ON FUNCTION public.accept_request_withdrawal() FROM PUBLIC;"#,
         ],
     ),
+    (
+        125,
+        &[r#"REVOKE ALL ON TABLE public.request_availability FROM PUBLIC;"#],
+    ),
+    (
+        126,
+        &[
+            r#"REVOKE ALL ON TABLE public.request_issues FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE public.face_request_issues FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.accept_request_issue() FROM PUBLIC;"#,
+        ],
+    ),
+    (
+        127,
+        &[
+            r#"REVOKE ALL ON TABLE public.request_inventory_checks FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE public.request_watchlists FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE public.face_watchlist FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE public.request_watchlist_choices FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.accept_watchlist_choice() FROM PUBLIC;"#,
+        ],
+    ),
     (89, &[r#"REVOKE ALL ON native_fulfillments FROM PUBLIC;"#]),
     (
         118,
@@ -659,7 +689,14 @@ pub async fn set_privileges(conn: &mut PgConnection, versions: &[i64]) -> Result
 /// The relations the migrations take every privilege of from PUBLIC.
 const CLOSED_RELATIONS: &[&str] = &[
     "request_withdrawals",
+    "request_availability",
     "face_request_decisions",
+    "request_issues",
+    "face_watchlist",
+    "request_watchlists",
+    "request_inventory_checks",
+    "request_watchlist_choices",
+    "face_request_issues",
     "seerr_transfers",
     "seerr_transfer_history",
     "seerr_transfer_reservations",
@@ -696,6 +733,8 @@ const CLOSED_RELATIONS: &[&str] = &[
 /// The functions the migrations take EXECUTE of from PUBLIC.
 const CLOSED_FUNCTIONS: &[&str] = &[
     "accept_request_withdrawal",
+    "accept_request_issue",
+    "accept_watchlist_choice",
     "record_request_update",
     "choose_request_mail",
     "bind_request_target",

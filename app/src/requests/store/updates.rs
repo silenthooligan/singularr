@@ -31,6 +31,8 @@ impl Update {
             "reopened" => "Still approved",
             "declined" => "Declined",
             "withdrawn" => "Withdrawn",
+            "issueOpened" => "Problem reported",
+            "issueResolved" => "Problem resolved",
             "downloading" => "Downloading",
             "importing" => "Adding to the library",
             "available" => "Ready to watch",
@@ -84,6 +86,8 @@ impl Update {
             "approved" => "Your request was approved. Follow its progress in My requests.".into(),
             "created" => "Check My requests for the decision.".into(),
             "withdrawn" => "This request has been withdrawn.".into(),
+            "issueOpened" => "The owner can now check your report.".into(),
+            "issueResolved" => "The owner marked your report resolved. Check the title and report again if necessary.".into(),
             "reopened" => {
                 "Your selection is approved again. Singularr can look for another release.".into()
             }
@@ -157,7 +161,7 @@ pub async fn feed_for(
 ) -> Result<Vec<RequestUpdate>, sqlx::Error> {
     let rows: Vec<FeedRow> =
         sqlx::query_as("SELECT d.*,CASE WHEN $2 THEN d.mail_state='refused'
-             AND NOT EXISTS (SELECT FROM request_updates n WHERE n.intent_id=d.intent_id AND n.id>d.id)
+             AND NOT EXISTS (SELECT FROM request_updates n WHERE n.intent_id=d.intent_id AND n.id>d.id AND n.stage NOT IN ('issueOpened','issueResolved'))
              AND EXISTS (SELECT FROM request_current_recipients r WHERE r.id=u.recipient_id AND r.verified_at IS NOT NULL
              AND CASE WHEN u.stage IN ('available','unavailable','failed') THEN r.availability AND r.availability_revision=u.consent_revision
              ELSE r.decisions AND r.decision_revision=u.consent_revision END) END AS can_replay
@@ -270,7 +274,7 @@ pub async fn replay(
     let mut tx = journal.begin(pool).await?;
     let result=sqlx::query("UPDATE request_updates u SET mail_state='pending'
         WHERE id=$1 AND attempts=$2 AND mail_state='refused'
-        AND NOT EXISTS (SELECT FROM request_updates n WHERE n.intent_id=u.intent_id AND n.id>u.id)
+        AND NOT EXISTS (SELECT FROM request_updates n WHERE n.intent_id=u.intent_id AND n.id>u.id AND n.stage NOT IN ('issueOpened','issueResolved'))
         AND EXISTS (SELECT FROM request_current_recipients r WHERE r.id=u.recipient_id AND r.verified_at IS NOT NULL
           AND CASE WHEN u.stage IN ('available','unavailable','failed') THEN r.availability AND r.availability_revision=u.consent_revision
               ELSE r.decisions AND r.decision_revision=u.consent_revision END)")
@@ -418,4 +422,162 @@ pub async fn withdraw(pool: &PgPool, token: &str, id: i64) -> Result<bool, sqlx:
         }
         Err(e) => Err(e),
     }
+}
+
+#[derive(sqlx::FromRow, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestIssue {
+    id: i64,
+    request_id: i64,
+    category: String,
+    title: Option<String>,
+    kind: String,
+    is_4k: bool,
+    seasons: Vec<i32>,
+    episode: Option<i32>,
+    viewer: String,
+    reported_at: DateTime<Utc>,
+    resolved_at: Option<DateTime<Utc>>,
+}
+
+pub async fn issues(pool: &PgPool, after: i64) -> Result<Vec<RequestIssue>, sqlx::Error> {
+    sqlx::query_as("SELECT r.id,i.id AS request_id,r.category,i.title,i.kind,i.is_4k,n.seasons,n.episode,
+        i.display_name AS viewer,r.reported_at,r.resolved_at
+        FROM request_issues r JOIN request_intents i ON i.id=r.intent_id JOIN native_requests n USING(intent_id)
+        WHERE r.id>$1 AND r.resolved_at IS NULL ORDER BY r.id LIMIT 100")
+        .bind(after).fetch_all(pool).await
+}
+
+#[derive(sqlx::FromRow)]
+pub struct PersonalIssue {
+    pub intent_id: i64,
+    pub category: Option<String>,
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+pub async fn personal_issues(
+    pool: &PgPool,
+    token: &str,
+    ids: &[i64],
+) -> Result<Vec<PersonalIssue>, sqlx::Error> {
+    let mut tx = super::as_session(pool, token).await?;
+    let rows = sqlx::query_as("SELECT * FROM face_request_issues WHERE intent_id=ANY($1)")
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+pub async fn report(
+    pool: &PgPool,
+    token: &str,
+    id: i64,
+    category: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = super::as_session(pool, token).await?;
+    match sqlx::query("INSERT INTO request_issues(intent_id,category) VALUES ($1,$2)")
+        .bind(id)
+        .bind(category)
+        .execute(&mut *tx)
+        .await
+    {
+        Ok(_) => {
+            tx.commit().await?;
+            Ok(true)
+        }
+        Err(sqlx::Error::Database(e))
+            if matches!(
+                e.code().as_deref(),
+                Some("23514" | "28000" | "23505" | "55P03")
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn issue_event(
+    tx: &mut crate::core::journal::JournalTx,
+    id: i64,
+    intent: i64,
+    actor: &str,
+    stage: &str,
+) -> Result<(), sqlx::Error> {
+    let row = tx
+        .append_one(event(
+            "request_issue_changed",
+            "request_intent",
+            intent,
+            actor,
+            serde_json::json!({"issue":id,"stage":stage}),
+        ))
+        .await?;
+    // Issue alerts belong in the inbox and signed feed. They are not an opt-in to mail.
+    sqlx::query(
+        "INSERT INTO request_updates(event_id,intent_id,stage,happened_at)
+        SELECT id,$1,$2,at FROM events WHERE id=$3",
+    )
+    .bind(intent)
+    .bind(stage)
+    .bind(row.id)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
+async fn announce(tx: &mut crate::core::journal::JournalTx, id: i64) -> Result<(), sqlx::Error> {
+    let pending: Option<i64> = sqlx::query_scalar(
+        "UPDATE request_issues SET announced_at=clock_timestamp()
+        WHERE id=$1 AND announced_at IS NULL RETURNING intent_id",
+    )
+    .bind(id)
+    .fetch_optional(tx.conn())
+    .await?;
+    if let Some(intent) = pending {
+        issue_event(tx, id, intent, "requests:viewer", "issueOpened").await?;
+    }
+    Ok(())
+}
+
+pub async fn publish_issues(pool: &PgPool, journal: &Journal) -> Result<(), sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM request_issues WHERE announced_at IS NULL ORDER BY id LIMIT 100",
+    )
+    .fetch_all(pool)
+    .await?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut tx = journal.begin(pool).await?;
+    for id in ids {
+        announce(&mut tx, id).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn resolve(
+    pool: &PgPool,
+    journal: &Journal,
+    actor: &str,
+    id: i64,
+    request: i64,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = journal.begin(pool).await?;
+    let closed = sqlx::query(
+        "UPDATE request_issues SET resolved_at=clock_timestamp()
+        WHERE id=$1 AND intent_id=$2 AND resolved_at IS NULL",
+    )
+    .bind(id)
+    .bind(request)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    if closed != 1 {
+        return Ok(false);
+    }
+    announce(&mut tx, id).await?;
+    issue_event(&mut tx, id, request, actor, "issueResolved").await?;
+    tx.commit().await?;
+    Ok(true)
 }

@@ -205,6 +205,18 @@ async fn policies_are_owner_only_versioned_and_independent_of_admission() {
         );
     }
     // Downgrading with active policy cannot silently turn legacy automatic approvals back on.
+    sqlx::raw_sql(include_str!("../../rollback/0127_request_watchlists.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0126_request_issues.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0125_request_availability.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
         .execute(pool)
         .await
@@ -516,6 +528,18 @@ async fn disabling_rules_does_not_reorder_or_promote_earlier_requests() {
         decision(&fx.app, ids[2]).await["decision"]["verdict"],
         "decline"
     );
+    sqlx::raw_sql(include_str!("../../rollback/0127_request_watchlists.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0126_request_issues.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0125_request_availability.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
         .execute(pool)
         .await
@@ -800,6 +824,18 @@ async fn request_targets_separate_quality_permissions_receipts_and_delivery() {
         false
     );
     let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0127_request_watchlists.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0126_request_issues.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0125_request_availability.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
         .execute(&mut *conn)
         .await
@@ -825,6 +861,18 @@ async fn request_targets_separate_quality_permissions_receipts_and_delivery() {
 
 async fn check_preference_downgrade(pool: &sqlx::PgPool) {
     let mut conn = pool.acquire().await.unwrap();
+    let downgrade = include_str!("../../rollback/0127_request_watchlists.sql")
+        .trim_end()
+        .trim_end_matches("COMMIT;");
+    sqlx::raw_sql(downgrade).execute(&mut *conn).await.unwrap();
+    let downgrade = include_str!("../../rollback/0126_request_issues.sql")
+        .trim_end()
+        .trim_end_matches("COMMIT;");
+    sqlx::raw_sql(downgrade).execute(&mut *conn).await.unwrap();
+    let downgrade = include_str!("../../rollback/0125_request_availability.sql")
+        .trim_end()
+        .trim_end_matches("COMMIT;");
+    sqlx::raw_sql(downgrade).execute(&mut *conn).await.unwrap();
     let err = sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
         .execute(&mut *conn)
         .await
@@ -1549,5 +1597,287 @@ async fn request_targets_automatic_work_rotates_past_a_page_waiting_for_a_librar
     assert_eq!(native_requests::approve_automatic(&fx.st).await.unwrap(), 0);
     assert_eq!(native_requests::approve_automatic(&fx.st).await.unwrap(), 1);
     assert_eq!(portal.both(&fx.app, &token, id).await, "approved");
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn watchlist_subscriptions_require_permission_and_consent_and_deduplicate_before_intake() {
+    use rs::watchlists::{preference, submit};
+    let Some(fx) = monitoring::setup("watchlists").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let portal = Portal::open(&fx.t).await;
+    let first = portal.viewer(pool, 5001, "First", false).await;
+    let other = portal.viewer(pool, 5002, "Other", false).await;
+    save(&fx.app, &change(1), StatusCode::OK).await;
+    sqlx::query("UPDATE request_targets SET library_id='films',library_revision=1,revision=3,profile_hash='fixture' WHERE kind='movie' AND NOT is_4k")
+        .execute(pool).await.unwrap();
+    let path = "/api/v1/requests/watchlists/5001";
+    let access = json!({"revision":0,"movies":true,"shows":false,"confirm":true}).to_string();
+    let (key, _) = super::super::granted(
+        &fx.st,
+        "Key",
+        vec![super::super::Grant::whole(super::super::Area::All)],
+    )
+    .await;
+    let key = [("authorization", key.as_str())];
+    assert_eq!(
+        call(&fx.app, "PUT", path, &key, Some(&access)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(preference(&portal.face, &first).await.unwrap().is_none());
+    assert_eq!(
+        call(&fx.app, "PUT", path, &OWNER, Some(&access)).await.0,
+        StatusCode::OK
+    );
+    assert!(preference(&portal.face, &other).await.unwrap().is_none());
+    let p = preference(&portal.face, &first).await.unwrap().unwrap();
+    assert!(!p.follow_movies && !p.follow_shows);
+    for (kind, ok) in [("show", false), ("movie", true)] {
+        let answer = submit(
+            &portal.face,
+            &first,
+            p.revision,
+            "choose",
+            &[kind.into()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer == rs::Submitted::Recorded, ok);
+    }
+    let p = preference(&portal.face, &first).await.unwrap().unwrap();
+    let revision = p.revision;
+    assert!(p.follow_movies && !p.baseline);
+    let old = vec!["movie:old".to_owned()];
+    let new = vec!["movie:new".to_owned()];
+    let w = asked("movie", 603, &[], None);
+    let claim = |items| {
+        submit(
+            &portal.face,
+            &first,
+            revision,
+            "claim",
+            items,
+            Some((&w, &[])),
+        )
+    };
+    assert_eq!(claim(&old).await.unwrap(), rs::Submitted::Unchanged);
+    assert_eq!(
+        submit(&portal.face, &first, revision, "baseline", &old, None)
+            .await
+            .unwrap(),
+        rs::Submitted::Recorded
+    );
+    assert_eq!(claim(&old).await.unwrap(), rs::Submitted::Unchanged);
+    assert_eq!(claim(&new).await.unwrap(), rs::Submitted::Unchanged);
+    sqlx::query("INSERT INTO request_inventory_checks VALUES('plex-a','films',1,now())")
+        .execute(pool)
+        .await
+        .unwrap();
+    for route in ["/api/v1/events", "/api/v1/journal"] {
+        assert!(
+            get_ok(&fx.app, route)
+                .await
+                .to_string()
+                .contains("request_watchlist_permission")
+        );
+        let (status, _, restricted) = call(&fx.app, "GET", route, &key, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !restricted
+                .to_string()
+                .contains("request_watchlist_permission")
+        );
+    }
+    // A completed provider lookup can become stale before the claim.
+    // A newly stocked destination consumes the Watchlist key without a charge.
+    title(pool, "movie", 603, None, "Fixture Film").await;
+    file(pool, 603, "s1", 9603, None, "Fixture.Film.1999.1080p").await;
+    readable(pool, 603, &[9603]).await;
+    sqlx::query(
+        r#"UPDATE copies SET media_info='{"resolution":"1920x1080"}' WHERE engine_file_id=9603"#,
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let stocked = vec!["movie:stocked".to_owned()];
+    assert_eq!(claim(&stocked).await.unwrap(), rs::Submitted::Recorded);
+    assert!(
+        rs::face_my_requests(&portal.face, &first)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    readable(pool, 603, &[]).await;
+    let (a, b) = tokio::join!(claim(&new), claim(&new));
+    assert_ne!(a.unwrap(), b.unwrap());
+    intents::process_new(pool, &fx.st.journal, &request_rules())
+        .await
+        .unwrap();
+    let mine = rs::face_my_requests(&portal.face, &first).await.unwrap();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(
+        decision(&fx.app, mine[0].id).await["decision"]["verdict"],
+        "automatic"
+    );
+    let public = get_ok(&fx.app, "/api/v1/requests/watchlists").await;
+    assert_eq!(public[0]["revision"], revision);
+    assert!(!public.to_string().contains("movie:new"));
+    assert_eq!(
+        call(&fx.app, "PUT", path, &OWNER, Some(&access)).await.0,
+        StatusCode::CONFLICT
+    );
+    let revoke =
+        json!({"revision":revision,"movies":false,"shows":false,"confirm":true}).to_string();
+    assert_eq!(
+        call(&fx.app, "PUT", path, &OWNER, Some(&revoke)).await.0,
+        StatusCode::OK
+    );
+    assert!(preference(&portal.face, &first).await.unwrap().is_none());
+    assert_eq!(
+        claim(&["movie:later".into()]).await.unwrap(),
+        rs::Submitted::Unchanged
+    );
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn watchlist_signin_confirms_the_account_and_submits_only_a_new_exact_match() {
+    use super::super::portal_sign_in::{browser, cookie_set};
+    use singularr::core::outbound::{Allowlist, Outbound};
+    use std::collections::BTreeMap;
+    use tower::ServiceExt;
+    let Some(fx) = monitoring::setup("signin_watchlist").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let portal = Portal::open(&fx.t).await;
+    let first = portal.viewer(pool, 5001, "First", false).await;
+    save(&fx.app, &change(1), StatusCode::OK).await;
+    sqlx::query("UPDATE request_targets SET library_id='films',library_revision=1,revision=3,profile_hash='fixture' WHERE kind='movie' AND NOT is_4k")
+        .execute(pool).await.unwrap();
+    let path = "/api/v1/requests/watchlists/5001";
+    let access = json!({"revision":0,"movies":true,"shows":false,"confirm":true}).to_string();
+    assert_eq!(
+        call(&fx.app, "PUT", path, &OWNER, Some(&access)).await.0,
+        StatusCode::OK
+    );
+    sqlx::query("INSERT INTO request_inventory_checks VALUES('plex-a','films',1,now())")
+        .execute(pool)
+        .await
+        .unwrap();
+    let config = singularr::core::config::RequestsFaceConfig::from(&BTreeMap::from([
+        (
+            "SINGULARR_REQUESTS_DATABASE_URL",
+            "postgres://x@127.0.0.1:1/x",
+        ),
+        (
+            "SINGULARR_REQUESTS_SESSION_SECRET",
+            "0123456789abcdef0123456789abcdef-test",
+        ),
+        ("SINGULARR_TMDB_TOKEN", "tmdb-test-token"),
+        (
+            "SINGULARR_REQUESTS_PUBLIC_URL",
+            "https://requests.example.org",
+        ),
+    ]))
+    .unwrap();
+    let rec = &fx.recorded;
+    rec.answer(
+        Method::Post,
+        "https://plex.tv/api/v2/pins",
+        201,
+        r#"{"id":8181,"code":"qrst7890"}"#,
+    );
+    rec.answer(
+        Method::Get,
+        "https://plex.tv/api/v2/pins/8181",
+        200,
+        r#"{"id":8181,"code":"qrst7890","authToken":"one-signin"}"#,
+    );
+    rec.answer(
+        Method::Get,
+        "https://plex.tv/api/v2/user",
+        200,
+        r#"{"id":5001,"username":"first"}"#,
+    );
+    rec.answer(
+        Method::Delete,
+        "https://plex.tv/api/v2/users/signout",
+        200,
+        "",
+    );
+    rec.answer(Method::Get,"https://discover.provider.plex.tv/library/sections/watchlist/all",200,
+        r#"{"MediaContainer":{"totalSize":3,"Metadata":[{"ratingKey":"previous","type":"movie"},{"ratingKey":"new","type":"movie"},{"ratingKey":"never","type":"show"}]}}"#);
+    rec.answer(Method::Get,"https://discover.provider.plex.tv/library/metadata/new",200,
+        r#"{"MediaContainer":{"Metadata":[{"ratingKey":"new","type":"movie","Guid":[{"id":"tmdb://603"}]}]}}"#);
+    rec.answer(
+        Method::Get,
+        "/movie/603",
+        200,
+        &fixture("tmdb_movie_603.json"),
+    );
+    let out = Outbound::with_transport(Allowlist::for_requests_face(), rec.clone());
+    let app = singularr::face::routes::router(singularr::face::routes::FaceState::new(
+        config,
+        portal.face.clone(),
+        out,
+    ));
+    let cookie = format!("{}={first}", singularr::face::session::SESSION_COOKIE);
+    let mut choice = browser("POST", "/requests/watchlist", Some(&cookie));
+    *choice.body_mut() = axum::body::Body::from("revision=1&follow=movie");
+    assert_eq!(
+        app.clone().oneshot(choice).await.unwrap().status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        rs::watchlists::submit(
+            &portal.face,
+            &first,
+            2,
+            "baseline",
+            &["movie:previous".into()],
+            None
+        )
+        .await
+        .unwrap(),
+        rs::Submitted::Recorded
+    );
+    let start = app
+        .clone()
+        .oneshot(browser("POST", "/signin", None))
+        .await
+        .unwrap();
+    let pin = cookie_set(&start, "__Host-mq_pin").unwrap();
+    let back = app
+        .oneshot(browser("GET", "/signin/plex", Some(&pin)))
+        .await
+        .unwrap();
+    assert!(cookie_set(&back, "__Host-mq_session").is_some());
+    let calls = rec.calls_sent();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.url.contains("discover.provider.plex.tv"))
+            .count(),
+        2
+    );
+    assert!(calls.iter().any(|c| c.url.ends_with("/users/signout")));
+    for _ in 0..100 {
+        if !rs::face_my_requests(&portal.face, &first)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mine = rs::face_my_requests(&portal.face, &first).await.unwrap();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].tmdb_id, Some(603));
+    assert!(!mine[0].is_4k);
     portal.close(fx.t).await;
 }

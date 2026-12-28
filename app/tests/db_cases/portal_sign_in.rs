@@ -44,7 +44,7 @@ async fn text_of(res: axum::response::Response) -> String {
 }
 
 /// A request from a browser on the face's own page, as the listener hands it over.
-fn browser(method: &str, path: &str, cookie: Option<&str>) -> Request<Body> {
+pub(super) fn browser(method: &str, path: &str, cookie: Option<&str>) -> Request<Body> {
     let mut req = Request::builder()
         .method(method)
         .uri(path)
@@ -61,7 +61,7 @@ fn browser(method: &str, path: &str, cookie: Option<&str>) -> Request<Body> {
 }
 
 /// `name=value` of a cookie an answer sets, when it sets one with a value.
-fn cookie_set(res: &axum::response::Response, name: &str) -> Option<String> {
+pub(super) fn cookie_set(res: &axum::response::Response, name: &str) -> Option<String> {
     res.headers()
         .get_all("set-cookie")
         .iter()

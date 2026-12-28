@@ -197,7 +197,7 @@ impl Notifier {
                     JOIN request_intents i ON i.id=u.intent_id AND i.plex_account_id=r.plex_account_id
                      AND i.viewer_generation=r.generation AND i.portal_revision=r.portal_revision
                     WHERE u.id=$1 AND u.mail_state='uncertain' AND r.verified_at IS NOT NULL
-                      AND (u.attempts=1 OR NOT EXISTS (SELECT FROM request_updates n WHERE n.intent_id=u.intent_id AND n.id>u.id))
+                      AND ((u.attempts=1 AND u.stage NOT IN ('available','unavailable','failed')) OR NOT EXISTS (SELECT FROM request_updates n WHERE n.intent_id=u.intent_id AND n.id>u.id AND n.stage NOT IN ('issueOpened','issueResolved')))
                       AND CASE WHEN u.stage IN ('available','unavailable','failed') THEN r.availability AND r.availability_revision=u.consent_revision
               ELSE r.decisions AND r.decision_revision=u.consent_revision END
                     FOR UPDATE OF u")

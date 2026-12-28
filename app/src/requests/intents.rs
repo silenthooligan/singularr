@@ -161,6 +161,7 @@ pub(super) async fn process_with(
 ) -> Result<Handled, sqlx::Error> {
     let mut handled = Handled::default();
     super::native::settle_withdrawals(pool, journal).await?;
+    store::updates::publish_issues(pool, journal).await?;
     let mut held_viewers: HashSet<i64> = HashSet::new();
     let mut after = None;
     loop {

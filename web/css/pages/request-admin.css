@@ -73,3 +73,17 @@
     .ra .ra-sim { position:static; }
   }
 }
+
+@media (min-width: 901px) {
+  .ra-issue { display: grid; grid-template-columns: minmax(8rem, 1fr) minmax(12rem, 2fr) 1fr auto;
+    align-items: center; gap: 16px; padding-block: 16px; border-top: 1px solid var(--mq-line); }
+  .ra-issue > div { min-width: 0; overflow-wrap: anywhere; }
+  .ra-issue small { display: block; margin-top: 4px; color: var(--mq-muted); }
+}
+
+@media (min-width: 901px) {
+  .ra [data-watchlist] { flex-wrap: wrap; align-items: end; }
+  .ra [data-watchlist] label:first-child { width: min(100%, 26rem); min-width: 0; }
+  .ra [data-watchlist] select { width: 100%; max-width: 100%; }
+  .ra [data-watchlist] label:not(:first-child) { padding-block: 8px; }
+}

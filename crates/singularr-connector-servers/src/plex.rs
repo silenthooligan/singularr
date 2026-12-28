@@ -384,11 +384,27 @@ fn ratings(
         .collect()
 }
 
+fn complete_versions(row: &Value) -> bool {
+    let media = list(row, "Media");
+    !media.is_empty()
+        && media.iter().all(|version| {
+            let parts = list(version, "Part");
+            !parts.is_empty()
+                && parts.iter().all(|p| {
+                    int(p, "id").is_some_and(|id| id > 0)
+                        && p["file"]
+                            .as_str()
+                            .is_some_and(|path| !path.trim().is_empty())
+                })
+        })
+}
+
 pub fn item(v: &Value) -> Option<ServerItem> {
     let (imdb, tmdb, tvdb, listed) = guids(v);
     let rating_key = text(v, "ratingKey")?;
     let kind = text(v, "type").unwrap_or_default();
     Some(ServerItem {
+        complete_versions: kind == "movie" && complete_versions(v),
         rating_sources: ratings(v, imdb.as_deref(), tmdb),
         files: (kind == "movie").then(|| {
             let mut parts = files(v, &rating_key, None, None);
@@ -1087,6 +1103,7 @@ impl Plex {
         let mut expected = None;
         let mut seen = std::collections::HashSet::new();
         let expected_type = match kind {
+            TYPE_MOVIE => Some("movie"),
             TYPE_SHOW => Some("show"),
             TYPE_EPISODE => Some("episode"),
             _ => None,
@@ -1222,6 +1239,7 @@ impl MediaServer for Plex {
     ) -> Result<Option<EpisodeInventory>, EngineError> {
         // Track incomplete shows across all pages while retaining readable files.
         let mut unread = std::collections::HashSet::new();
+        let mut complete = true;
         let mut out = Vec::new();
         let mut at = std::collections::HashMap::new();
         self.pages(
@@ -1233,7 +1251,10 @@ impl MediaServer for Plex {
             "",
             (TYPE_EPISODE, &section.key),
             MAX_EPISODE_PAGES,
-            |rows| add_episode_files(rows, &mut out, &mut at, &mut unread),
+            |rows| {
+                complete &= rows.iter().all(complete_versions);
+                add_episode_files(rows, &mut out, &mut at, &mut unread);
+            },
         )
         .await?;
         let readable_shows = out
@@ -1242,6 +1263,7 @@ impl MediaServer for Plex {
             .map(|f| f.item_key.clone())
             .collect();
         Ok(Some(EpisodeInventory {
+            complete_versions: complete && unread.is_empty(),
             files: out,
             readable_shows,
         }))

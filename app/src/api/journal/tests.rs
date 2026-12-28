@@ -501,6 +501,27 @@ fn every_kind() -> Vec<Event> {
             json!({}),
         ),
         ev(
+            "request_issue_changed",
+            "request_intent",
+            "42",
+            "requests:viewer",
+            json!({"issue":5,"stage":"issueOpened"}),
+        ),
+        ev(
+            "request_issue_changed",
+            "request_intent",
+            "42",
+            "user:owner@example.org",
+            json!({"issue":5,"stage":"issueResolved"}),
+        ),
+        ev(
+            "request_watchlist_permission",
+            "request_viewer",
+            "7",
+            "user:owner@example.org",
+            json!({"movies":true,"shows":false}),
+        ),
+        ev(
             "request_mail_retried",
             "request_update",
             "8",
