@@ -1,0 +1,44 @@
+# Household requests
+
+The Requests portal is a separate process with a limited database login. Give each household member access under their own Plex identity. A matching display name never grants access. The sign-in account identifies the requester. Plex still controls which libraries that account can stream.
+
+## Invite one Plex viewer
+
+Open **Requests → Viewer access** in the owner workspace. Choose how to handle new requests. Changing this setting signs everyone out of Requests. Existing individual grants, approval choices and blocks stay in effect.
+
+| Choice | Who can sign in | Where new requests go |
+| --- | --- | --- |
+| **Singularr · Plex shares** | Viewers who accept a share on the synced Plex server and sign in with their own Plex account. Individual grants also work. | Singularr. Shared viewers need manual approval. |
+| **Singularr · Invited viewers** | Only Plex accounts the owner explicitly allows. | Singularr. The owner chooses approval per viewer. |
+| **Seerr when linked** | Individually allowed viewers and synced Seerr accounts. This preserves the previous behavior. | Eligible requests can go to Seerr under existing permissions. Other viewers use Singularr. |
+
+1. Connect Plex and sync a movie or series library. Set up the separate HTTPS Requests site and its search credentials using the [installation guide](configuration.md#singularr-requests). Check the target library, indexer, downloader and import destination.
+2. Review **Synced from Seerr** accounts first. Use **Keep access without Seerr** only for people who should have an individual grant even if they lose the server share. Review any existing automatic approvals. Switching to either Singularr option removes inherited access and prevents new portal requests from going to Seerr. Check previously submitted jobs separately.
+3. For automatic enrollment, choose **Singularr · Plex shares** and confirm **Enable automatic enrollment**. Check the Plex machine ID. If the binding changes, sync again and use **Verify server**. Leave shared access off if you want to approve each viewer individually.
+4. Choose **Copy portal link** and share only the viewer site. Ask the viewer to choose **Sign in with Plex**. If admission depends on a share, Singularr checks the server shares returned by Plex at each sign-in. It discards the token. An individual grant bypasses the share check, can retain automatic approval and allows sessions of up to 30 days even after the share is removed. Each shared session lasts at most one hour. A viewer who loses a share may keep using an existing session until it expires. **Revoke access** blocks the account immediately, including future shared sign-ins. To block someone after sign-out, enter their numeric Plex ID and choose **Block by ID**.
+5. A viewer with no matching share can send the numeric ID shown after sign-in. Verify it before using **Allow viewer**. This creates independent access. Never ask for passwords or tokens.
+6. Try one movie and one exact episode. Check approval, delivery, Plex availability and playback as the viewer. A server share is distinct from access to a particular library. The portal does not copy Seerr history or grant streaming rights.
+
+## First visit
+
+1. Sign in with Plex, open Discover or Search and select a movie or show. Discovery describes what the server knows about the title. Check the exact edition or episode before requesting.
+2. Choose the movie, the listed seasons or an episode on its season page. Confirm the episode title if asked. The portal accepts HD requests. A separate 4K request and an edition picker for viewers are unavailable. An owner can select a movie cut at approval.
+3. Open **My requests** to follow the result. Follow **Older requests** to see more than the first 40. Status changes appear when the page is refreshed. Requests show their own episode or approved seasons. Someone else's download and failure details stay private.
+4. A decline includes the viewer-facing reason when one can be shown safely. Ask the owner about a failed or incorrect request. A viewer cannot withdraw a submitted request or cancel a download here. The owner can decline a pending request and review a failed one in Activity.
+
+## Owner checks
+
+| Stage | What Singularr checks |
+| --- | --- |
+| Admission | The web portal permits 10 new requests per person per rolling hour. Parallel submissions share the same limit. The database also has a separate ceiling of 30. An identity confirmation updates the existing request. |
+| Scope | The default season rule allows two seasons per show for one viewer. It counts other reserved seasons and can trim a selection. A linked owner exemption uses the configured site user ID. A Singularr viewer with the same numeric ID does not inherit it. |
+| Decision | Requests handled by Singularr enter owner review unless automatic approval applies to the specific viewer. A title or season missing from the provider requires review. Recheck identity after a schedule correction. |
+| Search | Approval can start a search of collected releases. Direct search can help after a missed feed. Review the selected Singularr library, client and permissions before approving. |
+| Delivery | The external client downloads the release. Import and library verification are separate steps. A held import requires owner review. A shared copy can fulfill two eligible requests, each checked against its own scope. A requested future season keeps a combined request open. |
+| Notifications | Review status in My requests. Existing owner notification rules may receive status events. There is no new outbound household notification service. |
+
+## Connected installations
+
+A linked site account can supply history and season reservations. An eligible movie or season can be sent to the linked request service only with the appropriate saved permission. A queued or unconfirmed send is distinct from an approval. A single episode uses its separate fulfillment path. The owner can review the history and pending decisions without exposing service settings to a viewer.
+
+Singularr can accept household requests without Seerr. Moving an account between modes does not migrate its prior history into new requests. Viewer withdrawal, automatic cut selection by a viewer, independent streaming permission checks and custom per-person limits require separate work. Keep the owner workspace private and confirm access to the intended Plex library separately.

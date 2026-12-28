@@ -3,6 +3,27 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
+## 0.4.2 (beta)
+
+### Before upgrading
+
+- Back up PostgreSQL, your connection key and your files. Check that you can restore them. This release changes the schema. Rolling back requires the matching database backup.
+- If you manage the Requests database role yourself, reapply [the role grants](https://github.com/silenthooligan/singularr/blob/v0.4.2/deploy/requests-role.sql) after migration. Automatic setup refreshes them at startup.
+
+### Your files and data
+
+- Open **Requests → Viewer access** to choose who can sign in and where new requests go. Automatic Plex enrollment is off by default.
+- Choose **Singularr · Plex shares** to admit viewers who have accepted a share on your synced server. Singularr checks the server at each share-based sign-in. These sessions last up to one hour and requests need manual approval.
+- Review inherited Seerr access first. Switching modes signs viewers out. Choosing Singularr stops forwarding new portal requests to Seerr. Removing a Plex share leaves individual grants, approval settings and blocks in effect. Existing Seerr history stays there.
+
+### New
+
+- Open **Settings → Libraries** to switch an eligible library between Singularr and Radarr or Sonarr. Preview **Move monitoring** separately to bring over movie, show, season and episode choices. You can recover the previous choices before editing them.
+- Switching does not move files, stop another manager or import its lists, profiles and history. Pause competing automation before transferring control.
+- Use **Indexers → Review coverage** to compare movie and episode search support with Prowlarr. Test delivery to your external download client before retiring a source.
+
+[Set up Plex sign-in](https://github.com/silenthooligan/singularr/blob/v0.4.2/docs/household-requests.md)
+
 ## 0.4.0 (beta)
 
 ### Before upgrading

@@ -113,6 +113,8 @@ jobs:
           python tools/test_owner_sign_in.py
           python tools/test_episode_experience.py
           python tools/test_viewer_access_ui.py
+          WIDTHS=1280,1920 python tools/test_indexer_coverage.py
+          WIDTHS=1280,1920 python tools/test_monitoring_transfer.py
 
   release-scripts:
     name: release scripts
