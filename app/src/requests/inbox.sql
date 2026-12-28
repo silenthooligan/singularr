@@ -27,13 +27,16 @@
     SELECT -i.id,concat('episode-',i.id),'show',coalesce(i.title,'Show ' || i.tmdb_id),i.year,i.display_name,i.seerr_user_id,
            i.created_at,NULL,NULL,i.seasons,i.episode_number,NULL,f.state
       FROM request_intents i JOIN episode_fulfillment_facts f ON f.id=i.id
-     WHERE $1 AND NOT $14 AND i.tmdb_id>0 AND i.episode_number>0 AND i.seasons[1]>=0
+     WHERE $1 AND NOT $14 AND NOT i.is_4k AND i.tmdb_id>0 AND i.episode_number>0 AND i.seasons[1]>=0
+       AND NOT EXISTS (SELECT FROM request_withdrawals w WHERE w.intent_id=i.id)
        -- A Native episode occupies one slot. It can still offer both actions.
        AND (NOT $15 OR NOT EXISTS (SELECT FROM native_request_states n WHERE n.id=i.id))
     UNION ALL
     SELECT -i.id,concat('native-',i.id),i.kind,coalesce(i.title,initcap(i.kind) || ' ' || i.tmdb_id),
-           i.year,i.display_name,i.seerr_user_id,i.created_at,NULL,NULL,coalesce(n.seasons,i.seasons),
-           i.episode_number,NULL,n.status
+           i.year,i.display_name,i.seerr_user_id,i.created_at,CASE WHEN i.is_4k THEN '4K' ELSE 'HD' END,
+           NULL,coalesce(n.seasons,i.seasons),
+           i.episode_number,NULL,CASE WHEN EXISTS(SELECT FROM request_withdrawals w WHERE w.intent_id=i.id)
+              THEN 'withdrawn' WHEN n.status='removed' THEN 'missing' ELSE n.status END
       FROM request_intents i JOIN native_request_states n ON n.id=i.id
      WHERE $1 AND $15 AND NOT $14 AND i.tmdb_id>0 AND i.kind IN ('movie','show')
 ), indexed AS NOT MATERIALIZED (
@@ -41,7 +44,7 @@
            CASE WHEN status IN ('requested','pending') THEN 'waiting'
                 WHEN status IN ('available','partial') THEN 'available'
                 WHEN status IN ('failed','attention','missing') THEN 'attention'
-                WHEN status='declined' THEN 'declined' ELSE 'moving' END AS bucket,
+                WHEN status IN ('declined','withdrawn') THEN status ELSE 'moving' END AS bucket,
            ($5::bigint IS NULL OR person_id=$5) AND (cardinality($6::text[]) = 0 OR NOT EXISTS (
                SELECT FROM unnest($6::text[]) word WHERE strpos(lower(concat_ws(' ',
                    title,year,person,kind,target,status,receipt_label,

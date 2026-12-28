@@ -118,6 +118,7 @@ pub const OWNER_ONLY_SUBJECTS: &[&str] = &[
     "owner_session",
     "recording_run",
     "native_replacement",
+    "request_viewer",
 ];
 
 /// Project before filtering, counting or ordering, so a search cannot recover an audit

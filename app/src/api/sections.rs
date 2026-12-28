@@ -57,12 +57,14 @@ async fn request_intents(
     // needs those reasons on the workspace list.
     if caller.owner_only("Reading request reasons").is_err() {
         for item in &mut page.items {
+            item.preferred_edition = None;
+            item.withdrawn = false;
             // A synced site row is visible to a reader. The local receipt, service
             // number and individual decisions belong to the owner and the viewer.
             if item
                 .outcome
                 .as_ref()
-                .is_some_and(|o| o.get("connected").is_some())
+                .is_some_and(|o| o.get("connected").is_some() || o.get("policy_revision").is_some())
             {
                 item.outcome = None;
             }
@@ -91,18 +93,23 @@ async fn request_intents(
     } else if !page.items.is_empty() {
         // Read owner choices in one batch without expanding the portal view.
         let ids: Vec<i64> = page.items.iter().map(|item| item.id).collect();
-        let mut choices: std::collections::HashMap<i64, String> =
-            sqlx::query_as::<_, (i64, String)>(
-                "SELECT intent_id, approved_edition FROM native_requests
-             WHERE intent_id = ANY($1) AND approved_edition IS NOT NULL",
-            )
-            .bind(ids)
-            .fetch_all(&state.pool)
-            .await?
-            .into_iter()
-            .collect();
+        let mut choices=sqlx::query_as::<_, (i64, Option<String>,Option<String>,bool)>(
+            "SELECT i.id, r.approved_edition,coalesce(d.definition->'choices'->>'displayName',r.library_id,i.target_library),
+                     (n.status='requested' AND i.target_revision IS NULL AND EXISTS (
+                            SELECT FROM defined_libraries candidate WHERE NOT candidate.archived AND
+                            candidate.definition->>'kind'=i.kind AND candidate.definition->'choices'->>'mode'='native'
+                            OFFSET 1))
+             FROM request_intents i JOIN native_request_states n ON n.id=i.id
+             LEFT JOIN native_requests r ON r.intent_id=i.id
+             LEFT JOIN defined_libraries d ON d.id=coalesce(r.library_id,i.target_library) WHERE i.id=ANY($1)")
+             .bind(ids).fetch_all(&state.pool).await?.into_iter()
+             .map(|(id,edition,destination,choose)|(id,(edition,destination,choose))).collect::<std::collections::HashMap<_,_>>();
         for item in &mut page.items {
-            item.native_edition = choices.remove(&item.id);
+            if let Some((edition, destination, choose)) = choices.remove(&item.id) {
+                item.native_edition = edition;
+                item.destination = destination;
+                item.choose_library = Some(choose);
+            }
         }
     }
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response())

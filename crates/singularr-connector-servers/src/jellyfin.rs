@@ -533,6 +533,7 @@ pub fn item(v: &Value) -> Option<ServerItem> {
     let critic = float(v, "CriticRating").filter(|c| (0.0..=100.0).contains(c));
     let episodes = int(v, "RecursiveItemCount").filter(|n| *n >= 0);
     Some(ServerItem {
+        complete_versions: false,
         rating_sources: Vec::new(),
         kind: kind_word(v),
         title: text(v, "Name")?,

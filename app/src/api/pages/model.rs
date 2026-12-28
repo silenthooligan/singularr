@@ -304,6 +304,11 @@ pub struct InboxEpisode {
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema, sqlx::FromRow)]
 pub struct InboxNative {
     pub id: i64,
+    #[serde(rename = "is4k")]
+    pub is_4k: bool,
+    pub destination: Option<String>,
+    #[serde(rename = "chooseLibrary")]
+    pub choose_library: bool,
     pub kind: String,
     pub tmdb_id: i64,
     pub title: Option<String>,
@@ -321,6 +326,10 @@ pub struct InboxNative {
     pub native_seasons: Option<Vec<i32>>,
     #[serde(rename = "nativeEdition")]
     pub native_edition: Option<String>,
+    #[serde(rename = "preferredEdition", skip_serializing_if = "Option::is_none")]
+    pub preferred_edition: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
     #[serde(rename = "managerChoice")]
     pub manager_choice: bool,
     pub trimmed: Option<String>,

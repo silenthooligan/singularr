@@ -206,6 +206,23 @@ pub async fn close_restore(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
 /// before the owner's sign-in (0077) has no owner session. The sessions ended: the owner's, then
 /// the viewers'.
 pub async fn end_sessions(conn: &mut PgConnection) -> Result<(u64, u64), sqlx::Error> {
+    // A newer installation may already have sent a restored queue entry.
+    // Keep the private timeline. Reverify recipients before any new mail.
+    if has_table(conn, "request_watchlists").await? {
+        sqlx::query("DELETE FROM request_inventory_checks")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM request_watchlists")
+            .execute(&mut *conn)
+            .await?;
+    }
+    if has_table(conn, "request_recipients").await? {
+        sqlx::query("UPDATE request_updates SET mail_state='cancelled' WHERE mail_state IN ('pending','refused')")
+            .execute(&mut *conn).await?;
+        sqlx::query("DELETE FROM request_recipients")
+            .execute(&mut *conn)
+            .await?;
+    }
     let owner = if has_table(conn, "owner_sessions").await? {
         sqlx::query("DELETE FROM owner_sessions")
             .execute(&mut *conn)
@@ -562,6 +579,77 @@ END $$;"#,
             r#"REVOKE ALL ON native_request_states FROM PUBLIC;"#,
         ],
     ),
+    (
+        120,
+        &[
+            r#"REVOKE ALL ON TABLE request_approval_versions FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_approval_current FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.bind_request_approvals() FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_automatic_intents FROM PUBLIC;"#,
+        ],
+    ),
+    (
+        121,
+        &[
+            r#"REVOKE ALL ON TABLE request_targets FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.bind_request_target() FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE face_request_targets FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_plex_parts FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE face_target_parts FROM PUBLIC;"#,
+        ],
+    ),
+    (
+        122,
+        &[
+            r#"REVOKE ALL ON TABLE request_recipients FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_current_recipients FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE face_request_mail FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_updates FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_update_details FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE face_request_updates FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.record_request_update() FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_mail_choices FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.choose_request_mail() FROM PUBLIC;"#,
+        ],
+    ),
+    (
+        123,
+        &[
+            r#"REVOKE ALL ON TABLE seerr_transfers FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE seerr_transfer_history FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE seerr_transfer_reservations FROM PUBLIC;"#,
+        ],
+    ),
+    (
+        124,
+        &[
+            r#"REVOKE ALL ON TABLE face_request_decisions FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_withdrawals FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.accept_request_withdrawal() FROM PUBLIC;"#,
+        ],
+    ),
+    (
+        125,
+        &[r#"REVOKE ALL ON TABLE public.request_availability FROM PUBLIC;"#],
+    ),
+    (
+        126,
+        &[
+            r#"REVOKE ALL ON TABLE public.request_issues FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE public.face_request_issues FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.accept_request_issue() FROM PUBLIC;"#,
+        ],
+    ),
+    (
+        127,
+        &[
+            r#"REVOKE ALL ON TABLE public.request_inventory_checks FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE public.request_watchlists FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE public.face_watchlist FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE public.request_watchlist_choices FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.accept_watchlist_choice() FROM PUBLIC;"#,
+        ],
+    ),
     (89, &[r#"REVOKE ALL ON native_fulfillments FROM PUBLIC;"#]),
     (
         118,
@@ -600,6 +688,32 @@ pub async fn set_privileges(conn: &mut PgConnection, versions: &[i64]) -> Result
 
 /// The relations the migrations take every privilege of from PUBLIC.
 const CLOSED_RELATIONS: &[&str] = &[
+    "request_withdrawals",
+    "request_availability",
+    "face_request_decisions",
+    "request_issues",
+    "face_watchlist",
+    "request_watchlists",
+    "request_inventory_checks",
+    "request_watchlist_choices",
+    "face_request_issues",
+    "seerr_transfers",
+    "seerr_transfer_history",
+    "seerr_transfer_reservations",
+    "request_recipients",
+    "request_current_recipients",
+    "face_request_mail",
+    "request_updates",
+    "request_update_details",
+    "face_request_updates",
+    "request_mail_choices",
+    "request_targets",
+    "face_request_targets",
+    "request_plex_parts",
+    "face_target_parts",
+    "request_approval_current",
+    "request_approval_versions",
+    "request_automatic_intents",
     "request_portal_policy",
     "request_plex_server",
     "face_plex_enrollment",
@@ -618,6 +732,13 @@ const CLOSED_RELATIONS: &[&str] = &[
 
 /// The functions the migrations take EXECUTE of from PUBLIC.
 const CLOSED_FUNCTIONS: &[&str] = &[
+    "accept_request_withdrawal",
+    "accept_request_issue",
+    "accept_watchlist_choice",
+    "record_request_update",
+    "choose_request_mail",
+    "bind_request_target",
+    "bind_request_approvals",
     "reconfirm_requested_episode",
     "lock_request_viewer",
     "request_sessions_from_account",

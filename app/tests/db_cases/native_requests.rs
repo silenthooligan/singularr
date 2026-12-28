@@ -24,6 +24,17 @@ use std::time::{Duration, Instant};
 #[path = "native_backlog.rs"]
 mod backlog;
 
+#[path = "policy_intake.rs"]
+mod policy_intake;
+#[path = "request_availability.rs"]
+mod request_availability;
+#[path = "request_updates.rs"]
+mod request_updates;
+#[path = "seerr_migration.rs"]
+mod seerr_migration;
+#[path = "withdrawals.rs"]
+mod withdrawals;
+
 /// What a viewer asks for, as the portal writes it: the episode identified by its TMDB id.
 fn asked<'a>(
     kind: &'a str,
@@ -1598,6 +1609,8 @@ async fn approval_rollback_never_discards_a_chosen_cut() {
     assert!(applied(pool, 103).await);
     super::db::MIGRATOR.run_to(105, pool).await.unwrap();
     assert!(applied(pool, 105).await);
+    // Restore the schema required by the current HTTP handlers after testing the downgrade.
+    super::db::MIGRATOR.run(pool).await.unwrap();
     let before = get_ok(&fx.app, "/api/v1/requests/intents?scope=native").await;
     assert_eq!(before["items"][0]["nativeEdition"], "Extended");
     portal.close(fx.t).await;
@@ -1862,6 +1875,15 @@ async fn search_again_on_a_failed_request_waits_for_its_own_search() {
     assert_eq!(answer["state"], "approved", "{answer}");
     pass(&fx.st).await;
     assert_eq!(portal.both(&fx.app, &token, id).await, "approved");
+    let updates = rs::updates::feed(pool, 0).await.unwrap();
+    assert_eq!(updates.last().unwrap().event, "request.reopened");
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|u| u.event == "request.approved")
+            .count(),
+        1
+    );
     assert_eq!(failures(pool, id).await, 1);
     let decisions = decided_for(pool, id).await;
     assert_eq!(decisions.len(), 2);
@@ -2998,5 +3020,40 @@ async fn overlapping_episodes_share_only_verified_delivery() {
     for (token, id) in [(&a, one), (&b, two)] {
         assert_eq!(portal.both(&fx.app, token, id).await, "available");
     }
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn request_targets_refuse_ambiguous_or_outdated_libraries_without_monitoring() {
+    let Some(fx) = monitoring::setup("request_target_conflict").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let pool = &fx.t.pool;
+    let token = portal.viewer(pool, 5050, "Viewer", true).await;
+    sqlx::query(
+        "INSERT INTO defined_libraries(id,creation_key,definition)
+        SELECT 'alternate','alternate',definition - 'plexSource' FROM defined_libraries WHERE id='films'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+    assert_eq!(native_requests::approve_automatic(&fx.st).await.unwrap(), 0);
+    assert_eq!(portal.both(&fx.app, &token, id).await, "requested");
+    for (suffix, expected) in [
+        ("", StatusCode::CONFLICT),
+        ("?library=films", StatusCode::BAD_REQUEST),
+        ("?revision=1", StatusCode::BAD_REQUEST),
+        ("?library=films&revision=2", StatusCode::CONFLICT),
+        ("?library=series&revision=1", StatusCode::CONFLICT),
+        ("?library=alternate&revision=1", StatusCode::CONFLICT),
+    ] {
+        let (status, result) = act(&fx.app, id, &format!("approve{suffix}"), None).await;
+        assert_eq!(status, expected, "{suffix} {result}");
+    }
+    assert!(monitoring::rows(pool, 603).await.is_empty());
+    assert!(bodies(pool, "monitoring_changed").await.is_empty());
+    assert_eq!(portal.both(&fx.app, &token, id).await, "requested");
     portal.close(fx.t).await;
 }

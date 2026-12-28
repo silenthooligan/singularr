@@ -623,6 +623,32 @@ async fn episode_workflow_fails_closed_after_revocation_or_a_changed_file_and_ca
     let native = routes::router(services(&t, read.clone(), false, None));
     let accepted = request(&native, "POST", &format!("{base}/verify"), None).await;
     assert_eq!(accepted.1["state"], "available", "{}", accepted.1);
+    // The same local episode route reports the actual Plex check to this viewer only.
+    rs::set_portal_viewer(&t.pool, 5001, "Local", true)
+        .await
+        .unwrap();
+    let local = session(&face, 5001).await;
+    let local_id = intent(&face, &local, Some(8)).await;
+    let local_base = format!("/api/v1/requests/intents/{local_id}/episode");
+    for action in ["approve", "verify", "verify"] {
+        let response = request(&native, "POST", &format!("{local_base}/{action}"), None).await;
+        assert_eq!(response.0, StatusCode::OK, "{}", response.1);
+    }
+    let timeline = rs::updates::inbox(&face, &local, None).await.unwrap().0;
+    assert_eq!(
+        timeline
+            .iter()
+            .map(|u| u.stage.as_str())
+            .collect::<Vec<_>>(),
+        ["available", "approved", "created"]
+    );
+    assert!(
+        rs::updates::inbox(&face, &viewer, None)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
     // A different episode already in Plex needs no Sonarr credentials, queue or action at all.
     record_plex(&read, 7);
     let already = intent(&face, &viewer, Some(7)).await;

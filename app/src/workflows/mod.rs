@@ -7,6 +7,7 @@ pub(crate) mod comparison;
 pub mod fulfillment;
 pub(crate) mod grab;
 pub mod recovery;
+pub(crate) mod request_targets;
 pub(crate) mod routes;
 pub mod search;
 

@@ -82,6 +82,7 @@ def check(browser, base, width):
         address = "https://requests.example.test/"
         for bad in [base, address + "?token=fixture", address + "#fragment", address + "admin",
                     "https://owner:pass@example.org/", "http://requests.example.test/",
+                    "https://[::ffff:127.0.0.1]/", "https://[::ffff:7f00:1]/", "https://[::ffff:0:0]/",
                     "https://localhost:8091/", "https://127.0.0.1/", "javascript:alert(1)"]:
             replies["workspace"]["portal"] = {"url": bad}
             page.reload()

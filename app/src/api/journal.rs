@@ -368,6 +368,18 @@ pub const KINDS: &[(&str, &str)] = &[
     ("request_fulfilled", "request.fulfilled"),
     ("request_intent_shadowed", "request.asked"),
     ("request_intent_failed", "request.unreadable"),
+    ("seerr_transfer_applied", "request.transfer_applied"),
+    ("seerr_transfer_retired", "request.transfer_retired"),
+    ("seerr_transfer_reverted", "request.transfer_reverted"),
+    ("seerr_reservation_released", "request.reservation_released"),
+    ("request_recipient_invited", "request.recipient_invited"),
+    ("request_recipient_removed", "request.recipient_removed"),
+    ("request_issue_changed", "request.issue_changed"),
+    (
+        "request_watchlist_permission",
+        "request.watchlist_permission",
+    ),
+    ("request_mail_retried", "request.mail_retried"),
     ("request_account_removed", "account.removed"),
     ("album_added", "album.added"),
     ("album_removed", "album.removed"),
@@ -1384,6 +1396,56 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 Some("kept") => format!("{gone}, still allowed on {}", names.portal),
                 _ => gone.to_string(),
             }
+        }
+        "request_recipient_invited" => "Sent a viewer an email verification code".into(),
+        "request_recipient_removed" => "Removed a request email recipient".into(),
+        "request_issue_changed" => match text(b, "stage") {
+            Some("issueResolved") => "Resolved a request problem".into(),
+            _ => "A viewer reported a request problem".into(),
+        },
+        "request_watchlist_permission" => "Changed a viewer's Plex Watchlist permission".into(),
+        "request_mail_retried" => "Queued a refused request email for another attempt".into(),
+        "seerr_transfer_applied" => "Imported request settings and history".into(),
+        "seerr_transfer_retired" => {
+            "Ended Seerr reservations and kept the current request settings".into()
+        }
+        "seerr_transfer_reverted" => "Restored the previous request settings".into(),
+        "seerr_reservation_released" => "Released a previous request reservation".into(),
+        "request_target_saved" => format!(
+            "{} {} request destination {}",
+            if text(b, "kind") == Some("movie") {
+                "Movie"
+            } else {
+                "Series"
+            },
+            if text(b, "quality") == Some("4k") {
+                "4K"
+            } else {
+                "HD"
+            },
+            if flag(b, "configured") {
+                "saved"
+            } else {
+                "cleared"
+            }
+        ),
+        "request_policy_saved" => format!(
+            "Request policies saved, revision {} ({})",
+            int(b, "revision").unwrap_or_default(),
+            if flag(b, "enabled") { "active" } else { "off" }
+        ),
+        "request_intent_shadowed" if int(b, "policy_revision").is_some() => {
+            let action = match text(b, "verdict") {
+                Some("automatic") => "Automatic approval allowed at submission",
+                Some("review") => "Sent for owner review",
+                _ => "Declined by request policy",
+            };
+            let scope = if text(b, "gate") == Some("trim") {
+                ", some seasons kept"
+            } else {
+                ""
+            };
+            format!("{action}{scope}")
         }
         "request_intent_failed" => format!("Set failed, unreadable on {}", names.portal),
         "request_intent_shadowed" => {

@@ -71,6 +71,7 @@ pub struct EngineSet {
     pub play_history: Option<Arc<dyn PlayHistory>>,
     pub feeds: super::feeds::Sources,
     pub(crate) preflight: super::storage::LastPreflight,
+    pub(crate) request_preflight: super::storage::LastPreflight,
     pub(crate) listings: super::storage::ListingProofs,
     /// The key the links of releases are sealed with.
     pub sealer: super::feeds::Sealer,
@@ -491,6 +492,7 @@ impl EngineSet {
             indexers: Vec::new(),
             feeds: Default::default(),
             preflight: Default::default(),
+            request_preflight: Default::default(),
             listings: Default::default(),
             sealer: Default::default(),
             slots,

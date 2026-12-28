@@ -141,6 +141,10 @@ p { margin: 0 0 var(--mq-3); }
 .rq-rating-sources li { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; max-inline-size: 22rem; padding-block: 5px; border-block-end: 1px solid var(--mq-line); }
 .rq-rating-sources li small { grid-column: 1 / -1; }
 .rq-title-action > p { margin: 0; }
+.rq-quality { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; flex-basis: 100%; }
+.rq-quality span { color: var(--mq-text-2); font-size: var(--mq-fs-sm); }
+.rq-quality strong { background: var(--mq-surface); border: 1px solid var(--mq-line); border-radius: 6px; padding: 3px 10px; }
+.rq-quality a { display: inline-flex; align-items: center; min-block-size: 44px; }
 .rq-section-links a { padding-block: 8px; }
 .rq-tagline { color: var(--mq-text-2); font-style: italic; }
 /* Seerr's media-facts layout, using the viewer's surface and typography tokens. */
@@ -224,4 +228,28 @@ p { margin: 0 0 var(--mq-3); }
     padding: 12px 14px;
     text-align: start;
   }
+}
+
+.rq-mail fieldset {
+  display: grid; gap: 12px; justify-items: start; padding: 16px 20px;
+  border: 1px solid var(--mq-line); border-radius: 10px; background: var(--mq-raised);
+}
+.rq-mail legend { font-weight: 650; }
+.rq-mail input[name="code"] { font: inherit; min-width: 34ch; padding: 8px; }
+.rq-updates li { display: grid; grid-template-columns: 16rem 1fr; gap: 24px; }
+.rq-updates .rq-facts { margin-block-start: 5px; }
+
+@media (min-width: 901px) {
+  .rq-withdraw { margin-block-start: 12px; }
+  .rq-withdraw summary { color: var(--mq-accent); cursor: pointer; width: fit-content; }
+  .rq-withdraw form { padding: 14px 16px; margin-block-start: 8px; border: 1px solid var(--mq-line); border-radius: 10px; }
+  .rq-withdraw p { margin: 0 0 12px; }
+  .rq-request-status[data-status="withdrawn"] { background: var(--mq-raised); }
+}
+
+@media (min-width: 901px) {
+  .rq-edition { margin-block: 12px; }
+  .rq-edition summary { cursor: pointer; color: var(--mq-accent); }
+  .rq-edition label { display: flex; gap: 12px; align-items: center; margin-block: 8px; }
+  .rq-edition select { color: inherit; background: var(--mq-raised); padding: 6px 10px; border: 1px solid var(--mq-line); border-radius: 6px; }
 }

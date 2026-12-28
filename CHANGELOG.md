@@ -3,6 +3,34 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
+## Unreleased
+
+## 0.4.3 (beta)
+
+### Before upgrading
+
+- Back up PostgreSQL, your connection key and your files. Check that you can restore them. This release changes the schema. Going back means restoring that backup.
+- If you manage the Requests database role yourself, reapply [the role grants](https://github.com/silenthooligan/singularr/blob/v0.4.3/deploy/requests-role.sql) after migration. Automatic setup refreshes them at startup.
+- Let queued notification email finish first. Email still waiting from an older version is refused and stays in the delivery log.
+
+### Your files and data
+
+- Household rules, 4K requests, email to viewers and Plex Watchlist requests stay off until you set them up. Existing access and approvals stay as they are.
+- A delivered request returns to **Needs attention** when Plex no longer lists its files. No replacement is downloaded by itself.
+- A move from Seerr copies rules, account numbers and request history into Singularr's database. It leaves Seerr and its queue alone.
+- Restoring a backup cancels unsent viewer email. Viewers verify their address and turn on Watchlist requests again.
+
+### New
+
+- Rules for approval, season limits and quotas, for the household, a group or one person
+- Separate libraries for HD and 4K requests
+- A move from Seerr that you can preview and roll back
+- For viewers: updates, email, withdrawing a request, asking for a movie edition, reporting a problem and requests from a Plex Watchlist at sign-in
+- **Requests** in the sidebar holds rules, people, reports and settings. Test a rule before you save it.
+- Request updates for other applications, through the API or signed webhooks
+
+[Set up household requests](https://github.com/silenthooligan/singularr/blob/v0.4.3/docs/household-requests.md)
+
 ## 0.4.2 (beta)
 
 ### Before upgrading

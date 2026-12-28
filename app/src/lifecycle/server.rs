@@ -135,6 +135,11 @@ pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Resu
         // Even a failure before the first section was listed invalidates
         // the previous proof of absence. Never discard a known copy.
         let mut tx = deps.pool.begin().await.map_err(|e| e.to_string())?;
+        sqlx::query("DELETE FROM request_inventory_checks WHERE server=$1")
+            .bind(server.id())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
         sqlx::query("UPDATE title_server SET listed_episodes=NULL, readable_movie_parts=NULL, readable_episode_parts=NULL
                      WHERE server=$1 AND (listed_episodes IS NOT NULL OR readable_movie_parts IS NOT NULL OR readable_episode_parts IS NOT NULL)")
             .bind(server.id())
@@ -193,6 +198,8 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
     } else {
         None
     };
+    let mut complete = Vec::new();
+    let mut expected = Vec::new();
     let mut held: Vec<SectionFiles> = Vec::new();
     let mut titles: Vec<TitleServerWrite> = Vec::new();
     let mut artists = Vec::new();
@@ -206,9 +213,21 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
                     .find(|n| n.stands_for(identity.machine_id.as_deref(), &s.key, &lib.kind));
                 let mut files: Option<Vec<_>> = source.map(|_| Vec::new());
                 let mut episode_counts = Vec::new();
+                let mut coherent = true;
+                let mut keys = std::collections::HashSet::new();
                 for item in server.items(s).await.map_err(|e| e.to_string())? {
                     if item.kind != lib.kind {
+                        coherent = false;
                         continue;
+                    }
+                    if source.is_some() {
+                        coherent &= item.tmdb.is_some()
+                            && item.listed.is_empty()
+                            && keys.insert(item.rating_key.clone());
+                        if lib.kind == "movie" {
+                            coherent &= item.complete_versions
+                                && item.files.as_ref().is_some_and(|f| !f.is_empty());
+                        }
                     }
                     if let (Some(all), Some(listed)) = (files.as_mut(), item.files) {
                         all.extend(listed);
@@ -249,6 +268,30 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
                             Ok(Some(listed)) => {
                                 episode_counts
                                     .retain(|(key, _)| listed.readable_shows.contains(key));
+                                // Rows with no usable parts are absent from files. Require
+                                // the parser's per-show result and distinct episode totals too.
+                                let mut episodes = std::collections::HashMap::<
+                                    &str,
+                                    std::collections::HashSet<_>,
+                                >::new();
+                                for f in &listed.files {
+                                    if let Some(season) = f.season {
+                                        for &number in &f.episodes {
+                                            episodes
+                                                .entry(&f.item_key)
+                                                .or_default()
+                                                .insert((season, number));
+                                        }
+                                    }
+                                }
+                                coherent &= listed.complete_versions
+                                    && keys.len() == episode_counts.len()
+                                    && keys.len() == episodes.len()
+                                    && episode_counts.iter().all(|(k, n)| {
+                                        episodes
+                                            .get(k.as_str())
+                                            .is_some_and(|rows| rows.len() as i64 == *n)
+                                    });
                                 Some(listed.files)
                             }
                             Ok(None) => None,
@@ -262,6 +305,17 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
                     } else {
                         TitleKind::Movie
                     };
+                    if coherent
+                        && files.as_ref().is_some_and(|items| {
+                            !items.is_empty()
+                                && items
+                                    .iter()
+                                    .all(|f| f.readable && f.width.is_some() && f.height.is_some())
+                        })
+                    {
+                        complete.push(lib.id.clone());
+                        expected.push(files.as_ref().map_or(0, Vec::len) as i64);
+                    }
                     held.push(SectionFiles {
                         library: lib.id.clone(),
                         kind,
@@ -304,8 +358,35 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
         let inventory =
             catalog_store::write_title_server_at(tx.conn(), server.id(), &titles, native, observed)
                 .await?;
+        if server.kind() == "plex" {
+            sqlx::query("DELETE FROM request_inventory_checks WHERE server=$1")
+                .bind(server.id())
+                .execute(tx.conn())
+                .await?;
+        }
         let files =
             server_files::write_server_files(tx.conn(), server.id(), held, &deps.assess).await?;
+        if let Some(at) = observed {
+            // A catalog mismatch cannot prove absence either. Compare the actual
+            // usable inventory with the server's complete listing.
+            let checked:Vec<String>=sqlx::query_scalar(
+                "INSERT INTO request_inventory_checks(server,library_id,library_revision,observed_at)
+                 SELECT p.source,d.id,d.revision,$3 FROM defined_plex_sections p JOIN defined_libraries d ON d.id=p.id
+                 JOIN unnest($2::text[],$4::bigint[]) AS e(library,expected) ON e.library=p.library
+                 WHERE p.source=$1 AND e.expected=(SELECT count(*) FROM request_plex_parts q
+                     WHERE q.library=p.id AND q.is_4k IS NOT NULL)
+                 ON CONFLICT(library_id) DO UPDATE SET server=excluded.server,library_revision=excluded.library_revision,
+                     observed_at=excluded.observed_at
+                 RETURNING library_id")
+                .bind(server.id()).bind(&complete).bind(at).bind(&expected).fetch_all(tx.conn()).await?;
+            let complete: Vec<String> =
+                sqlx::query_scalar("SELECT library FROM defined_plex_sections WHERE id=ANY($1)")
+                    .bind(checked)
+                    .fetch_all(tx.conn())
+                    .await?;
+            crate::requests::native::reconcile_availability(&mut tx, server.id(), &complete, at)
+                .await?;
+        }
         music_store::replace_server_music(tx.conn(), server.id(), &artists, &albums, &tracks)
             .await?;
         let actor = format!("sync:{}", server.id());

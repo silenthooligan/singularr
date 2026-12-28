@@ -34,6 +34,9 @@
 //!   round starts no delivery after [`ROUND_BUDGET`], counted once the integrations' names are
 //!   looked up; what is left waits for the next round.
 
+mod request_mail;
+pub(crate) use request_mail::dedicated;
+
 use super::address::{self, Known, Network, Refusal, Scope};
 use super::message::{self, Message};
 use super::model::{self, ChannelType, Checked, Errors, Notice};
@@ -175,6 +178,14 @@ fn signed_webhook(channel: &ChannelRow) -> bool {
 fn queued_notice(channel: &ChannelRow, notice: &Notice) -> Value {
     let mut value = serde_json::to_value(notice).unwrap_or(Value::Null);
     // Private queue metadata. The sender only serializes the typed notice.
+    if (notice.event == "request.updates" || channel.kind == "email")
+        && let Some(map) = value.as_object_mut()
+    {
+        map.insert(
+            "channelRevision".into(),
+            json!(channel.updated_at.timestamp_micros()),
+        );
+    }
     if signed_webhook(channel)
         && let Some(map) = value.as_object_mut()
     {
@@ -1010,7 +1021,7 @@ impl Notifier {
                 last_event = e.id;
             }
         }
-        if !enabled {
+        if !enabled || (row.kind == "email" && row.events.is_empty()) {
             store::drop_waiting(tx.conn(), id).await?;
         }
         tx.commit().await?;
@@ -1345,6 +1356,22 @@ impl Notifier {
             let Some(last) = page.last().map(|e| e.id) else {
                 return Ok(written);
             };
+            // Combine all stages of a decision in the one delivery for this journal event.
+            // This opt-in projection also covers events with no legacy channel equivalent.
+            let ids: Vec<_> = if channels
+                .iter()
+                .any(|c| c.enabled && c.events.iter().any(|s| s == "request.updates"))
+            {
+                page.iter()
+                    .filter(|e| e.subject_type == "request_intent")
+                    .map(|e| e.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let updates = request_mail::notices(&self.pool, &ids)
+                .await
+                .map_err(|e| e.to_string())?;
             let wanted: Vec<(Event, &'static str)> = page
                 .into_iter()
                 .filter_map(|e| model::event_of(&e.kind, &e.body).map(|id| (e, id)))
@@ -1356,7 +1383,23 @@ impl Notifier {
             };
             let mut rows: Vec<NewDelivery> = Vec::new();
             for c in channels.iter().filter(|c| c.enabled) {
+                let timeline = c.events.iter().any(|id| id == "request.updates");
+                if timeline {
+                    for (&id, notice) in &updates {
+                        if id > c.last_event && model::wants(&c.events, &c.kinds, notice) {
+                            rows.push(NewDelivery {
+                                channel_id: c.id,
+                                event_id: Some(id),
+                                event: notice.event.clone(),
+                                notice: queued_notice(c, notice),
+                            });
+                        }
+                    }
+                }
                 for ((e, _), notice) in wanted.iter().zip(&notices) {
+                    if timeline && updates.contains_key(&e.id) {
+                        continue;
+                    }
                     if e.id > c.last_event && model::wants(&c.events, &c.kinds, notice) {
                         rows.push(NewDelivery {
                             channel_id: c.id,
@@ -1367,6 +1410,7 @@ impl Notifier {
                     }
                 }
             }
+            rows.sort_by_key(|r| (r.channel_id, r.event_id));
             let ids: Vec<i64> = channels.iter().map(|c| c.id).collect();
             let stored: Result<u64, sqlx::Error> = async {
                 let mut tx = self.pool.begin().await?;
@@ -1485,7 +1529,12 @@ impl Notifier {
             // Check the current row after claiming the attempt.
             let manual = d.notice.get("manualReplay").is_some();
             let current;
-            let channel = if manual {
+            let private = d.event == "request.updates"
+                || d.notice.get("channelRevision").is_some()
+                || channels
+                    .get(&d.channel_id)
+                    .is_some_and(|c| c.kind == "email");
+            let channel = if manual || private {
                 current = store::channel(&self.pool, d.channel_id)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1501,6 +1550,17 @@ impl Notifier {
                 (Some(c), _, _) if !c.enabled => Attempt::failed("Disabled"),
                 (Some(c), _, Some(ref notice)) if manual && !still_subscribed(c, d, notice) => {
                     Attempt::failed("The webhook subscription changed")
+                }
+                (Some(c), _, Some(ref notice))
+                    if private
+                        && (d.notice.get("channelRevision").and_then(Value::as_i64)
+                            != Some(c.updated_at.timestamp_micros())
+                            || !model::wants(&c.events, &c.kinds, notice)) =>
+                {
+                    Attempt {
+                        refused: true,
+                        ..Attempt::failed("The notification destination or subscription changed")
+                    }
                 }
                 (Some(c), Some(kind), Some(notice)) => {
                     let scope = Scope::of(&c.destination_by);
@@ -1587,6 +1647,10 @@ impl Notifier {
             Err(e) => tracing::warn!(error = %e, "notifications could not be dispatched"),
         }
         let sent = self.send_due(Utc::now()).await;
+        // Private request mail and optional administrator notifications are independent queues.
+        if let Err(e) = self.send_request_updates().await {
+            tracing::warn!(error=%e,"private request mail could not be processed");
+        }
         if let Err(e) = &sent {
             tracing::warn!(error = %e, "notifications could not be sent");
         }

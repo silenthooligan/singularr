@@ -18,7 +18,7 @@ pub(super) struct InboxQuery {
     pub(super) person: Option<String>,
     /// All words must match the title, requester, scope, status or quality target.
     q: Option<String>,
-    /// all, waiting, attention, moving, available or declined.
+    /// all, waiting, attention, moving, available, declined or withdrawn.
     /// Attention includes failed deliveries, stalled work and missing files.
     status: Option<String>,
     movie_page: Option<u32>,
@@ -54,7 +54,7 @@ fn sorting(raw: Option<&str>, kind: &str) -> AppResult<(String, bool)> {
         "at" => "i.at",
         "target" => "i.target",
         "status" => {
-            "array_position(ARRAY['requested','pending','attention','failed','missing','approved','searching','downloading','importing','awaitingPlex','processing','partial','available','declined'],i.status)"
+            "array_position(ARRAY['requested','pending','attention','failed','missing','approved','searching','downloading','importing','awaitingPlex','processing','partial','available','declined','withdrawn'],i.status)"
         }
         "what" if kind == "show" => "CASE WHEN i.episode IS NOT NULL THEN 1 ELSE library.asked END",
         "progress" if kind == "show" => {
@@ -88,7 +88,7 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
             .collect();
     if !matches!(
         status,
-        "all" | "waiting" | "attention" | "moving" | "available" | "declined"
+        "all" | "waiting" | "attention" | "moving" | "available" | "declined" | "withdrawn"
     ) || movie_size > 250
         || show_size > 250
         || q.movie_page == Some(0)
@@ -205,17 +205,24 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
             Vec::new()
         } else {
             sqlx::query_as::<_, InboxNative>(
-                "SELECT i.id,i.kind,i.tmdb_id,i.title,i.year,i.seasons,i.episode_number,
+                "SELECT i.id,i.kind,i.tmdb_id,i.title,i.year,i.seasons,i.episode_number,i.is_4k,
+                        coalesce(d.definition->'choices'->>'displayName',r.library_id,i.target_library) AS destination,
+                        (n.status='requested' AND i.target_revision IS NULL AND EXISTS (
+                            SELECT FROM defined_libraries candidate WHERE NOT candidate.archived AND
+                            candidate.definition->>'kind'=i.kind AND candidate.definition->'choices'->>'mode'='native'
+                            OFFSET 1)) AS choose_library,
                         i.display_name AS requested_by,i.created_at AS asked_at,i.state,
                         n.status AS native_state,n.reason AS native_reason,n.seasons AS native_seasons,
-                        r.approved_edition AS native_edition,
-                        ($2 AND n.status='requested' AND i.kind='show' AND i.episode_number IS NOT NULL
+                        r.approved_edition AS native_edition,i.preferred_edition,
+                        EXISTS(SELECT FROM request_withdrawals w WHERE w.intent_id=i.id) AS withdrawn,
+                        ($2 AND NOT EXISTS(SELECT FROM request_withdrawals w WHERE w.intent_id=i.id) AND i.target_revision IS NULL AND n.status='requested' AND i.kind='show' AND i.episode_number IS NOT NULL
                             AND EXISTS (SELECT FROM episode_fulfillment_facts f WHERE f.id=i.id AND f.state='requested'))
                             AS manager_choice,
                         CASE WHEN i.outcome #>> '{gate,result}' = 'trim'
                              THEN i.outcome #>> '{gate,reason}' END AS trimmed
                  FROM request_intents i JOIN native_request_states n ON n.id=i.id
-                 LEFT JOIN native_requests r ON r.intent_id=i.id WHERE i.id=ANY($1)"
+                 LEFT JOIN native_requests r ON r.intent_id=i.id
+                 LEFT JOIN defined_libraries d ON d.id=coalesce(r.library_id,i.target_library) WHERE i.id=ANY($1)"
             ).bind(ids).bind(show_manager).fetch_all(&state.pool).await?
         })
     } else {

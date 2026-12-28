@@ -36,7 +36,7 @@ Open **Settings → Libraries**. The **Managed by** column and the label below e
 
 ## Status
 
-**0.4.2 is a beta.** Start with [one familiar title](docs/configuration.md#check-one-title-on-desktop). Check its folder, profile, download route and playback before switching another library. Keep a [tested backup](docs/backup.md) and leave existing managers available until you have checked recovery. See the [changelog](CHANGELOG.md) for upgrade notes and the [roadmap](docs/roadmap.md) for coverage.
+**0.4.3 is a beta.** Start with [one familiar title](docs/configuration.md#check-one-title-on-desktop). Check its folder, profile, download route and playback before switching another library. Keep a [tested backup](docs/backup.md) and leave existing managers available until you have checked recovery. See the [changelog](CHANGELOG.md) for upgrade notes and the [roadmap](docs/roadmap.md) for coverage.
 
 ## Contributing
 
@@ -50,7 +50,7 @@ edition or episode, the service handling it and its state.
 
 **Singularr Requests** lets viewers sign in with Plex, browse titles, and record a request for a
 movie, selected seasons, or one episode. Open **Choose an episode** on a season to see individual
-episodes and their availability. Your request history shows the exact episode you chose. The owner manages portal access from **Requests → Viewer access**. Viewers sign in with Plex. A connected Sonarr can import a completed episode download, and Singularr can confirm an existing episode directly in Plex. [Request fulfillment in Singularr](https://github.com/silenthooligan/singularr/issues/47)
+episodes and their availability. Your request history shows the exact episode you chose. Owners manage invitations in **Requests > People** and choose enrollment in **Requests > Portal settings**. [Move requests from Seerr](docs/household-requests.md#move-requests-from-seerr). Viewers sign in with Plex. A connected Sonarr can import a completed episode download, and Singularr can confirm an existing episode directly in Plex. [Request fulfillment in Singularr](https://github.com/silenthooligan/singularr/issues/47)
 
 ## Features
 
@@ -120,13 +120,13 @@ release's tag. Either command below checks an image before it runs: the first ne
 later, the second the GitHub CLI.
 
 ```bash
-cosign verify ghcr.io/silenthooligan/singularr:0.4.2 \
-  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.4.2 \
+cosign verify ghcr.io/silenthooligan/singularr:0.4.3 \
+  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.4.3 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.4.2 \
+gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.4.3 \
   --repo silenthooligan/singularr \
   --signer-workflow silenthooligan/singularr/.github/workflows/docker.yml \
-  --source-ref refs/tags/v0.4.2
+  --source-ref refs/tags/v0.4.3
 ```
 
 For another release, change the version in the image, in the identity (`@refs/tags/v<version>`) and

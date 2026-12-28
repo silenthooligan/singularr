@@ -316,7 +316,9 @@
           <section class="mq-panel" id="more-protections"><div class="mq-panel-head"><h3>Protections</h3><span class="mq-tag">${fmt.num(protections.length)}</span></div>
             <div class="mq-panel-body">${protections.length ? html`<ul class="rl-plain">${protections.map(p => html`<li><b>${fmt.cap(p.label || p.id)}</b>
               <small>${[p.tags?.length ? `Tags ${p.tags.join(', ')}` : '', p.current ? sentence(p.current) : '', p.titles ? MQ.plural(p.titles, 'title') : ''].filter(Boolean).join(' · ')}</small></li>`)}</ul>` : html`<p class="muted">None</p>`}</div></section>
-          <section class="mq-panel" id="more-requests"><div class="mq-panel-head"><h3>Request rules</h3></div>
+          <section class="mq-panel" id="more-requests"><div class="mq-panel-head"><h3>Request rules</h3>
+            ${MQ.live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches ?
+              html`<a class="mq-btn mq-btn--sm" href="${MQ.to('requests', null, { tab: 'policies' })}">Edit household policies</a>` : ''}</div>
             <div class="mq-panel-body">${requestRules.length ? html`<ul class="rl-plain">${requestRules.map(r => html`<li><b>${r.label}</b><small>${r.description || ''}</small>${MQ.stateDot(r.enabled === false ? 'declined' : 'available', r.enabled === false ? 'Off' : 'On')}</li>`)}</ul>` : html`<p class="muted">None</p>`}</div></section>
           <section class="mq-panel" id="more-policy"><div class="mq-panel-head"><h3>Compiled policy</h3></div>
             <div class="mq-panel-body">${policy ? html`${MQ.kv([['Name', policy.name], ['Version', policy.version], ['Source', policy.source], ['Hash', html`<code>${String(policy.hash || '').slice(0, 16)}</code>`], ['Traits', fmt.num((policy.policy?.traits || []).length)], ['Quality profiles', fmt.num((policy.policy?.lanes || []).length)]])}

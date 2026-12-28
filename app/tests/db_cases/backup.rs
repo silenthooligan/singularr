@@ -219,6 +219,59 @@ async fn seed_owner_keys(pool: &PgPool, key: &CredentialKey) {
     .unwrap();
 }
 
+async fn seed_pending_request_mail(pool: &PgPool) {
+    use singularr::{
+        face::session::{new_token, token_sha256},
+        requests::store as rs,
+    };
+    rs::set_portal_viewer(pool, 7012, "Viewer", true)
+        .await
+        .unwrap();
+    let token = new_token();
+    rs::insert_session(
+        pool,
+        &token_sha256(&token),
+        7012,
+        chrono::Utc::now() + chrono::Duration::hours(1),
+    )
+    .await
+    .unwrap();
+    rs::insert_intent(
+        pool,
+        &token,
+        &rs::IntentWrite {
+            kind: "movie",
+            tmdb_id: 603,
+            seasons: &[],
+            episode_number: None,
+            episode_tmdb_id: None,
+            episode_tvdb_id: None,
+            title: Some("Request fixture"),
+            year: None,
+        },
+    )
+    .await
+    .unwrap();
+    rs::end_session(pool, &token).await.unwrap();
+    sqlx::raw_sql("INSERT INTO request_watchlists
+            (plex_account_id,generation,portal_revision,movies,shows,follow_movies,baseline,seen)
+        SELECT a.plex_account_id,a.generation,p.revision,true,false,true,true,ARRAY['movie:example']
+        FROM request_viewer_access a CROSS JOIN request_portal_policy p WHERE a.plex_account_id=7012;
+        INSERT INTO request_inventory_checks(server,library_id,library_revision,observed_at)
+            VALUES ('plex','test_library',1,now());
+        WITH channel AS (
+        INSERT INTO notification_channels(type,name,created_by,updated_by,destination_by)
+        VALUES('email','Private','user:fixture','user:fixture','user:fixture') RETURNING id,updated_at
+    ), recipient AS (
+        INSERT INTO request_recipients(plex_account_id,generation,portal_revision,channel_id,channel_revision,expires_at,verified_at,decisions)
+        SELECT a.plex_account_id,a.generation,p.revision,c.id,c.updated_at,now(),now(),true
+        FROM channel c CROSS JOIN request_viewer_access a CROSS JOIN request_portal_policy p WHERE a.plex_account_id=7012
+        RETURNING id)
+        INSERT INTO request_updates(event_id,intent_id,stage,happened_at,recipient_id,mail_state)
+        SELECT 1,i.id,'approved',now(),r.id,'pending' FROM recipient r CROSS JOIN request_intents i WHERE i.plex_account_id=7012")
+        .execute(pool).await.unwrap();
+}
+
 /// What a workspace holds besides its catalog: a setting, a key with narrowed grants, a rule,
 /// plays, a run, and acts pending, sending and confirmed.
 async fn seed_workspace(pool: &PgPool) {
@@ -417,6 +470,7 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
     seed_sealed(&source.pool, &key, &listener.url()).await;
     seed_owner_keys(&source.pool, &key).await;
     seed_workspace(&source.pool).await;
+    seed_pending_request_mail(&source.pool).await;
     // The index pass of a start fills the search tables a backup leaves out.
     let st = state_on(&source.pool, journal.clone(), &[], recorded.clone());
     let report = singularr::search::index::pass(&source.pool, &st.search, &st.metadata)
@@ -544,6 +598,36 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
                 assert!(
                     rows_of(&target.pool, table, "true").await.is_empty(),
                     "{table}"
+                );
+            }
+            "request_recipients" | "request_watchlists" | "request_inventory_checks" => {
+                assert_eq!(
+                    rows_of(&source.pool, table, "true").await.len(),
+                    1,
+                    "{table}"
+                );
+                assert!(
+                    rows_of(&target.pool, table, "true").await.is_empty(),
+                    "{table}"
+                );
+            }
+            "request_updates" => {
+                assert_eq!(
+                    rows_of(&source.pool, table, "t.mail_state='pending'")
+                        .await
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    rows_of(&target.pool, table, "t.mail_state='cancelled'")
+                        .await
+                        .len(),
+                    1
+                );
+                assert!(
+                    rows_of(&target.pool, table, "t.mail_state='pending'")
+                        .await
+                        .is_empty()
                 );
             }
             "plays" => assert_eq!(rows_of(&target.pool, table, "true").await, plays_before),
@@ -682,6 +766,16 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
     assert!(args.contains("--snapshot="), "{args}");
     assert!(args.contains("--single-transaction"), "{args}");
 
+    // The standalone role fixture below requires an empty intake queue.
+    // Only discard this test's synthetic mail receipt after verifying recovery.
+    assert_eq!(
+        sqlx::query("DELETE FROM request_intents WHERE plex_account_id=7012")
+            .execute(&target.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
     // The portal's role, kept at the next start, reads what it read before.
     super::requests_portal::the_face_role_holds(target, &journal, &recorded).await;
     scratch.drop_db().await;

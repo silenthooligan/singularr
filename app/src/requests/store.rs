@@ -13,8 +13,15 @@ use chrono::{DateTime, Utc};
 use sqlx::types::Json;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
 
+pub mod approvals;
 mod passes;
 mod portal;
+pub mod targets;
+pub mod transfer;
+pub mod updates;
+pub mod watchlists;
+
+pub const REQUESTS_PER_HOUR: usize = 10;
 
 pub use portal::*;
 
@@ -787,10 +794,12 @@ pub async fn write_face_settings(
     .map(|_| ())
 }
 
-const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind,
-        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at,
-        CASE WHEN jsonb_typeof(outcome) = 'object' THEN outcome - '_delivery' ELSE outcome END AS outcome,
-        (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state,
+const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind, is_4k,
+        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, preferred_edition,
+        CASE WHEN jsonb_typeof(outcome) = 'object' THEN outcome - '_delivery' - 'policy' ELSE outcome END AS outcome,
+        (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id
+           AND NOT EXISTS(SELECT FROM request_withdrawals w WHERE w.intent_id=f.id)) AS episode_state,
+        EXISTS(SELECT FROM request_withdrawals w WHERE w.intent_id=request_intents.id) AS withdrawn,
         (SELECT m.status FROM native_request_states m WHERE m.id=request_intents.id) AS native_state,
         (SELECT m.reason FROM native_request_states m WHERE m.id=request_intents.id) AS native_reason,
         (SELECT m.seasons FROM native_request_states m WHERE m.id=request_intents.id) AS native_seasons
@@ -928,6 +937,71 @@ pub(super) async fn pending_show_through(
     qb.build_query_as().fetch_all(conn).await
 }
 
+/// Parallel submissions across different titles share one allowance. For a policy receipt
+/// settle all earlier Singularr rows of the same kind before deciding it, in receipt order.
+pub(super) async fn policy_queue(
+    conn: &mut PgConnection,
+    intent: &RequestIntent,
+) -> Result<Option<Vec<RequestIntent>>, sqlx::Error> {
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM request_intents i
+           JOIN request_intents e USING(plex_account_id,kind)
+           JOIN request_approval_versions v ON v.revision=e.approval_revision
+           WHERE i.id=$1 AND v.enabled AND e.state='new' AND e.seerr_user_id IS NULL
+             AND (e.created_at,e.id)<=(i.created_at,i.id))",
+    )
+    .bind(intent.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !enabled {
+        return Ok(None);
+    }
+    // A linked request has its own preparation and delivery. Never have that path
+    // settle an earlier local policy receipt out of order. The worker visits it first.
+    if intent.seerr_user_id.is_some() {
+        return Ok(Some(Vec::new()));
+    }
+    sqlx::query("SELECT lock_request_viewer(plex_account_id) FROM request_intents WHERE id=$1")
+        .bind(intent.id)
+        .execute(&mut *conn)
+        .await?;
+    let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
+    qb.push(" WHERE state='new' AND seerr_user_id IS NULL AND kind=").push_bind(&intent.kind)
+        .push(" AND plex_account_id=(SELECT plex_account_id FROM request_intents WHERE state='new' AND id=")
+        .push_bind(intent.id).push(") AND (created_at,id)<=(").push_bind(intent.asked_at)
+        .push(",").push_bind(intent.id).push(") ORDER BY created_at,id");
+    qb.build_query_as().fetch_all(conn).await.map(Some)
+}
+
+pub(super) async fn held_policy_seasons(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Vec<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT h.season FROM request_intents i
+         JOIN request_intents e USING(plex_account_id,tmdb_id,is_4k)
+         CROSS JOIN LATERAL unnest(e.seasons) AS h(season)
+         LEFT JOIN native_requests n ON n.intent_id=e.id
+         WHERE i.id=$1 AND e.kind='show' AND e.seerr_user_id IS NULL
+           AND (e.created_at,e.id)<(i.created_at,i.id) AND e.state='shadow'
+           AND e.outcome->'gate'->>'result' IN ('approve','trim','exempt','not_gated')
+           AND (e.outcome->'gate'->'approved') @> to_jsonb(ARRAY[h.season])
+           AND n.state IS DISTINCT FROM 'declined'
+           AND NOT EXISTS (SELECT FROM request_availability ra WHERE ra.intent_id=e.id
+              AND ra.season=h.season AND ra.retired)
+         UNION
+         SELECT unnest(h.seasons) AS season FROM request_intents i
+         JOIN seerr_transfer_reservations h USING(plex_account_id,tmdb_id,kind,is_4k)
+         WHERE i.id=$1 AND i.approval_revision>=h.applied_revision
+           AND (h.reverted_revision IS NULL OR i.approval_revision<h.reverted_revision)
+           AND (h.released_revision IS NULL OR i.approval_revision<h.released_revision)
+         ORDER BY season",
+    )
+    .bind(id)
+    .fetch_all(conn)
+    .await
+}
+
 /// Only accepted seasons occupy a slot. A trimmed receipt contributes its approved subset; one the
 /// owner declined (a Native request, #66) none. Account identity comes from the receipt,
 /// including when its connected mapping changed.
@@ -944,6 +1018,8 @@ pub(super) async fn held_portal_seasons(
            AND earlier.state = 'shadow'
            AND earlier.outcome -> 'gate' ->> 'result' IN ('approve', 'trim', 'exempt', 'not_gated')
            AND (earlier.outcome -> 'gate' -> 'approved') @> to_jsonb(ARRAY[h.season])
+           AND NOT EXISTS (SELECT FROM request_availability ra WHERE ra.intent_id=earlier.id
+              AND ra.season=h.season AND ra.retired)
            AND NOT EXISTS (SELECT FROM native_requests n
                            WHERE n.intent_id = earlier.id AND n.state = 'declined')
          ORDER BY h.season",
@@ -1087,7 +1163,35 @@ pub const REQUEST_SESSIONS: FaceGrant = FaceGrant {
 /// Every view the portal reads: the one list its statements below, its readiness
 /// ([`face_ready`]), the role script's grants and the doctor's reading of the role
 /// ([`role_state`]) are made from or checked against.
-pub const FACE_READS: [FaceGrant; 10] = [
+pub const FACE_READS: [FaceGrant; 17] = [
+    FaceGrant {
+        relation: "face_watchlist",
+        columns: "revision, movies, shows, follow_movies, follow_shows, baseline, seen, scan_offset, checked_at, last_result",
+    },
+    FaceGrant {
+        relation: "face_request_issues",
+        columns: "intent_id, category, resolved_at",
+    },
+    FaceGrant {
+        relation: "face_request_decisions",
+        columns: "intent_id, withdrawn, can_withdraw, verdict, charged, remaining, days, season_cap, preferred_edition, approved_edition, asked, kept",
+    },
+    FaceGrant {
+        relation: "face_request_mail",
+        columns: "id, verified, decisions, availability",
+    },
+    FaceGrant {
+        relation: "face_request_updates",
+        columns: "id, intent_id, stage, happened_at, kind, tmdb_id, title, is_4k, episode_number, seasons, kept, decision",
+    },
+    FaceGrant {
+        relation: "face_target_parts",
+        columns: "kind, tmdb_id, is_4k, season_number, episode_number",
+    },
+    FaceGrant {
+        relation: "face_request_targets",
+        columns: "kind, is_4k, revision, whole, episode",
+    },
     FaceGrant {
         relation: "face_plex_enrollment",
         columns: "revision",
@@ -1104,7 +1208,26 @@ pub const FACE_READS: [FaceGrant; 10] = [
 ];
 
 /// Every table the portal inserts into, each from a sequence `<table>_id_seq`.
-pub const FACE_INSERTS: [FaceGrant; 2] = [REQUEST_INTENTS, REQUEST_SESSIONS];
+pub const FACE_INSERTS: [FaceGrant; 6] = [
+    FaceGrant {
+        relation: "request_watchlist_choices",
+        columns: "revision, command, items",
+    },
+    FaceGrant {
+        relation: "request_issues",
+        columns: "intent_id, category",
+    },
+    FaceGrant {
+        relation: "request_withdrawals",
+        columns: "intent_id",
+    },
+    REQUEST_INTENTS,
+    REQUEST_SESSIONS,
+    FaceGrant {
+        relation: "request_mail_choices",
+        columns: "recipient, proof, decisions, availability",
+    },
+];
 
 /// The sign-out's function (migration 0062), the one function the portal calls.
 pub const END_FACE_SESSION: &str = "public.end_face_session()";
@@ -1141,6 +1264,7 @@ pub async fn face_session(pool: &PgPool, token: &str) -> Result<Option<FaceSessi
 pub async fn portal_viewers(pool: &PgPool) -> Result<Vec<PortalViewer>, sqlx::Error> {
     sqlx::query_as(
         "SELECT a.plex_account_id, a.display_name, a.allowed, a.source,
+                a.seerr_user_id IS NOT NULL AS seerr_linked,
                 COALESCE(g.auto_approve, false) AS auto_approve
          FROM request_viewer_access a
          LEFT JOIN request_viewer_grants g ON g.plex_account_id = a.plex_account_id
@@ -1169,7 +1293,7 @@ pub async fn retain_synced_viewer(
                 true, 0, false
          FROM request_viewer_access WHERE plex_account_id = $1 AND allowed AND source = 'seerr'
          ON CONFLICT (plex_account_id) DO NOTHING
-         RETURNING plex_account_id, display_name, allowed, 'native'::text AS source, auto_approve",
+         RETURNING plex_account_id, display_name, allowed, 'native'::text AS source, auto_approve, true AS seerr_linked",
     )
     .bind(plex_account_id)
     .fetch_optional(&mut *tx)
@@ -1208,6 +1332,35 @@ pub async fn set_portal_viewer(
     .bind(allowed)
     .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
+    Ok(viewer)
+}
+
+/// Approval is never a grant. Serialize with routing, household policy and account changes.
+pub async fn change_individual_approval(
+    pool: &PgPool,
+    id: i64,
+    value: bool,
+) -> Result<Option<PortalViewer>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    bound_lock_waits(&mut tx, std::time::Duration::from_secs(3)).await?;
+    sqlx::query("SELECT revision FROM request_portal_policy FOR SHARE")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT revision FROM request_approval_current FOR SHARE")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT lock_request_viewer($1)")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let viewer=sqlx::query_as("UPDATE request_viewer_grants g SET auto_approve=$2
+        FROM request_viewer_access a
+        WHERE g.plex_account_id=$1 AND g.allowed AND a.plex_account_id=g.plex_account_id
+        AND a.source='native' AND a.seerr_user_id IS NULL
+        AND EXISTS(SELECT FROM request_approval_current JOIN request_approval_versions USING(revision) WHERE NOT enabled)
+        RETURNING g.plex_account_id,g.display_name,g.allowed,a.source,false AS seerr_linked,g.auto_approve")
+        .bind(id).bind(value).fetch_optional(&mut *tx).await?;
     tx.commit().await?;
     Ok(viewer)
 }
@@ -1354,7 +1507,7 @@ pub async fn face_episode_states(
                     CASE WHEN needs_identity THEN 'needsIdentity'
                          WHEN status IN ('new','shadow') THEN 'recorded' ELSE status END AS state
              FROM {mine}
-             WHERE tmdb_id=$1 AND seasons=ARRAY[$2] AND source='intent' AND episode_number IS NOT NULL
+             WHERE tmdb_id=$1 AND NOT is_4k AND seasons=ARRAY[$2] AND source='intent' AND episode_number IS NOT NULL
                AND (status IN ('new','shadow','requested','approved','importing','awaitingPlex','available')
                     OR (native AND status IN ('downloading','declined','failed') AND gate IS NOT NULL))
                AND gate IS DISTINCT FROM 'decline'
@@ -1942,7 +2095,37 @@ pub async fn submit_intent(
     w: &IntentWrite<'_>,
     limit: i64,
 ) -> Result<Submitted, sqlx::Error> {
+    submit_for_quality(pool, token, w, limit, None).await
+}
+
+pub async fn submit_for_quality(
+    pool: &PgPool,
+    token: &str,
+    w: &IntentWrite<'_>,
+    limit: i64,
+    four_k: Option<i64>,
+) -> Result<Submitted, sqlx::Error> {
+    submit_preference(pool, token, w, limit, four_k, None).await
+}
+
+/// Only the owner's later approval can choose a cut. A preference always waits for review.
+pub async fn submit_preference(
+    pool: &PgPool,
+    token: &str,
+    w: &IntentWrite<'_>,
+    limit: i64,
+    four_k: Option<i64>,
+    preference: Option<&str>,
+) -> Result<Submitted, sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
+    sqlx::query("SELECT set_config('singularr.edition_preference',$1,true)")
+        .bind(preference.unwrap_or_default())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT set_config('singularr.request_4k',$1,true)")
+        .bind(four_k.map(|r| r.to_string()).unwrap_or_default())
+        .execute(&mut *tx)
+        .await?;
     if !record_intent(&mut tx, w).await? {
         tx.commit().await?;
         return Ok(Submitted::Unchanged);
@@ -2120,6 +2303,17 @@ mod tests {
         let mut listed: Vec<&str> = FACE_READS.iter().map(|r| r.relation).collect();
         listed.sort_unstable();
         assert_eq!(granted, listed);
+        let overlay = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tools/public/overlay/deploy/requests-role.sql");
+        if overlay.exists() {
+            let packaged = std::fs::read_to_string(overlay).unwrap();
+            let mut views = between(&packaged, "\nGRANT SELECT ON ", " TO ")
+                .split(',')
+                .map(str::trim)
+                .collect::<Vec<_>>();
+            views.sort_unstable();
+            assert_eq!(views, listed);
+        }
         for insert in FACE_INSERTS {
             let line = format!(") ON {} TO", insert.relation);
             let at = script

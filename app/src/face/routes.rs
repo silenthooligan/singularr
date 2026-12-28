@@ -40,10 +40,9 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 pub const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self' https://image.tmdb.org; font-src 'self'; manifest-src 'self'; form-action 'self' https://app.plex.tv; base-uri 'none'; frame-ancestors 'none'";
 
 /// New requests one person may make in an hour (the database refuses more than 30).
-pub const REQUESTS_PER_HOUR: usize = 10;
+pub use requests_store::REQUESTS_PER_HOUR;
 
-/// Form and query keys that would ask for 4K. The face is HD only; a request that carries one
-/// is refused.
+/// Legacy aliases cannot stand in for the explicit revision on a 4K form.
 pub const FOUR_K_KEYS: &[&str] = &["4k", "is4k", "is_4k", "uhd", "quality", "tier"];
 
 /// Sign-in starts one client may make: 5 at once, one more every 2 minutes.
@@ -200,6 +199,13 @@ pub fn router(state: FaceState) -> Router {
         .route("/movie/{tmdb}/request", post(movie_request))
         .route("/show/{tmdb}/request", post(show_request))
         .route("/requests", get(my_requests))
+        .route("/requests/withdraw", post(withdraw))
+        .route("/requests/report", post(report_issue))
+        .route("/requests/watchlist", post(choose_watchlist))
+        .route(
+            "/requests/updates",
+            get(request_updates).post(save_request_mail),
+        )
         .route("/assets/requests.css", get(stylesheet))
         .route("/assets/fonts/{file}", get(font))
         .route("/brand/{file}", get(brand))
@@ -345,6 +351,7 @@ async fn rules(state: &FaceState) -> Option<FaceRules> {
 fn shell<'a>(person: &'a FaceSession, rules: Option<&'a FaceRules>, here: Here) -> Shell<'a> {
     Shell {
         person,
+        quality: Default::default(),
         owner_url: rules.and_then(|r| r.owner_url.as_deref()),
         here,
         poster_sources: None,
@@ -544,7 +551,7 @@ async fn title_page(
     tmdb_id: i64,
     message: Option<&str>,
 ) -> Response {
-    title_page_with_selection(state, headers, kind, tmdb_id, message, None).await
+    title_page_with_selection(state, headers, kind, tmdb_id, message, None, false).await
 }
 
 async fn title_page_with_selection(
@@ -554,10 +561,20 @@ async fn title_page_with_selection(
     tmdb_id: i64,
     message: Option<&str>,
     selection: Option<&[i32]>,
+    four_k: bool,
 ) -> Response {
-    let (me, _) = signed_in!(state, headers);
+    let (me, token) = signed_in!(state, headers);
+    let target =
+        match requests_store::targets::viewer(&state.pool, &token, kind.as_str(), tmdb_id, four_k)
+            .await
+        {
+            Ok(t) if !four_k || t.options.four_k.is_some() => t,
+            Ok(_) => return quality_changed(),
+            Err(e) => return failed(e, "the request quality could not be checked"),
+        };
     let rules = rules(state).await;
     let mut shell = shell(&me, rules.as_ref(), Here::Title);
+    shell.quality = target.options;
     shell.poster_sources = poster_sources(headers);
     let mut t = match state
         .tmdb
@@ -599,7 +616,11 @@ async fn title_page_with_selection(
         requests_store::face_artwork(&state.pool, &ids)
     );
     t.details.artwork = art.unwrap_or_default();
-    let title_state = marks.get(&key).cloned();
+    let title_state = if target.scoped {
+        target.movie().map(str::to_owned)
+    } else {
+        marks.get(&key).cloned()
+    };
     for card in t
         .details
         .recommended
@@ -624,7 +645,16 @@ async fn title_page_with_selection(
         &mut readings,
         RatingSource::tmdb(&key.0, tmdb_id, t.vote_average, t.vote_count),
     );
-    let season_states: HashMap<i32, String> = if kind == TitleKind::Show {
+    let season_states: HashMap<i32, String> = if target.scoped {
+        t.seasons
+            .iter()
+            .filter_map(|s| {
+                target
+                    .season(s.number, s.episodes)
+                    .map(|v| (s.number, v.to_string()))
+            })
+            .collect()
+    } else if kind == TitleKind::Show {
         match requests_store::face_seasons(&state.pool, tmdb_id).await {
             Ok(rows) => rows.into_iter().collect(),
             Err(e) => return failed(e, "the season availability could not be read"),
@@ -672,12 +702,37 @@ async fn title_page_with_selection(
     )
 }
 
+fn quality_changed() -> Response {
+    html_response(
+        StatusCode::CONFLICT,
+        html::message(
+            None,
+            "Check request quality",
+            "This quality is no longer available for your selection. Reopen the title to review your choices. Nothing was sent.",
+        ),
+    )
+}
+
+fn four_k_page(query: &[(String, String)]) -> bool {
+    matches!(query,[(key,value)] if key=="format" && value=="4k")
+}
+
 async fn movie_page(
     State(state): State<FaceState>,
     headers: HeaderMap,
     Path(tmdb): Path<i64>,
+    Query(query): Query<Vec<(String, String)>>,
 ) -> Response {
-    title_page(&state, &headers, TitleKind::Movie, tmdb, None).await
+    title_page_with_selection(
+        &state,
+        &headers,
+        TitleKind::Movie,
+        tmdb,
+        None,
+        None,
+        four_k_page(&query),
+    )
+    .await
 }
 
 async fn show_page(
@@ -686,6 +741,18 @@ async fn show_page(
     Path(tmdb): Path<i64>,
     Query(query): Query<Vec<(String, String)>>,
 ) -> Response {
+    if four_k_page(&query) {
+        return title_page_with_selection(
+            &state,
+            &headers,
+            TitleKind::Show,
+            tmdb,
+            None,
+            None,
+            true,
+        )
+        .await;
+    }
     // Only a single season parameter can propose a whole HD season.
     // An ambiguous link must also suppress the single-season default.
     let season = match query.as_slice() {
@@ -703,6 +770,7 @@ async fn show_page(
         tmdb,
         None,
         Some(season.as_slice()),
+        false,
     )
     .await
 }
@@ -786,10 +854,19 @@ async fn episode_page(
     State(state): State<FaceState>,
     headers: HeaderMap,
     Path((tmdb, number)): Path<(i64, i32)>,
+    Query(query): Query<Vec<(String, String)>>,
 ) -> Response {
     let (me, token) = signed_in!(state, headers);
     let rules = rules(&state).await;
-    let shell = shell(&me, rules.as_ref(), Here::Title);
+    let mut shell = shell(&me, rules.as_ref(), Here::Title);
+    let four_k = four_k_page(&query);
+    let target =
+        match requests_store::targets::viewer(&state.pool, &token, "show", tmdb, four_k).await {
+            Ok(t) if !four_k || t.options.four_k.is_some() => t,
+            Ok(_) => return quality_changed(),
+            Err(e) => return failed(e, "the episode quality could not be checked"),
+        };
+    shell.quality = target.options;
     let season = match season_metadata(&state, tmdb, number).await {
         Ok(Some(s)) => s,
         Ok(None) => {
@@ -809,6 +886,18 @@ async fn episode_page(
             );
         }
     };
+    if target.scoped {
+        return html_response(
+            StatusCode::OK,
+            html::episode_picker(
+                &shell,
+                tmdb,
+                &season,
+                &target.episodes(number),
+                target.season(number, season.episodes.len() as i32),
+            ),
+        );
+    }
     let episodes =
         match requests_store::face_episode_states(&state.pool, &token, tmdb, number).await {
             Ok(rows) => rows.into_iter().collect(),
@@ -829,7 +918,7 @@ async fn episode_page(
 }
 
 /// A request for a title from `who`, the signed-in person and their token: checked, then
-/// recorded as an intent. HD only.
+/// recorded as an intent. A 4K form carries the exact revision offered to this viewer.
 async fn request_title(
     state: &FaceState,
     headers: &HeaderMap,
@@ -842,10 +931,12 @@ async fn request_title(
     let (me, token) = (&who.0, who.1.as_str());
     let pairs = form_pairs(body);
     let query = form_pairs(raw_query.unwrap_or(""));
-    if query
-        .iter()
-        .any(|(key, _)| matches!(key.as_str(), "episode" | "seasons"))
-    {
+    if query.iter().any(|(key, _)| {
+        matches!(
+            key.as_str(),
+            "episode" | "seasons" | "request4k" | "format" | "preference"
+        )
+    }) {
         return html_response(
             StatusCode::BAD_REQUEST,
             html::message(
@@ -862,9 +953,42 @@ async fn request_title(
     {
         return html_response(
             StatusCode::BAD_REQUEST,
-            html::message(None, "HD only", "Requests are HD only."),
+            html::message(
+                None,
+                "Check request quality",
+                "Choose an available quality on the title page.",
+            ),
         );
     }
+    let mut preferences = pairs.iter().filter(|(key, _)| key == "preference");
+    let preference = match preferences.next() {
+        None => None,
+        Some((_, v))
+            if kind == TitleKind::Movie
+                && me.seerr_user_id.is_none()
+                && preferences.next().is_none() =>
+        {
+            match v.as_str() {
+                "" => None,
+                "Director's cut" | "Extended" | "Theatrical" | "Unrated" => Some(v.as_str()),
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let mut choices = pairs.iter().filter(|(k, _)| k == "request4k");
+    let requested = match choices.next() {
+        None => None,
+        Some((_, value)) => match value.parse::<i64>() {
+            Ok(revision)
+                if revision > 0 && value == &revision.to_string() && choices.next().is_none() =>
+            {
+                Some(revision)
+            }
+            _ => return quality_changed(),
+        },
+    };
+    let four_k = requested.is_some();
     let mut episodes = pairs.iter().filter(|(k, _)| k == "episode");
     let episode_number = match episodes.next() {
         None => None,
@@ -887,6 +1011,24 @@ async fn request_title(
             number
         }
     };
+    let target =
+        match requests_store::targets::viewer(&state.pool, token, kind.as_str(), tmdb_id, four_k)
+            .await
+        {
+            Ok(t)
+                if !four_k
+                    || (t.options.four_k == requested
+                        && if episode_number.is_some() {
+                            t.options.episode
+                        } else {
+                            t.options.whole
+                        }) =>
+            {
+                t
+            }
+            Ok(_) => return quality_changed(),
+            Err(e) => return failed(e, "the selected quality could not be checked"),
+        };
     let t = match state.tmdb.details(kind, tmdb_id).await {
         Ok(Some(t)) => t,
         Ok(None) => {
@@ -908,7 +1050,13 @@ async fn request_title(
         }
     };
     // Already here, or already asked for: say so, ask nothing.
-    let marks = states(state, &[tmdb_id]).await;
+    let present = if target.scoped {
+        target.movie().is_some()
+    } else {
+        states(state, &[tmdb_id])
+            .await
+            .contains_key(&(kind.as_str().to_owned(), tmdb_id))
+    };
     let mut seasons: Vec<i32> = Vec::new();
     let mut provider_ids = None;
     let mut reconfirm = false;
@@ -928,11 +1076,21 @@ async fn request_title(
             );
         }
         let listed: Vec<i32> = t.seasons.iter().map(|s| s.number).collect();
-        let taken: HashMap<i32, String> =
+        let taken: HashMap<i32, String> = if target.scoped {
+            t.seasons
+                .iter()
+                .filter_map(|s| {
+                    target
+                        .season(s.number, s.episodes)
+                        .map(|v| (s.number, v.to_string()))
+                })
+                .collect()
+        } else {
             match requests_store::face_seasons(&state.pool, tmdb_id).await {
                 Ok(rows) => rows.into_iter().collect(),
                 Err(e) => return failed(e, "the season availability could not be read"),
-            };
+            }
+        };
         let mut changed = false;
         for (_, value) in pairs.iter().filter(|(key, _)| key == "seasons") {
             let number = value.trim().parse::<i32>().ok().filter(|n| {
@@ -960,6 +1118,7 @@ async fn request_title(
                     "Some seasons could not be requested. Review your selection. Nothing was sent.",
                 ),
                 Some(&seasons),
+                four_k,
             )
             .await;
         }
@@ -971,6 +1130,7 @@ async fn request_title(
                 tmdb_id,
                 Some("Choose a season that is not available or requested."),
                 Some(&seasons),
+                four_k,
             )
             .await;
         }
@@ -989,7 +1149,12 @@ async fn request_title(
                 Ok(ids) => Some(ids),
                 Err((status, body)) => return html_response(status, body),
             };
-            match requests_store::face_episode_states(&state.pool, token, tmdb_id, season).await {
+            let readings = if target.scoped {
+                Ok(target.episodes(season).into_iter().collect::<Vec<_>>())
+            } else {
+                requests_store::face_episode_states(&state.pool, token, tmdb_id, season).await
+            };
+            match readings {
                 Ok(rows) => match rows
                     .iter()
                     .find(|(n, _)| *n == episode)
@@ -1004,7 +1169,10 @@ async fn request_title(
                     ) => {}
                     _ => {
                         return see_other(
-                            &format!("/show/{tmdb_id}/season/{season}#episode-{episode}"),
+                            &format!(
+                                "/show/{tmdb_id}/season/{season}{}#episode-{episode}",
+                                if four_k { "?format=4k" } else { "" }
+                            ),
                             &[],
                         );
                     }
@@ -1012,13 +1180,15 @@ async fn request_title(
                 Err(e) => return failed(e, "the episode availability could not be read"),
             }
         }
-    } else if marks.contains_key(&(kind.as_str().to_string(), tmdb_id)) {
-        return title_page(
+    } else if present {
+        return title_page_with_selection(
             state,
             headers,
             kind,
             tmdb_id,
             Some("Already available or requested."),
+            None,
+            four_k,
         )
         .await;
     }
@@ -1033,8 +1203,19 @@ async fn request_title(
         year: t.year,
     };
     use requests_store::Submitted;
-    match requests_store::submit_intent(&state.pool, token, &write, REQUESTS_PER_HOUR as i64).await
+    match requests_store::submit_preference(
+        &state.pool,
+        token,
+        &write,
+        REQUESTS_PER_HOUR as i64,
+        requested,
+        preference,
+    )
+    .await
     {
+        Err(e) if e.as_database_error().and_then(|e| e.code()).as_deref() == Some("22023") => {
+            return quality_changed();
+        }
         Ok(Submitted::Recorded) => {}
         Ok(Submitted::Unchanged) if reconfirm => {}
         Ok(Submitted::Unchanged) => return see_other("/requests", &[]),
@@ -1123,6 +1304,205 @@ async fn request_form(
     request_title(state, headers, &who, query.as_deref(), &body, kind, tmdb_id).await
 }
 
+async fn choose_watchlist(
+    State(state): State<FaceState>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    if !is_same_origin(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (_, token) = signed_in!(state, headers);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 512).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let pairs = form_pairs(&String::from_utf8_lossy(&body));
+    let mut revisions = pairs.iter().filter(|(k, _)| k == "revision");
+    let Some(revision) = revisions
+        .next()
+        .and_then(|(_, v)| v.parse::<i64>().ok())
+        .filter(|v| *v > 0 && revisions.next().is_none())
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let items: Vec<_> = pairs
+        .iter()
+        .filter(|(k, v)| k == "follow" && matches!(v.as_str(), "movie" | "show"))
+        .map(|(_, v)| v.clone())
+        .collect();
+    if items.len() + 1 != pairs.len() || items.len() > 2 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match requests_store::watchlists::submit(&state.pool, &token, revision, "choose", &items, None)
+        .await
+    {
+        Ok(requests_store::Submitted::Recorded) => see_other("/requests/updates?watchlist", &[]),
+        Ok(_) => html_response(
+            StatusCode::CONFLICT,
+            html::message(
+                None,
+                "Watchlist unchanged",
+                "Refresh Updates and check what you can follow.",
+            ),
+        ),
+        Err(e) => failed(e, "watchlist choices could not be saved"),
+    }
+}
+
+async fn request_updates(
+    State(state): State<FaceState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let (me, token) = signed_in!(state, headers);
+    let before = q.get("before").and_then(|v| v.parse::<i64>().ok());
+    let (rules, items) = tokio::join!(
+        rules(&state),
+        requests_store::updates::inbox(&state.pool, &token, before)
+    );
+    let prefs = match requests_store::watchlists::preference(&state.pool, &token).await {
+        Ok(p) => p,
+        Err(e) => return failed(e, "watchlist preferences could not be read"),
+    };
+    let (updates, mail) = match items {
+        Ok(items) => items,
+        Err(e) => return failed(e, "request updates could not be read"),
+    };
+    html_response(
+        StatusCode::OK,
+        html::updates_page(
+            &shell(&me, rules.as_ref(), Here::MyRequests),
+            &updates,
+            mail.as_ref(),
+            q.contains_key("saved"),
+            prefs.as_ref(),
+            q.contains_key("watchlist"),
+        ),
+    )
+}
+
+async fn save_request_mail(
+    State(state): State<FaceState>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    if !is_same_origin(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (_, token) = signed_in!(state, headers);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 1024).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let pairs = form_pairs(&String::from_utf8_lossy(&body));
+    let field = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.trim());
+    let Some(id) = field("recipient").and_then(|v| v.parse::<i64>().ok()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match requests_store::updates::choose(
+        &state.pool,
+        &token,
+        id,
+        field("code"),
+        field("decisions") == Some("yes"),
+        field("availability") == Some("yes"),
+    )
+    .await
+    {
+        Ok(true) => see_other("/requests/updates?saved", &[]),
+        Ok(false) => html_response(
+            StatusCode::CONFLICT,
+            html::message(
+                None,
+                "Email settings unchanged",
+                "Check your code. If it expired, ask the server owner for another.",
+            ),
+        ),
+        Err(e) => failed(e, "email settings could not be saved"),
+    }
+}
+
+async fn report_issue(
+    State(state): State<FaceState>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    if !is_same_origin(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (_, token) = signed_in!(state, headers);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 512).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let pairs = form_pairs(&String::from_utf8_lossy(&body));
+    let id = pairs
+        .iter()
+        .find(|(k, _)| k == "request")
+        .and_then(|(_, v)| v.parse::<i64>().ok())
+        .filter(|v| *v > 0);
+    let category = pairs
+        .iter()
+        .find(|(k, _)| k == "category")
+        .map(|(_, v)| v.as_str())
+        .filter(|v| {
+            matches!(
+                *v,
+                "audio" | "video" | "subtitles" | "missing" | "wrongTitle"
+            )
+        });
+    let (Some(id), Some(category), 2) = (id, category, pairs.len()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match requests_store::updates::report(&state.pool, &token, id, category).await {
+        Ok(true) => see_other("/requests", &[]),
+        Ok(false) => html_response(
+            StatusCode::CONFLICT,
+            html::message(
+                None,
+                "Report unchanged",
+                "Refresh My requests. Check for an open report or try later.",
+            ),
+        ),
+        Err(e) => failed(e, "report could not be confirmed"),
+    }
+}
+
+async fn withdraw(State(state): State<FaceState>, headers: HeaderMap, req: Request) -> Response {
+    if !is_same_origin(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (_, token) = signed_in!(state, headers);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 512).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let pairs = form_pairs(&String::from_utf8_lossy(&body));
+    if pairs.len() != 2 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(id) = pairs
+        .iter()
+        .find(|(k, _)| k == "request")
+        .and_then(|(_, v)| v.parse::<i64>().ok())
+        .filter(|i| *i > 0)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !pairs.iter().any(|(k, v)| k == "confirm" && v == "yes") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match requests_store::updates::withdraw(&state.pool, &token, id).await {
+        Ok(true) => see_other("/requests?withdrawn", &[]),
+        Ok(false) => html_response(
+            StatusCode::CONFLICT,
+            html::message(
+                None,
+                "Request unchanged",
+                "Only a request still waiting for approval can be withdrawn. Refresh My requests to check its status.",
+            ),
+        ),
+        Err(e) => failed(e, "withdrawal could not be confirmed"),
+    }
+}
+
 async fn my_requests(
     State(state): State<FaceState>,
     headers: HeaderMap,
@@ -1168,15 +1548,31 @@ async fn my_requests(
             .map(|words| format!("{words}. Check the status below."))
             .unwrap_or_else(|| "Check your requests below.".to_string())
     });
-    let message = asked.as_deref();
+    let ids: Vec<_> = items
+        .iter()
+        .filter(|r| r.source == "intent" && r.native)
+        .map(|r| r.id)
+        .collect();
+    let decisions = match requests_store::updates::viewer_decisions(&state.pool, &token, &ids).await
+    {
+        Ok(list) => list,
+        Err(e) => return failed(e, "request decisions could not be read"),
+    };
+    let issues = match requests_store::updates::personal_issues(&state.pool, &token, &ids).await {
+        Ok(list) => list,
+        Err(e) => return failed(e, "viewer reports could not be read"),
+    };
+    let message = asked.as_deref().or_else(|| q.contains_key("withdrawn").then_some("Check your request below. Withdrawing a request leaves other viewers' deliveries alone."));
     html_response(
         StatusCode::OK,
-        html::history_page(
+        html::personal_history(
             &shell(&me, rules.as_ref(), Here::MyRequests),
             &items,
             message,
             page,
             more,
+            &decisions,
+            &issues,
         ),
     )
 }
@@ -1465,50 +1861,81 @@ async fn signin_back(
             html::signin(Some("Plex returned no account. Start again.")),
         )),
     };
+    // Bind the session before reading any optional watchlist. Always release
+    // the Plex token, including on rejected or replayed admissions.
+    let session = async {
+        let (account_id, shares) =
+            access.map_err(|r| with_cookies(r, std::slice::from_ref(&clear_pin)))?;
+        let token = session::new_token();
+        let lifetime = if shares.is_some() {
+            3600
+        } else {
+            SESSION_DAYS * 86_400
+        };
+        let expires = Utc::now() + chrono::Duration::seconds(lifetime);
+        let hash = token_sha256(&token);
+        let pin_hash = token_sha256(&pin.client_id);
+        let started = if let Some(proof) = shares {
+            requests_store::start_shared_session(
+                &state.pool,
+                &hash,
+                account_id,
+                expires,
+                &pin_hash,
+                &proof,
+            )
+            .await
+        } else {
+            requests_store::start_session(&state.pool, &hash, account_id, expires, &pin_hash).await
+        };
+        if let Err(e) = started {
+            match e.as_database_error().and_then(|db| db.code()).as_deref() {
+                // Admission can change between the lookup and the database's final check.
+                Some("28000") => {
+                    return Err(with_cookies(
+                        html_response(StatusCode::FORBIDDEN, html::admission_required(account_id)),
+                        std::slice::from_ref(&clear_pin),
+                    ));
+                }
+                // This sign-in started a session already (another portal process, or one before a
+                // restart).
+                Some("23505") => return Err(sign_in_expired()),
+                _ => return Err(failed(&e, "a session could not be started")),
+            }
+        }
+        Ok::<_, Response>((account_id, token, lifetime))
+    }
+    .await;
+    let mut watch = None;
+    if let Ok((_, ref session_token, _)) = session
+        && let Ok(Some(p)) =
+            requests_store::watchlists::preference(&state.pool, session_token).await
+        && (p.follow_movies || p.follow_shows)
+    {
+        let snapshot = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            super::watchlist::read(&state, &pin.client_id, &token, &p),
+        )
+        .await
+        .ok()
+        .flatten();
+        watch = Some((p.revision, snapshot));
+    }
     if let Err(e) = state.plex.sign_out(&pin.client_id, token).await {
         tracing::warn!(error = %e, "plex.tv did not sign out the token of a sign-in");
     }
     drop(turn);
-    let (account_id, shares) = match access {
-        Ok(a) => a,
-        Err(response) => return with_cookies(response, &[clear_pin]),
+    let (account_id, token, lifetime) = match session {
+        Ok(s) => s,
+        Err(r) => return r,
     };
-    let token = session::new_token();
-    let lifetime = if shares.is_some() {
-        3600
-    } else {
-        SESSION_DAYS * 86_400
-    };
-    let expires = Utc::now() + chrono::Duration::seconds(lifetime);
-    let hash = token_sha256(&token);
-    let pin_hash = token_sha256(&pin.client_id);
-    let started = if let Some(proof) = shares {
-        requests_store::start_shared_session(
-            &state.pool,
-            &hash,
-            account_id,
-            expires,
-            &pin_hash,
-            &proof,
-        )
-        .await
-    } else {
-        requests_store::start_session(&state.pool, &hash, account_id, expires, &pin_hash).await
-    };
-    if let Err(e) = started {
-        match e.as_database_error().and_then(|db| db.code()).as_deref() {
-            // Admission can change between the lookup and the database's final check.
-            Some("28000") => {
-                return with_cookies(
-                    html_response(StatusCode::FORBIDDEN, html::admission_required(account_id)),
-                    &[clear_pin],
-                );
-            }
-            // This sign-in started a session already (another portal process, or one before a
-            // restart).
-            Some("23505") => return sign_in_expired(),
-            _ => return failed(&e, "a session could not be started"),
-        }
+    if let Some((revision, snapshot)) = watch {
+        tokio::spawn(super::watchlist::apply(
+            state.clone(),
+            token.clone(),
+            revision,
+            snapshot,
+        ));
     }
     tracing::info!(plex_account = account_id, "signed in");
     see_other(

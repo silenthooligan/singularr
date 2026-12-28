@@ -493,6 +493,7 @@ pub const GATES: &[Gate] = &[
         Does::Change("profiles"),
     ),
     gate_of("put", "/naming/{kind}", SETTINGS, Does::Change("naming")),
+    gate_of("get", "/requests/updates", SETTINGS, Does::Read),
     gate_of(
         "post",
         "/notifications/channels",
@@ -569,6 +570,33 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/journal/{id}/movie-duration"),
     ("get", "/journal/{id}/movie-history"),
     ("get", "/journal/{id}/movie-recycle-bin"),
+    ("get", "/requests/updates/{id}/preview"),
+    ("post", "/requests/updates/{id}/replay"),
+    ("get", "/requests/watchlists"),
+    ("put", "/requests/watchlists/{account}"),
+    ("get", "/requests/issues"),
+    ("post", "/requests/issues/{id}/resolve"),
+    ("get", "/requests/recipients"),
+    ("post", "/requests/recipients/{account}/invite"),
+    ("delete", "/requests/recipients/{id}"),
+    ("post", "/requests/migrations/seerr/preview"),
+    ("post", "/requests/migrations/seerr/apply"),
+    ("get", "/requests/migrations/seerr/{id}"),
+    ("get", "/requests/migrations/seerr/{id}/history"),
+    (
+        "post",
+        "/requests/migrations/seerr/{id}/history/{request}/release",
+    ),
+    ("post", "/requests/migrations/seerr/{id}/rollback"),
+    ("post", "/requests/migrations/seerr/{id}/retire"),
+    ("get", "/requests/targets"),
+    ("get", "/requests/targets/bindings"),
+    ("put", "/requests/targets/bindings"),
+    ("get", "/requests/cutover"),
+    ("get", "/requests/policies"),
+    ("get", "/requests/policies/decisions/{id}"),
+    ("put", "/requests/policies"),
+    ("post", "/requests/policies/simulate"),
     ("get", "/requests/viewers"),
     ("get", "/requests/viewers/policy"),
     ("put", "/requests/viewers/policy"),
@@ -870,8 +898,43 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner may read recording media details.".to_owned())
             });
         }
+        if matches!(
+            path,
+            "/requests/policies" | "/requests/policies/decisions/{id}"
+        ) {
+            return caller.owner_only("Request policies").map_err(|_| {
+                AppError::Forbidden(
+                    "Only the owner may read or change request policies.".to_owned(),
+                )
+            });
+        }
         if path == "/notifications/deliveries/{id}/replay" {
             return replay_owner(caller);
+        }
+        if matches!(path, "/requests/targets" | "/requests/targets/bindings") {
+            return caller.owner_only("Request targets").map_err(|_| {
+                AppError::Forbidden("Only the owner may check request destinations.".into())
+            });
+        }
+        if path == "/requests/cutover" {
+            return caller.owner_only("Request cutover");
+        }
+        if path == "/requests/policies/simulate" {
+            return caller.owner_only("Request policy preview").map_err(|_| {
+                AppError::Forbidden("Only the owner may simulate request policies.".to_owned())
+            });
+        }
+        if path.starts_with("/requests/watchlists") {
+            return caller.owner_only("Watchlist access");
+        }
+        if path.starts_with("/requests/issues") {
+            return caller.owner_only("Request issues");
+        }
+        if path.starts_with("/requests/recipients") || path.starts_with("/requests/updates/") {
+            return caller.owner_only("Request mail");
+        }
+        if path.starts_with("/requests/migrations/") {
+            return caller.owner_only("Seerr transfer");
         }
         return caller.owner_only(if path.starts_with("/requests/intents/{id}/episode") {
             "Episode request fulfillment"
@@ -949,6 +1012,21 @@ pub fn grant_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner's alone. A key never reads or changes the owner's account."
             .to_string();
     }
+    if path.starts_with("/requests/watchlists") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone may manage Watchlist permissions.".into();
+    }
+    if path.starts_with("/requests/issues") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone may review and resolve viewer reports.".into();
+    }
+    if (path.starts_with("/requests/recipients") || path.starts_with("/requests/updates/"))
+        && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** the owner alone may manage request mail.".into();
+    }
+    if path.starts_with("/requests/migrations/") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone may preview, apply, retire or reverse the transfer."
+            .into();
+    }
     if path.starts_with("/requests/intents/{id}/episode") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Import also requires the manager's import access."
             .into();
@@ -957,9 +1035,30 @@ pub fn grant_line(method: &str, path: &str) -> String {
         return "**Grant:** the owner's alone. The owner decides each request and its recovery."
             .into();
     }
+    if matches!(path, "/requests/targets" | "/requests/targets/bindings")
+        && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** the owner's alone. Only the owner may check request destinations."
+            .to_owned();
+    }
+    if path == "/requests/cutover" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone may review request cutover readiness.".into();
+    }
+    if path == "/requests/policies/simulate" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Only the owner may simulate request policies."
+            .to_owned();
+    }
     if path.starts_with("/requests/viewers") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages access to the viewer portal."
             .into();
+    }
+    if matches!(
+        path,
+        "/requests/policies" | "/requests/policies/decisions/{id}"
+    ) && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** the owner's alone. Only the owner may read or change request policies."
+            .to_owned();
     }
     if path == "/notifications/deliveries/{id}/replay" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Replay preserves the signed delivery ID.".into();

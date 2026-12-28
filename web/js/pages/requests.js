@@ -22,7 +22,8 @@
     { id: 'attention', label: 'Needs attention', tone: 'bad', word: 'needing attention', test: r => ATTENTION.includes(r.status) },
     { id: 'moving', label: 'In progress', tone: 'info', word: 'in progress', test: r => !WAIT.includes(r.status) && !ATTENTION.includes(r.status) && !DONE.includes(r.status) && r.status !== 'declined' },
     { id: 'available', label: 'Available', tone: 'ok', word: 'available', test: r => DONE.includes(r.status) },
-    { id: 'declined', label: 'Declined', tone: 'mute', word: 'declined', test: r => r.status === 'declined' },
+    { id: 'declined', label: 'Declined', tone: 'mute', word: 'declined', test: r => r.status === 'declined' && !r.withdrawn },
+    { id: 'withdrawn', label: 'Withdrawn', tone: 'mute', word: 'withdrawn', test: r => r.withdrawn === true },
   ];
   const KINDS = [
     { id: 'movie', label: 'Movies', one: 'movie', icon: 'movie' },
@@ -34,7 +35,7 @@
   const pad = n => String(n).padStart(2, '0');
   const isWait = r => WAIT.includes(r.status);
   const kindOf = r => (r.title?.kind === 'show' ? 'show' : 'movie');
-  const statusLabel = r => MQ.state(r.status).label + (r.progress != null && r.status === 'downloading' ? ` ${Math.round(r.progress)}%` : '');
+  const statusLabel = r => r.withdrawn ? 'Withdrawn' : MQ.state(r.status).label + (r.progress != null && r.status === 'downloading' ? ` ${Math.round(r.progress)}%` : '');
   const isRule = by => String(by?.id || '').startsWith('rule:');
 
   /* A name this page only leans on. Live, its own route alone answers: a route that is not there
@@ -262,7 +263,7 @@
     if (isRule(by)) return html`<a class="rq-user" href="${MQ.to('rules', null, { tab: 'requests' })}">${icon('wand', 'mq-icon--sm')}<span>${by.name}</span></a>`;
     return html`<a class="rq-user" href="#tab=people&who=${encodeURIComponent(by.id || '')}">${MQ.user(by)}</a>`;
   }
-  const target = r => (r.nativeId ? '' : r.target === '4K' ? html`<span class="mq-qual"><i data-k="uhd">4K</i></span>` : html`<span class="mq-qual"><b>${r.target || 'HD'}</b></span>`);
+  const target = r => (r.target === '4K' ? html`<span class="mq-qual"><i data-k="uhd">4K</i></span>` : html`<span class="mq-qual"><b>${r.target || 'HD'}</b></span>`);
   /* Movies show the pipeline as steps; a show request is several episodes, so its progress column tells it. */
   /* The request service words a show request by the whole show ("partly available"). When every episode that was
      asked for is in the library, the request itself is done, and the page says so. */
@@ -327,7 +328,7 @@
       { key: 'by', label: 'Requested by', cls: 'hide-md', value: r => r.by?.name || '', render: r => who(r.by) },
       { key: 'at', label: 'Date', type: 'rel', cls: 'c-dim' },
       { key: 'target', label: 'Target', align: 'center', width: '64px', value: r => r.intentId ? '' : r.target || 'HD', render: r => r.intentId ? html`<span class="faint">—</span>` : target(r) },
-      { key: 'status', label: 'Status', live: true, value: r => isReceipt(r) ? receiptLabel(r) : r.nativeId ? MQ.nativeRequests.label(r.status) : r.intentId ? MQ.episodes.label(r.status) : MQ.state(settled(r)).label, sortValue: r => ORDER.indexOf(settled(r)), render: r => isReceipt(r) ? MQ.stateDot(r.status, receiptLabel(r)) : r.nativeId ? MQ.nativeRequests.badge(r.status) : r.intentId ? MQ.episodes.badge(r.status) : where(r, kind === 'movie') },
+      { key: 'status', label: 'Status', live: true, value: r => r.withdrawn ? 'Withdrawn' : isReceipt(r) ? receiptLabel(r) : r.nativeId ? MQ.nativeRequests.label(r.status) : r.intentId ? MQ.episodes.label(r.status) : MQ.state(settled(r)).label, sortValue: r => ORDER.indexOf(settled(r)), render: r => r.withdrawn ? MQ.stateDot('declined', 'Withdrawn') : isReceipt(r) ? MQ.stateDot(r.status, receiptLabel(r)) : r.nativeId ? MQ.nativeRequests.badge(r.status) : r.intentId ? MQ.episodes.badge(r.status) : where(r, kind === 'movie') },
       kind === 'movie' && { key: 'file', label: 'Release or file', live: true, cls: 'hide-lg', sort: false, render: fileCell },
       kind === 'show' && { key: 'progress', label: 'In the library', type: 'progress', width: '160px', live: true, m: 'sub', value: r => { const p = episodeProgress(r); return p && p.asked ? p.have / p.asked : null; }, render: progressCell, tip: 'Episodes available of requested' },
       { key: 'actions', label: '', sort: false, always: true, td: 'c-actions', m: 'hide', render: rowEnd },
@@ -851,12 +852,17 @@
     id: 'requests', title: 'Requests',
     async render(root) {
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({ title: 'Requests' })}<p role="status">Loading requests…</p></div>`);
+      const admin = MQ.live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches && MQ.requestAdmin;
       currentWindow = windowParams().toString();
       const initial = new URLSearchParams(currentWindow);
       const focus = MQ.hash.get('id', '');
       if (/^r-[1-9]\d*$/.test(focus)) initial.set('focus', focus);
       data = MQ.live ? await MQ.api('/requests?' + initial) : await MQ.data('requests.json');
-      if (!Array.isArray(data?.requests)) throw new Error('Requests could not be loaded.');
+      const missingQueue = !Array.isArray(data?.requests);
+      if (missingQueue) {
+        if (!admin || !admin.sections.some(t => t.id === MQ.hash.get('tab'))) throw new Error('Requests could not be loaded.');
+        data = { requests: [], people: [] };
+      }
       directoryKnown = !MQ.live;
       requesterSummaries.clear();
       people = data.people || [];
@@ -902,7 +908,7 @@
       root.innerHTML = String(html`<div class="mq-wrap">${MQ.head({
         title: 'Requests',
         meta: data.window || inbox || rows.length ? summary() : '',
-        actions: html`<a class="mq-btn mq-btn--primary" href="${MQ.to('discover')}">${icon('plus', 'mq-icon--sm')}Request</a><a class="mq-btn" href="${MQ.to('rules', null, { tab: 'requests' })}">${icon('rules', 'mq-icon--sm')}Request rules</a>`,
+        actions: html`<a class="mq-btn mq-btn--primary" href="${MQ.to('discover')}">${icon('plus', 'mq-icon--sm')}Request</a><a class="mq-btn" href="${admin ? '#tab=policies' : MQ.to('rules', null, { tab: 'requests' })}">${icon('rules', 'mq-icon--sm')}${admin ? 'Policies' : 'Request rules'}</a>`,
       })}<div class="mq-kindbar" id="kind"></div><div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap" id="qbox">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title or person" aria-label="Filter requests"></div></div><div id="view"></div><div class="ep-pages" data-intake-pages></div><div class="ep-pages" data-native-pages></div></div>`);
       const view = $('#view', root);
       const q = $('#q', root);
@@ -912,7 +918,17 @@
       let tab = null;
       const sections = [{ id: 'requests', label: 'Requests', count: total() }, { id: 'people', label: 'People', count: directoryKnown ? people.length : null }];
       if (MQ.live && MQ.caller?.kind === 'owner') sections.push({ id: 'viewers', label: 'Viewer access' });
+      if (admin) {
+        sections[1].label = 'People and history';
+        sections.push(...admin.sections);
+      }
+      const bar = $('#tabs', root).parentElement;
+      const heading = $('.mq-head', root);
       tabs = MQ.tabs.mount($('#tabs', root), sections, next => {
+        const area = admin && admin.sections.find(t => t.id === next);
+        bar.hidden = !!area;
+        if (heading) heading.hidden = !!area;
+        if (missingQueue && !area) { location.reload(); return; }
         MQ.drawer.current?.close();
         tab = next;
         $('[data-intake-pages]', root).hidden = next !== 'requests' || kindNow() === 'movie';
@@ -929,11 +945,18 @@
         view.onclick = null;
         drawRequests.pick = null;
         if (MQ.hash.get('kind')) MQ.hash.set({ kind: null });
+        if (area) {
+          admin.open(view, area, missingQueue ? null : { total: total(), waiting: overall('waiting'), attention: overall('attention'), moving: overall('moving') });
+          return;
+        }
         if (next === 'viewers') { MQ.portalViewers(view); return; }
         drawPeople(view);
         loadDirectory();
         checkWho();
       });
+      if (admin) {
+        for (const area of admin.sections) $(`[data-tab="${area.id}"]`, tabs.nav).hidden = true;
+      }
       addEventListener('mq:hash', () => {
         if (tab === 'requests') {
           $('[data-intake-pages]', root).hidden = kindNow() === 'movie';

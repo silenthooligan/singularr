@@ -156,11 +156,48 @@ def signin(viewer, allowed):
     return f"{SESSION_COOKIE}={session.value}"
 
 
+def rehearse_transfer():
+    # No Seerr connector, manager or bridge exists in this installation.
+    base = "/requests/migrations/seerr"
+    rules = owner("/requests/policies")
+    quota = {"quotaLimit": 0, "quotaDays": 7}
+    sample = {"plexAccountId": "101", "quality": "hd", "admission": "individual", "at": "2026-01-05T00:00:00Z"}
+    source = {"version": 1, "defaultPermissions": 288, "defaultQuotas": {"movie": quota, "tv": quota},
+              "bridge": {"seasonsPerShow": 2, "approvePending": True, "exemptUsers": [1]},
+              "users": [{"id": 1, "plexId": 303, "permissions": 2},
+                        {"id": 7, "plexId": 101, "permissions": 1048864}]}
+    payload = {"export": source, "enable": True, "samples": [
+        dict(sample, media="movie"), dict(sample, media="seasons", seasons=[1, 2, 3])]}
+    proposal = owner(base + "/preview", "POST", payload)
+    assert proposal["history"] == proposal["inFlight"] == 0
+    assert not proposal["plan"]["blockers"]
+    movie, tv = proposal["samples"]
+    assert movie["proposed"]["verdict"] == "automatic"
+    assert tv["seerr"]["verdict"] == "review" and tv["proposed"]["verdict"] == "automatic"
+    assert tv["proposed"]["keptSeasons"] == [1, 2]
+    assert owner("/requests/policies") == rules
+    body = {"input": payload, "revision": proposal["revision"], "previewHash": proposal["previewHash"],
+            "acknowledge": proposal["plan"]["warnings"], "confirm": True}
+    applied = owner(base + "/apply", "POST", body)
+    assert owner(base + "/apply", "POST", body) == applied
+    assert owner("/requests/policies")["enabled"]
+    assert owner(VIEWERS) == [] and not owner("/requests/intents?scope=native")["items"]
+    path = f"{base}/{applied['id']}"
+    assert owner(path + "/history?after=0") == []
+    rollback = {"revision": applied["appliedRevision"], "confirm": True}
+    result = owner(path + "/rollback", "POST", rollback)
+    restored = owner("/requests/policies")
+    assert result["revertedRevision"] == restored["revision"]
+    assert restored["policy"] == rules["policy"] and restored["enabled"] == rules["enabled"]
+    assert owner(VIEWERS) == [] and not owner("/requests/updates?after=0")
+
+
 def exercise():
     def ready():
         with urlopen("http://portal:3000/readyz", timeout=4) as response:
             return response.status == 200
     eventually("restricted portal readiness", ready)
+    rehearse_transfer()
     alice, bob = 101, 202
     def set_access(viewer, allowed, name=None):
         payload = {"allowed": allowed}
@@ -172,17 +209,22 @@ def exercise():
         return row
 
     api = owner("/openapi.json")
-    for path, method in [(VIEWERS, "get"), (VIEWERS + "/{plex_account_id}", "put")]:
+    for path, method in [("/requests/cutover", "get"), (VIEWERS, "get"), (VIEWERS + "/{plex_account_id}", "put")]:
         responses = api["paths"]["/api/v1" + path][method]["responses"]
         assert "200" in responses and "403" in responses
     assert api["components"]["schemas"]["ViewerAccess"]["properties"]["plexAccountId"]["type"] == "string"
     assert owner(VIEWERS) == []
+    preview = owner("/requests/cutover")
+    assert len(preview["routes"]) == 4 and not any(r["ready"] for r in preview["routes"])
+    assert preview["impact"]["individual"] == preview["impact"]["sessions"] == 0
+    assert not preview["portal"]["singularrOnly"]
     signin(alice, False)
     key = owner("/keys", "POST", {"name": "Viewer access check", "grants": [{"area": "all"}]}, expected=201)["secret"]
     key_headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
     _, identity = request("workspace", "GET", "/api/v1/whoami", 200, key_headers)
     assert json.loads(identity)["kind"] == "key"
     request("workspace", "GET", "/api/v1" + VIEWERS, 403, key_headers)
+    request("workspace", "GET", "/api/v1/requests/cutover", 403, key_headers)
     storage_path = "/api/v1/storage/preflight"
     request("workspace", "GET", storage_path, 200, key_headers)
     for area, expected in [("library", 200), ("processing", 403)]:
@@ -196,6 +238,10 @@ def exercise():
     set_access(bob, True, "Second viewer")
     first = signin(alice, True)
     second = signin(bob, True)
+    request("portal", "GET", "/api/v1/requests/cutover", 404, {"Cookie": first})
+    now = owner("/requests/cutover")
+    assert now["impact"]["individual"] == now["impact"]["sessions"] == 2
+    assert now["portal"]["revision"] == preview["portal"]["revision"]
     _, home = request("portal", "GET", "/", 200, {"Cookie": first})
     assert 'role="search"' in home and "Find a movie or show by its title" in home
     request("portal", "GET", "/api/v1" + VIEWERS, 404, {"Cookie": first})

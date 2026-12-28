@@ -1370,6 +1370,13 @@ pub async fn cancel(
         .map_or(Asked::Missing, |r| Asked::Done(Box::new(r))))
 }
 
+pub struct RetryAccess<'a> {
+    pub owner: bool,
+    pub places: bool,
+    pub revision: Option<i64>,
+    pub policy: &'a PolicyHandle,
+}
+
 /// The owner's Retry: an import that closed refused, failed, not needed or canceled, or that
 /// waits for a match, is examined again from the start; any other open one is looked at by a
 /// pass now. A file placed before stays as it is, and beside it the others until the examination
@@ -1382,18 +1389,16 @@ pub async fn retry(
     journal: &Journal,
     id: i64,
     actor: &str,
-    owner: bool,
-    places: bool,
-    revision: Option<i64>,
+    access: RetryAccess<'_>,
 ) -> Result<Asked, sqlx::Error> {
     retry_scoped(
         pool,
         journal,
         id,
         actor,
-        owner,
-        places,
-        RetryGuard::Revision(revision),
+        access.owner,
+        access.places,
+        RetryGuard::Revision(access.revision, access.policy),
     )
     .await
 }
@@ -1406,6 +1411,7 @@ pub(crate) async fn retry_request(
     import: crate::requests::native::RetryImport,
     actor: &str,
     request: &crate::requests::native::NativeRow,
+    policy: &PolicyHandle,
 ) -> Result<Asked, sqlx::Error> {
     retry_scoped(
         pool,
@@ -1414,16 +1420,17 @@ pub(crate) async fn retry_request(
         actor,
         false,
         true,
-        RetryGuard::Request(request, import),
+        RetryGuard::Request(request, import, policy),
     )
     .await
 }
 
 enum RetryGuard<'a> {
-    Revision(Option<i64>),
+    Revision(Option<i64>, &'a PolicyHandle),
     Request(
         &'a crate::requests::native::NativeRow,
         crate::requests::native::RetryImport,
+        &'a PolicyHandle,
     ),
 }
 
@@ -1440,14 +1447,32 @@ async fn retry_scoped(
     let Some(row) = store::lock(tx.conn(), id).await? else {
         return Ok(Asked::Missing);
     };
-    if let RetryGuard::Revision(Some(expected)) = guard
+    if let RetryGuard::Revision(Some(expected), _) = guard
         && row.revision != expected
     {
         return Ok(Asked::Refused(
             "The import changed. Check its current status.",
         ));
     }
-    if let RetryGuard::Request(before, target) = guard
+    if let Some(intent) = row.intent_id {
+        let active = match &guard {
+            RetryGuard::Request(_, _, policy) | RetryGuard::Revision(_, policy) => policy.current(),
+        };
+        if !crate::requests::targets::can_reopen(
+            tx.conn(),
+            intent,
+            &row.library_id,
+            Some(row.library_revision),
+            &active,
+        )
+        .await?
+        {
+            return Ok(Asked::Refused(
+                "The request destination changed. Check its library and quality before retrying.",
+            ));
+        }
+    }
+    if let RetryGuard::Request(before, target, _) = guard
         && (row.intent_id != Some(before.intent_id)
             || !matches!(row.state.as_str(), "failed" | "refused")
             || !crate::requests::native::still_failed(tx.conn(), before, target).await?)
@@ -1516,6 +1541,7 @@ async fn retry_scoped(
 /// `named` it can lead to a placement: it needs `placement: place` for the caller too
 /// (`places`), as a Retry does.
 pub async fn use_current(
+    policy: &PolicyHandle,
     pool: &PgPool,
     journal: &Journal,
     id: i64,
@@ -1548,6 +1574,20 @@ pub async fn use_current(
     }
     if library.revision == row.library_revision {
         return Ok(Asked::Refused("Library unchanged"));
+    }
+    if let Some(intent) = row.intent_id
+        && !crate::requests::targets::can_reopen(
+            tx.conn(),
+            intent,
+            &row.library_id,
+            Some(library.revision),
+            &policy.current(),
+        )
+        .await?
+    {
+        return Ok(Asked::Refused(
+            "Current settings differ from the approved request destination.",
+        ));
     }
     let files = store::files(pool, id).await?;
     let again = matches!(row.state.as_str(), "decided" | "named");

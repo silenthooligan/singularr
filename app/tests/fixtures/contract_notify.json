@@ -78,6 +78,7 @@
   {"id": "system", "label": "System"}
  ],
  "events": [
+  {"id": "request.updates", "group": "requests", "label": "Singularr request updates"},
   {"id": "request.created", "group": "requests", "label": "Request created"},
   {"id": "request.approved", "group": "requests", "label": "Request approved"},
   {"id": "request.declined", "group": "requests", "label": "Request declined"},

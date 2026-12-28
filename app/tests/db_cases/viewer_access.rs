@@ -469,6 +469,12 @@ async fn only_the_owner_can_keep_an_inherited_viewer_without_seerr() {
     assert_eq!(body["source"], "native");
     assert_eq!(body["allowed"], true);
     assert_eq!(body["autoApprove"], false);
+    assert_eq!(body["seerrLinked"], true);
+    let toggle = Some(r#"{"allowed":true,"onlyApproval":true,"autoApprove":true}"#);
+    assert_eq!(
+        call(&app, "PUT", path, &owner, toggle).await.0,
+        StatusCode::CONFLICT
+    );
     assert_eq!(
         call(&app, "PUT", path, &owner, keep).await.0,
         StatusCode::CONFLICT
@@ -490,6 +496,29 @@ async fn only_the_owner_can_keep_an_inherited_viewer_without_seerr() {
         .execute(&t.pool)
         .await
         .unwrap();
+    let (ok, _, response) = call(&app, "PUT", path, &owner, toggle).await;
+    assert_eq!(ok, StatusCode::OK);
+    assert_eq!(response["autoApprove"], true);
+    assert_eq!(response["seerrLinked"], false);
+    rs::set_portal_viewer(&t.pool, 123456, "Fixture", true)
+        .await
+        .unwrap();
+    rs::set_portal_viewer(&t.pool, 123456, "Fixture", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            "/api/v1/requests/viewers/123456",
+            &owner,
+            toggle
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert!(rs::face_account(&face, 123456).await.unwrap().is_none());
     for session in [before, sign_viewer(&face, id).await.unwrap()] {
         let who = rs::face_session(&face, &session).await.unwrap().unwrap();
         assert_eq!(who.seerr_user_id, None);
@@ -651,5 +680,92 @@ async fn household_limit_and_history_survive_parallel_tabs_and_a_new_session() {
             .0
             .is_empty()
     );
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn cutover_is_a_private_read_only_rehearsal_and_recovery_invalidates_old_sessions() {
+    let Some(t) = TestDb::new("request_cutover").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let id = 1_000_007;
+    let before = sign_viewer(&face, id).await.unwrap();
+    rs::set_portal_viewer(&t.pool, 123456, "Fixture blocked", false)
+        .await
+        .unwrap();
+    rs::set_portal_viewer(&t.pool, 123457, "Fixture permitted", true)
+        .await
+        .unwrap();
+    let st = state_with(&t.pool, Journal::new(), &[]);
+    let (token, _) = granted(&st, "All permissions", vec![Grant::whole(Area::All)]).await;
+    let app = routes::router(st);
+    let preview = "/api/v1/requests/cutover";
+    let path = "/api/v1/requests/viewers/policy";
+    let key = [("authorization", token.as_str())];
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    assert_eq!(
+        call(&app, "GET", preview, &key, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _, first) = call(&app, "GET", preview, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["portal"]["singularrOnly"], false);
+    assert!(first["portal"]["inherited"].as_i64().unwrap() > 0);
+    assert_eq!(first["forwardingPermitted"], false);
+    assert_eq!(first["impact"]["linked"], first["portal"]["inherited"]);
+    assert_eq!(first["impact"]["individual"], 1);
+    assert_eq!(first["impact"]["blocked"], 1);
+    assert_eq!(first["impact"]["sessions"], 1);
+    assert!(!first.to_string().contains("Fixture"));
+    let routes = first["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 4);
+    for r in routes {
+        assert_eq!(r["ready"], false);
+        assert_eq!(r["offered"], r["quality"] == "hd");
+    }
+    assert_eq!(first, call(&app, "GET", preview, &owner, None).await.2);
+    assert!(rs::face_session(&face, &before).await.unwrap().is_some());
+    let change = |p: &serde_json::Value, local: bool| {
+        serde_json::json!({
+            "revision":p["revision"],"connectionRevision":p["connectionRevision"],
+            "singularrOnly":local,"autoEnroll":false,"machine":null
+        })
+        .to_string()
+    };
+    let forward = change(&first["portal"], true);
+    assert_eq!(
+        call(&app, "PUT", path, &owner, Some(&forward)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, "PUT", path, &owner, Some(&forward)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(rs::face_session(&face, &before).await.unwrap().is_none());
+    assert!(rs::face_account(&face, id).await.unwrap().is_none());
+    let new_session = sign_viewer(&face, 123457).await.unwrap();
+    let second = call(&app, "GET", preview, &owner, None).await.2;
+    assert_eq!(second["portal"]["singularrOnly"], true);
+    assert_eq!(second["impact"]["blocked"], 1);
+    let reverse = change(&second["portal"], false);
+    assert_eq!(
+        call(&app, "PUT", path, &owner, Some(&reverse)).await.0,
+        StatusCode::OK
+    );
+    assert!(
+        rs::face_session(&face, &new_session)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(rs::face_session(&face, &before).await.unwrap().is_none());
+    assert!(rs::face_account(&face, id).await.unwrap().is_some());
+    assert!(rs::face_account(&face, 123456).await.unwrap().is_none());
+    let third = call(&app, "GET", preview, &owner, None).await.2;
+    assert_eq!(third["portal"]["singularrOnly"], false);
+    assert_eq!(third["policyRevision"], first["policyRevision"]);
+    assert_eq!(third["impact"]["sessions"], 0);
     drop_role(t, &role, face).await;
 }

@@ -48,11 +48,42 @@ pub enum Here {
 
 /// What every signed-in page carries.
 pub struct Shell<'a> {
+    pub quality: crate::requests::targets::QualityOptions,
     pub person: &'a FaceSession,
     /// The owner face, linked for the owner only.
     pub owner_url: Option<&'a str>,
     pub here: Here,
     pub poster_sources: Option<Vec<&'static str>>,
+}
+
+impl Shell<'_> {
+    fn format_link(&self) -> &'static str {
+        if self.quality.selected {
+            "?format=4k"
+        } else {
+            ""
+        }
+    }
+    fn quality_field(&self) -> String {
+        self.quality
+            .four_k
+            .filter(|_| self.quality.selected)
+            .map(|n| format!(r#"<input type="hidden" name="request4k" value="{n}">"#))
+            .unwrap_or_default()
+    }
+    fn quality_picker(&self, href: &str) -> String {
+        if self.quality.four_k.is_none() {
+            return String::new();
+        }
+        let (current, other, url) = if self.quality.selected {
+            ("4K", "HD", href.to_string())
+        } else {
+            ("HD", "4K", format!("{href}?format=4k"))
+        };
+        format!(
+            r#"<nav class="rq-quality" aria-label="Request quality"><span>Quality</span><strong aria-current="page">{current}</strong><a href="{url}">Switch to {other}</a></nav>"#
+        )
+    }
 }
 
 /// The words of a title's state. A title with no state is not here.
@@ -533,7 +564,7 @@ pub fn search(
 }
 
 /// Explain when the viewer's selection may go to the request service.
-pub const REQUEST_GUIDANCE: &str = r#"<p class="rq-note">Single episodes go to the owner for review. If the owner enables delivery, movie and season requests can go to the request service in your name.</p>"#;
+pub const REQUEST_GUIDANCE: &str = r#"<p class="rq-note">Request rules apply to movies, seasons and single episodes. Check My requests for the decision. If the owner enables delivery, movie and season requests can go to the request service in your name.</p>"#;
 
 /// One season on a show's page, with its state.
 pub struct SeasonRow<'a> {
@@ -633,6 +664,11 @@ pub fn title(
     let note = message
         .map(|m| format!(r#"<p class="rq-note" role="status">{}</p>"#, esc(m)))
         .unwrap_or_default();
+    let picker = shell.quality_picker(&title_href(kind, t.tmdb_id));
+    let hidden = shell.quality_field();
+    let quality = shell.format_link();
+    let scope = if shell.quality.selected { " in 4K" } else { "" };
+    let whole = !shell.quality.selected || shell.quality.whole;
     let action = format!("{}/request", title_href(kind, t.tmdb_id));
     let request = if is_show {
         let open: Vec<&SeasonRow<'_>> = seasons
@@ -652,16 +688,16 @@ pub fn title(
                     String::new()
                 };
                 if s.number == 0 {
-                    return format!(r#"<div class="rq-season-row"><span class="rq-season"><span class="rq-season-name">{}{episodes}</span></span><a href="{}/season/0" aria-label="Choose an episode in Specials">Choose a special</a></div>"#, esc(&name), title_href("show", t.tmdb_id));
+                    return format!(r#"<div class="rq-season-row"><span class="rq-season"><span class="rq-season-name">{}{episodes}</span></span><a href="{}/season/0{quality}" aria-label="Choose an episode in Specials">Choose a special</a></div>"#, esc(&name), title_href("show", t.tmdb_id));
                 }
-                let input = if matches!(s.state, None | Some("partial")) {
+                let input = if whole && matches!(s.state, None | Some("partial")) {
                     let checked = if s.selected.unwrap_or(open.len() == 1) { " checked" } else { "" };
                     format!(r#"<input type="checkbox" name="seasons" value="{}" id="season-{}"{checked}>"#, s.number, s.number)
                 } else {
                     format!(r#"<input type="checkbox" disabled id="season-{}">"#, s.number)
                 };
                 format!(
-                    r#"<div class="rq-season-row"><label class="rq-season" for="season-{}">{input}<span class="rq-season-name">{}{episodes}</span>{}</label><a href="{}/season/{}" aria-label="{browse} in season {}">{browse}</a></div>"#,
+                    r#"<div class="rq-season-row"><label class="rq-season" for="season-{}">{input}<span class="rq-season-name">{}{episodes}</span>{}</label><a href="{}/season/{}{quality}" aria-label="{browse} in season {}">{browse}</a></div>"#,
                     s.number,
                     esc(&name),
                     state_badge(s.state), title_href("show", t.tmdb_id), s.number, s.number
@@ -669,6 +705,9 @@ pub fn title(
             })
             .collect();
         let gate = match (shell.person.is_owner, rules) {
+            _ if shell.person.seerr_user_id.is_none() => {
+                "Your request limits apply. Check My requests for the seasons kept.".to_string()
+            }
             (true, _) => "No season limit".to_string(),
             (false, Some(r)) if r.gated_sites.is_empty() => "No season limit".to_string(),
             (false, Some(r)) => format!("Season limit: {} per show", r.max_seasons),
@@ -676,6 +715,10 @@ pub fn title(
         };
         if seasons.is_empty() {
             r#"<p class="rq-facts">No seasons listed</p>"#.to_string()
+        } else if !whole {
+            format!(
+                r#"<p class="rq-facts">Choose a single episode for 4K.</p><div class="rq-seasons">{rows}</div>"#
+            )
         } else if open.is_empty() && seasons.iter().any(|s| s.number == 0) {
             format!(r#"<div class="rq-seasons">{rows}</div>"#)
         } else if open.is_empty() {
@@ -690,7 +733,7 @@ pub fn title(
                 "Request selected seasons"
             };
             format!(
-                r#"<form method="post" action="{action}"><fieldset class="rq-seasons"><legend>Choose seasons to request</legend>{rows}</fieldset><p class="rq-facts">{}</p><button class="rq-button" type="submit">{button}</button></form>"#,
+                r#"<form method="post" action="{action}">{hidden}<fieldset class="rq-seasons"><legend>Choose seasons to request</legend>{rows}</fieldset><p class="rq-facts">{}</p><button class="rq-button" type="submit">{button}{scope}</button></form>"#,
                 esc(&gate)
             )
         }
@@ -700,9 +743,18 @@ pub fn title(
                 r#"<p><button class="rq-button" type="button" disabled>{}</button></p>"#,
                 state_label(s)
             ),
-            _ => format!(
-                r#"<form method="post" action="{action}"><button class="rq-button" type="submit">Request this movie</button></form>"#
-            ),
+            _ => {
+                let choice = if shell.person.seerr_user_id.is_none() {
+                    r#"<details class="rq-edition"><summary>Prefer a specific edition?</summary>
+                    <label>Movie edition <select name="preference"><option value="">Any edition</option><option>Director's cut</option><option>Extended</option><option>Theatrical</option><option>Unrated</option></select></label>
+                    <p class="rq-facts">A preference pauses automatic approval. The owner chooses the final edition.</p></details>"#
+                } else {
+                    ""
+                };
+                format!(
+                    r#"<form method="post" action="{action}">{hidden}{choice}<button class="rq-button" type="submit">Request this movie{scope}</button></form>"#
+                )
+            }
         }
     };
     let (rating_strip, rating_sources) = rating_marks(ratings, false, None);
@@ -835,7 +887,7 @@ pub fn title(
     };
     let kind_label = if is_show { "Show" } else { "Movie" };
     let main = format!(
-        r#"<article class="rq-detail"><header class="rq-detail-hero{visual}">{backdrop}{art}<div class="rq-title-heading"><p class="rq-type">{kind_label}{year}{}</p><h1>{}</h1></div><div class="rq-title-action">{action}{jumps}</div></header>{note}{REQUEST_GUIDANCE}{summary}{seasons}{cast}{related}</article>"#,
+        r#"<article class="rq-detail"><header class="rq-detail-hero{visual}">{backdrop}{art}<div class="rq-title-heading"><p class="rq-type">{kind_label}{year}{}</p><h1>{}</h1></div><div class="rq-title-action">{picker}{action}{jumps}</div></header>{note}{REQUEST_GUIDANCE}{summary}{seasons}{cast}{related}</article>"#,
         state_badge(state),
         esc(&t.title)
     );
@@ -850,6 +902,10 @@ pub fn episode_picker(
     season_state: Option<&str>,
 ) -> String {
     let back = title_href("show", tmdb);
+    let picker = shell.quality_picker(&format!("{back}/season/{}", season.number));
+    let hidden = shell.quality_field();
+    let quality = shell.format_link();
+    let scope = if shell.quality.selected { " in 4K" } else { "" };
     let number = season.number;
     let synopsis = season
         .overview
@@ -872,7 +928,7 @@ pub fn episode_picker(
         format!("Season {number} episodes")
     };
     let mut main = format!(
-        r#"<a href="{back}#seasons">Back to show</a><h1>{}</h1>{aired}{synopsis}<ul class="rq-list rq-episode-list">"#,
+        r#"<a href="{back}{quality}#seasons">Back to show</a><h1>{}</h1>{picker}{aired}{synopsis}<ul class="rq-list rq-episode-list">"#,
         esc(&heading)
     );
     for ep in &season.episodes {
@@ -886,6 +942,11 @@ pub fn episode_picker(
             .map(String::as_str)
             .or(season_state.filter(|s| matches!(*s, "requested" | "processing")));
         let action = match state {
+            None | Some("catalogOnly" | "needsIdentity" | "declined")
+                if shell.quality.selected && !shell.quality.episode =>
+            {
+                r#"<span class="rq-state">Choose the season for 4K</span>"#.to_owned()
+            }
             None | Some("catalogOnly" | "needsIdentity" | "declined") => {
                 let (caption, explanation) = match state {
                     Some("needsIdentity") => (
@@ -914,7 +975,7 @@ pub fn episode_picker(
                             "Request"
                         };
                         format!(
-                            r#"<form method="post" action="{back}/request"><input type="hidden" name="seasons" value="{number}"><input type="hidden" name="episode_id" value="{id}">{note}<button class="rq-button" name="episode" value="{n}" aria-label="{verb} S{number:02}E{n:02}">{caption}</button></form>"#
+                            r#"<form method="post" action="{back}/request">{hidden}<input type="hidden" name="seasons" value="{number}"><input type="hidden" name="episode_id" value="{id}">{note}<button class="rq-button" name="episode" value="{n}" aria-label="{verb} S{number:02}E{n:02}{scope}">{caption}{scope}</button></form>"#
                         )
                     }
                     None => "<span>Episode identity unavailable</span>".to_string(),
@@ -1047,7 +1108,10 @@ fn next_step(r: &FaceMyRequest) -> &'static str {
         return "";
     }
     match r.status.as_str() {
-        "requested" => "The library owner will review this request.",
+        "removed" => {
+            "Plex no longer lists the full selection. Open the title to request missing items. If another edition or library prevents a request, use Report a problem here."
+        }
+        "requested" => "Waiting for a decision.",
         "approved" => "Waiting for a matching release.",
         "downloading" => "Delivery is in progress.",
         "importing" => "Waiting for the library to verify the files.",
@@ -1063,6 +1127,102 @@ fn next_step(r: &FaceMyRequest) -> &'static str {
     }
 }
 
+pub(super) fn updates_page(
+    shell: &Shell<'_>,
+    updates: &[crate::requests::store::updates::Update],
+    mail: Option<&crate::requests::store::updates::MailSettings>,
+    saved: bool,
+    watchlist: Option<&crate::requests::store::watchlists::Preference>,
+    watch_saved: bool,
+) -> String {
+    let mut body = String::from(r#"<a href="/requests">My requests</a><h1>Updates</h1>"#);
+    if saved {
+        body.push_str(r#"<p class="rq-note" role="status">Email preferences saved.</p>"#)
+    }
+    if watchlist.is_none() {
+        body.push_str(r#"<p class="rq-facts">Plex Watchlist requests are off. The server owner can allow them under Requests, then People.</p>"#);
+    }
+    if let Some(w) = watchlist {
+        if watch_saved {
+            body.push_str(r#"<p class="rq-note" role="status">Watchlist preferences saved.</p>"#);
+        }
+        let status = match w.last_result.as_deref() {
+            Some("baseline") => "Starting list saved. Existing titles were skipped.",
+            Some("paused") => {
+                "Some additions are waiting. Check your requests and try signing in again."
+            }
+            Some("incomplete") => "Plex did not return a complete list. Nothing was requested.",
+            Some("checked") => "Checked for new titles. See My requests for decisions.",
+            _ if w.follow_movies || w.follow_shows => {
+                "Sign in with Plex again to save your starting list."
+            }
+            _ => "Automatic requests are off.",
+        };
+        let mut choices = String::new();
+        for (enabled, follow, key, label) in [
+            (w.movies, w.follow_movies, "movie", "Movies"),
+            (
+                w.shows,
+                w.follow_shows,
+                "show",
+                "Series · missing regular seasons",
+            ),
+        ] {
+            if enabled {
+                choices.push_str(&format!(r#"<label><input type="checkbox" name="follow" value="{key}"{}> {label}</label>"#,if follow{" checked"}else{""}));
+            }
+        }
+        let when = w
+            .checked_at
+            .map(|t| format!(" Last check {} UTC.", t.format("%b %-d, %H:%M")))
+            .unwrap_or_default();
+        body.push_str(&format!(r#"<form class="rq-mail" method="post" action="/requests/watchlist">
+          <input type="hidden" name="revision" value="{}"><fieldset><legend>Plex Watchlist</legend>
+          <p>{status}{when}</p>
+          <span class="rq-facts">After saving, the next Plex sign-in skips existing titles. Later sign-ins can request up to five new HD titles under your usual approval rules and limits. You can turn this off by clearing both choices.</span>
+          {choices}<button class="rq-button" type="submit">Save Watchlist choices</button></fieldset></form>"#,w.revision));
+    }
+    if let Some(m) = mail {
+        let proof = if m.verified {
+            ""
+        } else {
+            r#"<p>Enter the code from your invitation within 15 minutes. Choose which updates to receive.</p><label>Verification code <input name="code" required maxlength="32" autocomplete="one-time-code" spellcheck="false"></label>"#
+        };
+        let check = |value| if value { " checked" } else { "" };
+        body.push_str(&format!(r#"<form class="rq-mail" method="post" action="/requests/updates"><input type="hidden" name="recipient" value="{}">
+            <fieldset><legend>Email updates</legend>{proof}
+            <label><input name="decisions" type="checkbox" value="yes"{}> Approvals, declines and changes to your selection</label>
+            <label><input name="availability" type="checkbox" value="yes"{}> Ready to watch, missing or delivery needs attention</label>
+            <button class="rq-button" type="submit">Save preferences</button>
+            <span class="rq-facts">Clear both to turn off email. Your updates stay here.</span></fieldset></form>"#,m.id,check(m.decisions),check(m.availability)));
+    } else {
+        body.push_str(r#"<p class="rq-facts">Email is off. Ask your server owner for an invitation to turn it on.</p>"#)
+    }
+    if updates.is_empty() {
+        body.push_str("<p>Your next request and its progress will appear here.</p>")
+    }
+    body.push_str(r#"<ol class="rq-list rq-updates" aria-label="Updates, newest first">"#);
+    for update in updates.iter().take(30) {
+        let kind = if update.kind == "show" {
+            "show"
+        } else {
+            "movie"
+        };
+        let format = if update.is_4k { "?format=4k" } else { "" };
+        body.push_str(&format!(r#"<li><span><strong>{}</strong><span class="rq-facts">{}</span></span>
+             <span><a href="/{kind}/{}{format}">{}</a><span class="rq-facts">{}</span></span></li>"#,
+             update.headline(),update.happened_at.format("%-d %b %Y · %H:%M UTC"),update.tmdb_id,esc(&update.subject()),esc(&update.summary())));
+    }
+    body.push_str("</ol>");
+    if updates.len() > 30 {
+        body.push_str(&format!(
+            r#"<a href="/requests/updates?before={}">Older updates</a>"#,
+            updates[29].id
+        ));
+    }
+    page(shell, "Updates", &body)
+}
+
 /// My requests: the person's own, newest first.
 pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&str>) -> String {
     history_page(shell, items, message, 1, false)
@@ -1074,6 +1234,116 @@ pub(super) fn history_page(
     message: Option<&str>,
     number: u32,
     more: bool,
+) -> String {
+    personal_history(shell, items, message, number, more, &[], &[])
+}
+
+fn decision_details(
+    d: &crate::requests::store::updates::ViewerDecision,
+    r: &FaceMyRequest,
+) -> String {
+    if d.withdrawn {
+        return r#"<span class="rq-facts">You withdrew this request before approval. Any reserved allowance returns when the withdrawal finishes.</span>"#.into();
+    }
+    let mut facts = Vec::new();
+    if let Some(cut) = &d.preferred_edition {
+        facts.push(format!("Your preference · {cut}"));
+    }
+    if let Some(cut) = &d.approved_edition {
+        facts.push(format!("Owner approved · {cut}"));
+    }
+    match d.verdict.as_deref() {
+        Some("review") if d.preferred_edition.is_some() => {
+            facts.push("Your edition preference required owner review.".to_owned())
+        }
+        Some("automatic") => facts.push("Your rules allowed automatic approval.".to_owned()),
+        Some("review") => facts.push("Your rules required owner review.".to_owned()),
+        Some("decline") => facts.push("This request did not meet your request rules.".to_owned()),
+        _ => {}
+    }
+    if let Some(charge) = d.charged.as_deref().and_then(|s| s.parse::<u32>().ok()) {
+        let remaining = d.remaining.as_deref().and_then(|s| s.parse::<u32>().ok());
+        let days = d
+            .days
+            .as_deref()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(7);
+        let unit = if r.kind == "movie" { "movie" } else { "season" };
+        let plural = if charge == 1 { "" } else { "s" };
+        let rest = remaining.map_or_else(
+            || "no rolling limit".to_owned(),
+            |n| format!("{n} remaining in the {days}-day window"),
+        );
+        facts.push(format!(
+            "At submission · {charge} {unit}{plural} counted · {rest}."
+        ));
+    }
+    if d.kept != d.asked && !d.kept.is_empty() && r.episode_number.is_none() {
+        facts.push(format!(
+            "Asked for {}. Kept {}.",
+            seasons_text(&d.asked),
+            seasons_text(&d.kept)
+        ));
+    }
+    if r.kind == "show"
+        && let Some(cap) = d
+            .season_cap
+            .as_deref()
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|x| *x > 0)
+    {
+        facts.push(format!("Limit for this show · {cap} seasons at a time."));
+    }
+    let mut text = facts
+        .iter()
+        .map(|s| format!(r#"<span class="rq-facts">{}</span>"#, esc(s)))
+        .collect::<String>();
+    if d.can_withdraw {
+        text.push_str(&format!(r#"<details class="rq-withdraw"><summary>Withdraw request</summary>
+        <form method="post" action="/requests/withdraw"><p>Withdraw this request before approval? Other viewers keep their requests.</p>
+        <input type="hidden" name="request" value="{}"><button class="rq-button" name="confirm" value="yes" type="submit">Confirm withdrawal</button></form></details>"#,d.intent_id));
+    }
+    text
+}
+
+fn report_form(issue: &crate::requests::store::updates::PersonalIssue) -> String {
+    let current = match issue.category.as_deref() {
+        Some("audio") => "Audio",
+        Some("video") => "Video",
+        Some("subtitles") => "Subtitles",
+        Some("missing") => "Missing file",
+        Some("wrongTitle") => "Wrong title",
+        _ => "",
+    };
+    if !current.is_empty() && issue.resolved_at.is_none() {
+        return format!(r#"<span class="rq-facts">{current} · Reported to the owner</span>"#);
+    }
+    let resolved = if current.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<span class="rq-facts">{current} · Resolved by the owner</span>"#)
+    };
+    format!(
+        r#"{resolved}<details class="rq-edition"><summary>Report a problem</summary>
+      <form method="post" action="/requests/report"><input type="hidden" name="request" value="{}">
+        <label>What went wrong? <select required name="category"><option value="">Choose a problem</option>
+          <option value="video">Video</option><option value="audio">Audio</option>
+          <option value="subtitles">Subtitles</option><option value="wrongTitle">Wrong title</option>
+          <option value="missing">Missing file</option></select></label>
+        <button class="rq-button" type="submit">Report to owner</button>
+      </form></details>"#,
+        issue.intent_id
+    )
+}
+
+pub(super) fn personal_history(
+    shell: &Shell<'_>,
+    items: &[FaceMyRequest],
+    message: Option<&str>,
+    number: u32,
+    more: bool,
+    decisions: &[crate::requests::store::updates::ViewerDecision],
+    issues: &[crate::requests::store::updates::PersonalIssue],
 ) -> String {
     let note = message
         .map(|m| format!(r#"<p class="rq-note" role="status">{}</p>"#, esc(m)))
@@ -1095,8 +1365,13 @@ pub(super) fn history_page(
             let quality = if r.is_4k { ", 4K" } else { "" };
             let link = match r.tmdb_id {
                 Some(id) => format!(
-                    r#"<a href="{}">{}{}</a>"#,
+                    r#"<a href="{}{}">{}{}</a>"#,
                     title_href(&r.kind, id),
+                    if r.native && r.is_4k {
+                        "?format=4k"
+                    } else {
+                        ""
+                    },
                     esc(name),
                     esc(&year)
                 ),
@@ -1117,8 +1392,13 @@ pub(super) fn history_page(
                     } else {
                         "View"
                     };
+                    let quality = if r.is_4k && r.native {
+                        "?format=4k"
+                    } else {
+                        ""
+                    };
                     format!(
-                        r#" <a href="/show/{id}/season/{season}#episode-{ep}">{label} S{season:02}E{ep:02}</a>"#
+                        r#" <a href="/show/{id}/season/{season}{quality}#episode-{ep}">{label} S{season:02}E{ep:02}</a>"#
                     )
                 }
                 _ => String::new(),
@@ -1131,6 +1411,7 @@ pub(super) fn history_page(
                         && crate::requests::native::household_message(text)
                         && if r.native {
                             r.status == "declined"
+                                || (r.status == "requested" && !r.needs_identity)
                                 || (r.gate.as_deref() == Some("trim") && r.status != "failed")
                         } else {
                             r.episode_number.is_none()
@@ -1142,6 +1423,21 @@ pub(super) fn history_page(
                 "" => String::new(),
                 why => format!(r#"<span class="rq-facts">{why}</span>"#),
             };
+            let info = decisions
+                .iter()
+                .find(|d| r.source == "intent" && d.intent_id == r.id);
+            let withdrawn = info.is_some_and(|d| d.withdrawn);
+            let mut details = info.map(|d| decision_details(d, r)).unwrap_or_default();
+            if info.is_some()
+                && let Some(issue) = issues.iter().find(|i| i.intent_id == r.id)
+            {
+                details.push_str(&report_form(issue));
+            }
+            let (episode_link, reason, step) = if withdrawn {
+                (String::new(), String::new(), String::new())
+            } else {
+                (episode_link, reason, step)
+            };
             let status = r.status.strip_prefix("connected_").unwrap_or(&r.status);
             let status = match status {
                 "requested" | "new" | "approved" | "pending" | "declined" | "removed"
@@ -1151,13 +1447,13 @@ pub(super) fn history_page(
                 _ => "unknown",
             };
             out.push_str(&format!(
-                r#"<li><div><strong>{link}</strong><span class="rq-facts">{}{}{} · {}</span>{episode_link}{reason}{step}</div><span class="rq-request-status" data-status="{}">{}</span></li>"#,
+                r#"<li><div><strong>{link}</strong><span class="rq-facts">{}{}{} · {}</span>{episode_link}{reason}{step}{details}</div><span class="rq-request-status" data-status="{}">{}</span></li>"#,
                 if r.kind == "show" { "Show" } else { "Movie" },
                 esc(&seasons),
                 quality,
                 r.asked_at.format("%-d %b %Y"),
-                status,
-                esc(&request_status(r))
+                if withdrawn {"withdrawn"}else{status},
+                if withdrawn {"Withdrawn".to_string()}else{esc(&request_status(r))}
             ));
         }
         out.push_str("</ul>");
@@ -1182,7 +1478,9 @@ pub(super) fn history_page(
     page(
         shell,
         "My requests",
-        &format!("<h1>My requests</h1>{note}{list}{nav}"),
+        &format!(
+            r#"<div class="rq-section-links"><h1>My requests</h1><a href="/requests/updates">Updates, Watchlist and email</a></div>{note}{list}{nav}"#
+        ),
     )
 }
 
@@ -1223,6 +1521,7 @@ mod tests {
         );
         let p = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &p,
             owner_url: Some("https://singularr.example.org"),
             poster_sources: None,
@@ -1237,6 +1536,7 @@ mod tests {
         );
         let o = person(true);
         let shell = Shell {
+            quality: Default::default(),
             person: &o,
             owner_url: Some("https://singularr.example.org"),
             poster_sources: None,
@@ -1249,6 +1549,7 @@ mod tests {
     fn pages_carry_no_script_and_the_stylesheet_has_the_tokens() {
         let p = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &p,
             owner_url: None,
             poster_sources: None,
@@ -1331,6 +1632,7 @@ mod tests {
         use crate::catalog::model::TitleKind;
         let p = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &p,
             owner_url: None,
             poster_sources: None,
@@ -1390,6 +1692,7 @@ mod tests {
     fn desktop_season_example() {
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1423,6 +1726,7 @@ mod tests {
         use crate::catalog::model::TitleKind;
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1467,6 +1771,7 @@ mod tests {
         use crate::catalog::model::TitleKind;
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1541,6 +1846,7 @@ mod tests {
     fn a_partial_season_offers_only_the_missing_episodes() {
         let person = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &person,
             owner_url: None,
             poster_sources: None,
@@ -1560,7 +1866,7 @@ mod tests {
         assert!(page.contains(r#"id="episode-3" tabindex="-1""#));
         assert!(page.contains("Request S01E03") && page.contains("&lt;Third&gt;"));
         assert!(!page.contains("Request S01E01") && !page.contains("S01E02"));
-        assert!(page.contains("Available") && page.contains("Single episodes go to the owner"));
+        assert!(page.contains("Available") && page.contains("movies, seasons and single episodes"));
         for (state, words) in [
             ("requested", "Awaiting approval"),
             ("approved", "Approved"),
@@ -1592,6 +1898,7 @@ mod tests {
     fn native_episode_requests_read_their_own_states() {
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1643,6 +1950,13 @@ mod tests {
         let page = my_requests(&shell, std::slice::from_ref(&item), None);
         assert!(page.contains("Confirm S01E01") && !page.contains("Within the season limit"));
         item.needs_identity = false;
+        item.gate_reason = Some("The rules allowed automatic approval at submission.".into());
+        let page = my_requests(&shell, std::slice::from_ref(&item), None);
+        assert!(
+            page.contains("allowed automatic approval at submission")
+                && page.contains("Waiting for a decision.")
+                && !page.contains("owner will review")
+        );
         item.status = "declined".into();
         item.gate_reason = Some("Not this one".into());
         let page = my_requests(&shell, std::slice::from_ref(&item), None);
@@ -1652,6 +1966,15 @@ mod tests {
         item.gate_reason = Some("Season 1 approved / Season 2 declined".into());
         let page = my_requests(&shell, std::slice::from_ref(&item), None);
         assert!(page.contains("Season 1 approved / Season 2 declined"));
+        item.status = "available".into();
+        item.gate_reason = Some("The rules sent this request for owner review. Kept S01.".into());
+        let page = my_requests(&shell, std::slice::from_ref(&item), None);
+        assert!(
+            page.contains("Available")
+                && page.contains("Kept S01.")
+                && !page.contains("Waiting for a decision.")
+                && !page.contains("Waiting for owner review")
+        );
         item.status = "declined".into();
         item.gate = Some("decline".into());
         for private in [
@@ -1681,6 +2004,7 @@ mod tests {
     fn my_requests_explains_waiting_and_confirmed_site_decisions() {
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1733,6 +2057,7 @@ mod tests {
     fn viewer_episode_progress_distinguishes_import_from_plex() {
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,
@@ -1839,6 +2164,7 @@ mod tests {
         use crate::catalog::model::TitleKind;
         let person = person(false);
         let mut shell = Shell {
+            quality: Default::default(),
             person: &person,
             owner_url: None,
             here: Here::Discover,
@@ -1937,6 +2263,7 @@ mod tests {
         use serde_json::json;
         let person = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &person,
             owner_url: None,
             here: Here::Title,
@@ -2047,6 +2374,7 @@ mod tests {
     fn desktop_viewer_artwork() {
         let viewer = person(false);
         let shell = Shell {
+            quality: Default::default(),
             person: &viewer,
             owner_url: None,
             poster_sources: None,

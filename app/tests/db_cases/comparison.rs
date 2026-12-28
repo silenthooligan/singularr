@@ -233,6 +233,38 @@ async fn separate_manager_and_section_evidence_and_score_only_the_requested_copy
     let conflict = get_ok(&app, &format!("{MOVIES}&titleId=1&copyId=41")).await;
     assert_eq!(conflict["titles"][0]["group"], "duplicate");
     assert!(conflict["scoring"].is_null());
+    sqlx::raw_sql(include_str!("../../rollback/0127_request_watchlists.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0126_request_issues.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0125_request_availability.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0123_seerr_migration.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0122_request_updates.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0121_request_targets.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0120_request_approvals.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0119_monitoring_transfer.sql"))
         .execute(pool)
         .await

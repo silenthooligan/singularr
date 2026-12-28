@@ -1,10 +1,13 @@
 //! Owner administration of access to the Plex Requests portal, and of the removals the request
 //! site's passes hold (accounts the site no longer lists keep their portal access until then).
+mod cutover;
 use super::{
     pages::model::{Attention, RemovalHold},
     routes::{ApiJson, ApiPath},
     state::AppState,
 };
+use crate::requests::approvals::{self, ApprovalChange, ApprovalReceipt, ApprovalSettings};
+use crate::requests::policy::{RequestDecision, RequestSimulation};
 use crate::requests::store::{PolicyChange, PortalPolicy};
 use crate::{
     core::{
@@ -22,6 +25,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use cutover::{CutoverImpact, CutoverReport, CutoverRoute};
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 
@@ -34,6 +38,8 @@ struct ViewerAccess {
     allowed: bool,
     /// `native` for owner-managed access, `seerr` for synced access or `plex` for a verified share.
     source: String,
+    /// Access can be retained locally while requests still route to Seerr.
+    seerr_linked: bool,
     /// Their requests are approved at once.
     auto_approve: bool,
 }
@@ -45,6 +51,7 @@ impl From<PortalViewer> for ViewerAccess {
             display_name: viewer.display_name,
             allowed: viewer.allowed,
             source: viewer.source,
+            seerr_linked: viewer.seerr_linked,
             auto_approve: viewer.auto_approve,
         }
     }
@@ -62,6 +69,9 @@ struct ChangeAccess {
     /// Keep an existing Seerr viewer independently, with manual approval. Fail if access changed.
     #[serde(default)]
     only_if_synced: bool,
+    /// Change only an existing local viewer's approval. Never creates a grant or removes a block.
+    #[serde(default)]
+    only_approval: bool,
 }
 
 fn label(id: i64, name: Option<&str>) -> AppResult<String> {
@@ -115,6 +125,22 @@ async fn update(
 ) -> AppResult<Response> {
     // Another site's page cannot make this change: `api::origin` refuses it first.
     caller.owner_only("Viewer portal access")?;
+    if change.only_approval {
+        let Some(value) = change.auto_approve.filter(|_| {
+            id > 0 && change.allowed && change.display_name.is_none() && !change.only_if_synced
+        }) else {
+            return Err(AppError::bad_request(
+                "Choose only the approval for an allowed account.",
+            ));
+        };
+        let Some(viewer) = store::change_individual_approval(&state.pool, id, value).await? else {
+            return Ok(super::config::conflict_of(
+                "Approval unchanged",
+                "The viewer, request service or policy changed. Refresh People before trying again.",
+            ));
+        };
+        return Ok(reply(ViewerAccess::from(viewer)));
+    }
     if change.only_if_synced {
         if id <= 0
             || !change.allowed
@@ -137,12 +163,13 @@ async fn update(
     let mut viewer = store::set_portal_viewer(&state.pool, id, &name, change.allowed).await?;
     if let Some(on) = change.auto_approve {
         store::set_auto_approve(&state.pool, id, on).await?;
-        viewer.auto_approve = on;
-    } else {
-        viewer.auto_approve = store::portal_viewers(&state.pool)
-            .await?
-            .into_iter()
-            .any(|v| v.plex_account_id == id && v.auto_approve);
+    }
+    if let Some(current) = store::portal_viewers(&state.pool)
+        .await?
+        .into_iter()
+        .find(|v| v.plex_account_id == id)
+    {
+        viewer = current;
     }
     Ok(reply(ViewerAccess::from(viewer)))
 }
@@ -343,8 +370,79 @@ async fn save_policy(
     Ok(reply(store::portal_policy(&state.pool, id).await?))
 }
 
+/// Read the current household approval rules, groups and viewer overrides.
+#[utoipa::path(get, path="/api/v1/requests/policies",tag="requests",responses(
+    (status=200,body=ApprovalSettings),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn approval_settings(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> AppResult<Response> {
+    caller.owner_only("Request policies")?;
+    Ok(reply(approvals::settings(&state.pool).await?))
+}
+
+/// Replace approval rules for future Singularr requests. Never grants access or switches manager.
+#[utoipa::path(put, path="/api/v1/requests/policies",tag="requests", request_body=ApprovalChange,
+    responses((status=200,body=ApprovalSettings),(status=400,body=ProblemDoc),
+    (status=401,body=ProblemDoc),(status=403,body=ProblemDoc),(status=409,body=ProblemDoc)))]
+async fn save_approval_settings(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(change): ApiJson<ApprovalChange>,
+) -> AppResult<Response> {
+    caller.owner_only("Request policies")?;
+    change.policy.validate().map_err(AppError::bad_request)?;
+    match approvals::save(&state.pool, &state.journal, &caller.actor(), change).await? {
+        Some(saved) => Ok(reply(saved)),
+        None => Ok(super::config::conflict_of(
+            "Review request policies",
+            "Refresh the current revision and confirm any change to active rules.",
+        )),
+    }
+}
+
+/// Explain one saved policy decision with the original limits and current approval eligibility.
+#[utoipa::path(get, path="/api/v1/requests/policies/decisions/{id}",tag="requests",
+    params(("id"=i64,Path)),responses((status=200,body=ApprovalReceipt),
+    (status=401,body=ProblemDoc),(status=403,body=ProblemDoc),(status=404,body=ProblemDoc)))]
+async fn approval_receipt(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+) -> AppResult<Response> {
+    caller.owner_only("Request policies")?;
+    let decision = approvals::receipt(&state.pool, id)
+        .await?
+        .ok_or_else(|| AppError::not_found("No policy decision was recorded for this request."))?;
+    Ok(reply(decision))
+}
+
+/// Test a draft against hypothetical viewer access, reservations and usage. Never applies a decision.
+#[utoipa::path(post,path="/api/v1/requests/policies/simulate",tag="requests",
+    request_body=RequestSimulation,responses(
+        (status=200,body=RequestDecision),(status=400,body=ProblemDoc),
+        (status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn simulate_policy(
+    Extension(caller): Extension<Caller>,
+    ApiJson(draft): ApiJson<RequestSimulation>,
+) -> AppResult<Response> {
+    caller.owner_only("Request policy preview")?;
+    let decision = draft
+        .policy
+        .decide(&draft.scenario)
+        .map_err(AppError::bad_request)?;
+    Ok(reply(decision))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/requests/policies",
+            get(approval_settings).put(save_approval_settings),
+        )
+        .route("/requests/cutover", get(cutover::preview_cutover))
+        .route("/requests/policies/decisions/{id}", get(approval_receipt))
+        .route("/requests/policies/simulate", post(simulate_policy))
         .route("/requests/viewers", get(viewers))
         .route("/requests/viewers/policy", get(policy).put(save_policy))
         .route("/requests/viewers/{plex_account_id}", put(update))
@@ -353,11 +451,30 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(viewers, update, policy, save_policy, apply_removals),
+    paths(
+        viewers,
+        update,
+        policy,
+        save_policy,
+        cutover::preview_cutover,
+        approval_settings,
+        save_approval_settings,
+        approval_receipt,
+        simulate_policy,
+        apply_removals
+    ),
     components(schemas(
         ViewerAccess,
+        CutoverReport,
+        CutoverImpact,
+        CutoverRoute,
         ChangeAccess,
         PolicyChange,
+        ApprovalReceipt,
+        ApprovalChange,
+        ApprovalSettings,
+        RequestSimulation,
+        RequestDecision,
         PortalPolicy,
         ApplyRemovals,
         RemovalHold,

@@ -267,6 +267,9 @@ pub struct RequestIntent {
     pub site: String,
     /// The requester's display name on the Plex site (never an address).
     pub requested_by: String,
+    /// Explicit quality of the viewer's request.
+    #[serde(default, rename = "is4k")]
+    pub is_4k: bool,
     /// The connected account a Seerr request would go out as, when one exists.
     pub seerr_user_id: Option<i64>,
     /// `movie` or `show`.
@@ -295,7 +298,7 @@ pub struct RequestIntent {
     #[cfg_attr(feature = "ssr", schema(value_type = Option<Object>))]
     pub outcome: Option<serde_json::Value>,
     /// A Native request's state (`requested`, `approved`, `downloading`, `importing`,
-    /// `available`, `declined`, `failed`), as the viewer's My requests reads it; absent for a
+    /// `available`, `removed`, `declined`, `failed`), as the viewer's My requests reads it; absent for a
     /// request fulfilled another way (Seerr, an episode imported through a manager).
     #[serde(
         default,
@@ -304,6 +307,19 @@ pub struct RequestIntent {
     )]
     #[cfg_attr(feature = "ssr", sqlx(default))]
     pub native_state: Option<String>,
+    /// The requester withdrew this receipt before approval. Takes priority over
+    /// nativeState, which settles from requested to declined on the next intake.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub withdrawn: bool,
+    /// A nonbinding movie preference for owner review, separate from nativeEdition.
+    #[serde(
+        default,
+        rename = "preferredEdition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub preferred_edition: Option<String>,
     /// Why a Native request was declined, or what holds or failed its fulfillment.
     #[serde(
         default,
@@ -321,6 +337,16 @@ pub struct RequestIntent {
     )]
     #[cfg_attr(feature = "ssr", sqlx(default))]
     pub native_seasons: Option<Vec<i32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ssr", sqlx(skip))]
+    pub destination: Option<String>,
+    #[serde(
+        default,
+        rename = "chooseLibrary",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "ssr", sqlx(skip))]
+    pub choose_library: Option<bool>,
     /// The movie edition chosen at approval. Only on the owner's workspace list.
     #[serde(
         default,
@@ -378,6 +404,10 @@ pub struct PortalViewer {
     pub allowed: bool,
     /// `native` for an explicit owner decision, `seerr` for synced access or `plex` for a verified share.
     pub source: String,
+    /// The account still has a Seerr route, independent of its source of admission.
+    #[serde(default)]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub seerr_linked: bool,
     /// Their requests are approved at once (Native requests, #66).
     #[serde(default)]
     #[cfg_attr(feature = "ssr", sqlx(default))]

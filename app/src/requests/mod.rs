@@ -10,6 +10,8 @@ pub mod model;
 pub mod rules;
 
 #[cfg(feature = "ssr")]
+pub use store::{approvals, targets};
+#[cfg(feature = "ssr")]
 pub mod connected;
 #[cfg(feature = "ssr")]
 pub mod discover;
@@ -17,9 +19,13 @@ pub mod discover;
 pub mod fulfillment;
 #[cfg(feature = "ssr")]
 pub mod intents;
+#[cfg(feature = "ssr")]
+pub mod migration;
 /// Requests fulfilled by Singularr on a Native library (#66).
 #[cfg(feature = "ssr")]
 pub mod native;
+#[cfg(feature = "ssr")]
+pub mod policy;
 #[cfg(feature = "ssr")]
 pub mod ratings;
 /// The portal's database role, kept by the full process at each start.

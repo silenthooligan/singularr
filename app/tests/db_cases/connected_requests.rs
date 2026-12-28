@@ -111,20 +111,14 @@ fn show(number: i64) -> Value {
         "seasons":[{"seasonNumber":2,"status":3},{"seasonNumber":1,"status":2}]})
 }
 
-#[tokio::test]
-async fn a_lost_reply_survives_a_restart_with_a_single_post() {
-    let Some(t) = TestDb::new("connected_restart").await else {
-        return;
-    };
-    face_data(&t.pool).await;
-    let (role, face) = face_role(&t).await;
-    let cookie = sign_viewer(&face, 1_000_007).await.unwrap();
+async fn pending_series(t: &TestDb, face: &PgPool) -> (Arc<Recorded>, Outbox, i64, i64) {
+    let cookie = sign_viewer(face, 1_000_007).await.unwrap();
     let out = Recorded::new();
-    let st = client(&t, &out);
-    access(&t, &st).await;
+    let st = client(t, &out);
+    access(t, &st).await;
     let (delivery, queue) = create(&st);
     out.answer(Method::Get, RECENT, 200, &page(&[]));
-    let id = ask_show(&face, &cookie, &[1, 2], None).await;
+    let id = ask_show(face, &cookie, &[1, 2], None).await;
     for expected in [1, 0] {
         assert_eq!(
             delivery
@@ -141,7 +135,12 @@ async fn a_lost_reply_survives_a_restart_with_a_single_post() {
     assert_eq!(queued.state, "pending");
     assert_eq!(receipt(&t.pool, id).await["connected"]["state"], "pending");
     assert_eq!(writes(&out), 0);
-    let mut conn = t.pool.acquire().await.unwrap();
+    (out, queue, id, act)
+}
+
+// A downgrade commits each change. Test its guard on a separate database so
+// the running worker always sees the current intent and withdrawal columns.
+async fn downgrade_to_grants(conn: &mut sqlx::PgConnection) {
     sqlx::raw_sql(super::support::BACK_TO_0110)
         .execute(&mut *conn)
         .await
@@ -156,6 +155,38 @@ async fn a_lost_reply_survives_a_restart_with_a_single_post() {
         .execute(&mut *conn)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn cutover_checks_the_active_worker_and_current_grant_without_contacting_seerr() {
+    let Some(t) = TestDb::new("cutover_forwarding").await else {
+        return;
+    };
+    let out = Recorded::new();
+    let st = client(&t, &out);
+    let app = routes::router(st.clone());
+    let path = "/api/v1/requests/cutover";
+    assert_eq!(get_ok(&app, path).await["forwardingPermitted"], false);
+    access(&t, &st).await;
+    assert_eq!(get_ok(&app, path).await["forwardingPermitted"], true);
+    sqlx::query("DELETE FROM integration_access WHERE integration='seerr' AND action='request'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(get_ok(&app, path).await["forwardingPermitted"], false);
+    assert!(out.calls_sent().is_empty());
+}
+
+#[tokio::test]
+async fn outstanding_connected_requests_protect_their_admission_history() {
+    let Some(t) = TestDb::new("connected_guard").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let (out, _queue, _, _) = pending_series(&t, &face).await;
+    let mut conn = t.pool.acquire().await.unwrap();
+    downgrade_to_grants(&mut conn).await;
     let err = sqlx::raw_sql(include_str!("../../rollback/0108_request_grants.sql"))
         .execute(&mut *conn)
         .await
@@ -166,6 +197,18 @@ async fn a_lost_reply_survives_a_restart_with_a_single_post() {
         err.to_string()
             .contains("Settle outstanding connected requests")
     );
+    assert_eq!(writes(&out), 0);
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
+async fn a_lost_reply_survives_a_restart_with_a_single_post() {
+    let Some(t) = TestDb::new("connected_restart").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let (out, queue, id, act) = pending_series(&t, &face).await;
     out.fail_once(Method::Post, POST, "interrupted");
     queue.send(act).await.unwrap();
     assert_eq!(state_of(&t.pool, act).await, "unknown");
@@ -192,6 +235,7 @@ async fn a_lost_reply_survives_a_restart_with_a_single_post() {
     );
     assert_eq!(final_result["connected"]["receipt"]["number"], 119);
     let mut conn = t.pool.acquire().await.unwrap();
+    downgrade_to_grants(&mut conn).await;
     sqlx::raw_sql(include_str!("../../rollback/0108_request_grants.sql"))
         .execute(&mut *conn)
         .await
@@ -483,9 +527,15 @@ async fn a_new_season_counts_an_unsynced_confirmation_and_a_late_site_update() {
     rules.season_gate = true;
     rules.max_seasons = 1;
     out.answer(Method::Get, RECENT, 200, &page(&[]));
+    let app = routes::router(st.clone());
+    let report = "/api/v1/requests/cutover";
+    let baseline = get_ok(&app, report).await["impact"]["mirroredOpen"]
+        .as_i64()
+        .unwrap();
     let first = ask_show(&face, &cookie, &[1], None).await;
     delivery.process(&st.journal, &rules).await.unwrap();
     let act = act_for(&t.pool, first).await;
+    assert_eq!(get_ok(&app, report).await["impact"]["unconfirmed"], 1);
     let mut row = show(119);
     row["seasons"] = json!([{"seasonNumber":1,"status":2}]);
     out.answer(Method::Post, POST, 201, r#"{"id":119}"#);
@@ -494,6 +544,10 @@ async fn a_new_season_counts_an_unsynced_confirmation_and_a_late_site_update() {
     queue.confirm(act, 1, 1).await.unwrap();
     assert_eq!(state_of(&t.pool, act).await, "confirmed");
 
+    let summary = get_ok(&app, report).await;
+    assert_eq!(summary["impact"]["awaitingSync"], 1);
+    assert_eq!(summary["impact"]["unconfirmed"], 0);
+    assert_eq!(summary["impact"]["mirroredOpen"], baseline);
     out.answer(Method::Get, RECENT, 200, &page(&[row]));
     let over = ask_show(&face, &cookie, &[2], None).await;
     delivery.process(&st.journal, &rules).await.unwrap();
@@ -507,6 +561,9 @@ async fn a_new_season_counts_an_unsynced_confirmation_and_a_late_site_update() {
     .execute(&t.pool)
     .await
     .unwrap();
+    let synced = get_ok(&app, report).await;
+    assert_eq!(synced["impact"]["awaitingSync"], 0);
+    assert_eq!(synced["impact"]["mirroredOpen"], baseline);
     sqlx::query("UPDATE requests SET request_status='approved',seasons='{}' WHERE seerr_id=119")
         .execute(&t.pool)
         .await
@@ -757,6 +814,7 @@ async fn viewer_page(face: &PgPool, cookie: &str) -> String {
     let mine = face_my_requests(face, cookie).await.unwrap();
     html::my_requests(
         &Shell {
+            quality: Default::default(),
             person: &person,
             owner_url: None,
             here: Here::MyRequests,
@@ -1478,6 +1536,9 @@ async fn an_episode_decision_cannot_consume_an_earlier_connected_season() {
         call(&app, "POST", &path, &owner, None).await.0,
         StatusCode::OK
     );
+    let preview = get_ok(&app, "/api/v1/requests/cutover").await;
+    assert_eq!(preview["impact"]["localOpen"], 1);
+    assert_eq!(preview["impact"]["unconfirmed"], 1);
     assert_eq!(writes(&out), 0);
     drop_role(t, &role, face).await;
 }

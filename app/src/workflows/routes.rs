@@ -184,7 +184,14 @@ impl Samples<'_> {
                             == mount.map(folders::trimmed)))
         });
         let row = rows.next()?;
-        if rows.next().is_some() {
+        // Movies and shows can share one root and have disjoint destinations.
+        // Collapse matching observations only. Conflicting reports are not proof.
+        if rows.any(|other| {
+            other.path_reported != row.path_reported
+                || other.visible != row.visible
+                || other.available_bytes != row.available_bytes
+                || id != crate::core::storage::WORKSPACE
+        }) {
             return None;
         }
         Some(RootObservation {
@@ -410,6 +417,15 @@ pub(crate) async fn check(
     caller: &Caller,
     request: Request,
 ) -> AppResult<Checked> {
+    check_with(s, caller, request, None).await
+}
+
+pub(crate) async fn check_with(
+    s: &impl Runtime,
+    caller: &Caller,
+    request: Request,
+    observed: Option<std::sync::Arc<crate::engines::storage::Preflight>>,
+) -> AppResult<Checked> {
     caller.may(Need::read(Area::Library))?;
     caller.may(Need::read(Area::Settings))?;
     caller.may(Need::read(Area::Acquire))?;
@@ -446,7 +462,9 @@ pub(crate) async fn check(
     }
     let now = report.evaluated_at;
     let rows = engines::list(s.pool()).await?;
-    let saved = s.engines().preflight.snapshot().filter(|_| owner);
+    let saved = observed
+        .or_else(|| s.engines().preflight.snapshot())
+        .filter(|_| owner);
     let samples = Samples {
         preflight: saved.as_deref(),
         now,
@@ -585,7 +603,7 @@ mod tests {
             download_evidence: None,
         };
         let now = Utc::now();
-        readings.record(now, &[row], &[]);
+        readings.record(now, &[row.clone(), row], &[]);
         readings.record(now - chrono::Duration::minutes(1), &[], &[]);
         let saved = readings.snapshot();
         let mut samples = Samples {

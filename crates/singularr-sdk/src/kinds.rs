@@ -1267,6 +1267,9 @@ impl ListedIds {
 /// One movie or show of a section, with its provider ids and what the server knows of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServerItem {
+    /// For movie inventory, every version supplied valid part identities.
+    /// A known playable copy alone cannot prove another edition is missing.
+    pub complete_versions: bool,
     pub rating_sources: Vec<crate::model::RatingSource>,
     pub rating_key: String,
     pub kind: String,
@@ -1303,6 +1306,8 @@ pub struct ServerItem {
 /// count before using this evidence to establish a missing episode.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EpisodeInventory {
+    /// Every episode supplied valid part identities for every version.
+    pub complete_versions: bool,
     pub files: Vec<ServerFile>,
     pub readable_shows: std::collections::HashSet<String>,
 }

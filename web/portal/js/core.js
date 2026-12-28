@@ -29,6 +29,20 @@
   const html = (MQ.html = (strings, ...values) => new Raw(strings.reduce((out, s, i) => out + s + (i < values.length ? put(values[i]) : ''), '')));
   MQ.join = (list, sep = '') => raw(list.filter(x => x != null && x !== false && String(x) !== '').map(put).join(sep));
   MQ.el = markup => { const t = doc.createElement('template'); t.innerHTML = String(markup).trim(); return t.content.firstElementChild; };
+  MQ.viewerAddress = address => {
+    if (!address) return '';
+    try {
+      const url = new URL(address);
+      // Share only a standalone portal address. Never copy login parameters.
+      const host = url.hostname.toLowerCase().replace(/\.$/, '');
+      if (url.protocol !== 'https:' || host === location.hostname.toLowerCase().replace(/\.$/, '') ||
+          /(^|\.)localhost$|^127\.|^0\.0\.0\.0$|^\[::1?\]$/.test(host) ||
+          /^\[::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\]$/.test(host) ||
+          url.username || url.password || url.href.includes('?') || url.href.includes('#') || url.pathname !== '/') return '';
+      return url.origin + '/';
+    } catch { return ''; }
+  };
+
   MQ.plural = (n, one, many) => `${fmtNum(n)} ${n === 1 ? one : many || one + 's'}`;
 
   /* ----------------------------------------------------------------------- icons */
@@ -1214,7 +1228,12 @@
         children:[sub('Inventory'),sub('Preferences',{tab:'preferences'}),sub('Provider preview',{tab:'preview'})] }] : []),
       ...(desktop ? watching : []),
       { group: desktop ? 'Acquire' : 'Manage' },
-      { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' }), ...(desktop && MQ.live && MQ.caller?.kind === 'owner' ? [sub('Viewer access', { tab: 'viewers' })] : [])] },
+      { id: 'requests', label: 'Requests', icon: 'requests', page: 'requests', count: c.requestsPending, children: desktop && MQ.live && MQ.caller?.kind === 'owner' ? [
+        sub('Overview', { tab: 'overview' }), sub('Pending approval', { view: 'waiting' }), sub('All requests'),
+        sub('Needs attention', { view: 'attention' }), sub('Issues', { tab: 'issues' }), ...kinds, sub('People', { tab: 'members' }),
+        sub('Policies', { tab: 'policies' }), sub('Notifications', { tab: 'notices' }),
+        sub('Portal settings', { tab: 'portal' }), sub('Migration', { tab: 'migration' }),
+      ] : [...(desktop ? [sub('Needs attention', { view: 'attention' })] : []), ...kinds, sub('People', { tab: 'people' })] },
       ...(acquisition ? [
         {id:'indexers', label:'Indexers', icon:'search', page:'settings', hash:{tab:'indexers'},
           children: MQ.permits('library') ? libraries.filter(l => ['movie','show'].includes(l.kind))
@@ -1341,6 +1360,12 @@
       if (here === 'processing' && h.tab === 'runs') delete state.tab;
       if (here === 'stats' && MQ.live && h.tab === 'now') delete state.tab;
       if (here === 'activity' && !h.tab && !h.kind) state.tab = 'queue';
+      if (here === 'requests' && desktopNav?.matches && MQ.live && MQ.caller?.kind === 'owner') {
+        if (h.tab === 'people') state.tab = 'members';
+        if (state.tab === 'requests') delete state.tab;
+        if (state.tab || !['attention', 'waiting'].includes(state.view)) delete state.view;
+        if (state.tab || state.view) delete state.kind;
+      }
       if (here === 'settings' && g.dataset.nav === 'settings' && desktopNav?.matches && destination === 'settings' && !subs.some(a => JSON.parse(a.dataset.hash).tab === state.tab)) {
         state.tab = JSON.parse(subs[0].dataset.hash).tab;
       }

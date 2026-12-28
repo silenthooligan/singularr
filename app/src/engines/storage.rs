@@ -166,7 +166,7 @@ fn mapped_folders(id: &str, mappings: Option<Vec<DownloadPathMapping>>) -> Vec<S
     rows
 }
 
-async fn client(
+pub(crate) async fn client(
     client: &dyn DownloadClient,
     evidence: Option<DownloadEvidence>,
 ) -> Vec<StorageObservation> {

@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.4.2"
+    "version": "0.4.3"
   },
   "paths": {
     "/api/v1/account": {
@@ -14424,7 +14424,7 @@
           {
             "name": "status",
             "in": "query",
-            "description": "all, waiting, attention, moving, available or declined.\nAttention includes failed deliveries, stalled work and missing files.",
+            "description": "all, waiting, attention, moving, available, declined or withdrawn.\nAttention includes failed deliveries, stalled work and missing files.",
             "required": false,
             "schema": {
               "type": "string"
@@ -14537,6 +14537,54 @@
             }
           },
           "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/cutover": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Preview a move to Singularr or a return to linked accounts. Read current\nlocal evidence. No traffic, sign-in or queued work changes. A real viewer\nmust still test sign-in and delivery on the intended installation.",
+        "description": "**Grant:** the owner alone may review request cutover readiness.",
+        "operationId": "preview_cutover",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CutoverReport"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
@@ -14672,6 +14720,25 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "library",
+            "in": "query",
+            "description": "An owner-verified Singularr library from the request destinations check.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "query",
+            "description": "Required with a library. Refresh after a library edit.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
             }
           }
         ],
@@ -15284,6 +15351,1036 @@
         }
       }
     },
+    "/api/v1/requests/issues": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "List up to 100 open reports. Viewer identities are visible to the owner only.",
+        "description": "**Grant:** the owner alone may review and resolve viewer reports.",
+        "operationId": "issues",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Last open issue ID returned by the previous page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RequestIssue"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/issues/{id}/resolve": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Close one viewer report without changing a request, a file or an engine.",
+        "description": "**Grant:** the owner alone may review and resolve viewer reports.",
+        "operationId": "resolve",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Resolution"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/apply": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Apply the exact preview once, keeping existing work with the previous manager.\nRepeat the same confirmed request to recover its receipt.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "apply",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplySeerr"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/preview": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Compare a version 1 offline export with the current rules and the last synced Plex site.\nReturns a revision-bound preview and all decisions requiring explicit review.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SeerrPreviewInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/{id}": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Read the saved mapping, provenance and revision used for rollback.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "receipt",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferReceipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/{id}/history": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Up to 100 historical records, with the original request and user numbers. These are never resubmitted.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "history",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Last Seerr request number already read.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ImportedRequest"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/{id}/history/{request}/release": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Release one historical reservation after confirming the prior work finished or was retired.\nFuture decisions use the revised snapshot. This never cancels a job or deletes a file.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "release",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "request",
+            "in": "path",
+            "description": "Original request number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferGuard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/{id}/retire": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Stop reserving imported work for future requests while preserving the current policy.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "retire",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferGuard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/{id}/rollback": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Restore the previous policy in a new revision. Conflicts if a later policy edit would be lost.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "rollback",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferGuard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/policies": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Read the current household approval rules, groups and viewer overrides.",
+        "description": "**Grant:** the owner's alone. Only the owner may read or change request policies.",
+        "operationId": "approval_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalSettings"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Replace approval rules for future Singularr requests. Never grants access or switches manager.",
+        "description": "**Grant:** the owner's alone. Only the owner may read or change request policies.",
+        "operationId": "save_approval_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/policies/decisions/{id}": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Explain one saved policy decision with the original limits and current approval eligibility.",
+        "description": "**Grant:** the owner's alone. Only the owner may read or change request policies.",
+        "operationId": "approval_receipt",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalReceipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/policies/simulate": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Test a draft against hypothetical viewer access, reservations and usage. Never applies a decision.",
+        "description": "**Grant:** the owner's alone. Only the owner may simulate request policies.",
+        "operationId": "simulate_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestSimulation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestDecision"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/recipients": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Inspect verification and subscription status. Addresses and codes stay private.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "recipients",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RequestRecipient"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/recipients/{account}/invite": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Send one verification code to a dedicated saved email channel. The signed-in\nrecipient must confirm the code in the portal and select which updates to receive.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "invite",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "description": "Plex account number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Invite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/recipients/{id}": {
+      "delete": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Remove this invitation or verified recipient and cancel any outstanding email.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "remove",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Recipient number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests/removals": {
       "post": {
         "tags": [
@@ -15308,6 +16405,375 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RemovalsApplied"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/targets": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Check movie and series library destinations using recorded evidence. No remote calls or reservations.",
+        "description": "**Grant:** the owner's alone. Only the owner may check request destinations.",
+        "operationId": "request_targets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RequestTarget"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/targets/bindings": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Read the owner's four destination settings. A missing library means no saved selection.",
+        "description": "**Grant:** the owner's alone. Only the owner may check request destinations.",
+        "operationId": "target_bindings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TargetBinding"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Confirm one destination after checking the library and profile. Clearing holds pending\nreceipts. Neither action grants access, approves requests or changes a library.",
+        "description": "**Grant:** the owner's alone. Only the owner may check request destinations.",
+        "operationId": "bind_target",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TargetChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TargetBinding"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/updates": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Read up to 100 changes in cursor order. Persist the last cursor only after\nprocessing the batch. No viewer name, message body, code or channel is exposed.",
+        "description": "**Grant:** `settings`, whole or narrowed.",
+        "operationId": "feed",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Last processed cursor. Omit on first read.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "include_replay",
+            "in": "query",
+            "description": "Owner only. Add transient email retry eligibility without changing the automation feed.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RequestUpdate"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/updates/{id}/preview": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Preview the exact subject and plain text without attempting delivery.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "preview",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Update cursor",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestLetter"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/updates/{id}/replay": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Requeue a definitively refused message if it is still current. The request itself never runs again.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "replay",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Update cursor",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Replay"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "boolean"
                 }
               }
             }
@@ -15532,6 +16998,126 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ViewerAccess"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/watchlists": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "List owner permissions and refresh health. The viewer's titles and token stay private.",
+        "description": "**Grant:** the owner alone may manage Watchlist permissions.",
+        "operationId": "subscriptions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/WatchlistPermission"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/watchlists/{account}": {
+      "put": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Allow a viewer to opt in. Changing a permission clears existing consent and past matches.",
+        "description": "**Grant:** the owner alone may manage Watchlist permissions.",
+        "operationId": "permission",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WatchlistChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "boolean"
                 }
               }
             }
@@ -21573,6 +23159,39 @@
         },
         "additionalProperties": false
       },
+      "ApplySeerr": {
+        "type": "object",
+        "required": [
+          "input",
+          "previewHash",
+          "revision",
+          "acknowledge",
+          "confirm"
+        ],
+        "properties": {
+          "acknowledge": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "input": {
+            "$ref": "#/components/schemas/SeerrPreviewInput"
+          },
+          "previewHash": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "ApplyView": {
         "type": "object",
         "description": "Apply: whether it can act, why not, whether it would change Tdarr, what it writes.",
@@ -21609,6 +23228,78 @@
               "null"
             ],
             "description": "What it needs, while it cannot act."
+          }
+        }
+      },
+      "ApprovalChange": {
+        "type": "object",
+        "required": [
+          "revision",
+          "enabled",
+          "policy"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "description": "Required for activation, any active edit and the return to legacy rules."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/RequestPolicy"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision read before editing. A stale edit cannot overwrite another person's changes."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApprovalReceipt": {
+        "type": "object",
+        "required": [
+          "revision",
+          "automaticPending",
+          "withdrawn",
+          "decision"
+        ],
+        "properties": {
+          "automaticPending": {
+            "type": "boolean",
+            "description": "Eligibility now, including whether the viewer is still admitted and the request undecided."
+          },
+          "decision": {
+            "$ref": "#/components/schemas/RequestDecision"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "withdrawn": {
+            "type": "boolean",
+            "description": "A viewer reserved a withdrawal. The historical policy decision is unchanged."
+          }
+        }
+      },
+      "ApprovalSettings": {
+        "type": "object",
+        "required": [
+          "revision",
+          "enabled",
+          "policy"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/RequestPolicy"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -23137,6 +24828,10 @@
             ],
             "description": "Optional label for this viewer. The verified Plex account ID controls admission."
           },
+          "onlyApproval": {
+            "type": "boolean",
+            "description": "Change only an existing local viewer's approval. Never creates a grant or removes a block."
+          },
           "onlyIfSynced": {
             "type": "boolean",
             "description": "Keep an existing Seerr viewer independently, with manual approval. Fail if access changed."
@@ -23343,6 +25038,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "requesterMail": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "A dedicated recipient channel. Only returned to the owner."
           },
           "secrets": {
             "type": "object",
@@ -24000,6 +25702,35 @@
               "null"
             ],
             "description": "Why they differ, as the flow says. `None` for a setting that is the same, or a\ndifference the flow does not explain."
+          }
+        }
+      },
+      "Comparison": {
+        "type": "object",
+        "required": [
+          "account",
+          "previous",
+          "proposed"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/RequestDecision"
+          },
+          "proposed": {
+            "$ref": "#/components/schemas/RequestDecision"
+          },
+          "seerr": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -25154,6 +26885,189 @@
             "type": "integer",
             "format": "int32",
             "description": "Its score in the library's quality profile."
+          }
+        }
+      },
+      "CutoverImpact": {
+        "type": "object",
+        "required": [
+          "linked",
+          "individual",
+          "automatic",
+          "blocked",
+          "sessions",
+          "mirroredOpen",
+          "awaitingSync",
+          "unconfirmed",
+          "localOpen",
+          "canRestoreRules",
+          "reservations",
+          "verifiedMail",
+          "mailAttention",
+          "openIssues",
+          "watchlists"
+        ],
+        "properties": {
+          "automatic": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "awaitingSync": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Open confirmed requests not yet present in the mirrored queue."
+          },
+          "blocked": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "canRestoreRules": {
+            "type": "boolean",
+            "description": "A later edit prevents restoring the previous rules through the receipt."
+          },
+          "individual": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "linked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Accounts that would route through Seerr in linked mode, including\nindividually retained viewers. Blocked accounts are excluded."
+          },
+          "localOpen": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mailAttention": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mirroredOpen": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Last mirrored Seerr queue. An empty mirror is not proof of an empty queue."
+          },
+          "openIssues": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reservations": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sessions": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "transfer": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "unconfirmed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Local submissions with no definitive answer from the old service."
+          },
+          "verifiedMail": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "watchlists": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "CutoverReport": {
+        "type": "object",
+        "required": [
+          "portal",
+          "forwardingPermitted",
+          "policyRevision",
+          "groups",
+          "exceptions",
+          "routes",
+          "impact"
+        ],
+        "properties": {
+          "exceptions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "forwardingPermitted": {
+            "type": "boolean",
+            "description": "Permission to attempt a new linked submission if linked mode is selected.\nNo remote account validation is performed in a preview."
+          },
+          "groups": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "impact": {
+            "$ref": "#/components/schemas/CutoverImpact"
+          },
+          "policyRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "portal": {
+            "$ref": "#/components/schemas/PortalPolicy"
+          },
+          "portalOrigin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A locally valid HTTPS origin. Test the actual return from Plex separately."
+          },
+          "routes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CutoverRoute"
+            }
+          }
+        }
+      },
+      "CutoverRoute": {
+        "type": "object",
+        "required": [
+          "kind",
+          "quality",
+          "offered",
+          "explicit",
+          "inactiveBinding",
+          "ready"
+        ],
+        "properties": {
+          "explicit": {
+            "type": "boolean",
+            "description": "True when new requests use this saved destination."
+          },
+          "inactiveBinding": {
+            "type": "boolean",
+            "description": "A saved selection is ignored while household rules are off."
+          },
+          "kind": {
+            "type": "string"
+          },
+          "library": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offered": {
+            "type": "boolean",
+            "description": "At least one saved rule allows this format, including unassigned groups."
+          },
+          "quality": {
+            "$ref": "#/components/schemas/RequestQuality"
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "A single compatible HD library can also be selected implicitly."
           }
         }
       },
@@ -31657,6 +33571,64 @@
           }
         }
       },
+      "ImportedRequest": {
+        "type": "object",
+        "required": [
+          "requestId",
+          "seerrUserId",
+          "plexAccountId",
+          "kind",
+          "tmdbId",
+          "is4k",
+          "seasons",
+          "requestedAt",
+          "status"
+        ],
+        "properties": {
+          "is4k": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "plexAccountId": {
+            "type": "string"
+          },
+          "releasedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "requestId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "requestedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "seerrUserId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "status": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "InTdarr": {
         "type": "string",
         "description": "A flow's state in Tdarr.",
@@ -31757,6 +33729,8 @@
         "description": "Only the fields the owner needs for this page. Never project the full intake outcome.",
         "required": [
           "id",
+          "is4k",
+          "chooseLibrary",
           "kind",
           "tmdb_id",
           "seasons",
@@ -31771,6 +33745,15 @@
             "type": "string",
             "format": "date-time"
           },
+          "chooseLibrary": {
+            "type": "boolean"
+          },
+          "destination": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "episode_number": {
             "type": [
               "integer",
@@ -31781,6 +33764,9 @@
           "id": {
             "type": "integer",
             "format": "int64"
+          },
+          "is4k": {
+            "type": "boolean"
           },
           "kind": {
             "type": "string"
@@ -31813,6 +33799,12 @@
           "nativeState": {
             "type": "string"
           },
+          "preferredEdition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requested_by": {
             "type": "string"
           },
@@ -31841,6 +33833,9 @@
               "string",
               "null"
             ]
+          },
+          "withdrawn": {
+            "type": "boolean"
           },
           "year": {
             "type": [
@@ -32536,6 +34531,28 @@
             ]
           }
         }
+      },
+      "Invite": {
+        "type": "object",
+        "required": [
+          "channelId",
+          "revision",
+          "confirm"
+        ],
+        "properties": {
+          "channelId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": false
       },
       "JobDeadline": {
         "type": "object",
@@ -35409,6 +37426,90 @@
           },
           "title": {
             "$ref": "#/components/schemas/RunTitle"
+          }
+        }
+      },
+      "Membership": {
+        "type": "string",
+        "enum": [
+          "new",
+          "inherited",
+          "individual",
+          "shared",
+          "blocked",
+          "missing",
+          "duplicate",
+          "mismatch",
+          "existingPolicy"
+        ]
+      },
+      "MigrationMember": {
+        "type": "object",
+        "required": [
+          "user",
+          "membership",
+          "included",
+          "unsupportedPermissions",
+          "issues",
+          "watchlist",
+          "notifications",
+          "exempt",
+          "seerr",
+          "previous",
+          "proposed"
+        ],
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exempt": {
+            "type": "boolean"
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "included": {
+            "type": "boolean"
+          },
+          "issues": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "membership": {
+            "$ref": "#/components/schemas/Membership"
+          },
+          "notifications": {
+            "type": "boolean"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/RequestRuleset",
+            "description": "Effective existing and proposed settings for this same identity."
+          },
+          "proposed": {
+            "$ref": "#/components/schemas/RequestRuleset"
+          },
+          "seerr": {
+            "$ref": "#/components/schemas/RequestRuleset",
+            "description": "Seerr's own permission check before the external season gate."
+          },
+          "unsupportedPermissions": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "user": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "watchlist": {
+            "type": "boolean"
           }
         }
       },
@@ -38543,6 +40644,18 @@
                   "type": "string",
                   "format": "date-time"
                 },
+                "chooseLibrary": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "destination": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "episodeState": {
                   "type": [
                     "string",
@@ -38560,6 +40673,10 @@
                 "id": {
                   "type": "integer",
                   "format": "int64"
+                },
+                "is4k": {
+                  "type": "boolean",
+                  "description": "Explicit quality of the viewer's request."
                 },
                 "kind": {
                   "type": "string",
@@ -38595,7 +40712,7 @@
                     "string",
                     "null"
                   ],
-                  "description": "A Native request's state (`requested`, `approved`, `downloading`, `importing`,\n`available`, `declined`, `failed`), as the viewer's My requests reads it; absent for a\nrequest fulfilled another way (Seerr, an episode imported through a manager)."
+                  "description": "A Native request's state (`requested`, `approved`, `downloading`, `importing`,\n`available`, `removed`, `declined`, `failed`), as the viewer's My requests reads it; absent for a\nrequest fulfilled another way (Seerr, an episode imported through a manager)."
                 },
                 "outcome": {
                   "type": [
@@ -38603,6 +40720,13 @@
                     "null"
                   ],
                   "description": "The season gate's outcome (`gate`), what would be sent (`would_send`, absent when the\ngate declines everything) and `sent`, true only after confirmation. `auto_approve` when its viewer was set to\nautomatic approval as it was read (a Native request, approved by the fulfillment)."
+                },
+                "preferredEdition": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "A nonbinding movie preference for owner review, separate from nativeEdition."
                 },
                 "processed_at": {
                   "type": [
@@ -38648,6 +40772,10 @@
                 "tmdb_id": {
                   "type": "integer",
                   "format": "int64"
+                },
+                "withdrawn": {
+                  "type": "boolean",
+                  "description": "The requester withdrew this receipt before approval. Takes priority over\nnativeState, which settles from requested to declined on the next intake."
                 },
                 "year": {
                   "type": [
@@ -41145,6 +43273,32 @@
         },
         "additionalProperties": false
       },
+      "PolicyReason": {
+        "type": "string",
+        "enum": [
+          "blocked",
+          "admissionRequired",
+          "seerrManaged",
+          "disabled",
+          "alreadyHeld",
+          "importedReservation",
+          "seasonLimit",
+          "rollingLimit",
+          "sameSeason",
+          "manualReview",
+          "editionReview",
+          "automaticApproval"
+        ]
+      },
+      "PolicySource": {
+        "type": "string",
+        "enum": [
+          "builtIn",
+          "default",
+          "group",
+          "viewer"
+        ]
+      },
       "PolicySummary": {
         "type": "object",
         "required": [
@@ -41253,6 +43407,7 @@
           "revision",
           "singularrOnly",
           "autoEnroll",
+          "householdRules",
           "active",
           "connectionRevision",
           "inherited"
@@ -41267,6 +43422,10 @@
           "connectionRevision": {
             "type": "integer",
             "format": "int64"
+          },
+          "householdRules": {
+            "type": "boolean",
+            "description": "Household approval rules replace individual automatic switches for new Singularr requests."
           },
           "inherited": {
             "type": "integer",
@@ -42961,6 +45120,26 @@
           }
         }
       },
+      "QuotaCharge": {
+        "type": "object",
+        "required": [
+          "at",
+          "units"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "units": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 100,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
       "RatingSource": {
         "type": "object",
         "description": "A named publisher's score. The connector in `via` is the system that supplied it.",
@@ -43858,137 +46037,19 @@
       "Replay": {
         "type": "object",
         "required": [
-          "version",
-          "sources"
+          "attempts",
+          "confirm"
         ],
         "properties": {
-          "checkedPolicyHash": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "checkedProfile": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "checkedRevision": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "edition": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "episode": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
-          },
-          "excludedByClient": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 0
-          },
-          "historical": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/DecisionAssessment"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "holdingChanged": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "library": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "preview": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/DecisionAssessment"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "previewUnavailable": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "revision": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "season": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
-          },
-          "source": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "sources": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/DecisionSource"
-            }
-          },
-          "title": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "trigger": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "unavailable": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "version": {
+          "attempts": {
             "type": "integer",
-            "format": "int32",
-            "minimum": 0
+            "format": "int32"
+          },
+          "confirm": {
+            "type": "boolean"
           }
-        }
+        },
+        "additionalProperties": false
       },
       "ReplayDelivery": {
         "type": "object",
@@ -44236,6 +46297,133 @@
           }
         }
       },
+      "RequestAction": {
+        "type": "string",
+        "enum": [
+          "review",
+          "automatic",
+          "deny"
+        ]
+      },
+      "RequestDecision": {
+        "type": "object",
+        "description": "Counters describe the rolling window immediately before the request.",
+        "required": [
+          "verdict",
+          "reasons",
+          "action",
+          "actionSource",
+          "quota",
+          "quotaSource",
+          "seasonsPerShow",
+          "seasonLimitSource",
+          "used",
+          "charge",
+          "heldSeasons",
+          "keptSeasons",
+          "declinedSeasons"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/RequestAction"
+          },
+          "actionSource": {
+            "$ref": "#/components/schemas/PolicySource"
+          },
+          "charge": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "declinedSeasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "episodeNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "groupId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "heldSeasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "keptSeasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "nextExpiry": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "First expiry including the projected charge. Does not release the per-show reservation."
+          },
+          "quota": {
+            "$ref": "#/components/schemas/RequestQuota"
+          },
+          "quotaSource": {
+            "$ref": "#/components/schemas/PolicySource"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyReason"
+            }
+          },
+          "remainingAfter": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "remainingBefore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Null for an unlimited quota. Includes only charges still active at the decision time.",
+            "minimum": 0
+          },
+          "seasonLimitSource": {
+            "$ref": "#/components/schemas/PolicySource"
+          },
+          "seasonsPerShow": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "used": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/RequestVerdict"
+          }
+        }
+      },
       "RequestDetail": {
         "allOf": [
           {
@@ -44258,6 +46446,27 @@
         ],
         "description": "The answer of `GET /api/v1/requests/{id}`: the request, and the other requests for the\nsame title."
       },
+      "RequestGroup": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "rules"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable ASCII identifier. Renaming a group leaves its assignments intact."
+          },
+          "name": {
+            "type": "string"
+          },
+          "rules": {
+            "$ref": "#/components/schemas/RequestRuleset"
+          }
+        },
+        "additionalProperties": false
+      },
       "RequestIntent": {
         "type": "object",
         "description": "A request asked for on Singularr Requests: an intent, and what the full process made of it.\nA recorded preview alone does not establish delivery. See `outcome.connected` for a handoff.",
@@ -44276,6 +46485,18 @@
             "type": "string",
             "format": "date-time"
           },
+          "chooseLibrary": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "destination": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "episodeState": {
             "type": [
               "string",
@@ -44293,6 +46514,10 @@
           "id": {
             "type": "integer",
             "format": "int64"
+          },
+          "is4k": {
+            "type": "boolean",
+            "description": "Explicit quality of the viewer's request."
           },
           "kind": {
             "type": "string",
@@ -44328,7 +46553,7 @@
               "string",
               "null"
             ],
-            "description": "A Native request's state (`requested`, `approved`, `downloading`, `importing`,\n`available`, `declined`, `failed`), as the viewer's My requests reads it; absent for a\nrequest fulfilled another way (Seerr, an episode imported through a manager)."
+            "description": "A Native request's state (`requested`, `approved`, `downloading`, `importing`,\n`available`, `removed`, `declined`, `failed`), as the viewer's My requests reads it; absent for a\nrequest fulfilled another way (Seerr, an episode imported through a manager)."
           },
           "outcome": {
             "type": [
@@ -44336,6 +46561,13 @@
               "null"
             ],
             "description": "The season gate's outcome (`gate`), what would be sent (`would_send`, absent when the\ngate declines everything) and `sent`, true only after confirmation. `auto_approve` when its viewer was set to\nautomatic approval as it was read (a Native request, approved by the fulfillment)."
+          },
+          "preferredEdition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A nonbinding movie preference for owner review, separate from nativeEdition."
           },
           "processed_at": {
             "type": [
@@ -44382,12 +46614,82 @@
             "type": "integer",
             "format": "int64"
           },
+          "withdrawn": {
+            "type": "boolean",
+            "description": "The requester withdrew this receipt before approval. Takes priority over\nnativeState, which settles from requested to declined on the next intake."
+          },
           "year": {
             "type": [
               "integer",
               "null"
             ],
             "format": "int32"
+          }
+        }
+      },
+      "RequestIssue": {
+        "type": "object",
+        "required": [
+          "id",
+          "requestId",
+          "category",
+          "kind",
+          "is4k",
+          "seasons",
+          "viewer",
+          "reportedAt"
+        ],
+        "properties": {
+          "category": {
+            "type": "string"
+          },
+          "episode": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "is4k": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "reportedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "requestId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "resolvedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "viewer": {
+            "type": "string"
           }
         }
       },
@@ -44469,6 +46771,127 @@
           }
         }
       },
+      "RequestLetter": {
+        "type": "object",
+        "required": [
+          "subject",
+          "body"
+        ],
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        }
+      },
+      "RequestMedia": {
+        "type": "string",
+        "enum": [
+          "movie",
+          "seasons",
+          "episode"
+        ]
+      },
+      "RequestPolicy": {
+        "type": "object",
+        "description": "Defaults apply to newly admitted viewers as well as those without a personal assignment.",
+        "required": [
+          "defaults"
+        ],
+        "properties": {
+          "defaults": {
+            "$ref": "#/components/schemas/RequestRuleset"
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RequestGroup"
+            }
+          },
+          "viewers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ViewerRules"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "RequestQuality": {
+        "type": "string",
+        "enum": [
+          "hd",
+          "4k"
+        ]
+      },
+      "RequestQuota": {
+        "type": "object",
+        "required": [
+          "limit",
+          "days"
+        ],
+        "properties": {
+          "days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rolling days of 24 hours each.",
+            "maximum": 365,
+            "minimum": 1
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Zero means unlimited. A quota counts movies or newly reserved seasons.",
+            "maximum": 10000,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "RequestRecipient": {
+        "type": "object",
+        "required": [
+          "id",
+          "account",
+          "channelId",
+          "current",
+          "verified",
+          "decisions",
+          "availability",
+          "expiresAt"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "boolean"
+          },
+          "channelId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "current": {
+            "type": "boolean"
+          },
+          "decisions": {
+            "type": "boolean"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "verified": {
+            "type": "boolean"
+          }
+        }
+      },
       "RequestRuleView": {
         "type": "object",
         "description": "A rule a request meets before anything is searched.",
@@ -44530,6 +46953,350 @@
             ]
           }
         }
+      },
+      "RequestRuleset": {
+        "type": "object",
+        "description": "Omitted fields inherit. A 4K action is independent of the HD action.",
+        "properties": {
+          "episodes": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "episodes4k": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "movieQuota": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestQuota"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "movies": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "movies4k": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasonQuota": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestQuota"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasons": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasons4k": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasonsPerShow": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Zero explicitly removes the per-show limit, independently of rolling quotas.",
+            "maximum": 100,
+            "minimum": 0
+          },
+          "seasonsPerShow4k": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Override the per-show cap for 4K on this layer. Omission uses its regular cap.",
+            "maximum": 100,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "RequestScenario": {
+        "type": "object",
+        "description": "Facts for one authenticated account. All quantities are scoped to that account.\nIn a simulation these are examples, never evidence of permission to act.",
+        "required": [
+          "plexAccountId",
+          "admission",
+          "media",
+          "quality",
+          "at"
+        ],
+        "properties": {
+          "admission": {
+            "$ref": "#/components/schemas/ViewerAdmission"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "episodeNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "heldSeasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Already held seasons of this show for the requested quality."
+          },
+          "media": {
+            "$ref": "#/components/schemas/RequestMedia"
+          },
+          "plexAccountId": {
+            "type": "string"
+          },
+          "quality": {
+            "$ref": "#/components/schemas/RequestQuality"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Empty for a movie. For an episode, exactly one season, including zero for a special."
+          },
+          "usage": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaCharge"
+            },
+            "description": "Earlier movie charges for movies or season charges for TV, across titles and qualities."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RequestSimulation": {
+        "type": "object",
+        "required": [
+          "policy",
+          "scenario"
+        ],
+        "properties": {
+          "policy": {
+            "$ref": "#/components/schemas/RequestPolicy"
+          },
+          "scenario": {
+            "$ref": "#/components/schemas/RequestScenario"
+          }
+        },
+        "additionalProperties": false
+      },
+      "RequestTarget": {
+        "type": "object",
+        "required": [
+          "library",
+          "revision",
+          "name",
+          "kind",
+          "profileHash",
+          "ready",
+          "problems"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "library": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TargetProblem"
+            }
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "profileHash": {
+            "type": "string"
+          },
+          "quality": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestQuality"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "All recorded prerequisites passed. The worker repeats the checks before acting."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "RequestUpdate": {
+        "type": "object",
+        "required": [
+          "version",
+          "id",
+          "cursor",
+          "requestId",
+          "event",
+          "at",
+          "kind",
+          "tmdbId",
+          "is4k",
+          "seasons",
+          "kept",
+          "mailState",
+          "attempts"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "attemptedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "canReplay": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Only provided on the owner feed. A retry rechecks consent and freshness."
+          },
+          "cursor": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "episodeNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "event": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "Stable across delivery attempts. De-duplicate by this ID within the installation."
+          },
+          "is4k": {
+            "type": "boolean"
+          },
+          "kept": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "kind": {
+            "type": "string"
+          },
+          "mailState": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "RequestVerdict": {
+        "type": "string",
+        "enum": [
+          "automatic",
+          "review",
+          "decline",
+          "external"
+        ]
       },
       "RequestWhat": {
         "type": "object",
@@ -44638,6 +47405,23 @@
             "type": "string"
           }
         }
+      },
+      "Resolution": {
+        "type": "object",
+        "required": [
+          "requestId",
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean"
+          },
+          "requestId": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
       },
       "Resolutions": {
         "type": "object",
@@ -46926,6 +49710,248 @@
             "type": "string"
           }
         }
+      },
+      "SeerrBridge": {
+        "type": "object",
+        "required": [
+          "seasonsPerShow"
+        ],
+        "properties": {
+          "approvePending": {
+            "type": "boolean",
+            "description": "Approve eligible HD series requests after trimming, as a pending-request gate would."
+          },
+          "exemptUsers": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "List the Seerr user numbers explicitly exempt from the per-show limit."
+          },
+          "seasonsPerShow": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Zero means unlimited. Keep the legacy limit independently of rolling quotas.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "SeerrDefaults": {
+        "type": "object",
+        "required": [
+          "movie",
+          "tv"
+        ],
+        "properties": {
+          "movie": {
+            "$ref": "#/components/schemas/SeerrQuota"
+          },
+          "tv": {
+            "$ref": "#/components/schemas/SeerrQuota"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SeerrExport": {
+        "type": "object",
+        "required": [
+          "version",
+          "defaultPermissions",
+          "defaultQuotas",
+          "users"
+        ],
+        "properties": {
+          "bridge": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SeerrBridge"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "defaultPermissions": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "defaultQuotas": {
+            "$ref": "#/components/schemas/SeerrDefaults"
+          },
+          "replace": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "A deliberate list of existing personal settings to replace."
+          },
+          "useDefaults": {
+            "type": "boolean",
+            "description": "Replace the household defaults for other admitted accounts too."
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SeerrMember"
+            }
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "SeerrMember": {
+        "type": "object",
+        "required": [
+          "id",
+          "permissions"
+        ],
+        "properties": {
+          "blocked": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seerr's numeric user ID. Never use it as a Plex account number."
+          },
+          "movieQuotaDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "movieQuotaLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "notifications": {
+            "type": "boolean"
+          },
+          "permissions": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "plexId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "tvQuotaDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "tvQuotaLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "watchlist": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SeerrPlan": {
+        "type": "object",
+        "required": [
+          "policy",
+          "members",
+          "warnings",
+          "blockers"
+        ],
+        "properties": {
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MigrationMember"
+            }
+          },
+          "policy": {
+            "$ref": "#/components/schemas/RequestPolicy"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          }
+        }
+      },
+      "SeerrPreviewInput": {
+        "type": "object",
+        "required": [
+          "export",
+          "enable"
+        ],
+        "properties": {
+          "enable": {
+            "type": "boolean",
+            "description": "False stages settings with household rules off. Never changes portal admission."
+          },
+          "export": {
+            "$ref": "#/components/schemas/SeerrExport"
+          },
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RequestScenario"
+            },
+            "description": "Optional fictional usage and scope, as in the household policy simulator."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SeerrQuota": {
+        "type": "object",
+        "required": [
+          "quotaLimit",
+          "quotaDays"
+        ],
+        "properties": {
+          "quotaDays": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "quotaLimit": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "SendAnswer": {
         "type": "object",
@@ -49826,6 +52852,140 @@
           }
         }
       },
+      "TargetBinding": {
+        "type": "object",
+        "required": [
+          "kind",
+          "is4k",
+          "revision"
+        ],
+        "properties": {
+          "is4k": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "library": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "libraryRevision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "profileHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "TargetBlock": {
+        "type": "string",
+        "enum": [
+          "libraryChanged",
+          "libraryUnavailable",
+          "profileMissing",
+          "mixedResolutions",
+          "plexSection",
+          "monitoring",
+          "search",
+          "indexer",
+          "downloadClient",
+          "downloadsFolder",
+          "placement",
+          "destination"
+        ]
+      },
+      "TargetChange": {
+        "type": "object",
+        "required": [
+          "kind",
+          "quality",
+          "revision",
+          "confirm"
+        ],
+        "properties": {
+          "clear": {
+            "type": "boolean"
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string",
+            "description": "movie or show."
+          },
+          "quality": {
+            "$ref": "#/components/schemas/RequestQuality"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current destination revision, even when clearing the selection."
+          },
+          "selection": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TargetSelection",
+                "description": "Supply a checked library, or null to clear the route."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "TargetProblem": {
+        "type": "object",
+        "required": [
+          "code",
+          "next"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/TargetBlock"
+          },
+          "next": {
+            "type": "string"
+          }
+        }
+      },
+      "TargetSelection": {
+        "type": "object",
+        "required": [
+          "library",
+          "revision",
+          "profileHash"
+        ],
+        "properties": {
+          "library": {
+            "type": "string"
+          },
+          "profileHash": {
+            "type": "string",
+            "description": "Policy snapshot returned by the destination check."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "TdarrCard": {
         "type": "object",
         "description": "`GET /api/v1/processing/flows/{key}/tdarr`: the flow in Tdarr.",
@@ -51580,6 +54740,158 @@
         },
         "additionalProperties": false
       },
+      "TransferGuard": {
+        "type": "object",
+        "required": [
+          "revision",
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "TransferPreview": {
+        "type": "object",
+        "required": [
+          "previewHash",
+          "revision",
+          "portalRevision",
+          "currentlyEnabled",
+          "enable",
+          "plan",
+          "samples",
+          "history",
+          "unmatchedHistory",
+          "unmatchedInFlight",
+          "inFlight"
+        ],
+        "properties": {
+          "active": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "currentlyEnabled": {
+            "type": "boolean"
+          },
+          "enable": {
+            "type": "boolean"
+          },
+          "history": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "inFlight": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/SeerrPlan"
+          },
+          "portalRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "previewHash": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Comparison"
+            }
+          },
+          "unmatchedHistory": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "unmatchedInFlight": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "Seerr request numbers still outstanding and missing a safe local match."
+          }
+        }
+      },
+      "TransferReceipt": {
+        "type": "object",
+        "required": [
+          "id",
+          "previousRevision",
+          "appliedRevision",
+          "lastRevision",
+          "keptPolicy",
+          "portalRevision",
+          "appliedAt",
+          "previewHash",
+          "plan"
+        ],
+        "properties": {
+          "appliedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "appliedRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "keptPolicy": {
+            "type": "boolean"
+          },
+          "lastRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/SeerrPlan"
+          },
+          "portalRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "previewHash": {
+            "type": "string"
+          },
+          "previousRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "revertedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "revertedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "End of the reservation interval for either rollback or retirement."
+          }
+        }
+      },
       "TrialComparison": {
         "type": "object",
         "required": [
@@ -52166,6 +55478,7 @@
           "displayName",
           "allowed",
           "source",
+          "seerrLinked",
           "autoApprove"
         ],
         "properties": {
@@ -52183,11 +55496,49 @@
             "type": "string",
             "description": "Decimal Plex account ID. Strings preserve the full database ID in browser clients."
           },
+          "seerrLinked": {
+            "type": "boolean",
+            "description": "Access can be retained locally while requests still route to Seerr."
+          },
           "source": {
             "type": "string",
             "description": "`native` for owner-managed access, `seerr` for synced access or `plex` for a verified share."
           }
         }
+      },
+      "ViewerAdmission": {
+        "type": "string",
+        "enum": [
+          "individual",
+          "plexShare",
+          "blocked",
+          "unverified",
+          "seerr"
+        ]
+      },
+      "ViewerRules": {
+        "type": "object",
+        "required": [
+          "plexAccountId",
+          "rules"
+        ],
+        "properties": {
+          "groupId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A viewer has at most one group. Individual fields take precedence."
+          },
+          "plexAccountId": {
+            "type": "string",
+            "description": "Canonical positive decimal ID, never a display name or a Seerr user number."
+          },
+          "rules": {
+            "$ref": "#/components/schemas/RequestRuleset"
+          }
+        },
+        "additionalProperties": false
       },
       "Wanted": {
         "type": "string",
@@ -52372,6 +55723,72 @@
             "items": {
               "$ref": "#/components/schemas/WatchOffer"
             }
+          }
+        }
+      },
+      "WatchlistChange": {
+        "type": "object",
+        "required": [
+          "revision",
+          "movies",
+          "shows",
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean"
+          },
+          "movies": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "shows": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "WatchlistPermission": {
+        "type": "object",
+        "required": [
+          "account",
+          "revision",
+          "movies",
+          "shows",
+          "current"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "checkedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "current": {
+            "type": "boolean"
+          },
+          "lastResult": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "movies": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "shows": {
+            "type": "boolean"
           }
         }
       },

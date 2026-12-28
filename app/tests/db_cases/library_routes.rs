@@ -470,3 +470,85 @@ async fn a_library_key_cannot_seed_owner_observations_and_a_feed_may_overlap_a_s
     assert!(!seen.to_string().contains("/missing/fixture"));
     t.drop_db().await;
 }
+
+#[tokio::test]
+async fn request_targets_explain_missing_proof_without_using_a_live_service() {
+    let Some(t) = TestDb::new("request_targets").await else {
+        return;
+    };
+    insert(&t.pool).await;
+    let recorded = Recorded::new();
+    let state = state_on(&t.pool, Journal::new(), &[], recorded.clone());
+    let (key, _) = granted(&state, "All permissions", vec![Grant::whole(Area::All)]).await;
+    let app = routes::router(state);
+    let path = "/api/v1/requests/targets";
+    assert_eq!(
+        call(&app, "GET", path, &[], None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _, problem) = call(&app, "GET", path, &[("authorization", &key)], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        problem["detail"]
+            .as_str()
+            .unwrap()
+            .contains("request destinations")
+    );
+    let targets = get_ok(&app, path).await;
+    assert_eq!(targets.as_array().unwrap().len(), 1);
+    let target = &targets[0];
+    assert_eq!(target["library"], "films");
+    assert_eq!(target["revision"], 1);
+    assert_eq!(target["kind"], "movie");
+    assert_eq!(target["quality"], "hd", "{target}");
+    assert_eq!(target["ready"], false);
+    let path = "/api/v1/requests/targets/bindings";
+    let start = get_ok(&app, path).await;
+    assert_eq!(start.as_array().unwrap().len(), 4);
+    let payload = serde_json::json!({"kind":"movie","quality":"hd","revision":1,"confirm":true,
+        "selection":{"library":"films","revision":1,"profileHash":target["profileHash"]}})
+    .to_string();
+    for method in ["GET", "PUT"] {
+        assert_eq!(
+            call(
+                &app,
+                method,
+                path,
+                &[("authorization", &key)],
+                (method == "PUT").then_some(payload.as_str())
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        call(&app, "PUT", path, OWNER, Some(&payload)).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(get_ok(&app, path).await, start);
+    let problems = target["problems"].as_array().unwrap();
+    for code in [
+        "plexSection",
+        "indexer",
+        "downloadsFolder",
+        "placement",
+        "destination",
+    ] {
+        assert!(
+            problems
+                .iter()
+                .any(|p| p["code"] == code && p["next"].is_string()),
+            "{code} {target}"
+        );
+    }
+    assert!(recorded.calls_sent().is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM request_intents")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap(),
+        0
+    );
+    t.drop_db().await;
+}

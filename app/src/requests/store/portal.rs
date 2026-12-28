@@ -8,6 +8,8 @@ pub struct PortalPolicy {
     pub revision: i64,
     pub singularr_only: bool,
     pub auto_enroll: bool,
+    /// Household approval rules replace individual automatic switches for new Singularr requests.
+    pub household_rules: bool,
     pub active: bool,
     pub server: Option<String>,
     pub machine: Option<String>,
@@ -31,6 +33,7 @@ pub async fn portal_policy(
 ) -> Result<PortalPolicy, sqlx::Error> {
     sqlx::query_as(
         "SELECT p.revision, p.singularr_only, p.plex_machine IS NOT NULL AS auto_enroll,
+                (SELECT enabled FROM request_approval_current JOIN request_approval_versions USING(revision)) AS household_rules,
                 EXISTS (SELECT FROM face_plex_enrollment) AND p.plex_server IS NOT DISTINCT FROM $1::text AS active,
                 $1::text AS server, c.revision AS connection_revision,
                 (SELECT machine FROM request_plex_server WHERE integration=$1) AS machine,

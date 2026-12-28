@@ -147,6 +147,9 @@ pub struct DeliveryView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelView {
+    /// A dedicated recipient channel. Only returned to the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_mail: Option<bool>,
     pub id: i64,
     #[serde(rename = "type")]
     pub kind: String,
@@ -327,7 +330,12 @@ fn reads_words(caller: &Caller) -> bool {
 /// A delivery as an answer shows it. `words`: its status and the destination's words are shown.
 fn delivery_view(d: &DeliveryRow, channel: Option<&ChannelRow>, words: bool) -> DeliveryView {
     let shown = words;
-    let notice: Option<Notice> = serde_json::from_value(d.notice.clone()).ok();
+    let private = !words && d.event == "request.updates";
+    let notice: Option<Notice> = if private {
+        None
+    } else {
+        serde_json::from_value(d.notice.clone()).ok()
+    };
     DeliveryView {
         id: d.id,
         channel: d.channel_id,
@@ -338,7 +346,7 @@ fn delivery_view(d: &DeliveryRow, channel: Option<&ChannelRow>, words: bool) -> 
             .as_ref()
             .map(message::headline)
             .unwrap_or_else(|| label_of(&d.event).to_string()),
-        journal_event: d.event_id.map(|id| format!("e-{id}")),
+        journal_event: d.event_id.filter(|_| !private).map(|id| format!("e-{id}")),
         state: d.state.clone(),
         attempts: d.attempts,
         at: d.created_at,
@@ -364,17 +372,24 @@ fn channel_view(row: &ChannelRow, last: Option<&DeliveryRow>, words: bool) -> Ch
         Some(d) if d.state == "failed" => "failing",
         Some(_) => "ok",
     };
+    let hide_mail = !words && kind == Some(ChannelType::Email);
+    let mut settings = row.settings.clone();
+    if hide_mail {
+        settings.remove("to");
+    }
     ChannelView {
+        requester_mail: words.then(|| crate::notify::service::dedicated(row)),
         id: row.id,
         kind: row.kind.clone(),
         type_label: kind.map(|k| k.label()).unwrap_or("Unknown").to_string(),
         name: row.name.clone(),
         enabled: row.enabled,
-        settings: row.settings.clone(),
+        settings,
         secrets: kind.map(|k| checked.set(k)).unwrap_or_default(),
         events: row.events.clone(),
         kinds: row.kinds.clone(),
         destination: kind
+            .filter(|_| !hide_mail)
             .map(|k| model::destination(k, &checked))
             .unwrap_or_default(),
         state: state.to_string(),
