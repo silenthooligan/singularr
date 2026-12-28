@@ -44,8 +44,12 @@ def check(browser, base, width):
         if key == "indexers" and route.request.method == "POST":
             write = route.request.post_data_json
             assert write["protocol"] == "torznab" and write["enabled"]
+            if write["endpoint"] == provider["endpoint"]:
+                assert "apiKey" not in write
+            else:
+                assert write["apiKey"] == "fixture"
             row = {k:v for k,v in write.items() if k != "apiKey"}
-            feeds.append({**row,"id":"test-feed","revision":1,"keySet":bool(write["apiKey"])})
+            feeds.append({**row,"id":"test-feed","revision":1,"keySet":bool(write.get("apiKey"))})
             return route.fulfill(status=201,json=feeds[0])
         if key == "indexers":
             return route.fulfill(json=feeds)

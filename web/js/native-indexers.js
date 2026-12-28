@@ -135,15 +135,27 @@
     }
     const protocolChanged=()=>{if(row)$('[data-seeders]',form).hidden=form.elements.protocol.value!=='torznab';};
     form.elements.protocol.addEventListener('change',protocolChanged);protocolChanged();
-    if (provider) form.elements.endpoint.addEventListener('input', () => {
-      $('[data-api-key]',form).hidden = form.elements.endpoint.value.trim() === provider.endpoint;
-    });
+    if (provider) {
+      const matchProvider=()=>{
+        const matched=form.elements.endpoint.value.trim()===provider.endpoint;
+        $('[data-api-key]',form).hidden=matched;
+        form.elements.protocol.disabled=matched;
+        if(matched) {
+          form.elements.protocol.value='torznab';
+          form.elements.apiKey.value='';
+        }
+        form.elements.apiKey.disabled=matched || !!form.elements.clearKey?.checked;
+        protocolChanged();
+      };
+      form.elements.endpoint.addEventListener('input',matchProvider);
+      matchProvider();
+    }
     form.elements.provider?.addEventListener('change', () => {
       const f = form.elements, selected = choices.find(p=>p.route===f.provider.value);
       f.endpoint.readOnly = f.protocol.disabled = !!selected;
       f.endpoint.value = selected?.endpoint || ''; f.name.value = selected?.label || '';
       f.protocol.value = selected ? 'torznab' : 'newznab';
-      f.apiKey.value = ''; $('[data-api-key]',form).hidden = !!selected;
+      f.apiKey.value = ''; f.apiKey.disabled=!!selected; $('[data-api-key]',form).hidden = !!selected;
     });
     form.elements.clearKey?.addEventListener('change', ev => { form.elements.apiKey.disabled = ev.target.checked; });
     async function submit(check) {
@@ -162,7 +174,9 @@
           tags:split(f.tags.value),movieCategories:movieIds.map(Number),episodeCategories:episodeIds.map(Number),
           providerOptions:row.endpoint===body.endpoint?options:{}};
       }
-      if (f.clearKey?.checked || f.apiKey.value || !row?.keySet) body.apiKey = f.clearKey?.checked ? '' : f.apiKey.value;
+      const managed=$('[data-api-key]',form).hidden || (provider && body.endpoint===provider.endpoint);
+      if (f.clearKey?.checked) body.apiKey='';
+      else if (!managed && (f.apiKey.value || !row?.keySet)) body.apiKey=f.apiKey.value;
       const button = $('[type=submit]',dlg.el);
       const test=$('[data-test-edit]',dlg.el);
       if(test)test.disabled=true;
@@ -270,11 +284,17 @@
   async function mount(host, onRows) {
     const desktop = MQ.acquisitionRoutes && MQ.live && matchMedia('(min-width: 901px)').matches;
     const editable = !desktop || MQ.permits('settings', 'singularr', 'indexers');
-    host.innerHTML = String(html`<div class="mq-section-head"><h3>Direct indexers</h3><div class="mq-row">${!desktop || MQ.permits('acquire') ? html`<button class="mq-btn mq-btn--sm" type="button" data-browse>Collected releases</button>` : ''}${editable ? html`<button type="button" class="mq-btn mq-btn--sm" data-add disabled>Add indexer</button>` : 'Read-only'}</div></div>
-      <p class="mq-section-note">Singularr search queries these providers directly for movies and individual episodes.</p>
+    host.innerHTML = String(html`<div class="mq-section-head ix-head"><h3>Direct indexers</h3><div class="mq-row">${desktop && editable && MQ.indexerCoverage ? html`<button type="button" class="mq-btn mq-btn--sm" data-coverage>Review coverage</button>` : ''}${!desktop || MQ.permits('acquire') ? html`<button class="mq-btn mq-btn--sm" type="button" data-browse>Collected releases</button>` : ''}${editable ? html`<button type="button" class="mq-btn mq-btn--sm" data-add disabled>Add indexer</button>` : 'Read-only'}</div></div>
+      <p class="mq-section-note">Connect providers for movie and episode searches. Check each source before retiring Prowlarr.</p>
       ${desktop ? html`<div data-sources></div>` : ''}<div data-table></div><p role="status" aria-live="polite"></p>`);
     const message = $('[role=status]',host);
     const refresh = () => mount(host, onRows);
+    const label = value=>desktop && MQ.indexerCoverage ? MQ.indexerCoverage.label(value) : value;
+    $('[data-coverage]',host)?.addEventListener('click',()=>MQ.indexerCoverage.review(async()=>{
+      if (!message.isConnected) return;
+      await refresh();
+      $('[data-coverage]',host)?.focus({preventScroll:true});
+    }));
     $('[data-browse]',host)?.addEventListener('click', browseReleases);
     const [result, catalog, sync] = await Promise.all(['/indexers',accountsPath,'/release-inbox/sources'].map(path=>MQ.send('GET',path,undefined,undefined,{cache:'no-store'})));
     if (!host.isConnected || !message.isConnected) return;
@@ -286,6 +306,7 @@
       return;
     }
     const rows = result.data;
+    const title = row=>desktop && MQ.indexerCoverage ? MQ.indexerCoverage.title(row,rows) : row.name;
     if (!Array.isArray(rows)) { message.textContent='Could not read the direct indexer list.'; return; }
     const providers = Array.isArray(catalog.data) ? catalog.data : [];
     const collectors = new Map((Array.isArray(sync.data) ? sync.data : []).map(s=>[s.id,s]));
@@ -299,7 +320,7 @@
     const table = $('[data-table]',host);
     MQ.table(table,{id:'direct-indexers',rows,pageSize:10,search:r=>[r.name,r.protocol,r.endpoint,...(r.preferences?.tags||[])].join(' '),searchPlaceholder:'Filter direct indexers',
       columns:[
-        {key:'name',label:'Indexer',always:true,render:r=>html`<div class="mq-cell-two">${editable ? html`<button type="button" class="mq-link ix-name" data-action="Edit" data-feed="${r.id}">${r.name}</button>` : r.name}<small>${r.preferences?.tags?.length?r.preferences.tags.join(' · '):r.endpoint}</small></div>`},
+        {key:'name',label:'Indexer',always:true,render:r=>html`<div class="mq-cell-two">${editable ? html`<button type="button" class="mq-link ix-name" data-action="Edit" data-feed="${r.id}">${title(r)}</button>` : title(r)}<small>${r.preferences?.tags?.length?r.preferences.tags.map(label).join(' · '):desktop && MQ.indexerCoverage ? MQ.indexerCoverage.host(r) : r.endpoint}</small></div>`},
         {key:'protocol',label:'Protocol',m:'sub',render:r=>r.protocol === 'torznab' ? 'Torznab · Torrents' : 'Newznab · Usenet'},
         {key:'authentication',label:'Account',m:'sub',value:r=>{const p=byEndpoint.get(r.endpoint);return p?.authentication==='sessionCookie' ? (p.credentialSet?'Session saved':'Session required') : r.keySet?'API key saved':p?'Public':'No API key';}},
         {key:'collection',label:'Collection',m:'sub',sort:false,render:r=>{
@@ -307,7 +328,7 @@
           if(!s) return 'Unavailable';
           const capability=byEndpoint.get(r.endpoint);
           const desc=s.mode==='off'?(capability?.supportsAnnounce?'IRC available':capability?.supportsRecent?'Recent feed available':'Search only'):s.coverage;
-          return html`<div class="mq-cell-two">${editable ? html`<button type="button" class="mq-btn mq-btn--sm" data-action="Collection" data-feed="${r.id}" aria-label="Collection settings for ${r.name}">${desc}</button>` : desc}
+          return html`<div class="mq-cell-two">${editable ? html`<button type="button" class="mq-btn mq-btn--sm" data-action="Collection" data-feed="${r.id}" aria-label="Collection settings for ${title(r)}">${desc}</button>` : desc}
             ${s.revision?html`<small>${s.used}/${s.dailyLimit} daily${s.hourlyLimit?' · '+s.hourlyUsed+'/'+s.hourlyLimit+' hourly':''}</small>`:''}
             ${s.liveRemaining!=null?html`<small>${s.cooldownUntil?'Rate limited until '+new Date(s.cooldownUntil).toLocaleString():
               s.liveRemaining+(s.liveRemaining===1?' query':' queries')+' left now'+(s.mode!=='off'?', up to '+s.collectionRemaining+' for polling':'')}</small>`:''}
@@ -315,7 +336,7 @@
         }},
         {key:'priority',label:'Priority',m:'sub',value:r=>r.preferences?.priority??25},
         {key:'enabled',label:'Live search',m:'side',render:r=>!r.enabled?'Paused':r.preferences?.interactive===false?'Off':'Enabled'},
-        {key:'actions',label:'Actions',m:'sub',sort:false,render:r=>html`<div class="mq-row">${(editable ? ['Test','Edit','Remove'] : []).map(a=>html`<button type="button" class="mq-btn mq-btn--sm" data-feed="${r.id}" data-action="${a}" aria-label="${a} ${r.name}">${a}</button>`)}</div>`},
+        {key:'actions',label:'Actions',m:'sub',sort:false,render:r=>html`<div class="mq-row">${(editable ? ['Test','Edit','Remove'] : []).map(a=>html`<button type="button" class="mq-btn mq-btn--sm" data-feed="${r.id}" data-action="${a}" aria-label="${a} ${title(r)}">${a}</button>`)}</div>`},
       ],empty:{title:'No direct indexers',sub:'Add a Newznab or Torznab API endpoint to search from Singularr.'}});
     table.onclick = async ev => {
       const btn = ev.target.closest('[data-feed]'); if (!btn) return;
@@ -324,17 +345,17 @@
       if (btn.dataset.action==='Collection') {openEditor(row,provider,collectors.get(row.id),refresh,'limits');return;}
       if (btn.dataset.action==='Edit') {openEditor(row,provider,collectors.get(row.id),refresh);return;}
       if (btn.dataset.action==='Remove') {remove(row,refresh);return;}
-      btn.disabled=true; message.textContent='Checking '+row.name+'…';
+      btn.disabled=true; message.textContent='Checking '+title(row)+'…';
       try {
         if (provider?.authentication==='sessionCookie') {
           const response=await MQ.send('POST',accountPath(provider)+'/test',{revision:provider.revision});
-          message.textContent=response.ok ? row.name+' confirmed your tracker login.' : reason(response);
+          message.textContent=response.ok ? title(row)+' confirmed your tracker login.' : reason(response);
           return;
         }
         const response=await MQ.send('GET',route(row)+'/capabilities',undefined,undefined,{cache:'no-store'});
         const caps=response.data?.indexers?.[0];
         const supported=[caps?.movies && 'movies',caps?.episodes && 'individual episodes'].filter(Boolean);
-        message.textContent=response.ok ? row.name+' connected. '+(supported.length ? 'Supports '+supported.join(' and ')+'.' : 'No compatible search modes advertised.') : reason(response);
+        message.textContent=response.ok ? title(row)+' connected. '+(supported.length ? 'Supports '+supported.join(' and ')+'.' : 'No compatible search modes advertised.') : reason(response);
       } finally { btn.disabled=false; }
     };
   }

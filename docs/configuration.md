@@ -79,6 +79,10 @@ The assignment changes inside Singularr. Files and existing title records stay i
 
 For a missing movie, open the title from the specific Radarr library and choose **Change movie folder**. Select another accessible root. This also requires `edit`. Singularr checks identity, occupancy and the movie record before saving and reads the result back. The action changes the future import path for that movie only. It does not move files, rename an existing root or migrate a collection. If confirmation fails, refresh the manager before attempting another change.
 
+Before disconnecting Prowlarr, open **Indexers → Review coverage** on desktop. Choose **Compare Prowlarr** to read enabled sources. Pair each one with a replacement using the same protocol. Name matches alone do not choose a replacement. Use **Check** on each direct provider to read its advertised movie and episode modes. These checks consume provider allowance. Custom Torznab and Newznab endpoints require separate verification because the address may forward to another service.
+
+The built-in provider adapters supply search results only. Keep a working source for downloads until you verify a grab through a direct endpoint. Try a movie and an individual episode in each library. Check automated searches, collection limits, category filters and the external download client separately. Closing the comparison discards the temporary matches. It never changes a provider, manager or library.
+
 Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. Both paths can read which indexers support movies and episodes, their Prowlarr sync profiles and any temporary outage. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
 
 ### Check storage before an import
