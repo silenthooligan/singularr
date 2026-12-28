@@ -160,6 +160,7 @@ pub(super) async fn process_with(
     delivery: Option<&super::connected::Delivery>,
 ) -> Result<Handled, sqlx::Error> {
     let mut handled = Handled::default();
+    super::native::settle_withdrawals(pool, journal).await?;
     let mut held_viewers: HashSet<i64> = HashSet::new();
     let mut after = None;
     loop {
@@ -322,6 +323,7 @@ async fn process_prepared(
         // Approve does. A refusal (declined, no Native library) leaves it as recorded.
         let auto = outcome["auto_approve"] == true
             || (legacy
+                && queued.preferred_edition.is_none()
                 && queued.seerr_user_id.is_none()
                 && super::native::auto_approves(tx.conn(), queued.id).await?);
         if auto {
@@ -568,6 +570,8 @@ mod tests {
             id: 7,
             episode_state: None,
             native_state: None,
+            withdrawn: false,
+            preferred_edition: None,
             native_reason: None,
             native_seasons: None,
             native_edition: None,

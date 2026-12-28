@@ -672,6 +672,7 @@ async fn the_history_cache_alone_is_discarded_on_rollback() {
         .await
         .unwrap();
     sqlx::raw_sql(concat!(
+        include_str!("../../rollback/0124_viewer_withdrawals.sql"),
         include_str!("../../rollback/0123_seerr_migration.sql"),
         include_str!("../../rollback/0122_request_updates.sql"),
         include_str!("../../rollback/0121_request_targets.sql"),

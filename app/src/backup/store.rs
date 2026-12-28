@@ -612,6 +612,14 @@ END $$;"#,
             r#"REVOKE ALL ON TABLE seerr_transfer_reservations FROM PUBLIC;"#,
         ],
     ),
+    (
+        124,
+        &[
+            r#"REVOKE ALL ON TABLE face_request_decisions FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_withdrawals FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.accept_request_withdrawal() FROM PUBLIC;"#,
+        ],
+    ),
     (89, &[r#"REVOKE ALL ON native_fulfillments FROM PUBLIC;"#]),
     (
         118,
@@ -650,6 +658,8 @@ pub async fn set_privileges(conn: &mut PgConnection, versions: &[i64]) -> Result
 
 /// The relations the migrations take every privilege of from PUBLIC.
 const CLOSED_RELATIONS: &[&str] = &[
+    "request_withdrawals",
+    "face_request_decisions",
     "seerr_transfers",
     "seerr_transfer_history",
     "seerr_transfer_reservations",
@@ -685,6 +695,7 @@ const CLOSED_RELATIONS: &[&str] = &[
 
 /// The functions the migrations take EXECUTE of from PUBLIC.
 const CLOSED_FUNCTIONS: &[&str] = &[
+    "accept_request_withdrawal",
     "record_request_update",
     "choose_request_mail",
     "bind_request_target",

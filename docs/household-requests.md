@@ -24,7 +24,7 @@ Open **Requests → Viewer access** in the owner workspace. Choose how to handle
 1. Sign in with Plex, open Discover or Search and select a movie or show. Discovery describes what the server knows about the title. Check the exact edition or episode before requesting.
 2. Choose the movie, the listed seasons or an episode on its season page. Confirm the episode title if asked. The portal starts in HD. Choose **Switch to 4K** when available. Review the quality and scope before submitting. An owner can select a movie cut at approval.
 3. Open **My requests** to follow the result. Follow **Older requests** to see more than the first 40. Status changes appear when the page is refreshed. Requests show their own episode or approved seasons. Someone else's download and failure details stay private.
-4. A decline includes the viewer-facing reason when one can be shown safely. Ask the owner about a failed or incorrect request. A viewer cannot withdraw a submitted request or cancel a download here. The owner can decline a pending request and review a failed one in Activity.
+4. A decline includes the viewer-facing reason when one can be shown safely. Ask the owner about a failed or incorrect request. In **My requests**, choose **Withdraw request** while a Singularr request is waiting for approval. This leaves active downloads alone. The owner can review pending and failed work under **Requests**.
 
 ## Owner checks
 
@@ -41,7 +41,7 @@ Open **Requests → Viewer access** in the owner workspace. Choose how to handle
 
 A linked site account can supply history and season reservations. An eligible movie or season can be sent to the linked request service only with the appropriate saved permission. A queued or unconfirmed send is distinct from an approval. A single episode uses its separate fulfillment path. The owner can review the history and pending decisions without exposing service settings to a viewer.
 
-Singularr can accept household requests without Seerr. Moving an account between modes does not migrate its prior history into new requests. Viewer withdrawal, automatic cut selection by a viewer, and independent streaming permission checks require separate work. Keep the owner workspace private and confirm access to the intended Plex library separately.
+Singularr can accept household requests without Seerr. Moving an account between modes does not migrate its prior history into new requests. Choosing a preferred movie edition sends the request to the owner for review. Only the owner can select the edition for a search. Keep the owner workspace private and confirm access to the intended Plex library separately.
 
 ## Preview a request policy
 
@@ -363,3 +363,15 @@ libraries. A changed destination can require review of earlier approvals.
 ### Correct a single approval safely
 
 When shared rules are off, **Requests > People** can change automatic approval for someone who already has access through Singularr. Integrations can use `PUT /api/v1/requests/viewers/{plex_account_id}` with `{"allowed":true,"autoApprove":true,"onlyApproval":true}` or set `autoApprove` to false. The owner must sign in. A conflicting block, inherited account, missing grant or active household policy returns 409. Refresh People and check the current manager and rule. A stale approval control cannot admit a viewer.
+
+### View or withdraw a personal request
+
+In **My requests**, check the title, HD or 4K, season range or exact episode, and the decision. When household rules are on, a receipt shows the allowance used at submission and the limit for that show. Other requests and expirations can change the current allowance. **Updates** contains personal status changes and email preferences. Email is optional and requires verification.
+
+For a movie, **Prefer a specific edition?** lets a viewer ask for a cut. Choosing a preference requires owner review, including for someone who normally receives automatic approvals. The owner sees the preference alongside the edition selector. Only the final approval controls the search. Leave the preference empty for normal processing.
+
+To stop a request still waiting for Singularr approval, expand **Withdraw request** and confirm. If the owner or the automatic worker has already approved it, refresh the list. The first saved decision wins. A withdrawal leaves other viewers' requests, downloads, monitoring and files intact. The worker returns the allowance and records one `request.withdrawn` update. After it finishes, the viewer can submit a fresh request. A linked Seerr request still belongs to Seerr.
+
+The same-origin viewer form posts to `/requests/withdraw` with a current session, receipt number and confirmation. A receipt from another viewer or a stale decision returns a conflict. The owner's `GET /api/v1/requests?view=window&native=true&status=withdrawn` lists withdrawn receipts. `withdrawn` takes priority over the internal delivery state, which settles to declined. The decision at `GET /api/v1/requests/policies/decisions/{id}` preserves the rule outcome and reports withdrawal separately. Movie receipts distinguish `preferredEdition` from `nativeEdition`. No additional automation access is required.
+
+Before upgrading, back up the database. For a downgrade, stop both services after the intake worker has settled all withdrawals. Once a viewer has used an edition preference, recover from the backup taken before the upgrade. Older workers cannot preserve the review requirement or interpret its saved reason. The rollback script refuses to discard this information.

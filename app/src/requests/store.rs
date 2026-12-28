@@ -792,9 +792,11 @@ pub async fn write_face_settings(
 }
 
 const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind, is_4k,
-        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at,
+        tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at, preferred_edition,
         CASE WHEN jsonb_typeof(outcome) = 'object' THEN outcome - '_delivery' - 'policy' ELSE outcome END AS outcome,
-        (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state,
+        (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id
+           AND NOT EXISTS(SELECT FROM request_withdrawals w WHERE w.intent_id=f.id)) AS episode_state,
+        EXISTS(SELECT FROM request_withdrawals w WHERE w.intent_id=request_intents.id) AS withdrawn,
         (SELECT m.status FROM native_request_states m WHERE m.id=request_intents.id) AS native_state,
         (SELECT m.reason FROM native_request_states m WHERE m.id=request_intents.id) AS native_reason,
         (SELECT m.seasons FROM native_request_states m WHERE m.id=request_intents.id) AS native_seasons
@@ -1154,7 +1156,11 @@ pub const REQUEST_SESSIONS: FaceGrant = FaceGrant {
 /// Every view the portal reads: the one list its statements below, its readiness
 /// ([`face_ready`]), the role script's grants and the doctor's reading of the role
 /// ([`role_state`]) are made from or checked against.
-pub const FACE_READS: [FaceGrant; 14] = [
+pub const FACE_READS: [FaceGrant; 15] = [
+    FaceGrant {
+        relation: "face_request_decisions",
+        columns: "intent_id, withdrawn, can_withdraw, verdict, charged, remaining, days, season_cap, preferred_edition, approved_edition, asked, kept",
+    },
     FaceGrant {
         relation: "face_request_mail",
         columns: "id, verified, decisions, availability",
@@ -1187,7 +1193,11 @@ pub const FACE_READS: [FaceGrant; 14] = [
 ];
 
 /// Every table the portal inserts into, each from a sequence `<table>_id_seq`.
-pub const FACE_INSERTS: [FaceGrant; 3] = [
+pub const FACE_INSERTS: [FaceGrant; 4] = [
+    FaceGrant {
+        relation: "request_withdrawals",
+        columns: "intent_id",
+    },
     REQUEST_INTENTS,
     REQUEST_SESSIONS,
     FaceGrant {
@@ -2072,7 +2082,23 @@ pub async fn submit_for_quality(
     limit: i64,
     four_k: Option<i64>,
 ) -> Result<Submitted, sqlx::Error> {
+    submit_preference(pool, token, w, limit, four_k, None).await
+}
+
+/// Only the owner's later approval can choose a cut. A preference always waits for review.
+pub async fn submit_preference(
+    pool: &PgPool,
+    token: &str,
+    w: &IntentWrite<'_>,
+    limit: i64,
+    four_k: Option<i64>,
+    preference: Option<&str>,
+) -> Result<Submitted, sqlx::Error> {
     let mut tx = as_session(pool, token).await?;
+    sqlx::query("SELECT set_config('singularr.edition_preference',$1,true)")
+        .bind(preference.unwrap_or_default())
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("SELECT set_config('singularr.request_4k',$1,true)")
         .bind(four_k.map(|r| r.to_string()).unwrap_or_default())
         .execute(&mut *tx)

@@ -34,7 +34,8 @@
       managerChoice: i.managerChoice === true, tmdbId: i.tmdb_id, season: seasons[0], episode,
       intakeFailed: i.nativeState === 'failed' && i.state === 'failed' && !Array.isArray(i.nativeSeasons),
       title: { id: i.kind + '-' + i.tmdb_id, kind: i.kind, title: i.title || (i.kind === 'show' ? 'Show ' : 'Movie ') + i.tmdb_id, year: i.year },
-      by: { name: i.requested_by }, at: i.asked_at, status: i.nativeState, reason: typeof i.nativeReason === 'string' ? i.nativeReason : '', trimmed,
+      by: { name: i.requested_by }, at: i.asked_at, withdrawn: i.withdrawn === true, status: i.withdrawn ? 'declined' : i.nativeState, reason: i.withdrawn ? 'Withdrawn by the requester.' : typeof i.nativeReason === 'string' ? i.nativeReason : '', trimmed,
+      preference: i.kind === 'movie' && typeof i.preferredEdition === 'string' ? i.preferredEdition : '',
       edition: i.kind === 'movie' && typeof i.nativeEdition === 'string' ? i.nativeEdition : '',
       code: episode ? code(seasons[0], episode) : '',
       what: i.kind !== 'show' ? undefined : episode ? { type: 'episodes', items: [{ season: seasons[0], episodes: [episode] }] } : { type: 'seasons', seasons },
@@ -90,7 +91,7 @@
           ${row.code ? html`<span class="ep-scope">${row.code}</span>` : ''}
           <a class="mq-link" href="${MQ.link(row.title.id)}">Open ${row.kind === 'show' ? 'show' : 'movie'}</a></header>
         <p class="rq-native-target" data-native-target>${row.target || 'HD'}${row.destination ? ' · ' + row.destination : ''}</p>
-        <div class="rq-native-state">${badge(state)}${reason ? html`<p data-native-reason>${reason}</p>` : ''}</div>
+        <div class="rq-native-state">${row.withdrawn ? MQ.stateDot('declined', 'Withdrawn') : badge(state)}${reason ? html`<p data-native-reason>${reason}</p>` : ''}</div>
         ${row.what?.type === 'seasons' ? html`<p data-native-scope>${row.what.seasons.length === 1 ? 'Season' : 'Seasons'} ${row.what.seasons.join(', ')}</p>` : ''}
         ${row.trimmed ? html`<p data-native-trim>${row.trimmed}</p>` : ''}
         ${can.approve && row.chooseLibrary ? html`<div class="rq-edition">
@@ -98,11 +99,12 @@
           <select class="mq-input" id="rq-native-library" disabled aria-describedby="rq-target-help"><option value="">Choose a library</option></select>
           <small id="rq-target-help" class="faint" role="status">Checking destinations…</small>
         </div>` : ''}
+        ${row.preference ? html`<p class="rq-edition">Viewer prefers <strong>${row.preference}</strong>. ${can.approve ? 'Choose the edition to approve below.' : ''}</p>` : ''}
         ${can.approve && row.kind === 'movie' ? html`<div class="rq-edition">
           <label for="rq-native-edition">Movie edition</label>
           <select class="mq-input" id="rq-native-edition" disabled aria-describedby="rq-edition-help"><option value="">Any edition</option></select>
           <small id="rq-edition-help" class="faint" role="status">Loading editions…</small>
-        </div>` : edition ? html`<p class="rq-edition">Movie edition <strong data-native-edition>${edition}</strong></p>` : ''}
+        </div>` : edition ? html`<p class="rq-edition">Movie edition <strong data-native-edition>${edition}</strong></p>` : row.preference && !row.intakeFailed && state !== 'declined' ? html`<p class="rq-edition">Owner approved <strong data-native-edition>Any edition</strong></p>` : ''}
         <div data-deliveries></div>
         ${can.retry && MQ.delivery?.enabled() ? html`<dl class="rq-guidance" id="request-retry-hint">
           <dt>Retry request</dt><dd>Recheck a failed import or start a new search.</dd>

@@ -369,3 +369,53 @@ pub async fn remove(
     tx.commit().await?;
     Ok(true)
 }
+
+#[derive(sqlx::FromRow)]
+pub struct ViewerDecision {
+    pub intent_id: i64,
+    pub withdrawn: bool,
+    pub can_withdraw: bool,
+    pub verdict: Option<String>,
+    pub charged: Option<String>,
+    pub remaining: Option<String>,
+    pub days: Option<String>,
+    pub season_cap: Option<String>,
+    pub preferred_edition: Option<String>,
+    pub approved_edition: Option<String>,
+    pub asked: Vec<i32>,
+    pub kept: Vec<i32>,
+}
+
+pub async fn viewer_decisions(
+    pool: &PgPool,
+    token: &str,
+    ids: &[i64],
+) -> Result<Vec<ViewerDecision>, sqlx::Error> {
+    let mut tx = super::as_session(pool, token).await?;
+    let rows = sqlx::query_as("SELECT * FROM face_request_decisions WHERE intent_id=ANY($1)")
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
+pub async fn withdraw(pool: &PgPool, token: &str, id: i64) -> Result<bool, sqlx::Error> {
+    let mut tx = super::as_session(pool, token).await?;
+    match sqlx::query("INSERT INTO request_withdrawals(intent_id) VALUES($1)")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+    {
+        Ok(_) => {
+            tx.commit().await?;
+            Ok(true)
+        }
+        Err(sqlx::Error::Database(e))
+            if matches!(e.code().as_deref(), Some("28000" | "23505" | "55P03")) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}

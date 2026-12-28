@@ -22,7 +22,8 @@
     { id: 'attention', label: 'Needs attention', tone: 'bad', word: 'needing attention', test: r => ATTENTION.includes(r.status) },
     { id: 'moving', label: 'In progress', tone: 'info', word: 'in progress', test: r => !WAIT.includes(r.status) && !ATTENTION.includes(r.status) && !DONE.includes(r.status) && r.status !== 'declined' },
     { id: 'available', label: 'Available', tone: 'ok', word: 'available', test: r => DONE.includes(r.status) },
-    { id: 'declined', label: 'Declined', tone: 'mute', word: 'declined', test: r => r.status === 'declined' },
+    { id: 'declined', label: 'Declined', tone: 'mute', word: 'declined', test: r => r.status === 'declined' && !r.withdrawn },
+    { id: 'withdrawn', label: 'Withdrawn', tone: 'mute', word: 'withdrawn', test: r => r.withdrawn === true },
   ];
   const KINDS = [
     { id: 'movie', label: 'Movies', one: 'movie', icon: 'movie' },
@@ -34,7 +35,7 @@
   const pad = n => String(n).padStart(2, '0');
   const isWait = r => WAIT.includes(r.status);
   const kindOf = r => (r.title?.kind === 'show' ? 'show' : 'movie');
-  const statusLabel = r => MQ.state(r.status).label + (r.progress != null && r.status === 'downloading' ? ` ${Math.round(r.progress)}%` : '');
+  const statusLabel = r => r.withdrawn ? 'Withdrawn' : MQ.state(r.status).label + (r.progress != null && r.status === 'downloading' ? ` ${Math.round(r.progress)}%` : '');
   const isRule = by => String(by?.id || '').startsWith('rule:');
 
   /* A name this page only leans on. Live, its own route alone answers: a route that is not there
@@ -327,7 +328,7 @@
       { key: 'by', label: 'Requested by', cls: 'hide-md', value: r => r.by?.name || '', render: r => who(r.by) },
       { key: 'at', label: 'Date', type: 'rel', cls: 'c-dim' },
       { key: 'target', label: 'Target', align: 'center', width: '64px', value: r => r.intentId ? '' : r.target || 'HD', render: r => r.intentId ? html`<span class="faint">—</span>` : target(r) },
-      { key: 'status', label: 'Status', live: true, value: r => isReceipt(r) ? receiptLabel(r) : r.nativeId ? MQ.nativeRequests.label(r.status) : r.intentId ? MQ.episodes.label(r.status) : MQ.state(settled(r)).label, sortValue: r => ORDER.indexOf(settled(r)), render: r => isReceipt(r) ? MQ.stateDot(r.status, receiptLabel(r)) : r.nativeId ? MQ.nativeRequests.badge(r.status) : r.intentId ? MQ.episodes.badge(r.status) : where(r, kind === 'movie') },
+      { key: 'status', label: 'Status', live: true, value: r => r.withdrawn ? 'Withdrawn' : isReceipt(r) ? receiptLabel(r) : r.nativeId ? MQ.nativeRequests.label(r.status) : r.intentId ? MQ.episodes.label(r.status) : MQ.state(settled(r)).label, sortValue: r => ORDER.indexOf(settled(r)), render: r => r.withdrawn ? MQ.stateDot('declined', 'Withdrawn') : isReceipt(r) ? MQ.stateDot(r.status, receiptLabel(r)) : r.nativeId ? MQ.nativeRequests.badge(r.status) : r.intentId ? MQ.episodes.badge(r.status) : where(r, kind === 'movie') },
       kind === 'movie' && { key: 'file', label: 'Release or file', live: true, cls: 'hide-lg', sort: false, render: fileCell },
       kind === 'show' && { key: 'progress', label: 'In the library', type: 'progress', width: '160px', live: true, m: 'sub', value: r => { const p = episodeProgress(r); return p && p.asked ? p.have / p.asked : null; }, render: progressCell, tip: 'Episodes available of requested' },
       { key: 'actions', label: '', sort: false, always: true, td: 'c-actions', m: 'hide', render: rowEnd },

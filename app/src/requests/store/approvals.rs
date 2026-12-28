@@ -108,6 +108,8 @@ pub struct ApprovalReceipt {
     pub revision: i64,
     /// Eligibility now, including whether the viewer is still admitted and the request undecided.
     pub automatic_pending: bool,
+    /// A viewer reserved a withdrawal. The historical policy decision is unchanged.
+    pub withdrawn: bool,
     #[sqlx(json)]
     pub decision: crate::requests::policy::RequestDecision,
 }
@@ -115,9 +117,10 @@ pub struct ApprovalReceipt {
 pub async fn receipt(pool: &PgPool, id: i64) -> Result<Option<ApprovalReceipt>, sqlx::Error> {
     sqlx::query_as(
         "SELECT i.approval_revision AS revision, i.outcome->'policy' AS decision,
+                    EXISTS(SELECT FROM request_withdrawals w WHERE w.intent_id=i.id) AS withdrawn,
                     EXISTS (SELECT FROM request_automatic_intents a
                             JOIN native_request_states s USING(id)
-                            WHERE a.id=i.id AND s.status='requested') AS automatic_pending
+                            WHERE a.id=i.id AND s.status='requested' AND NOT EXISTS(SELECT FROM request_withdrawals w WHERE w.intent_id=i.id)) AS automatic_pending
                   FROM request_intents i WHERE i.id=$1 AND i.outcome ? 'policy'",
     )
     .bind(id)
@@ -185,6 +188,7 @@ fn explanation(decision: &crate::requests::policy::RequestDecision) -> String {
             PolicyReason::AutomaticApproval => {
                 "The rules allowed automatic approval at submission."
             }
+            PolicyReason::EditionReview => "Your edition preference needs owner review.",
             PolicyReason::SeerrManaged => "Seerr manages this request.",
         })
         .collect();
@@ -296,6 +300,11 @@ pub(in crate::requests) async fn evaluate(
                 d.kept_seasons.clear();
                 d.declined_seasons.clone_from(&intent.seasons);
                 d.next_expiry=None;
+            }
+            if intent.preferred_edition.is_some() && d.verdict == RequestVerdict::Automatic {
+                d.verdict = RequestVerdict::Review;
+                d.reasons.retain(|r| *r != PolicyReason::AutomaticApproval);
+                d.reasons.push(PolicyReason::EditionReview);
             }
             let result = if d.verdict == RequestVerdict::Decline {
                 "decline"

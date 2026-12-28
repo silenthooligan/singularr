@@ -57,6 +57,8 @@ async fn request_intents(
     // needs those reasons on the workspace list.
     if caller.owner_only("Reading request reasons").is_err() {
         for item in &mut page.items {
+            item.preferred_edition = None;
+            item.withdrawn = false;
             // A synced site row is visible to a reader. The local receipt, service
             // number and individual decisions belong to the owner and the viewer.
             if item

@@ -307,6 +307,19 @@ pub struct RequestIntent {
     )]
     #[cfg_attr(feature = "ssr", sqlx(default))]
     pub native_state: Option<String>,
+    /// The requester withdrew this receipt before approval. Takes priority over
+    /// nativeState, which settles from requested to declined on the next intake.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub withdrawn: bool,
+    /// A nonbinding movie preference for owner review, separate from nativeEdition.
+    #[serde(
+        default,
+        rename = "preferredEdition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "ssr", sqlx(default))]
+    pub preferred_edition: Option<String>,
     /// Why a Native request was declined, or what holds or failed its fulfillment.
     #[serde(
         default,

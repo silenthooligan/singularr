@@ -145,7 +145,9 @@ async fn read(conn: &mut PgConnection, id: i64) -> Result<Facts> {
     let row = sqlx::query_as(
         "SELECT id,tmdb_id,season,episode,episode_tmdb_id,episode_tvdb_id,title,state,intent_state,
                 gate,version,act_id,act_state,download_id,selection,source,verified_source
-         FROM episode_fulfillment_facts WHERE id=$1 AND NOT EXISTS (SELECT FROM request_intents i WHERE i.id=$1 AND i.target_revision IS NOT NULL)",
+         FROM episode_fulfillment_facts WHERE id=$1
+           AND NOT EXISTS (SELECT FROM request_withdrawals WHERE intent_id=$1)
+           AND NOT EXISTS (SELECT FROM request_intents i WHERE i.id=$1 AND i.target_revision IS NOT NULL)",
     )
     .bind(id)
     .fetch_optional(&mut *conn)
@@ -314,7 +316,7 @@ impl Workflow<'_> {
         }
         // A request the owner decided as fulfilled by Singularr (#66) is not imported here too.
         let native: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT FROM native_requests WHERE intent_id = $1)")
+            sqlx::query_scalar("SELECT EXISTS (SELECT FROM native_requests WHERE intent_id = $1 UNION ALL SELECT FROM request_withdrawals WHERE intent_id=$1)")
                 .bind(id)
                 .fetch_one(tx.conn())
                 .await?;

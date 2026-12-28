@@ -743,9 +743,18 @@ pub fn title(
                 r#"<p><button class="rq-button" type="button" disabled>{}</button></p>"#,
                 state_label(s)
             ),
-            _ => format!(
-                r#"<form method="post" action="{action}">{hidden}<button class="rq-button" type="submit">Request this movie{scope}</button></form>"#
-            ),
+            _ => {
+                let choice = if shell.person.seerr_user_id.is_none() {
+                    r#"<details class="rq-edition"><summary>Prefer a specific edition?</summary>
+                    <label>Movie edition <select name="preference"><option value="">Any edition</option><option>Director's cut</option><option>Extended</option><option>Theatrical</option><option>Unrated</option></select></label>
+                    <p class="rq-facts">A preference pauses automatic approval. The owner chooses the final edition.</p></details>"#
+                } else {
+                    ""
+                };
+                format!(
+                    r#"<form method="post" action="{action}">{hidden}{choice}<button class="rq-button" type="submit">Request this movie{scope}</button></form>"#
+                )
+            }
         }
     };
     let (rating_strip, rating_sources) = rating_marks(ratings, false, None);
@@ -1178,6 +1187,85 @@ pub(super) fn history_page(
     number: u32,
     more: bool,
 ) -> String {
+    personal_history(shell, items, message, number, more, &[])
+}
+
+fn decision_details(
+    d: &crate::requests::store::updates::ViewerDecision,
+    r: &FaceMyRequest,
+) -> String {
+    if d.withdrawn {
+        return r#"<span class="rq-facts">You withdrew this request before approval. Any reserved allowance returns when the withdrawal finishes.</span>"#.into();
+    }
+    let mut facts = Vec::new();
+    if let Some(cut) = &d.preferred_edition {
+        facts.push(format!("Your preference · {cut}"));
+    }
+    if let Some(cut) = &d.approved_edition {
+        facts.push(format!("Owner approved · {cut}"));
+    }
+    match d.verdict.as_deref() {
+        Some("review") if d.preferred_edition.is_some() => {
+            facts.push("Your edition preference required owner review.".to_owned())
+        }
+        Some("automatic") => facts.push("Your rules allowed automatic approval.".to_owned()),
+        Some("review") => facts.push("Your rules required owner review.".to_owned()),
+        Some("decline") => facts.push("This request did not meet your request rules.".to_owned()),
+        _ => {}
+    }
+    if let Some(charge) = d.charged.as_deref().and_then(|s| s.parse::<u32>().ok()) {
+        let remaining = d.remaining.as_deref().and_then(|s| s.parse::<u32>().ok());
+        let days = d
+            .days
+            .as_deref()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(7);
+        let unit = if r.kind == "movie" { "movie" } else { "season" };
+        let plural = if charge == 1 { "" } else { "s" };
+        let rest = remaining.map_or_else(
+            || "no rolling limit".to_owned(),
+            |n| format!("{n} remaining in the {days}-day window"),
+        );
+        facts.push(format!(
+            "At submission · {charge} {unit}{plural} counted · {rest}."
+        ));
+    }
+    if d.kept != d.asked && !d.kept.is_empty() && r.episode_number.is_none() {
+        facts.push(format!(
+            "Asked for {}. Kept {}.",
+            seasons_text(&d.asked),
+            seasons_text(&d.kept)
+        ));
+    }
+    if r.kind == "show"
+        && let Some(cap) = d
+            .season_cap
+            .as_deref()
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|x| *x > 0)
+    {
+        facts.push(format!("Limit for this show · {cap} seasons at a time."));
+    }
+    let mut text = facts
+        .iter()
+        .map(|s| format!(r#"<span class="rq-facts">{}</span>"#, esc(s)))
+        .collect::<String>();
+    if d.can_withdraw {
+        text.push_str(&format!(r#"<details class="rq-withdraw"><summary>Withdraw request</summary>
+        <form method="post" action="/requests/withdraw"><p>Withdraw this request before approval? Other viewers keep their requests.</p>
+        <input type="hidden" name="request" value="{}"><button class="rq-button" name="confirm" value="yes" type="submit">Confirm withdrawal</button></form></details>"#,d.intent_id));
+    }
+    text
+}
+
+pub(super) fn personal_history(
+    shell: &Shell<'_>,
+    items: &[FaceMyRequest],
+    message: Option<&str>,
+    number: u32,
+    more: bool,
+    decisions: &[crate::requests::store::updates::ViewerDecision],
+) -> String {
     let note = message
         .map(|m| format!(r#"<p class="rq-note" role="status">{}</p>"#, esc(m)))
         .unwrap_or_default();
@@ -1256,6 +1344,16 @@ pub(super) fn history_page(
                 "" => String::new(),
                 why => format!(r#"<span class="rq-facts">{why}</span>"#),
             };
+            let info = decisions
+                .iter()
+                .find(|d| r.source == "intent" && d.intent_id == r.id);
+            let withdrawn = info.is_some_and(|d| d.withdrawn);
+            let details = info.map(|d| decision_details(d, r)).unwrap_or_default();
+            let (episode_link, reason, step) = if withdrawn {
+                (String::new(), String::new(), String::new())
+            } else {
+                (episode_link, reason, step)
+            };
             let status = r.status.strip_prefix("connected_").unwrap_or(&r.status);
             let status = match status {
                 "requested" | "new" | "approved" | "pending" | "declined" | "removed"
@@ -1265,13 +1363,13 @@ pub(super) fn history_page(
                 _ => "unknown",
             };
             out.push_str(&format!(
-                r#"<li><div><strong>{link}</strong><span class="rq-facts">{}{}{} · {}</span>{episode_link}{reason}{step}</div><span class="rq-request-status" data-status="{}">{}</span></li>"#,
+                r#"<li><div><strong>{link}</strong><span class="rq-facts">{}{}{} · {}</span>{episode_link}{reason}{step}{details}</div><span class="rq-request-status" data-status="{}">{}</span></li>"#,
                 if r.kind == "show" { "Show" } else { "Movie" },
                 esc(&seasons),
                 quality,
                 r.asked_at.format("%-d %b %Y"),
-                status,
-                esc(&request_status(r))
+                if withdrawn {"withdrawn"}else{status},
+                if withdrawn {"Withdrawn".to_string()}else{esc(&request_status(r))}
             ));
         }
         out.push_str("</ul>");

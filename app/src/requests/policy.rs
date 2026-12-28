@@ -172,6 +172,7 @@ pub enum PolicyReason {
     RollingLimit,
     SameSeason,
     ManualReview,
+    EditionReview,
     AutomaticApproval,
 }
 

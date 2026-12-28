@@ -14424,7 +14424,7 @@
           {
             "name": "status",
             "in": "query",
-            "description": "all, waiting, attention, moving, available or declined.\nAttention includes failed deliveries, stalled work and missing files.",
+            "description": "all, waiting, attention, moving, available, declined or withdrawn.\nAttention includes failed deliveries, stalled work and missing files.",
             "required": false,
             "schema": {
               "type": "string"
@@ -22962,6 +22962,7 @@
         "required": [
           "revision",
           "automaticPending",
+          "withdrawn",
           "decision"
         ],
         "properties": {
@@ -22975,6 +22976,10 @@
           "revision": {
             "type": "integer",
             "format": "int64"
+          },
+          "withdrawn": {
+            "type": "boolean",
+            "description": "A viewer reserved a withdrawal. The historical policy decision is unchanged."
           }
         }
       },
@@ -33311,6 +33316,12 @@
           "nativeState": {
             "type": "string"
           },
+          "preferredEdition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requested_by": {
             "type": "string"
           },
@@ -33339,6 +33350,9 @@
               "string",
               "null"
             ]
+          },
+          "withdrawn": {
+            "type": "boolean"
           },
           "year": {
             "type": [
@@ -40224,6 +40238,13 @@
                   ],
                   "description": "The season gate's outcome (`gate`), what would be sent (`would_send`, absent when the\ngate declines everything) and `sent`, true only after confirmation. `auto_approve` when its viewer was set to\nautomatic approval as it was read (a Native request, approved by the fulfillment)."
                 },
+                "preferredEdition": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "A nonbinding movie preference for owner review, separate from nativeEdition."
+                },
                 "processed_at": {
                   "type": [
                     "string",
@@ -40268,6 +40289,10 @@
                 "tmdb_id": {
                   "type": "integer",
                   "format": "int64"
+                },
+                "withdrawn": {
+                  "type": "boolean",
+                  "description": "The requester withdrew this receipt before approval. Takes priority over\nnativeState, which settles from requested to declined on the next intake."
                 },
                 "year": {
                   "type": [
@@ -42778,6 +42803,7 @@
           "rollingLimit",
           "sameSeason",
           "manualReview",
+          "editionReview",
           "automaticApproval"
         ]
       },
@@ -46053,6 +46079,13 @@
             ],
             "description": "The season gate's outcome (`gate`), what would be sent (`would_send`, absent when the\ngate declines everything) and `sent`, true only after confirmation. `auto_approve` when its viewer was set to\nautomatic approval as it was read (a Native request, approved by the fulfillment)."
           },
+          "preferredEdition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A nonbinding movie preference for owner review, separate from nativeEdition."
+          },
           "processed_at": {
             "type": [
               "string",
@@ -46097,6 +46130,10 @@
           "tmdb_id": {
             "type": "integer",
             "format": "int64"
+          },
+          "withdrawn": {
+            "type": "boolean",
+            "description": "The requester withdrew this receipt before approval. Takes priority over\nnativeState, which settles from requested to declined on the next intake."
           },
           "year": {
             "type": [

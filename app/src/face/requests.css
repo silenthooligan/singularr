@@ -238,3 +238,18 @@ p { margin: 0 0 var(--mq-3); }
 .rq-mail input[name="code"] { font: inherit; min-width: 34ch; padding: 8px; }
 .rq-updates li { display: grid; grid-template-columns: 16rem 1fr; gap: 24px; }
 .rq-updates .rq-facts { margin-block-start: 5px; }
+
+@media (min-width: 901px) {
+  .rq-withdraw { margin-block-start: 12px; }
+  .rq-withdraw summary { color: var(--mq-accent); cursor: pointer; width: fit-content; }
+  .rq-withdraw form { padding: 14px 16px; margin-block-start: 8px; border: 1px solid var(--mq-line); border-radius: 10px; }
+  .rq-withdraw p { margin: 0 0 12px; }
+  .rq-request-status[data-status="withdrawn"] { background: var(--mq-raised); }
+}
+
+@media (min-width: 901px) {
+  .rq-edition { margin-block: 12px; }
+  .rq-edition summary { cursor: pointer; color: var(--mq-accent); }
+  .rq-edition label { display: flex; gap: 12px; align-items: center; margin-block: 8px; }
+  .rq-edition select { color: inherit; background: var(--mq-raised); padding: 6px 10px; border: 1px solid var(--mq-line); border-radius: 6px; }
+}

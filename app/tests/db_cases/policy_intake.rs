@@ -205,6 +205,10 @@ async fn policies_are_owner_only_versioned_and_independent_of_admission() {
         );
     }
     // Downgrading with active policy cannot silently turn legacy automatic approvals back on.
+    sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0123_seerr_migration.sql"))
         .execute(pool)
         .await
@@ -512,6 +516,10 @@ async fn disabling_rules_does_not_reorder_or_promote_earlier_requests() {
         decision(&fx.app, ids[2]).await["decision"]["verdict"],
         "decline"
     );
+    sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0123_seerr_migration.sql"))
         .execute(pool)
         .await
@@ -792,6 +800,10 @@ async fn request_targets_separate_quality_permissions_receipts_and_delivery() {
         false
     );
     let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0123_seerr_migration.sql"))
         .execute(&mut *conn)
         .await
@@ -809,6 +821,19 @@ async fn request_targets_separate_quality_permissions_receipts_and_delivery() {
     sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
     drop(conn);
     portal.close(fx.t).await;
+}
+
+async fn check_preference_downgrade(pool: &sqlx::PgPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    let err = sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap_err();
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    assert!(
+        err.to_string().contains("before edition preferences"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -998,6 +1023,171 @@ async fn request_targets_render_and_check_the_form_again_before_recording() {
             .await
             .unwrap()
             .is_empty()
+    );
+    for bad in [
+        "preference=Unknown",
+        "preference=Extended&preference=Unrated",
+    ] {
+        assert_eq!(
+            send("POST", "/movie/603/request", Some(&cookie), Some(bad))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let path = "/requests/withdraw";
+    let body = format!("request={}&confirm=yes", receipt.id);
+    let (status, _, page) = send("GET", "/requests", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page.contains("Withdraw request")
+            && page.contains("Your rules required owner review.")
+            && page.contains("At submission"),
+        "{page}"
+    );
+    let (_, _, other_page) = send("GET", "/requests", Some(&other), None).await;
+    assert!(!other_page.contains("Withdraw request"));
+    let (status, headers, _) = send("POST", path, None, Some(&body)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers["location"], "/signin");
+    assert_eq!(
+        send("POST", path, Some(&other), Some(&body)).await.0,
+        StatusCode::CONFLICT
+    );
+    for invalid in ["request=1", "confirm=yes&request=1&request=2"] {
+        assert_eq!(
+            send("POST", path, Some(&cookie), Some(invalid)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (status, headers, _) = send("POST", path, Some(&cookie), Some(&body)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers["location"], "/requests?withdrawn");
+    assert_eq!(decision(&fx.app, receipt.id).await["withdrawn"], true);
+    assert!(
+        native::intent(pool, receipt.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .withdrawn
+    );
+    assert_eq!(
+        send("POST", path, Some(&cookie), Some(&body)).await.0,
+        StatusCode::CONFLICT
+    );
+    let (_, _, page) = send("GET", "/requests", Some(&cookie), None).await;
+    assert!(
+        page.contains("Withdrawn") && !page.contains("Withdraw request"),
+        "{page}"
+    );
+    intents::process_new(pool, &fx.st.journal, &request_rules())
+        .await
+        .unwrap();
+    let (_, _, page) = send("GET", "/requests/updates", Some(&cookie), None).await;
+    assert!(page.contains("Withdrawn"), "{page}");
+    let (_, _, other_page) = send("GET", "/requests/updates", Some(&other), None).await;
+    assert!(!other_page.contains("Withdrawn"));
+    // An edition preference pauses normal automatic approval. It does not
+    // authorize an edition or spend the earlier, returned allowance twice.
+    let (status, _, page) = send(
+        "POST",
+        "/movie/603/request",
+        Some(&cookie),
+        Some("preference=Extended"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{page}");
+    check_preference_downgrade(pool).await;
+    intents::process_new(pool, &fx.st.journal, &request_rules())
+        .await
+        .unwrap();
+    let next = rs::face_my_requests(&portal.face, &first)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id != receipt.id)
+        .unwrap();
+    let d = decision(&fx.app, next.id).await;
+    assert_eq!(d["decision"]["verdict"], "review", "{d}");
+    assert_eq!(d["decision"]["reasons"][0], "editionReview");
+    check_preference_downgrade(pool).await;
+    assert_eq!(d["automaticPending"], false);
+    assert!(native::auto_due(pool, 10).await.unwrap().is_empty());
+    let recorded = native::intent(pool, next.id).await.unwrap().unwrap();
+    assert_eq!(recorded.preferred_edition.as_deref(), Some("Extended"));
+    let page = get_ok(
+        &fx.app,
+        "/api/v1/requests?view=window&native=true&status=waiting&movie_size=10",
+    )
+    .await;
+    assert_eq!(page["window"]["native"][0]["preferredEdition"], "Extended");
+    let (key, _) = super::super::granted(
+        &fx.st,
+        "Key",
+        vec![super::super::Grant::whole(super::super::Area::All)],
+    )
+    .await;
+    let key = [("authorization", key.as_str())];
+    for (id, field, expected) in [
+        (receipt.id, "withdrawn", json!(true)),
+        (next.id, "preferredEdition", json!("Extended")),
+    ] {
+        let path = format!("/api/v1/requests/intents?id={id}");
+        let owner = get_ok(&fx.app, &path).await;
+        assert_eq!(owner["items"][0][field], expected, "{owner}");
+        let (status, _, reader) = call(&fx.app, "GET", &path, &key, None).await;
+        assert_eq!(status, StatusCode::OK, "{reader}");
+        let row = &reader["items"][0];
+        assert_eq!(row["id"], id);
+        assert!(
+            row.get("withdrawn").is_none() && row.get("preferredEdition").is_none(),
+            "{row}"
+        );
+    }
+    assert!(recorded.native_edition.is_none());
+    let (_, _, page) = send("GET", "/requests", Some(&cookie), None).await;
+    assert!(
+        page.contains("Your preference · Extended")
+            && page.contains("Your edition preference required owner review."),
+        "{page}"
+    );
+    let (_, _, page) = send("GET", "/requests", Some(&other), None).await;
+    assert!(!page.contains("Extended"));
+    // A failed intake has no owner decision. Only an actual approval can
+    // report an edition, including the absence of a cut restriction.
+    sqlx::query("UPDATE request_intents SET state='failed' WHERE id=$1")
+        .bind(next.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (_, _, page) = send("GET", "/requests", Some(&cookie), None).await;
+    assert!(
+        page.contains("Your preference · Extended") && !page.contains("Owner approved"),
+        "{page}"
+    );
+    sqlx::query("UPDATE request_intents SET state='shadow' WHERE id=$1")
+        .bind(next.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    // Simulate both possible owner decisions without performing a search.
+    sqlx::query("INSERT INTO native_requests(intent_id,library_id,state,decided_by) VALUES ($1,'films','approved','fixture')")
+        .bind(next.id).execute(pool).await.unwrap();
+    let (_, _, page) = send("GET", "/requests", Some(&cookie), None).await;
+    assert!(
+        page.contains("Owner approved · Any edition")
+            && page.contains("Your preference · Extended"),
+        "{page}"
+    );
+    sqlx::query("UPDATE native_requests SET approved_edition='Theatrical' WHERE intent_id=$1")
+        .bind(next.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (_, _, page) = send("GET", "/requests", Some(&cookie), None).await;
+    assert!(
+        page.contains("Owner approved · Theatrical") && page.contains("Your preference · Extended"),
+        "{page}"
     );
     drop(app);
     portal.close(fx.t).await;

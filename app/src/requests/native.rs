@@ -383,7 +383,7 @@ pub async fn auto_due(pool: &PgPool, limit: i64) -> Result<Vec<i64>, sqlx::Error
         "SELECT m.id FROM native_request_states m
          JOIN request_automatic_intents a ON a.id=m.id
          JOIN request_intents i ON i.id=m.id
-         WHERE m.status = 'requested'
+         WHERE m.status = 'requested' AND NOT EXISTS(SELECT FROM request_withdrawals w WHERE w.intent_id=m.id)
          ORDER BY coalesce(i.auto_checked_at,i.created_at),m.id LIMIT $1",
     )
     .bind(limit)
@@ -557,6 +557,15 @@ async fn decidable(
             .await?;
     if locked.is_none() {
         return Ok(Err(Refusal::NotFound));
+    }
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM request_withdrawals WHERE intent_id=$1)",
+    )
+    .bind(id)
+    .fetch_one(tx.conn())
+    .await?
+    {
+        return Ok(Err(Refusal::Decided("withdrawn".into())));
     }
     if actor == AUTO && !automatic_authority(tx.conn(), id).await? {
         return Ok(Err(Refusal::NotChecked));
@@ -1309,6 +1318,90 @@ async fn settle_in(
     Ok(moved_now)
 }
 
+/// Settle the viewer's already reserved decisions inside the fenced journal.
+/// Only the terminal receipt is written. No monitored scope, grab or file changes.
+pub(super) async fn settle_withdrawals(
+    pool: &PgPool,
+    journal: &Journal,
+) -> Result<(), sqlx::Error> {
+    let pending: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT w.intent_id,i.plex_account_id
+        FROM request_withdrawals w JOIN request_intents i ON i.id=w.intent_id
+        WHERE w.settled_at IS NULL ORDER BY w.id LIMIT 100",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut held = std::collections::HashSet::new();
+    for (id, account) in pending {
+        if held.contains(&account) {
+            continue;
+        }
+        match settle_withdrawal(pool, journal, id, account).await {
+            Ok(()) => {}
+            Err(e) if crate::core::store::lock_timed_out(&e) => {
+                held.insert(account);
+                tracing::warn!(
+                    intent = id,
+                    "withdrawing this request will retry on the next intake"
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+async fn settle_withdrawal(
+    pool: &PgPool,
+    journal: &Journal,
+    id: i64,
+    account: i64,
+) -> Result<(), sqlx::Error> {
+    let mut tx = journal.begin(pool).await?;
+    store::bound_lock_waits(tx.conn(), std::time::Duration::from_secs(3)).await?;
+    sqlx::query("SELECT lock_request_viewer($1)")
+        .bind(account)
+        .execute(tx.conn())
+        .await?;
+    sqlx::query("SELECT id FROM request_intents WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .execute(tx.conn())
+        .await?;
+    if sqlx::query("UPDATE request_withdrawals SET settled_at=clock_timestamp() WHERE intent_id=$1 AND settled_at IS NULL")
+            .bind(id).execute(tx.conn()).await?.rows_affected()!=1 {return Ok(())}
+    let intent = store::intent_on(tx.conn(), id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let (seasons, episode) = scope_of(&intent);
+    let reason = "Withdrawn by the requester.";
+    let actor = "requests:viewer";
+    sqlx::query(
+        "INSERT INTO native_requests(intent_id,seasons,episode,state,reason,decided_by)
+           VALUES($1,$2,$3,'declined',$4,$5)",
+    )
+    .bind(id)
+    .bind(seasons)
+    .bind(episode)
+    .bind(reason)
+    .bind(actor)
+    .execute(tx.conn())
+    .await?;
+    sqlx::query("UPDATE request_intents SET owner_declined=true WHERE id=$1")
+        .bind(id)
+        .execute(tx.conn())
+        .await?;
+    tx.append_one(event(
+        "request_status_changed",
+        "request_intent",
+        id,
+        actor,
+        moved(&intent, None, "requested", "withdrawn", Some(reason), None),
+    ))
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1413,6 +1506,8 @@ mod tests {
             processed_at: None,
             outcome: Some(outcome),
             native_state: Some("requested".to_string()),
+            withdrawn: false,
+            preferred_edition: None,
             native_reason: None,
             native_seasons: None,
             native_edition: None,

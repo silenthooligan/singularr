@@ -199,6 +199,7 @@ pub fn router(state: FaceState) -> Router {
         .route("/movie/{tmdb}/request", post(movie_request))
         .route("/show/{tmdb}/request", post(show_request))
         .route("/requests", get(my_requests))
+        .route("/requests/withdraw", post(withdraw))
         .route(
             "/requests/updates",
             get(request_updates).post(save_request_mail),
@@ -928,10 +929,12 @@ async fn request_title(
     let (me, token) = (&who.0, who.1.as_str());
     let pairs = form_pairs(body);
     let query = form_pairs(raw_query.unwrap_or(""));
-    if query
-        .iter()
-        .any(|(key, _)| matches!(key.as_str(), "episode" | "seasons" | "request4k" | "format"))
-    {
+    if query.iter().any(|(key, _)| {
+        matches!(
+            key.as_str(),
+            "episode" | "seasons" | "request4k" | "format" | "preference"
+        )
+    }) {
         return html_response(
             StatusCode::BAD_REQUEST,
             html::message(
@@ -955,6 +958,22 @@ async fn request_title(
             ),
         );
     }
+    let mut preferences = pairs.iter().filter(|(key, _)| key == "preference");
+    let preference = match preferences.next() {
+        None => None,
+        Some((_, v))
+            if kind == TitleKind::Movie
+                && me.seerr_user_id.is_none()
+                && preferences.next().is_none() =>
+        {
+            match v.as_str() {
+                "" => None,
+                "Director's cut" | "Extended" | "Theatrical" | "Unrated" => Some(v.as_str()),
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            }
+        }
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
     let mut choices = pairs.iter().filter(|(k, _)| k == "request4k");
     let requested = match choices.next() {
         None => None,
@@ -1182,12 +1201,13 @@ async fn request_title(
         year: t.year,
     };
     use requests_store::Submitted;
-    match requests_store::submit_for_quality(
+    match requests_store::submit_preference(
         &state.pool,
         token,
         &write,
         REQUESTS_PER_HOUR as i64,
         requested,
+        preference,
     )
     .await
     {
@@ -1348,6 +1368,43 @@ async fn save_request_mail(
     }
 }
 
+async fn withdraw(State(state): State<FaceState>, headers: HeaderMap, req: Request) -> Response {
+    if !is_same_origin(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (_, token) = signed_in!(state, headers);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 512).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let pairs = form_pairs(&String::from_utf8_lossy(&body));
+    if pairs.len() != 2 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Some(id) = pairs
+        .iter()
+        .find(|(k, _)| k == "request")
+        .and_then(|(_, v)| v.parse::<i64>().ok())
+        .filter(|i| *i > 0)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if !pairs.iter().any(|(k, v)| k == "confirm" && v == "yes") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    match requests_store::updates::withdraw(&state.pool, &token, id).await {
+        Ok(true) => see_other("/requests?withdrawn", &[]),
+        Ok(false) => html_response(
+            StatusCode::CONFLICT,
+            html::message(
+                None,
+                "Request unchanged",
+                "Only a request still waiting for approval can be withdrawn. Refresh My requests to check its status.",
+            ),
+        ),
+        Err(e) => failed(e, "withdrawal could not be confirmed"),
+    }
+}
+
 async fn my_requests(
     State(state): State<FaceState>,
     headers: HeaderMap,
@@ -1393,15 +1450,26 @@ async fn my_requests(
             .map(|words| format!("{words}. Check the status below."))
             .unwrap_or_else(|| "Check your requests below.".to_string())
     });
-    let message = asked.as_deref();
+    let ids: Vec<_> = items
+        .iter()
+        .filter(|r| r.source == "intent" && r.native)
+        .map(|r| r.id)
+        .collect();
+    let decisions = match requests_store::updates::viewer_decisions(&state.pool, &token, &ids).await
+    {
+        Ok(list) => list,
+        Err(e) => return failed(e, "request decisions could not be read"),
+    };
+    let message = asked.as_deref().or_else(|| q.contains_key("withdrawn").then_some("Check your request below. Withdrawing a request leaves other viewers' deliveries alone."));
     html_response(
         StatusCode::OK,
-        html::history_page(
+        html::personal_history(
             &shell(&me, rules.as_ref(), Here::MyRequests),
             &items,
             message,
             page,
             more,
+            &decisions,
         ),
     )
 }

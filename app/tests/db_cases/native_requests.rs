@@ -30,6 +30,8 @@ mod policy_intake;
 mod request_updates;
 #[path = "seerr_migration.rs"]
 mod seerr_migration;
+#[path = "withdrawals.rs"]
+mod withdrawals;
 
 /// What a viewer asks for, as the portal writes it: the episode identified by its TMDB id.
 fn asked<'a>(
