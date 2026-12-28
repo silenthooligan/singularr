@@ -28,12 +28,19 @@ pub const RENAME_FILES: &str = "rename-files";
 pub const DELETE_FILES: &str = "delete-files";
 /// Take a rename or a deletion back. Not a switch of its own: it needs the one of what it undoes.
 pub const UNDO_FILES: &str = "undo-files";
+/// Write text subtitles beside the videos of a library, and take away those Singularr wrote.
+pub const WRITE_SUBTITLES: &str = "write-subtitles";
 
 /// An act on a library's files that only the owner reads and asks for.
 pub fn replaces(action: &str) -> bool {
     matches!(
         action,
-        REPLACE_IMPORT | UNDO_REPLACEMENT | RENAME_FILES | DELETE_FILES | UNDO_FILES
+        REPLACE_IMPORT
+            | UNDO_REPLACEMENT
+            | RENAME_FILES
+            | DELETE_FILES
+            | UNDO_FILES
+            | WRITE_SUBTITLES
     )
 }
 
@@ -58,6 +65,10 @@ pub const PLACEMENT_ACTIONS: &[Action] = &[
     Action {
         id: DELETE_FILES,
         label: "Delete a library's files and keep them for recovery",
+    },
+    Action {
+        id: WRITE_SUBTITLES,
+        label: "Write subtitles beside a library's videos",
     },
     Action {
         id: EXPORT_RECORDING,

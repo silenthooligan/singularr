@@ -7,7 +7,7 @@ change settings or behavior.
 
 ### Your files and data
 
-- Automatic search, automatic replacement and the removal of replaced files are off until you turn them on, library by library. Renaming and deleting need two new switches of the placement worker.
+- Automatic search, automatic replacement and the removal of replaced files are off until you turn them on, library by library. Renaming, deleting and writing subtitles each need a new switch of the placement worker.
 - Every replaced or deleted file is kept until you set a number of days. Then it is removed for good once they pass, and can no longer be brought back.
 
 ### New
@@ -19,6 +19,7 @@ change settings or behavior.
 - Import a finished download by hand from **Downloads**, or say what its files are when they could not be matched
 - A torrent that another tool unpacked in its folder is imported. One with only archives waits ten minutes for that.
 - Rename a title's files to your file rule, or delete them, from its page in a library Singularr manages. Subtitles go with their video, and each change can be taken back.
+- Write the text subtitles of a download beside its video, named by language. They stay with it when it is renamed or replaced.
 
 ## 0.4.3 (beta)
 

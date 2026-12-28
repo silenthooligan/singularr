@@ -159,6 +159,8 @@ mod native_requests_down;
 #[cfg(target_os = "linux")]
 #[path = "db_cases/native_server.rs"]
 mod native_server;
+#[path = "db_cases/native_subtitles.rs"]
+mod native_subtitles;
 #[path = "db_cases/outbound_calls.rs"]
 mod outbound_calls;
 #[path = "db_cases/outbox_and_jobs.rs"]

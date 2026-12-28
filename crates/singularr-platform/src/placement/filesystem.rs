@@ -1661,7 +1661,9 @@ pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
             let result = (|| -> io::Result<()> {
                 let job = child(&journal, &name)?;
                 flock(&job, FlockOperation::NonBlockingLockExclusive)?;
-                if super::moves::recover(roots, &root, &job)? {
+                if super::moves::recover(roots, &root, &job)?
+                    || super::subtitles::recover(roots, &root, &job)?
+                {
                     return Ok(());
                 }
                 let Some(intent) = present(&job, "intent.json".as_ref())? else {

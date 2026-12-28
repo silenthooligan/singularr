@@ -1421,6 +1421,70 @@
         }
       }
     },
+    "/api/v1/acquire/subtitles/{id}/remove": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Remove a subtitle Singularr wrote beside a video. The placement worker removes the file only\nwhile it is as Singularr wrote it. Asked again, it changes nothing.",
+        "description": "**Grant:** only the owner may remove a subtitle. It needs the placement action write-subtitles.",
+        "operationId": "remove_subtitle",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The subtitle's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "On its way to the placement worker"
+          },
+          "400": {
+            "description": "Singularr has no such file in the library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such subtitle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/activity/deliveries": {
       "get": {
         "tags": [
@@ -5672,7 +5736,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `rename-files`,\n`delete-files`, `export-recording` and `replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
+        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `rename-files`,\n`delete-files`, `write-subtitles`, `export-recording` and `replace-recording` requires an explicit\nentry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
         "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: access`.",
         "operationId": "integration_patch",
         "parameters": [
@@ -34820,6 +34884,13 @@
             "type": "string",
             "description": "The state in words: `Importing`, `Waiting`, `Declined` (the library holds as good),\n`Refused`, `Failed`, `Canceled`, `Imported`."
           },
+          "subtitles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibrarySubtitle"
+            },
+            "description": "The text subtitles of its download: each written beside its video, or left out with why."
+          },
           "title": {
             "type": "string"
           },
@@ -37853,6 +37924,60 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "LibrarySubtitle": {
+        "type": "object",
+        "description": "A subtitle Singularr wrote or left out.",
+        "required": [
+          "id",
+          "name",
+          "origin",
+          "forced",
+          "sdh",
+          "state",
+          "carried"
+        ],
+        "properties": {
+          "carried": {
+            "type": "boolean",
+            "description": "It came with the file this video replaced."
+          },
+          "forced": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The language's code. None: its name says none."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name in the library, else the one it has in the download."
+          },
+          "origin": {
+            "type": "string",
+            "description": "Its name in the download."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it was left out, or why it still waits."
+          },
+          "sdh": {
+            "type": "boolean"
+          },
+          "state": {
+            "type": "string",
+            "description": "`waiting`, `written`, `left_out`, `removing`, `removed`, `aside` (deleted with its video)."
           }
         }
       },
@@ -42324,6 +42449,13 @@
                 "status": {
                   "type": "string",
                   "description": "The state in words: `Importing`, `Waiting`, `Declined` (the library holds as good),\n`Refused`, `Failed`, `Canceled`, `Imported`."
+                },
+                "subtitles": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LibrarySubtitle"
+                  },
+                  "description": "The text subtitles of its download: each written beside its video, or left out with why."
                 },
                 "title": {
                   "type": "string"
@@ -54412,7 +54544,8 @@
           "file",
           "episodes",
           "size",
-          "readable"
+          "readable",
+          "written"
         ],
         "properties": {
           "copy": {
@@ -54482,6 +54615,13 @@
               "null"
             ],
             "format": "int64"
+          },
+          "written": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibrarySubtitle"
+            },
+            "description": "The subtitles Singularr wrote beside it, or is about to write or remove."
           }
         }
       },

@@ -1,7 +1,8 @@
 //! The files of a title in a Native library: what is on disk, a rename or a deletion the owner
-//! confirms, and what became of each. The owner's alone.
+//! confirms, what became of each, and the removal of a subtitle Singularr wrote. The owner's alone.
 use super::*;
 use crate::import::changes::{self, ChangedFile, FileChangeAsk, GOES_AT, LibraryFiles};
+use crate::import::subtitles;
 
 const PAGE: i64 = 25;
 
@@ -204,5 +205,24 @@ pub(super) async fn undo(
     caller.owner_only("Library files")?;
     let deps = crate::api::imports::deps(&s)?;
     changes::restore(&deps, &id, &caller.actor()).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Remove a subtitle Singularr wrote beside a video. The placement worker removes the file only
+/// while it is as Singularr wrote it. Asked again, it changes nothing.
+#[utoipa::path(post, path = "/api/v1/acquire/subtitles/{id}/remove", tag = "acquire",
+    params(("id" = String, Path, description = "The subtitle's id")),
+    responses((status = 202, description = "On its way to the placement worker"),
+        (status = 400, description = "Singularr has no such file in the library", body = ProblemDoc),
+        (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
+        (status = 404, description = "No such subtitle", body = ProblemDoc)))]
+pub(super) async fn remove_subtitle(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+) -> AppResult<StatusCode> {
+    caller.owner_only("Library subtitles")?;
+    let deps = crate::api::imports::deps(&s)?;
+    subtitles::remove(&deps, id).await?;
     Ok(StatusCode::ACCEPTED)
 }

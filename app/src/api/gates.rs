@@ -566,6 +566,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/acquire/libraries/{library}/files/changes"),
     ("post", "/acquire/libraries/{library}/files/changes"),
     ("post", "/acquire/file-changes/{id}/undo"),
+    ("post", "/acquire/subtitles/{id}/remove"),
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
@@ -913,6 +914,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         if path.starts_with("/acquire/libraries") || path.starts_with("/acquire/file-changes") {
             return caller.owner_only("Library files");
         }
+        if path.starts_with("/acquire/subtitles") {
+            return caller.owner_only("Library subtitles");
+        }
         if path == "/activity/deliveries" {
             return caller.owner_only("Delivery history");
         }
@@ -1159,6 +1163,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
         && OWNER_ONLY.contains(&(method, path))
     {
         return "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files."
+            .into();
+    }
+    if path.starts_with("/acquire/subtitles") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** only the owner may remove a subtitle. It needs the placement action write-subtitles."
             .into();
     }
     if path == "/activity/deliveries" && OWNER_ONLY.contains(&(method, path)) {

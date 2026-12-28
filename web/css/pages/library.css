@@ -85,4 +85,6 @@
   .sub-work .sub-split .mq-panel { padding:var(--s5); overflow-wrap:anywhere; }
   .sub-work h2 { font-size:var(--fs-lg); }
   .sub-work .sub-evidence { padding-top:var(--s3); border-top:1px solid var(--line); }
+  .sub-work .sub-wrote { display:flex; gap:var(--s4); align-items:start; justify-content:space-between; }
+  .sub-work .sub-wrote > div { min-inline-size:0; overflow-wrap:anywhere; }
 }

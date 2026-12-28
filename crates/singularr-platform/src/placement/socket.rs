@@ -1,5 +1,5 @@
 //! Local IPC. Only the dedicated process needs writable library mounts or a recovery journal.
-use super::{FileChange, Placement, Receipt, WriterRoots};
+use super::{FileChange, Placement, Receipt, SUBTITLE_BYTES, SubtitleFile, WriterRoots};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Error, Read, Write};
@@ -58,6 +58,12 @@ enum Request {
     /// Remove for good the files such a change set aside.
     PurgeChange {
         change: FileChange,
+    },
+    /// Write a text subtitle beside its video, or take one away. Its bytes follow the line.
+    Subtitle {
+        subtitle: SubtitleFile,
+        #[serde(skip)]
+        content: Vec<u8>,
     },
 }
 
@@ -122,13 +128,33 @@ const UNKNOWN_REPLY: &str =
 /// How long a connection has, from its accept, to send its whole request.
 const REQUEST: Duration = Duration::from_secs(10);
 
-/// A request line read by `deadline`: each read waits what is left of it, 5 s at most, so a peer
+/// What a peer sends next, by `deadline`: each read waits what is left of it, 5 s at most, so one
 /// that sends a byte now and then holds its connection no longer than the deadline.
-fn read_by<T: DeserializeOwned>(socket: &UnixStream, deadline: Instant) -> io::Result<T> {
+fn more_by(mut socket: &UnixStream, deadline: Instant, bytes: &mut Vec<u8>) -> io::Result<()> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(Error::new(
+            io::ErrorKind::TimedOut,
+            "a placement request took too long",
+        ));
+    }
+    socket.set_read_timeout(Some(left.min(Duration::from_secs(5))))?;
+    let mut chunk = [0u8; 16 * 1024];
+    let n = socket.read(&mut chunk)?;
+    if n == 0 {
+        return Err(Error::other("invalid placement protocol message"));
+    }
+    bytes.extend_from_slice(&chunk[..n]);
+    Ok(())
+}
+
+/// A request line read by `deadline`, and what came after it.
+fn read_by<T: DeserializeOwned>(
+    socket: &UnixStream,
+    deadline: Instant,
+) -> io::Result<(T, Vec<u8>)> {
     let invalid = || Error::other("invalid placement protocol message");
-    let mut reader = socket;
     let mut bytes = Vec::new();
-    let mut chunk = [0u8; 4096];
     let line = loop {
         if let Some(end) = bytes.iter().position(|b| *b == b'\n') {
             break end + 1;
@@ -136,24 +162,13 @@ fn read_by<T: DeserializeOwned>(socket: &UnixStream, deadline: Instant) -> io::R
         if bytes.len() > LIMIT as usize {
             return Err(invalid());
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(Error::new(
-                io::ErrorKind::TimedOut,
-                "a placement request took too long",
-            ));
-        }
-        socket.set_read_timeout(Some(left.min(Duration::from_secs(5))))?;
-        let n = reader.read(&mut chunk)?;
-        if n == 0 {
-            return Err(invalid());
-        }
-        bytes.extend_from_slice(&chunk[..n]);
+        more_by(socket, deadline, &mut bytes)?;
     };
     if line > LIMIT as usize {
         return Err(invalid());
     }
-    Ok(serde_json::from_slice(&bytes[..line])?)
+    let request = serde_json::from_slice(&bytes[..line])?;
+    Ok((request, bytes.split_off(line)))
 }
 
 fn send(socket: &mut UnixStream, body: &impl Serialize) -> io::Result<()> {
@@ -166,6 +181,11 @@ fn send(socket: &mut UnixStream, body: &impl Serialize) -> io::Result<()> {
 }
 
 fn request(socket: &Path, body: Request) -> io::Result<Reply> {
+    request_with(socket, body, &[])
+}
+
+/// A request and the bytes that follow it.
+fn request_with(socket: &Path, body: Request, after: &[u8]) -> io::Result<Reply> {
     let mut conn = UnixStream::connect(socket)?;
     conn.set_write_timeout(Some(Duration::from_secs(10)))?;
     let seconds = if matches!(
@@ -178,6 +198,7 @@ fn request(socket: &Path, body: Request) -> io::Result<Reply> {
     };
     conn.set_read_timeout(Some(Duration::from_secs(seconds)))?;
     send(&mut conn, &body)?;
+    conn.write_all(after)?;
     read(&conn)
 }
 
@@ -360,6 +381,16 @@ pub fn purge_change(socket: &Path, change: &FileChange) -> io::Result<u64> {
     }
 }
 
+/// Write a text subtitle beside its video, or take away one Singularr wrote. True once it is done,
+/// false while the worker is at it. A definite no is `InvalidData`. Safe to ask again.
+pub fn subtitle(socket: &Path, subtitle: &SubtitleFile, content: &[u8]) -> io::Result<bool> {
+    let body = Request::Subtitle {
+        subtitle: subtitle.clone(),
+        content: Vec::new(),
+    };
+    moved(request_with(socket, body, content)?)
+}
+
 /// The connections being read at once. One more is closed unread until one of them is read: a
 /// connection whose request is read, including a queued Place, holds no slot.
 const CONNECTIONS: usize = 64;
@@ -404,7 +435,21 @@ impl Taken {
 /// A connection's request, read on its own thread by [`REQUEST`] from its accept.
 fn read_request(socket: &UnixStream, accepted: Instant) -> io::Result<Request> {
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-    read_by::<Request>(socket, accepted + REQUEST)
+    let deadline = accepted + REQUEST;
+    let (mut request, mut after) = read_by::<Request>(socket, deadline)?;
+    if let Request::Subtitle { subtitle, content } = &mut request {
+        let bytes = subtitle.content.as_ref().map_or(0, |c| c.bytes);
+        // One that is too big is refused by its request alone.
+        if bytes <= SUBTITLE_BYTES {
+            let bytes = bytes as usize;
+            while after.len() < bytes {
+                more_by(socket, deadline, &mut after)?;
+            }
+            after.truncate(bytes);
+            *content = after;
+        }
+    }
+    Ok(request)
 }
 
 /// A write enters the queue only if there is room. Count a Place as taken
@@ -422,7 +467,8 @@ fn take(
         | Request::Undo { .. }
         | Request::Change { .. }
         | Request::UndoChange { .. }
-        | Request::PurgeChange { .. } => None,
+        | Request::PurgeChange { .. }
+        | Request::Subtitle { .. } => None,
         _ => return answer(socket, request, roots, taken),
     };
     // Keep admission and the pending count together. A fast writer cannot
@@ -536,6 +582,11 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
                 Reply::Released { bytes }
             })
         }
+        Request::Subtitle { subtitle, content } => settled(
+            subtitle.id,
+            super::subtitles::subtitle(roots, &subtitle, &content),
+            |()| Reply::Changed,
+        ),
         Request::Release { placement } => match super::filesystem::release(roots, &placement) {
             Ok(bytes) => Reply::Released { bytes },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
@@ -547,8 +598,8 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
     }
 }
 
-/// The reply to a change of library files. Only a definite answer is one to review: any other error
-/// may pass, and the next request answers.
+/// The reply to a change of library files or to a subtitle. Only a definite answer is one to
+/// review: any other error may pass, and the next request answers.
 fn settled<T>(id: Uuid, done: io::Result<T>, reply: impl FnOnce(T) -> Reply) -> Reply {
     match done {
         Ok(done) => reply(done),

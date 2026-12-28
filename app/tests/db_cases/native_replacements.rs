@@ -79,7 +79,7 @@ async fn deliver(fx: &Fx) {
 }
 
 /// Everything there is to do now, from the pass over a file to its place in the library.
-async fn finish(fx: &Fx) {
+pub(super) async fn finish(fx: &Fx) {
     for _ in 0..2 {
         look_now(fx).await;
         settle(&fx.deps).await;

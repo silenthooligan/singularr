@@ -945,6 +945,10 @@ pub fn router() -> Router<AppState> {
             axum::routing::post(files::undo),
         )
         .route(
+            "/acquire/subtitles/{id}/remove",
+            axum::routing::post(files::remove_subtitle),
+        )
+        .route(
             "/titles/{id}/monitoring",
             get(monitoring_get)
                 .put(monitoring_put)
@@ -967,6 +971,7 @@ pub fn router() -> Router<AppState> {
         files::change,
         files::list,
         files::undo,
+        files::remove_subtitle,
         monitoring_get,
         monitoring_put,
         monitoring_delete

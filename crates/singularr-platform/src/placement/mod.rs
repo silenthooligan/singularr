@@ -3,13 +3,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[cfg(target_os = "linux")]
 mod filesystem;
 #[cfg(target_os = "linux")]
 mod moves;
+#[cfg(target_os = "linux")]
+mod subtitles;
 #[cfg(target_os = "linux")]
 pub use filesystem::{place, stage_input};
 
@@ -43,6 +45,13 @@ pub fn same_version(a: &std::fs::Metadata, b: &std::fs::Metadata) -> io::Result<
 }
 
 impl Content {
+    pub fn of(bytes: &[u8]) -> Self {
+        Self {
+            bytes: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(bytes)),
+        }
+    }
+
     pub fn read(mut file: &File) -> io::Result<Self> {
         let before = file.metadata()?;
         if !before.is_file() || before.len() == 0 {
@@ -181,6 +190,64 @@ impl FileChange {
     pub fn fits(&self) -> bool {
         self.files.len() <= CHANGE_FILES
             && serde_json::to_vec(self).is_ok_and(|b| b.len() <= CHANGE_BYTES)
+    }
+}
+
+/// A text subtitle to write beside its video, or to take away.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SubtitleFile {
+    pub id: Uuid,
+    pub video: PathBuf,
+    pub video_bytes: u64,
+    /// Its name starts with the video's, in the same folder.
+    pub path: PathBuf,
+    /// What is written; the bytes follow the request. None: the file is taken away.
+    pub content: Option<Content>,
+    /// What Singularr wrote there before: the only content that is replaced or taken away.
+    pub replaces: Option<Content>,
+}
+
+/// The most bytes a subtitle has.
+pub const SUBTITLE_BYTES: u64 = 5 * 1024 * 1024;
+/// The text formats, by their extension.
+pub const SUBTITLE_FORMATS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
+
+/// The text format a file's name says.
+pub fn subtitle_format(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?;
+    SUBTITLE_FORMATS
+        .into_iter()
+        .find(|f| f.eq_ignore_ascii_case(extension))
+}
+
+/// Whether the bytes are a text subtitle of the format the name says: its own first line, or a line
+/// with two times. Anything with a NUL byte (a program, an archive, UTF-16) is none.
+pub fn is_text_subtitle(path: &Path, bytes: &[u8]) -> bool {
+    let Some(format) = subtitle_format(path) else {
+        return false;
+    };
+    if bytes.is_empty() || bytes.len() as u64 > SUBTITLE_BYTES || bytes.contains(&0) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    let time = |s: &str| {
+        let s = s.trim();
+        let digits = s.bytes().take_while(|b| b"0123456789:,.".contains(b));
+        digits.filter(|b| *b == b':').count() >= 1 && s.starts_with(|c: char| c.is_ascii_digit())
+    };
+    let timed = || {
+        text.lines()
+            .filter_map(|l| l.split_once("-->"))
+            .any(|(from, to)| time(from) && time(to))
+    };
+    match format {
+        "srt" => timed(),
+        "vtt" => text.starts_with("WEBVTT") && timed(),
+        _ => text
+            .get(..13)
+            .is_some_and(|t| t.eq_ignore_ascii_case("[Script Info]")),
     }
 }
 

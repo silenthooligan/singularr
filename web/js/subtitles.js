@@ -1,4 +1,4 @@
-/* Singularr subtitle inventory. Preview settings stay in this desktop tab. */
+/* Singularr subtitle inventory, and the subtitles Singularr wrote. Preview settings stay in this desktop tab. */
 (() => {
   'use strict';
   const { html, fmt, $ } = MQ;
@@ -23,6 +23,10 @@
       (!wanted.includes('-') && name(lc.split('-')[0]) === target);
   }
   MQ.subtitleLanguage=matches;
+  const WROTE = {waiting:'Waiting',written:'Written',left_out:'Left out',removing:'Removing',removed:'Removed',aside:'Deleted with its video'};
+  /** A subtitle Singularr wrote or left out, in words: its language and flags, its state and why. */
+  MQ.writtenSubtitle = s => [language(s.language), ...flags(s), WROTE[s.state] || s.state].join(' · ')
+    + (s.reason ? ': ' + s.reason : '');
   function assess(file, prefs) {
     const checked = Array.isArray(file.folder?.tracks);
     const reported = file.readable && Array.isArray(file.server);
@@ -78,7 +82,7 @@
     root.innerHTML=String(html`<div class="mq-wrap sub-work">${MQ.head({title:'Subtitles'})}
       <div class="sub-bar"><label>Singularr library <select class="mq-select" data-library>
         ${data.libraries.map(l=>html`<option value="${l.id}">${l.name.toLowerCase()===(l.kind==='show'?'series':'movies')?l.name:l.name+' · '+(l.kind==='show'?'Series':'Movies')}</option>`)}</select></label>
-        <span class="muted">Read-only · Last Plex listing and matching files on disk</span></div>
+        <span class="muted">Last Plex listing and matching files on disk</span></div>
       <div data-tabs></div><section data-body></section></div>`);
     const choice=$('[data-library]',root), body=$('[data-body]',root);
     choice.value=lib.id;
@@ -169,11 +173,49 @@
             <p class="muted">${!file.readable?'Plex has not confirmed a readable video. Server tracks are unverified.':r.reported?'Plex supplied a track list.':'Plex did not report tracks.'}
               ${r.checked?'Checked the video folder.':file.folder?'Could not verify the video or its folder.':'No local root configured.'}
               ${r.unconfirmed?'A reported external track could not be matched on disk.':''}</p>
+            <section class="mq-stack" data-written aria-label="Written by Singularr"></section>
           </div><div class="mq-panel mq-stack" data-comparison>
             <h2>Provider preview</h2><p>Examples are unavailable. No provider is connected.</p>
           </div>
         </div>`);
       MQ.subtitleComparison?.($('[data-comparison]',body),file,prefs,lib);
+      written($('[data-written]',body),file);
+    }
+    /* The files Singularr wrote beside this video. The owner can remove each. */
+    function written(host,file){
+      const list=file.written||[], owner=MQ.live && MQ.caller?.kind==='owner';
+      const under=l=>l.some(s=>['waiting','removing'].includes(s.state));
+      host.hidden=!list.length;
+      host.innerHTML=String(list.length?html`<h3>Written by Singularr</h3>${list.map(s=>html`<div class="sub-evidence sub-wrote">
+        <div><strong>${s.name}</strong><small>${MQ.writtenSubtitle(s)}</small>
+          <small>${s.carried?'Kept from the replaced file':'From the download: '+s.origin}</small></div>
+        ${owner&&s.state==='written'?html`<button type="button" class="mq-btn mq-btn--sm" data-remove="${s.id}" aria-label="Remove ${s.name}">Remove</button>`:''}</div>`)}`:'');
+      host.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>remove(list.find(s=>s.id===b.dataset.remove)));
+      if(!under(list))return;
+      setTimeout(async()=>{
+        if(!host.isConnected)return;
+        const next=await MQ.send('GET','/library/subtitles?'+args,undefined,undefined,{cache:'no-store'});
+        const now=next.ok&&next.data?.files?.length===1?next.data.files[0]:null;
+        if(!host.isConnected)return;
+        // Once all is done the page is read again: the tracks on disk changed too.
+        if(now&&!under(now.written||[]))MQ.subtitleWorkspace(root);
+        else written(host,now||file);
+      },3000);
+    }
+    function remove(s){
+      let sending=false;
+      const dialog=MQ.dialog({title:'Remove subtitle',canClose:()=>!sending,
+        body:html`<div class="mq-stack"><p><b>${s.name}</b></p><p>The file is removed for good.</p><p role="alert"></p></div>`,
+        foot:html`<button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--danger" data-go>Remove</button>`});
+      const go=$('[data-go]',dialog.el);
+      go.onclick=async()=>{
+        sending=go.disabled=true;
+        const r=await MQ.send('POST','/acquire/subtitles/'+encodeURIComponent(s.id)+'/remove');
+        sending=go.disabled=false;
+        if(!r.ok){$('[role=alert]',dialog.el).textContent=r.data?.detail||'Not removed. Check the connection and try again.';return;}
+        dialog.close();
+        MQ.subtitleWorkspace(root);
+      };
     }
     MQ.tabs.mount($('[data-tabs]',root),[{id:'inventory',label:'Inventory'},{id:'preferences',label:'Preferences'},{id:'preview',label:'Provider preview'}],
       id=>({inventory,preferences,preview})[id]());

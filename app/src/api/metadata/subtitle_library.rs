@@ -1,5 +1,6 @@
 //! A bounded read of one Native library. No client-supplied paths or provider calls.
 use super::{ApiQuery, AppError, AppResult, AppState, ProblemDoc, subtitles};
+use crate::import::subtitles::{LibrarySubtitle, beside_videos};
 use crate::metadata::record::SidecarScan;
 use axum::{
     Json,
@@ -50,6 +51,8 @@ struct SubtitleVideo {
     server: Option<Vec<SubtitleTrack>>,
     /// Absent without an assigned root. Missing tracks indicate an unverifiable scan.
     folder: Option<SidecarScan>,
+    /// The subtitles Singularr wrote beside it, or is about to write or remove.
+    written: Vec<LibrarySubtitle>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -187,8 +190,24 @@ pub(super) async fn inventory(
         } else {
             Default::default()
         };
+        let videos: Vec<String> = rows
+            .iter()
+            .filter_map(|row| super::server_path(&row.relative_path))
+            .collect();
+        let mut written = beside_videos(&state.pool, &videos).await?;
         for row in rows {
             let path = super::server_path(&row.relative_path);
+            let mut written = path
+                .as_ref()
+                .and_then(|key| written.remove(key))
+                .unwrap_or_default();
+            for s in &mut written {
+                for name in [&mut s.name, &mut s.origin] {
+                    if !displayable(name) {
+                        *name = "File name unavailable".into();
+                    }
+                }
+            }
             let folder = root.as_ref().map(|_| {
                 path.as_ref()
                     .and_then(|key| scans.get(key))
@@ -223,6 +242,7 @@ pub(super) async fn inventory(
                         })
                     }),
                 folder,
+                written,
             });
         }
     }

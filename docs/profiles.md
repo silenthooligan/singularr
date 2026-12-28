@@ -214,7 +214,7 @@ In a library Singularr manages, open the title and choose **Rename or delete** b
 3. When deleting, leave **Unmonitor this movie** or **Unmonitor these episodes** on unless you want them searched for again.
 4. Confirm with the button at the bottom. **Changes** shows when it is done.
 
-- Subtitles, artwork and other files that start with the video's name go with it. The list names them. Everything else in the folder stays.
+- Subtitles, artwork and other files that start with the video's name go with it, [those Singularr wrote](native-subtitles.md#subtitles-from-a-download) too. The list names them. Everything else in the folder stays.
 - A renamed file stays in its folder. A name already in use is a conflict and is not overwritten.
 - If a file changed after the list was read, nothing in its set moves. A change covers up to 40 files at a time, so a long season can take several.
 - A deleted file moves to `.singularr-recovery` and still takes up space. **Restore** brings it back, with its folder and its monitoring. It is removed for good after the days set for **Keep replaced and deleted files**. With **No limit** it stays.

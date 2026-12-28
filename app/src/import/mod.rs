@@ -42,6 +42,7 @@ pub mod place;
 pub mod replacements;
 pub mod server;
 pub mod store;
+pub mod subtitles;
 pub mod upgrade;
 
 use self::decide::{Found, Verdict};
@@ -344,6 +345,10 @@ pub async fn pass(deps: &ImportDeps) -> Result<Report, sqlx::Error> {
         if step(deps, &row, &listings).await? {
             report.moved += 1;
         }
+    }
+    // After the steps: a file they placed gets its subtitles now.
+    if let Err(e) = subtitles::pass(deps).await {
+        tracing::warn!(error = %e, "the pass over subtitles did not finish");
     }
     Ok(report)
 }
@@ -1701,6 +1706,7 @@ pub async fn views(pool: &PgPool, rows: &[ImportRow]) -> Result<Vec<ImportView>,
         .map(|r| (r.library_id.clone(), r.library_revision))
         .collect();
     let libraries = store::libraries(pool, &at).await?;
+    let mut subtitles = subtitles::of_imports(pool, &ids).await?;
     Ok(rows
         .iter()
         .map(|r| {
@@ -1717,11 +1723,14 @@ pub async fn views(pool: &PgPool, rows: &[ImportRow]) -> Result<Vec<ImportView>,
                 archived: l.and_then(|l| l.archived).unwrap_or(false),
                 native: l.and_then(|l| l.native).unwrap_or(false),
             };
-            ImportView::of(
-                r,
-                files.get(&r.id).map(Vec::as_slice).unwrap_or(&[]),
-                library,
-            )
+            ImportView {
+                subtitles: subtitles.remove(&r.id).unwrap_or_default(),
+                ..ImportView::of(
+                    r,
+                    files.get(&r.id).map(Vec::as_slice).unwrap_or(&[]),
+                    library,
+                )
+            }
         })
         .collect())
 }

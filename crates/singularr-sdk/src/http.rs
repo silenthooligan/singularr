@@ -313,6 +313,7 @@ pub fn requires_named_grant(action: &str) -> bool {
             | "replace-import"
             | "rename-files"
             | "delete-files"
+            | "write-subtitles"
     )
 }
 

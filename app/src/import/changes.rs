@@ -15,7 +15,7 @@ use super::matching::Title;
 use super::model::{CLOSED, FileRow, ImportRow, Probed};
 use super::name::{self, Record};
 use super::place::{self, call, wire};
-use super::{ACTOR, ImportDeps, conventions, examine, replacements, server, title_of};
+use super::{ACTOR, ImportDeps, conventions, examine, replacements, server, subtitles, title_of};
 use crate::acquire::wanted::Chosen;
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, DefinedLibrary};
@@ -1265,6 +1265,7 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
     if fresh == 0 {
         return Ok(());
     }
+    subtitles::moved(tx.conn(), &row.id, &row.change, undo).await?;
     let ids = catalog::titles_by_tmdb(tx.conn(), &row.kind, row.tmdb_id).await?;
     let title_id = ids.first().copied().filter(|_| ids.len() == 1);
     let subject = title_id.map_or_else(

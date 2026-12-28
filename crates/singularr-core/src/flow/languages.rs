@@ -712,3 +712,65 @@ pub fn terminology(tag: &str) -> Option<&'static str> {
 pub fn is_code(code: &str) -> bool {
     LANGUAGES.binary_search_by(|(c, _)| (*c).cmp(code)).is_ok()
 }
+
+/// The shortest tag of a language's code: `en` for `en` and `eng`, `de` for the older `ger`, the code
+/// itself where the language has no two-letter one (`fil`). `None` for anything else.
+pub fn shortest(code: &str) -> Option<String> {
+    let code = match code {
+        "alb" => "sqi",
+        "arm" => "hye",
+        "baq" => "eus",
+        "bur" => "mya",
+        "chi" => "zho",
+        "cze" => "ces",
+        "dut" => "nld",
+        "fre" => "fra",
+        "geo" => "kat",
+        "ger" => "deu",
+        "gre" => "ell",
+        "ice" => "isl",
+        "mac" => "mkd",
+        "mao" => "mri",
+        "may" => "msa",
+        "per" => "fas",
+        "rum" => "ron",
+        "slo" => "slk",
+        "tib" => "bod",
+        "wel" => "cym",
+        code => code,
+    };
+    if terminology(code).is_some() {
+        return Some(code.to_string());
+    }
+    if !is_code(code) {
+        return None;
+    }
+    let letters = || (b'a'..=b'z').map(char::from);
+    letters()
+        .flat_map(|a| letters().map(move |b| format!("{a}{b}")))
+        .find(|tag| terminology(tag) == Some(code))
+        .or_else(|| Some(code.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_reads_as_its_shortest_tag() {
+        for (code, tag) in [
+            ("en", Some("en")),
+            ("eng", Some("en")),
+            ("ger", Some("de")),
+            ("deu", Some("de")),
+            ("chi", Some("zh")),
+            ("fil", Some("fil")),
+            ("web", None),
+            ("xx", None),
+            ("", None),
+            ("english", None),
+        ] {
+            assert_eq!(shortest(code).as_deref(), tag, "{code}");
+        }
+    }
+}

@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 mod moves;
+mod subtitles;
 
 struct Library(PathBuf);
 impl Drop for Library {
