@@ -517,6 +517,41 @@ fn recorded_event(f: &Failure, client: &str) -> crate::core::journal::NewEvent {
     )
 }
 
+/// An offer by its source, its indexer and its key there.
+type OfferKey = (String, i64, String);
+
+/// What each offer's kept link names: its protocol, and a torrent's info hash. An offer of the
+/// collected releases carries no link of its own when it is judged (its protocol is filled in
+/// after this, by the grab's options), so its kept link is the only word on its protocol.
+pub(super) async fn links(
+    pool: &PgPool,
+    results: &Results,
+) -> Result<HashMap<OfferKey, (String, Option<String>)>, sqlx::Error> {
+    let sources: Vec<&str> = results
+        .offers
+        .iter()
+        .map(|f| f.connector.as_str())
+        .collect();
+    let indexers: Vec<i64> = results.offers.iter().map(|f| f.indexer).collect();
+    let keys: Vec<&str> = results.offers.iter().map(|f| f.release.as_str()).collect();
+    Ok(
+        sqlx::query_as::<_, (String, i64, String, String, Option<String>)>(
+            "SELECT l.source, l.indexer, l.item_key, l.protocol, l.info_hash
+         FROM release_links l
+         JOIN unnest($1::text[], $2::bigint[], $3::text[]) AS o(source, indexer, key)
+           ON l.source = o.source AND l.indexer = o.indexer AND l.item_key = o.key",
+        )
+        .bind(&sources)
+        .bind(&indexers)
+        .bind(&keys)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .map(|(s, i, k, p, h)| ((s, i, k), (p, h)))
+        .collect(),
+    )
+}
+
 /// The release that failed for a scope, refused in a search of it: the reason first among its
 /// reasons, and not accepted. The offers are ordered again (`decision::prefer`), so a refused one
 /// goes after every release that can be taken. `open_key`: the scope, as a grab of it names it
@@ -533,31 +568,7 @@ pub async fn refuse(
     if failures.is_empty() {
         return Ok(());
     }
-    // What each offer's kept link names: its protocol, and a torrent's info hash. An offer of the
-    // collected releases carries no link of its own when it is judged (its protocol is filled in
-    // after this, by the grab's options), so its kept link is the only word on its protocol.
-    let sources: Vec<&str> = results
-        .offers
-        .iter()
-        .map(|f| f.connector.as_str())
-        .collect();
-    let indexers: Vec<i64> = results.offers.iter().map(|f| f.indexer).collect();
-    let keys: Vec<&str> = results.offers.iter().map(|f| f.release.as_str()).collect();
-    let links: HashMap<(String, i64, String), (String, Option<String>)> =
-        sqlx::query_as::<_, (String, i64, String, String, Option<String>)>(
-            "SELECT l.source, l.indexer, l.item_key, l.protocol, l.info_hash
-         FROM release_links l
-         JOIN unnest($1::text[], $2::bigint[], $3::text[]) AS o(source, indexer, key)
-           ON l.source = o.source AND l.indexer = o.indexer AND l.item_key = o.key",
-        )
-        .bind(&sources)
-        .bind(&indexers)
-        .bind(&keys)
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .map(|(s, i, k, p, h)| ((s, i, k), (p, h)))
-        .collect();
+    let links = links(pool, results).await?;
     let mut refused = false;
     loop {
         for found in &mut results.offers {

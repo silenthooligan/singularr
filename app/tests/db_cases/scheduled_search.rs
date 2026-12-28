@@ -207,6 +207,149 @@ async fn a_trial_sends_nothing_and_on_sends_once() {
     fx.t.drop_db().await;
 }
 
+/// A held movie is searched for only when the schedule covers upgrades, and then only one below its
+/// target: not a finished one, one whose file is unread or a protected title.
+#[tokio::test]
+async fn upgrades_are_looked_for_only_when_asked() {
+    let Some(fx) = setup("scheduled_upgrades").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    auto::linked(pool).await;
+    auto::finished_at_100(&fx);
+    for (tmdb, name) in [
+        (4242, "Night Harbor"),
+        (4343, "Quiet Shore"),
+        (4444, "Kept Tide"),
+    ] {
+        movie_record(&fx.recorded, tmdb, name);
+        monitor(pool, "linked", "movie", tmdb, true).await;
+    }
+    sqlx::query("UPDATE copies SET release_name='Kept.Tide.2021.1080p.WEB-DL.x264-GRP' WHERE engine_file_id=3")
+        .execute(pool)
+        .await
+        .unwrap();
+    let better = "Kept.Tide.2021.1080p.BluRay.REMUX.x265-GRP";
+    found(
+        &fx,
+        vec![
+            offer("tide", better, Some(4444), None),
+            offer(
+                "harbor",
+                "Night.Harbor.2019.REPACK.1080p.BluRay.REMUX.x265-GRP",
+                Some(4242),
+                None,
+            ),
+        ],
+    )
+    .await;
+    let read_again = || async {
+        sqlx::query("UPDATE native_search_titles SET next_at=now()")
+            .execute(pool)
+            .await
+            .unwrap();
+        pass_once(&fx).await
+    };
+    plan(&fx, "linked", "trial", "none", 50).await;
+    assert_eq!(pass_once(&fx).await.collected, 0, "nothing is missing");
+
+    let now = get_ok(&fx.app, SCHEDULES).await;
+    let row = now["libraries"].as_array().unwrap().iter();
+    let revision = row.clone().find(|l| l["library"] == "linked").unwrap()["revision"].clone();
+    let body = json!({"revision": revision, "mode": "trial", "liveSource": "none",
+        "dailyLimit": 50, "repeatHours": 72, "upgrades": true});
+    let path = format!("{SCHEDULES}/linked");
+    let (status, _, saved) = call(&fx.app, "PUT", &path, &OWNER, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let first = pass_once(&fx).await;
+    assert_eq!((first.titles, first.collected), (3, 0), "{first:?}");
+
+    // Its tag gone, the title is no longer protected.
+    sqlx::query("UPDATE title_engines SET tags='{}'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let second = read_again().await;
+    assert_eq!((second.collected, second.trial), (1, 1), "{second:?}");
+    let page = get_ok(&fx.app, &format!("{SCHEDULES}/linked/results")).await;
+    let rows = page["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{page}");
+    assert_eq!(
+        (&rows[0]["release"], &rows[0]["upgrade"]),
+        (&json!(better), &json!(true))
+    );
+    let all = get_ok(&fx.app, SCHEDULES).await;
+    let linked = all["libraries"].as_array().unwrap().iter();
+    let counts = &linked.clone().find(|l| l["library"] == "linked").unwrap()["counts"];
+    assert_eq!(
+        (&counts["missing"], &counts["upgrades"]),
+        (&json!(0), &json!(1)),
+        "{counts}"
+    );
+
+    // Left out of a save, upgrades stay on.
+    plan(&fx, "linked", "on", "none", 50).await;
+    let running = acts_runtime(&fx.st);
+    assert_eq!(read_again().await.taken, 1);
+    running.stop().await;
+    assert_eq!(grabs(pool).await, 1);
+    fx.t.drop_db().await;
+}
+
+/// A release already taken for a movie whose import was refused is passed over from then on; the
+/// next best one is taken.
+#[tokio::test]
+async fn a_release_that_came_to_nothing_is_not_taken_again() {
+    let Some(fx) = setup("scheduled_again").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    plan(&fx, "films", "on", "none", 50).await;
+    let running = acts_runtime(&fx.st);
+    assert_eq!(pass_once(&fx).await.taken, 1);
+    sqlx::raw_sql(
+        "UPDATE acts SET created_at=created_at-interval '3 days',state='confirmed',settled_at=now();
+         UPDATE native_grabs SET download_id='GONE' WHERE download_id IS NULL;
+         DELETE FROM downloads;
+         INSERT INTO native_imports(grab_act_id,client,download_id,library_id,library_revision,kind,
+             tmdb_id,title,season,episodes,profile,release,protocol,state,closed_at,closed_why)
+         SELECT act_id,client,download_id,library_id,library_revision,kind,tmdb_id,title,season,
+             episodes,profile,release,protocol,'refused',now()-interval '3 days','Not a video'
+         FROM native_grabs;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let due = "UPDATE native_search_checks SET collected_due=true,hold_until=NULL";
+    sqlx::query(due).execute(pool).await.unwrap();
+    let again = pass_once(&fx).await;
+    assert_eq!((again.collected, again.taken), (1, 0), "{again:?}");
+    assert_eq!(results(&fx, "films").await[0].2, "Taken before");
+    // The same torrent name from elsewhere is the same release; another one is not.
+    let other = "Fixture.Film.1999.1080p.WEB-DL.x265-OTHER";
+    found(
+        &fx,
+        vec![
+            offer("rel-9", WEB_DL, Some(603), None),
+            offer("rel-2", other, Some(603), None),
+        ],
+    )
+    .await;
+    sqlx::query(due).execute(pool).await.unwrap();
+    assert_eq!(pass_once(&fx).await.taken, 1);
+    running.stop().await;
+    let last: String =
+        sqlx::query_scalar("SELECT release FROM native_grabs ORDER BY act_id DESC LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(last, other);
+    fx.t.drop_db().await;
+}
+
 /// Each aired episode with nothing held is taken once, one not aired is not looked for, and a
 /// release that comes in later is searched for its own episode alone.
 #[tokio::test]
@@ -318,6 +461,10 @@ async fn a_change_during_the_search_stops_its_grab() {
                 live_source: now.live_source,
                 daily_limit: now.daily_limit,
                 repeat_hours: now.repeat_hours,
+                upgrades: now.upgrades,
+                replace_mode: now.replace_mode,
+                replace_limit: now.replace_limit,
+                keep_days: now.keep_days,
             };
             schedule::save(
                 tx.conn(),

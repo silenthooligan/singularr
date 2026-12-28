@@ -144,6 +144,9 @@ mod native_monitoring_holds;
 mod native_place;
 #[path = "db_cases/native_plex_files.rs"]
 mod native_plex_files;
+#[cfg(target_os = "linux")]
+#[path = "db_cases/native_replacements.rs"]
+mod native_replacements;
 #[path = "db_cases/native_requests.rs"]
 mod native_requests;
 #[path = "db_cases/native_requests_down.rs"]

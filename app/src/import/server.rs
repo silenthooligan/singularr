@@ -435,6 +435,36 @@ pub async fn scan_again(
     answered(pool, id).await
 }
 
+/// Ask Plex to look at an import's folders again, its original back in them: where a scan is
+/// allowed, once. Without it, Plex's own look or the next sync finds the file.
+pub(super) async fn look_at(
+    deps: &ImportDeps,
+    tx: &mut crate::core::journal::JournalTx,
+    row: &ImportRow,
+) -> Result<(), sqlx::Error> {
+    let Some((at, destinations)) = binding(&deps.pool, row).await? else {
+        return Ok(());
+    };
+    if !deps.access.allows(&at.source, plex::SCAN) {
+        return Ok(());
+    }
+    let folders: BTreeSet<Option<String>> = store::files(&deps.pool, row.id)
+        .await?
+        .iter()
+        .filter_map(|f| target(f, &destinations))
+        .collect();
+    let last = store::scans(&deps.pool, row.id, ACTOR).await?.last_attempt;
+    for (n, folder) in folders.iter().enumerate() {
+        let act = scan_act(row, &at, folder.as_deref(), last + n as i64 + 1, ACTOR);
+        match deps.outbox.enqueue(tx, act).await {
+            // One of the folder is open already.
+            Ok(_) | Err(crate::core::outbox::EnqueueError::Mismatch(_)) => {}
+            Err(crate::core::outbox::EnqueueError::Db(e)) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Check again: the next pass reads Plex for the import at once.
 pub async fn check_again(pool: &PgPool, journal: &Journal, id: i64) -> Result<Asked, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;

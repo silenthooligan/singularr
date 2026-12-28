@@ -62,7 +62,7 @@ pub(super) fn start(top: &Path, libraries: &[&Path], staging: &Path) -> Worker {
 
 /// A test's fixture with the placement worker configured and running: the movie and show roots
 /// its libraries, the download root its staging root.
-async fn with_worker(name: &str) -> Option<(Fx, Folder, Worker)> {
+pub(super) async fn with_worker(name: &str) -> Option<(Fx, Folder, Worker)> {
     let top = Folder::new(&format!("{name}-worker"));
     let socket = socket_in(&top.0).display().to_string();
     let fx = fixture_with(name, &[("SINGULARR_PLACEMENT_SOCKET", socket.as_str())]).await?;
@@ -174,7 +174,7 @@ fn entry(path: &Path, name: String) -> Entry {
 }
 
 /// Every entry below a folder, the worker's journal left out.
-fn entries(dir: &Path) -> Vec<Entry> {
+pub(super) fn entries(dir: &Path) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -230,7 +230,7 @@ async fn intent_in(fx: &Fx, act: i64) -> Placement {
 }
 
 /// An act's state and sends.
-async fn act_state(fx: &Fx, act: i64) -> (String, i32) {
+pub(super) async fn act_state(fx: &Fx, act: i64) -> (String, i32) {
     sqlx::query_as("SELECT state, attempts FROM acts WHERE id = $1")
         .bind(act)
         .fetch_one(fx.pool())
@@ -251,7 +251,7 @@ async fn jobs_ended(fx: &Fx, act: i64) {
 }
 
 /// A download's file grown by `by` bytes: its version changes.
-fn grow(path: &Path, by: usize) -> Vec<u8> {
+pub(super) fn grow(path: &Path, by: usize) -> Vec<u8> {
     let mut bytes = std::fs::read(path).unwrap();
     bytes.extend(std::iter::repeat_n(0u8, by));
     std::fs::write(path, &bytes).unwrap();
@@ -259,7 +259,7 @@ fn grow(path: &Path, by: usize) -> Vec<u8> {
 }
 
 /// A placed file rewritten in its middle, its size kept: another tool changed it in place.
-fn rewrite(path: &Path) {
+pub(super) fn rewrite(path: &Path) {
     let mut bytes = std::fs::read(path).unwrap();
     let at = bytes.len() / 2;
     for b in &mut bytes[at..at + 64] {
@@ -269,7 +269,7 @@ fn rewrite(path: &Path) {
 }
 
 /// An episode of the season pack in the download.
-fn episode_name(n: u32) -> String {
+pub(super) fn episode_name(n: u32) -> String {
     format!("Fixture.Show.S01E0{n}.1080p.WEB-DL.DDP5.1.H.264-GRP.mkv")
 }
 
@@ -293,7 +293,7 @@ async fn season_pack(fx: &Fx, hash: &str, n: u32) {
     download(fx, hash, &fx.content(SHOW), 1.0).await;
 }
 
-fn show_grab(hash: &str) -> Grab<'_> {
+pub(super) fn show_grab(hash: &str) -> Grab<'_> {
     Grab {
         library: "series",
         kind: "show",
@@ -2341,8 +2341,8 @@ async fn replacement_is_owner_confirmed_and_the_worker_keeps_the_exact_original(
         assert_eq!(act_state(&fx, id).await, ("confirmed".into(), 1));
         assert_eq!(entries(root), before);
         {
-            // Operator rehearsal only. Preserve both files and never overwrite
-            // an occupied destination. The worker exposes no restore command.
+            // By hand, without the worker: both files stay and an occupied destination is
+            // never overwritten.
             let recovery = backup.parent().unwrap();
             let parked = recovery.join("replacement");
             std::fs::hard_link(&intent.destination, &parked).unwrap();

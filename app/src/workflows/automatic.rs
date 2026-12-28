@@ -62,6 +62,8 @@ const NOT_MONITORED: &str = "Monitoring off";
 const TRIAL_ONLY: &str = "Trial";
 /// Why a scheduled search stops: the library holds the scope, or may hold it.
 const HELD: &str = "In the library";
+/// Why a scheduled search for a better file stops: the library no longer lists the file.
+const CHANGED: &str = "Current file changed";
 /// Why a scheduled search stops: its turn at the live source went to another search.
 pub(super) const NO_TURN: &str = "No live search left";
 /// Why a run failed when its task stopped without an end.
@@ -581,12 +583,24 @@ struct Ask {
 struct Planned {
     schedule: Schedule,
     check: i64,
+    /// The scope is held below its target, not missing.
+    upgrade: bool,
     last: Option<Came>,
 }
 
 impl Planned {
     fn trial(&self) -> bool {
         self.schedule.mode != schedule::ON
+    }
+
+    /// Whether what the library holds still leaves something to search for: nothing of a missing
+    /// scope, a file of one that could be better.
+    fn fits(&self, held: &Holding) -> bool {
+        match held {
+            Holding::Nothing => !self.upgrade,
+            Holding::Files(_) => self.upgrade,
+            Holding::Unread => false,
+        }
     }
 }
 
@@ -1017,8 +1031,20 @@ async fn stops(
     if episode.is_none() && !schedule::movie_monitored(s.pool(), &library.id, ask.tmdb).await? {
         return Ok(Some(NOT_MONITORED));
     }
-    if let Some(why) = schedule::resting(s.pool(), &library.id, ask.k(), ask.tmdb, episode).await? {
+    if let Some(why) = schedule::resting(
+        s.pool(),
+        &library.id,
+        ask.k(),
+        ask.tmdb,
+        episode,
+        planned.upgrade,
+    )
+    .await?
+    {
         return Ok(Some(why));
+    }
+    if planned.upgrade && super::scheduled::protected(s, ask.kind, ask.tmdb).await? {
+        return Ok(Some("Protected"));
     }
     let (wanted, title_id) = target(s, ask.kind, ask.tmdb, episode, None).await?;
     let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
@@ -1032,8 +1058,8 @@ async fn stops(
         &wanted.tags,
     )
     .await?;
-    if !matches!(held, Holding::Nothing) {
-        return Ok(Some(HELD));
+    if !planned.fits(&held) {
+        return Ok(Some(if planned.upgrade { CHANGED } else { HELD }));
     }
     if ask.source != "collected"
         && !schedule::claim_live(s.pool(), &planned.schedule, planned.check).await?
@@ -1143,6 +1169,18 @@ async fn search_one(
         Asked::Automatic,
     )
     .await?;
+    if let Some(planned) = &ask.planned {
+        schedule::pass_over(
+            s.pool(),
+            &mut results,
+            &library.id,
+            ask.k(),
+            ask.tmdb,
+            episode,
+            planned.upgrade,
+        )
+        .await?;
+    }
     // What holds now: the library at its revision now (archived or edited, it has another), its
     // quality profile in the policy in force, the files it holds.
     let now = {
@@ -1171,9 +1209,9 @@ async fn search_one(
     )
     .await?;
     // A file that came while the search ran is never replaced by a schedule.
-    if ask.planned.is_some() && !matches!(held_now, Holding::Nothing) {
+    if let Some(planned) = ask.planned.as_ref().filter(|p| !p.fits(&held_now)) {
         out.held = Some(NotSent {
-            reason: HELD.into(),
+            reason: if planned.upgrade { CHANGED } else { HELD }.into(),
             ..NotSent::default()
         });
         return Ok(out);
@@ -1363,7 +1401,10 @@ async fn send(
         confirmed: false,
         intent: ask.request,
         retry: ask.retry.as_ref(),
-        schedule: ask.planned.as_ref().map(|p| p.schedule.revision),
+        schedule: ask.planned.as_ref().map(|p| native_grab::Scheduled {
+            revision: p.schedule.revision,
+            upgrade: p.upgrade,
+        }),
     };
     let client = route.and_then(|r| r.client_name.as_deref());
     let (reason, act) = match native_grab::take(
@@ -1474,8 +1515,8 @@ fn came_of(search: &AutoSearch, decision: Option<(&str, &str)>) -> Came {
     came("nothing", decision.map(|(_, label)| label.to_string()))
 }
 
-/// The search one pass of a library's schedule makes for one missing movie or episode, from the
-/// collected releases or the schedule's live source, through the same decision, checks and grab
+/// The search one pass of a library's schedule makes for one movie or episode, missing or held
+/// below its target, from the collected releases or the schedule's live source, through the same decision, checks and grab
 /// as a press. A trial ends with the decision. It waits for the run, not for the client.
 pub(super) async fn for_schedule(
     s: &impl Runtime,
@@ -1516,6 +1557,7 @@ pub(super) async fn for_schedule(
         planned: Some(Arc::new(Planned {
             schedule: schedule.clone(),
             check: check.id,
+            upgrade: check.upgrade,
             last: check.last(),
         })),
     };

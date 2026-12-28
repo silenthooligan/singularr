@@ -37,6 +37,7 @@ pub mod matching;
 pub mod model;
 pub mod name;
 pub mod place;
+pub mod replacements;
 pub mod server;
 pub mod store;
 pub mod upgrade;
@@ -292,7 +293,8 @@ impl Report {
     }
 }
 
-/// One pass: an import for each completed download a confirmed grab names, then one step for each
+/// One pass: the replacements and their originals (`replacements`), an import for each completed
+/// download a confirmed grab names, then one step for each
 /// open import due a look, those looked at longest ago first, until the pass's time budget.
 pub async fn pass(deps: &ImportDeps) -> Result<Report, sqlx::Error> {
     // What the owner switched since the last pass, the placement worker's `place` among it.
@@ -318,6 +320,10 @@ pub async fn pass(deps: &ImportDeps) -> Result<Report, sqlx::Error> {
         started: started.len(),
         ..Report::default()
     };
+    // Before the steps: a replacement queued now is read at this pass's look.
+    if let Err(e) = replacements::pass(deps).await {
+        tracing::warn!(error = %e, "the pass over replacements did not finish");
+    }
     let begun = std::time::Instant::now();
     let listings = decide::Listings::default();
     for row in store::take_open(&deps.pool, BATCH).await? {
@@ -352,6 +358,8 @@ struct Next {
     look: Option<i64>,
     /// The import closes `imported`: its fulfillments are written with it.
     fulfill: bool,
+    /// A replacement nobody confirmed: written only within its library's limit.
+    within_limit: bool,
 }
 
 impl Next {
@@ -370,6 +378,7 @@ impl Next {
             events: Vec::new(),
             look: None,
             fulfill: false,
+            within_limit: false,
         }
     }
 
@@ -450,7 +459,9 @@ async fn commit(
         return Ok(false);
     }
     let mut tx = deps.journal.begin(&deps.pool).await?;
-    if !store::hold(tx.conn(), row.id, row.revision).await? {
+    if !store::hold(tx.conn(), row.id, row.revision).await?
+        || (next.within_limit && !replacements::room(tx.conn(), &row.library_id).await?)
+    {
         return Ok(false);
     }
     store::write(
@@ -1770,6 +1781,7 @@ mod tests {
             events: Vec::new(),
             look: None,
             fulfill: false,
+            within_limit: false,
         }
     }
 

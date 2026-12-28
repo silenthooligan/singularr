@@ -830,7 +830,21 @@ fn every_kind() -> Vec<Event> {
             "library",
             "series",
             "user:owner@example.com",
-            json!({"library": "series", "library_name": "Television", "before": null, "after": {"mode": "trial", "live_source": "prowlarr", "daily_limit": 50, "repeat_hours": 72}}),
+            json!({"library": "series", "library_name": "Television", "before": null, "after": {"mode": "trial", "live_source": "prowlarr", "daily_limit": 50, "repeat_hours": 72, "upgrades": true, "replace_mode": "auto", "replace_limit": 10, "keep_days": 7}}),
+        ),
+        ev(
+            "original_returned",
+            "native_replacement",
+            "5",
+            "system:import",
+            json!({"act": 41, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies"}),
+        ),
+        ev(
+            "original_removed",
+            "native_replacement",
+            "5",
+            "system:import",
+            json!({"act": 41, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "file": "The Matrix (1999).mkv", "bytes": 4200, "kept": null, "returned": false}),
         ),
     ]
 }

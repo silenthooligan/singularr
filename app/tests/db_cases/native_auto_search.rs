@@ -1041,7 +1041,7 @@ async fn an_episode_and_a_season_s_wanted_episodes_are_taken_and_sent() {
 /// The library the hold cases are read from: a Native movie library over the media server
 /// section `s1`, which holds `Night Harbor` as one remux, `Kept Tide` as one WEB-DL (tagged `keep`
 /// in its manager) and `Quiet Shore` with no file read.
-async fn linked(pool: &PgPool) {
+pub(super) async fn linked(pool: &PgPool) {
     let mut definition = native("movie", "Linked", "movies-hd", "movies");
     definition["plexSource"] = json!({"source": "plex-a", "machine": "m1", "section": "1",
         "kind": "movie"});
@@ -1082,17 +1082,8 @@ async fn linked(pool: &PgPool) {
     .unwrap();
 }
 
-/// Every hold of the decision sends nothing and says why in the decision's words: no release, none
-/// accepted, the first release's identity unconfirmed, the cutoff met, a protected file, a file the
-/// library holds and did not read. Each is journaled with the hold.
-#[tokio::test]
-async fn each_hold_of_the_decision_sends_nothing_and_says_why() {
-    let Some(fx) = setup("native_auto_holds").await else {
-        return;
-    };
-    let pool = &fx.t.pool;
-    linked(pool).await;
-    // The built-in policy with a cutoff score for movies and a protection for the tag `keep`.
+/// The built-in policy with a cutoff score for movies and a protection for the tag `keep`.
+pub(super) fn finished_at_100(fx: &Fx) {
     let text = format!(
         "{}\n[[protections]]\nid = \"keep\"\nlabel = \"a title tagged keep is left as it is\"\nwhy = \"Kept as it was imported.\"\ntags = [\"keep\"]\n",
         BUILTIN.replacen(
@@ -1104,6 +1095,19 @@ async fn each_hold_of_the_decision_sends_nothing_and_says_why() {
     fx.st
         .policy
         .replace(ActivePolicy::from_text(&text, PolicySource::Builtin).unwrap());
+}
+
+/// Every hold of the decision sends nothing and says why in the decision's words: no release, none
+/// accepted, the first release's identity unconfirmed, the cutoff met, a protected file, a file the
+/// library holds and did not read. Each is journaled with the hold.
+#[tokio::test]
+async fn each_hold_of_the_decision_sends_nothing_and_says_why() {
+    let Some(fx) = setup("native_auto_holds").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    linked(pool).await;
+    finished_at_100(&fx);
     found(
         &fx,
         vec![

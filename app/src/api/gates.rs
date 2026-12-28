@@ -560,6 +560,8 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/acquire/schedules"),
     ("put", "/acquire/schedules/{library}"),
     ("get", "/acquire/schedules/{library}/results"),
+    ("get", "/acquire/schedules/{library}/replacements"),
+    ("post", "/acquire/replacements/{act}/undo"),
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
@@ -893,6 +895,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         if path.starts_with("/acquire/schedules") {
             return caller.owner_only("Search schedules");
         }
+        if path.starts_with("/acquire/replacements") {
+            return caller.owner_only("Native replacements");
+        }
         if path == "/activity/deliveries" {
             return caller.owner_only("Delivery history");
         }
@@ -1126,6 +1131,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
     }
     if path.starts_with("/acquire/schedules") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** only the owner may read or change when a library searches by itself."
+            .into();
+    }
+    if path.starts_with("/acquire/replacements") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** only the owner may bring a replaced original back. It needs both placement actions, place and replace-import."
             .into();
     }
     if path == "/activity/deliveries" && OWNER_ONLY.contains(&(method, path)) {

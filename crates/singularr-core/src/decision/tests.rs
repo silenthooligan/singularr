@@ -470,6 +470,17 @@ fn an_upgrade_is_taken_only_above_the_current_file_and_under_the_cutoff() {
         taken(&decide_on("movies", &web, &c)),
         Some((0, "better_quality"))
     );
+    // From outside the profile: below all it takes is a better quality; a better or unknown
+    // file is named as outside, which no replacement goes ahead with.
+    for (current, outcome) in [
+        ("Night.Harbor.2019.DVDRip.x264-GRP", "better_quality"),
+        ("Night.Harbor.2019.2160p.BluRay.x265-GRP", "held_outside"),
+        ("Night.Harbor.2019.x265-GRP", "held_outside"),
+    ] {
+        let outside = Holding::Files(vec![held(current)]);
+        let c = judge("movies", &movie(), &outside, &offers);
+        assert_eq!(c[0].outcome.as_ref().unwrap().code, outcome, "{current}");
+    }
     // A remux at the cutoff score (145 of 140): the same quality is refused, a lower one too.
     let remux = Holding::Files(vec![held("Night.Harbor.2019.1080p.BluRay.REMUX.x265-GRP")]);
     let offers = [

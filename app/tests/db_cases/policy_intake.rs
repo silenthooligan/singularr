@@ -205,6 +205,10 @@ async fn policies_are_owner_only_versioned_and_independent_of_admission() {
         );
     }
     // Downgrading with active policy cannot silently turn legacy automatic approvals back on.
+    sqlx::raw_sql(include_str!("../../rollback/0129_library_replacements.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0128_scheduled_search.sql"))
         .execute(pool)
         .await
@@ -532,6 +536,10 @@ async fn disabling_rules_does_not_reorder_or_promote_earlier_requests() {
         decision(&fx.app, ids[2]).await["decision"]["verdict"],
         "decline"
     );
+    sqlx::raw_sql(include_str!("../../rollback/0129_library_replacements.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0128_scheduled_search.sql"))
         .execute(pool)
         .await
@@ -832,6 +840,10 @@ async fn request_targets_separate_quality_permissions_receipts_and_delivery() {
         false
     );
     let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0129_library_replacements.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0128_scheduled_search.sql"))
         .execute(&mut *conn)
         .await
@@ -873,6 +885,10 @@ async fn request_targets_separate_quality_permissions_receipts_and_delivery() {
 
 async fn check_preference_downgrade(pool: &sqlx::PgPool) {
     let mut conn = pool.acquire().await.unwrap();
+    let downgrade = include_str!("../../rollback/0129_library_replacements.sql")
+        .trim_end()
+        .trim_end_matches("COMMIT;");
+    sqlx::raw_sql(downgrade).execute(&mut *conn).await.unwrap();
     let downgrade = include_str!("../../rollback/0128_scheduled_search.sql")
         .trim_end()
         .trim_end_matches("COMMIT;");

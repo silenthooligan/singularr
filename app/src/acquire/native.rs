@@ -384,8 +384,14 @@ pub fn decide(
             }
         }
         Choice::Hold { reason, index } => {
-            // Nothing accepted, and the best release it could have taken failed in its download
-            // client before (`acquire::failed`): the hold names that release and where it failed.
+            // Nothing accepted, and the best release it could have taken was set aside: it failed
+            // in its download client before (`acquire::failed`), or a schedule passes it over
+            // (`acquire::schedule::pass_over`). The hold names that release and why.
+            let set_aside = [
+                super::failed::CODE,
+                super::schedule::TAKEN_BEFORE,
+                super::schedule::ANOTHER_EDITION,
+            ];
             let failed = (reason.code == "none_accepted")
                 .then(|| {
                     places
@@ -393,7 +399,7 @@ pub fn decide(
                         .copied()
                         .filter(|i| {
                             let reasons = &results.offers[*i].candidate.reasons;
-                            reasons.len() == 1 && reasons[0].code == super::failed::CODE
+                            reasons.len() == 1 && set_aside.contains(&reasons[0].code.as_str())
                         })
                         .min_by(|a, b| {
                             decision::prefer(

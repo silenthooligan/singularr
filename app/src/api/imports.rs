@@ -240,14 +240,22 @@ async fn import_upgrade(
     ApiJson(ask): ApiJson<UpgradeAsk>,
 ) -> AppResult<Json<UpgradeReview>> {
     caller.owner_only("Native replacements")?;
+    let deps = deps(&state)?;
+    Ok(Json(
+        import::upgrade::review(&deps, id, ask, &caller.actor()).await?,
+    ))
+}
+
+/// The import with the settings as they are, for what the owner asks of a library's file.
+pub(super) fn deps(state: &AppState) -> AppResult<import::ImportDeps> {
     if !state.config.sync.enabled {
         return Err(AppError::bad_request(
-            "Sync is off. The original stays in place.",
+            "Sync is off. The files stay as they are.",
         ));
     }
     let (editions, _) = crate::policy::load_editions(&state.config.editions_path)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
-    let deps = import::ImportDeps::of(
+    Ok(import::ImportDeps::of(
         &state.config,
         state.pool.clone(),
         state.journal.clone(),
@@ -255,10 +263,7 @@ async fn import_upgrade(
         std::sync::Arc::new(editions.list),
         state.metadata.clone(),
     )
-    .with_media(state.engines.clone());
-    Ok(Json(
-        import::upgrade::review(&deps, id, ask, &caller.actor()).await?,
-    ))
+    .with_media(state.engines.clone()))
 }
 
 /// The import routes, relative to `/api/v1`.

@@ -23,7 +23,7 @@
 use super::model::{FileRow, ImportRow};
 use super::{
     ACTOR, CHANGED, ImportDeps, NO_WORKER, NOT_MAPPED, Next, READ_ONLY, UNREADABLE, Wait, ev,
-    examine, name,
+    examine, name, replacements,
 };
 use crate::core::journal::JournalTx;
 use crate::core::model::{Area, Need};
@@ -63,7 +63,7 @@ const TRIES: i64 = 3;
 
 /// Read after 10 s, then 60 s on, twice as long each time, for an hour. Sent again when the
 /// worker answers that it never took the intent: the same intent places nothing twice.
-const PLAN: Plan = Plan {
+pub(super) const PLAN: Plan = Plan {
     confirm: ConfirmBy::Read {
         first: Duration::from_secs(10),
         every: Duration::from_secs(60),
@@ -74,11 +74,11 @@ const PLAN: Plan = Plan {
 };
 
 #[cfg(target_os = "linux")]
-use singularr_platform::placement::socket as wire;
+pub(super) use singularr_platform::placement::socket as wire;
 
 /// Placement needs the worker's Unix socket: elsewhere every call says so.
 #[cfg(not(target_os = "linux"))]
-mod wire {
+pub(super) mod wire {
     use singularr_platform::placement::{Placement, Receipt};
     use std::io::{Error, Result};
     use std::path::{Path, PathBuf};
@@ -100,6 +100,12 @@ mod wire {
     pub fn receipt(_: &Path, _: &Placement) -> Result<Option<Receipt>> {
         none()
     }
+    pub fn release(_: &Path, _: &Placement) -> Result<u64> {
+        none()
+    }
+    pub fn undo(_: &Path, _: &Placement, _: bool) -> Result<bool> {
+        none()
+    }
 }
 
 /// The worker's words for a placement's status it could not read for a reason that may pass.
@@ -118,7 +124,7 @@ fn unread(e: &io::Error) -> Option<String> {
 }
 
 /// One call to the worker, off the async threads. No socket configured reads as not found.
-async fn call<T: Send + 'static>(
+pub(super) async fn call<T: Send + 'static>(
     socket: Option<&Path>,
     work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
@@ -615,6 +621,17 @@ pub(super) async fn placing(
                     .error
                     .clone()
                     .unwrap_or_else(|| "Not placed".to_string());
+                if act.error_class.as_deref() == Some(replacements::ASKS) {
+                    // Nothing was asked of the worker: the owner decides after all.
+                    let file = &mut next.files[i];
+                    file.state = "decided".into();
+                    file.reason = Some(super::decide::UPGRADE_HELD.into());
+                    (file.placement, file.destination, file.convention) = (None, None, None);
+                    let held = super::decide::UPGRADE_HELD;
+                    return Ok(next
+                        .to("decided")
+                        .waiting(Wait::of(super::class_of(held), held)));
+                }
                 if replacing(&next.files[i]) || act.action == REPLACE_IMPORT {
                     let why = "Replacement stopped. Check the file and recovery folder before trying again.".to_string();
                     next.files[i].reason = Some(why.clone());
@@ -803,7 +820,8 @@ pub fn with_upgrade(acts: Outbox, deps: &ImportDeps, sync: bool) -> Outbox {
         sync,
     );
     delivery.upgrade = Some(Arc::new(deps.clone()));
-    acts.deliver(KIND, REPLACE_IMPORT, Arc::new(delivery))
+    let acts = acts.deliver(KIND, REPLACE_IMPORT, Arc::new(delivery));
+    replacements::with_undo(acts, deps, sync)
 }
 
 pub(super) fn own(acts: Outbox, delivery: Placing) -> Outbox {
@@ -862,6 +880,20 @@ impl Deliver for Placing {
                     error: e.to_string(),
                     result: None,
                 };
+            }
+        }
+        if act.actor == replacements::AUTOMATIC {
+            let library = act.request["library"].as_str().unwrap_or_default();
+            let asks = async {
+                let mut conn = self.pool.acquire().await?;
+                replacements::asks(&mut conn, library).await
+            };
+            match asks.await {
+                Ok(false) => {}
+                Ok(true) => {
+                    return no("The library asks before replacing", replacements::ASKS);
+                }
+                Err(_) => return no("Cannot verify the placement settings", REFUSED),
             }
         }
         let _permission = match &self.upgrade {

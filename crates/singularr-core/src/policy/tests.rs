@@ -281,6 +281,48 @@ fn a_cutoff_quality_makes_a_copy_final() {
     assert_eq!(d.action, Action::Upgrade);
 }
 
+/// What a library looks for by itself: a file below its cutoff quality or score, never one the
+/// decision would refuse to replace, nor one from outside the lane that may be the better file.
+#[test]
+fn a_library_looks_for_better_only_below_its_target() {
+    let policy = policy();
+    let seeks =
+        |lane: &Lane, held: &str| lane.seeks_better(&evaluate(&policy, lane, &parse(held), &ctx()));
+    let hd = policy.lane("hd-1080p").unwrap();
+    let any = policy.lane("any").unwrap();
+    // A cutoff score alone.
+    assert!(seeks(hd, "Movie.2019.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX"));
+    assert!(!seeks(hd, "Movie.2019.1080p.WEB-DL.H.264-SHR"));
+    // A cutoff quality and a cutoff score: both have to be reached.
+    assert!(!seeks(any, "Show.S01E01.1080p.BluRay.x265.AAC.5.1-Tigole"));
+    assert!(seeks(any, "Show.S01E01.1080p.BluRay.x265.AAC.5.1-GRP"));
+    assert!(seeks(any, "Show.S01E01.1080p.WEBRip.x265.AAC.5.1-Tigole"));
+    // A cutoff quality alone, and no cutoff: the ladder's best step is the target.
+    let mut quality = any.clone();
+    quality.cutoff_score = i32::MAX;
+    assert!(!seeks(&quality, "Show.S01E01.1080p.BluRay.x265-GRP"));
+    assert!(seeks(&quality, "Show.S01E01.1080p.WEBRip.x265-GRP"));
+    quality.cutoff_quality = None;
+    assert!(seeks(&quality, "Show.S01E01.1080p.BluRay.x265-GRP"));
+    assert!(!seeks(&quality, "Show.S01E01.1080p.BluRay.REMUX.AVC-GRP"));
+    // From outside the lane: below all it takes, above it, and unknown.
+    assert!(seeks(hd, "Movie.2019.720p.BluRay.x264-Tigole"));
+    assert!(!seeks(hd, "Movie.2019.2160p.UHD.BluRay.x265-Tigole"));
+    assert!(!seeks(hd, "Movie.2019.1080p.x265-Tigole"));
+}
+
+#[test]
+fn a_copy_kept_whatever_comes_is_told_from_one_that_may_give_way() {
+    let policy = policy();
+    let web = parse("Movie.2019.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX");
+    assert!(policy.keeps(&web, &tagged("Hush-Keep")));
+    assert!(!policy.keeps(&web, &tagged("other")));
+    // Another open matte copy may still replace one.
+    let matte = parse("Movie.2019.Open.Matte.1080p.WEB-DL.H.264-GRP");
+    assert!(!policy.keeps(&matte, &ctx()));
+    assert!(!policy.keeps(&web, &tagged("open-matte")));
+}
+
 #[test]
 fn a_candidate_outside_the_lane_is_held() {
     let held = "Movie.2019.1080p.NF.WEB-DL.DDP5.1.H.264-FLUX";

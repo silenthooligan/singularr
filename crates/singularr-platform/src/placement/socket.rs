@@ -40,6 +40,11 @@ enum Request {
     Release {
         placement: Placement,
     },
+    /// Take a replacement back. `begin` false only finishes one already begun.
+    Undo {
+        placement: Placement,
+        begin: bool,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -57,6 +62,7 @@ enum Reply {
     Released {
         bytes: u64,
     },
+    Undone,
     /// A status the worker could not read for a reason that may pass, in its words: the
     /// placement may still be under way, and the next read answers.
     Unread {
@@ -268,6 +274,29 @@ pub fn release(socket: &Path, placement: &Placement) -> io::Result<u64> {
     }
 }
 
+/// Take a replacement back: its original returns to the library, its own file stays in the
+/// journal. True once it did, false while the worker is at it. `begin` false starts nothing and
+/// only finishes what was begun. A definite no is `InvalidData`, one never begun `NotConnected`.
+pub fn undo(socket: &Path, placement: &Placement, begin: bool) -> io::Result<bool> {
+    match request(
+        socket,
+        Request::Undo {
+            placement: placement.clone(),
+            begin,
+        },
+    )? {
+        Reply::Undone => Ok(true),
+        Reply::Pending => Ok(false),
+        Reply::Absent => Err(Error::new(
+            io::ErrorKind::NotConnected,
+            "The original was not asked back",
+        )),
+        Reply::Review { message } => Err(Error::new(io::ErrorKind::InvalidData, message)),
+        Reply::Unread { message } => Err(Error::other(Unread(message))),
+        _ => Err(Error::other("unexpected placement worker response")),
+    }
+}
+
 /// The connections being read at once. One more is closed unread until one of them is read: a
 /// connection whose request is read, including a queued Place, holds no slot.
 const CONNECTIONS: usize = 64;
@@ -326,7 +355,7 @@ fn take(
 ) -> io::Result<()> {
     let placing = match &request {
         Request::Place { placement } => Some(placement.id),
-        Request::Release { .. } => None,
+        Request::Release { .. } | Request::Undo { .. } => None,
         _ => return answer(socket, request, roots, taken),
     };
     // Keep admission and the pending count together. A fast writer cannot
@@ -408,6 +437,23 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
                 }
             }
         },
+        // Only a definite answer is one to review, as for a status: any other error may pass.
+        Request::Undo { placement, begin } => {
+            match super::filesystem::undo(roots, &placement, begin) {
+                Ok(()) => Reply::Undone,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
+                Err(e) if e.kind() == io::ErrorKind::NotConnected => Reply::Absent,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => Reply::Review {
+                    message: e.to_string(),
+                },
+                Err(e) => {
+                    tracing::warn!(placement = %placement.id, error = %e, "an original was not brought back");
+                    Reply::Unread {
+                        message: e.to_string(),
+                    }
+                }
+            }
+        }
         Request::Release { placement } => match super::filesystem::release(roots, &placement) {
             Ok(bytes) => Reply::Released { bytes },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,

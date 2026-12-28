@@ -32,6 +32,7 @@
     'title.added': ['Title added', 'info'], 'title.arrived': ['Title arrived', 'info'], 'title.removed': ['Title removed', 'mute'], 'monitoring.changed': ['Monitoring changed', 'info'], 'search.scheduled': ['Automatic search changed', 'info'],
     'file.added': ['File imported', 'ok'], 'file.upgraded': ['Upgraded', 'ok'], 'file.replaced': ['File replaced', 'ok'], 'file.changed': ['File changed', 'mute'], 'file.rescored': ['Score changed', 'mute'], 'file.removed': ['File removed', 'mute'],
     'file.found': ['Untracked file found', 'info'], 'file.gone': ['Untracked file gone', 'mute'], 'file.processed': ['Processed', 'proc'], 'file.imported': ['Imported', 'ok'],
+    'file.returned': ['Original brought back', 'info'], 'file.released': ['Replaced file removed', 'mute'],
     'integration.down': ['Integration offline', 'bad'], 'integration.up': ['Integration online', 'ok'], 'integration.pruned': ['Integration removed', 'mute'],
     'key.created': ['Key created', 'info'], 'key.used': ['Key used', 'mute'], 'key.revoked': ['Key revoked', 'mute'], 'policy.changed': ['Policy changed', 'proc'], 'policy.saved': ['Profiles saved', 'proc'], 'setting.changed': ['Setting changed', 'proc'],
     'guide.updated': ['Guide catalog updated', 'info'],

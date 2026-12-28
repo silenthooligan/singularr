@@ -532,6 +532,39 @@ impl Lane {
             .and_then(Quality::from_label)
             .and_then(|q| self.rank(q))
     }
+
+    /// Whether every step of the ladder has more lines than a copy of this quality: a lane that
+    /// does not take it still improves on it, whichever step it takes. Not so of one it may well
+    /// be worse than.
+    pub fn improves_on(&self, held: Quality) -> bool {
+        let mut steps = self
+            .ladder
+            .iter()
+            .flatten()
+            .filter_map(|s| Quality::from_label(s))
+            .peekable();
+        steps.peek().is_some() && steps.all(|q| q.resolution > held.resolution)
+    }
+
+    /// Whether to look for something better than a held copy with nobody asking: it is below the
+    /// cutoff quality or the cutoff score. Without either there is no target but the ladder's own
+    /// best step. A copy from outside the lane counts only where the lane [improves
+    /// on](Self::improves_on) it. Narrower than what [`decide`] would take, never wider.
+    pub fn seeks_better(&self, held: &Verdict) -> bool {
+        let Some(rank) = held.rank else {
+            return held
+                .quality
+                .as_deref()
+                .and_then(Quality::from_label)
+                .is_some_and(|q| self.improves_on(q));
+        };
+        let scored = self.cutoff_score != max_score();
+        let quality = match self.cutoff_rank() {
+            Some(cutoff) => rank > cutoff,
+            None => !scored && rank > 0,
+        };
+        quality || (scored && held.score < self.cutoff_score)
+    }
 }
 
 /// When a protection applies to a title, and what may still replace its held copy.
@@ -552,6 +585,19 @@ pub struct Protection {
     /// A candidate must match this to replace the held copy. Absent: nothing replaces it.
     #[serde(default)]
     pub allow: Option<Condition>,
+}
+
+impl Protection {
+    /// Whether it applies: the title carries one of its tags, or the held copy matches.
+    fn applies(&self, held: &ParsedRelease, hctx: &EvalContext, tags: &[String]) -> bool {
+        let tagged = |of: &[String]| self.tags.iter().any(|t| contains_ci(of, t));
+        tagged(tags)
+            || tagged(&hctx.title_tags)
+            || self
+                .held
+                .as_ref()
+                .is_some_and(|c| c.matches(held, hctx).is_some())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -620,6 +666,13 @@ impl Policy {
             }
         }
         Ok(())
+    }
+
+    /// Whether a protection leaves a held copy as it is, whatever is offered for it.
+    pub fn keeps(&self, held: &ParsedRelease, hctx: &EvalContext) -> bool {
+        self.protections
+            .iter()
+            .any(|p| p.allow.is_none() && p.applies(held, hctx, &[]))
     }
 
     pub fn lane(&self, id: &str) -> Option<&Lane> {
@@ -826,13 +879,7 @@ pub fn compare(
     };
 
     for p in &policy.protections {
-        let tagged = |tags: &[String]| p.tags.iter().any(|t| contains_ci(tags, t));
-        let by_tag = tagged(&ctx.title_tags) || tagged(&hctx.title_tags);
-        let by_held = p
-            .held
-            .as_ref()
-            .is_some_and(|c| c.matches(h, hctx).is_some());
-        if !(by_tag || by_held) {
+        if !p.applies(h, hctx, &ctx.title_tags) {
             continue;
         }
         let allowed = p

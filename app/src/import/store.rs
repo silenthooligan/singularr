@@ -10,7 +10,7 @@ const IMPORT: &str = "SELECT i.id, i.grab_act_id, i.client, i.download_id, i.lib
         i.library_revision, i.kind, i.tmdb_id, i.title_id, i.title, i.year, i.season, i.episodes,
         i.edition, i.profile, i.request_id, i.intent_id, i.release, i.protocol, i.content_path,
         i.size_bytes, i.save_path, i.state, i.wait_class, i.wait_reason, i.waiting_since,
-        i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why
+        i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why, i.replace_problem
     FROM native_imports i";
 
 const FILE: &str = "SELECT f.import_id, f.ordinal, f.relative, f.source, f.size_bytes, f.version,
@@ -55,7 +55,8 @@ pub async fn start(conn: &mut PgConnection) -> Result<Vec<ImportRow>, sqlx::Erro
              i.library_revision, i.kind, i.tmdb_id, i.title_id, i.title, i.year, i.season,
              i.episodes, i.edition, i.profile, i.request_id, i.intent_id, i.release, i.protocol,
              i.content_path, i.size_bytes, i.save_path, i.state, i.wait_class, i.wait_reason,
-             i.waiting_since, i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why",
+             i.waiting_since, i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why,
+             i.replace_problem",
     )
     .fetch_all(conn)
     .await

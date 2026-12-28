@@ -274,6 +274,8 @@ pub const KINDS: &[(&str, &str)] = &[
     ("title_removed", "title.removed"),
     ("monitoring_changed", "monitoring.changed"),
     ("search_schedule_changed", "search.scheduled"),
+    ("original_returned", "file.returned"),
+    ("original_removed", "file.released"),
     ("copy_added", "file.added"),
     ("copy_replaced", "file.replaced"),
     ("copy_replaced", "file.upgraded"),
@@ -766,8 +768,24 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 Some("trial") => "on trial",
                 _ => "off",
             };
-            format!("Automatic search {mode} in {}", library())
+            let mut line = format!("Automatic search {mode} in {}", library());
+            let before = b.get("before").unwrap_or(&Value::Null);
+            let auto = |v: &Value| text(v, "replace_mode") == Some("auto");
+            if auto(after) != auto(before) {
+                line.push_str(if auto(after) {
+                    ", replaces files by itself"
+                } else {
+                    ", asks before replacing files"
+                });
+            }
+            line
         }
+        "original_returned" => "Original brought back, replacement kept aside".to_string(),
+        "original_removed" => match (text(b, "kept"), flag(b, "returned")) {
+            (Some(why), _) => format!("Replaced file not removed: {why}"),
+            (None, true) => "Replacement kept aside removed".to_string(),
+            (None, false) => "Replaced original removed".to_string(),
+        },
         "title_removed" if text(b, "source") == Some("monitoring") => {
             if flag(b, "archived") {
                 format!("Removed when {} was archived", library())

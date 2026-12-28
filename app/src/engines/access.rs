@@ -16,8 +16,17 @@ pub fn actions_of(kind: IntegrationType) -> &'static [Action] {
 pub const PLACEMENT: &str = "placement";
 /// Place a download's file in a library.
 pub const PLACE: &str = "place";
-/// Replace one exact movie cut or single episode after an owner's review.
+/// Replace one exact movie cut or single episode, after an owner's review or by the library's own
+/// setting.
 pub const REPLACE_IMPORT: &str = "replace-import";
+/// Bring the original of a replacement back. Not a switch of its own: whoever may replace may undo.
+pub const UNDO_REPLACEMENT: &str = "undo-replacement";
+
+/// An act on a library's file that only the owner reads and asks for.
+pub fn replaces(action: &str) -> bool {
+    matches!(action, REPLACE_IMPORT | UNDO_REPLACEMENT)
+}
+
 /// Export a processed recording without removing the original.
 pub const EXPORT_RECORDING: &str = "export-recording";
 /// Replace a recording and keep the original for recovery.
@@ -30,7 +39,7 @@ pub const PLACEMENT_ACTIONS: &[Action] = &[
     },
     Action {
         id: REPLACE_IMPORT,
-        label: "Replace a Native file after owner confirmation and keep the original",
+        label: "Replace a library's file and keep the original",
     },
     Action {
         id: EXPORT_RECORDING,

@@ -646,6 +646,70 @@
         }
       }
     },
+    "/api/v1/acquire/replacements/{act}/undo": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Bring a replaced original back. The placement worker checks both files, returns the original to\nits name and keeps the replacement in its place. Nothing replaces that title by itself again\nuntil the owner does. Asked again while it is on its way, it changes nothing.",
+        "description": "**Grant:** only the owner may bring a replaced original back. It needs both placement actions, place and replace-import.",
+        "operationId": "replacement_undo",
+        "parameters": [
+          {
+            "name": "act",
+            "in": "path",
+            "description": "The replacement's act",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "On its way to the placement worker"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such replacement",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/acquire/schedules": {
       "get": {
         "tags": [
@@ -690,7 +754,7 @@
         "tags": [
           "acquire"
         ],
-        "summary": "Save a library's schedule. The next pass, within a minute, goes by it. Turned off, a search\ngoing on sends nothing any more. Journaled as `search_schedule_changed`.",
+        "summary": "Save a library's schedule. The next pass, within a minute, goes by it. Turned off, a search\ngoing on sends nothing any more; back to `ask`, a replacement not yet with the placement worker\nwaits for the owner. A new `keepDays` counts from now for the originals kept already. Journaled\nas `search_schedule_changed`.",
         "description": "**Grant:** only the owner may read or change when a library searches by itself.",
         "operationId": "schedule_put",
         "parameters": [
@@ -763,6 +827,84 @@
           },
           "409": {
             "description": "The library is archived or not Native, or the schedule changed since it was read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/schedules/{library}/replacements": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "The files replaced in a library, the newest first, with their kept originals.",
+        "description": "**Grant:** only the owner may read or change when a library searches by itself.",
+        "operationId": "replacements",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "kept",
+            "in": "query",
+            "description": "Only those whose replaced file is still kept.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Replacements"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
             "content": {
               "application/json": {
                 "schema": {
@@ -33687,6 +33829,13 @@
           "library": {
             "$ref": "#/components/schemas/ImportLibrary"
           },
+          "notReplaced": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the library did not replace the file by itself, while the import waits for that."
+          },
           "profile": {
             "type": "string"
           },
@@ -36530,6 +36679,9 @@
           "liveSource",
           "dailyLimit",
           "repeatHours",
+          "upgrades",
+          "replaceMode",
+          "replaceLimit",
           "revision",
           "counts"
         ],
@@ -36548,6 +36700,14 @@
             "type": "integer",
             "format": "int32",
             "description": "Live searches in any 24 hours."
+          },
+          "keepDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Days a replaced original is kept. None: it is never removed."
           },
           "kind": {
             "type": "string",
@@ -36586,9 +36746,22 @@
             "format": "int32",
             "description": "The least hours before the live source is asked for the same title again. New releases\nare asked for sooner."
           },
+          "replaceLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Files replaced without asking in any 24 hours."
+          },
+          "replaceMode": {
+            "type": "string",
+            "description": "`ask`: a better file waits for the owner; `auto`: it replaces the original."
+          },
           "revision": {
             "type": "integer",
             "format": "int64"
+          },
+          "upgrades": {
+            "type": "boolean",
+            "description": "Also search for what is held below its quality target."
           }
         }
       },
@@ -40799,6 +40972,13 @@
                 },
                 "library": {
                   "$ref": "#/components/schemas/ImportLibrary"
+                },
+                "notReplaced": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "Why the library did not replace the file by itself, while the import waits for that."
                 },
                 "profile": {
                   "type": "string"
@@ -46313,6 +46493,155 @@
           }
         }
       },
+      "Replacement": {
+        "type": "object",
+        "description": "One file that replaced another, and what became of the original.",
+        "required": [
+          "act",
+          "import",
+          "tmdb",
+          "title",
+          "episodes",
+          "automatic",
+          "reason",
+          "release",
+          "original",
+          "originalBytes",
+          "installed",
+          "bytes",
+          "replacedAt",
+          "state"
+        ],
+        "properties": {
+          "act": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The replacement's act, which names it to the way back."
+          },
+          "automatic": {
+            "type": "boolean",
+            "description": "Without asking, by the library's setting."
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "goesAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the kept file is removed. None: never, or it is gone."
+          },
+          "import": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "installed": {
+            "type": "string"
+          },
+          "original": {
+            "type": "string",
+            "description": "The two file names, and their sizes."
+          },
+          "originalBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the original did not come back, or why the kept file stays."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the new file is better."
+          },
+          "release": {
+            "type": "string"
+          },
+          "releasedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "replacedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "state": {
+            "type": "string",
+            "description": "`kept`: the original can come back; `returning`; `returned`: it did, and the replacement's\nfile is kept in its place; `removed`: the original is gone."
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "undoneAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "Replacements": {
+        "type": "object",
+        "required": [
+          "library",
+          "page",
+          "more",
+          "rows"
+        ],
+        "properties": {
+          "library": {
+            "type": "string"
+          },
+          "more": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Replacement"
+            }
+          }
+        }
+      },
       "Replay": {
         "type": "object",
         "required": [
@@ -49164,9 +49493,28 @@
           "waiting",
           "trial",
           "taken",
-          "live"
+          "live",
+          "upgrades",
+          "held",
+          "replaced",
+          "kept",
+          "keptBytes"
         ],
         "properties": {
+          "held": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Better files that wait: for the owner, or for the day's limit."
+          },
+          "kept": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Replaced files still kept, and their size."
+          },
+          "keptBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
           "live": {
             "type": "integer",
             "format": "int64",
@@ -49186,6 +49534,11 @@
             "type": "integer",
             "format": "int64"
           },
+          "replaced": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Files replaced without asking in the last 24 hours."
+          },
           "taken": {
             "type": "integer",
             "format": "int64",
@@ -49195,6 +49548,11 @@
             "type": "integer",
             "format": "int64",
             "description": "What a trial would have taken."
+          },
+          "upgrades": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Movies or episodes held below their target, while the schedule covers upgrades."
           },
           "waiting": {
             "type": "integer",
@@ -49218,6 +49576,14 @@
             "format": "int32",
             "description": "1 to 1000."
           },
+          "keepDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "1 to 365, or 0 to keep every original. Left out: as saved."
+          },
           "liveSource": {
             "type": "string",
             "description": "`none`, `direct` or `prowlarr`."
@@ -49231,10 +49597,32 @@
             "format": "int32",
             "description": "6 to 2160."
           },
+          "replaceLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "1 to 200. Left out: as saved."
+          },
+          "replaceMode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ask` or `auto`. Left out: as saved, `ask` without one."
+          },
           "revision": {
             "type": "integer",
             "format": "int64",
             "description": "The revision the change was made over: 0 while none is saved."
+          },
+          "upgrades": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Search for better files too. Left out: as saved, off without one."
           }
         },
         "additionalProperties": false
@@ -49245,6 +49633,7 @@
         "required": [
           "tmdb",
           "wanted",
+          "upgrade",
           "checkedAt",
           "outcome"
         ],
@@ -49323,9 +49712,13 @@
             "type": "integer",
             "format": "int64"
           },
+          "upgrade": {
+            "type": "boolean",
+            "description": "Held below its target: the search was for a better file."
+          },
           "wanted": {
             "type": "boolean",
-            "description": "False once it is held or no longer monitored."
+            "description": "False once it is held at its target or no longer monitored."
           },
           "year": {
             "type": [
@@ -49758,9 +50151,14 @@
         "description": "The searches Native libraries make by themselves.",
         "required": [
           "libraries",
-          "sources"
+          "sources",
+          "canReplace"
         ],
         "properties": {
+          "canReplace": {
+            "type": "boolean",
+            "description": "Both placement actions, place and replace-import, are on. Without them nothing is replaced,\nbrought back or removed."
+          },
           "libraries": {
             "type": "array",
             "items": {

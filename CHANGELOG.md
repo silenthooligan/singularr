@@ -5,10 +5,17 @@ change settings or behavior.
 
 ## Unreleased
 
+### Your files and data
+
+- Automatic search, automatic replacement and the deletion of replaced originals are off until you turn them on, library by library.
+- Every original is kept until you set a number of days. Then it is deleted once they pass, and can no longer be brought back.
+
 ### New
 
 - Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set
+- Automatic search for upgrades, and automatic replacement of a movie or episode file with a better one, within a daily limit
+- **Replaced files** lists each original and can bring it back
 
 ## 0.4.3 (beta)
 

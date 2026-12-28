@@ -654,6 +654,14 @@ fn outcome(code: &str) -> &'static str {
         .map_or("Not an upgrade", |(_, label)| *label)
 }
 
+/// Whether a current file from outside the lane is of a quality below all it takes.
+fn below(lane: &Lane, held: &Verdict) -> bool {
+    held.quality
+        .as_deref()
+        .and_then(release::Quality::from_label)
+        .is_some_and(|q| lane.improves_on(q))
+}
+
 /// The comparison with the current file as a reason: taken (`no_file`, `better_quality`) or not.
 fn compared(d: &Decision, lane: &Lane, other_cuts_held: bool) -> (Reason, bool) {
     let c_rank = d.candidate.rank;
@@ -665,6 +673,7 @@ fn compared(d: &Decision, lane: &Lane, other_cuts_held: bool) -> (Reason, bool) 
             Action::Grab if other_cuts_held => "edition_not_held",
             Action::Grab => "no_file",
             Action::Upgrade => match (h_rank, c_rank) {
+                (None, _) if d.held.as_ref().is_some_and(|h| below(lane, h)) => "better_quality",
                 (None, _) => "held_outside",
                 (Some(h), Some(c)) if c < h => "better_quality",
                 _ => "better_score",

@@ -2,20 +2,22 @@
 //!
 //! A pass a minute, one library after another and one search at a time:
 //! 1. The titles due are read: each monitored movie that is out and each monitored episode that
-//!    has aired, with nothing of it held, is wanted.
+//!    has aired, with nothing of it held, is wanted. So is one held below its quality target,
+//!    when the owner turned upgrades on.
 //! 2. The releases collected since the last pass are held against them. A scope one may fit is
 //!    searched among the collected releases: no indexer is asked.
 //! 3. The scope whose turn it is goes to the live source, within the day's limit.
 //!
 //! Each search is the one a press starts, with its decision, checks and grab
-//! (`automatic::for_schedule`). It never replaces a file, and a trial sends nothing. They run
+//! (`automatic::for_schedule`). A trial sends nothing, and a better file it sent for still asks at
+//! its import, unless the library replaces by itself (`import::replacements`). They run
 //! where the jobs run. While the workspace waits after a restore, nothing is searched.
 use super::Runtime;
 use super::automatic as native_auto;
 use super::search::target;
 use crate::acquire::eligibility;
 use crate::acquire::schedule::{self, Check, Missing, NONE, Names, Schedule, TRIAL};
-use crate::acquire::wanted::{self, Chosen, holding, show_holding};
+use crate::acquire::wanted::{self, Chosen, below_target, holding, show_holding};
 use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::model::TitleKind;
 use crate::catalog::store::show_choices;
@@ -119,7 +121,7 @@ async fn one_library(
         return Ok(Some(problem.detail.unwrap_or(problem.title)));
     }
     schedule::settle_failed(s.pool(), &library.id).await?;
-    let problem = read_titles(s, &library, kind, out).await?;
+    let problem = read_titles(s, &library, kind, schedule.upgrades, out).await?;
     schedule::match_collected(s.pool(), schedule).await?;
     for check in schedule::collected_due(s.pool(), &library.id, COLLECTED).await? {
         if schedule::claim_collected(s.pool(), check.id).await? {
@@ -181,6 +183,7 @@ async fn read_titles(
     s: &impl Runtime,
     library: &DefinedLibrary,
     kind: TitleKind,
+    upgrades: bool,
     out: &mut Passed,
 ) -> AppResult<Option<String>> {
     let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
@@ -190,7 +193,7 @@ async fn read_titles(
         if Instant::now() >= until {
             break;
         }
-        match read_title(s, library, kind, tmdb, &editions.list).await {
+        match read_title(s, library, kind, tmdb, upgrades, &editions.list).await {
             Ok((names, missing, next)) => {
                 schedule::read_title(s.pool(), &library.id, tmdb, &names, &missing, next).await?;
                 out.titles += 1;
@@ -221,6 +224,7 @@ async fn read_title(
     library: &DefinedLibrary,
     kind: TitleKind,
     tmdb: i64,
+    upgrades: bool,
     editions: &EditionList,
 ) -> AppResult<(Names, Vec<Missing>, DateTime<Utc>)> {
     let now = Utc::now();
@@ -233,16 +237,31 @@ async fn read_title(
         imdb: named.imdb,
     };
     let records = s.metadata().records(s.pool());
+    let policy = s.policy().current();
+    let lane = library
+        .definition
+        .choices
+        .profile
+        .as_deref()
+        .and_then(|id| policy.policy.lane(id));
+    // What may be better, with the quality profile's word on it. Never of a protected title.
+    let better = match lane {
+        Some(lane) if upgrades && !protected(s, kind, tmdb).await? => Some(lane),
+        _ => None,
+    };
     if kind == TitleKind::Movie {
         if schedule::movie_monitored(s.pool(), &library.id, tmdb).await? {
             let record = records.title(kind, tmdb).await?;
             let on = wanted::out_on(&record.dates);
             if on.is_some_and(|d| ended(d, now)) {
                 let held = holding(s.pool(), library, title_id, None, editions, &named.tags);
-                if matches!(held.await?, Holding::Nothing) {
+                let held = held.await?;
+                let upgrade = better.is_some_and(|l| below_target(&held, &policy.policy, l));
+                if upgrade || matches!(held, Holding::Nothing) {
                     missing.push(Missing {
                         scope: None,
                         out_on: on,
+                        upgrade,
                     });
                 }
             } else if let Some(at) = on.and_then(out_at) {
@@ -262,9 +281,11 @@ async fn read_title(
     let record = records.title(kind, tmdb).await?;
     let held = show_holding(s.pool(), library, title_id, editions, &named.tags).await?;
     for season in record.seasons.iter().flatten() {
-        // A season with a file of every episode it lists misses nothing: its episodes are not read.
+        // A season with a file of every episode it lists misses nothing: its episodes are not
+        // read, unless one of them may be better.
         if !chosen.touches(season.number)
-            || usize::try_from(season.total).is_ok_and(|n| held.in_season(season.number) >= n)
+            || (usize::try_from(season.total).is_ok_and(|n| held.in_season(season.number) >= n)
+                && !better.is_some_and(|l| held.upgradable(season.number, &policy.policy, l)))
         {
             continue;
         }
@@ -282,10 +303,15 @@ async fn read_title(
             };
             if !ended(on, now) {
                 next = next.min(out_at(on).unwrap_or(next));
-            } else if matches!(held.episode(season.number, e.number), Holding::Nothing) {
+                continue;
+            }
+            let file = held.episode(season.number, e.number);
+            let upgrade = better.is_some_and(|l| below_target(&file, &policy.policy, l));
+            if upgrade || matches!(file, Holding::Nothing) {
                 missing.push(Missing {
                     scope: Some((season.number, e.number)),
                     out_on: Some(on),
+                    upgrade,
                 });
             }
         }
@@ -293,6 +319,18 @@ async fn read_title(
     missing.sort_unstable();
     missing.dedup_by_key(|m| m.scope);
     Ok((names, missing, next))
+}
+
+/// Whether the owner protected a title, by hand or by a manager's tag.
+pub(super) async fn protected(s: &impl Runtime, kind: TitleKind, tmdb: i64) -> AppResult<bool> {
+    let mut tx = s.pool().begin().await?;
+    Ok(crate::processing::protections::replacement_blocked(
+        &mut tx,
+        kind.as_str(),
+        tmdb,
+        Some(s.engines()),
+    )
+    .await?)
 }
 
 /// The scheduled searches: a pass every [`EVERY`]. Stop them by aborting the handle.

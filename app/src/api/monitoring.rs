@@ -927,6 +927,14 @@ pub fn router() -> Router<AppState> {
             get(schedule::results),
         )
         .route(
+            "/acquire/schedules/{library}/replacements",
+            get(schedule::replacements),
+        )
+        .route(
+            "/acquire/replacements/{act}/undo",
+            axum::routing::post(schedule::replacement_undo),
+        )
+        .route(
             "/titles/{id}/monitoring",
             get(monitoring_get)
                 .put(monitoring_put)
@@ -943,6 +951,8 @@ pub fn router() -> Router<AppState> {
         schedule::schedules,
         schedule::schedule_put,
         schedule::results,
+        schedule::replacements,
+        schedule::replacement_undo,
         monitoring_get,
         monitoring_put,
         monitoring_delete
@@ -953,6 +963,7 @@ pub fn router() -> Router<AppState> {
         schedule::SearchSchedules,
         schedule::ScheduleRequest,
         schedule::ScheduleResults,
+        schedule::Replacements,
         SeriesCalendar,
         TitleMonitoring,
         LibraryMonitoring,

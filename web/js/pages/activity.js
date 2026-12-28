@@ -201,6 +201,7 @@
           <button type="button" class="mq-btn mq-btn--sm" data-review-upgrade="${f.ordinal}">Review replacement</button>`
           : html`<p>Keep the current file. Singularr needs one matching movie cut or exact episode to offer replacement.</p>` : ''}
       ${why ? html`<p class="ac-import-why" data-tone="${tone}">${why}</p>` : ''}
+      ${!history && imp.notReplaced && f.reason === 'Upgrade held' ? html`<p class="ac-import-why" data-tone="warn">Not replaced automatically: ${imp.notReplaced}</p>` : ''}
     </article>`;
   };
   const importSection = (q, imp, history = false) => {
@@ -242,7 +243,7 @@
         ${path(`Current · ${fmt.size(review.original.size)}`, review.original.path)}
         ${path(`Incoming · ${fmt.size(review.bytes)}`, review.source)}
         ${path('After replacement', review.destination)}
-        <p>Singularr verifies the new file and keeps the original in the placement worker’s recovery folder. The receipt includes its recovery ID.</p>
+        <p>Singularr verifies the new file and keeps the original. <b>Replaced files</b> on Wanted can bring it back.</p>
         <p role="alert"></p></div>`,
       foot:html`<button class="mq-btn" type="button" data-close>Cancel</button><button class="mq-btn mq-btn--primary" type="button" data-replace>Replace and keep original</button>`});
     const confirm = dialog.el.querySelector('[data-replace]');

@@ -55,6 +55,8 @@ pub struct ImportRow {
     pub updated_at: DateTime<Utc>,
     pub closed_at: Option<DateTime<Utc>>,
     pub closed_why: Option<String>,
+    /// Why its library did not replace the file by itself, when it was to.
+    pub replace_problem: Option<String>,
 }
 
 impl ImportRow {
@@ -400,6 +402,8 @@ pub struct ImportView {
     /// It waits for nothing the owner can do (the stop of this part, a download its client
     /// finishes, an upgrade held): Activity reads it as Waiting, not as needing attention.
     pub expected: bool,
+    /// Why the library did not replace the file by itself, while the import waits for that.
+    pub not_replaced: Option<String>,
     pub since: Option<DateTime<Utc>>,
     /// `movie` or `show`.
     pub kind: String,
@@ -570,6 +574,10 @@ impl ImportView {
             },
             wait: row.wait_class.clone().filter(|_| !closed),
             expected: !closed && row.wait_class.as_deref().is_some_and(super::expected),
+            not_replaced: row
+                .replace_problem
+                .clone()
+                .filter(|_| !closed && row.wait_class.as_deref() == Some("upgrade_held")),
             since: if closed {
                 row.closed_at
             } else {

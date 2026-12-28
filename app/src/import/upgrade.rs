@@ -1,6 +1,8 @@
-//! Explicit approval of a better Native file. No retry or scheduled pass enters
-//! this path. Preview, confirmation and delivery all repeat the same checks.
+//! A better file for a Native library, approved by the owner, or by the library's own setting
+//! (`replacements::AUTOMATIC`). No retry enters this path. Preview, confirmation and delivery all
+//! repeat the same checks, whoever approves.
 use super::model::{Named, Replaced};
+use super::replacements::AUTOMATIC;
 use super::{
     FileRow, Found, ImportDeps, ImportRow, Matched, Naming, Next, Verdict, Verified, commit,
     conventions, decide, examine, hold, mapped, matching, name, store, title_of, verify,
@@ -48,8 +50,11 @@ pub struct UpgradeReview {
     pub queued: bool,
 }
 
+pub(super) const CHANGED: &str = "The file, library or decision changed. Review this import again.";
+pub(super) const NO_ACCESS: &str = "In Settings, open Integrations and enable placement and Native replacement for the placement worker.";
+
 fn changed() -> AppError {
-    AppError::bad_request("The file, library or decision changed. Review this import again.")
+    AppError::bad_request(CHANGED)
 }
 
 fn ambiguous() -> AppError {
@@ -63,7 +68,7 @@ async fn authority(deps: &ImportDeps, row: &ImportRow) -> AppResult<()> {
         || !access.allows(PLACEMENT, PLACE)
         || !access.allows(PLACEMENT, REPLACE_IMPORT)
     {
-        return Err(AppError::Forbidden("In Settings, open Integrations and enable placement and Native replacement for the placement worker.".into()));
+        return Err(AppError::Forbidden(NO_ACCESS.into()));
     }
     let mut tx = deps.pool.begin().await?;
     let held = crate::processing::protections::replacement_blocked(
@@ -366,9 +371,16 @@ pub async fn review(
     if deps.policy.current().hash != preview.policy {
         return Err(changed());
     }
-    let mut next = Next::of(&row, &files)
-        .to("placing")
-        .detail("Owner approved replacement with recovery".into());
+    let automatic = actor == AUTOMATIC;
+    let mut next = Next::of(&row, &files).to("placing").detail(
+        if automatic {
+            "Replacement within the library's daily limit, original kept"
+        } else {
+            "Owner approved replacement with recovery"
+        }
+        .into(),
+    );
+    next.within_limit = automatic;
     let target = next
         .files
         .iter_mut()
@@ -461,6 +473,7 @@ pub(super) async fn before_send(
     )
     .await?;
     if held
+        || (act.actor == AUTOMATIC && super::replacements::asks(&mut tx, &row.library_id).await?)
         || !assessed.unchanged(&mut tx, &row).await?
         || active != Some(row.library_revision)
         || deps.policy.current().hash != prior.policy

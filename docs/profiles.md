@@ -44,7 +44,7 @@ For a real return plan, account for all work in flight, pause new decisions and 
 | A movie releases or an episode airs | Saved choices and dated metadata feed Wanted and the calendar. [Automatic search](#search-for-missing-titles-automatically) looks for it when the library has it on. Explicit overrides take precedence. | Check the exact episode and season, especially after delays or a numbering change. |
 | A feed stops or a provider limits requests | Polling and searches share the configured provider budget. A missed window can leave a gap. | Check the account, wait for recovery and run a targeted search for missed titles. A feed entry alone proves no grab. |
 | Several offers describe the same work | A decision can reject an offer. Singularr checks existing work before submitting to the external client. | Inspect source, release, selected route, rejection and client evidence before retrying. |
-| A better copy appears | Replacement of held media stays subject to permissions, file protections and owner confirmation. | Review the same cut or exact episode. Verify the replacement and keep the original available for manual recovery. |
+| A better copy appears | It waits for your confirmation, or replaces the file when the library [replaces automatically](#replace-files-automatically). Permissions and file protections apply both ways. | Review the same cut or exact episode. Check **Replaced files** and bring an original back if the new one is wrong. |
 | A client response or Plex listing is late | Missing confirmation stays pending. Recovery rechecks recorded work after a restart. | Reconcile the client identity, import receipt, disk and readable Plex part. Avoid a second submission. |
 | A household member requested the title | Approval and fulfillment use the selected scope. A sibling episode cannot prove delivery. | Verify access and the viewer's own receipt. Prior request history is separate. |
 | A language is missing | [Subtitle inventory](native-subtitles.md) checks track evidence and previews sample matches. | Actual acquisition, alignment and placement are outside the preview. Keep any required subtitle workflow available. |
@@ -177,10 +177,33 @@ Open **Downloads → Wanted**. **Automatic search** lists each library Singularr
 | Live source | Asked when no collected release fits. New releases from your feeds are always checked first and use no live search. Requests and failed downloads also use this source once, in every mode. |
 | Live searches per day | The limit in any 24 hours, spread over the day. A restart does not reset it. A source that does not answer uses a search. |
 | Hours between repeats | The shortest wait before the live source is asked for the same title again. Titles out for up to three days repeat after 6 hours, and up to two weeks after 24 hours, unless your setting is shorter. |
+| Search for | Missing titles alone, or upgrades too: held movies and episodes below the cutoff quality or the cutoff score of the library's quality profile. A profile with no cutoff looks for its best quality only. A file whose quality is not in the profile counts when its resolution is below every quality in it. Missing titles always go first. Protected titles are never searched for upgrades. |
 
-A search only fills what is missing. It never replaces a file. A title already in the queue, sent within a day or just imported is skipped. Searches stop while integration sync is off, after a restore until you resume the workspace, and for an archived library. Choosing **Off** also stops a search that is on its way before it sends anything.
+A search never replaces a file. A better file waits until you confirm it, or the library [replaces it automatically](#replace-files-automatically). A title already in the queue, sent within a day or just imported is skipped. So is a release that was taken before and refused, failed or removed at import. Searches stop while integration sync is off, after a restore until you resume the workspace, and for an archived library. Choosing **Off** also stops a search that is on its way before it sends anything.
 
 Scripts can read `GET /api/v1/acquire/schedules` and `GET /api/v1/acquire/schedules/{library}/results`, and save with `PUT /api/v1/acquire/schedules/{library}` and the revision last read. These need the owner's session. An API key cannot read or change them.
+
+## Replace files automatically
+
+A better file for a movie or episode you already hold waits as **Upgrade held** until you confirm it in the import's details. A library can also do this itself. Both ways need **place** and **replace-import** switched on for the placement worker, in **Settings → Integrations**.
+
+1. In **Downloads → Wanted**, find the library under **Automatic search**.
+2. Set **Better files** to **Replace automatically** and choose **Replacements per day**.
+3. Choose how long to **Keep replaced originals**, then **Save** and confirm.
+
+| Setting | What it does |
+| --- | --- |
+| Better files | **Ask me first** leaves each better file waiting for you. **Replace automatically** runs the same checks as your own confirmation: the same cut or the same single episode, a better result in the quality profile, unchanged files and no protection. A file that does not pass keeps waiting, and the import says why. |
+| Replacements per day | The limit in any 24 hours. The rest wait for room. A restart does not reset it. |
+| Keep replaced originals | **Always** deletes nothing. With a number of days, the original is deleted once they pass. A new number counts from the day you save it, for the originals already kept too. |
+
+Each original is kept in `.singularr-recovery` below the library's folder, on the same disk, until it is deleted. Check free space before choosing a long time or a high limit.
+
+**Replaced files** lists each replacement with its original. **Bring back** returns the original to its name and keeps the replacement in its place. That title is not replaced automatically again until you confirm a replacement yourself. An original that was already deleted cannot come back. If either file changed since, nothing is moved or deleted and the row says so.
+
+Setting the library back to **Ask me first** also stops a replacement that has not reached the placement worker.
+
+Scripts can read `GET /api/v1/acquire/schedules/{library}/replacements` and bring an original back with `POST /api/v1/acquire/replacements/{act}/undo`, with the owner's session.
 
 ## Following a series without Sonarr
 
@@ -195,6 +218,6 @@ On desktop, open **Downloads → Wanted → Shows**. Pick the Singularr library,
 | Check Plex files | Read the library again. A show listing with incomplete file evidence cannot establish which episodes are missing. |
 | Review episode order | Compare the current episode and its original provider identity. Confirm the intended overrides again. A saved override stays on its numbered slot. Automatic episode search holds a conflicting order. |
 | Below target | A file is present. Review the individual release, score and protections. Season catch-up skips held files. |
-| Upgrade held | Review the exact episode in Imports. Replacement needs owner confirmation and permission. Keep the original and verify the new item in Plex. |
+| Upgrade held | Review the exact episode in Imports. Replacement needs permission and your confirmation, or a library that [replaces automatically](#replace-files-automatically). Verify the new item in Plex. |
 
-A file covering two episodes counts once for each named episode. The pack title alone proves no coverage. Review failures separately from successful siblings in Activity. A failed download can retry its own scope. An existing verified file prevents automatic failure recovery from replacing it. A shared file, ambiguous numbering and an absolute number without a verified season mapping need manual review. Singularr does not convert alternate numbering schemes. Restoring a retained original is a manual operation. Keep both files until readback is verified.
+A file covering two episodes counts once for each named episode. The pack title alone proves no coverage. Review failures separately from successful siblings in Activity. A failed download can retry its own scope. An existing verified file prevents automatic failure recovery from replacing it. A shared file, ambiguous numbering and an absolute number without a verified season mapping need manual review. Singularr does not convert alternate numbering schemes. To return to an original, use **Bring back** in **Replaced files**.

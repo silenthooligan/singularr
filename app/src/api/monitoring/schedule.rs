@@ -1,7 +1,10 @@
-//! When each Native library searches by itself, and what its searches came to. The owner's
-//! alone: a schedule sends releases to a download client with nobody at the page.
+//! When each Native library searches by itself, what its searches came to, whether it replaces
+//! files by itself, and the originals it keeps. The owner's alone: a schedule sends releases to a
+//! download client, and replaces files, with nobody at the page.
 use super::*;
 use crate::acquire::schedule::{self, Settings};
+use crate::engines::access::{PLACE, PLACEMENT, REPLACE_IMPORT};
+use crate::import::replacements::{self as replaced, GOES_AT, MADE};
 
 const PAGE: i64 = 25;
 
@@ -12,6 +15,9 @@ pub(super) struct SearchSchedules {
     libraries: Vec<LibrarySchedule>,
     /// The live sources set up: `direct` with an enabled indexer of its own, `prowlarr`.
     sources: Vec<&'static str>,
+    /// Both placement actions, place and replace-import, are on. Without them nothing is replaced,
+    /// brought back or removed.
+    can_replace: bool,
 }
 
 /// One library's schedule. Without a saved one it is off, with revision 0.
@@ -32,6 +38,14 @@ struct LibrarySchedule {
     /// The least hours before the live source is asked for the same title again. New releases
     /// are asked for sooner.
     repeat_hours: i32,
+    /// Also search for what is held below its quality target.
+    upgrades: bool,
+    /// `ask`: a better file waits for the owner; `auto`: it replaces the original.
+    replace_mode: String,
+    /// Files replaced without asking in any 24 hours.
+    replace_limit: i32,
+    /// Days a replaced original is kept. None: it is never removed.
+    keep_days: Option<i32>,
     revision: i64,
     changed_at: Option<DateTime<Utc>>,
     /// The last pass, and why it searched nothing.
@@ -56,21 +70,38 @@ struct ScheduleCounts {
     taken: i64,
     /// Live searches in the last 24 hours.
     live: i64,
+    /// Movies or episodes held below their target, while the schedule covers upgrades.
+    upgrades: i64,
+    /// Better files that wait: for the owner, or for the day's limit.
+    held: i64,
+    /// Files replaced without asking in the last 24 hours.
+    replaced: i64,
+    /// Replaced files still kept, and their size.
+    kept: i64,
+    kept_bytes: i64,
 }
 
 async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCounts, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT (SELECT count(DISTINCT tmdb_id) FROM native_monitoring
                  WHERE library_id=$1 AND kind=$2) AS monitored,
             (SELECT count(*) FROM native_search_titles WHERE library_id=$1) AS read,
-            count(*) FILTER (WHERE wanted) AS missing,
+            count(*) FILTER (WHERE wanted AND NOT upgrade) AS missing,
+            count(*) FILTER (WHERE wanted AND upgrade) AS upgrades,
             count(*) FILTER (WHERE wanted AND live_at IS NULL) AS waiting,
             count(*) FILTER (WHERE wanted AND outcome='trial') AS trial,
             count(*) FILTER (WHERE outcome='taken' AND checked_at>now()-interval '7 days') AS taken,
             (SELECT count(*) FROM native_live_searches
-             WHERE library_id=$1 AND asked_at>now()-interval '24 hours') AS live
-         FROM native_search_checks WHERE library_id=$1",
-    )
+             WHERE library_id=$1 AND asked_at>now()-interval '24 hours') AS live,
+            (SELECT count(*) FROM native_imports
+             WHERE library_id=$1 AND state='decided' AND wait_class='upgrade_held') AS held,
+            (SELECT count(*) FROM ({MADE}) m) AS replaced,
+            (SELECT count(*) FROM native_replacements
+             WHERE library_id=$1 AND released_at IS NULL) AS kept,
+            (SELECT coalesce(sum(CASE WHEN undone_at IS NULL THEN original_bytes ELSE bytes END),0)
+             ::bigint FROM native_replacements WHERE library_id=$1 AND released_at IS NULL) AS kept_bytes
+         FROM native_search_checks WHERE library_id=$1"
+    )))
     .bind(library)
     .bind(kind)
     .fetch_one(pool)
@@ -91,6 +122,10 @@ async fn shown(pool: &PgPool, library: &DefinedLibrary) -> AppResult<LibrarySche
         live_source: schedule::NONE.into(),
         daily_limit: schedule::DAILY_LIMIT,
         repeat_hours: schedule::REPEAT_HOURS,
+        upgrades: false,
+        replace_mode: schedule::ASK.into(),
+        replace_limit: schedule::REPLACE_LIMIT,
+        keep_days: None,
         revision: 0,
         changed_at: None,
         passed_at: None,
@@ -102,6 +137,10 @@ async fn shown(pool: &PgPool, library: &DefinedLibrary) -> AppResult<LibrarySche
         row.live_source = s.live_source;
         row.daily_limit = s.daily_limit;
         row.repeat_hours = s.repeat_hours;
+        row.upgrades = s.upgrades;
+        row.replace_mode = s.replace_mode;
+        row.replace_limit = s.replace_limit;
+        row.keep_days = s.keep_days;
         row.revision = s.revision;
         row.changed_at = Some(s.changed_at);
         row.passed_at = s.passed_at;
@@ -138,7 +177,12 @@ pub(super) async fn schedules(
     }
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
-        Json(SearchSchedules { libraries, sources }),
+        Json(SearchSchedules {
+            libraries,
+            sources,
+            can_replace: s.engines.access.allows(PLACEMENT, PLACE)
+                && s.engines.access.allows(PLACEMENT, REPLACE_IMPORT),
+        }),
     ))
 }
 
@@ -155,10 +199,24 @@ pub(super) struct ScheduleRequest {
     daily_limit: i32,
     /// 6 to 2160.
     repeat_hours: i32,
+    /// Search for better files too. Left out: as saved, off without one.
+    #[serde(default)]
+    upgrades: Option<bool>,
+    /// `ask` or `auto`. Left out: as saved, `ask` without one.
+    #[serde(default)]
+    replace_mode: Option<String>,
+    /// 1 to 200. Left out: as saved.
+    #[serde(default)]
+    replace_limit: Option<i32>,
+    /// 1 to 365, or 0 to keep every original. Left out: as saved.
+    #[serde(default)]
+    keep_days: Option<i32>,
 }
 
 /// Save a library's schedule. The next pass, within a minute, goes by it. Turned off, a search
-/// going on sends nothing any more. Journaled as `search_schedule_changed`.
+/// going on sends nothing any more; back to `ask`, a replacement not yet with the placement worker
+/// waits for the owner. A new `keepDays` counts from now for the originals kept already. Journaled
+/// as `search_schedule_changed`.
 #[utoipa::path(put, path = "/api/v1/acquire/schedules/{library}", tag = "acquire",
     params(("library" = String, Path, description = "The Native library's id")),
     request_body = ScheduleRequest,
@@ -173,17 +231,33 @@ pub(super) async fn schedule_put(
     ApiJson(body): ApiJson<ScheduleRequest>,
 ) -> AppResult<Response> {
     caller.owner_only("Search schedules")?;
+    let actor = caller.actor();
+    let mut tx = s.journal.begin(&s.pool).await?;
+    let before = schedule::read(tx.conn(), &id).await?;
+    let saved = before.as_ref();
     let to = Settings {
         mode: body.mode,
         live_source: body.live_source,
         daily_limit: body.daily_limit,
         repeat_hours: body.repeat_hours,
+        upgrades: body
+            .upgrades
+            .unwrap_or_else(|| saved.is_some_and(|b| b.upgrades)),
+        replace_mode: body.replace_mode.unwrap_or_else(|| {
+            saved.map_or_else(|| schedule::ASK.into(), |b| b.replace_mode.clone())
+        }),
+        replace_limit: body
+            .replace_limit
+            .unwrap_or_else(|| saved.map_or(schedule::REPLACE_LIMIT, |b| b.replace_limit)),
+        keep_days: match body.keep_days {
+            None => saved.and_then(|b| b.keep_days),
+            Some(0) => None,
+            days => days,
+        },
     };
     if let Some(why) = to.refused() {
         return Err(AppError::bad_request(why));
     }
-    let actor = caller.actor();
-    let mut tx = s.journal.begin(&s.pool).await?;
     let library = defined::read(tx.conn(), &id)
         .await?
         .ok_or_else(|| AppError::not_found("This library does not exist."))?;
@@ -194,11 +268,10 @@ pub(super) async fn schedule_put(
     };
     // A library no longer Native keeps its schedule and can still turn it off.
     if let Some(problem) = refused(&library, kind, Asks::Change)
-        && (library.archived || to.mode != schedule::OFF)
+        && (library.archived || to.mode != schedule::OFF || to.replace_mode != schedule::ASK)
     {
         return Ok(problem);
     }
-    let before = schedule::read(tx.conn(), &id).await?;
     let Some(saved) = schedule::save(tx.conn(), &id, body.revision, &to, &actor).await? else {
         return Ok(conflict_of(
             "Schedule changed",
@@ -207,7 +280,9 @@ pub(super) async fn schedule_put(
     };
     let settings = |s: &schedule::Schedule| {
         json!({"mode": s.mode, "live_source": s.live_source, "daily_limit": s.daily_limit,
-            "repeat_hours": s.repeat_hours})
+            "repeat_hours": s.repeat_hours, "upgrades": s.upgrades,
+            "replace_mode": s.replace_mode, "replace_limit": s.replace_limit,
+            "keep_days": s.keep_days})
     };
     tx.append_one(event(
         "search_schedule_changed",
@@ -249,8 +324,10 @@ struct ScheduleResult {
     year: Option<i32>,
     season: Option<i32>,
     episode: Option<i32>,
-    /// False once it is held or no longer monitored.
+    /// False once it is held at its target or no longer monitored.
     wanted: bool,
+    /// Held below its target: the search was for a better file.
+    upgrade: bool,
     checked_at: DateTime<Utc>,
     /// `collected`, `direct` or `prowlarr`.
     source: Option<String>,
@@ -285,7 +362,8 @@ pub(super) async fn results(
         return Err(AppError::bad_request("Choose a page and one outcome."));
     }
     let mut rows: Vec<ScheduleResult> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT c.tmdb_id AS tmdb,t.title,t.year,c.season,c.episode,c.wanted,c.checked_at,c.source,
+        "SELECT c.tmdb_id AS tmdb,t.title,t.year,c.season,c.episode,c.wanted,c.upgrade,
+            c.checked_at,c.source,
             c.outcome,c.reason,c.release,c.act_id AS act,c.live_at,
             CASE WHEN c.wanted AND s.mode<>'off' AND s.live_source<>'none' THEN {} END AS live_again
          FROM native_search_checks c JOIN native_search_schedules s USING (library_id)
@@ -321,4 +399,143 @@ pub(super) async fn results(
             rows,
         }),
     ))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub(super) struct ReplacementsQuery {
+    page: Option<u32>,
+    /// Only those whose replaced file is still kept.
+    kept: Option<bool>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Replacements {
+    library: String,
+    page: u32,
+    more: bool,
+    rows: Vec<Replacement>,
+}
+
+/// One file that replaced another, and what became of the original.
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+struct Replacement {
+    /// The replacement's act, which names it to the way back.
+    act: i64,
+    import: i64,
+    tmdb: i64,
+    title: String,
+    season: Option<i32>,
+    episodes: Vec<i32>,
+    edition: Option<String>,
+    /// Without asking, by the library's setting.
+    automatic: bool,
+    /// Why the new file is better.
+    reason: String,
+    release: String,
+    /// The two file names, and their sizes.
+    original: String,
+    original_bytes: i64,
+    installed: String,
+    bytes: i64,
+    replaced_at: DateTime<Utc>,
+    /// `kept`: the original can come back; `returning`; `returned`: it did, and the replacement's
+    /// file is kept in its place; `removed`: the original is gone.
+    state: String,
+    /// When the kept file is removed. None: never, or it is gone.
+    goes_at: Option<DateTime<Utc>>,
+    released_at: Option<DateTime<Utc>>,
+    undone_at: Option<DateTime<Utc>>,
+    /// Why the original did not come back, or why the kept file stays.
+    problem: Option<String>,
+}
+
+/// The files replaced in a library, the newest first, with their kept originals.
+#[utoipa::path(get, path = "/api/v1/acquire/schedules/{library}/replacements", tag = "acquire",
+    params(("library" = String, Path, description = "The Native library's id"), ReplacementsQuery),
+    responses((status = 200, body = Replacements), (status = 400, body = ProblemDoc),
+        (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
+pub(super) async fn replacements(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<ReplacementsQuery>,
+) -> AppResult<impl IntoResponse> {
+    caller.owner_only("Native replacements")?;
+    let page = q.page.unwrap_or(1);
+    if page == 0 {
+        return Err(AppError::bad_request("Choose a page."));
+    }
+    let mut rows: Vec<Replacement> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT r.act_id AS act,r.import_id AS import,r.tmdb_id AS tmdb,r.title,r.season,r.episodes,
+            r.edition,r.automatic,r.reason,r.release,
+            regexp_replace(r.original,'^.*/','') AS original,r.original_bytes,
+            regexp_replace(r.installed,'^.*/','') AS installed,r.bytes,r.replaced_at,
+            CASE WHEN r.undone_at IS NOT NULL THEN 'returned'
+                 WHEN r.released_at IS NOT NULL THEN 'removed'
+                 WHEN u.state NOT IN ('failed','cancelled') THEN 'returning'
+                 ELSE 'kept' END AS state,
+            CASE WHEN r.released_at IS NULL AND r.kept_why IS NULL AND s.keep_days IS NOT NULL
+                 THEN {GOES_AT} END AS goes_at,
+            r.released_at,r.undone_at,
+            CASE WHEN u.state IN ('failed','cancelled') THEN coalesce(u.error,'Not brought back')
+                 ELSE r.kept_why END AS problem
+         FROM native_replacements r
+         LEFT JOIN native_search_schedules s ON s.library_id=r.library_id
+         LEFT JOIN acts u ON u.id=r.undo_act_id
+         WHERE r.library_id=$1 AND (NOT $2 OR r.released_at IS NULL)
+         ORDER BY r.replaced_at DESC,r.act_id DESC LIMIT $3 OFFSET $4"
+    )))
+    .bind(&id)
+    .bind(q.kept.unwrap_or(false))
+    .bind(PAGE + 1)
+    .bind((i64::from(page) - 1) * PAGE)
+    .fetch_all(&s.pool)
+    .await?;
+    let more = rows.len() > PAGE as usize;
+    rows.truncate(PAGE as usize);
+    for row in &mut rows {
+        for text in [
+            &mut row.title,
+            &mut row.reason,
+            &mut row.release,
+            &mut row.original,
+            &mut row.installed,
+        ] {
+            *text = backlog::label(std::mem::take(text));
+        }
+        row.problem = row.problem.take().map(backlog::label);
+    }
+    Ok((
+        [(header::CACHE_CONTROL, "private, no-store")],
+        Json(Replacements {
+            library: id,
+            page,
+            more,
+            rows,
+        }),
+    ))
+}
+
+/// Bring a replaced original back. The placement worker checks both files, returns the original to
+/// its name and keeps the replacement in its place. Nothing replaces that title by itself again
+/// until the owner does. Asked again while it is on its way, it changes nothing.
+#[utoipa::path(post, path = "/api/v1/acquire/replacements/{act}/undo", tag = "acquire",
+    params(("act" = i64, Path, description = "The replacement's act")),
+    responses((status = 202, description = "On its way to the placement worker"),
+        (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc),
+        (status = 403, body = ProblemDoc),
+        (status = 404, description = "No such replacement", body = ProblemDoc)))]
+pub(super) async fn replacement_undo(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(act): ApiPath<i64>,
+) -> AppResult<StatusCode> {
+    caller.owner_only("Native replacements")?;
+    let deps = crate::api::imports::deps(&s)?;
+    replaced::bring_back(&deps, act, &caller.actor()).await?;
+    Ok(StatusCode::ACCEPTED)
 }
