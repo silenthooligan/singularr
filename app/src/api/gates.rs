@@ -493,6 +493,7 @@ pub const GATES: &[Gate] = &[
         Does::Change("profiles"),
     ),
     gate_of("put", "/naming/{kind}", SETTINGS, Does::Change("naming")),
+    gate_of("get", "/requests/updates", SETTINGS, Does::Read),
     gate_of(
         "post",
         "/notifications/channels",
@@ -569,6 +570,11 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/journal/{id}/movie-duration"),
     ("get", "/journal/{id}/movie-history"),
     ("get", "/journal/{id}/movie-recycle-bin"),
+    ("get", "/requests/updates/{id}/preview"),
+    ("post", "/requests/updates/{id}/replay"),
+    ("get", "/requests/recipients"),
+    ("post", "/requests/recipients/{account}/invite"),
+    ("delete", "/requests/recipients/{id}"),
     ("get", "/requests/targets"),
     ("get", "/requests/targets/bindings"),
     ("put", "/requests/targets/bindings"),
@@ -900,6 +906,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner may simulate request policies.".to_owned())
             });
         }
+        if path.starts_with("/requests/recipients") || path.starts_with("/requests/updates/") {
+            return caller.owner_only("Request mail");
+        }
         return caller.owner_only(if path.starts_with("/requests/intents/{id}/episode") {
             "Episode request fulfillment"
         } else if path.starts_with("/requests/intents/{id}/") {
@@ -975,6 +984,11 @@ pub fn grant_line(method: &str, path: &str) -> String {
     {
         return "**Grant:** the owner's alone. A key never reads or changes the owner's account."
             .to_string();
+    }
+    if (path.starts_with("/requests/recipients") || path.starts_with("/requests/updates/"))
+        && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** the owner alone may manage request mail.".into();
     }
     if path.starts_with("/requests/intents/{id}/episode") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Import also requires the manager's import access."

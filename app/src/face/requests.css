@@ -229,3 +229,12 @@ p { margin: 0 0 var(--mq-3); }
     text-align: start;
   }
 }
+
+.rq-mail fieldset {
+  display: grid; gap: 12px; justify-items: start; padding: 16px 20px;
+  border: 1px solid var(--mq-line); border-radius: 10px; background: var(--mq-raised);
+}
+.rq-mail legend { font-weight: 650; }
+.rq-mail input[name="code"] { font: inherit; min-width: 34ch; padding: 8px; }
+.rq-updates li { display: grid; grid-template-columns: 16rem 1fr; gap: 24px; }
+.rq-updates .rq-facts { margin-block-start: 5px; }

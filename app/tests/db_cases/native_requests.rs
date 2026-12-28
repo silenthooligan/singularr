@@ -26,6 +26,8 @@ mod backlog;
 
 #[path = "policy_intake.rs"]
 mod policy_intake;
+#[path = "request_updates.rs"]
+mod request_updates;
 
 /// What a viewer asks for, as the portal writes it: the episode identified by its TMDB id.
 fn asked<'a>(
@@ -1867,6 +1869,15 @@ async fn search_again_on_a_failed_request_waits_for_its_own_search() {
     assert_eq!(answer["state"], "approved", "{answer}");
     pass(&fx.st).await;
     assert_eq!(portal.both(&fx.app, &token, id).await, "approved");
+    let updates = rs::updates::feed(pool, 0).await.unwrap();
+    assert_eq!(updates.last().unwrap().event, "request.reopened");
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|u| u.event == "request.approved")
+            .count(),
+        1
+    );
     assert_eq!(failures(pool, id).await, 1);
     let decisions = decided_for(pool, id).await;
     assert_eq!(decisions.len(), 2);

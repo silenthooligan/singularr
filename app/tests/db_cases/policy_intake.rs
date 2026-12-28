@@ -205,6 +205,10 @@ async fn policies_are_owner_only_versioned_and_independent_of_admission() {
         );
     }
     // Downgrading with active policy cannot silently turn legacy automatic approvals back on.
+    sqlx::raw_sql(include_str!("../../rollback/0122_request_updates.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0121_request_targets.sql"))
         .execute(pool)
         .await
@@ -242,6 +246,51 @@ async fn policies_are_owner_only_versioned_and_independent_of_admission() {
         .unwrap()
     );
     drop(conn);
+    portal.close(fx.t).await;
+}
+
+#[tokio::test]
+async fn request_updates_explain_the_actual_decision_after_a_trim_or_policy_change() {
+    let Some((fx, _dir)) = ready("request_decision_mail").await else {
+        return;
+    };
+    let portal = Portal::open(&fx.t).await;
+    let token = portal.viewer(&fx.t.pool, 5001, "Viewer", false).await;
+    save(&fx.app, &change(1), StatusCode::OK).await;
+    let id = portal
+        .ask(&fx.st, &token, "show", 1396, &[1, 2, 3], None)
+        .await;
+    let (status, body) = act(
+        &fx.app,
+        id,
+        "decline",
+        Some(json!({"reason":"Check with the owner."})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let timeline = rs::updates::inbox(&portal.face, &token, None)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(timeline[1].stage, "scopeChanged");
+    assert!(
+        timeline[1].summary().contains("limit"),
+        "{}",
+        timeline[1].summary()
+    );
+    assert_eq!(timeline[0].stage, "declined");
+    assert!(!timeline[0].summary().contains("limit"));
+    let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+    let mut revised = change(2);
+    revised["policy"]["defaults"]["movies"] = json!("review");
+    save(&fx.app, &revised, StatusCode::OK).await;
+    approve(&fx.app, id).await;
+    let timeline = rs::updates::inbox(&portal.face, &token, None)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(timeline[0].stage, "approved");
+    assert!(!timeline[0].summary().contains("automatically"));
     portal.close(fx.t).await;
 }
 
@@ -459,6 +508,10 @@ async fn disabling_rules_does_not_reorder_or_promote_earlier_requests() {
         decision(&fx.app, ids[2]).await["decision"]["verdict"],
         "decline"
     );
+    sqlx::raw_sql(include_str!("../../rollback/0122_request_updates.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0121_request_targets.sql"))
         .execute(pool)
         .await
@@ -731,6 +784,10 @@ async fn request_targets_separate_quality_permissions_receipts_and_delivery() {
         false
     );
     let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0122_request_updates.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     assert!(
         sqlx::raw_sql(include_str!("../../rollback/0121_request_targets.sql"))
             .execute(&mut *conn)
@@ -873,6 +930,17 @@ async fn request_targets_render_and_check_the_form_again_before_recording() {
         .unwrap()
         .remove(0);
     assert!(receipt.is_4k);
+    intents::process_new(pool, &fx.st.journal, &request_rules())
+        .await
+        .unwrap();
+    let (status, _, page) = send("GET", "/requests/updates", Some(&cookie), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert!(
+        page.contains("Request received") && page.contains("/movie/603?format=4k"),
+        "{page}"
+    );
+    let (_, _, page) = send("GET", "/requests/updates", Some(&other), None).await;
+    assert!(!page.contains("Request received") && !page.contains("/movie/603?format=4k"));
     let (status, _, page) = send("GET", "/movie/603?format=4k", Some(&cookie), None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!page.contains("Request this movie in 4K"));

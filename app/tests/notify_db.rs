@@ -1331,6 +1331,7 @@ async fn overlapping_demand_reports_make_one_signed_event_and_no_processing_work
     assert_eq!(send(report.clone()).await.0, StatusCode::UNAUTHORIZED);
     let mut conn = t.pool.acquire().await.unwrap();
     sqlx::raw_sql(concat!(
+        include_str!("../rollback/0122_request_updates.sql"),
         include_str!("../rollback/0121_request_targets.sql"),
         include_str!("../rollback/0120_request_approvals.sql"),
         include_str!("../rollback/0119_monitoring_transfer.sql"),
@@ -1604,6 +1605,7 @@ async fn replay_cannot_outlive_a_subscription_or_restart_a_retry_cycle() {
     {
         let mut conn = t.pool.acquire().await.unwrap();
         sqlx::raw_sql(concat!(
+            include_str!("../rollback/0122_request_updates.sql"),
             include_str!("../rollback/0121_request_targets.sql"),
             include_str!("../rollback/0120_request_approvals.sql"),
             include_str!("../rollback/0119_monitoring_transfer.sql"),

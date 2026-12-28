@@ -1115,6 +1115,57 @@ fn next_step(r: &FaceMyRequest) -> &'static str {
     }
 }
 
+pub(super) fn updates_page(
+    shell: &Shell<'_>,
+    updates: &[crate::requests::store::updates::Update],
+    mail: Option<&crate::requests::store::updates::MailSettings>,
+    saved: bool,
+) -> String {
+    let mut body = String::from(r#"<a href="/requests">My requests</a><h1>Updates</h1>"#);
+    if saved {
+        body.push_str(r#"<p class="rq-note" role="status">Email preferences saved.</p>"#)
+    }
+    if let Some(m) = mail {
+        let proof = if m.verified {
+            ""
+        } else {
+            r#"<p>Enter the code from your invitation within 15 minutes. Choose which updates to receive.</p><label>Verification code <input name="code" required maxlength="32" autocomplete="one-time-code" spellcheck="false"></label>"#
+        };
+        let check = |value| if value { " checked" } else { "" };
+        body.push_str(&format!(r#"<form class="rq-mail" method="post" action="/requests/updates"><input type="hidden" name="recipient" value="{}">
+            <fieldset><legend>Email updates</legend>{proof}
+            <label><input name="decisions" type="checkbox" value="yes"{}> Approvals, declines and changes to your selection</label>
+            <label><input name="availability" type="checkbox" value="yes"{}> Ready to watch, missing or delivery needs attention</label>
+            <button class="rq-button" type="submit">Save preferences</button>
+            <span class="rq-facts">Clear both to turn off email. Your updates stay here.</span></fieldset></form>"#,m.id,check(m.decisions),check(m.availability)));
+    } else {
+        body.push_str(r#"<p class="rq-facts">Email is off. Ask your server owner for an invitation to turn it on.</p>"#)
+    }
+    if updates.is_empty() {
+        body.push_str("<p>Your next request and its progress will appear here.</p>")
+    }
+    body.push_str(r#"<ol class="rq-list rq-updates" aria-label="Updates, newest first">"#);
+    for update in updates.iter().take(30) {
+        let kind = if update.kind == "show" {
+            "show"
+        } else {
+            "movie"
+        };
+        let format = if update.is_4k { "?format=4k" } else { "" };
+        body.push_str(&format!(r#"<li><span><strong>{}</strong><span class="rq-facts">{}</span></span>
+             <span><a href="/{kind}/{}{format}">{}</a><span class="rq-facts">{}</span></span></li>"#,
+             update.headline(),update.happened_at.format("%-d %b %Y · %H:%M UTC"),update.tmdb_id,esc(&update.subject()),esc(&update.summary())));
+    }
+    body.push_str("</ol>");
+    if updates.len() > 30 {
+        body.push_str(&format!(
+            r#"<a href="/requests/updates?before={}">Older updates</a>"#,
+            updates[29].id
+        ));
+    }
+    page(shell, "Updates", &body)
+}
+
 /// My requests: the person's own, newest first.
 pub fn my_requests(shell: &Shell<'_>, items: &[FaceMyRequest], message: Option<&str>) -> String {
     history_page(shell, items, message, 1, false)
@@ -1245,7 +1296,9 @@ pub(super) fn history_page(
     page(
         shell,
         "My requests",
-        &format!("<h1>My requests</h1>{note}{list}{nav}"),
+        &format!(
+            r#"<div class="rq-section-links"><h1>My requests</h1><a href="/requests/updates">Updates and email</a></div>{note}{list}{nav}"#
+        ),
     )
 }
 

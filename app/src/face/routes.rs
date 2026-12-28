@@ -199,6 +199,10 @@ pub fn router(state: FaceState) -> Router {
         .route("/movie/{tmdb}/request", post(movie_request))
         .route("/show/{tmdb}/request", post(show_request))
         .route("/requests", get(my_requests))
+        .route(
+            "/requests/updates",
+            get(request_updates).post(save_request_mail),
+        )
         .route("/assets/requests.css", get(stylesheet))
         .route("/assets/fonts/{file}", get(font))
         .route("/brand/{file}", get(brand))
@@ -1276,6 +1280,72 @@ async fn request_form(
         }
     };
     request_title(state, headers, &who, query.as_deref(), &body, kind, tmdb_id).await
+}
+
+async fn request_updates(
+    State(state): State<FaceState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let (me, token) = signed_in!(state, headers);
+    let before = q.get("before").and_then(|v| v.parse::<i64>().ok());
+    let (rules, items) = tokio::join!(
+        rules(&state),
+        requests_store::updates::inbox(&state.pool, &token, before)
+    );
+    let (updates, mail) = match items {
+        Ok(items) => items,
+        Err(e) => return failed(e, "request updates could not be read"),
+    };
+    html_response(
+        StatusCode::OK,
+        html::updates_page(
+            &shell(&me, rules.as_ref(), Here::MyRequests),
+            &updates,
+            mail.as_ref(),
+            q.contains_key("saved"),
+        ),
+    )
+}
+
+async fn save_request_mail(
+    State(state): State<FaceState>,
+    headers: HeaderMap,
+    req: Request,
+) -> Response {
+    if !is_same_origin(&state, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (_, token) = signed_in!(state, headers);
+    let Ok(body) = axum::body::to_bytes(req.into_body(), 1024).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let pairs = form_pairs(&String::from_utf8_lossy(&body));
+    let field = |key: &str| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.trim());
+    let Some(id) = field("recipient").and_then(|v| v.parse::<i64>().ok()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    match requests_store::updates::choose(
+        &state.pool,
+        &token,
+        id,
+        field("code"),
+        field("decisions") == Some("yes"),
+        field("availability") == Some("yes"),
+    )
+    .await
+    {
+        Ok(true) => see_other("/requests/updates?saved", &[]),
+        Ok(false) => html_response(
+            StatusCode::CONFLICT,
+            html::message(
+                None,
+                "Email settings unchanged",
+                "Check your code. If it expired, ask the server owner for another.",
+            ),
+        ),
+        Err(e) => failed(e, "email settings could not be saved"),
+    }
 }
 
 async fn my_requests(

@@ -154,3 +154,58 @@ To approve a standard request for a particular ready library, use `POST /api/v1/
 6. In **Requests**, check the target and open the request. When a standard request has several possible destinations, choose a verified library before approval. Two viewers can follow the same download on separate receipts. For a saved destination, Singularr waits for a readable Plex file in the right section, at the requested quality and matching the chosen cut or episode. A Plex listing describes server inventory. Each viewer still needs access to that library in Plex.
 
 A changed route, revision or policy can prevent a pending request from proceeding. Refresh the evidence first. If its original destination is no longer valid, decline the request with an explanation and ask the viewer to submit a new one after setup. To clear one route, send its current kind, quality and binding revision with `"clear": true` and `"confirm": true`, omitting `selection`. This does not recall downloads or delete receipts. The database rollback refuses to erase configured routes and saved receipts. Restore a verified backup from before the change if a downgrade is necessary.
+
+## Follow a request
+
+**Before upgrading**, check Notifications and let pending email finish. Older queued emails have no saved channel revision. The new worker refuses to send them because it cannot confirm the destination is still the one the owner approved. Review any refused messages after the upgrade.
+
+Sign in with Plex and open **My requests → Updates and email**. Updates show when Singularr received a request, which seasons it kept, and what happens next. If a request needs attention, open **My requests** for the owner's explanation. A server error stays with the owner. Availability means the server lists the selection. Plex library sharing still determines who can play it.
+
+The inbox starts with new Singularr requests. Seerr keeps sending its own notifications while it manages a request. No webhook, mail server or approval bridge is needed for the inbox. A change of account access or portal revision can hide an earlier timeline. Upgrading an existing portal also requires applying the supplied Requests role script again so the restricted login can read the two new views and submit preferences.
+
+### Verify an email recipient
+
+Email is optional. The owner needs a working SMTP server. Try this with a disposable mailbox first.
+
+1. Create a dedicated email channel under Notifications with one recipient and **no event subscriptions**. Enable it. Keep the household's normal notification channels separate. Use a separate channel for each viewer.
+2. In the owner API, find the viewer's Plex account number in `GET /api/v1/requests/viewers` and the channel's `id` and `updatedAt` in `GET /api/v1/notifications`. The owner must have configured the destination.
+3. Send `POST /api/v1/requests/recipients/{account}/invite` with `channelId`, `revision` set to that exact timestamp, and `confirm` set to true. This sends a code immediately. It expires after 15 minutes. The address is never taken from a Plex profile.
+4. The recipient signs in with the matching Plex account, opens **My requests → Updates and email**, pastes the code and chooses **Approvals** or **Ready to watch**, or both. Clearing both stops email. This applies to future updates only.
+5. Check `GET /api/v1/requests/recipients` as the owner. A changed channel or stale Plex access invalidates delivery. To replace an invitation, remove the old recipient with `DELETE /api/v1/requests/recipients/{id}` and verify again. Use the recipient number from the list for deletion.
+
+A restored workspace cancels unsent private mail and clears recipient verification. Review access and invite recipients again after recovery. This prevents an old backup from repeating mail the original server may already have delivered.
+
+### Read updates from another application
+
+Use a key with a settings read grant for `GET /api/v1/requests/updates?after=0`. The response contains up to 100 entries in ascending cursor order. Save each cursor after processing it and request the next batch using `after`. Within this installation, deduplicate by `id` and retain the largest cursor seen per `requestId` when displaying the current state. Process older deliveries for history only. Delivery status can change without a new cursor. Read the same page again to refresh the audit.
+
+Each version 1 entry identifies the media kind, TMDB number, quality, selection, kept seasons, request number, event time and delivery status. It contains no viewer name, account number, server address, message body or transport response.
+
+| Event | Meaning |
+| --- | --- |
+| `request.created` | Intake recorded the request. |
+| `request.scopeChanged` | Only the seasons listed in `kept` remain. |
+| `request.approved`, `request.declined`, `request.withdrawn` | A decision was recorded. Retrying a search does not approve twice. |
+| `request.reopened` | An approved request can be searched again. This does not send a second approval. |
+| `request.downloading`, `request.importing` | The approved selection is on its way. |
+| `request.available`, `request.unavailable` | The server lists the selection or no longer lists it in full. |
+| `request.failed` | The owner needs to check fulfillment. This is separate from an email failure. |
+
+A local episode fulfilled through Sonarr also records approval, import and Plex verification. Withdrawal is reserved for the viewer cancellation workflow. A failed recheck of a previously confirmed episode can report unavailable. Automatic removal checks for an entire Singularr library are still pending.
+
+For optional push delivery, subscribe a signed webhook to **Singularr request updates** (`request.updates`). Its version 1 envelope carries the same entries in `journal.updates`. A single decision can create two entries, such as received and declined. A channel subscribed to both the timeline and an overlapping request notification receives one timeline delivery for that journal event. The saved webhook can be replayed independently. Neither notification route starts fulfillment.
+
+### Diagnose an email
+
+The owner can preview the subject and body with `GET /api/v1/requests/updates/{id}/preview`. Use the numeric cursor in the URL. Preview sends nothing.
+
+| Mail state | Next step |
+| --- | --- |
+| `off` | No verified subscription covered this event. |
+| `pending` | Wait for the notification worker. |
+| `sent` | The SMTP server accepted the message. Delivery to an inbox can take longer. |
+| `refused` | Check the server. The owner can retry the latest refused update with `POST /api/v1/requests/updates/{id}/replay`, the current `attempts` count and `confirm` set to true. |
+| `uncertain` | A send started and its final answer has not been recorded. Check the mail server. Singularr will not resend this message. |
+| `cancelled` | The recipient, channel, permission or preference changed, or a backup was restored. |
+
+For a database downgrade, make a verified backup before stopping both services. The rollback removes the private timeline and refuses to drop configured recipients or attempted deliveries. Use a verified backup from before the change when the rollback refuses.

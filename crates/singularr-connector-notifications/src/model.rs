@@ -354,6 +354,12 @@ pub const GROUPS: &[(&str, &str)] = &[
 
 /// Every event a channel can subscribe to, by group.
 pub const EVENTS: &[EventSpec] = &[
+    ev(
+        "request.updates",
+        "requests",
+        "Singularr request updates",
+        Tone::Info,
+    ),
     ev("request.created", "requests", "Request created", Tone::Info),
     ev(
         "request.approved",

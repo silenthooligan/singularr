@@ -39,7 +39,12 @@ pub fn webhook_signature(secret: &str, delivery: &str, timestamp: i64, body: &[u
     format!("v1={}", hex::encode(mac.finalize().into_bytes()))
 }
 
-fn mail(checked: &Checked, subject: String, text: String, html: String) -> Result<Mail, String> {
+pub(super) fn mail(
+    checked: &Checked,
+    subject: String,
+    text: String,
+    html: String,
+) -> Result<Mail, String> {
     let from = Mailbox::parse(checked.text("from").unwrap_or_default())
         .map_err(|_| "The channel has no sender".to_string())?;
     let to: Vec<Mailbox> = checked

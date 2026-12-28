@@ -17,6 +17,7 @@ pub mod approvals;
 mod passes;
 mod portal;
 pub mod targets;
+pub mod updates;
 
 pub use portal::*;
 
@@ -1146,7 +1147,15 @@ pub const REQUEST_SESSIONS: FaceGrant = FaceGrant {
 /// Every view the portal reads: the one list its statements below, its readiness
 /// ([`face_ready`]), the role script's grants and the doctor's reading of the role
 /// ([`role_state`]) are made from or checked against.
-pub const FACE_READS: [FaceGrant; 12] = [
+pub const FACE_READS: [FaceGrant; 14] = [
+    FaceGrant {
+        relation: "face_request_mail",
+        columns: "id, verified, decisions, availability",
+    },
+    FaceGrant {
+        relation: "face_request_updates",
+        columns: "id, intent_id, stage, happened_at, kind, tmdb_id, title, is_4k, episode_number, seasons, kept, decision",
+    },
     FaceGrant {
         relation: "face_target_parts",
         columns: "kind, tmdb_id, is_4k, season_number, episode_number",
@@ -1171,7 +1180,14 @@ pub const FACE_READS: [FaceGrant; 12] = [
 ];
 
 /// Every table the portal inserts into, each from a sequence `<table>_id_seq`.
-pub const FACE_INSERTS: [FaceGrant; 2] = [REQUEST_INTENTS, REQUEST_SESSIONS];
+pub const FACE_INSERTS: [FaceGrant; 3] = [
+    REQUEST_INTENTS,
+    REQUEST_SESSIONS,
+    FaceGrant {
+        relation: "request_mail_choices",
+        columns: "recipient, proof, decisions, availability",
+    },
+];
 
 /// The sign-out's function (migration 0062), the one function the portal calls.
 pub const END_FACE_SESSION: &str = "public.end_face_session()";

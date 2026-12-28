@@ -368,6 +368,9 @@ pub const KINDS: &[(&str, &str)] = &[
     ("request_fulfilled", "request.fulfilled"),
     ("request_intent_shadowed", "request.asked"),
     ("request_intent_failed", "request.unreadable"),
+    ("request_recipient_invited", "request.recipient_invited"),
+    ("request_recipient_removed", "request.recipient_removed"),
+    ("request_mail_retried", "request.mail_retried"),
     ("request_account_removed", "account.removed"),
     ("album_added", "album.added"),
     ("album_removed", "album.removed"),
@@ -1385,6 +1388,9 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ => gone.to_string(),
             }
         }
+        "request_recipient_invited" => "Sent a viewer an email verification code".into(),
+        "request_recipient_removed" => "Removed a request email recipient".into(),
+        "request_mail_retried" => "Queued a refused request email for another attempt".into(),
         "request_target_saved" => format!(
             "{} {} request destination {}",
             if text(b, "kind") == Some("movie") {

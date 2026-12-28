@@ -15524,6 +15524,178 @@
         }
       }
     },
+    "/api/v1/requests/recipients": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Inspect verification and subscription status. Addresses and codes stay private.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "recipients",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RequestRecipient"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/recipients/{account}/invite": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Send one verification code to a dedicated saved email channel. The signed-in\nrecipient must confirm the code in the portal and select which updates to receive.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "invite",
+        "parameters": [
+          {
+            "name": "account",
+            "in": "path",
+            "description": "Plex account number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Invite"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/recipients/{id}": {
+      "delete": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Remove this invitation or verified recipient and cancel any outstanding email.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "remove",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Recipient number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests/removals": {
       "post": {
         "tags": [
@@ -15706,6 +15878,208 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TargetBinding"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/updates": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Read up to 100 changes in cursor order. Persist the last cursor only after\nprocessing the batch. No viewer name, message body, code or channel is exposed.",
+        "description": "**Grant:** `settings`, whole or narrowed.",
+        "operationId": "feed",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Last processed cursor. Omit on first read.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RequestUpdate"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/updates/{id}/preview": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Preview the exact subject and plain text without attempting delivery.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "preview",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Update cursor",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestLetter"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/updates/{id}/replay": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Requeue a definitively refused message if it is still current. The request itself never runs again.",
+        "description": "**Grant:** the owner alone may manage request mail.",
+        "operationId": "replay",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Update cursor",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Replay"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "boolean"
                 }
               }
             }
@@ -33016,6 +33390,28 @@
           }
         }
       },
+      "Invite": {
+        "type": "object",
+        "required": [
+          "channelId",
+          "revision",
+          "confirm"
+        ],
+        "properties": {
+          "channelId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "additionalProperties": false
+      },
       "JobDeadline": {
         "type": "object",
         "required": [
@@ -44402,137 +44798,19 @@
       "Replay": {
         "type": "object",
         "required": [
-          "version",
-          "sources"
+          "attempts",
+          "confirm"
         ],
         "properties": {
-          "checkedPolicyHash": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "checkedProfile": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "checkedRevision": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "edition": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "episode": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
-          },
-          "excludedByClient": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 0
-          },
-          "historical": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/DecisionAssessment"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "holdingChanged": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "library": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "preview": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/DecisionAssessment"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "previewUnavailable": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "revision": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64"
-          },
-          "season": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int32"
-          },
-          "source": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "sources": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/DecisionSource"
-            }
-          },
-          "title": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "trigger": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "unavailable": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "version": {
+          "attempts": {
             "type": "integer",
-            "format": "int32",
-            "minimum": 0
+            "format": "int32"
+          },
+          "confirm": {
+            "type": "boolean"
           }
-        }
+        },
+        "additionalProperties": false
       },
       "ReplayDelivery": {
         "type": "object",
@@ -45177,6 +45455,21 @@
           }
         }
       },
+      "RequestLetter": {
+        "type": "object",
+        "required": [
+          "subject",
+          "body"
+        ],
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        }
+      },
       "RequestMedia": {
         "type": "string",
         "enum": [
@@ -45240,6 +45533,48 @@
           }
         },
         "additionalProperties": false
+      },
+      "RequestRecipient": {
+        "type": "object",
+        "required": [
+          "id",
+          "account",
+          "channelId",
+          "current",
+          "verified",
+          "decisions",
+          "availability",
+          "expiresAt"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "availability": {
+            "type": "boolean"
+          },
+          "channelId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "current": {
+            "type": "boolean"
+          },
+          "decisions": {
+            "type": "boolean"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "verified": {
+            "type": "boolean"
+          }
+        }
       },
       "RequestRuleView": {
         "type": "object",
@@ -45529,6 +45864,95 @@
           "revision": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "RequestUpdate": {
+        "type": "object",
+        "required": [
+          "version",
+          "id",
+          "cursor",
+          "requestId",
+          "event",
+          "at",
+          "kind",
+          "tmdbId",
+          "is4k",
+          "seasons",
+          "kept",
+          "mailState",
+          "attempts"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "attemptedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "cursor": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "episodeNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "event": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "Stable across delivery attempts. De-duplicate by this ID within the installation."
+          },
+          "is4k": {
+            "type": "boolean"
+          },
+          "kept": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "kind": {
+            "type": "string"
+          },
+          "mailState": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
           }
         }
       },

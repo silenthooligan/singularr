@@ -487,6 +487,27 @@ fn every_kind() -> Vec<Event> {
                    "title": "Breaking Bad", "tmdb": 1396}),
         ),
         ev(
+            "request_recipient_invited",
+            "request_recipient",
+            "9",
+            "user:owner@example.org",
+            json!({"channel_id":8}),
+        ),
+        ev(
+            "request_recipient_removed",
+            "request_recipient",
+            "9",
+            "user:owner@example.org",
+            json!({}),
+        ),
+        ev(
+            "request_mail_retried",
+            "request_update",
+            "8",
+            "user:owner@example.org",
+            json!({"after_attempt":1}),
+        ),
+        ev(
             "request_intent_shadowed",
             "request_intent",
             "2",
