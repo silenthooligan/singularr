@@ -569,6 +569,9 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
+    ("post", "/imports"),
+    ("get", "/imports/{id}/match"),
+    ("post", "/imports/{id}/match"),
     ("post", "/imports/{id}/upgrade"),
     (
         "get",
@@ -885,6 +888,11 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner may read this title image.".to_owned())
             });
         }
+        if matches!(path, "/imports" | "/imports/{id}/match") {
+            return caller
+                .owner_only("Importing by hand")
+                .map_err(|_| AppError::Forbidden("Only the owner can import by hand.".into()));
+        }
         if path == "/imports/{id}/upgrade" {
             return caller.owner_only("Native replacements").map_err(|_| {
                 AppError::Forbidden("Only the owner can replace an imported file.".into())
@@ -1124,6 +1132,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     {
         return "**Grant:** the owner's alone. Only the owner may read this title image."
             .to_owned();
+    }
+    if matches!(path, "/imports" | "/imports/{id}/match") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. Only the owner can import by hand.".into();
     }
     if path == "/imports/{id}/upgrade" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Confirmation needs both placement actions, place and replace-import.".into();

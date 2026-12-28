@@ -225,6 +225,23 @@ In a library Singularr manages, open the title and choose **Rename or delete** b
 
 Scripts can read `GET /api/v1/acquire/libraries/{library}/files` and send the files with their `review` to `POST /api/v1/acquire/libraries/{library}/files/changes`, with the owner's session. `POST /api/v1/acquire/file-changes/{id}/undo` takes a change back.
 
+## Import a finished download by hand
+
+A download that Singularr did not start, or whose files it could not tell, can still go into a library Singularr manages. Open its menu or its details on **Downloads** and select **Import manually**, or **Match files** when the import waits for a match. Only the owner can.
+
+1. Choose the library, the title and, for a show, the season. **Read files** looks at the download and changes nothing.
+2. Check what each video is: its edition, or its episode. Choose the last episode too when one file holds several. Every file shows its new name, or why it cannot go in.
+3. **Import** places the selected files. The others stay in the download.
+
+- A file the quality profile refuses can go in with **Import anyway**, while the library holds no file in its place.
+- A file that is better than the one held is a replacement. It is imported by itself and reviewed like any other replacement.
+- A file that is no better than the one held stays out.
+- Executables, disc images and files that cannot be read are never imported.
+
+The download must be finished, in the download folder, and in no manager's queue. The placement worker copies the files, so a torrent keeps seeding.
+
+A download that holds only archives waits ten minutes for another tool to unpack them. A torrent unpacked in its own folder is imported from there.
+
 ## Following a series without Sonarr
 
 On desktop, open **Downloads → Wanted → Shows**. Pick the Singularr library, series and season. A series choice covers later regular seasons. Specials start off. A season choice overrides the series and an episode choice overrides both. Changing a broader choice replaces the narrower choices beneath it, so review exceptions before changing a whole season.

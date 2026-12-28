@@ -1,30 +1,6 @@
 //! The helpers the test modules share: recorded engines, states and routers, acts, the portal's role.
 use super::*;
 
-/// Undo later changes before exercising rollback 0110 and its predecessors.
-pub(super) const BACK_TO_0110: &str = concat!(
-    include_str!("../../rollback/0130_library_file_changes.sql"),
-    include_str!("../../rollback/0129_library_replacements.sql"),
-    include_str!("../../rollback/0128_scheduled_search.sql"),
-    include_str!("../../rollback/0127_request_watchlists.sql"),
-    include_str!("../../rollback/0126_request_issues.sql"),
-    include_str!("../../rollback/0125_request_availability.sql"),
-    include_str!("../../rollback/0124_viewer_withdrawals.sql"),
-    include_str!("../../rollback/0123_seerr_migration.sql"),
-    include_str!("../../rollback/0122_request_updates.sql"),
-    include_str!("../../rollback/0121_request_targets.sql"),
-    include_str!("../../rollback/0120_request_approvals.sql"),
-    include_str!("../../rollback/0119_monitoring_transfer.sql"),
-    include_str!("../../rollback/0118_plex_enrollment.sql"),
-    include_str!("../../rollback/0117_readable_episode_parts.sql"),
-    include_str!("../../rollback/0116_episode_identity.sql"),
-    include_str!("../../rollback/0115_section_evidence.sql"),
-    include_str!("../../rollback/0114_native_decisions.sql"),
-    include_str!("../../rollback/0113_manager_connections.sql"),
-    include_str!("../../rollback/0112_demand_events.sql"),
-    include_str!("../../rollback/0111_webhook_replays.sql")
-);
-
 /// Every area but these, whole: a key that may do everything else.
 pub(super) fn all_but(areas: &[Area]) -> Vec<Grant> {
     Area::EACH

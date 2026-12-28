@@ -4,7 +4,7 @@
 use super::model::{Named, Replaced};
 use super::replacements::AUTOMATIC;
 use super::{
-    FileRow, Found, ImportDeps, ImportRow, Matched, Naming, Next, Verdict, Verified, commit,
+    FileRow, Found, ImportDeps, ImportRow, Matched, Naming, Next, Title, Verdict, Verified, commit,
     conventions, decide, examine, hold, mapped, matching, name, store, title_of, verify,
 };
 use crate::core::error::{AppError, AppResult};
@@ -132,6 +132,36 @@ impl AssessedTitle {
     }
 }
 
+/// Whether the file's match holds: the same one the names give now, or, for a file the owner
+/// matched by hand, episodes the season still lists.
+fn matches_still(deps: &ImportDeps, row: &ImportRow, file: &FileRow, title: &Title) -> bool {
+    if file.by_hand() {
+        return if row.show() {
+            file.season == row.season
+                && !file.episodes.is_empty()
+                && file.episodes.iter().all(|e| title.listed.contains(e))
+        } else {
+            file.cut.is_some()
+        };
+    }
+    let mut examined = file.clone();
+    examined.state = "examined".into();
+    examined.cut = None;
+    examined.episodes.clear();
+    examined.season = None;
+    let Matched::Files(rematched) =
+        matching::match_files(row, vec![examined], title, &deps.editions)
+    else {
+        return false;
+    };
+    rematched.first().is_some_and(|f| {
+        f.state == "matched"
+            && f.episodes == file.episodes
+            && f.season == file.season
+            && f.cut == file.cut
+    })
+}
+
 async fn check(
     deps: &ImportDeps,
     row: &ImportRow,
@@ -185,22 +215,7 @@ async fn check(
     let (title, record) = title_of(deps, &effective)
         .await?
         .map_err(|w| AppError::bad_request(w.reason))?;
-    let mut examined = file.clone();
-    examined.state = "examined".into();
-    examined.cut = None;
-    examined.episodes.clear();
-    examined.season = None;
-    let Matched::Files(rematched) =
-        matching::match_files(row, vec![examined], &title, &deps.editions)
-    else {
-        return Err(ambiguous());
-    };
-    if !rematched.first().is_some_and(|f| {
-        f.state == "matched"
-            && f.episodes == file.episodes
-            && f.season == file.season
-            && f.cut == file.cut
-    }) {
+    if !matches_still(deps, row, file, &title) {
         return Err(ambiguous());
     }
     let found =

@@ -274,6 +274,7 @@ fn as_import(
         closed_at: None,
         closed_why: None,
         replace_problem: None,
+        matched_by: None,
     }
 }
 

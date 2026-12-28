@@ -16,6 +16,8 @@ change settings or behavior.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set
 - Automatic search for upgrades, and automatic replacement of a movie or episode file with a better one, within a daily limit
 - **Replaced files** lists each original and can bring it back
+- Import a finished download by hand from **Downloads**, or say what its files are when they could not be matched
+- A torrent that another tool unpacked in its folder is imported. One with only archives waits ten minutes for that.
 - Rename a title's files to your file rule, or delete them, from its page in a library Singularr manages. Subtitles go with their video, and each change can be taken back.
 
 ## 0.4.3 (beta)

@@ -149,6 +149,16 @@ fn told(
     Err(mine.label)
 }
 
+/// The match of an import the owner started, as a suggestion: each file keeps what its name says
+/// it is, and waits for the owner.
+pub fn suggested(matched: Matched) -> Vec<FileRow> {
+    let (Matched::Files(mut files) | Matched::Unmatched(_, mut files)) = matched;
+    for f in files.iter_mut().filter(|f| f.state == "matched") {
+        f.state = "unmatched".to_string();
+    }
+    files
+}
+
 fn unmatch(f: &mut FileRow, why: &str) {
     f.state = "unmatched".to_string();
     f.reason = Some(why.to_string());

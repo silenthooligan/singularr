@@ -225,8 +225,12 @@ fn refusal(words: &str, bytes: u64) -> Wait {
     }
 }
 
-/// Who asked for what an import places: the grab's actor; the pass for an import no act names.
+/// Who asked for what an import places: the owner who matched its files by hand, else the grab's
+/// actor; the pass for an import no act names.
 async fn actor_of(pool: &PgPool, row: &ImportRow) -> Result<String, sqlx::Error> {
+    if let Some(owner) = &row.matched_by {
+        return Ok(owner.clone());
+    }
     let Some(act) = row.grab_act_id else {
         return Ok(ACTOR.to_string());
     };

@@ -140,6 +140,7 @@ fn facts_of(file: &FileRow, parsed: &ParsedRelease, ctx: &Context<'_>) -> Facts 
         let first = file.episodes.first().copied();
         facts.season = file.season.map(i64::from);
         facts.episode = first.map(i64::from);
+        facts.last_episode = file.episodes.last().copied().map(i64::from);
         facts.episode_title = ctx
             .record
             .episode_titles
@@ -184,6 +185,9 @@ fn reads_back(
         if back.season.map(i32::from) != file.season || episodes != file.episodes {
             return Err(add("{Season} and {Episode}"));
         }
+    }
+    if parsed.quality().is_none() {
+        return Err(NO_QUALITY.to_string());
     }
     if back.quality() != parsed.quality() || facts.quality_title.is_none() {
         return Err(add("{Quality}"));

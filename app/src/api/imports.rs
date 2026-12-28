@@ -13,6 +13,7 @@ use crate::core::error::{AppError, AppResult};
 use crate::core::model::{Area, Need, Page, Paging};
 use crate::core::schema::ProblemDoc;
 use crate::engines::access::{PLACE, PLACEMENT};
+use crate::import::manual::{ImportAsk, MatchAsk, MatchChoices, MatchReview};
 use crate::import::model::{ImportQuery, ImportView};
 use crate::import::upgrade::{UpgradeAsk, UpgradeReview};
 use crate::import::{self, Asked, store};
@@ -246,6 +247,63 @@ async fn import_upgrade(
     ))
 }
 
+/// Import a finished download no grab names: the library, the title and, for a show, the season.
+/// The download is examined, then the import waits for the match of its files. Nothing is placed
+/// before that match is confirmed.
+#[utoipa::path(post, path = "/api/v1/imports", tag = "acquire", request_body = ImportAsk,
+    responses((status = 201, body = ImportView),
+        (status = 400, description = "The download is not finished, a manager's queue claims it, another import of it is open, its folder is not its own, or the library takes no import", body = ProblemDoc),
+        (status = 404, body = ProblemDoc), (status = 403, body = ProblemDoc),
+        (status = 401, body = ProblemDoc)))]
+async fn import_start(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(ask): ApiJson<ImportAsk>,
+) -> AppResult<Response> {
+    caller.owner_only("Importing by hand")?;
+    let deps = deps(&state)?;
+    let row = import::manual::start(&deps, ask, &caller.actor()).await?;
+    Ok((StatusCode::CREATED, Json(one(&state, row.id).await?)).into_response())
+}
+
+/// What the files of an import can be matched to: the season's episodes or the editions, and
+/// each video with what its name says it is.
+#[utoipa::path(get, path = "/api/v1/imports/{id}/match", tag = "acquire",
+    params(("id" = i64, Path, description = "The import's id")),
+    responses((status = 200, body = MatchChoices), (status = 404, body = ProblemDoc),
+        (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn import_match_choices(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+) -> AppResult<Json<MatchChoices>> {
+    caller.owner_only("Importing by hand")?;
+    let deps = deps(&state)?;
+    Ok(Json(
+        import::manual::choices(&deps, id, &caller.actor()).await?,
+    ))
+}
+
+/// Match the files of an import by hand. The first call previews each file's decision and its
+/// new name. Send the unchanged preview back in confirm to import the files.
+#[utoipa::path(post, path = "/api/v1/imports/{id}/match", tag = "acquire",
+    params(("id" = i64, Path, description = "The import's id")), request_body = MatchAsk,
+    responses((status = 200, body = MatchReview), (status = 404, body = ProblemDoc),
+        (status = 400, description = "The match cannot be made, or the import, a file, the library or the policy changed since the preview", body = ProblemDoc),
+        (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn import_match(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(ask): ApiJson<MatchAsk>,
+) -> AppResult<Json<MatchReview>> {
+    caller.owner_only("Importing by hand")?;
+    let deps = deps(&state)?;
+    Ok(Json(
+        import::manual::review(&deps, id, ask, &caller.actor()).await?,
+    ))
+}
+
 /// The import with the settings as they are, for what the owner asks of a library's file.
 pub(super) fn deps(state: &AppState) -> AppResult<import::ImportDeps> {
     if !state.config.sync.enabled {
@@ -270,8 +328,12 @@ pub(super) fn deps(state: &AppState) -> AppResult<import::ImportDeps> {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/activity/deliveries", get(deliveries))
-        .route("/imports", get(imports_list))
+        .route("/imports", get(imports_list).post(import_start))
         .route("/imports/{id}", get(import_get))
+        .route(
+            "/imports/{id}/match",
+            get(import_match_choices).post(import_match),
+        )
         .route("/imports/{id}/upgrade", post(import_upgrade))
         .route("/imports/{id}/retry", post(import_retry))
         .route("/imports/{id}/cancel", post(import_cancel))
@@ -285,7 +347,10 @@ pub fn router() -> Router<AppState> {
     paths(
         delivery::deliveries,
         imports_list,
+        import_start,
         import_get,
+        import_match_choices,
+        import_match,
         import_upgrade,
         import_retry,
         import_cancel,
@@ -296,6 +361,15 @@ pub fn router() -> Router<AppState> {
     components(schemas(
         UpgradeAsk,
         UpgradeReview,
+        ImportAsk,
+        MatchAsk,
+        MatchChoices,
+        MatchReview,
+        crate::import::manual::MatchFile,
+        crate::import::manual::MatchedFile,
+        crate::import::manual::FileChoice,
+        crate::import::manual::EpisodeChoice,
+        crate::import::manual::EditionChoice,
         Delivery,
         Step,
         ImportView,

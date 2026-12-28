@@ -414,7 +414,7 @@ async fn title_artwork_belongs_to_the_current_record_and_owner() {
     );
     // A custom viewer role retains its original SELECT and no access to the table.
     let mut conn = t.pool.acquire().await.unwrap();
-    sqlx::raw_sql(super::support::BACK_TO_0110)
+    sqlx::raw_sql(crate::rollbacks::back_to(110))
         .execute(&mut *conn)
         .await
         .unwrap();

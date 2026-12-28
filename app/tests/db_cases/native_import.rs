@@ -644,6 +644,16 @@ async fn an_archive_alone_is_refused() {
     grab(&fx, &film("films", "EEEE1"), "confirmed", true).await;
     download(&fx, "EEEE1", &fx.content(FILM), 1.0).await;
     settle(&fx.deps).await;
+    // A tool may unpack it: ten minutes, then it is refused.
+    let (row, _) = only(fx.pool()).await;
+    assert_eq!(row.wait_class.as_deref(), Some("unpacking"));
+    sqlx::query(
+        "UPDATE native_imports SET created_at = created_at - interval '10 minutes', next_look_at = NULL",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    settle(&fx.deps).await;
     let (row, files) = only(fx.pool()).await;
     assert_eq!(
         (row.state.as_str(), row.closed_why.as_deref()),

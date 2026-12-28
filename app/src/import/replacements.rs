@@ -104,7 +104,7 @@ struct Waiting {
 async fn replace(deps: &ImportDeps) -> Result<usize, sqlx::Error> {
     let waiting: Vec<Waiting> = sqlx::query_as(
         "SELECT i.id,min(f.ordinal) AS ordinal,i.library_id,i.kind,i.tmdb_id,i.season,i.episodes,
-            (SELECT actor FROM acts a WHERE a.id=i.grab_act_id) AS actor
+            coalesce(i.matched_by,(SELECT actor FROM acts a WHERE a.id=i.grab_act_id)) AS actor
          FROM native_imports i JOIN native_search_schedules s ON s.library_id=i.library_id
          JOIN native_import_files f ON f.import_id=i.id AND f.state='decided' AND f.reason=$1
          WHERE i.state='decided' AND i.wait_class='upgrade_held' AND s.replace_mode='auto'

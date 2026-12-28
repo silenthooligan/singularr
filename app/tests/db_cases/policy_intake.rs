@@ -205,43 +205,7 @@ async fn policies_are_owner_only_versioned_and_independent_of_admission() {
         );
     }
     // Downgrading with active policy cannot silently turn legacy automatic approvals back on.
-    sqlx::raw_sql(include_str!("../../rollback/0130_library_file_changes.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0129_library_replacements.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0128_scheduled_search.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0127_request_watchlists.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0126_request_issues.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0125_request_availability.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0123_seerr_migration.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0122_request_updates.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0121_request_targets.sql"))
+    sqlx::raw_sql(crate::rollbacks::back_to(120))
         .execute(pool)
         .await
         .unwrap();
@@ -540,43 +504,7 @@ async fn disabling_rules_does_not_reorder_or_promote_earlier_requests() {
         decision(&fx.app, ids[2]).await["decision"]["verdict"],
         "decline"
     );
-    sqlx::raw_sql(include_str!("../../rollback/0130_library_file_changes.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0129_library_replacements.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0128_scheduled_search.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0127_request_watchlists.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0126_request_issues.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0125_request_availability.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0123_seerr_migration.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0122_request_updates.sql"))
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0121_request_targets.sql"))
+    sqlx::raw_sql(crate::rollbacks::back_to(120))
         .execute(pool)
         .await
         .unwrap();
@@ -848,39 +776,7 @@ async fn request_targets_separate_quality_permissions_receipts_and_delivery() {
         false
     );
     let mut conn = pool.acquire().await.unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0130_library_file_changes.sql"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0129_library_replacements.sql"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0128_scheduled_search.sql"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0127_request_watchlists.sql"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0126_request_issues.sql"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0125_request_availability.sql"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0123_seerr_migration.sql"))
-        .execute(&mut *conn)
-        .await
-        .unwrap();
-    sqlx::raw_sql(include_str!("../../rollback/0122_request_updates.sql"))
+    sqlx::raw_sql(crate::rollbacks::back_to(121))
         .execute(&mut *conn)
         .await
         .unwrap();
@@ -897,30 +793,14 @@ async fn request_targets_separate_quality_permissions_receipts_and_delivery() {
 
 async fn check_preference_downgrade(pool: &sqlx::PgPool) {
     let mut conn = pool.acquire().await.unwrap();
-    let downgrade = include_str!("../../rollback/0130_library_file_changes.sql")
-        .trim_end()
-        .trim_end_matches("COMMIT;");
-    sqlx::raw_sql(downgrade).execute(&mut *conn).await.unwrap();
-    let downgrade = include_str!("../../rollback/0129_library_replacements.sql")
-        .trim_end()
-        .trim_end_matches("COMMIT;");
-    sqlx::raw_sql(downgrade).execute(&mut *conn).await.unwrap();
-    let downgrade = include_str!("../../rollback/0128_scheduled_search.sql")
-        .trim_end()
-        .trim_end_matches("COMMIT;");
-    sqlx::raw_sql(downgrade).execute(&mut *conn).await.unwrap();
-    let downgrade = include_str!("../../rollback/0127_request_watchlists.sql")
-        .trim_end()
-        .trim_end_matches("COMMIT;");
-    sqlx::raw_sql(downgrade).execute(&mut *conn).await.unwrap();
-    let downgrade = include_str!("../../rollback/0126_request_issues.sql")
-        .trim_end()
-        .trim_end_matches("COMMIT;");
-    sqlx::raw_sql(downgrade).execute(&mut *conn).await.unwrap();
-    let downgrade = include_str!("../../rollback/0125_request_availability.sql")
-        .trim_end()
-        .trim_end_matches("COMMIT;");
-    sqlx::raw_sql(downgrade).execute(&mut *conn).await.unwrap();
+    // Everything after 0124 in one open transaction.
+    for script in crate::rollbacks::scripts_after(124) {
+        let open = script.trim_end().trim_end_matches("COMMIT;").to_string();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(open))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
     let err = sqlx::raw_sql(include_str!("../../rollback/0124_viewer_withdrawals.sql"))
         .execute(&mut *conn)
         .await

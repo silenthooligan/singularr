@@ -4247,6 +4247,72 @@
             }
           }
         }
+      },
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Import a finished download no grab names: the library, the title and, for a show, the season.\nThe download is examined, then the import waits for the match of its files. Nothing is placed\nbefore that match is confirmed.",
+        "description": "**Grant:** the owner's alone. Only the owner can import by hand.",
+        "operationId": "import_start",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportAsk"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The download is not finished, a manager's queue claims it, another import of it is open, its folder is not its own, or the library takes no import",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/imports/{id}": {
@@ -4439,6 +4505,153 @@
           },
           "409": {
             "description": "The import does not wait for Plex",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/imports/{id}/match": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "What the files of an import can be matched to: the season's episodes or the editions, and\neach video with what its name says it is.",
+        "description": "**Grant:** the owner's alone. Only the owner can import by hand.",
+        "operationId": "import_match_choices",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The import's id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchChoices"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Match the files of an import by hand. The first call previews each file's decision and its\nnew name. Send the unchanged preview back in confirm to import the files.",
+        "description": "**Grant:** the owner's alone. Only the owner can import by hand.",
+        "operationId": "import_match",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The import's id",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MatchAsk"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchReview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The match cannot be made, or the import, a file, the library or the policy changed since the preview",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -27979,6 +28192,10 @@
               "null"
             ],
             "format": "int32"
+          },
+          "vacant": {
+            "type": "boolean",
+            "description": "The library holds no file in its place: no file of the episode, or of the cut."
           }
         }
       },
@@ -29354,6 +29571,22 @@
         },
         "additionalProperties": false
       },
+      "EditionChoice": {
+        "type": "object",
+        "description": "An edition of the list.",
+        "required": [
+          "key",
+          "label"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
       "EditionHolding": {
         "type": "object",
         "description": "One file that holds an edition of a title: a copy an engine tracks, or a file in the\ntitle's folder that no engine tracks (listed, never acted on).",
@@ -29780,6 +30013,25 @@
           },
           "verify": {
             "type": "boolean"
+          }
+        }
+      },
+      "EpisodeChoice": {
+        "type": "object",
+        "description": "An episode of the import's season.",
+        "required": [
+          "number"
+        ],
+        "properties": {
+          "number": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
@@ -30850,6 +31102,65 @@
             "type": "integer",
             "description": "How many sets of files went to the placement worker: each moves together or not at all.",
             "minimum": 0
+          }
+        }
+      },
+      "FileChoice": {
+        "type": "object",
+        "description": "A video of the download the owner can match, with what its name says it is.",
+        "required": [
+          "ordinal",
+          "name",
+          "suggested",
+          "episodes"
+        ],
+        "properties": {
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The edition, by its key."
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "ordinal": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it was not told by itself, or refused."
+          },
+          "seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Its running time."
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "suggested": {
+            "type": "boolean",
+            "description": "Its name says what it is."
           }
         }
       },
@@ -33969,6 +34280,42 @@
           }
         }
       },
+      "ImportAsk": {
+        "type": "object",
+        "description": "A finished download to import, and what it is.",
+        "required": [
+          "client",
+          "downloadId",
+          "library",
+          "tmdbId"
+        ],
+        "properties": {
+          "client": {
+            "type": "string",
+            "description": "The download client, by integration id, and the download's id there."
+          },
+          "downloadId": {
+            "type": "string"
+          },
+          "library": {
+            "type": "string",
+            "description": "A library Singularr manages."
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "A show's season; none for a movie."
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "ImportEvidence": {
         "type": "object",
         "required": [
@@ -34075,6 +34422,10 @@
           "episodes"
         ],
         "properties": {
+          "confirmed": {
+            "type": "boolean",
+            "description": "The owner takes it though the quality profile refuses it."
+          },
           "decision": {
             "oneOf": [
               {
@@ -34127,7 +34478,7 @@
               "string",
               "null"
             ],
-            "description": "`id`, `name` or `release`: what identified the title."
+            "description": "`id`, `name` or `release`: what identified the title; `hand`: the owner."
           },
           "mode": {
             "type": [
@@ -34357,7 +34708,11 @@
             "items": {
               "type": "string"
             },
-            "description": "What the owner can do now: `retry`, `cancel`, `use-current`. None of them once a file is\nplaced; only `retry`, a look now, while one is placing."
+            "description": "What the owner can do now: `match`, `retry`, `cancel`, `use-current`. None of them once a\nfile is placed; only `retry`, a look now, while one is placing."
+          },
+          "byHand": {
+            "type": "boolean",
+            "description": "Started by the owner: no grab names the download."
           },
           "client": {
             "type": "string",
@@ -38518,6 +38873,203 @@
           }
         }
       },
+      "MatchAsk": {
+        "type": "object",
+        "description": "The files to import; those left out are not imported.",
+        "required": [
+          "revision",
+          "files"
+        ],
+        "properties": {
+          "confirm": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MatchReview",
+                "description": "Omit to preview. Return exactly that preview to import the files."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MatchFile"
+            }
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The import's revision, as read."
+          }
+        },
+        "additionalProperties": false
+      },
+      "MatchChoices": {
+        "type": "object",
+        "description": "What an import's files can be matched to.",
+        "required": [
+          "import",
+          "revision",
+          "kind",
+          "title",
+          "episodes",
+          "editions",
+          "files"
+        ],
+        "properties": {
+          "editions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EditionChoice"
+            }
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EpisodeChoice"
+            }
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileChoice"
+            }
+          },
+          "import": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "title": {
+            "type": "string"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "MatchFile": {
+        "type": "object",
+        "description": "What one file of the download is.",
+        "required": [
+          "ordinal"
+        ],
+        "properties": {
+          "accept": {
+            "type": "boolean",
+            "description": "Import it though the quality profile refuses it. Only where the library holds no file in\nits place."
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A movie's edition, by its key. Omit it for the standard one."
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "A show's episodes, one after another, of the import's season."
+          },
+          "ordinal": {
+            "type": "integer",
+            "format": "int32"
+          }
+        },
+        "additionalProperties": false
+      },
+      "MatchReview": {
+        "type": "object",
+        "description": "What a match would do.",
+        "required": [
+          "import",
+          "revision",
+          "library",
+          "libraryRevision",
+          "profile",
+          "policy",
+          "title",
+          "tmdbId",
+          "files",
+          "ready",
+          "queued"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MatchedFile"
+            }
+          },
+          "import": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "library": {
+            "type": "string"
+          },
+          "libraryRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "policy": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "queued": {
+            "type": "boolean",
+            "description": "Written: the import goes on by itself."
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "Every file can be placed, or it is one replacement: the match can be confirmed."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "MatchView": {
         "type": "object",
         "description": "A file of the library a rule matches.",
@@ -38554,6 +39106,81 @@
             "$ref": "#/components/schemas/RunTitle"
           }
         }
+      },
+      "MatchedFile": {
+        "type": "object",
+        "description": "One file as it would be imported.",
+        "required": [
+          "ordinal",
+          "name",
+          "version",
+          "episodes",
+          "outcome",
+          "acceptable"
+        ],
+        "properties": {
+          "acceptable": {
+            "type": "boolean",
+            "description": "The quality profile refuses it, and it can be imported all the same (`accept`)."
+          },
+          "decision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The decision in words: `No file held`, `Not an upgrade`."
+          },
+          "destination": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The edition, by its key."
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "ordinal": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`place`; `replace`: a better file than the library's, confirmed on its own; `not_needed`:\nnot better than the library's; `refused`; `waits`."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it is not placed."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name it gets, and where it goes, in full."
+          },
+          "version": {
+            "type": "string",
+            "description": "The file's version: another one is another file."
+          }
+        },
+        "additionalProperties": false
       },
       "Membership": {
         "type": "string",
@@ -41586,7 +42213,11 @@
                   "items": {
                     "type": "string"
                   },
-                  "description": "What the owner can do now: `retry`, `cancel`, `use-current`. None of them once a file is\nplaced; only `retry`, a look now, while one is placing."
+                  "description": "What the owner can do now: `match`, `retry`, `cancel`, `use-current`. None of them once a\nfile is placed; only `retry`, a look now, while one is placing."
+                },
+                "byHand": {
+                  "type": "boolean",
+                  "description": "Started by the owner: no grab names the download."
                 },
                 "client": {
                   "type": "string",

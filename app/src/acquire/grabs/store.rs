@@ -449,7 +449,8 @@ pub async fn one(pool: &PgPool, act: i64) -> Result<Option<GrabRow>, sqlx::Error
 }
 
 /// The downloads of one client that a grab names, each with the catalog's title the grab was
-/// for and the release's name: a grab whose act failed or was cancelled names none.
+/// for and the release's name: a grab whose act failed or was cancelled names none. One the
+/// owner imported by hand is named by that import, until it is canceled.
 pub async fn claimed(
     pool: &PgPool,
     client: &str,
@@ -459,11 +460,17 @@ pub async fn claimed(
         return Ok(Vec::new());
     }
     sqlx::query_as(
-        "SELECT DISTINCT ON (g.download_id) g.download_id, g.title_id, g.release
-         FROM native_grabs g JOIN acts a ON a.id = g.act_id
-         WHERE g.client = $1 AND g.download_id = ANY($2)
-           AND a.state NOT IN ('failed', 'cancelled')
-         ORDER BY g.download_id, g.act_id DESC",
+        "SELECT DISTINCT ON (c.download_id) c.download_id, c.title_id, c.release
+         FROM (SELECT g.download_id, g.title_id, g.release, g.act_id, false AS by_hand
+               FROM native_grabs g JOIN acts a ON a.id = g.act_id
+               WHERE g.client = $1 AND g.download_id = ANY($2)
+                 AND a.state NOT IN ('failed', 'cancelled')
+               UNION ALL
+               SELECT i.download_id, i.title_id, i.release, i.id, true
+               FROM native_imports i
+               WHERE i.client = $1 AND i.download_id = ANY($2)
+                 AND i.grab_act_id IS NULL AND i.state <> 'cancelled') c
+         ORDER BY c.download_id, c.by_hand, c.act_id DESC",
     )
     .bind(client)
     .bind(ids)

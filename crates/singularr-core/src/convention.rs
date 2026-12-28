@@ -272,6 +272,9 @@ pub struct Facts {
     pub group: Option<String>,
     pub season: Option<i64>,
     pub episode: Option<i64>,
+    /// The last episode of a file that holds several, one after another: `S01E01-E02`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_episode: Option<i64>,
     pub episode_title: Option<String>,
 }
 
@@ -771,6 +774,12 @@ fn render_parts(parts: &[Part], facts: &Facts) -> (String, bool) {
                         out.push_str(&format!("{v:0>pad$}", pad = *pad));
                     } else {
                         out.push_str(&v);
+                    }
+                    if name == "Episode"
+                        && let Some(last) = facts.last_episode
+                        && facts.episode.is_some_and(|first| last > first)
+                    {
+                        out.push_str(&format!("-E{last:0>pad$}", pad = *pad));
                     }
                     out.push_str(after);
                 }

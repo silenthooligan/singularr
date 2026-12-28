@@ -188,7 +188,7 @@
     const [word, tone, why] = fileState(f, imp);
     const d = f.decision;
     const facts = [['Size', f.size != null ? fmt.size(f.size) : '', ''], [imp.kind === 'show' ? 'Episode' : 'Edition', imp.kind === 'show' ? episodes(f) : f.edition || '', ''],
-      ['Decision', d ? d.label : '', d && d.score != null ? `Score ${fmt.num(d.score)}` : ''], ['Import mode', f.mode || '', '']].filter(x => x[1]);
+      ['Decision', d ? d.label : '', f.confirmed ? 'Import anyway' : d && d.score != null ? `Score ${fmt.num(d.score)}` : ''], ['Import mode', f.mode || '', '']].filter(x => x[1]);
     return html`<article class="mq-file ac-import-file" data-import-file="${f.ordinal}" data-file-state="${f.state}">
       <div class="mq-file-head"><div class="mq-file-id"><b>${KIND[f.kind] || f.kind}</b>${dot(word, tone)}</div></div>
       <div class="mq-file-name">${icon('file', 'mq-icon--sm')}<code>${f.name}</code></div>
@@ -217,14 +217,14 @@
       ${aside.length ? html`<details class="mq-why ac-import-aside"><summary>${MQ.plural(aside.length, 'file set aside', 'files set aside')}</summary>
         <ul>${aside.map(f => html`<li><code>${f.name}</code><small>${f.reason || KIND[f.kind] || f.kind}</small></li>`)}</ul></details>` : ''}`;
   };
-  const IMPORT_ACT = { retry: ['Retry', 'refresh', 'Retry requested'], cancel: ['Cancel import', 'x', 'Import canceled'],
+  const IMPORT_ACT = { match: ['Match files', 'check'], retry: ['Retry', 'refresh', 'Retry requested'], cancel: ['Cancel import', 'x', 'Import canceled'],
     scan: ['Scan again', 'refresh', 'Scan requested'], check: ['Check again', 'search', 'Checking Plex'] };
-  /* Retry leads where the import stopped on something the owner can change; in motion, or at a stop that needs nothing of
+  /* Match files leads where the owner has to say what the files are. Retry leads where the import stopped on something the owner can change; in motion, or at a stop that needs nothing of
      the owner, it only asks for a look. */
-  const importButtons = imp => MQ.join(['scan', 'check', 'retry', 'cancel'].filter(a => imp.actions.includes(a))
+  const importButtons = imp => MQ.join(['match', 'scan', 'check', 'retry', 'cancel'].filter(a => imp.actions.includes(a) && (a !== 'match' || MQ.caller?.kind === 'owner'))
     .map(a => (a === 'scan'
       ? MQ.actBtn(IMPORT_ACT.scan[0], { icon: IMPORT_ACT.scan[1], primary: true, needs: 'plex', action: 'scan', data: 'data-import-act="scan"' })
-      : html`<button type="button" class="mq-btn${a === 'retry' && imp.reason && !imp.expected ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`)));
+      : html`<button type="button" class="mq-btn${a === 'match' || (a === 'retry' && imp.reason && !imp.expected && !imp.actions.includes('match')) ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`)));
   async function reviewUpgrade(q, button, drawer) {
     if (!actionable(q) || MQ.caller?.kind !== 'owner') return;
     const ordinal = Number(button.dataset.reviewUpgrade);
@@ -275,10 +275,18 @@
       MQ.toast('Replacement queued. Check the import for its receipt.', 'ok');
     });
   }
+  /* An import by hand, or the match of one whose files could not be told. */
+  function manualImport(q, d) {
+    if (!actionable(q)) return;
+    const matching = q.import?.actions.includes('match');
+    d?.close();
+    MQ.manualImport.open({ download: matching && !q.import.byHand ? null : q, importId: matching ? q.import.id : null, done: () => reread() });
+  }
   const changingImports = new Set();
   const importUrl = (imp, action) => '/imports/' + encodeURIComponent(imp.id) + '/' + action
     + (['retry','cancel'].includes(action) && Number.isSafeInteger(imp.revision) ? '?revision=' + imp.revision : '');
   async function importAct(q, act, d) {
+    if (act === 'match') { manualImport(q, d); return; }
     if (!actionable(q) || !q.import?.actions.includes(act) || changingImports.has(q.import.id)) return;
     const latest = currentDownload(q).import;
     if (latest.updatedAt !== q.import.updatedAt || !latest.actions.includes(act)) {
@@ -378,7 +386,7 @@
         ${q.trace?.length ? html`<h4>Score</h4>${MQ.trace(q.trace, q.score)}` : ''}
         ${q.timeline?.length ? html`<h4>Timeline</h4><ol class="mq-timeline">${q.timeline.map(e => html`<li><time>${fmt.datetime(e.at)}</time><div data-tone="${TONE[e.stage] || (e.stage === 'requested' ? 'warn' : 'mute')}"><b>${MQ.state(e.stage).label}</b><p>${e.detail || ''}</p></div></li>`)}</ol>` : ''}`,
       foot: imp ? html`${importButtons(imp)}${queueActs(q)}`
-        : html`${q.refusal ? '' : MQ.act(st === 'attention' ? 'Search again' : 'Pause', { icon: st === 'attention' ? 'refresh' : 'pause', primary: st === 'attention', needs: st === 'attention' ? 'manager' : 'downloads', kind })}${queueActs(q)}`,
+        : html`${!q.managerId && !MQ.manualImport.blocked(q) ? html`<button type="button" class="mq-btn mq-btn--primary" data-manual>${icon('folder', 'mq-icon--sm')}Import manually</button>` : ''}${q.refusal ? '' : MQ.act(st === 'attention' ? 'Search again' : 'Pause', { icon: st === 'attention' ? 'refresh' : 'pause', primary: st === 'attention', needs: st === 'attention' ? 'manager' : 'downloads', kind })}${queueActs(q)}`,
       onClose: MQ.table.unmark,
     });
     if (q.deliveryAct) MQ.delivery?.attach($('[data-job]', d.el), {act:q.deliveryAct});
@@ -394,6 +402,7 @@
       const ia = e.target.closest('[data-import-act]'); if (ia) { importAct(q, ia.dataset.importAct, d); return; }
       if (e.target.closest('[data-storage-size]')) { d.close(); return; }
       if (e.target.closest('[data-qimport]')) { importAnyway(q, d); return; }
+      if (e.target.closest('[data-manual]')) { manualImport(q, d); return; }
       const rm = e.target.closest('[data-qremove]'); if (rm) removeDownload(q, rm.dataset.qremove === '1', d);
     });
   }
@@ -402,13 +411,15 @@
     const kind = kindOf(q);
     const canImport = !!q.manager && MQ.mayAct('manager', kind, 'import');
     const canRemove = !!q.manager && MQ.mayAct('manager', kind, 'remove');
+    const matching = q.import?.actions.includes('match'), held = MQ.manualImport.blocked(q);
     const removeTip = canRemove ? undefined : MQ.needTip('manager', kind, 'remove');
     return MQ.menu(btn, [
       { label: 'Open details', icon: 'panel', onClick: () => queueDrawer(q) }, { label: 'Open title', icon: kind, href: MQ.link(q.title.id) }, '-',
       { label: 'Pause', icon: 'pause', disabled: true, tip: MQ.needTip('downloads') }, { label: 'Search again', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', kind) },
-      q.refusal ? { label: 'Import anyway', icon: 'download', disabled: !canImport, tip: canImport ? undefined : MQ.needTip('manager', kind, 'import'), onClick: () => importAnyway(q) } : { label: 'Import manually', icon: 'folder', disabled: true, tip: MQ.needTip('manager', kind) }, '-',
+      q.refusal ? { label: 'Import anyway', icon: 'download', disabled: !canImport, tip: canImport ? undefined : MQ.needTip('manager', kind, 'import'), onClick: () => importAnyway(q) } : null,
+      q.refusal && held && !matching ? null : { label: matching ? 'Match files' : 'Import manually', icon: 'folder', disabled: !matching && !!held, tip: matching ? undefined : held || undefined, onClick: () => manualImport(q) }, '-',
       { label: 'Remove', icon: 'x', tone: 'bad', disabled: !canRemove, tip: removeTip, onClick: () => removeDownload(q, false) }, { label: 'Remove and blocklist', icon: 'shield', tone: 'bad', disabled: !canRemove, tip: removeTip, onClick: () => removeDownload(q, true) },
-    ], { align: 'end' });
+    ].filter(Boolean), { align: 'end' });
   };
 
   /* ----------------------------------------------------------------- history */

@@ -10,13 +10,14 @@ const IMPORT: &str = "SELECT i.id, i.grab_act_id, i.client, i.download_id, i.lib
         i.library_revision, i.kind, i.tmdb_id, i.title_id, i.title, i.year, i.season, i.episodes,
         i.edition, i.profile, i.request_id, i.intent_id, i.release, i.protocol, i.content_path,
         i.size_bytes, i.save_path, i.state, i.wait_class, i.wait_reason, i.waiting_since,
-        i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why, i.replace_problem
+        i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why, i.replace_problem,
+        i.matched_by
     FROM native_imports i";
 
 const FILE: &str = "SELECT f.import_id, f.ordinal, f.relative, f.source, f.size_bytes, f.version,
         f.print, f.links, f.kind, f.probe, f.season, f.episodes, f.cut, f.cut_label, f.matched_by,
-        f.decision, f.destination, f.convention, f.state, f.reason, f.content, f.placement,
-        f.act_id, f.receipt, f.placed_at, f.plex_item, f.plex_part, f.plex_edition, f.in_server_at
+        f.decision, f.destination, f.convention, f.state, f.reason, f.confirmed_by, f.content,
+        f.placement, f.act_id, f.receipt, f.placed_at, f.plex_item, f.plex_part, f.plex_edition, f.in_server_at
     FROM native_import_files f";
 
 /// An import for every completed download a confirmed grab names that no import names yet, with
@@ -56,10 +57,78 @@ pub async fn start(conn: &mut PgConnection) -> Result<Vec<ImportRow>, sqlx::Erro
              i.episodes, i.edition, i.profile, i.request_id, i.intent_id, i.release, i.protocol,
              i.content_path, i.size_bytes, i.save_path, i.state, i.wait_class, i.wait_reason,
              i.waiting_since, i.revision, i.created_at, i.updated_at, i.closed_at, i.closed_why,
-             i.replace_problem",
+             i.replace_problem, i.matched_by",
     )
     .fetch_all(conn)
     .await
+}
+
+/// An import the owner starts for a download no grab names, from the row as it would be, with the
+/// download's added time as listed. `None`: another import by hand of the download is open.
+pub async fn start_by_hand(
+    conn: &mut PgConnection,
+    row: &ImportRow,
+    added: Option<DateTime<Utc>>,
+) -> Result<Option<ImportRow>, sqlx::Error> {
+    let id: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO native_imports (client, download_id, download_added_at, library_id,
+             library_revision, kind, tmdb_id, title_id, title, year, season, episodes, profile,
+             release, protocol, content_path, size_bytes, save_path)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+         ON CONFLICT DO NOTHING RETURNING id",
+    )
+    .bind(&row.client)
+    .bind(&row.download_id)
+    .bind(added)
+    .bind(&row.library_id)
+    .bind(row.library_revision)
+    .bind(&row.kind)
+    .bind(row.tmdb_id)
+    .bind(row.title_id)
+    .bind(&row.title)
+    .bind(row.year)
+    .bind(row.season)
+    .bind(&row.episodes)
+    .bind(&row.profile)
+    .bind(&row.release)
+    .bind(&row.protocol)
+    .bind(&row.content_path)
+    .bind(row.size_bytes)
+    .bind(&row.save_path)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match id {
+        Some(id) => lock(conn, id).await,
+        None => Ok(None),
+    }
+}
+
+/// Whether another import of the download is open.
+pub async fn another_open(
+    conn: &mut PgConnection,
+    client: &str,
+    download: &str,
+    id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM native_imports
+          WHERE client = $1 AND download_id = $2 AND id <> $3 AND closed_at IS NULL)",
+    )
+    .bind(client)
+    .bind(download)
+    .bind(id)
+    .fetch_one(conn)
+    .await
+}
+
+/// Who matched an import's files by hand, in the transaction that writes the match.
+pub async fn matched_by(conn: &mut PgConnection, id: i64, actor: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE native_imports SET matched_by = $2 WHERE id = $1")
+        .bind(id)
+        .bind(actor)
+        .execute(conn)
+        .await
+        .map(|_| ())
 }
 
 /// The open imports a pass takes: those looked at longest ago first, at most `limit`, but none
@@ -196,6 +265,7 @@ pub async fn write(conn: &mut PgConnection, id: i64, w: &Write<'_>) -> Result<()
              closed_at = CASE WHEN $2 = ANY($5) THEN coalesce(closed_at, now()) END,
              closed_why = CASE WHEN $2 = ANY($5) THEN $6 END,
              content_path = $7, size_bytes = $8, library_revision = $9,
+             matched_by = CASE WHEN $2 <> 'found' THEN matched_by END,
              next_look_at = CASE WHEN retried_at IS NULL OR retried_at <= looked_at
                                  THEN now() + make_interval(secs => $10::float8) END,
              revision = revision + 1, updated_at = now()
@@ -233,8 +303,8 @@ pub async fn put_files(
         let mut qb = QueryBuilder::<Postgres>::new(
             "INSERT INTO native_import_files (import_id, ordinal, relative, source, size_bytes,
                  version, print, links, kind, probe, season, episodes, cut, cut_label, matched_by,
-                 decision, destination, convention, state, reason, content, placement, act_id,
-                 receipt, placed_at) ",
+                 decision, destination, convention, state, reason, confirmed_by, content,
+                 placement, act_id, receipt, placed_at) ",
         );
         qb.push_values(chunk, |mut b, f| {
             b.push_bind(id)
@@ -257,6 +327,7 @@ pub async fn put_files(
                 .push_bind(&f.convention)
                 .push_bind(&f.state)
                 .push_bind(&f.reason)
+                .push_bind(&f.confirmed_by)
                 .push_bind(&f.content)
                 .push_bind(&f.placement)
                 .push_bind(f.act_id)
@@ -437,9 +508,10 @@ pub struct Listed {
     pub owner: Option<String>,
     /// In the category the grab sent it to.
     pub category_kept: bool,
-    /// The instance the grab named: for a torrent, added when its first listing said. A time
-    /// that reads as none on one side only is unknown: not the same. A client that gives no time
-    /// at all ties nothing, and the import goes on.
+    /// The instance the grab named, or the one listed when the owner started the import: for a
+    /// torrent, added when that listing said. A time that reads as none on one side only is
+    /// unknown: not the same. A client that gives no time at all ties nothing, and the import
+    /// goes on.
     pub same: bool,
 }
 
@@ -451,15 +523,21 @@ pub async fn listed(pool: &PgPool, row: &ImportRow) -> Result<Option<Listed>, sq
                 (g.act_id IS NULL
                  OR nullif(d.category, '') IS NOT DISTINCT FROM nullif(g.category, ''))
                     AS category_kept,
-                (g.act_id IS NULL OR g.protocol = 'usenet'
-                 OR g.download_added_at IS NOT DISTINCT FROM d.added_at) AS same
+                (d.protocol = 'usenet'
+                 OR CASE WHEN g.act_id IS NOT NULL
+                         THEN g.download_added_at IS NOT DISTINCT FROM d.added_at
+                         WHEN i.id IS NOT NULL
+                         THEN i.download_added_at IS NOT DISTINCT FROM d.added_at
+                         ELSE true END) AS same
          FROM downloads d
          LEFT JOIN native_grabs g ON g.act_id = $3
+         LEFT JOIN native_imports i ON i.id = $4 AND i.grab_act_id IS NULL
          WHERE d.client = $1 AND d.hash = $2 AND d.absent_since IS NULL",
     )
     .bind(&row.client)
     .bind(&row.download_id)
     .bind(row.grab_act_id)
+    .bind(row.id)
     .fetch_optional(pool)
     .await
 }

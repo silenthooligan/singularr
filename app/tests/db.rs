@@ -107,6 +107,9 @@ mod manager_connection;
 mod manager_imports;
 #[path = "db_cases/managers.rs"]
 mod managers;
+#[cfg(target_os = "linux")]
+#[path = "db_cases/manual_import.rs"]
+mod manual_import;
 #[path = "db_cases/metadata.rs"]
 mod metadata;
 #[path = "db_cases/monitoring_transfer.rs"]
@@ -202,6 +205,8 @@ mod requests_recovery;
 mod requests_speed;
 #[path = "db_cases/restore_hold.rs"]
 mod restore_hold;
+#[path = "db_cases/rollbacks.rs"]
+mod rollbacks;
 #[path = "db_cases/settings.rs"]
 mod settings;
 #[path = "db_cases/show_browse.rs"]

@@ -535,7 +535,7 @@ async fn check_delay_rollback(name: &str, held: bool) {
     }
     // This fixture starts on the full application schema. Undo the
     // newer, unrelated fields before exercising the 0102 rollback.
-    sqlx::raw_sql(super::support::BACK_TO_0110)
+    sqlx::raw_sql(crate::rollbacks::back_to(110))
         .execute(pool)
         .await
         .unwrap();
