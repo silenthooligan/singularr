@@ -10,6 +10,8 @@ pub mod model;
 pub mod rules;
 
 #[cfg(feature = "ssr")]
+pub use store::approvals;
+#[cfg(feature = "ssr")]
 pub mod connected;
 #[cfg(feature = "ssr")]
 pub mod discover;

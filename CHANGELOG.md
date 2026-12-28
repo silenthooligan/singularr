@@ -5,6 +5,8 @@ change settings or behavior.
 
 ## Unreleased
 
+- Owners can [apply household rules](docs/household-requests.md#apply-household-rules) to new Singularr requests. Each decision records its limits and scope. Existing installations start with these rules off.
+
 - Owners can preview movie, season, episode and 4K request policies with sample viewer and quota data. [Test a policy](docs/household-requests.md#preview-a-request-policy).
 
 ## 0.4.2 (beta)

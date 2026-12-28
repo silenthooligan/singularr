@@ -5,6 +5,7 @@ use super::{
     routes::{ApiJson, ApiPath},
     state::AppState,
 };
+use crate::requests::approvals::{self, ApprovalChange, ApprovalReceipt, ApprovalSettings};
 use crate::requests::policy::{RequestDecision, RequestSimulation};
 use crate::requests::store::{PolicyChange, PortalPolicy};
 use crate::{
@@ -344,6 +345,53 @@ async fn save_policy(
     Ok(reply(store::portal_policy(&state.pool, id).await?))
 }
 
+/// Read the current household approval rules, groups and viewer overrides.
+#[utoipa::path(get, path="/api/v1/requests/policies",tag="requests",responses(
+    (status=200,body=ApprovalSettings),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn approval_settings(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> AppResult<Response> {
+    caller.owner_only("Request policies")?;
+    Ok(reply(approvals::settings(&state.pool).await?))
+}
+
+/// Replace approval rules for future Singularr requests. Never grants access or switches manager.
+#[utoipa::path(put, path="/api/v1/requests/policies",tag="requests", request_body=ApprovalChange,
+    responses((status=200,body=ApprovalSettings),(status=400,body=ProblemDoc),
+    (status=401,body=ProblemDoc),(status=403,body=ProblemDoc),(status=409,body=ProblemDoc)))]
+async fn save_approval_settings(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(change): ApiJson<ApprovalChange>,
+) -> AppResult<Response> {
+    caller.owner_only("Request policies")?;
+    change.policy.validate().map_err(AppError::bad_request)?;
+    match approvals::save(&state.pool, &state.journal, &caller.actor(), change).await? {
+        Some(saved) => Ok(reply(saved)),
+        None => Ok(super::config::conflict_of(
+            "Review request policies",
+            "Refresh the current revision and confirm any change to active rules.",
+        )),
+    }
+}
+
+/// Explain one saved policy decision with the original limits and current approval eligibility.
+#[utoipa::path(get, path="/api/v1/requests/policies/decisions/{id}",tag="requests",
+    params(("id"=i64,Path)),responses((status=200,body=ApprovalReceipt),
+    (status=401,body=ProblemDoc),(status=403,body=ProblemDoc),(status=404,body=ProblemDoc)))]
+async fn approval_receipt(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiPath(id): ApiPath<i64>,
+) -> AppResult<Response> {
+    caller.owner_only("Request policies")?;
+    let decision = approvals::receipt(&state.pool, id)
+        .await?
+        .ok_or_else(|| AppError::not_found("No policy decision was recorded for this request."))?;
+    Ok(reply(decision))
+}
+
 /// Test a draft against hypothetical viewer access, reservations and usage. Never applies a decision.
 #[utoipa::path(post,path="/api/v1/requests/policies/simulate",tag="requests",
     request_body=RequestSimulation,responses(
@@ -363,6 +411,11 @@ async fn simulate_policy(
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/requests/policies",
+            get(approval_settings).put(save_approval_settings),
+        )
+        .route("/requests/policies/decisions/{id}", get(approval_receipt))
         .route("/requests/policies/simulate", post(simulate_policy))
         .route("/requests/viewers", get(viewers))
         .route("/requests/viewers/policy", get(policy).put(save_policy))
@@ -372,11 +425,24 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(viewers, update, policy, save_policy, simulate_policy, apply_removals),
+    paths(
+        viewers,
+        update,
+        policy,
+        save_policy,
+        approval_settings,
+        save_approval_settings,
+        approval_receipt,
+        simulate_policy,
+        apply_removals
+    ),
     components(schemas(
         ViewerAccess,
         ChangeAccess,
         PolicyChange,
+        ApprovalReceipt,
+        ApprovalChange,
+        ApprovalSettings,
         RequestSimulation,
         RequestDecision,
         PortalPolicy,

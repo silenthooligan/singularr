@@ -15284,6 +15284,169 @@
         }
       }
     },
+    "/api/v1/requests/policies": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Read the current household approval rules, groups and viewer overrides.",
+        "description": "**Grant:** the owner's alone. Only the owner may read or change request policies.",
+        "operationId": "approval_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalSettings"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Replace approval rules for future Singularr requests. Never grants access or switches manager.",
+        "description": "**Grant:** the owner's alone. Only the owner may read or change request policies.",
+        "operationId": "save_approval_settings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/policies/decisions/{id}": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Explain one saved policy decision with the original limits and current approval eligibility.",
+        "description": "**Grant:** the owner's alone. Only the owner may read or change request policies.",
+        "operationId": "approval_receipt",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalReceipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests/policies/simulate": {
       "post": {
         "tags": [
@@ -21667,6 +21830,73 @@
               "null"
             ],
             "description": "What it needs, while it cannot act."
+          }
+        }
+      },
+      "ApprovalChange": {
+        "type": "object",
+        "required": [
+          "revision",
+          "enabled",
+          "policy"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "description": "Required for activation, any active edit and the return to legacy rules."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/RequestPolicy"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Revision read before editing. A stale edit cannot overwrite another person's changes."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApprovalReceipt": {
+        "type": "object",
+        "required": [
+          "revision",
+          "automaticPending",
+          "decision"
+        ],
+        "properties": {
+          "automaticPending": {
+            "type": "boolean",
+            "description": "Eligibility now, including whether the viewer is still admitted and the request undecided."
+          },
+          "decision": {
+            "$ref": "#/components/schemas/RequestDecision"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ApprovalSettings": {
+        "type": "object",
+        "required": [
+          "revision",
+          "enabled",
+          "policy"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/RequestPolicy"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -41335,6 +41565,7 @@
           "revision",
           "singularrOnly",
           "autoEnroll",
+          "householdRules",
           "active",
           "connectionRevision",
           "inherited"
@@ -41349,6 +41580,10 @@
           "connectionRevision": {
             "type": "integer",
             "format": "int64"
+          },
+          "householdRules": {
+            "type": "boolean",
+            "description": "Household approval rules replace individual automatic switches for new Singularr requests."
           },
           "inherited": {
             "type": "integer",

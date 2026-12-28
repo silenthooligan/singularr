@@ -569,6 +569,9 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/journal/{id}/movie-duration"),
     ("get", "/journal/{id}/movie-history"),
     ("get", "/journal/{id}/movie-recycle-bin"),
+    ("get", "/requests/policies"),
+    ("get", "/requests/policies/decisions/{id}"),
+    ("put", "/requests/policies"),
     ("post", "/requests/policies/simulate"),
     ("get", "/requests/viewers"),
     ("get", "/requests/viewers/policy"),
@@ -871,6 +874,16 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner may read recording media details.".to_owned())
             });
         }
+        if matches!(
+            path,
+            "/requests/policies" | "/requests/policies/decisions/{id}"
+        ) {
+            return caller.owner_only("Request policies").map_err(|_| {
+                AppError::Forbidden(
+                    "Only the owner may read or change request policies.".to_owned(),
+                )
+            });
+        }
         if path == "/notifications/deliveries/{id}/replay" {
             return replay_owner(caller);
         }
@@ -970,6 +983,14 @@ pub fn grant_line(method: &str, path: &str) -> String {
     if path.starts_with("/requests/viewers") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. The owner manages access to the viewer portal."
             .into();
+    }
+    if matches!(
+        path,
+        "/requests/policies" | "/requests/policies/decisions/{id}"
+    ) && OWNER_ONLY.contains(&(method, path))
+    {
+        return "**Grant:** the owner's alone. Only the owner may read or change request policies."
+            .to_owned();
     }
     if path == "/notifications/deliveries/{id}/replay" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Replay preserves the signed delivery ID.".into();

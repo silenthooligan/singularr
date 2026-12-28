@@ -339,17 +339,26 @@ pub async fn auto_approves(conn: &mut PgConnection, id: i64) -> Result<bool, sql
     .await
 }
 
+/// Does the viewer still have automatic authority? Also check after waiting on
+/// inventory or journal locks. Session expiry uses wall time, not transaction time.
+pub(crate) async fn automatic_authority(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT FROM request_automatic_intents WHERE id=$1)")
+        .bind(id)
+        .fetch_one(conn)
+        .await
+}
+
 /// The requests of viewers set to automatic approval that their intake marked to be approved at
 /// once and that still wait for a decision, oldest first: the fulfillment approves each once it
 /// has read the title's record.
 pub async fn auto_due(pool: &PgPool, limit: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT m.id FROM native_request_states m
-         JOIN request_intents i ON i.id = m.id
-         JOIN request_viewer_grants g ON g.plex_account_id = i.plex_account_id
-         WHERE m.status = 'requested' AND i.state = 'shadow'
-           AND i.outcome ->> 'auto_approve' = 'true' AND i.viewer_generation = g.generation
-           AND g.allowed AND g.auto_approve
+         JOIN request_automatic_intents a ON a.id=m.id
+         WHERE m.status = 'requested'
          ORDER BY m.id LIMIT $1",
     )
     .bind(limit)
@@ -498,7 +507,23 @@ pub enum Decision {
 async fn decidable(
     tx: &mut JournalTx,
     id: i64,
+    actor: &str,
 ) -> Result<Result<RequestIntent, Refusal>, sqlx::Error> {
+    // Never keep locks across the metadata lookup. Recheck automatic authority here,
+    // including automatic declines, in the same order used by the portal insert.
+    store::bound_lock_waits(tx.conn(), std::time::Duration::from_secs(3)).await?;
+    if actor == AUTO {
+        sqlx::query("SELECT revision FROM request_portal_policy FOR SHARE")
+            .execute(tx.conn())
+            .await?;
+        sqlx::query("SELECT revision FROM request_approval_current FOR SHARE")
+            .execute(tx.conn())
+            .await?;
+    }
+    sqlx::query("SELECT lock_request_viewer(plex_account_id) FROM request_intents WHERE id=$1")
+        .bind(id)
+        .execute(tx.conn())
+        .await?;
     let locked: Option<i64> =
         sqlx::query_scalar("SELECT id FROM request_intents WHERE id = $1 FOR UPDATE")
             .bind(id)
@@ -506,6 +531,9 @@ async fn decidable(
             .await?;
     if locked.is_none() {
         return Ok(Err(Refusal::NotFound));
+    }
+    if actor == AUTO && !automatic_authority(tx.conn(), id).await? {
+        return Ok(Err(Refusal::NotChecked));
     }
     let Some(intent) = store::intent_on(tx.conn(), id).await? else {
         return Ok(Err(Refusal::NotFound));
@@ -548,7 +576,7 @@ pub(crate) async fn approve_edition_in(
     record: &Record,
     edition: Option<&str>,
 ) -> Result<Decision, sqlx::Error> {
-    let intent = match decidable(tx, id).await? {
+    let intent = match decidable(tx, id, actor).await? {
         Ok(intent) => intent,
         Err(refusal) => return Ok(Decision::Refused(refusal)),
     };
@@ -728,7 +756,7 @@ pub async fn decline_in(
     reason: &str,
     actor: &str,
 ) -> Result<Decision, sqlx::Error> {
-    let intent = match decidable(tx, id).await? {
+    let intent = match decidable(tx, id, actor).await? {
         Ok(intent) => intent,
         Err(refusal) => return Ok(Decision::Refused(refusal)),
     };

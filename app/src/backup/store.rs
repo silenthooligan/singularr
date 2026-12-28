@@ -562,6 +562,15 @@ END $$;"#,
             r#"REVOKE ALL ON native_request_states FROM PUBLIC;"#,
         ],
     ),
+    (
+        120,
+        &[
+            r#"REVOKE ALL ON TABLE request_approval_versions FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_approval_current FROM PUBLIC;"#,
+            r#"REVOKE ALL ON FUNCTION public.bind_request_approvals() FROM PUBLIC;"#,
+            r#"REVOKE ALL ON TABLE request_automatic_intents FROM PUBLIC;"#,
+        ],
+    ),
     (89, &[r#"REVOKE ALL ON native_fulfillments FROM PUBLIC;"#]),
     (
         118,
@@ -600,6 +609,9 @@ pub async fn set_privileges(conn: &mut PgConnection, versions: &[i64]) -> Result
 
 /// The relations the migrations take every privilege of from PUBLIC.
 const CLOSED_RELATIONS: &[&str] = &[
+    "request_approval_current",
+    "request_approval_versions",
+    "request_automatic_intents",
     "request_portal_policy",
     "request_plex_server",
     "face_plex_enrollment",
@@ -618,6 +630,7 @@ const CLOSED_RELATIONS: &[&str] = &[
 
 /// The functions the migrations take EXECUTE of from PUBLIC.
 const CLOSED_FUNCTIONS: &[&str] = &[
+    "bind_request_approvals",
     "reconfirm_requested_episode",
     "lock_request_viewer",
     "request_sessions_from_account",

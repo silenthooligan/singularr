@@ -1385,6 +1385,24 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ => gone.to_string(),
             }
         }
+        "request_policy_saved" => format!(
+            "Request policies saved, revision {} ({})",
+            int(b, "revision").unwrap_or_default(),
+            if flag(b, "enabled") { "active" } else { "off" }
+        ),
+        "request_intent_shadowed" if int(b, "policy_revision").is_some() => {
+            let action = match text(b, "verdict") {
+                Some("automatic") => "Automatic approval allowed at submission",
+                Some("review") => "Sent for owner review",
+                _ => "Declined by request policy",
+            };
+            let scope = if text(b, "gate") == Some("trim") {
+                ", some seasons kept"
+            } else {
+                ""
+            };
+            format!("{action}{scope}")
+        }
         "request_intent_failed" => format!("Set failed, unreadable on {}", names.portal),
         "request_intent_shadowed" => {
             let gate = match b.get("gate").and_then(Value::as_str) {

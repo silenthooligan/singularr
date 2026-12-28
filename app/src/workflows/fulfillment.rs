@@ -389,6 +389,10 @@ pub async fn approve_automatic(s: &impl Runtime) -> AppResult<usize> {
             }
             d => d,
         };
+        if matches!(d, Decision::Made(_)) && !native::automatic_authority(tx.conn(), id).await? {
+            // Dropping the transaction also discards the monitoring changes and journal events.
+            continue;
+        }
         tx.commit().await?;
         decided += usize::from(matches!(d, Decision::Made(_)));
     }

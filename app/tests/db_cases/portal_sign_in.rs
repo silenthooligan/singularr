@@ -942,6 +942,41 @@ async fn shared_plex_sign_in_checks_the_right_server_and_replaces_seerr_routing(
             .await
             .unwrap()
     );
+    // Opting into household approvals never promotes pre-activation receipts or creates
+    // a persistent grant. A verified new receipt can use the default for shared viewers.
+    let approval_path = "/api/v1/requests/policies";
+    let enabled = r#"{"revision":1,"enabled":true,"confirm":true,"policy":{"defaults":{"episodes":"automatic"}}}"#;
+    let (status, _, body) = call(&app, "PUT", approval_path, &owner, Some(enabled)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let shared = super::viewer_access::ask_show(&face, raw, &[2], Some(1)).await;
+    singularr::requests::intents::process_new(&t.pool, &Journal::new(), &request_rules())
+        .await
+        .unwrap();
+    let decision = get_ok(&app, &format!("{approval_path}/decisions/{shared}")).await;
+    assert_eq!(decision["decision"]["verdict"], "automatic", "{decision}");
+    assert_eq!(decision["decision"]["actionSource"], "default");
+    assert_eq!(
+        call(
+            &app,
+            "GET",
+            &format!("{approval_path}/decisions/{intent}"),
+            &owner,
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(rows_in(&t.pool, "request_viewer_grants").await, 0);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM request_automatic_intents WHERE id=$1)"
+        )
+        .bind(shared)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap()
+    );
     // Conflict with either a second synced server or a playback identity closes
     // current sessions and denies fresh sign-in against the old inventory.
     for (setup, clear) in [
@@ -981,6 +1016,15 @@ async fn shared_plex_sign_in_checks_the_right_server_and_replaces_seerr_routing(
     assert_eq!(
         plex_return(&face, share, 200).await.status(),
         StatusCode::FORBIDDEN
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM request_automatic_intents WHERE id=$1)"
+        )
+        .bind(shared)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap()
     );
     // A later explicit grant cannot promote a pending shared request.
     rs::set_portal_viewer(&t.pool, 1_000_007, "River", true)

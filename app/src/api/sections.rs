@@ -62,7 +62,7 @@ async fn request_intents(
             if item
                 .outcome
                 .as_ref()
-                .is_some_and(|o| o.get("connected").is_some())
+                .is_some_and(|o| o.get("connected").is_some() || o.get("policy_revision").is_some())
             {
                 item.outcome = None;
             }

@@ -11,7 +11,7 @@
     && typeof v.allowed === 'boolean' && ['native', 'seerr', 'plex'].includes(v.source)
     && (v.autoApprove === undefined || typeof v.autoApprove === 'boolean');
   const access = viewer => viewer.allowed ? 'Allowed' : 'Revoked';
-  const approval = viewer => viewer.autoApprove ? 'Automatic' : 'Manual';
+  const individualApproval = viewer => viewer.autoApprove ? 'Automatic' : 'Manual';
   const source = viewer => viewer.source === 'native' ? 'Managed by owner' :
     viewer.source === 'plex' ? 'Plex share' : 'Synced from Seerr';
 
@@ -48,7 +48,7 @@
     return html`<div class="rq-policy-head"><h3>Who handles new requests?</h3>
       <span>${p.singularrOnly ? 'Singularr only' : 'Seerr when linked'}</span></div>
       <div class="rq-modes">
-      ${button('shared', 'Singularr · Plex shares', 'Automatically enroll viewers who sign in with access to this Plex server. Approve requests manually.', !available)}
+      ${button('shared', 'Singularr · Plex shares', 'Enroll viewers who sign in with access to this Plex server. Requests start with manual review unless household rules are active.', !available)}
       ${button('manual', 'Singularr · Invited viewers', 'Allow each Plex account yourself. Singularr handles requests without forwarding to Seerr.')}
       ${button('linked', 'Seerr when linked', 'Include synced Seerr accounts. Existing permissions control forwarding. Other viewers use Singularr.')}
       </div>
@@ -107,6 +107,8 @@
     const refresh = $('[data-refresh]', panel);
     const directory = $('[data-directory]', panel);
     let viewers = new Map(), table = null, busy = false, policy = null;
+    const approval = viewer => desktop && !policy ? 'Refresh to check' :
+      desktop && policy?.householdRules ? 'Household rules' : individualApproval(viewer);
     const policyHost = $('[data-policy]',panel);
     function renderPolicy(p) {
       if (!policyHost) return;
@@ -126,7 +128,7 @@
       const action = shared ? 'Enable automatic enrollment' : singularr ? 'Use invited viewers' : 'Use linked accounts';
       const effect = singularr ?
         'Singularr will handle new requests. Seerr will no longer grant access or receive new requests. ' +
-        (shared ? 'Plex will verify each share on ' + serverLabel(before) + ' at sign-in. These requests need manual approval. ' :
+        (shared ? 'Plex will verify each share on ' + serverLabel(before) + ' at sign-in. Household rules apply when enabled. Otherwise you review shared requests. ' :
           'Only individually allowed viewers will have access. ') :
         'Synced accounts can sign in again. Seerr can receive eligible requests under existing permissions. ';
       if (!await MQ.ask(action + '?', effect + before.inherited + ' synced Seerr accounts have no individual grant. Everyone will sign in again. Individual grants, blocks and approval settings stay in place.', action)) return;
@@ -174,7 +176,7 @@
           { key: 'source', label: 'Access source', value: source, m: 'sub', render: v =>
             desktop && v.source === 'seerr' && v.allowed ? html`<span class="rq-inherited">${source(v)}
               <button type="button" class="mq-link" data-keep-viewer="${v.plexAccountId}">Keep access without Seerr</button></span>` : source(v) },
-          { key: 'approval', label: desktop ? 'Singularr approval' : 'Approval', value: approval, m: 'sub', render: v => v.allowed && v.source !== 'plex' && (!desktop || v.source === 'native')
+          { key: 'approval', label: desktop ? 'Singularr approval' : 'Approval', value: approval, m: 'sub', render: v => v.allowed && v.source !== 'plex' && (!desktop || (policy && !policy.householdRules && v.source === 'native'))
             ? html`<span class="rq-approval">${approval(v)} <button type="button" class="mq-link" aria-describedby="rq-auto-help" data-auto="${v.plexAccountId}">${v.autoApprove ? 'Require approval' : 'Approve automatically'}</button></span>`
             : html`<span class="faint">${approval(v)}</span>` },
           { key: 'manage', label: 'Action', always: true, sort: false, m: 'sub', render: v => html`<button type="button" class="mq-btn mq-btn--sm" data-change="${v.plexAccountId}">${v.allowed ? 'Revoke access' : 'Allow access'}</button>` },
@@ -238,7 +240,7 @@
         }
         viewers.set(id, viewer);
         updateTable();
-        report(onlyIfSynced ? viewer.displayName + ' can sign in without Seerr. Singularr approval is manual. Seerr forwarding is unchanged.' : autoApprove !== undefined
+        report(onlyIfSynced ? viewer.displayName + ' can sign in without Seerr. Check the household rules for request approval. Seerr forwarding is unchanged.' : autoApprove !== undefined
           ? (autoApprove ? 'Automatic approval for ' : 'Manual approval for ') + viewer.displayName
           : 'Access ' + (allowed ? 'allowed' : 'revoked') + ' for ' + viewer.displayName + '.', true);
         if (idInput.value === id) form.reset();
@@ -277,12 +279,12 @@
       const keep = viewers.get(e.target.closest('[data-keep-viewer]')?.dataset.keepViewer);
       if (keep && keep.source === 'seerr' && keep.allowed && !busy) {
         if (await MQ.ask('Keep access without Seerr?',
-          keep.displayName + ' (Plex account ' + keep.plexAccountId + ') will keep portal access even after removal from Seerr. You will manage access here. Singularr requests need manual approval. While linked, eligible requests can still go to Seerr under its existing permissions and approval rules.',
+          keep.displayName + ' (Plex account ' + keep.plexAccountId + ') will keep portal access even after removal from Seerr. You will manage access here. Household rules apply to Singularr requests when enabled. While linked, eligible requests can still go to Seerr under its existing permissions and approval rules.',
           'Keep access')) await save(keep.plexAccountId, true, undefined, undefined, true);
         return;
       }
       const auto = viewers.get(e.target.closest('[data-auto]')?.dataset.auto);
-      if (auto && !busy) { await save(auto.plexAccountId, auto.allowed, auto.displayName, !auto.autoApprove); return; }
+      if (auto && !busy && (!desktop || (policy && !policy.householdRules))) { await save(auto.plexAccountId, auto.allowed, auto.displayName, !auto.autoApprove); return; }
       const button = e.target.closest('[data-change]');
       const viewer = viewers.get(button?.dataset.change);
       if (!viewer || busy) return;

@@ -13,6 +13,7 @@ use chrono::{DateTime, Utc};
 use sqlx::types::Json;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
 
+pub mod approvals;
 mod passes;
 mod portal;
 
@@ -789,7 +790,7 @@ pub async fn write_face_settings(
 
 const INTENT_SELECT: &str = "SELECT id, site, display_name AS requested_by, seerr_user_id, kind,
         tmdb_id, seasons, episode_number, title, year, created_at AS asked_at, state, processed_at,
-        CASE WHEN jsonb_typeof(outcome) = 'object' THEN outcome - '_delivery' ELSE outcome END AS outcome,
+        CASE WHEN jsonb_typeof(outcome) = 'object' THEN outcome - '_delivery' - 'policy' ELSE outcome END AS outcome,
         (SELECT f.state FROM episode_fulfillment_facts f WHERE f.id=request_intents.id) AS episode_state,
         (SELECT m.status FROM native_request_states m WHERE m.id=request_intents.id) AS native_state,
         (SELECT m.reason FROM native_request_states m WHERE m.id=request_intents.id) AS native_reason,
@@ -926,6 +927,63 @@ pub(super) async fn pending_show_through(
         .push_bind(intent.id)
         .push(") ORDER BY created_at, id");
     qb.build_query_as().fetch_all(conn).await
+}
+
+/// Parallel submissions across different titles share one allowance. For a policy receipt
+/// settle all earlier Singularr rows of the same kind before deciding it, in receipt order.
+pub(super) async fn policy_queue(
+    conn: &mut PgConnection,
+    intent: &RequestIntent,
+) -> Result<Option<Vec<RequestIntent>>, sqlx::Error> {
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM request_intents i
+           JOIN request_intents e USING(plex_account_id,kind)
+           JOIN request_approval_versions v ON v.revision=e.approval_revision
+           WHERE i.id=$1 AND v.enabled AND e.state='new' AND e.seerr_user_id IS NULL
+             AND (e.created_at,e.id)<=(i.created_at,i.id))",
+    )
+    .bind(intent.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !enabled {
+        return Ok(None);
+    }
+    // A linked request has its own preparation and delivery. Never have that path
+    // settle an earlier local policy receipt out of order. The worker visits it first.
+    if intent.seerr_user_id.is_some() {
+        return Ok(Some(Vec::new()));
+    }
+    sqlx::query("SELECT lock_request_viewer(plex_account_id) FROM request_intents WHERE id=$1")
+        .bind(intent.id)
+        .execute(&mut *conn)
+        .await?;
+    let mut qb = QueryBuilder::<Postgres>::new(INTENT_SELECT);
+    qb.push(" WHERE state='new' AND seerr_user_id IS NULL AND kind=").push_bind(&intent.kind)
+        .push(" AND plex_account_id=(SELECT plex_account_id FROM request_intents WHERE state='new' AND id=")
+        .push_bind(intent.id).push(") AND (created_at,id)<=(").push_bind(intent.asked_at)
+        .push(",").push_bind(intent.id).push(") ORDER BY created_at,id");
+    qb.build_query_as().fetch_all(conn).await.map(Some)
+}
+
+pub(super) async fn held_policy_seasons(
+    conn: &mut PgConnection,
+    id: i64,
+) -> Result<Vec<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT h.season FROM request_intents i
+         JOIN request_intents e USING(plex_account_id,tmdb_id,is_4k)
+         CROSS JOIN LATERAL unnest(e.seasons) AS h(season)
+         LEFT JOIN native_requests n ON n.intent_id=e.id
+         WHERE i.id=$1 AND e.kind='show' AND e.seerr_user_id IS NULL
+           AND (e.created_at,e.id)<(i.created_at,i.id) AND e.state='shadow'
+           AND e.outcome->'gate'->>'result' IN ('approve','trim','exempt','not_gated')
+           AND (e.outcome->'gate'->'approved') @> to_jsonb(ARRAY[h.season])
+           AND n.state IS DISTINCT FROM 'declined'
+         ORDER BY h.season",
+    )
+    .bind(id)
+    .fetch_all(conn)
+    .await
 }
 
 /// Only accepted seasons occupy a slot. A trimmed receipt contributes its approved subset; one the

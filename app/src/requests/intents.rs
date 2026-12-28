@@ -257,7 +257,9 @@ async fn process_prepared(
 ) -> Result<usize, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
     store::bound_lock_waits(tx.conn(), VIEWER_WAIT).await?;
-    let pending = if intent.kind == "show" {
+    let pending = if let Some(pending) = store::policy_queue(tx.conn(), intent).await? {
+        pending
+    } else if intent.kind == "show" {
         store::pending_show_through(tx.conn(), intent).await?
     } else {
         vec![intent.clone()]
@@ -284,7 +286,14 @@ async fn process_prepared(
     let others: Vec<RuleInput<'_>> = stored.iter().map(|s| rule_input(&s.facts)).collect();
     let mut handled = 0;
     for queued in pending {
-        let held = if queued.seerr_user_id.is_none() {
+        let evaluated = if queued.seerr_user_id.is_none() {
+            super::approvals::evaluate(tx.conn(), &queued).await?
+        } else {
+            None
+        };
+        let held = if evaluated.is_some() {
+            None
+        } else if queued.seerr_user_id.is_none() {
             Some(if queued.kind == "show" && rules.season_gate {
                 store::held_portal_seasons(tx.conn(), queued.id).await?
             } else {
@@ -295,7 +304,9 @@ async fn process_prepared(
         } else {
             None
         };
-        let mut outcome = shadow_outcome(&queued, rules, &others, held);
+        let legacy = evaluated.is_none();
+        let mut outcome =
+            evaluated.unwrap_or_else(|| shadow_outcome(&queued, rules, &others, held));
         // Keep the receipt and season decision. Never substitute a newer account.
         if !outcome["would_send"].is_null()
             && !store::connected_requester_matches(tx.conn(), &queued).await?
@@ -309,8 +320,10 @@ async fn process_prepared(
         // fulfillment, woken at the commit, reads the title's record (TMDB may take seconds, so
         // never in this transaction) and approves it under the rules' outcome, as the owner's
         // Approve does. A refusal (declined, no Native library) leaves it as recorded.
-        let auto = queued.seerr_user_id.is_none()
-            && super::native::auto_approves(tx.conn(), queued.id).await?;
+        let auto = outcome["auto_approve"] == true
+            || (legacy
+                && queued.seerr_user_id.is_none()
+                && super::native::auto_approves(tx.conn(), queued.id).await?);
         if auto {
             outcome["auto_approve"] = Value::Bool(true);
         }
@@ -357,6 +370,8 @@ async fn record_outcome(
                 "seasons": intent.seasons,
                 "episode_number": intent.episode_number,
                 "gate": outcome["gate"]["result"],
+                "policy_revision": outcome["policy_revision"],
+                "verdict":outcome["policy"]["verdict"],
                 "would_send": outcome["would_send"],
                 "hold": outcome["hold"],
                 "queued": queued,

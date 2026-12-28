@@ -533,7 +533,7 @@ pub fn search(
 }
 
 /// Explain when the viewer's selection may go to the request service.
-pub const REQUEST_GUIDANCE: &str = r#"<p class="rq-note">Single episodes go to the owner for review. If the owner enables delivery, movie and season requests can go to the request service in your name.</p>"#;
+pub const REQUEST_GUIDANCE: &str = r#"<p class="rq-note">Request rules apply to movies, seasons and single episodes. Check My requests for the decision. If the owner enables delivery, movie and season requests can go to the request service in your name.</p>"#;
 
 /// One season on a show's page, with its state.
 pub struct SeasonRow<'a> {
@@ -669,6 +669,9 @@ pub fn title(
             })
             .collect();
         let gate = match (shell.person.is_owner, rules) {
+            _ if shell.person.seerr_user_id.is_none() => {
+                "Your request limits apply. Check My requests for the seasons kept.".to_string()
+            }
             (true, _) => "No season limit".to_string(),
             (false, Some(r)) if r.gated_sites.is_empty() => "No season limit".to_string(),
             (false, Some(r)) => format!("Season limit: {} per show", r.max_seasons),
@@ -1047,7 +1050,7 @@ fn next_step(r: &FaceMyRequest) -> &'static str {
         return "";
     }
     match r.status.as_str() {
-        "requested" => "The library owner will review this request.",
+        "requested" => "Waiting for a decision.",
         "approved" => "Waiting for a matching release.",
         "downloading" => "Delivery is in progress.",
         "importing" => "Waiting for the library to verify the files.",
@@ -1131,6 +1134,7 @@ pub(super) fn history_page(
                         && crate::requests::native::household_message(text)
                         && if r.native {
                             r.status == "declined"
+                                || (r.status == "requested" && !r.needs_identity)
                                 || (r.gate.as_deref() == Some("trim") && r.status != "failed")
                         } else {
                             r.episode_number.is_none()
@@ -1560,7 +1564,7 @@ mod tests {
         assert!(page.contains(r#"id="episode-3" tabindex="-1""#));
         assert!(page.contains("Request S01E03") && page.contains("&lt;Third&gt;"));
         assert!(!page.contains("Request S01E01") && !page.contains("S01E02"));
-        assert!(page.contains("Available") && page.contains("Single episodes go to the owner"));
+        assert!(page.contains("Available") && page.contains("movies, seasons and single episodes"));
         for (state, words) in [
             ("requested", "Awaiting approval"),
             ("approved", "Approved"),
@@ -1643,6 +1647,13 @@ mod tests {
         let page = my_requests(&shell, std::slice::from_ref(&item), None);
         assert!(page.contains("Confirm S01E01") && !page.contains("Within the season limit"));
         item.needs_identity = false;
+        item.gate_reason = Some("The rules allowed automatic approval at submission.".into());
+        let page = my_requests(&shell, std::slice::from_ref(&item), None);
+        assert!(
+            page.contains("allowed automatic approval at submission")
+                && page.contains("Waiting for a decision.")
+                && !page.contains("owner will review")
+        );
         item.status = "declined".into();
         item.gate_reason = Some("Not this one".into());
         let page = my_requests(&shell, std::slice::from_ref(&item), None);
@@ -1652,6 +1663,15 @@ mod tests {
         item.gate_reason = Some("Season 1 approved / Season 2 declined".into());
         let page = my_requests(&shell, std::slice::from_ref(&item), None);
         assert!(page.contains("Season 1 approved / Season 2 declined"));
+        item.status = "available".into();
+        item.gate_reason = Some("The rules sent this request for owner review. Kept S01.".into());
+        let page = my_requests(&shell, std::slice::from_ref(&item), None);
+        assert!(
+            page.contains("Available")
+                && page.contains("Kept S01.")
+                && !page.contains("Waiting for a decision.")
+                && !page.contains("Waiting for owner review")
+        );
         item.status = "declined".into();
         item.gate = Some("decline".into());
         for private in [

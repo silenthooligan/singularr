@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 #[path = "native_backlog.rs"]
 mod backlog;
 
+#[path = "policy_intake.rs"]
+mod policy_intake;
+
 /// What a viewer asks for, as the portal writes it: the episode identified by its TMDB id.
 fn asked<'a>(
     kind: &'a str,
