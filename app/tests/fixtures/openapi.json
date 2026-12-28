@@ -15303,6 +15303,511 @@
         }
       }
     },
+    "/api/v1/requests/migrations/seerr/apply": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Apply the exact preview once, keeping existing work with the previous manager.\nRepeat the same confirmed request to recover its receipt.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "apply",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplySeerr"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/preview": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Compare a version 1 offline export with the current rules and the last synced Plex site.\nReturns a revision-bound preview and all decisions requiring explicit review.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SeerrPreviewInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/{id}": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Read the saved mapping, provenance and revision used for rollback.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "receipt",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferReceipt"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/{id}/history": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Up to 100 historical records, with the original request and user numbers. These are never resubmitted.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "history",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Last Seerr request number already read.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ImportedRequest"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/{id}/history/{request}/release": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Release one historical reservation after confirming the prior work finished or was retired.\nFuture decisions use the revised snapshot. This never cancels a job or deletes a file.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "release",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "request",
+            "in": "path",
+            "description": "Original request number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferGuard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/{id}/retire": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Stop reserving imported work for future requests while preserving the current policy.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "retire",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferGuard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/migrations/seerr/{id}/rollback": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Restore the previous policy in a new revision. Conflicts if a later policy edit would be lost.",
+        "description": "**Grant:** the owner alone may preview, apply, retire or reverse the transfer.",
+        "operationId": "rollback",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Transfer number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransferGuard"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferReceipt"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests/policies": {
       "get": {
         "tags": [
@@ -22345,6 +22850,39 @@
         },
         "additionalProperties": false
       },
+      "ApplySeerr": {
+        "type": "object",
+        "required": [
+          "input",
+          "previewHash",
+          "revision",
+          "acknowledge",
+          "confirm"
+        ],
+        "properties": {
+          "acknowledge": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "input": {
+            "$ref": "#/components/schemas/SeerrPreviewInput"
+          },
+          "previewHash": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "ApplyView": {
         "type": "object",
         "description": "Apply: whether it can act, why not, whether it would change Tdarr, what it writes.",
@@ -24839,6 +25377,35 @@
               "null"
             ],
             "description": "Why they differ, as the flow says. `None` for a setting that is the same, or a\ndifference the flow does not explain."
+          }
+        }
+      },
+      "Comparison": {
+        "type": "object",
+        "required": [
+          "account",
+          "previous",
+          "proposed"
+        ],
+        "properties": {
+          "account": {
+            "type": "string"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/RequestDecision"
+          },
+          "proposed": {
+            "$ref": "#/components/schemas/RequestDecision"
+          },
+          "seerr": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestDecision"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -32496,6 +33063,64 @@
           }
         }
       },
+      "ImportedRequest": {
+        "type": "object",
+        "required": [
+          "requestId",
+          "seerrUserId",
+          "plexAccountId",
+          "kind",
+          "tmdbId",
+          "is4k",
+          "seasons",
+          "requestedAt",
+          "status"
+        ],
+        "properties": {
+          "is4k": {
+            "type": "boolean"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "plexAccountId": {
+            "type": "string"
+          },
+          "releasedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "requestId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "requestedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "seerrUserId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "status": {
+            "type": "string"
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "InTdarr": {
         "type": "string",
         "description": "A flow's state in Tdarr.",
@@ -36284,6 +36909,90 @@
           },
           "title": {
             "$ref": "#/components/schemas/RunTitle"
+          }
+        }
+      },
+      "Membership": {
+        "type": "string",
+        "enum": [
+          "new",
+          "inherited",
+          "individual",
+          "shared",
+          "blocked",
+          "missing",
+          "duplicate",
+          "mismatch",
+          "existingPolicy"
+        ]
+      },
+      "MigrationMember": {
+        "type": "object",
+        "required": [
+          "user",
+          "membership",
+          "included",
+          "unsupportedPermissions",
+          "issues",
+          "watchlist",
+          "notifications",
+          "exempt",
+          "seerr",
+          "previous",
+          "proposed"
+        ],
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exempt": {
+            "type": "boolean"
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "included": {
+            "type": "boolean"
+          },
+          "issues": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "membership": {
+            "$ref": "#/components/schemas/Membership"
+          },
+          "notifications": {
+            "type": "boolean"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/RequestRuleset",
+            "description": "Effective existing and proposed settings for this same identity."
+          },
+          "proposed": {
+            "$ref": "#/components/schemas/RequestRuleset"
+          },
+          "seerr": {
+            "$ref": "#/components/schemas/RequestRuleset",
+            "description": "Seerr's own permission check before the external season gate."
+          },
+          "unsupportedPermissions": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "user": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "watchlist": {
+            "type": "boolean"
           }
         }
       },
@@ -42044,6 +42753,7 @@
           "seerrManaged",
           "disabled",
           "alreadyHeld",
+          "importedReservation",
           "seasonLimit",
           "rollingLimit",
           "sameSeason",
@@ -45731,6 +46441,16 @@
             "description": "Zero explicitly removes the per-show limit, independently of rolling quotas.",
             "maximum": 100,
             "minimum": 0
+          },
+          "seasonsPerShow4k": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Override the per-show cap for 4K on this layer. Omission uses its regular cap.",
+            "maximum": 100,
+            "minimum": 0
           }
         },
         "additionalProperties": false
@@ -48360,6 +49080,248 @@
             "type": "string"
           }
         }
+      },
+      "SeerrBridge": {
+        "type": "object",
+        "required": [
+          "seasonsPerShow"
+        ],
+        "properties": {
+          "approvePending": {
+            "type": "boolean",
+            "description": "Approve eligible HD series requests after trimming, as a pending-request gate would."
+          },
+          "exemptUsers": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "List the Seerr user numbers explicitly exempt from the per-show limit."
+          },
+          "seasonsPerShow": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Zero means unlimited. Keep the legacy limit independently of rolling quotas.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "SeerrDefaults": {
+        "type": "object",
+        "required": [
+          "movie",
+          "tv"
+        ],
+        "properties": {
+          "movie": {
+            "$ref": "#/components/schemas/SeerrQuota"
+          },
+          "tv": {
+            "$ref": "#/components/schemas/SeerrQuota"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SeerrExport": {
+        "type": "object",
+        "required": [
+          "version",
+          "defaultPermissions",
+          "defaultQuotas",
+          "users"
+        ],
+        "properties": {
+          "bridge": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SeerrBridge"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "defaultPermissions": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "defaultQuotas": {
+            "$ref": "#/components/schemas/SeerrDefaults"
+          },
+          "replace": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "A deliberate list of existing personal settings to replace."
+          },
+          "useDefaults": {
+            "type": "boolean",
+            "description": "Replace the household defaults for other admitted accounts too."
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SeerrMember"
+            }
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "SeerrMember": {
+        "type": "object",
+        "required": [
+          "id",
+          "permissions"
+        ],
+        "properties": {
+          "blocked": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seerr's numeric user ID. Never use it as a Plex account number."
+          },
+          "movieQuotaDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "movieQuotaLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "notifications": {
+            "type": "boolean"
+          },
+          "permissions": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "plexId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "tvQuotaDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "tvQuotaLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "watchlist": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SeerrPlan": {
+        "type": "object",
+        "required": [
+          "policy",
+          "members",
+          "warnings",
+          "blockers"
+        ],
+        "properties": {
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MigrationMember"
+            }
+          },
+          "policy": {
+            "$ref": "#/components/schemas/RequestPolicy"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          }
+        }
+      },
+      "SeerrPreviewInput": {
+        "type": "object",
+        "required": [
+          "export",
+          "enable"
+        ],
+        "properties": {
+          "enable": {
+            "type": "boolean",
+            "description": "False stages settings with household rules off. Never changes portal admission."
+          },
+          "export": {
+            "$ref": "#/components/schemas/SeerrExport"
+          },
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RequestScenario"
+            },
+            "description": "Optional fictional usage and scope, as in the household policy simulator."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SeerrQuota": {
+        "type": "object",
+        "required": [
+          "quotaLimit",
+          "quotaDays"
+        ],
+        "properties": {
+          "quotaDays": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "quotaLimit": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "SendAnswer": {
         "type": "object",
@@ -53147,6 +54109,158 @@
           }
         },
         "additionalProperties": false
+      },
+      "TransferGuard": {
+        "type": "object",
+        "required": [
+          "revision",
+          "confirm"
+        ],
+        "properties": {
+          "confirm": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "TransferPreview": {
+        "type": "object",
+        "required": [
+          "previewHash",
+          "revision",
+          "portalRevision",
+          "currentlyEnabled",
+          "enable",
+          "plan",
+          "samples",
+          "history",
+          "unmatchedHistory",
+          "unmatchedInFlight",
+          "inFlight"
+        ],
+        "properties": {
+          "active": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "currentlyEnabled": {
+            "type": "boolean"
+          },
+          "enable": {
+            "type": "boolean"
+          },
+          "history": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "inFlight": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/SeerrPlan"
+          },
+          "portalRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "previewHash": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "samples": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Comparison"
+            }
+          },
+          "unmatchedHistory": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "unmatchedInFlight": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "Seerr request numbers still outstanding and missing a safe local match."
+          }
+        }
+      },
+      "TransferReceipt": {
+        "type": "object",
+        "required": [
+          "id",
+          "previousRevision",
+          "appliedRevision",
+          "lastRevision",
+          "keptPolicy",
+          "portalRevision",
+          "appliedAt",
+          "previewHash",
+          "plan"
+        ],
+        "properties": {
+          "appliedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "appliedRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "keptPolicy": {
+            "type": "boolean"
+          },
+          "lastRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "plan": {
+            "$ref": "#/components/schemas/SeerrPlan"
+          },
+          "portalRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "previewHash": {
+            "type": "string"
+          },
+          "previousRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "revertedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "revertedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "End of the reservation interval for either rollback or retirement."
+          }
+        }
       },
       "TrialComparison": {
         "type": "object",

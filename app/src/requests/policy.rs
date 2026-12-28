@@ -67,6 +67,10 @@ pub struct RequestRuleset {
     /// Zero explicitly removes the per-show limit, independently of rolling quotas.
     #[schema(maximum = 100)]
     pub seasons_per_show: Option<u16>,
+    /// Override the per-show cap for 4K on this layer. Omission uses its regular cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(maximum = 100)]
+    pub seasons_per_show_4k: Option<u16>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize, ToSchema)]
@@ -163,6 +167,7 @@ pub enum PolicyReason {
     SeerrManaged,
     Disabled,
     AlreadyHeld,
+    ImportedReservation,
     SeasonLimit,
     RollingLimit,
     SameSeason,
@@ -203,7 +208,9 @@ fn valid_account(id: &str) -> bool {
 
 impl RequestRuleset {
     fn validate(&self) -> Result<(), &'static str> {
-        if self.seasons_per_show.is_some_and(|n| n > 100) {
+        if self.seasons_per_show.is_some_and(|n| n > 100)
+            || self.seasons_per_show_4k.is_some_and(|n| n > 100)
+        {
             return Err("Choose a season limit between 0 and 100.");
         }
         for q in [self.movie_quota, self.season_quota].into_iter().flatten() {
@@ -374,7 +381,16 @@ impl RequestPolicy {
             |r| if movie { r.movie_quota } else { r.season_quota },
             RequestQuota { limit: 0, days: 7 },
         );
-        let (seasons_per_show, season_limit_source) = layers.lookup(|r| r.seasons_per_show, 2);
+        let (seasons_per_show, season_limit_source) = layers.lookup(
+            |r| {
+                if s.quality == RequestQuality::FourK {
+                    r.seasons_per_show_4k.or(r.seasons_per_show)
+                } else {
+                    r.seasons_per_show
+                }
+            },
+            2,
+        );
         let mut used = 0u32;
         let mut next_expiry = None;
         for c in &s.usage {

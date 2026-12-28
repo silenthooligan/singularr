@@ -209,3 +209,111 @@ The owner can preview the subject and body with `GET /api/v1/requests/updates/{i
 | `cancelled` | The recipient, channel, permission or preference changed, or a backup was restored. |
 
 For a database downgrade, make a verified backup before stopping both services. The rollback removes the private timeline and refuses to drop configured recipients or attempted deliveries. Use a verified backup from before the change when the rollback refuses.
+
+## Bring approval rules over from Seerr
+
+Keep the old service running until you have compared rules, checked access,
+and accounted for unfinished requests. Only the owner can use these routes.
+A transfer changes Singularr approval settings and saves local history. It
+leaves sign-in, server access, the portal address, managers, Seerr, and
+notification destinations alone.
+
+### Prepare a private preview file
+
+Work in a private directory on your own machine. Save a copy of Seerr's
+`settings.json` or the main settings object, and every page of the authorized
+`GET /api/v1/user` result. Include the page information or use one complete
+JSON array. These files can contain secrets. Never upload them to Singularr,
+attach them to an issue, or put them in a shared folder.
+
+```sh
+python tools/prepare_seerr_import.py --settings settings.json --users users-1.json users-2.json --output preview.json
+```
+
+The helper works offline and requires a new output path. Only the reduced
+`preview.json` belongs in the preview form. It still contains personal account
+numbers. Protect the directory and remove copies after you finish. Check the
+source user count if you supplied a combined array.
+
+| Choice | Effect on the proposal |
+| --- | --- |
+| No optional flags | Keep existing personal rules and household defaults. Stage the proposed settings with enforcement off. |
+| `--bridge-limit 2 --approve-pending --exempt-user 1` | Example for a household that approves up to two HD seasons per show per viewer, lowest first. Exempt Seerr user 1 from the cap. Leave out `--approve-pending` to keep manual review. |
+| `--blocked-user 7` | Deny this Seerr user's requests under the new rules. Change sign-in separately if needed. |
+| `--replace-account 123` | Replace personal settings for this **Plex account**, including its group. Repeat only for reviewed accounts. |
+| `--use-defaults` | Change defaults for everyone, including future viewers and existing viewers who inherit these fields. |
+| `--enable` | Propose enforcing the rules when applied. Required if enforcement is already on. |
+
+Verify numeric IDs in your own installation. The numbers above are examples.
+Only exact Plex account numbers match. Unlinked members are skipped. Duplicate
+and conflicting identities block the transfer. Check the existing Plex share or
+individual admission separately. Access inherited from Seerr may disappear
+when you disconnect it.
+
+### Understand the differences
+
+Compare [Seerr permissions](https://github.com/seerr-team/seerr/blob/develop/server/lib/permissions.ts)
+and [user quotas](https://github.com/seerr-team/seerr/blob/develop/server/entity/User.ts)
+against the proposal. Movies, TV, and their 4K permissions are independent.
+Request permission is required before automatic approval can take effect.
+Administrators receive manual review. No one gains owner privileges. Members
+with the same rules can share the **Seerr viewers** group. Existing exceptions
+keep their personal settings unless explicitly selected for replacement.
+
+Exact episode requests start disabled for imported accounts. Review these
+separately. The imported season cap and automatic approval of pending seasons
+apply only to eligible HD series. Already automatic series, 4K and exempt
+members bypass the imported cap. For your own rules use `seasonsPerShow4k`
+to override a layer's normal cap specifically for 4K. Check large requests and quota windows. Singularr can
+keep the seasons that fit and explain which were declined. Seerr issue
+permissions, watchlist choices and notification settings are flagged for
+review. Verify each recipient again before sending email.
+
+### Preview, confirm and recover
+
+Use the signed-in owner session. All paths below start at
+`/api/v1/requests/migrations/seerr`.
+
+1. Send the reduced file to `POST /preview`. Review the current enablement,
+   proposed rules, group assignments, blockers and each warning. Sample
+   decisions compare the Seerr permission mapping before the season gate,
+   the saved Singularr policy and the proposal. These are simulations with
+   fictional admission and usage. They do not test Plex access or send a request.
+2. Reconcile the counts with the old queue. History comes from the last
+   authorized Plex site sync. Without that sync only settings are available.
+   Check skipped rows and outstanding work before proceeding. Finish or
+   cancel unmatched work at the old service first.
+3. Send `POST /apply` with the exact preview input in `input`, the returned
+   `previewHash` and `revision`, the reviewed warning codes in `acknowledge`
+   and `confirm: true`. Preview again if anything changed. A lost response
+   can be retried with the same body. Keep the transfer ID.
+4. Read `GET /{id}` and `GET /{id}/history?after=0`. Use the last request ID
+   to fetch the next 100 entries. Imported work stays with the previous
+   service. It creates no jobs, emails, requests, or grants. While the policy
+   is enforced, overlapping in-flight work is reserved across the household.
+   Quotas and season limits are personal. History is a snapshot.
+5. Once you have verified a reservation is no longer needed, use
+   `POST /{id}/history/{request}/release` with the current approval
+   `revision` and `confirm: true`. This changes local accounting for future
+   requests. It does not cancel anything in the old service.
+6. To restore the earlier settings, use `POST /{id}/rollback` with the
+   current `revision` and `confirm: true`. This preserves original decisions
+   and real work. Later manual policy edits prevent automatic rollback.
+   Compare the saved receipt with current settings and reconcile manually
+   in that case. Restore routing separately if you changed it.
+
+If you enabled a staged policy or made later edits, choose **End transfer
+and keep rules** after reconciling outstanding work. `POST /{id}/retire`
+requires the current `revision` and `confirm: true`. This ends all imported
+reservations for future requests, preserves the current rules and allows
+another preview and import. A retired receipt has `keptPolicy: true`.
+Neither option rewrites existing decisions or deletes audit data. The
+database retains the account numbers, policy mappings and copied request
+history after both retirement and rollback. Treat backups as private.
+
+Take and verify a database backup **before** applying a transfer or setting
+a separate 4K cap. To return to the software version before this feature
+after either change, restore that backup. The older version cannot interpret
+imported decisions, outstanding reservations or separate 4K limits. A
+database restore discards changes since the backup. Use the policy rollback
+above for normal recovery.

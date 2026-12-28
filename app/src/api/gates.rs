@@ -575,6 +575,16 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/requests/recipients"),
     ("post", "/requests/recipients/{account}/invite"),
     ("delete", "/requests/recipients/{id}"),
+    ("post", "/requests/migrations/seerr/preview"),
+    ("post", "/requests/migrations/seerr/apply"),
+    ("get", "/requests/migrations/seerr/{id}"),
+    ("get", "/requests/migrations/seerr/{id}/history"),
+    (
+        "post",
+        "/requests/migrations/seerr/{id}/history/{request}/release",
+    ),
+    ("post", "/requests/migrations/seerr/{id}/rollback"),
+    ("post", "/requests/migrations/seerr/{id}/retire"),
     ("get", "/requests/targets"),
     ("get", "/requests/targets/bindings"),
     ("put", "/requests/targets/bindings"),
@@ -909,6 +919,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         if path.starts_with("/requests/recipients") || path.starts_with("/requests/updates/") {
             return caller.owner_only("Request mail");
         }
+        if path.starts_with("/requests/migrations/") {
+            return caller.owner_only("Seerr transfer");
+        }
         return caller.owner_only(if path.starts_with("/requests/intents/{id}/episode") {
             "Episode request fulfillment"
         } else if path.starts_with("/requests/intents/{id}/") {
@@ -989,6 +1002,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
         && OWNER_ONLY.contains(&(method, path))
     {
         return "**Grant:** the owner alone may manage request mail.".into();
+    }
+    if path.starts_with("/requests/migrations/") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone may preview, apply, retire or reverse the transfer."
+            .into();
     }
     if path.starts_with("/requests/intents/{id}/episode") && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Import also requires the manager's import access."

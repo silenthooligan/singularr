@@ -17,6 +17,7 @@ pub mod approvals;
 mod passes;
 mod portal;
 pub mod targets;
+pub mod transfer;
 pub mod updates;
 
 pub use portal::*;
@@ -981,7 +982,13 @@ pub(super) async fn held_policy_seasons(
            AND e.outcome->'gate'->>'result' IN ('approve','trim','exempt','not_gated')
            AND (e.outcome->'gate'->'approved') @> to_jsonb(ARRAY[h.season])
            AND n.state IS DISTINCT FROM 'declined'
-         ORDER BY h.season",
+         UNION
+         SELECT unnest(h.seasons) AS season FROM request_intents i
+         JOIN seerr_transfer_reservations h USING(plex_account_id,tmdb_id,kind,is_4k)
+         WHERE i.id=$1 AND i.approval_revision>=h.applied_revision
+           AND (h.reverted_revision IS NULL OR i.approval_revision<h.reverted_revision)
+           AND (h.released_revision IS NULL OR i.approval_revision<h.released_revision)
+         ORDER BY season",
     )
     .bind(id)
     .fetch_all(conn)

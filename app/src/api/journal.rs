@@ -368,6 +368,10 @@ pub const KINDS: &[(&str, &str)] = &[
     ("request_fulfilled", "request.fulfilled"),
     ("request_intent_shadowed", "request.asked"),
     ("request_intent_failed", "request.unreadable"),
+    ("seerr_transfer_applied", "request.transfer_applied"),
+    ("seerr_transfer_retired", "request.transfer_retired"),
+    ("seerr_transfer_reverted", "request.transfer_reverted"),
+    ("seerr_reservation_released", "request.reservation_released"),
     ("request_recipient_invited", "request.recipient_invited"),
     ("request_recipient_removed", "request.recipient_removed"),
     ("request_mail_retried", "request.mail_retried"),
@@ -1391,6 +1395,12 @@ pub fn summary(e: &Event, names: &Names) -> String {
         "request_recipient_invited" => "Sent a viewer an email verification code".into(),
         "request_recipient_removed" => "Removed a request email recipient".into(),
         "request_mail_retried" => "Queued a refused request email for another attempt".into(),
+        "seerr_transfer_applied" => "Imported request settings and history".into(),
+        "seerr_transfer_retired" => {
+            "Ended Seerr reservations and kept the current request settings".into()
+        }
+        "seerr_transfer_reverted" => "Restored the previous request settings".into(),
+        "seerr_reservation_released" => "Released a previous request reservation".into(),
         "request_target_saved" => format!(
             "{} {} request destination {}",
             if text(b, "kind") == Some("movie") {

@@ -19,6 +19,8 @@ pub mod discover;
 pub mod fulfillment;
 #[cfg(feature = "ssr")]
 pub mod intents;
+#[cfg(feature = "ssr")]
+pub mod migration;
 /// Requests fulfilled by Singularr on a Native library (#66).
 #[cfg(feature = "ssr")]
 pub mod native;

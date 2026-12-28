@@ -73,6 +73,7 @@ pub mod processing_rules;
 pub mod processing_runs;
 pub mod profiles;
 mod provider_accounts;
+pub mod request_transfer;
 pub mod request_updates;
 #[cfg(feature = "ssr")]
 pub mod routes;

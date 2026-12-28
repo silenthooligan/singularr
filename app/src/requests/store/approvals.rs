@@ -51,6 +51,18 @@ pub async fn save(
     change: ApprovalChange,
 ) -> Result<Option<ApprovalSettings>, sqlx::Error> {
     let mut tx = journal.begin(pool).await?;
+    let saved = save_in(&mut tx, actor, change).await?;
+    if saved.is_some() {
+        tx.commit().await?;
+    }
+    Ok(saved)
+}
+
+pub(super) async fn save_in(
+    tx: &mut crate::core::journal::JournalTx,
+    actor: &str,
+    change: ApprovalChange,
+) -> Result<Option<ApprovalSettings>, sqlx::Error> {
     let Some((revision, active)): Option<(i64, bool)> = sqlx::query_as(
         "SELECT revision, enabled FROM request_approval_current c
            JOIN request_approval_versions USING(revision)
@@ -87,7 +99,6 @@ pub async fn save(
                "groups":saved.policy.groups.len(),"assignments":saved.policy.viewers.len()}),
     ))
     .await?;
-    tx.commit().await?;
     Ok(Some(saved))
 }
 
@@ -131,6 +142,13 @@ async fn usage(conn: &mut PgConnection, id: i64) -> Result<Vec<QuotaCharge>, sql
                AND (e.created_at,e.id)<(i.created_at,i.id)
                AND e.outcome->'gate'->>'result' IN ('approve','trim','exempt','not_gated')
                AND n.state IS DISTINCT FROM 'declined'
+             UNION ALL
+             SELECT NULL::bigint,h.kind,h.requested_at,h.tmdb_id,h.is_4k,h.seasons,to_jsonb(h.seasons)
+             FROM request_intents i JOIN seerr_transfer_reservations h USING(plex_account_id,kind)
+             WHERE i.id=$1 AND h.requested_at<=i.created_at
+               AND i.approval_revision>=h.applied_revision
+               AND (h.reverted_revision IS NULL OR i.approval_revision<h.reverted_revision)
+               AND (h.released_revision IS NULL OR i.approval_revision<h.released_revision)
          ), charges AS (
              SELECT created_at FROM earlier WHERE kind='movie'
              UNION ALL
@@ -156,6 +174,7 @@ fn explanation(decision: &crate::requests::policy::RequestDecision) -> String {
                 "Viewer access changed before this request could be processed."
             }
             PolicyReason::Disabled => "Your request settings do not allow this type of request.",
+            PolicyReason::ImportedReservation => "A previous request covers this selection. Ask the owner to check that request before submitting another.",
             PolicyReason::AlreadyHeld => {
                 "You already have a request for one or more of these seasons."
             }
@@ -256,7 +275,28 @@ pub(in crate::requests) async fn evaluate(
             outcome["gate"] = json!({"result":"decline","asked":intent.seasons,
                 "approved":[],"declined":intent.seasons,"reason":reason});
         }
-        Ok(d) => {
+        Ok(mut d) => {
+            // Keep quota accounting personal. No member can start a second
+            // job for a selection still in the old queue. Check only kept
+            // seasons, since the decision may have excluded earlier ones.
+            if d.verdict!=RequestVerdict::Decline
+                && sqlx::query_scalar::<_,bool>(
+                    "SELECT EXISTS(SELECT FROM request_intents i
+                     JOIN seerr_transfer_reservations h USING(kind,tmdb_id,is_4k)
+                     WHERE i.id=$1 AND (i.kind='movie' OR $2::integer[] && h.seasons)
+                      AND (h.status<>'available' OR i.plex_account_id=h.plex_account_id)
+                      AND i.approval_revision>=h.applied_revision
+                      AND (h.reverted_revision IS NULL OR i.approval_revision<h.reverted_revision)
+                      AND (h.released_revision IS NULL OR i.approval_revision<h.released_revision))"
+                ).bind(intent.id).bind(&d.kept_seasons).fetch_one(&mut *conn).await?{
+                d.verdict=RequestVerdict::Decline;
+                d.reasons=vec![PolicyReason::ImportedReservation];
+                d.remaining_after=d.remaining_before;
+                d.charge=0;
+                d.kept_seasons.clear();
+                d.declined_seasons.clone_from(&intent.seasons);
+                d.next_expiry=None;
+            }
             let result = if d.verdict == RequestVerdict::Decline {
                 "decline"
             } else if !d.declined_seasons.is_empty() {
