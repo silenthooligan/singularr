@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.4.3"
+    "version": "0.4.4-dev.1"
   },
   "paths": {
     "/api/v1/account": {
@@ -612,6 +612,212 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Replay"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/schedules": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Each active Native library's schedule with its counts. Reading it searches nothing.",
+        "description": "**Grant:** only the owner may read or change when a library searches by itself.",
+        "operationId": "schedules",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchSchedules"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/schedules/{library}": {
+      "put": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Save a library's schedule. The next pass, within a minute, goes by it. Turned off, a search\ngoing on sends nothing any more. Journaled as `search_schedule_changed`.",
+        "description": "**Grant:** only the owner may read or change when a library searches by itself.",
+        "operationId": "schedule_put",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibrarySchedule"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived or not Native, or the schedule changed since it was read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/schedules/{library}/results": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "The last result of each movie or episode a library's schedule searched, the newest first.",
+        "description": "**Grant:** only the owner may read or change when a library searches by itself.",
+        "operationId": "results",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "description": "One outcome: `taken`, `trial`, `nothing`, `held`, `notSent` or `error`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleResults"
                 }
               }
             }
@@ -36313,6 +36519,79 @@
           }
         }
       },
+      "LibrarySchedule": {
+        "type": "object",
+        "description": "One library's schedule. Without a saved one it is off, with revision 0.",
+        "required": [
+          "library",
+          "name",
+          "kind",
+          "mode",
+          "liveSource",
+          "dailyLimit",
+          "repeatHours",
+          "revision",
+          "counts"
+        ],
+        "properties": {
+          "changedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/ScheduleCounts"
+          },
+          "dailyLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Live searches in any 24 hours."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "library": {
+            "type": "string"
+          },
+          "liveSource": {
+            "type": "string",
+            "description": "Asked when the collected releases have nothing to take: `none`, `direct` or `prowlarr`.\nRequests and searches after a failed download use it in every mode."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`off`; `trial`: decides and sends nothing; `on`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "passedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The last pass, and why it searched nothing."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repeatHours": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The least hours before the live source is asked for the same title again. New releases\nare asked for sooner."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "LibraryStats": {
         "type": "object",
         "description": "A library by its plays.",
@@ -48876,6 +49155,215 @@
           }
         }
       },
+      "ScheduleCounts": {
+        "type": "object",
+        "required": [
+          "monitored",
+          "read",
+          "missing",
+          "waiting",
+          "trial",
+          "taken",
+          "live"
+        ],
+        "properties": {
+          "live": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Live searches in the last 24 hours."
+          },
+          "missing": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Movies or episodes missing now."
+          },
+          "monitored": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Monitored titles, and those read so far."
+          },
+          "read": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "taken": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Releases sent in the last 7 days."
+          },
+          "trial": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What a trial would have taken."
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Those the live source was never asked for."
+          }
+        }
+      },
+      "ScheduleRequest": {
+        "type": "object",
+        "required": [
+          "revision",
+          "mode",
+          "liveSource",
+          "dailyLimit",
+          "repeatHours"
+        ],
+        "properties": {
+          "dailyLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1 to 1000."
+          },
+          "liveSource": {
+            "type": "string",
+            "description": "`none`, `direct` or `prowlarr`."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`off`, `trial` or `on`."
+          },
+          "repeatHours": {
+            "type": "integer",
+            "format": "int32",
+            "description": "6 to 2160."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision the change was made over: 0 while none is saved."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ScheduleResult": {
+        "type": "object",
+        "description": "What the last search of one movie or episode came to.",
+        "required": [
+          "tmdb",
+          "wanted",
+          "checkedAt",
+          "outcome"
+        ],
+        "properties": {
+          "act": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "checkedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "episode": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "liveAgain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The earliest the live source is asked for it again, while it is missing and the schedule\nhas a live source. The day's limit can make it later. None: its first turn is to come."
+          },
+          "liveAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the live source was last asked for it."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`taken`; `trial`: would have been taken; `nothing`; `held`: not searched; `notSent`;\n`error`."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "release": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`collected`, `direct` or `prowlarr`."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "wanted": {
+            "type": "boolean",
+            "description": "False once it is held or no longer monitored."
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "ScheduleResults": {
+        "type": "object",
+        "required": [
+          "library",
+          "page",
+          "more",
+          "rows"
+        ],
+        "properties": {
+          "library": {
+            "type": "string"
+          },
+          "more": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleResult"
+            }
+          }
+        }
+      },
       "Score": {
         "type": "object",
         "description": "A rating 0 to 10 and the votes behind it; `votes` is null where the source does not say\n(IMDb's rating comes from the manager without its votes).",
@@ -49264,6 +49752,29 @@
           }
         },
         "additionalProperties": false
+      },
+      "SearchSchedules": {
+        "type": "object",
+        "description": "The searches Native libraries make by themselves.",
+        "required": [
+          "libraries",
+          "sources"
+        ],
+        "properties": {
+          "libraries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibrarySchedule"
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The live sources set up: `direct` with an enabled indexer of its own, `prowlarr`."
+          }
+        }
       },
       "SearchScope": {
         "type": "object",

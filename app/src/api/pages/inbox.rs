@@ -187,6 +187,8 @@ pub(super) async fn page(state: &AppState, owner: bool, q: InboxQuery) -> AppRes
             });
         }
     }
+    // The groups come in no order of their own.
+    counts.sort_by(|a, b| (&a.kind, &a.bucket).cmp(&(&b.kind, &b.bucket)));
     let ids_for = |prefix: &str| -> Vec<i64> {
         keys.iter()
             .filter_map(|key| key.strip_prefix(prefix)?.parse().ok())

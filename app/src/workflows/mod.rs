@@ -9,6 +9,7 @@ pub(crate) mod grab;
 pub mod recovery;
 pub(crate) mod request_targets;
 pub(crate) mod routes;
+pub mod scheduled;
 pub mod search;
 
 use crate::core::config::Config;

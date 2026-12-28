@@ -41,7 +41,7 @@ For a real return plan, account for all work in flight, pause new decisions and 
 
 | Situation | Singularr behavior | Check next |
 | --- | --- | --- |
-| A movie releases or an episode airs | Saved choices and dated metadata feed Wanted and the calendar. Explicit overrides take precedence. | Check the exact episode and season, especially after delays or a numbering change. |
+| A movie releases or an episode airs | Saved choices and dated metadata feed Wanted and the calendar. [Automatic search](#search-for-missing-titles-automatically) looks for it when the library has it on. Explicit overrides take precedence. | Check the exact episode and season, especially after delays or a numbering change. |
 | A feed stops or a provider limits requests | Polling and searches share the configured provider budget. A missed window can leave a gap. | Check the account, wait for recovery and run a targeted search for missed titles. A feed entry alone proves no grab. |
 | Several offers describe the same work | A decision can reject an offer. Singularr checks existing work before submitting to the external client. | Inspect source, release, selected route, rejection and client evidence before retrying. |
 | A better copy appears | Replacement of held media stays subject to permissions, file protections and owner confirmation. | Review the same cut or exact episode. Verify the replacement and keep the original available for manual recovery. |
@@ -162,6 +162,25 @@ In **Indexers**, choose **Add indexer**. Enter the provider's Newznab (Usenet) o
 On a title, choose **Search with Singularr**, select a Singularr library with a quality profile, and choose an edition or a single episode as appropriate. Singularr queries enabled direct providers, displays which ones answered, and scores candidates against the selected library profile. A configured Prowlarr connection is an optional choice in **Search with**. This search is read-only.
 
 API clients can manage sources at `/api/v1/indexers` and test a saved source at `/api/v1/indexers/{id}/capabilities`. Use the returned revision when updating or removing a source. Omit `apiKey` on an edit to keep the current key, or supply an empty value to clear it. Changing a credentialed endpoint requires an explicit key decision. Singularr release lookup defaults to `source=direct` and accepts `source=prowlarr` for connected installations.
+
+## Search for missing titles automatically
+
+Open **Downloads → Wanted**. **Automatic search** lists each library Singularr manages. Every library starts at **Off**.
+
+1. Choose **Trial**. Singularr looks for monitored movies that are out and monitored episodes that have aired, with no file in the library. It makes the full decision and records the release it would take. Nothing goes to a download client.
+2. Pick a **Live source** if one is set up: your direct indexers or Prowlarr. Set **Live searches per day** and **Hours between repeats**, then **Save**.
+3. Open **Results** after a day. **Trial choice** shows the release for each title. **No match** and **Held** give the reason.
+4. Choose **On** and **Save** when the choices are right. Later choices go to the library's download client.
+
+| Setting | What it does |
+| --- | --- |
+| Live source | Asked when no collected release fits. New releases from your feeds are always checked first and use no live search. Requests and failed downloads also use this source once, in every mode. |
+| Live searches per day | The limit in any 24 hours, spread over the day. A restart does not reset it. A source that does not answer uses a search. |
+| Hours between repeats | The shortest wait before the live source is asked for the same title again. Titles out for up to three days repeat after 6 hours, and up to two weeks after 24 hours, unless your setting is shorter. |
+
+A search only fills what is missing. It never replaces a file. A title already in the queue, sent within a day or just imported is skipped. Searches stop while integration sync is off, after a restore until you resume the workspace, and for an archived library. Choosing **Off** also stops a search that is on its way before it sends anything.
+
+Scripts can read `GET /api/v1/acquire/schedules` and `GET /api/v1/acquire/schedules/{library}/results`, and save with `PUT /api/v1/acquire/schedules/{library}` and the revision last read. These need the owner's session. An API key cannot read or change them.
 
 ## Following a series without Sonarr
 

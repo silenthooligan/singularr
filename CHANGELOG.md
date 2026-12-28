@@ -5,6 +5,11 @@ change settings or behavior.
 
 ## Unreleased
 
+### New
+
+- Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
+- A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set
+
 ## 0.4.3 (beta)
 
 ### Before upgrading

@@ -1,4 +1,4 @@
-//! Bounded automatic searches shared by presses, requests and failed downloads.
+//! Bounded automatic searches shared by presses, requests, failed downloads and schedules.
 use super::grab::{
     self as native_grab, GrabOptions, Offered, Reason, Rejection, Taken, client_name, conflict,
     not_taken,
@@ -10,6 +10,7 @@ use crate::acquire::explanation;
 use crate::acquire::failed::{self, Retry, RetryCheck};
 use crate::acquire::grabs::{self, GRAB, scope_of};
 use crate::acquire::native::{self, Asked, DecisionView, Results};
+use crate::acquire::schedule::{self, Came, Schedule};
 use crate::acquire::wanted::{aired, holding, search_holding};
 use crate::catalog::{
     defined::{self, DefinedLibrary},
@@ -45,6 +46,24 @@ const NO_LINK: &str = "Link expired";
 const GRAB_OPEN: &str = "Grab open";
 /// Why an episode is not searched: it has not aired yet ([`aired`]).
 const NOT_AIRED: &str = "Not aired";
+/// The holds another source cannot change: what the library holds or asks for decided them.
+const SETTLED: [&str; 7] = [
+    "profile_unavailable",
+    "profile_changed",
+    "library_changed",
+    "current_unknown",
+    "current_changed",
+    "cutoff_met",
+    "protected",
+];
+/// Why a scope is not searched: its choice was taken off since.
+const NOT_MONITORED: &str = "Monitoring off";
+/// Why a release taken was not sent: the library's schedule is a trial.
+const TRIAL_ONLY: &str = "Trial";
+/// Why a scheduled search stops: the library holds the scope, or may hold it.
+const HELD: &str = "In the library";
+/// Why a scheduled search stops: its turn at the live source went to another search.
+pub(super) const NO_TURN: &str = "No live search left";
 /// Why a run failed when its task stopped without an end.
 const STOPPED: &str = "The automatic search stopped.";
 pub(crate) const SEARCH_BUSY: &str = "Search busy";
@@ -553,6 +572,22 @@ struct Ask {
     request: Option<i64>,
     /// The failed download whose failure started the search (`acquire::failed`).
     retry: Option<Retry>,
+    /// The library's schedule, when nobody pressed (`workflows::scheduled`).
+    planned: Option<Arc<Planned>>,
+}
+
+/// A scheduled search: the schedule as its pass read it, the scope's row, and what the search
+/// before came to.
+struct Planned {
+    schedule: Schedule,
+    check: i64,
+    last: Option<Came>,
+}
+
+impl Planned {
+    fn trial(&self) -> bool {
+        self.schedule.mode != schedule::ON
+    }
 }
 
 impl Ask {
@@ -756,11 +791,12 @@ async fn check_episode(
     use crate::metadata::{records, store as cache};
     const ORDER: &str = "Review episode order";
     let choices = snapshot(s, ask).await?;
+    // A press may name an episode nothing is chosen for. A schedule has only the choices to go by.
     if ask.request.is_none()
-        && !choices.is_empty()
+        && (ask.planned.is_some() || !choices.is_empty())
         && !crate::acquire::wanted::Chosen::of(choices.iter()).episode(season, number)
     {
-        return Ok(Err("Monitoring off"));
+        return Ok(Err(NOT_MONITORED));
     }
     let source = s.metadata().records(s.pool());
     let checked = source.checked_season(ask.tmdb, season).await?;
@@ -934,7 +970,9 @@ async fn held(s: &impl Runtime, open_key: &str) -> AppResult<Option<NotSent>> {
     Ok(None)
 }
 
-/// One movie or episode: held, or searched, decided, its choice sent and journaled.
+/// One movie or episode: held, or searched and decided. A request and a failed download that
+/// find nothing to take among the collected releases ask the library's live source once
+/// ([`schedule::claim_follow_up`]), by the same rules and for the same scope.
 async fn one(
     s: &impl Runtime,
     caller: &Caller,
@@ -942,7 +980,81 @@ async fn one(
     episode: Option<(i32, i32)>,
     wait: Duration,
 ) -> AppResult<AutoSearch> {
-    let trigger = if ask.retry.is_some() {
+    let collected = search_one(s, caller, ask, episode, wait).await?;
+    let nothing = collected
+        .decision
+        .as_ref()
+        .is_some_and(|d| d.action != "take" && !SETTLED.contains(&d.reason.code.as_str()));
+    if !nothing
+        || ask.source != "collected"
+        || ask.planned.is_some()
+        || (ask.request.is_none() && ask.retry.is_none())
+    {
+        return Ok(collected);
+    }
+    let Some(source) =
+        schedule::claim_follow_up(s.pool(), &ask.library.id, ask.tmdb, episode).await?
+    else {
+        return Ok(collected);
+    };
+    let live = Ask {
+        source,
+        ..ask.clone()
+    };
+    search_one(s, caller, &live, episode, wait).await
+}
+
+/// Why a scheduled search stops before it asks anything: the movie's choice was taken off, a
+/// grab or an import of the scope is recent, the library holds it or may hold it, or its turn
+/// at the live source is gone. Takes that turn.
+async fn stops(
+    s: &impl Runtime,
+    ask: &Ask,
+    episode: Option<(i32, i32)>,
+    planned: &Planned,
+) -> AppResult<Option<&'static str>> {
+    let library = &ask.library;
+    if episode.is_none() && !schedule::movie_monitored(s.pool(), &library.id, ask.tmdb).await? {
+        return Ok(Some(NOT_MONITORED));
+    }
+    if let Some(why) = schedule::resting(s.pool(), &library.id, ask.k(), ask.tmdb, episode).await? {
+        return Ok(Some(why));
+    }
+    let (wanted, title_id) = target(s, ask.kind, ask.tmdb, episode, None).await?;
+    let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
+        .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
+    let held = holding(
+        s.pool(),
+        library,
+        title_id,
+        episode,
+        &editions.list,
+        &wanted.tags,
+    )
+    .await?;
+    if !matches!(held, Holding::Nothing) {
+        return Ok(Some(HELD));
+    }
+    if ask.source != "collected"
+        && !schedule::claim_live(s.pool(), &planned.schedule, planned.check).await?
+    {
+        return Ok(Some(NO_TURN));
+    }
+    Ok(None)
+}
+
+/// One movie or episode from the run's source: held, or searched, decided, its choice sent and
+/// journaled. A schedule's search that says what the last one said is not journaled again.
+async fn search_one(
+    s: &impl Runtime,
+    caller: &Caller,
+    ask: &Ask,
+    episode: Option<(i32, i32)>,
+    wait: Duration,
+) -> AppResult<AutoSearch> {
+    let trigger = if ask.planned.is_some() {
+        "scheduled"
+    } else if ask.retry.is_some() {
         "retry"
     } else if ask.request.is_some() {
         "request"
@@ -1003,6 +1115,15 @@ async fn one(
         .acquire()
         .await
         .map_err(|_| AppError::Internal("Native searches are closed.".to_string()))?;
+    if let Some(planned) = &ask.planned
+        && let Some(why) = stops(s, ask, episode, planned).await?
+    {
+        out.held = Some(NotSent {
+            reason: why.into(),
+            ..NotSent::default()
+        });
+        return Ok(out);
+    }
     let Found {
         wanted,
         title_id,
@@ -1049,6 +1170,14 @@ async fn one(
         replacement,
     )
     .await?;
+    // A file that came while the search ran is never replaced by a schedule.
+    if ask.planned.is_some() && !matches!(held_now, Holding::Nothing) {
+        out.held = Some(NotSent {
+            reason: HELD.into(),
+            ..NotSent::default()
+        });
+        return Ok(out);
+    }
     // The search remembered, as the interactive list remembers it, and where each protocol goes.
     let options = native_grab::options(
         s,
@@ -1101,7 +1230,12 @@ async fn one(
         .filter(|f| f.candidate.score.is_some())
         .count();
     out.release = named.map(AutoRelease::of);
-    if decision.action == "take"
+    if decision.action == "take" && ask.planned.as_ref().is_some_and(|p| p.trial()) {
+        out.not_sent = Some(NotSent {
+            reason: TRIAL_ONLY.into(),
+            ..NotSent::default()
+        });
+    } else if decision.action == "take"
         && let (Some(offer), Some(lane)) = (named, lane_now)
     {
         let sent = send(
@@ -1120,6 +1254,14 @@ async fn one(
             Ok(grab) => out.grab = Some(grab),
             Err(not) => out.not_sent = Some(not),
         }
+    }
+    if let Some(planned) = &ask.planned
+        && came_of(&out, Some((&decision.action, &decision.reason.label)))
+            .same(planned.last.as_ref())
+    {
+        let unchanged = explanation::Explanation::missing(trigger, "unchanged");
+        out.decision = Some(AutoDecision::of(&decision, unchanged));
+        return Ok(out);
     }
     let explanation = explanation::remember(
         s.pool(),
@@ -1221,6 +1363,7 @@ async fn send(
         confirmed: false,
         intent: ask.request,
         retry: ask.retry.as_ref(),
+        schedule: ask.planned.as_ref().map(|p| p.schedule.revision),
     };
     let client = route.and_then(|r| r.client_name.as_deref());
     let (reason, act) = match native_grab::take(
@@ -1295,10 +1438,116 @@ async fn record(
     Ok(())
 }
 
+/// What a search came to in a schedule's words, with its decision's action and reason.
+fn came_of(search: &AutoSearch, decision: Option<(&str, &str)>) -> Came {
+    let release = search.release.as_ref().map(|r| r.name.clone());
+    let came = |outcome: &str, reason: Option<String>| Came {
+        outcome: outcome.to_string(),
+        reason,
+        release: release.clone(),
+        act: search.grab.as_ref().map(|g| g.act),
+    };
+    if let Some(why) = &search.error {
+        return came("error", Some(why.clone()));
+    }
+    if let Some(held) = &search.held {
+        return Came {
+            release: held.release.clone(),
+            act: held.act,
+            ..came("held", Some(held.reason.clone()))
+        };
+    }
+    if let Some(not) = &search.not_sent {
+        return if not.reason == TRIAL_ONLY {
+            came("trial", decision.map(|(_, label)| label.to_string()))
+        } else {
+            came("notSent", Some(not.reason.clone()))
+        };
+    }
+    if let Some(grab) = &search.grab {
+        return if [outbox::FAILED, outbox::CANCELLED].contains(&grab.state.as_str()) {
+            came("notSent", grab.detail.clone())
+        } else {
+            came("taken", decision.map(|(_, label)| label.to_string()))
+        };
+    }
+    came("nothing", decision.map(|(_, label)| label.to_string()))
+}
+
+/// The search one pass of a library's schedule makes for one missing movie or episode, from the
+/// collected releases or the schedule's live source, through the same decision, checks and grab
+/// as a press. A trial ends with the decision. It waits for the run, not for the client.
+pub(super) async fn for_schedule(
+    s: &impl Runtime,
+    caller: &Caller,
+    library: &DefinedLibrary,
+    schedule: &Schedule,
+    check: &schedule::Check,
+    source: &str,
+) -> AppResult<Came> {
+    let kind = if check.scope().is_some() {
+        TitleKind::Show
+    } else {
+        TitleKind::Movie
+    };
+    let policy = s.policy().current();
+    let lane = match eligibility::profile(library, None, kind, &policy.policy) {
+        Ok(lane) => lane,
+        Err(block) => {
+            return Ok(Came {
+                outcome: "error".into(),
+                reason: Some(background_reason(block).into()),
+                ..Came::default()
+            });
+        }
+    };
+    let ask = Ask {
+        choices: None,
+        kind,
+        tmdb: check.tmdb_id,
+        edition: None,
+        cut: None,
+        source: source.to_string(),
+        profile: lane.label.clone(),
+        library: library.clone(),
+        starter: starter(caller),
+        request: None,
+        retry: None,
+        planned: Some(Arc::new(Planned {
+            schedule: schedule.clone(),
+            check: check.id,
+            last: check.last(),
+        })),
+    };
+    let failed = |why: &str| Came {
+        outcome: "error".into(),
+        reason: Some(why.into()),
+        ..Came::default()
+    };
+    let Some(begun) = begin_one(s, caller, &ask, check.scope(), Duration::ZERO, false) else {
+        return Ok(failed(SEARCH_BUSY));
+    };
+    begun.ending.await;
+    let ended = begun.run.view();
+    if let Some(why) = ended.error {
+        return Ok(failed(&why));
+    }
+    Ok(match ended.searches.first() {
+        Some(search) => came_of(
+            search,
+            search
+                .decision
+                .as_ref()
+                .map(|d| (d.action.as_str(), d.reason.label.as_str())),
+        ),
+        None => failed(STOPPED),
+    })
+}
+
 /// What a grab needs before anything is searched: a download client that adds releases, the
 /// caller's grant of its `grab`, and write access to one so granted. The problem when none has
 /// all three.
-fn sendable(s: &impl Runtime, caller: &Caller) -> Option<Rejection> {
+pub(super) fn sendable(s: &impl Runtime, caller: &Caller) -> Option<Rejection> {
     let mut clients: Vec<String> = Vec::new();
     for protocol in ["torrent", "usenet"] {
         if let Ok(client) = grabs::client_for(s.engines(), protocol) {
@@ -1346,7 +1595,7 @@ pub(super) enum RequestSearch {
     Failed(String),
 }
 
-fn background_reason(block: Block) -> &'static str {
+pub(super) fn background_reason(block: Block) -> &'static str {
     match block {
         Block::Changed | Block::NotNative => "The library is no longer Native",
         Block::WrongKind => "The library and request have different media types",
@@ -1418,6 +1667,7 @@ pub(super) async fn for_request(
         starter: starter(caller),
         request: Some(request),
         retry: None,
+        planned: None,
     };
     let begun = begin_request(s, caller, &ask, request, &taken.seasons, taken.episode)?;
     begun.ending.await;
@@ -1556,6 +1806,7 @@ pub(super) async fn for_failure(
         starter: starter(caller),
         request: retry.request,
         retry: Some(retry),
+        planned: None,
     };
     // Worker runs join the queue independently of the per-caller limit on presses.
     let Some(begun) = begin_one(s, caller, &ask, episode, Duration::ZERO, false) else {
@@ -1774,6 +2025,7 @@ pub(crate) async fn start(s: &impl Runtime, caller: &Caller, body: Search) -> Ap
         starter: starter(caller),
         request: None,
         retry: None,
+        planned: None,
     };
     let begun = match season {
         Some(season) => begin_season(s, caller, &ask, season, true),

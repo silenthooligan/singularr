@@ -548,7 +548,7 @@
             html`<option value="${l.id}">${l.name} · ${l.id}</option>`)}</select>
             ${current.profile ? html`<a class="mq-link" href="${MQ.to('rules', null, { tab: 'profiles', profile: current.profile })}">${current.profile}</a>` : 'No profile'}` : ''}
           <button type="button" class="mq-btn mq-btn--sm" data-repeat>Refresh</button></div>
-          ${current ? html`<p>Open a title to review monitoring or search for a cut. A saved choice tracks the movie. Feed collection alone does not search the backlog.</p>
+          ${current ? html`<p>Open a title to review monitoring or search for a cut. A saved choice tracks the movie.</p>
             <details><summary>Check a movie list</summary>
               <p>Paste up to 100 TMDB movie IDs. Exclusions apply to this preview only. Nothing is added or saved.</p>
               <form class="mq-toolbar" data-preview-list>
@@ -764,6 +764,7 @@
           <div class="mq-head-actions"><button class="mq-btn mq-btn--ghost" data-jump-requests hidden>Viewer requests</button>${MQ.act('Search missing', { icon: 'search', needs: 'manager' })}${MQ.act('Pause all', { icon: 'pause', ghost: true, needs: 'downloads' })}</div></header>
         <div class="mq-kindbar" id="kind"></div>
         <div class="mq-tabrow mq-tabs--sticky"><div id="tabs"></div><div class="mq-inputwrap">${icon('search')}<input class="mq-input" type="search" id="q" placeholder="Filter by title, release, indexer" aria-label="Filter"></div></div>
+        <section data-search-schedule aria-label="Automatic search" hidden></section>
         <section data-series-backlog aria-label="Singularr series backlog" hidden></section>
         <section data-movie-backlog aria-label="Singularr movie backlog" hidden></section>
         <div id="view"></div>
@@ -772,6 +773,7 @@
       const view = $('#view', root);
       const nativeDesktop = live && MQ.caller?.kind === 'owner' && matchMedia('(min-width: 901px)').matches;
       const hasManagers = MQ.workspace?.integrations?.some(i => ['radarr','sonarr'].includes(i.type) && i.configured !== false);
+      const showSchedule = live && MQ.caller?.kind === 'owner' ? MQ.searchSchedule($('[data-search-schedule]', root)) : () => {};
       const showSeries = seriesBacklog($('[data-series-backlog]', root));
       const showMovies = movieBacklog($('[data-movie-backlog]', root));
       const receipts = $('[data-viewer-requests]', root);
@@ -1111,6 +1113,7 @@
         showEpisodes(tab, kind);
         showReceipts();
         const backlog = nativeDesktop && tab === 'wanted';
+        showSchedule(tab === 'wanted' ? kind : null);
         const showBacklogs = () => {
           showMovies(backlog && kind !== 'show');
           showSeries(backlog && kind !== 'movie');

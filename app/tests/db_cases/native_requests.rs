@@ -30,6 +30,8 @@ mod policy_intake;
 mod request_availability;
 #[path = "request_updates.rs"]
 mod request_updates;
+#[path = "scheduled_search.rs"]
+mod scheduled_search;
 #[path = "seerr_migration.rs"]
 mod seerr_migration;
 #[path = "withdrawals.rs"]

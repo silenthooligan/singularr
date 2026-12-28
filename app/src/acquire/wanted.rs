@@ -13,7 +13,7 @@ use crate::core::error::AppResult;
 use crate::core::model::Paging;
 use crate::metadata::record::Dates;
 use crate::policy::held_context;
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use serde::Serialize;
 use singularr_core::airing::{day, ended};
 use singularr_core::decision::{HeldFile, Holding};
@@ -75,22 +75,26 @@ impl Reading {
 /// only fakes carry its name. No date, not aired.
 pub use singularr_core::airing::aired;
 
-/// Whether a movie is out by `now`: once the earlier of its digital and physical dates has
-/// passed; without either, 90 days after its theatrical date, else its general release date.
-/// A date passes as an air date does ([`aired`]). No date, not out.
-pub fn released(dates: &Dates, now: DateTime<Utc>) -> bool {
+/// The day a movie comes out for the home: the earlier of its digital and physical dates;
+/// without either, 90 days after its theatrical date, else its general release date.
+pub fn out_on(dates: &Dates) -> Option<NaiveDate> {
     let read = |d: &Option<String>| d.as_deref().and_then(day);
     let home = [read(&dates.digital), read(&dates.physical)]
         .into_iter()
         .flatten()
         .min();
-    let out = match home {
+    match home {
         Some(d) => Some(d),
         None => read(&dates.theatrical)
             .or_else(|| read(&dates.release))
             .and_then(|d| d.checked_add_signed(TimeDelta::days(90))),
-    };
-    out.is_some_and(|d| ended(d, now))
+    }
+}
+
+/// Whether a movie is out by `now`: once its day ([`out_on`]) has passed, as an air date does
+/// ([`aired`]). No date, not out.
+pub fn released(dates: &Dates, now: DateTime<Utc>) -> bool {
+    out_on(dates).is_some_and(|d| ended(d, now))
 }
 
 /// A held file as a decision reads it: its name, its edition, the release as held, and what is
@@ -250,6 +254,11 @@ pub struct ShowHolding {
 }
 
 impl ShowHolding {
+    /// How many episodes of a season have a file.
+    pub fn in_season(&self, season: i32) -> usize {
+        self.files.keys().filter(|(s, _)| *s == season).count()
+    }
+
     /// What the library holds of one episode, as [`holding`] reads it.
     pub fn episode(&self, season: i32, episode: i32) -> Holding {
         match self.files.get(&(season, episode)) {

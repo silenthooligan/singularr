@@ -41,16 +41,16 @@ pub(super) const HASH_1: &str = "C12FE1C06BBA254A9DC9F519B335AA7C1367A88A";
 pub(super) const WEB_DL: &str = "Fixture.Film.1999.1080p.WEB-DL.x265-GRP";
 
 /// What a hook does when its call arrives: the call waits for it, then is answered.
-type Hook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+pub(super) type Hook = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 
-fn hook(work: impl std::future::Future<Output = ()> + Send + 'static) -> Hook {
+pub(super) fn hook(work: impl std::future::Future<Output = ()> + Send + 'static) -> Hook {
     let work = work.boxed();
     Box::new(move || work)
 }
 
 /// The recorded transport with one hook at a time: the first call whose address holds the
 /// hook's text runs the hook before it is answered.
-struct Hooked {
+pub(super) struct Hooked {
     recorded: Arc<Recorded>,
     hook: Mutex<Option<(String, Hook)>>,
 }
@@ -69,7 +69,7 @@ pub(super) fn with_hook(
 }
 
 impl Hooked {
-    fn on(&self, part: &str, hook: Hook) {
+    pub(super) fn on(&self, part: &str, hook: Hook) {
         *self.hook.lock().unwrap() = Some((part.to_string(), hook));
     }
 }
@@ -289,8 +289,8 @@ pub(super) struct Fx {
     pub(super) st: AppState,
     pub(super) app: axum::Router,
     pub(super) recorded: Arc<Recorded>,
-    hooked: Arc<Hooked>,
-    journal: Journal,
+    pub(super) hooked: Arc<Hooked>,
+    pub(super) journal: Journal,
     /// The feed's id in `native_indexers`.
     feed: String,
 }
@@ -551,7 +551,7 @@ fn pressing(
 }
 
 /// The adds qBittorrent was sent.
-fn adds(recorded: &Recorded) -> usize {
+pub(super) fn adds(recorded: &Recorded) -> usize {
     recorded
         .calls_sent()
         .iter()
@@ -570,7 +570,7 @@ fn part(recorded: &Recorded, name: &str) -> String {
 }
 
 /// The grabs of download clients made so far.
-async fn grabs(pool: &PgPool) -> i64 {
+pub(super) async fn grabs(pool: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM acts WHERE kind = 'client' AND action = 'grab'")
         .fetch_one(pool)
         .await
@@ -578,7 +578,7 @@ async fn grabs(pool: &PgPool) -> i64 {
 }
 
 /// The decided searches the journal holds: who started each, and its body.
-async fn decided(pool: &PgPool) -> Vec<(String, Value)> {
+pub(super) async fn decided(pool: &PgPool) -> Vec<(String, Value)> {
     sqlx::query_as("SELECT actor, body FROM events WHERE kind = 'search_decided' ORDER BY id")
         .fetch_all(pool)
         .await

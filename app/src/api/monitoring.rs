@@ -8,6 +8,7 @@
 //! the title leaves the catalog only when nothing else holds it. No file is ever touched.
 
 mod backlog;
+mod schedule;
 mod series;
 mod transfer;
 use super::config::conflict_of;
@@ -916,6 +917,15 @@ pub fn router() -> Router<AppState> {
         )
         .route("/acquire/series-backlog", get(series::calendar))
         .route("/acquire/backlog", get(backlog::backlog))
+        .route("/acquire/schedules", get(schedule::schedules))
+        .route(
+            "/acquire/schedules/{library}",
+            axum::routing::put(schedule::schedule_put),
+        )
+        .route(
+            "/acquire/schedules/{library}/results",
+            get(schedule::results),
+        )
         .route(
             "/titles/{id}/monitoring",
             get(monitoring_get)
@@ -930,6 +940,9 @@ pub fn router() -> Router<AppState> {
         transfer::run,
         series::calendar,
         backlog::backlog,
+        schedule::schedules,
+        schedule::schedule_put,
+        schedule::results,
         monitoring_get,
         monitoring_put,
         monitoring_delete
@@ -937,6 +950,9 @@ pub fn router() -> Router<AppState> {
     components(schemas(
         transfer::Transfer,
         NativeBacklog,
+        schedule::SearchSchedules,
+        schedule::ScheduleRequest,
+        schedule::ScheduleResults,
         SeriesCalendar,
         TitleMonitoring,
         LibraryMonitoring,

@@ -1,0 +1,33 @@
+/* The automatic searches of each library, above the wanted lists. */
+@layer pages {
+  [data-search-schedule] { margin-block: var(--s3); padding: var(--s3); border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); }
+  .ss-library { display: grid; gap: 12px; padding-block: 14px; border-block-start: 1px solid var(--line); min-inline-size: 0; }
+  .ss-library:last-child { padding-block-end: 0; }
+  .ss-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .ss-head h3 { font-size: var(--fs-lg); overflow-wrap: anywhere; }
+  .ss-head small { color: var(--text-2); font-size: var(--fs-sm); }
+  /* Each field keeps to the width of what it holds: on a wide screen the name stays next to its value. */
+  .ss-fields { display: grid; grid-template-columns: 15rem repeat(2, 11rem) auto; justify-content: start; align-items: start; gap: 12px 20px; }
+  .ss-fields .mq-input { appearance: auto; }
+  .ss-actions { display: flex; gap: 8px; padding-block-start: 23px; }
+  .ss-actions .mq-btn { block-size: 34px; }
+  .ss-counts { color: var(--text-2); font-variant-numeric: tabular-nums; }
+  .ss-problem { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+  .ss-chips { flex-wrap: wrap; gap: 6px; margin-block-end: 8px; }
+  .ss-table table { inline-size: 100%; max-inline-size: 78rem; table-layout: fixed; border-collapse: collapse; }
+  .ss-table :is(th, td) { padding: var(--s2); text-align: start; vertical-align: top; overflow-wrap: anywhere; border-block-end: 1px solid var(--line); }
+  .ss-table :is(th, td):nth-child(1) { inline-size: 28%; }
+  .ss-table :is(th, td):nth-child(2) { inline-size: 16%; }
+  .ss-table :is(th, td):nth-child(4) { inline-size: 16%; }
+  .ss-table small { display: block; color: var(--text-2); }
+  @media (max-width: 900px) {
+    .ss-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); justify-content: stretch; }
+    .ss-fields > :first-child, .ss-actions { grid-column: 1 / -1; }
+    .ss-actions { padding-block-start: 0; }
+    .ss-library :is(.mq-input, .ss-actions .mq-btn, .mq-chip), .ss-library .mq-seg button { block-size: 44px; }
+    /* A row becomes a block: the title, its result, the release, then where it was found. */
+    .ss-table thead { display: none; }
+    .ss-table tr { display: grid; gap: 4px; padding-block: 10px; border-block-end: 1px solid var(--line); }
+    .ss-table td, .ss-table :is(th, td):nth-child(n) { inline-size: auto; padding: 0; border: 0; }
+  }
+}

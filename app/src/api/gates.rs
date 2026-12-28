@@ -557,6 +557,9 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/acquire/decisions/{id}/replay"),
     ("get", "/acquire/backlog"),
     ("get", "/acquire/series-backlog"),
+    ("get", "/acquire/schedules"),
+    ("put", "/acquire/schedules/{library}"),
+    ("get", "/acquire/schedules/{library}/results"),
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
@@ -887,6 +890,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         if matches!(path, "/acquire/backlog" | "/acquire/series-backlog") {
             return caller.owner_only("Native backlog");
         }
+        if path.starts_with("/acquire/schedules") {
+            return caller.owner_only("Search schedules");
+        }
         if path == "/activity/deliveries" {
             return caller.owner_only("Delivery history");
         }
@@ -1117,6 +1123,10 @@ pub fn grant_line(method: &str, path: &str) -> String {
         && OWNER_ONLY.contains(&(method, path))
     {
         return "**Grant:** only the owner may review the Native backlog.".into();
+    }
+    if path.starts_with("/acquire/schedules") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** only the owner may read or change when a library searches by itself."
+            .into();
     }
     if path == "/activity/deliveries" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** only the owner may read delivery history.".to_string();

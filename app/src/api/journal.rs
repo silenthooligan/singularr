@@ -273,6 +273,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("title_added", "title.arrived"),
     ("title_removed", "title.removed"),
     ("monitoring_changed", "monitoring.changed"),
+    ("search_schedule_changed", "search.scheduled"),
     ("copy_added", "file.added"),
     ("copy_replaced", "file.replaced"),
     ("copy_replaced", "file.upgraded"),
@@ -757,6 +758,15 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ => {}
             }
             line
+        }
+        "search_schedule_changed" => {
+            let after = b.get("after").unwrap_or(&Value::Null);
+            let mode = match text(after, "mode") {
+                Some("on") => "on",
+                Some("trial") => "on trial",
+                _ => "off",
+            };
+            format!("Automatic search {mode} in {}", library())
         }
         "title_removed" if text(b, "source") == Some("monitoring") => {
             if flag(b, "archived") {

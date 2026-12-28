@@ -825,6 +825,13 @@ fn every_kind() -> Vec<Event> {
             "user:owner@example.com",
             json!({"title_id": 7, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396, "library": "series", "library_name": "Television", "season": 1, "episode": null, "episodes": [], "before": null, "after": true, "replaced": [{"season": 1, "episode": 3, "monitored": false}]}),
         ),
+        ev(
+            "search_schedule_changed",
+            "library",
+            "series",
+            "user:owner@example.com",
+            json!({"library": "series", "library_name": "Television", "before": null, "after": {"mode": "trial", "live_source": "prowlarr", "daily_limit": 50, "repeat_hours": 72}}),
+        ),
     ]
 }
 

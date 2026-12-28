@@ -172,6 +172,10 @@ async fn seerr_migration_never_resubmits_and_can_release_then_rollback_once() {
     post(app, "apply", &apply, StatusCode::CONFLICT).await;
     // The older worker cannot decode a reservation decision, even after rollback.
     let mut conn = pool.acquire().await.unwrap();
+    sqlx::raw_sql(include_str!("../../rollback/0128_scheduled_search.sql"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0127_request_watchlists.sql"))
         .execute(&mut *conn)
         .await

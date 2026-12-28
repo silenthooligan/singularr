@@ -224,6 +224,9 @@ pub(crate) struct Offered<'a> {
     /// The Native request the grab serves (its portal intent), when a request's search took it.
     pub intent: Option<i64>,
     pub retry: Option<&'a failed::Retry>,
+    /// The revision of the library's schedule, when its search took it: the grab is queued only
+    /// while that schedule is on and the library still holds nothing of the scope.
+    pub schedule: Option<i64>,
 }
 
 /// What a grab came to.
@@ -264,6 +267,7 @@ pub(crate) async fn take(
         confirmed,
         intent,
         retry,
+        schedule,
     } = o;
     let choices = &library.definition.choices;
     let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
@@ -307,6 +311,12 @@ pub(crate) async fn take(
         replacement,
     )
     .await?;
+    if schedule.is_some() && !matches!(held, singularr_core::decision::Holding::Nothing) {
+        return Ok(Taken::Refused(conflict(
+            "In the library",
+            "A file of it is listed now.",
+        )));
+    }
     let since = chrono::Utc::now() - chrono::Duration::minutes(VERDICT_MINUTES);
     if tie.searched_at < since || tie.policy_hash != policy || tie.held != held.fingerprint() {
         return Ok(Taken::Refused(conflict(
@@ -551,6 +561,15 @@ pub(crate) async fn take(
                 return Ok(Taken::Refused(conflict(
                     "Request destination changed",
                     "Check the selected library and quality before searching again.",
+                )));
+            }
+            if let Some(revision) = schedule
+                && !crate::acquire::schedule::allows(tx.conn(), &library.id, revision, k, tmdb)
+                    .await?
+            {
+                return Ok(Taken::Refused(conflict(
+                    "Schedule changed",
+                    "The library's schedule or the movie's monitoring changed during the search.",
                 )));
             }
             // Monitoring changes hold the same journal lock. Roll back the
