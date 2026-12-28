@@ -5,6 +5,10 @@ change settings or behavior.
 
 ## Unreleased
 
+- [Rehearse a move from Seerr](docs/household-requests.md#move-requests-from-seerr) from the Requests sidebar. Preview permissions and limits, check outstanding jobs and keep a recovery path. Back up first and refresh the Requests role after migration.
+- Requesters can follow decisions, withdraw a pending request, ask for a movie edition, verify email, report problems and opt into HD requests from new Plex Watchlist items at sign-in. Portal access changes require fresh consent.
+- Owners can review request history, missing files and delivery notices. Automation can consume versioned request updates through the API or signed events.
+
 - [Select HD and 4K destinations](docs/household-requests.md#choose-separate-hd-and-4k-libraries) independently. Requests show the selected quality. A signed-in viewer can choose 4K when both their household rules and the library allow it.
 
 - Owners can [apply household rules](docs/household-requests.md#apply-household-rules) to new Singularr requests. Each decision records its limits and scope. Existing installations start with these rules off.

@@ -96,9 +96,67 @@
         <div class="ra-grid3">${[['Seerr permissions',m.seerr],['Saved rules',m.previous],['Proposed',m.proposed]]
           .map(([name,r]) => html`<div><b>${name}</b>${limits(r)}</div>`)}</div></article>`)}</div>`;
   }
+  function readiness(data) {
+    const { portal:p, impact:i, routes } = data;
+    const mode = p.autoEnroll ? p.active ? 'Singularr · Plex shares' : 'Singularr · Shares paused' :
+      p.singularrOnly ? 'Singularr · Invitations' : 'Seerr when linked';
+    const linked = MQ.plural(i.linked, 'linked account');
+    const permission = data.forwardingPermitted ? 'Forwarding permitted. Verify linked accounts in Seerr.' :
+      'Forwarding unavailable. Check the Seerr connection, sync and request permission.';
+    const modeHelp = p.singularrOnly ? 'New portal requests stay in Singularr.' :
+      !i.linked ? 'No linked viewers. Singularr handles new requests.' :
+      linked + ' · ' + permission + ' Other viewers use Singularr.';
+    const address = MQ.viewerAddress(data.portalOrigin);
+    const portalOK = !!address;
+    const serverOK = !!(p.server && p.machine && (!p.autoEnroll || p.active));
+    const waiting = i.mirroredOpen || i.unconfirmed || i.awaitingSync || i.localOpen;
+    const item = (tab, title, value, detail, check) => html`<a class="ra-cut-row" href="#tab=${tab}">
+      <span><b>${title}</b><small>${detail}</small></span>
+      <strong class="${check ? 'ra-warn' : ''}">${value}</strong>${MQ.icon('right')}</a>`;
+    return html`<div class="ra-cut-head"><div><small>Current service</small><h3>${mode}</h3><p>${modeHelp}</p></div>
+      <div class="ra-cut-switch"><small>Preview only · No changes made</small>
+        ${link('#tab=portal', p.singularrOnly ? 'Review portal settings' : 'Review switch in Portal settings',true)}</div></div>
+      <div class="ra-cut-grid"><div>
+      ${item('portal','Viewer sign-in',portalOK ? 'Check sign-in' : 'Check address',
+        portalOK ? 'Verify ' + address + 'signin/plex as the return address.' :
+        'Use a separate HTTPS viewer site in both services. Keep the owner site private.', !portalOK)}
+      ${item('members','Viewer access',p.inherited + ' from Seerr',
+        MQ.plural(i.individual, 'individual grant') + ' · ' + i.blocked + ' blocked · ' + MQ.plural(i.sessions, 'session') + ' will end. ' +
+        (serverOK ? 'Plex server · ' + p.server + ' (' + p.machine.slice(-8) + ').' : 'Check the Plex server before allowing shares.'),p.inherited || !serverOK)}
+      ${item('policies','Approvals',p.householdRules ? 'Revision ' + data.policyRevision : 'Household rules off',
+        p.householdRules ? MQ.plural(data.groups,'group') + ' · ' + MQ.plural(data.exceptions,'personal rule') + '. Test a typical request and an exception.' :
+        MQ.plural(i.automatic,'individual automatic approval') + '. Other requests need review.', !p.householdRules)}
+      ${item('notices','Notifications',i.mailAttention + ' to check',
+        MQ.plural(i.verifiedMail,'verified recipient') + ' · ' + MQ.plural(i.watchlists,'Watchlist') + '. Reconfirm after a switch.',i.mailAttention)}
+      </div><div class="ra-cut-next">
+        <h3>Delivery destinations</h3>
+        ${routes.map(r => html`<a class="ra-cut-route" href="#tab=overview">
+          <span>${r.kind === 'movie' ? 'Movies' : 'Series'} · ${r.quality.toUpperCase()}</span>
+          <b class="${r.offered && !r.ready ? 'ra-warn' : ''}">${!r.offered ? 'Off in rules' : r.ready ?
+            (r.library + (r.explicit ? '' : ' · Default')) : r.explicit ? 'Check binding' : 'Choose library'}</b></a>`)}
+        ${routes.some(r => r.inactiveBinding) ? html`<p>Saved destinations are inactive while household rules are off. HD can use a single compatible library.</p>` : ''}
+        <h3>Outstanding work</h3>
+        <p>${i.mirroredOpen} open in the last Seerr sync · ${i.awaitingSync} confirmed but missing from sync · ${i.unconfirmed} awaiting confirmation · ${i.localOpen} open in Singularr · ${MQ.plural(i.openIssues,'report')}</p>
+        <p class="${waiting ? 'ra-warn' : ''}">${waiting ? 'Reconcile both queues before switching. Do not resubmit work still in progress.' :
+          'Check Seerr directly for unsynced work. Delivery still needs a test.'}</p>
+        <div class="ra-actions">${link('#', 'Review queue')}${link('#tab=issues','Issues')}</div>
+      </div></div>
+      ${i.transfer ? html`<p>Transfer #${i.transfer} · ${MQ.plural(i.reservations,'imported reservation')}. ${i.canRestoreRules ?
+        'Open the receipt below to review recovery.' : 'Rules changed. Check the receipt before ending the transfer.'}</p>` : ''}
+      <details class="ra-rehearse" open><summary>Switch and verify</summary>
+        <ol>
+          <li>Compare rules below or configure them in Policies. Back up first. Review individual grants, blocks and pending work.</li>
+          <li>Pause new submissions on the old site. In Portal settings choose <b>Singularr · Invited viewers</b> for a pilot, or <b>Singularr · Plex shares</b> for enrollment. Confirm the change there.</li>
+          <li>Use a separate browser to test a viewer login, decision, notification and playback. Verify each offered format before sharing the viewer link. Keep the old service available for recovery.</li>
+        </ol><small>Switching ends sessions and invalidates email and Watchlist consent. Active downloads continue. Queued Seerr submissions may fail and confirmation may pause. Review pending approvals again after switching.</small>
+      </details>
+      <details><summary>Return to Seerr</summary><p>${linked} · ${permission}</p><p>Pause new submissions. Check both queues and restore the Seerr connection first. In Portal settings choose <b>Seerr when linked</b>. Confirm the linked accounts and forwarding permissions before reopening the old site. Verify sign-in again. Individual grants and blocks stay in place. Restore rules separately through the transfer receipt below.</p></details>`;
+  }
   checks.migration = function (root, status) {
     put(root, html`<section class="ra-section"><h2>Move requests from Seerr</h2>
-      <p>Keep Seerr running while you compare. Applying a transfer leaves sign-in, portal routing and existing downloads alone.</p>
+      <div data-readiness aria-live="polite">Checking local settings…</div></section>
+    <section class="ra-section"><h2>Compare Seerr settings</h2>
+      <p>Optional. Applying a transfer leaves sign-in, portal routing and existing downloads alone.</p>
       <ol class="ra-grid3 ra-steps"><li><b>Prepare a private file</b><p>Back up Singularr. Run the offline helper using saved settings and all user pages.</p></li>
         <li><b>Compare the rules</b><p>Check people, seasons, approvals and in-flight work. Confirm only changes you understand.</p></li>
         <li><b>Test and switch</b><p>Test policies, check delivery and keep viewer access. Switch the service in <a class="mq-link" href="#tab=portal">Portal settings</a>.</p></li></ol>
@@ -117,6 +175,21 @@
         <button class="mq-btn">Open receipt</button></form><div data-receipt></div></section>`);
     const prepare = $('[data-prepare]', root), panel = $('[data-plan]', root), saved = $('[data-receipt]', root);
     const field = $('input[type=file]', prepare), find = $('[data-open]', root);
+    const host = $('[data-readiness]', root);
+    let preview = 0;
+    const refresh = async () => {
+      const version = ++preview;
+      try {
+        const data = await get('cutover');
+        if (!root.isConnected || version !== preview) return;
+        put(host, readiness(data));
+        if (data.impact.transfer && !find.elements.receipt.value) find.elements.receipt.value = data.impact.transfer;
+      } catch {
+        if (root.isConnected && version === preview) host.textContent =
+          'The cutover check is unavailable. Refresh before switching. You can still open a transfer receipt below.';
+      }
+    };
+    refresh();
     const clear = () => { panel.hidden = true; panel.replaceChildren(); };
     field.onchange = clear;
     const show = async id => {
@@ -159,6 +232,7 @@
           if (!await MQ.ask(control.textContent + '?',text + ' This can allow new downloads. Existing work will continue.', 'Confirm') || !control.isConnected) return;
           await send('POST', path + id + '/' + action, {revision:current.revision, confirm:true});
           clear();
+          refresh();
           await show(id);
           report(status, 'The transfer has been updated.');
         });
@@ -210,7 +284,7 @@
           if (!apply.isConnected || !ready() || field.files[0] !== file) return;
           const result = await send('POST',path + 'apply',{input,previewHash:view.previewHash,revision:view.revision,acknowledge:plan.warnings,confirm:true});
           if (!root.isConnected) return;
-          clear(); prepare.reset();
+          clear(); prepare.reset(); refresh();
           find.elements.receipt.value = result.id;
           report(status, 'Transfer #' + result.id + ' saved. Keep this number for recovery.');
           await show(result.id);

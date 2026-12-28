@@ -29,6 +29,20 @@
   const html = (MQ.html = (strings, ...values) => new Raw(strings.reduce((out, s, i) => out + s + (i < values.length ? put(values[i]) : ''), '')));
   MQ.join = (list, sep = '') => raw(list.filter(x => x != null && x !== false && String(x) !== '').map(put).join(sep));
   MQ.el = markup => { const t = doc.createElement('template'); t.innerHTML = String(markup).trim(); return t.content.firstElementChild; };
+  MQ.viewerAddress = address => {
+    if (!address) return '';
+    try {
+      const url = new URL(address);
+      // Share only a standalone portal address. Never copy login parameters.
+      const host = url.hostname.toLowerCase().replace(/\.$/, '');
+      if (url.protocol !== 'https:' || host === location.hostname.toLowerCase().replace(/\.$/, '') ||
+          /(^|\.)localhost$|^127\.|^0\.0\.0\.0$|^\[::1?\]$/.test(host) ||
+          /^\[::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0)\]$/.test(host) ||
+          url.username || url.password || url.href.includes('?') || url.href.includes('#') || url.pathname !== '/') return '';
+      return url.origin + '/';
+    } catch { return ''; }
+  };
+
   MQ.plural = (n, one, many) => `${fmtNum(n)} ${n === 1 ? one : many || one + 's'}`;
 
   /* ----------------------------------------------------------------------- icons */

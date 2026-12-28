@@ -50,7 +50,7 @@ edition or episode, the service handling it and its state.
 
 **Singularr Requests** lets viewers sign in with Plex, browse titles, and record a request for a
 movie, selected seasons, or one episode. Open **Choose an episode** on a season to see individual
-episodes and their availability. Your request history shows the exact episode you chose. The owner manages portal access from **Requests → Viewer access**. Viewers sign in with Plex. A connected Sonarr can import a completed episode download, and Singularr can confirm an existing episode directly in Plex. [Request fulfillment in Singularr](https://github.com/silenthooligan/singularr/issues/47)
+episodes and their availability. Your request history shows the exact episode you chose. Owners manage invitations in **Requests > People** and choose enrollment in **Requests > Portal settings**. [Move requests from Seerr](docs/household-requests.md#move-requests-from-seerr). Viewers sign in with Plex. A connected Sonarr can import a completed episode download, and Singularr can confirm an existing episode directly in Plex. [Request fulfillment in Singularr](https://github.com/silenthooligan/singularr/issues/47)
 
 ## Features
 

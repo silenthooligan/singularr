@@ -1,7 +1,8 @@
 """Isolated HTTP answers for the Native request smoke. All media is synthetic."""
 from email import policy
 from email.parser import BytesParser
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
+from test_native_viewers import IdentityProvider
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,15 @@ from urllib.parse import parse_qs, urlsplit
 
 # Each add has a unique torrent identity. The second movie result must not
 # be a replay of the refused first action.
+UHD = os.environ.get("SINGULARR_TEST_MOVIE_4K") == "1"
 RELEASES = {
     "1": ("Fixture.Film.1999.Extended.1080p.HDTV.x264-AAA", "movies"),
     "2": ("Fixture.Film.1999.Extended.1080p.WEB-DL.x265-BBB", "movies"),
     "3": ("Fixture.Series.S01E01.1080p.WEB-DL.x265-CCC", "tv"),
 }
+if UHD:
+    RELEASES["1"] = ("Fixture.Film.1999.Extended.2160p.WEB-DL.HDR10.x265-AAA", "movies")
+    RELEASES["2"] = ("Fixture.Film.1999.Extended.2160p.UHD.BluRay.HDR10.x265-BBB", "movies")
 ROOT = Path("/downloads/complete")
 LIBRARY = Path("/library")
 SEASON = LIBRARY / "shows/Series/Fixture series (2021) {tvdb-702}/Season 01"
@@ -96,7 +101,8 @@ def metadata(path):
 
 
 def part(file, number):
-    return [{"Part": [{"id": number, "file": str(file), "size": file.stat().st_size,
+    width, height = (3840, 2160) if UHD and number == 601 else (192, 108)
+    return [{"width":width, "height":height, "Part": [{"id": number, "file": str(file), "size": file.stat().st_size,
                        "key": f"/library/parts/{number}/1/file.mkv", "exists": 1, "accessible": 1,
                        "Stream": [{"streamType": 3, "index": 1, "external": False, "language": "English", "languageCode": "eng", "codec": "srt"}]}]}]
 
@@ -146,7 +152,7 @@ def plex(path, query):
     return {"size": len(rows), "totalSize": len(rows), "offset": 0, "Metadata": rows}
 
 
-class Services(BaseHTTPRequestHandler):
+class Services(IdentityProvider):
     def reply(self, status, data, mime="application/json"):
         payload = (json.dumps(data) if mime == "application/json" else data).encode()
         self.send_response(status)
@@ -156,6 +162,8 @@ class Services(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def do_GET(self):
+        if self.server.server_port == 443 and self.headers.get("Host") == "plex.tv":
+            return super().do_GET()
         address = urlsplit(self.path)
         path, query = address.path, parse_qs(address.query)
         port = self.server.server_port
@@ -184,11 +192,17 @@ class Services(BaseHTTPRequestHandler):
                 data = {c: {"name": c, "savePath": str(ROOT)} for c in ("movies", "tv")}
             elif path == "/api/v2/app/version":
                 return self.reply(200, "v5.0.0", "text/plain")
+            elif path == "/api/v2/app/defaultSavePath":
+                return self.reply(200, str(ROOT), "text/plain")
+            elif path == "/api/v2/sync/maindata":
+                data = {"server_state": {"free_space_on_disk": 40000000000}}
             elif path == "/api/v2/app/preferences":
                 data = {"save_path": str(ROOT)}
         return self.reply(404 if data is None else 200, data)
 
     def do_POST(self):
+        if self.server.server_port == 443:
+            return super().do_POST()
         if self.server.server_port != 8080:
             return self.reply(404, {})
         form = fields(self.headers["Content-Type"], self.rfile.read(int(self.headers["Content-Length"])))

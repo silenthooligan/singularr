@@ -15,20 +15,6 @@
   const source = viewer => viewer.source === 'native' ? 'Managed by owner' :
     viewer.source === 'plex' ? 'Plex share' : 'Synced from Seerr';
 
-  function portalAddress() {
-    const address = MQ.workspace?.portal?.url;
-    if (!address) return '';
-    try {
-      const url = new URL(address);
-      // Share only a standalone portal address. Never copy login parameters.
-      const host = url.hostname.toLowerCase().replace(/\.$/, '');
-      if (url.protocol !== 'https:' || url.origin === location.origin ||
-          /(^|\.)localhost$|^127\.|^0\.0\.0\.0$|^\[::1?\]$/.test(host) ||
-          url.username || url.password || url.search || url.hash || url.pathname !== '/') return '';
-      return url.origin + '/';
-    } catch { return ''; }
-  }
-
   const validPolicy = p => p && Number.isSafeInteger(p.revision) && p.revision > 0
     && Number.isSafeInteger(p.connectionRevision) && Number.isSafeInteger(p.inherited)
     && ['singularrOnly','autoEnroll','active'].every(k => typeof p[k] === 'boolean')
@@ -76,7 +62,7 @@
 
   MQ.portalViewers = function (view, peopleOnly = false, settingsOnly = false, onPeople = null) {
     const desktop = matchMedia('(min-width: 901px)').matches;
-    const url = portalAddress();
+    const url = MQ.viewerAddress(MQ.workspace?.portal?.url);
     const panel = MQ.el(html`<section class="rq-access" aria-labelledby="rq-access-heading">
       <header><h2 id="rq-access-heading">Viewer access</h2><p>Choose who can sign in to Requests with Plex.</p></header>
       ${desktop ? html`<section class="mq-panel rq-policy" data-policy aria-label="Request routing">Checking viewer settings…</section>
@@ -140,7 +126,7 @@
         (shared ? 'Plex will verify each share on ' + serverLabel(before) + ' at sign-in. Household rules apply when enabled. Otherwise you review shared requests. ' :
           'Only individually allowed viewers will have access. ') :
         'Synced accounts can sign in again. Seerr can receive eligible requests under existing permissions. ';
-      if (!await MQ.ask(action + '?', effect + before.inherited + ' synced Seerr accounts have no individual grant. Everyone will sign in again. Individual grants, blocks and approval settings stay in place.', action)) return;
+      if (!await MQ.ask(action + '?', effect + before.inherited + ' synced Seerr accounts have no individual grant. Everyone will sign in again. Reconcile outstanding requests first. Queued Seerr submissions may fail and confirmation may pause. Check pending approvals again after switching. Active downloads continue. Verify mail recipients and allow Watchlists again. Individual grants, blocks and approval settings stay in place.', action)) return;
       if (before !== policy || busy || !panel.isConnected) return;
       setBusy(true);
       try {

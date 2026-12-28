@@ -87,3 +87,23 @@
   .ra [data-watchlist] select { width: 100%; max-width: 100%; }
   .ra [data-watchlist] label:not(:first-child) { padding-block: 8px; }
 }
+
+@media (min-width: 901px) {
+  .ra [data-readiness] { display:grid; gap:16px; overflow-wrap:anywhere; }
+  .ra-cut-head, .ra-cut-route { display:flex; justify-content:space-between; align-items:center; gap:12px; }
+  .ra-cut-head { padding:14px 18px; border-inline-start:3px solid var(--accent); background:var(--raised); border-radius:var(--r-md); }
+  .ra-cut-head h3 { margin-block:3px; }
+  .ra-cut-switch { display:grid; justify-items:end; gap:6px; flex:none; }
+  .ra-cut-grid { display:grid; grid-template-columns:minmax(0, 1.3fr) minmax(0, 1fr); gap:24px; }
+  .ra-cut-row { display:grid; grid-template-columns:minmax(0, 1fr) auto auto; gap:12px; align-items:center; padding-block:14px; border-bottom:1px solid var(--line); }
+  .ra-cut-row strong, .ra-cut-route { font-size:var(--fs-sm); }
+  .ra-cut-row small { display:block; margin-top:4px; }
+  .ra-cut-next { display:grid; gap:8px; align-content:start; }
+  .ra-cut-route { padding-block:6px; border-bottom:1px solid var(--line); }
+  .ra-cut-route b { max-inline-size:70%; text-align:end; }
+  .ra-cut-grid :is(.ra-cut-route,.ra-cut-row) { color:var(--text); text-decoration:none; }
+  .ra-cut-grid :is(.ra-cut-route,.ra-cut-row):hover { color:var(--accent-text); background:var(--raised); }
+  .ra-rehearse { padding:14px 18px; background:var(--raised); border-radius:var(--r-md); }
+  .ra-rehearse ol { list-style:decimal; padding-inline-start:18px; font-size:var(--fs-sm); line-height:1.6; }
+  .ra-rehearse li { margin-bottom:5px; }
+}

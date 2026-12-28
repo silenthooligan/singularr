@@ -14548,6 +14548,54 @@
         }
       }
     },
+    "/api/v1/requests/cutover": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Preview a move to Singularr or a return to linked accounts. Read current\nlocal evidence. No traffic, sign-in or queued work changes. A real viewer\nmust still test sign-in and delivery on the intended installation.",
+        "description": "**Grant:** the owner alone may review request cutover readiness.",
+        "operationId": "preview_cutover",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CutoverReport"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests/intents": {
       "get": {
         "tags": [
@@ -26837,6 +26885,189 @@
             "type": "integer",
             "format": "int32",
             "description": "Its score in the library's quality profile."
+          }
+        }
+      },
+      "CutoverImpact": {
+        "type": "object",
+        "required": [
+          "linked",
+          "individual",
+          "automatic",
+          "blocked",
+          "sessions",
+          "mirroredOpen",
+          "awaitingSync",
+          "unconfirmed",
+          "localOpen",
+          "canRestoreRules",
+          "reservations",
+          "verifiedMail",
+          "mailAttention",
+          "openIssues",
+          "watchlists"
+        ],
+        "properties": {
+          "automatic": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "awaitingSync": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Open confirmed requests not yet present in the mirrored queue."
+          },
+          "blocked": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "canRestoreRules": {
+            "type": "boolean",
+            "description": "A later edit prevents restoring the previous rules through the receipt."
+          },
+          "individual": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "linked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Accounts that would route through Seerr in linked mode, including\nindividually retained viewers. Blocked accounts are excluded."
+          },
+          "localOpen": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mailAttention": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "mirroredOpen": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Last mirrored Seerr queue. An empty mirror is not proof of an empty queue."
+          },
+          "openIssues": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reservations": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sessions": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "transfer": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "unconfirmed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Local submissions with no definitive answer from the old service."
+          },
+          "verifiedMail": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "watchlists": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "CutoverReport": {
+        "type": "object",
+        "required": [
+          "portal",
+          "forwardingPermitted",
+          "policyRevision",
+          "groups",
+          "exceptions",
+          "routes",
+          "impact"
+        ],
+        "properties": {
+          "exceptions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "forwardingPermitted": {
+            "type": "boolean",
+            "description": "Permission to attempt a new linked submission if linked mode is selected.\nNo remote account validation is performed in a preview."
+          },
+          "groups": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "impact": {
+            "$ref": "#/components/schemas/CutoverImpact"
+          },
+          "policyRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "portal": {
+            "$ref": "#/components/schemas/PortalPolicy"
+          },
+          "portalOrigin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A locally valid HTTPS origin. Test the actual return from Plex separately."
+          },
+          "routes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CutoverRoute"
+            }
+          }
+        }
+      },
+      "CutoverRoute": {
+        "type": "object",
+        "required": [
+          "kind",
+          "quality",
+          "offered",
+          "explicit",
+          "inactiveBinding",
+          "ready"
+        ],
+        "properties": {
+          "explicit": {
+            "type": "boolean",
+            "description": "True when new requests use this saved destination."
+          },
+          "inactiveBinding": {
+            "type": "boolean",
+            "description": "A saved selection is ignored while household rules are off."
+          },
+          "kind": {
+            "type": "string"
+          },
+          "library": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offered": {
+            "type": "boolean",
+            "description": "At least one saved rule allows this format, including unassigned groups."
+          },
+          "quality": {
+            "$ref": "#/components/schemas/RequestQuality"
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "A single compatible HD library can also be selected implicitly."
           }
         }
       },

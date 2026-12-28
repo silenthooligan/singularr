@@ -1,5 +1,4 @@
 """Run one isolated Native delivery check on a packaged Singularr image."""
-import hashlib
 import json
 import os
 import re
@@ -8,10 +7,12 @@ import secrets
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlencode
 from urllib.request import urlopen
 
-from native_delivery_services import ADDS, LIBRARY, NEIGHBOR, NEXT, RELEASES, ROOT, STATE
+from native_delivery_services import UHD, ADDS, LIBRARY, NEIGHBOR, NEXT, RELEASES, ROOT, STATE
 from test_episode_delivery import certificates, file_hash, owner, page
+from test_native_viewers import signin, request, PORTAL_ORIGIN
 from test_plex_runtime import PYTHON, eventually
 
 TITLES = {"movie": 603, "show": 42}
@@ -27,7 +28,9 @@ def ready(host):
 def both(kind, identity, state):
     """Read the same intent on the owner side and the single request for its title on the portal."""
     item, = [row for row in owner("/requests/intents?per_page=100")["items"] if row["id"] == identity]
-    link = f'href="/{kind}/{TITLES[kind]}"'
+    four = UHD and kind == "movie"
+    assert item["is4k"] == four
+    link = f'href="/{kind}/{TITLES[kind]}' + ('?format=4k"' if four else '"')
     row, = [li for li in page("/requests")[1].split("<li>")[1:] if link in li.split("</li>")[0]]
     row = row.split("</li>")[0]
     if kind == "movie" and state != "requested":
@@ -52,17 +55,122 @@ def collect(kind, retry):
     assert any(o["name"] == expected for o in direct["results"]["offers"]), f"No direct offer for {kind}"
     collected = owner(path + "&source=collected")
     decision = collected["decision"]
-    assert decision["action"] == "take", f"Collected {kind} decision did not take a release"
+    assert decision["action"] == "take", (kind, decision["action"], decision.get("reason"),
+                                          list(decision.keys()), len(collected["results"]["offers"]))
     assert collected["results"]["offers"][decision["offer"]]["name"] == expected, "Wrong collected winner"
 
 
+def switch(local):
+    path = "/requests/viewers/policy"
+    current = owner(path)
+    change = {"revision": current["revision"], "connectionRevision": current["connectionRevision"],
+              "singularrOnly": local, "machine": None, "autoEnroll": False}
+    result = owner(path, "PUT", change)
+    assert result["singularrOnly"] is local
+    owner(path, "PUT", change, expected=409)
+
+
+def configure_rules():
+    owner("/storage/preflight")
+    current = owner("/requests/policies")
+    defaults = {"movies": "review", "movies4k": "review", "seasons": "review", "episodes": "review",
+                "seasonsPerShow": 2, "movieQuota": {"limit": 2, "days": 7}, "seasonQuota": {"limit": 2, "days": 7}}
+    policy = {"defaults": defaults,
+              "groups": [{"id": "guests", "name": "Guests", "rules": {"movies": "deny"}}],
+              "viewers": [{"plexAccountId": "55002", "groupId": "guests", "rules": {"seasonsPerShow": 1}}]}
+    saved = owner("/requests/policies", "PUT", {"enabled": True, "revision": current["revision"],
+                                               "confirm": True, "policy": policy})
+    assert saved["enabled"]
+    movie, = [t for t in owner("/requests/targets") if t["kind"] == "movie"]
+    assert movie["ready"] and movie["quality"] == "4k", movie["problems"]
+    bindings = "/requests/targets/bindings"
+    old, = [b for b in owner(bindings) if b["kind"] == "movie" and b["is4k"]]
+    selection = {key: movie[key] for key in ("library", "revision", "profileHash")}
+    change = {"kind": "movie", "quality": "4k", "confirm": True, "revision": old["revision"], "selection": selection}
+    new = owner(bindings, "PUT", change)
+    assert new["library"] == movie["library"]
+    (STATE / "uhd-revision").write_text(str(new["revision"]))
+
+
+def exercise_rules():
+    owner("/requests/viewers/55002", "PUT", {"allowed": True, "displayName": "Fixture guest"})
+    guest = signin(55002, True)
+    os.environ["GUEST"] = guest.split("=", 1)[1]
+    headers = {"Cookie": guest, "Origin": PORTAL_ORIGIN, "Content-Type": "application/x-www-form-urlencoded"}
+    page("/movie/603/request", viewer="GUEST", form={})
+    page("/show/42/request", viewer="GUEST", form={"seasons": 1})
+
+    def settled():
+        rows = owner("/requests/intents?scope=native")["items"]
+        if len(rows) == 2 and all(r["state"] != "new" for r in rows):
+            return {r["kind"]: r for r in rows}
+
+    rows = eventually("a declined movie and a season awaiting review", settled)
+    assert rows["movie"]["nativeState"] == "declined" and rows["show"]["nativeState"] == "requested"
+    payload = urlencode({"request": rows["show"]["id"], "confirm": "yes"})
+    other = dict(headers, Cookie="__Host-mq_session=" + os.environ["VIEWER"])
+    request("portal", "POST", "/requests/withdraw", 409, other, payload)
+    request("portal", "POST", "/requests/withdraw", 303, headers, payload)
+
+    def withdrawn():
+        return any(u["event"] == "request.withdrawn" and u["requestId"] == rows["show"]["id"]
+                   for u in owner("/requests/updates?after=0"))
+
+    eventually("withdrawal to reach the timeline", withdrawn)
+    assert "Withdrawn" in page("/requests/updates", viewer="GUEST")[1]
+
+
+def verify_updates(kind, identity):
+    updates = [u for u in owner("/requests/updates?after=0") if u["requestId"] == identity]
+    names = [u["event"] for u in updates]
+    assert names.count("request.created") == names.count("request.approved") == names.count("request.available") == 1, names
+    assert names.index("request.created") < names.index("request.approved") < names.index("request.available")
+    assert all(u["is4k"] == (UHD and kind == "movie") for u in updates)
+    assert "Ready to watch" in page("/requests/updates")[1]
+    if UHD:
+        decision = owner(f"/requests/policies/decisions/{identity}")
+        assert decision["decision"]["verdict"] == "review", decision["decision"]["verdict"]
+
+
+def report_and_resolve(identity):
+    assert "Report a problem" in page("/requests")[1]
+    location, _ = page("/requests/report", form={"request": identity, "category": "subtitles"})
+    assert location == "/requests"
+    issue, = owner("/requests/issues?after=0")
+    assert issue["requestId"] == identity and issue["category"] == "subtitles"
+    path = f"/requests/issues/{issue['id']}/resolve"
+    body = {"requestId": identity, "confirm": True}
+    owner(path, "POST", body)
+    owner(path, "POST", body, expected=409)
+    assert owner("/requests/issues?after=0") == []
+
+    def resolved():
+        updates = [u["event"] for u in owner("/requests/updates?after=0") if u["requestId"] == identity]
+        return [u for u in updates if u.startswith("request.issue")] == ["request.issueOpened", "request.issueResolved"]
+
+    eventually("a single report and resolution in the feed", resolved)
+    assert "Problem resolved" in page("/requests/updates")[1]
+    assert both("movie", identity, "available")
+
+
 def exercise(action, kind=None, identity=None, state=None):
+    if action in ("submit", "read", "notices", "recovery", "exercise-rules", "report"):
+        os.environ["VIEWER"] = (STATE / "viewer-session").read_text()
     if action == "configure":
         eventually("workspace readiness", lambda: ready("workspace"))
         for target, name in (("qbittorrent", "grab"), ("placement", "place")):
             owner(f"/integrations/{target}", "PATCH", {"actions": {name: "act"}})
         answer = owner("/requests/viewers/55001", "PUT", {"allowed": True, "displayName": "Fixture viewer"})
         assert answer["allowed"] and answer["plexAccountId"] == "55001"
+        switch(True)
+    elif action == "login":
+        eventually("portal readiness", lambda: ready("portal"))
+        session = signin(55001, True)
+        (STATE / "viewer-session").write_text(session.split("=", 1)[1])
+    elif action == "recovery":
+        switch(False)
+        assert page("/requests")[0] == "/signin"
+        assert owner("/requests/viewers/policy")["singularrOnly"] is False
     elif action == "discover":
         def observed():
             rows = owner("/libraries/options")["plexSources"]
@@ -107,9 +215,41 @@ def exercise(action, kind=None, identity=None, state=None):
             check("clientMissing", "ready")
         else:
             raise ValueError(kind)
+    elif action == "rules":
+        configure_rules()
+    elif action == "exercise-rules":
+        exercise_rules()
+    elif action == "season":
+        owner("/requests/viewers/55003", "PUT", {"allowed": True, "displayName": "Season viewer"})
+        session = signin(55003, True).split("=", 1)[1]
+        (STATE / "season-session").write_text(session)
+        os.environ["SEASON"] = session
+        location, _ = page("/show/42/request", viewer="SEASON", form={"seasons": 1})
+        assert location.startswith("/requests?asked")
+    elif action == "shared":
+        os.environ["SEASON"] = (STATE / "season-session").read_text()
+        assert 'data-status="requested"' in page("/requests", viewer="SEASON")[1]
+        owner(f"/requests/intents/{int(identity)}/approve", "POST")
+        def complete():
+            rows = owner("/requests/intents?scope=native")["items"]
+            season, = [r for r in rows if r["id"] == int(identity)]
+            assert season["seasons"] == [1] and season.get("episode_number") is None
+            return season["nativeState"] == "available" and 'data-status="available"' in page(
+                "/requests", viewer="SEASON")[1]
+        eventually("both episodes to satisfy a second viewer's season", complete, seconds=120)
+        assert "Ready to watch" in page("/requests/updates", viewer="SEASON")[1]
+    elif action == "sync":
+        owner("/integrations/plex/sync", "POST", expected=202)
+    elif action == "notices":
+        verify_updates(kind, int(identity))
+    elif action == "report":
+        report_and_resolve(int(identity))
     elif action == "submit":
         eventually("portal readiness", lambda: ready("portal"))
         body = {} if kind == "movie" else {"seasons": 1, "episode": 1, "episode_id": 81}
+        if UHD and kind == "movie":
+            body = {"request4k": (STATE / "uhd-revision").read_text()}
+            assert 'name="request4k"' in page("/movie/603?format=4k")[1]
         location, _ = page(f"/{kind}/{TITLES[kind]}/request", form=body)
         assert location.startswith("/requests?asked"), f"{kind} intake did not return a receipt"
     elif action == "read":
@@ -157,12 +297,9 @@ def exercise(action, kind=None, identity=None, state=None):
         raise ValueError("Unknown delivery check")
 
 
-def seed(token):
+def seed():
     from native_delivery_services import metadata
-    digest = hashlib.sha256(token.encode()).hexdigest()
-    statements = [f"""BEGIN;
-        INSERT INTO request_sessions(token_sha256,plex_account_id,expires_at)
-            VALUES ('{digest}',55001,now()+interval '1 day');
+    statements = ["""BEGIN;
         INSERT INTO titles(ext_key,kind,tmdb_id,tvdb_id,title,sort_title,year) VALUES
             ('movie:tmdb:603','movie',603,NULL,'Fixture Film','fixture film',1999),
             ('show:tvdb:702','show',42,702,'Fixture series','fixture series',2021)
@@ -178,7 +315,7 @@ def seed(token):
 
 def definitions():
     for kind, name, category, profile, section in (
-        ("movie", "Films", "movies", "movies-hd", "1"), ("show", "Series", "tv", "shows-hd", "2")
+        ("movie", "Films", "movies", "movies-uhd" if UHD else "movies-hd", "1"), ("show", "Series", "tv", "shows-hd", "2")
     ):
         root = str(LIBRARY / (kind + "s"))
         definition = {"kind": kind, "downloadCategory": category,
@@ -255,7 +392,7 @@ def run(image, folder):
     storage, ipc, config, data, staging, setup = (label + s for s in (
         "-storage", "-ipc", "-config", "-data", "-staging", "-setup"))
     credentials = {k: secrets.token_hex(32) for k in (
-        "DATABASE", "PORTAL", "VIEWER", "OWNER_EDGE", "SESSION", "PLEX_FIXTURE", "TMDB_FIXTURE", "SAB_FIXTURE")}
+        "DATABASE", "PORTAL", "OWNER_EDGE", "SESSION", "PLEX_FIXTURE", "TMDB_FIXTURE", "SAB_FIXTURE")}
 
     def docker(*args, check=True, source=None):
         result = subprocess.run(["docker", *map(str, args)], input=source, capture_output=True, text=True)
@@ -282,7 +419,7 @@ def run(image, folder):
     def phase(*args):
         docker("exec", services, "python", SERVICE, "--exercise", *args)
 
-    browser = os.environ.get("SMOKE_BROWSER_IMAGE")
+    browser = None if UHD else os.environ.get("SMOKE_BROWSER_IMAGE")
 
     def desktop(action):
         script = Path(__file__).with_name("smoke_delivery_desktop.py")
@@ -295,7 +432,7 @@ def run(image, folder):
         phase("read", kind, identity, status)
         print(f"Owner and viewer both read {kind} {identity} as {status}", flush=True)
 
-    ca, leaf, key = certificates(folder)
+    ca, leaf, key = certificates(folder, ("api.themoviedb.org", "plex.tv"))
     # Finish each Matroska file on seekable storage so the importer sees
     # its duration. Distinct inputs detect swapped or overwritten files.
     clips = [folder / (name + ".mkv") for name in ("neighbor", "movie", "show")]
@@ -303,13 +440,13 @@ def run(image, folder):
         with clip.open("wb") as output:
             subprocess.run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "sh", image, "-ec",
                             'printf "1\\n00:00:00,000 --> 00:00:00,750\\nEmbedded\\n" > /tmp/inside.srt; '
-                            'ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i testsrc2=size=192x108:rate=24 '
+                            'ffmpeg -nostdin -hide_banner -loglevel error -f lavfi -i "$2" '
                             ' -f srt -i /tmp/inside.srt -map 0:v -map 1:s -metadata:s:s:0 language=eng '
                             '-t "$1" -c:v mpeg4 -c:s srt /tmp/test.mkv; '
                             'test "$(ffprobe -v error -select_streams s -show_entries stream=codec_name '
                             '-of default=nw=1:nk=1 /tmp/test.mkv)" = subrip; '
                             'duration=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 /tmp/test.mkv); '
-                            'case "$duration" in [1-9]*) cat /tmp/test.mkv ;; *) exit 1 ;; esac', "sh", str(seconds)],
+                            'case "$duration" in [1-9]*) cat /tmp/test.mkv ;; *) exit 1 ;; esac', "sh", str(seconds), "color=c=navy:size=3840x2160:rate=24" if UHD and seconds == 2 else "testsrc2=size=192x108:rate=24"],
                            check=True, stdout=output)
         assert clip.stat().st_size
     digests = [file_hash(clip) for clip in clips]
@@ -323,11 +460,11 @@ def run(image, folder):
                "-e", "POSTGRES_PASSWORD=" + credentials["DATABASE"],
                os.environ.get("SINGULARR_TEST_PG_IMAGE", "postgres:18-alpine"))
         docker("create", "--network", label, "--network-alias", "plex", "--network-alias", "feed",
-               "--network-alias", "downloads", "--network-alias", "api.themoviedb.org", "--name", services,
+               "--network-alias", "downloads", "--network-alias", "api.themoviedb.org", "--network-alias", "plex.tv", "--name", services,
                "-v", storage + ":/library:ro", "-v", staging + f":{ROOT}:ro",
-               *env({k: credentials[k] for k in ("VIEWER", "OWNER_EDGE", "PLEX_FIXTURE", "TMDB_FIXTURE", "SAB_FIXTURE")}),
-               PYTHON, "python", "/native_delivery_services.py")
-        for script in ("native_delivery_services.py", "test_native_delivery.py", "test_episode_delivery.py", "test_plex_runtime.py"):
+               *env({k: credentials[k] for k in ("OWNER_EDGE", "PLEX_FIXTURE", "TMDB_FIXTURE", "SAB_FIXTURE")}),
+               "-e", "SINGULARR_TEST_MOVIE_4K=" + str(int(UHD)), PYTHON, "python", "/native_delivery_services.py")
+        for script in ("native_delivery_services.py", "test_native_delivery.py", "test_episode_delivery.py", "test_plex_runtime.py", "test_native_viewers.py", "episode_services.py"):
             docker("cp", Path(__file__).with_name(script), services + ":/" + script)
         for file, name in ((leaf, "service.crt"), (key, "service.key")):
             docker("cp", file, services + ":/tmp/" + name)
@@ -388,7 +525,8 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
                "from native_delivery_services import LIBRARY, NEIGHBOR; "
                "assert list(LIBRARY.rglob('*.mkv')) == [NEIGHBOR]")
         phase("configure")
-        sql(seed(credentials["VIEWER"]))
+        sql(seed())
+        assert sql("SELECT count(*) FROM request_sessions") == "0"
         assert sql("SELECT count(*) FROM defined_libraries") == "0"
         phase("discover", "desktop" if browser else "api")
         if browser:
@@ -429,6 +567,13 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
         assert docker("network", "inspect", "-f", "{{.Internal}}", label) == "true"
         assert docker("inspect", "-f", "{{.HostConfig.NetworkMode}}", worker) == "none"
         assert sql("SELECT has_table_privilege('singularr_requests','request_viewer_grants','UPDATE')") == "f"
+        phase("login")
+        assert sql("SELECT count(*) FROM seerr_users") == "0"
+        if UHD:
+            phase("rules")
+            phase("exercise-rules")
+            assert sql("SELECT count(*) FROM native_grabs") == "0"
+            print("Verified household rules and explicit 4K delivery destination.", flush=True)
         seen = {}
         receipts = {}
         for kind, tmdb in TITLES.items():
@@ -501,6 +646,12 @@ video.with_name("Another cut.en.srt").write_text("other")
             if browser:
                 desktop(kind)
             receipt(kind, identity, "importing")
+            if UHD and kind == "show":
+                phase("season")
+                season = eventually("a season waiting on a partial library", lambda: sql(
+                    """SELECT i.id FROM request_intents i JOIN native_request_states n USING(id)
+                       WHERE i.plex_account_id=55003 AND n.status='requested' AND i.state<>'new'"""))
+                assert season.isdigit()
             phase("list", kind)
             if kind == "movie":
                 # Plex can list the exact file under a different cut. Wait for
@@ -512,12 +663,19 @@ video.with_name("Another cut.en.srt").write_text("other")
                 assert sql(f"""SELECT count(*) FROM events WHERE kind='request_status_changed'
                                AND body->>'intent_id'='{identity}' AND body->>'to'='available'""") == "0"
                 phase("match")
+            if UHD:
+                # A bound quality needs a fresh, readable catalog part.
+                # Wait for the importer to verify the right edition first.
+                eventually("the matching import", lambda: sql(
+                    f"SELECT state FROM native_imports WHERE intent_id={identity}") == "imported",
+                    seconds=120)
+                phase("sync")
             receipt(kind, identity, "available")
             identity_check(sql, kind, identity, libraries[kind])
             assert receipts[kind] == receipt_identity(identity, True), "Original placement changed"
         assert sql("SELECT count(*) FROM title_engines") == "0"
         assert sql("SELECT count(*) FROM engine_state WHERE kind IN ('radarr','sonarr')") == "0"
-        assert sql("SELECT count(*) FROM request_intents") == "2"
+        assert sql("SELECT count(*) FROM request_intents") == ("5" if UHD else "2")
         assert sql("SELECT count(*) FROM native_grabs") == "3"
         assert sql("SELECT count(*) FROM native_imports") == "2"
         assert sql("SELECT count(*) FROM events WHERE kind='search_decided'") == "3"
@@ -547,7 +705,13 @@ video.with_name("Another cut.en.srt").write_text("other")
                 FROM native_imports i JOIN events e ON e.kind='search_decided'
                   AND e.body->>'act'=i.grab_act_id::text WHERE i.intent_id={identity}""")
             phase("history", kind, identity, keys)
+            phase("notices", kind, identity)
         assert docker("exec", services, "cat", ADDS).splitlines() == ["1", "2", "3"]
+        if UHD:
+            phase("report", "movie", seen["movie"])
+            phase("shared", "show", season)
+            assert sql("SELECT count(*) FROM native_grabs") == "3"
+            print("Verified full season availability with two episodes and no repeat download.", flush=True)
         delivered = docker("exec", services, "python", "-c", """
 from test_native_delivery import NEIGHBOR, LIBRARY, file_hash
 import json, sys
@@ -572,6 +736,9 @@ print(json.dumps(paths))
                             "-count_frames", "-show_entries", "stream=nb_read_frames",
                             "-of", "default=nw=1:nk=1", path)
             assert int(frames) == seconds * 24, "Unexpected frame count after placement"
+            if UHD and seconds == 2:
+                assert docker("exec", app, "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                              "stream=width,height", "-of", "csv=s=x:p=0", path) == "3840x2160"
             docker("exec", app, "ffmpeg", "-nostdin", "-v", "error", "-xerror",
                    "-i", path, "-map", "0:v:0", "-f", "null", "-")
         # The same inventory must be readable without an acquisition client.
@@ -588,8 +755,12 @@ print(json.dumps(paths))
         phase("protocols", "usenet")
         assert sql("SELECT count(*) FROM native_grabs") == "3"
         assert docker("exec", services, "cat", ADDS).splitlines() == ["1", "2", "3"]
+        phase("recovery")
         print("Verified qBittorrent alone, neither client, missing placement, read-only SABnzbd and Usenet only.")
         print("Both placed files decoded in full from the read-only library with no Arr manager.")
+        print("Verified Plex sign-in, ordered private updates, and recovery ending the session with no Seerr.")
+        if UHD:
+            print("Verified 3840x2160 movie playback and matching policy, edition and delivery evidence.")
         print("Native delivery passed Extended retry, wrong edition hold, episode isolation, placement, both receipts and Plex availability.")
         print("Reboots preserved both placement receipts, delivery histories, decisions and original file hashes.")
     finally:

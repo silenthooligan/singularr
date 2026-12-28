@@ -592,6 +592,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/requests/targets"),
     ("get", "/requests/targets/bindings"),
     ("put", "/requests/targets/bindings"),
+    ("get", "/requests/cutover"),
     ("get", "/requests/policies"),
     ("get", "/requests/policies/decisions/{id}"),
     ("put", "/requests/policies"),
@@ -915,6 +916,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
                 AppError::Forbidden("Only the owner may check request destinations.".into())
             });
         }
+        if path == "/requests/cutover" {
+            return caller.owner_only("Request cutover");
+        }
         if path == "/requests/policies/simulate" {
             return caller.owner_only("Request policy preview").map_err(|_| {
                 AppError::Forbidden("Only the owner may simulate request policies.".to_owned())
@@ -1036,6 +1040,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     {
         return "**Grant:** the owner's alone. Only the owner may check request destinations."
             .to_owned();
+    }
+    if path == "/requests/cutover" && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner alone may review request cutover readiness.".into();
     }
     if path == "/requests/policies/simulate" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Only the owner may simulate request policies."

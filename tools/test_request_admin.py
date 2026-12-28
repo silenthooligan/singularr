@@ -44,6 +44,12 @@ def exercise(browser, base, width, scheme):
       "whoami": {"kind":"owner","name":"Owner"}, "workspace":{"mode":"observe","libraries":[],"integrations":[]},
       "people":{"people":[]}, "requests":{"requests":[],"people":[]},
       "requests/intents":{"items":[],"page":1,"total":0,"per_page":100},
+      "requests/cutover":{"portal":dict(route,inherited=3),"forwardingPermitted":False,"portalOrigin":"https://requests.example.org",
+        "policyRevision":1,"groups":0,"exceptions":0,
+        "routes":[dict(kind=r["kind"],quality="4k" if r["is4k"] else "hd",offered=not r["is4k"],explicit=False,inactiveBinding=r["is4k"],
+          ready=r["kind"]=="movie" and not r["is4k"],library="Movies HD" if not r["is4k"] else None) for r in routes],
+        "impact":dict(linked=4,individual=2,blocked=1,sessions=2,automatic=0,mirroredOpen=0,awaitingSync=0,unconfirmed=0,localOpen=3,
+          transfer=None,canRestoreRules=False,reservations=0,verifiedMail=1,mailAttention=2,openIssues=1,watchlists=0)},
       "requests/policies":baseline,"requests/viewers":[example, disabled, retained],"requests/viewers/policy":route,
       "requests/targets":[target,dict(target,library="other",name="Other movies",quality="4k")],"requests/targets/bindings":routes,
       "requests/updates":[dict(delivered,cursor=1,mailState="refused",canReplay=False),delivered,dict(delivered,cursor=3,requestId=5,mailState="refused",canReplay=True)],
@@ -202,7 +208,19 @@ def exercise(browser, base, width, scheme):
     page.get_by_role("dialog").get_by_role("button",name="Mark resolved").click()
     expect(page.get_by_text("No open reports.",exact=False)).to_be_visible()
     assert writes[-1] == ("requests/issues/19/resolve",{"confirm":True,"requestId":61})
+    before_migration = len(writes)
     go("Migration")
+    expect(page.get_by_text("3 from Seerr",exact=True)).to_be_visible()
+    expect(page.get_by_text("Saved destinations are inactive", exact=False)).to_be_visible()
+    assert page.evaluate("""() => ['https://[::ffff:127.1.2.3]', 'https://[::ffff:7f00:1]',
+        'https://[::ffff:0:0]', 'https://127.1', 'https://localhost', 'https://requests.example.org/#']
+        .every(url => !window.MQ.viewerAddress(url))""")
+    expect(page.locator(".ra-cut-head")).to_contain_text("4 linked accounts · Forwarding unavailable.")
+    expect(page.get_by_text("Reconcile both queues",exact=False)).to_be_visible()
+    expect(page.get_by_text("Verify https://requests.example.org/signin/plex",exact=False)).to_be_visible()
+    expect(page.get_by_role("link",name="Review switch in Portal settings")).to_have_attribute("href","#tab=portal")
+    assert len(writes)==before_migration
+    ensure_fit("cutover")
     picker = page.locator("input[type=file]")
 
     def preview(data):

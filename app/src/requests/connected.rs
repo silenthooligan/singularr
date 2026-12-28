@@ -131,6 +131,29 @@ impl Delivery {
         .then_some(service)
     }
 
+    /// Local permission to attempt a *new* linked request. The worker
+    /// still checks each account, grant snapshot and live service at dispatch.
+    pub(crate) async fn forwarding_permitted(&self) -> Result<bool, sqlx::Error> {
+        let Some(service) = self.selected("plex") else {
+            return Ok(false);
+        };
+        let access = self.engines.access.of(service.id());
+        if !self.sync || (!access.editable() && !access.allows(ACTION)) {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM request_worker w
+             WHERE w.run_id=$1 AND ($2 OR EXISTS (
+                SELECT FROM integration_access a WHERE a.integration=$3
+                  AND a.action='request' AND a.access='act')))",
+        )
+        .bind(self.engines.request_run.get())
+        .bind(access.fixed())
+        .bind(service.id())
+        .fetch_one(&self.pool)
+        .await
+    }
+
     async fn allowed(
         &self,
         conn: &mut PgConnection,

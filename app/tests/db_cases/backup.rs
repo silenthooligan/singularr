@@ -253,7 +253,13 @@ async fn seed_pending_request_mail(pool: &PgPool) {
     .await
     .unwrap();
     rs::end_session(pool, &token).await.unwrap();
-    sqlx::raw_sql("WITH channel AS (
+    sqlx::raw_sql("INSERT INTO request_watchlists
+            (plex_account_id,generation,portal_revision,movies,shows,follow_movies,baseline,seen)
+        SELECT a.plex_account_id,a.generation,p.revision,true,false,true,true,ARRAY['movie:example']
+        FROM request_viewer_access a CROSS JOIN request_portal_policy p WHERE a.plex_account_id=7012;
+        INSERT INTO request_inventory_checks(server,library_id,library_revision,observed_at)
+            VALUES ('plex','test_library',1,now());
+        WITH channel AS (
         INSERT INTO notification_channels(type,name,created_by,updated_by,destination_by)
         VALUES('email','Private','user:fixture','user:fixture','user:fixture') RETURNING id,updated_at
     ), recipient AS (
@@ -594,7 +600,17 @@ async fn a_seeded_workspace_backs_up_restores_and_checks_whole() {
                     "{table}"
                 );
             }
-            "request_recipients" => assert!(rows_of(&target.pool, table, "true").await.is_empty()),
+            "request_recipients" | "request_watchlists" | "request_inventory_checks" => {
+                assert_eq!(
+                    rows_of(&source.pool, table, "true").await.len(),
+                    1,
+                    "{table}"
+                );
+                assert!(
+                    rows_of(&target.pool, table, "true").await.is_empty(),
+                    "{table}"
+                );
+            }
             "request_updates" => {
                 assert_eq!(
                     rows_of(&source.pool, table, "t.mail_state='pending'")

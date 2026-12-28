@@ -2,9 +2,31 @@
 
 The Requests portal is a separate process with a limited database login. Give each household member access under their own Plex identity. A matching display name never grants access. The sign-in account identifies the requester. Plex still controls which libraries that account can stream.
 
+## Move requests from Seerr
+
+Open **Requests > Migration** on the desktop. From **Settings > Integrations > All roles > Request sources**, choose **Move from Seerr** to reach the same page. You can start with a blank policy or [compare an existing setup](#bring-approval-rules-over-from-seerr). Selecting a file and previewing a change leave sign-in, requests and settings alone.
+
+| Before you switch | What to verify |
+| --- | --- |
+| Viewer sign-in | The workspace stays private. The viewer address uses a different HTTPS host. Configure the same viewer origin in both processes. Test the return from Plex at `/signin/plex` in a separate browser. |
+| Viewer access | Check inherited accounts and independent grants in **People**. An imported policy never grants access. Choose the Plex server whose shares you trust or invite viewers individually. |
+| Approvals | In **Policies**, test a normal viewer and an exception. Try three seasons under a two-season cap, an exact episode, and each 4K choice. Review existing reservations and rolling charges. |
+| Delivery destinations | In **Overview**, check every offered format. Save a specific target for 4K. While household rules are off, saved bindings are inactive. HD can use one compatible library by default. Verify the indexer, external downloader, download folder, placement worker and Plex library. Run the storage check again if the evidence has expired. |
+| Notifications | Confirm the inbox and review unsent mail. Switching ends viewer sessions and requires fresh email verification and Watchlist consent. |
+| Outstanding work | Pause intake on the old site. Compare the last mirror with Seerr itself. Check confirmed requests missing from the mirror and any episode jobs still waiting for Plex. Resolve uncertain submissions directly and let downloads finish. A zero count may mean the mirror has never synced. |
+
+1. Back up the database, connection key and files. Test the restore separately. Keep the old service and its configuration available. Avoid running two approval systems on the same queue.
+2. In **Portal settings**, choose **Singularr · Invited viewers** for a limited pilot, or **Singularr · Plex shares** for automatic enrollment. Review the impact and confirm. The change applies to the entire portal. Active downloads continue. Queued Seerr submissions may fail and confirmation of sent requests may pause. Check pending approvals again after switching.
+3. Use a fresh viewer session to submit a movie and an episode. Verify the rule and receipt, approve if needed and check the viewer's updates. Confirm playback from that viewer's Plex library. Check the actual cut, resolution and episodes. A completed download alone cannot establish availability. A specific quality may need the next Plex sync.
+4. Test a declined request, a withdrawn request, a report and a notification. Try a second viewer to check privacy. Only share the separate viewer link once the checks pass. Retain an owner session on the private workspace for recovery.
+
+**Return to Seerr.** Pause submissions and reconcile any new jobs first. Restore the Seerr connection and sync. In **Portal settings**, choose **Seerr when linked**. Confirm linked accounts, blocks and forwarding permissions. Sign in again and test before reopening the old site. Unlinked viewers can still use Singularr. This switch leaves grants and saved rules in place. Use the [transfer receipt](#preview-confirm-and-recover) separately to undo imported rules when eligible. Returning does not move jobs, copy new requests to Seerr or undo file changes.
+
+**Owner API.** Read `GET /api/v1/requests/cutover` using an owner session. A key cannot read the report. It summarizes local evidence for the portal, policy revision, groups, personal rules, account and queue counts, four destination choices, notifications and recovery. The forwarding flag checks the local service, active worker and request permission for linked mode. A retained viewer can keep an individual grant and still count as linked. A 409 means settings changed during the check. Refresh and review again. The report never tests a remote URL or starts a sync. It cannot prove a working sign-in, current Seerr queue, viewer playback or mail delivery. To confirm an access change, use the current revisions from `GET /api/v1/requests/viewers/policy` with `PUT /api/v1/requests/viewers/policy`. Verify the result with a fresh read. Never retry a stale change automatically.
+
 ## Invite one Plex viewer
 
-Open **Requests → Viewer access** in the owner workspace. Choose how to handle new requests. Changing this setting signs everyone out of Requests. Existing individual grants, approval choices and blocks stay in effect.
+Open **Requests > Portal settings** in the owner workspace. Manage individual invitations and blocks under **Requests > People**. Choose how to handle new requests. Changing this setting signs everyone out of Requests. Existing individual grants, approval choices and blocks stay in effect.
 
 | Choice | Who can sign in | Where new requests go |
 | --- | --- | --- |
@@ -35,7 +57,7 @@ Open **Requests → Viewer access** in the owner workspace. Choose how to handle
 | Decision | Singularr checks the active household rules for automatic approval, review or refusal. When rules are off, the per-viewer approval switch applies. A title or season missing from the provider requires review. Recheck identity after a schedule correction. |
 | Search | Approval can start a search of collected releases. Direct search can help after a missed feed. Review the selected Singularr library, client and permissions before approving. |
 | Delivery | The external client downloads the release. Import and library verification are separate steps. A held import requires owner review. A shared copy can fulfill two eligible requests, each checked against its own scope. A requested future season keeps a combined request open. |
-| Notifications | Review status in My requests. Existing owner notification rules may receive status events. There is no new outbound household notification service. |
+| Notifications | Viewers can follow their own inbox, verify a private email address and choose updates. Owners can connect signed events and review delivery under **Notifications**. |
 
 ## Connected installations
 
@@ -333,7 +355,7 @@ Expand **Requests** in the sidebar. Sign in as the owner to see all controls.
 | Policies | Edit household defaults, create groups and assign personal exceptions. Test the draft and review changes before saving. |
 | Notifications | Send a verification code, review consent, preview a message or retry a confirmed refusal. |
 | Portal settings | Choose linked accounts, invitations or automatic Plex enrollment and check the viewer URL. |
-| Migration | Preview a reduced Seerr file, compare decisions and open a receipt to release reservations, roll back or end the transfer. |
+| Migration | Rehearse a switch, check outstanding work, preview a reduced Seerr file, compare decisions and open a receipt to release reservations, roll back or end the transfer. |
 
 For a two-season approval rule, choose **Policies**, select **Household
 defaults** and choose **Approve automatically** under Seasons and HD.

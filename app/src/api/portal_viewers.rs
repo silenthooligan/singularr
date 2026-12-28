@@ -1,5 +1,6 @@
 //! Owner administration of access to the Plex Requests portal, and of the removals the request
 //! site's passes hold (accounts the site no longer lists keep their portal access until then).
+mod cutover;
 use super::{
     pages::model::{Attention, RemovalHold},
     routes::{ApiJson, ApiPath},
@@ -24,6 +25,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use cutover::{CutoverImpact, CutoverReport, CutoverRoute};
 use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 
@@ -438,6 +440,7 @@ pub fn router() -> Router<AppState> {
             "/requests/policies",
             get(approval_settings).put(save_approval_settings),
         )
+        .route("/requests/cutover", get(cutover::preview_cutover))
         .route("/requests/policies/decisions/{id}", get(approval_receipt))
         .route("/requests/policies/simulate", post(simulate_policy))
         .route("/requests/viewers", get(viewers))
@@ -453,6 +456,7 @@ pub fn router() -> Router<AppState> {
         update,
         policy,
         save_policy,
+        cutover::preview_cutover,
         approval_settings,
         save_approval_settings,
         approval_receipt,
@@ -461,6 +465,9 @@ pub fn router() -> Router<AppState> {
     ),
     components(schemas(
         ViewerAccess,
+        CutoverReport,
+        CutoverImpact,
+        CutoverRoute,
         ChangeAccess,
         PolicyChange,
         ApprovalReceipt,
