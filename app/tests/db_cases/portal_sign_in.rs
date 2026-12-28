@@ -810,3 +810,227 @@ async fn the_doctor_reads_the_portal_role_s_state_from_the_owner() {
     t.drop_db().await;
     drop_roles(&admin, &[role.as_str(), stale.as_str()]).await;
 }
+
+async fn plex_return(face: &PgPool, resources: &str, status: u16) -> axum::response::Response {
+    let recorded = Recorded::new();
+    for (method, path, code, body) in [
+        (Method::Post, "pins", 201, r#"{"id":27,"code":"fixture"}"#),
+        (
+            Method::Get,
+            "pins/27",
+            200,
+            r#"{"authToken":"sign-in-token"}"#,
+        ),
+        (
+            Method::Get,
+            "user",
+            200,
+            r#"{"id":1000007,"username":"River"}"#,
+        ),
+        (Method::Get, "resources", status, resources),
+        (Method::Delete, "users/signout", 204, ""),
+    ] {
+        recorded.answer(
+            method,
+            &format!("https://plex.tv/api/v2/{path}"),
+            code,
+            body,
+        );
+    }
+    let app = face_app(face, recorded.clone());
+    let res = app
+        .clone()
+        .oneshot(browser("POST", "/signin", None))
+        .await
+        .unwrap();
+    let pin = cookie_set(&res, "__Host-mq_pin").unwrap();
+    let response = app
+        .oneshot(browser("GET", "/signin/plex", Some(&pin)))
+        .await
+        .unwrap();
+    assert_eq!(recorded.calls_sent().last().unwrap().method, Method::Delete);
+    response
+}
+
+#[tokio::test]
+async fn shared_plex_sign_in_checks_the_right_server_and_replaces_seerr_routing() {
+    let Some(t) = TestDb::new("plex_share").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    assert!(rs::enrollment_revision(&face).await.unwrap().is_none());
+    let before = super::viewer_access::sign_viewer(&face, 1_000_007)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO libraries(id,name,kind,integration,machine_id,section_key)
+                 VALUES ('films','Films','movie','plex','machine','1')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let data = Recorded::new();
+    data.answer(
+        Method::Get,
+        &format!("{PLEX}/"),
+        200,
+        r#"{"MediaContainer":{"machineIdentifier":"machine"}}"#,
+    );
+    let state = state_on(
+        &t.pool,
+        Journal::new(),
+        &[("PLEX_URL", PLEX), ("PLEX_TOKEN", "fixture")],
+        data,
+    );
+    let (token, _) = granted(&state, "All permissions", vec![Grant::whole(Area::All)]).await;
+    let app = routes::router(state);
+    let path = "/api/v1/requests/viewers/policy";
+    let key = [("authorization", token.as_str())];
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let save = Some(
+        r#"{"revision":1,"connectionRevision":0,"machine":"machine","singularrOnly":true,"autoEnroll":true}"#,
+    );
+    assert_eq!(
+        call(&app, "GET", path, &key, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, "PUT", path, &key, save).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let initial = get_ok(&app, path).await;
+    assert_eq!(initial["autoEnroll"], false);
+    assert_eq!(initial["inherited"], 3);
+    let (status, _, policy) = call(&app, "PUT", path, &owner, save).await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    assert_eq!(policy["active"], true);
+    assert_eq!(rs::enrollment_revision(&face).await.unwrap(), Some(2));
+    assert!(rs::face_session(&face, &before).await.unwrap().is_none());
+    assert!(rs::face_account(&face, 1_000_007).await.unwrap().is_none());
+    let share = r#"[{"clientIdentifier":"machine","product":"Plex Media Server","provides":"server","owned":false,"accessToken":"server-token"}]"#;
+    let other = share.replace("machine", "wrong");
+    assert_eq!(
+        plex_return(&face, &other, 200).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        plex_return(&face, "[]", 503).await.status(),
+        StatusCode::BAD_GATEWAY
+    );
+    let signed = plex_return(&face, share, 200).await;
+    assert_eq!(signed.status(), StatusCode::SEE_OTHER);
+    let cookie = cookie_set(&signed, "__Host-mq_session").unwrap();
+    let raw = cookie.split_once('=').unwrap().1;
+    let who = rs::face_session(&face, raw).await.unwrap().unwrap();
+    assert!(!who.is_owner);
+    assert!(who.seerr_user_id.is_none());
+    assert!(who.expires_at <= chrono::Utc::now() + chrono::Duration::hours(1));
+    assert_eq!(rows_in(&t.pool, "request_viewer_grants").await, 0);
+    let list = rs::portal_viewers(&t.pool).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].source, "plex");
+    assert!(!list[0].auto_approve);
+    let intent = super::viewer_access::ask_show(&face, raw, &[1], None).await;
+    let receipt = singularr::requests::native::intent(&t.pool, intent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(receipt.seerr_user_id.is_none());
+    assert!(
+        !singularr::requests::native::auto_approves(&mut t.pool.acquire().await.unwrap(), intent)
+            .await
+            .unwrap()
+    );
+    // Conflict with either a second synced server or a playback identity closes
+    // current sessions and denies fresh sign-in against the old inventory.
+    for (setup, clear) in [
+        (
+            "INSERT INTO libraries(id,name,kind,integration,machine_id,section_key)
+             VALUES ('different','Other','show','plex','replacement','2')",
+            "DELETE FROM libraries WHERE id='different'",
+        ),
+        (
+            r#"INSERT INTO markers(scope,name,value) VALUES('plex','plays.machine','{"id":"replacement"}')"#,
+            "DELETE FROM markers WHERE scope='plex' AND name='plays.machine'",
+        ),
+    ] {
+        sqlx::query(setup).execute(&t.pool).await.unwrap();
+        assert!(rs::face_session(&face, raw).await.unwrap().is_none());
+        assert!(rs::enrollment_revision(&face).await.unwrap().is_none());
+        assert_eq!(
+            plex_return(&face, share, 200).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query(clear).execute(&t.pool).await.unwrap();
+    }
+    // An active session must not vouch for the next sign-in.
+    assert_eq!(
+        plex_return(&face, "[]", 200).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        super::viewer_access::sign_viewer(&face, 1_000_007)
+            .await
+            .is_err()
+    );
+    rs::set_portal_viewer(&t.pool, 1_000_007, "Blocked", false)
+        .await
+        .unwrap();
+    assert!(rs::face_session(&face, raw).await.unwrap().is_none());
+    assert_eq!(
+        plex_return(&face, share, 200).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    // A later explicit grant cannot promote a pending shared request.
+    rs::set_portal_viewer(&t.pool, 1_000_007, "River", true)
+        .await
+        .unwrap();
+    assert!(
+        rs::set_auto_approve(&t.pool, 1_000_007, true)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !singularr::requests::native::auto_approves(&mut t.pool.acquire().await.unwrap(), intent)
+            .await
+            .unwrap()
+    );
+    singularr::requests::intents::process_new(&t.pool, &Journal::new(), &request_rules())
+        .await
+        .unwrap();
+    assert!(
+        singularr::requests::native::auto_due(&t.pool, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    rs::set_portal_viewer(&t.pool, 1_000_007, "Blocked", false)
+        .await
+        .unwrap();
+    let stale =
+        Some(r#"{"revision":1,"connectionRevision":0,"singularrOnly":true,"autoEnroll":false}"#);
+    assert_eq!(
+        call(&app, "PUT", path, &owner, stale).await.0,
+        StatusCode::CONFLICT
+    );
+    rs::check_enrollment_server(&t.pool, "plex", Some("replacement"))
+        .await
+        .unwrap();
+    assert!(rs::enrollment_revision(&face).await.unwrap().is_none());
+    sqlx::query("UPDATE plex_connection SET revision=revision+1")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(rs::enrollment_revision(&face).await.unwrap().is_none());
+    let disable =
+        Some(r#"{"revision":3,"connectionRevision":1,"singularrOnly":false,"autoEnroll":false}"#);
+    assert_eq!(
+        call(&app, "PUT", path, &owner, disable).await.0,
+        StatusCode::OK
+    );
+    assert!(rs::face_account(&face, 1_000_009).await.unwrap().is_some());
+    assert!(rs::face_account(&face, 1_000_007).await.unwrap().is_none());
+    assert!(rs::face_session(&face, &before).await.unwrap().is_none());
+    drop_role(t, &role, face).await;
+}

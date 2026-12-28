@@ -14,6 +14,9 @@ use sqlx::types::Json;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
 
 mod passes;
+mod portal;
+
+pub use portal::*;
 
 pub use passes::*;
 
@@ -1084,7 +1087,11 @@ pub const REQUEST_SESSIONS: FaceGrant = FaceGrant {
 /// Every view the portal reads: the one list its statements below, its readiness
 /// ([`face_ready`]), the role script's grants and the doctor's reading of the role
 /// ([`role_state`]) are made from or checked against.
-pub const FACE_READS: [FaceGrant; 9] = [
+pub const FACE_READS: [FaceGrant; 10] = [
+    FaceGrant {
+        relation: "face_plex_enrollment",
+        columns: "revision",
+    },
     FACE_SESSION,
     FACE_ACCOUNT,
     FACE_AVAILABILITY,

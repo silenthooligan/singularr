@@ -15393,6 +15393,110 @@
         }
       }
     },
+    "/api/v1/requests/viewers/policy": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Review who can sign in and where new requests go.",
+        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal.",
+        "operationId": "policy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortalPolicy"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Change portal admission and routing. Existing sessions must sign in again.",
+        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal.",
+        "operationId": "save_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortalPolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests/viewers/{plex_account_id}": {
       "put": {
         "tags": [
@@ -40941,6 +41045,38 @@
           }
         }
       },
+      "PolicyChange": {
+        "type": "object",
+        "required": [
+          "revision",
+          "singularrOnly",
+          "autoEnroll",
+          "connectionRevision"
+        ],
+        "properties": {
+          "autoEnroll": {
+            "type": "boolean"
+          },
+          "connectionRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "machine": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "singularrOnly": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
       "PolicySummary": {
         "type": "object",
         "required": [
@@ -41040,6 +41176,52 @@
           },
           "url": {
             "type": "string"
+          }
+        }
+      },
+      "PortalPolicy": {
+        "type": "object",
+        "required": [
+          "revision",
+          "singularrOnly",
+          "autoEnroll",
+          "active",
+          "connectionRevision",
+          "inherited"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "autoEnroll": {
+            "type": "boolean"
+          },
+          "connectionRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "inherited": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "machine": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "singularrOnly": {
+            "type": "boolean"
           }
         }
       },
@@ -51891,7 +52073,7 @@
           },
           "source": {
             "type": "string",
-            "description": "`native` for owner-managed access or `seerr` for a synced account."
+            "description": "`native` for owner-managed access, `seerr` for synced access or `plex` for a verified share."
           }
         }
       },

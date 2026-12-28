@@ -543,7 +543,7 @@
           const host = $('[data-role-table]', section);
           if (desktop && id === 'requests' && MQ.live && MQ.caller?.kind === 'owner') {
             host.before(MQ.el(html`<div class="st-viewer-setup"><a class="mq-btn" href="${MQ.to('requests',null,{tab:'viewers'})}">Set up Plex viewer access</a>
-              <p>Invite viewers to Singularr Requests with their Plex accounts. Seerr is optional.</p></div>`));
+              <p>Choose automatic enrollment for Plex shares or allow individual viewers. Singularr can handle requests without Seerr.</p></div>`));
           }
           if (desktop && MQ.live && id === 'downloads') {
             const overview = document.createElement('div');

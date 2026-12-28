@@ -50,7 +50,7 @@ END $$;
 GRANT USAGE ON SCHEMA public TO singularr_requests;
 
 GRANT SELECT ON face_session, face_account, face_availability, face_seasons, face_episodes, face_discover, face_rating_sources,
-    face_rules, face_my_requests TO singularr_requests;
+    face_rules, face_my_requests, face_plex_enrollment TO singularr_requests;
 
 GRANT INSERT (kind, tmdb_id, seasons, title, year, episode_number, episode_tmdb_id, episode_tvdb_id) ON request_intents TO singularr_requests;
 GRANT USAGE ON SEQUENCE request_intents_id_seq TO singularr_requests;

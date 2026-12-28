@@ -570,6 +570,8 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/journal/{id}/movie-history"),
     ("get", "/journal/{id}/movie-recycle-bin"),
     ("get", "/requests/viewers"),
+    ("get", "/requests/viewers/policy"),
+    ("put", "/requests/viewers/policy"),
     ("put", "/requests/viewers/{plex_account_id}"),
     ("post", "/notifications/deliveries/{id}/replay"),
     ("post", "/requests/removals"),

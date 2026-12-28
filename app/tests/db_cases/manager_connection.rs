@@ -220,6 +220,7 @@ async fn owner_can_rotate_only_a_provisioned_key_on_its_exact_manager() {
     assert!(!leaked);
     let mut db = t.pool.acquire().await.unwrap();
     sqlx::raw_sql(concat!(
+        include_str!("../../rollback/0118_plex_enrollment.sql"),
         include_str!("../../rollback/0117_readable_episode_parts.sql"),
         include_str!("../../rollback/0116_episode_identity.sql"),
         include_str!("../../rollback/0115_section_evidence.sql"),

@@ -18,6 +18,9 @@ def check(browser, base, width):
     account = "9007199254740993"
     records = {}
     writes = []
+    policy = dict(revision=1, singularrOnly=False, active=False, autoEnroll=False, server="plex",
+                  machine="example-machine", connectionRevision=8, inherited=1)
+    changes = []
     unconfirmed = True
     stale = True
     connected = {"plexAccountId": "41", "displayName": "River", "source": "seerr", "allowed": True}
@@ -30,6 +33,22 @@ def check(browser, base, width):
         nonlocal unconfirmed, stale
         request = route.request
         path = urlsplit(request.url).path.removeprefix("/api/v1/")
+        if path == "requests/viewers/policy":
+            if request.method == "GET":
+                return route.fulfill(json=policy)
+            assert request.method == "PUT"
+            data = request.post_data_json
+            changes.append(data)
+            if len(changes) == 1:
+                return route.fulfill(status=409, json={"detail": "Review the server again."})
+            assert data["revision"] == policy["revision"] and data["connectionRevision"] == 8
+            policy.update(revision=policy["revision"]+1, active=data["autoEnroll"],
+                          autoEnroll=data["autoEnroll"], singularrOnly=data["singularrOnly"])
+            if policy["active"]:
+                records["42"] = dict(plexAccountId="42", displayName="Pat", allowed=True, source="plex", autoApprove=False)
+            else:
+                records.pop("42", None)
+            return route.fulfill(json=policy)
         if path == "requests/viewers":
             return route.fulfill(json=list(records.values()))
         if path.startswith("requests/viewers/"):
@@ -136,7 +155,50 @@ def check(browser, base, width):
         expect(river).to_contain_text("Manual")
         expect(keep).to_have_count(0)
         expect(page.get_by_text("Seerr forwarding is unchanged.", exact=False)).to_be_visible()
-        assert writes[4:] == [("PUT", "41", True)] * 2
+        routing = page.get_by_role("region", name="Request routing")
+        shared = routing.locator('[data-mode="shared"]')
+        expect(routing.locator('[data-mode="linked"]')).to_have_attribute("aria-pressed", "true")
+        shared.press("Enter")
+        expect(prompt).to_contain_text("Everyone will sign in again")
+        expect(prompt).to_contain_text("Plex machine example-machine")
+        expect(prompt).to_contain_text("Seerr will no longer grant access")
+        page.keyboard.press("Escape")
+        expect(prompt).to_have_count(0)
+        assert not changes
+        shared.press("Enter")
+        prompt.get_by_role("button", name="Enable automatic enrollment").press("Enter")
+        expect(routing).to_contain_text("Viewer settings unavailable")
+        page.get_by_role("button", name="Refresh viewers").press("Enter")
+        shared.press("Enter")
+        prompt.get_by_role("button", name="Enable automatic enrollment").press("Enter")
+        expect(routing).to_contain_text("Automatic enrollment is on")
+        expect(shared).to_have_attribute("aria-pressed", "true")
+        expect(guide).to_contain_text("Plex verifies the share")
+        assert changes == [dict(revision=1, connectionRevision=8, singularrOnly=True,
+                                autoEnroll=True, machine="example-machine")] * 2
+        shared_row = page.get_by_role("row").filter(has_text="Pat")
+        expect(shared_row).to_contain_text("Plex share")
+        expect(shared_row.locator("[data-auto]")).to_have_count(0)
+        expect(shared_row.get_by_role("button", name="Revoke access")).to_be_visible()
+        if directory:
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=str(Path(directory) / f"plex-enrollment-{width}.png"), full_page=True)
+        routing.locator('[data-mode="manual"]').press("Enter")
+        prompt.get_by_role("button", name="Use invited viewers").press("Enter")
+        expect(routing).to_contain_text("Automatic enrollment is off")
+        expect(shared_row).to_have_count(0)
+        assert changes[-1]["singularrOnly"] and not changes[-1]["autoEnroll"]
+        policy.update(machine=None)
+        page.get_by_role("button", name="Refresh viewers").press("Enter")
+        expect(shared).to_be_disabled()
+        page.get_by_label("Plex account ID", exact=True).fill("42")
+        page.get_by_role("button", name="Block by ID").press("Enter")
+        expect(prompt).to_contain_text("Block Plex account 42?")
+        prompt.get_by_role("button", name="Block account").press("Enter")
+        expect(page.get_by_role("row").filter(has_text="Plex account 42")).to_contain_text("Revoked")
+        assert [w for w in writes if w[1] == "42"] == [("PUT", "42", False)]
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert writes[4:] == [("PUT", "41", True)] * 2 + [("PUT", "42", False)]
     assert not errors, errors
     page.close()
 

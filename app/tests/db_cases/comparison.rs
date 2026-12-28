@@ -233,6 +233,10 @@ async fn separate_manager_and_section_evidence_and_score_only_the_requested_copy
     let conflict = get_ok(&app, &format!("{MOVIES}&titleId=1&copyId=41")).await;
     assert_eq!(conflict["titles"][0]["group"], "duplicate");
     assert!(conflict["scoring"].is_null());
+    sqlx::raw_sql(include_str!("../../rollback/0118_plex_enrollment.sql"))
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!(
         "../../rollback/0117_readable_episode_parts.sql"
     ))

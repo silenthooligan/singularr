@@ -35,6 +35,15 @@
   .rq-limit-l { display: none; }
   .rq-source { font-size: var(--fs-sm); margin-block-start: 6px; }
   .rq-access { display: grid; gap: 16px; padding-block: 16px; }
+  .rq-policy { display:grid; gap:12px; padding:16px 18px; overflow-wrap:anywhere; min-inline-size:0; }
+  .rq-policy-head { display:flex; align-items:center; gap:16px; }
+  .rq-policy-head span { font-weight:600; font-size:var(--fs-sm); color:var(--accent-text); }
+  .rq-modes { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+  .rq-modes button { display:grid; gap:6px; grid-template-rows:auto 1fr auto; text-align:left; padding:14px; font:inherit; cursor:pointer; color:var(--text); background:var(--raised); border:1px solid var(--line); border-radius:9px; }
+  .rq-modes button:disabled { cursor:default; }
+  .rq-modes button[aria-pressed=true], .rq-modes button:enabled:hover { border-color:var(--accent-text); background:color-mix(in srgb, var(--accent) 10%, transparent); }
+  .rq-modes button span { font-size:var(--fs-sm); line-height:1.5; color:var(--text-2); }
+  .rq-modes button strong { font-size:var(--fs-sm); color:var(--accent-text); }
   .rq-steps { padding:16px 18px; display:grid; gap:14px; min-inline-size:0; }
   .rq-portal-address { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
   .rq-portal-address a { display:inline-flex; align-items:center; gap:8px; overflow-wrap:anywhere; }
