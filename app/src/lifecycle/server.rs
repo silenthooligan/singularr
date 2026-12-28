@@ -154,6 +154,15 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
     let started = Instant::now();
     let identity = server.identity().await.map_err(|e| e.to_string())?;
     let took = started.elapsed();
+    if server.kind() == "plex" {
+        crate::requests::store::check_enrollment_server(
+            &deps.pool,
+            server.id(),
+            identity.machine_id.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
     let sections = server.sections().await.map_err(|e| e.to_string())?;
     let arr_libraries = catalog::libraries(&deps.pool)
         .await

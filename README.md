@@ -29,14 +29,14 @@ Open **Settings → Libraries**. The **Managed by** column and the label below e
 
 | Task | Singularr manages the library | Keep Radarr or Sonarr |
 |---|---|---|
-| Choose a library | Add a library or select a Plex section and choose **Use Singularr**. | Choose the manager instance in **Edit assignment**. |
+| Choose a library | Add a library or select a Plex section and choose **Use Singularr**. | Use **Switch manager** on an existing library to review its manager and profile. |
 | Quality and upgrades | Pick a profile. In **Rules → Quality profiles**, test a release name and see which rules add points, which subtract them and whether the file would change. | The manager keeps its profiles and cutoffs. A mapping lets you compare the Singularr score. |
 | Search and import | Connect an indexer and an external download client. Configure the [placement worker](docs/placement-worker.md) for imports. | The assigned manager searches and imports. Singularr can send the actions you explicitly allow. |
 | Folders | Browse a configured mount and pick the destination. A Plex folder describes what Plex sees. | Inspect manager roots. An owner can register an existing Radarr folder and change the next import for a missing movie. Sonarr folder browsing is read-only. |
 
 ## Status
 
-**0.4.0 is a beta.** Start with [one familiar title](docs/configuration.md#check-one-title-on-desktop). Check its folder, profile, download route and playback before switching another library. Keep a [tested backup](docs/backup.md) and leave existing managers available until you have checked recovery. See the [changelog](CHANGELOG.md) for upgrade notes and the [roadmap](docs/roadmap.md) for coverage.
+**0.4.2 is a beta.** Start with [one familiar title](docs/configuration.md#check-one-title-on-desktop). Check its folder, profile, download route and playback before switching another library. Keep a [tested backup](docs/backup.md) and leave existing managers available until you have checked recovery. See the [changelog](CHANGELOG.md) for upgrade notes and the [roadmap](docs/roadmap.md) for coverage.
 
 ## Contributing
 
@@ -120,13 +120,13 @@ release's tag. Either command below checks an image before it runs: the first ne
 later, the second the GitHub CLI.
 
 ```bash
-cosign verify ghcr.io/silenthooligan/singularr:0.4.0 \
-  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.4.0 \
+cosign verify ghcr.io/silenthooligan/singularr:0.4.2 \
+  --certificate-identity https://github.com/silenthooligan/singularr/.github/workflows/docker.yml@refs/tags/v0.4.2 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.4.0 \
+gh attestation verify oci://ghcr.io/silenthooligan/singularr:0.4.2 \
   --repo silenthooligan/singularr \
   --signer-workflow silenthooligan/singularr/.github/workflows/docker.yml \
-  --source-ref refs/tags/v0.4.0
+  --source-ref refs/tags/v0.4.2
 ```
 
 For another release, change the version in the image, in the identity (`@refs/tags/v<version>`) and

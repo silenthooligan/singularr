@@ -58,6 +58,27 @@ PostgreSQL holds the encrypted Plex credential. By default the owner service kee
 
 Open **Settings → Libraries** to verify the manager of each library. Movies can use Singularr or Radarr. Shows can use Singularr or Sonarr. You can keep one manager while you evaluate another library in Singularr. A change of default leaves library assignments, files and permissions in place. Review any pending jobs, monitoring and overlaps before a switch. Do not run competing automation against the same folder.
 
+### Switch a library between Singularr and Radarr or Sonarr
+
+**Singularr** is the built-in manager. Earlier versions called it Native. Choose **Settings → Libraries → Switch manager** under the current manager, or expand a library in the sidebar and choose **Manage library → Switch manager**. This choice applies to one movie or show library.
+
+1. Back up both setups. Check downloads and imports in both apps. For a linked section, use **Compare** to review available inventory and monitoring differences. Pause competing automation before enabling a second importer.
+2. Choose **Use Singularr** to pick a local quality profile, download category and destination. Confirm the Plex folder mapping. Check **Indexers**, **Download clients** and the placement worker before starting any work.
+3. For the reverse direction, choose **Use Radarr** for movies or **Use Sonarr** for shows. Connect the service if prompted, then return to the same library. Choose the exact instance and its mapped profile. If no matching profile is available, open **Rules → Quality profiles**, edit the matching profile and find **Target → Manager profiles**. Saved Singularr destinations and download category stay inactive while the external manager handles imports.
+4. Choose **Review switch** and verify the library, manager, profile and destination. Confirm the switch, then check **Managed by**. To reverse it, repeat the steps with the previous manager and profile.
+
+The assignment changes inside Singularr. Files and existing title records stay in place. A search for a title or file from another manager is unavailable in the selected library. Check the destination manager's catalog before relying on it. Switching managers alone leaves rules, monitoring, history, permissions and automation unchanged. Verify monitoring and folder ownership before resuming automation. Keep the previous manager available for recovery.
+
+**Set up Singularr** on an external catalog creates a separate library. If the matching Plex section already appears in Libraries, switch that section instead. A separate library does not transfer the catalog.
+
+### Move monitoring to Singularr
+
+1. Keep the manager connected for read access. Back up first, finish pending work and pause competing importers and automation. Switch one library to Singularr, or create a separate Singularr library for this trial.
+2. Under **Settings → Libraries**, select the Singularr library and choose **Move monitoring**. Pick the source instance and library. Filter by title or TMDB ID. Review up to 500 movies or 10 shows together. A smaller batch makes it easier to isolate incomplete records.
+3. Choose **Review choices**. Check the destination, quality profile and each change. Singularr verifies the current Radarr movie switches or the Sonarr series, seasons and episodes. A disabled series stays off. Future regular seasons turn on only when Sonarr explicitly monitors all new items. For mixed settings each episode needs matching TMDB and TVDB identities. Resolve missing and ambiguous matches before retrying.
+4. Once both queues are clear and competing automation is paused, confirm **Apply monitoring**. Only monitoring in the selected Singularr library changes. Review lists, exclusions, profiles, naming rules, cutoffs, files, requests and history separately. A switch or transfer does not copy those.
+5. Check **Recovery → Review recovery** before editing the batch. Restore returns to the previous Singularr choices, including the absence of a choice. Later edits prevent a restore from overwriting newer decisions. Choose **End recovery** and confirm **Keep current choices** to retire an obsolete batch and allow another transfer. This permanently removes its undo option. Recovery can run without the old manager. It cannot undo downloads or file changes.
+
 ### Browse and change a folder
 
 **Singularr** uses mounted paths. In the library editor, choose **Browse folders** and a destination. Confirm the folder as Plex sees it. **Save in Singularr** saves the local library definition. A container administrator must mount additional roots before you can select them.
@@ -65,6 +86,10 @@ Open **Settings → Libraries** to verify the manager of each library. Movies ca
 **Radarr folders** and **Sonarr folders** read from the selected service. A path in one container can mean something different in another. Sonarr folder access is read-only. To register an existing folder in Radarr, the owner needs the `manage-folders` grant for that instance. Browse outside existing roots and review the path before choosing **Save to Radarr**. This adds a root and leaves existing assignments in place.
 
 For a missing movie, open the title from the specific Radarr library and choose **Change movie folder**. Select another accessible root. This also requires `edit`. Singularr checks identity, occupancy and the movie record before saving and reads the result back. The action changes the future import path for that movie only. It does not move files, rename an existing root or migrate a collection. If confirmation fails, refresh the manager before attempting another change.
+
+Before disconnecting Prowlarr, open **Indexers → Review coverage** on desktop. Choose **Compare Prowlarr** to read enabled sources. Pair each one with a replacement using the same protocol. Name matches alone do not choose a replacement. Use **Check** on each direct provider to read its advertised movie and episode modes. These checks consume provider allowance. Custom Torznab and Newznab endpoints require separate verification because the address may forward to another service.
+
+The built-in provider adapters supply search results only. Keep a working source for downloads until you verify a grab through a direct endpoint. Try a movie and an individual episode in each library. Check automated searches, collection limits, category filters and the external download client separately. Closing the comparison discards the temporary matches. It never changes a provider, manager or library.
 
 Both paths include Plex playback statistics. Choose **Integrations → Playback history** to import earlier plays from Tautulli with its read-only connector. Both paths can read which indexers support movies and episodes, their Prowlarr sync profiles and any temporary outage. Byparr and FlareSolverr are external indexer helpers managed by their own stack.
 
@@ -202,11 +227,27 @@ Once each file is placed, Singularr reads the library's Plex section until Plex 
 
 Plex often sees the library under another path than Singularr does, for example when it runs in its own container. So each destination folder of a movie or show library names its **Plex folder**: the same folder as Plex sees it. In **Settings → Libraries**, open the library, link its Plex section and choose each destination's Plex folder from the section's folders. The list holds the destination's own path when Plex lists it, and that is the default. A scan then asks Plex for the folder below the Plex folder, such as `/data/movies/Film (1999)` for a file Singularr placed in `/library/movies/Film (1999)`. A Plex folder outside the section's folders is refused when you save. A destination without a Plex folder (**Whole section**) has Plex scan the whole section. An API key's **Scan again** needs its **Acquire** grant to include Plex's `scan` action.
 
+### Connect an external download client
+
+Open **Download clients** in the sidebar. Select a client in the installation guide or choose **Add download client** beside the heading. Use the instructions for the selected service. An existing connection keeps its queue identity, so edit it in place when changing credentials.
+
+| What you want | Where to do it | How to check it |
+| --- | --- | --- |
+| Send a torrent or Usenet download | Run qBittorrent or SABnzbd separately and enable its web interface. Use an address reachable from Singularr. | Open the service under **Settings → Integrations** and run **Test**. |
+| Read an existing queue | Choose the matching client. Transmission, Deluge and NZBGet support queue monitoring. | Confirm the service reports the expected queue. |
+| Configure a client on the server | Use **Copy configuration** for the example entry. Set the real address, uncomment the user line if needed and keep the credential in the workspace environment. Recreate the workspace with its usual Compose files. | Confirm the service appears with the expected ID. Test checks the connection. Send access is a separate choice. |
+| Verify a Singularr library | Under **Who handles downloads?**, select the library. Check the protocol, category and completed folder. Review the import destination and placement worker. | Confirm that one importer owns the destination. Try a single approved release in an isolated library. |
+| Keep Radarr or Sonarr | Set up the download client in that manager. A direct Singularr connection can show the queue. | Check **Managed by** before enabling automation. |
+
+Use a fresh ID when adding a new service. The desktop configuration example fixes access to read-only. Before changing that setting, check saved permissions for the ID. Reusing an ID can restore previous permissions. If adding Radarr or Sonarr, remove an explicit `SINGULARR_MANAGEMENT_PATH=native` from the server or change it to `connected` before restarting. A default saved in the workspace can stay in place.
+
 ### Give someone access to Requests
 
-Ask the viewer to open the Requests portal and sign in with Plex. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal. Configure the portal's `SINGULARR_TMDB_TOKEN` to enable title search and episode selection on a new installation without Seerr.
+For an independent portal, set the viewer site's `SINGULARR_TMDB_TOKEN` for search and episode selection. In **Requests → Viewer access**, choose **Singularr · Plex shares** for automatic enrollment or **Singularr · Invited viewers** to allow individual accounts. Both stop new portal requests from going to Seerr. Review inherited access and existing individual approvals before confirming. Changing the policy ends current viewer sessions.
 
-With Seerr, Singularr admits the Plex accounts Seerr knows, on either path, until the owner revokes one. Without Seerr, the owner grants each account. An explicit owner decision takes precedence. Revoking access ends the viewer’s active sessions and keeps their request history. Granting the same account access again requires a fresh Plex sign-in.
+To enroll viewers automatically, connect Plex, sync a movie or show library and confirm the server in Viewer access. Choose **Copy portal link** and share the separate HTTPS viewer site. Each viewer chooses **Sign in with Plex**. A verified server share starts a session for up to one hour and keeps approval manual. Individual grants bypass the share check and can retain automatic approval and sessions of up to 30 days even if the share is removed. Blocks take precedence. Use **Revoke access** to block someone immediately. With automatic enrollment off, the portal shows the viewer their numeric account ID so the owner can grant access individually.
+
+**Seerr when linked** preserves the earlier behavior. While linked, **Keep access without Seerr** gives the chosen viewer an independent grant and leaves existing forwarding permissions unchanged. Follow the [household checks](household-requests.md#invite-one-plex-viewer) before retiring a service.
 
 The workspace owner can list access with `GET /api/v1/requests/viewers` and update one Plex account with `PUT /api/v1/requests/viewers/{plex_account_id}`. Send `{"allowed":true,"displayName":"Movie fan"}` to grant access or `{"allowed":false}` to revoke it. The display name is optional. These routes require the owner session.
 

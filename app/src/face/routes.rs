@@ -1368,6 +1368,49 @@ fn plex_busy() -> Response {
     res
 }
 
+/// An existing explicit or connected admission uses the original path. For a
+/// new shared session the only evidence comes from this same Plex sign-in.
+async fn sign_in_access(
+    state: &FaceState,
+    client: &str,
+    token: &str,
+    account: &super::plex::PlexAccount,
+) -> Result<Option<requests_store::VerifiedShares>, Response> {
+    if requests_store::face_account(&state.pool, account.id)
+        .await
+        .map_err(|e| failed(e, "the sign-in check failed"))?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let Some(revision) = requests_store::enrollment_revision(&state.pool)
+        .await
+        .map_err(|e| failed(e, "the enrollment check failed"))?
+    else {
+        return Err(html_response(
+            StatusCode::FORBIDDEN,
+            html::admission_required(account.id),
+        ));
+    };
+    let servers = state
+        .plex
+        .shared_servers(client, token)
+        .await
+        .map_err(|_| {
+            html_response(
+                StatusCode::BAD_GATEWAY,
+                html::signin(Some(
+                    "Plex could not verify server access. Try again later.",
+                )),
+            )
+        })?;
+    Ok(Some(requests_store::VerifiedShares {
+        revision,
+        name: account.username.clone(),
+        servers,
+    }))
+}
+
 /// Plex sends the browser back here. The PIN is read with its own sign-in's identifier; once
 /// approved, the sign-in is spent, the account is named, the Plex token is signed out at plex.tv
 /// and dropped, and a session starts for an admitted viewer. One sign-in starts one session.
@@ -1413,54 +1456,51 @@ async fn signin_back(
         return sign_in_expired();
     }
     // The Plex token names the account, is signed out at plex.tv and is dropped here.
-    let account = state.plex.account(&pin.client_id, &token).await;
+    let access = match state.plex.account(&pin.client_id, &token).await {
+        Ok(account) => sign_in_access(&state, &pin.client_id, &token, &account)
+            .await
+            .map(|shares| (account.id, shares)),
+        Err(_) => Err(html_response(
+            StatusCode::BAD_GATEWAY,
+            html::signin(Some("Plex returned no account. Start again.")),
+        )),
+    };
     if let Err(e) = state.plex.sign_out(&pin.client_id, token).await {
         tracing::warn!(error = %e, "plex.tv did not sign out the token of a sign-in");
     }
     drop(turn);
-    let account = match account {
+    let (account_id, shares) = match access {
         Ok(a) => a,
-        Err(e) => {
-            tracing::warn!(error = %e, "plex.tv did not name the account");
-            return with_cookies(
-                html_response(
-                    StatusCode::BAD_GATEWAY,
-                    html::signin(Some("Plex returned no account. Start again.")),
-                ),
-                &[clear_pin],
-            );
-        }
-    };
-    let known = match requests_store::face_account(&state.pool, account.id).await {
-        Ok(k) => k,
-        Err(e) => return failed(e, "the sign-in check failed"),
-    };
-    let Some(known) = known else {
-        tracing::info!(
-            plex_account = account.id,
-            "a sign-in by a Plex account the request site does not know was refused"
-        );
-        return with_cookies(
-            html_response(StatusCode::FORBIDDEN, html::admission_required(account.id)),
-            &[clear_pin],
-        );
+        Err(response) => return with_cookies(response, &[clear_pin]),
     };
     let token = session::new_token();
-    let expires = Utc::now() + chrono::Duration::days(SESSION_DAYS);
-    if let Err(e) = requests_store::start_session(
-        &state.pool,
-        &token_sha256(&token),
-        known.plex_account_id,
-        expires,
-        &token_sha256(&pin.client_id),
-    )
-    .await
-    {
+    let lifetime = if shares.is_some() {
+        3600
+    } else {
+        SESSION_DAYS * 86_400
+    };
+    let expires = Utc::now() + chrono::Duration::seconds(lifetime);
+    let hash = token_sha256(&token);
+    let pin_hash = token_sha256(&pin.client_id);
+    let started = if let Some(proof) = shares {
+        requests_store::start_shared_session(
+            &state.pool,
+            &hash,
+            account_id,
+            expires,
+            &pin_hash,
+            &proof,
+        )
+        .await
+    } else {
+        requests_store::start_session(&state.pool, &hash, account_id, expires, &pin_hash).await
+    };
+    if let Err(e) = started {
         match e.as_database_error().and_then(|db| db.code()).as_deref() {
             // Admission can change between the lookup and the database's final check.
             Some("28000") => {
                 return with_cookies(
-                    html_response(StatusCode::FORBIDDEN, html::admission_required(account.id)),
+                    html_response(StatusCode::FORBIDDEN, html::admission_required(account_id)),
                     &[clear_pin],
                 );
             }
@@ -1470,13 +1510,10 @@ async fn signin_back(
             _ => return failed(&e, "a session could not be started"),
         }
     }
-    tracing::info!(plex_account = known.plex_account_id, "signed in");
+    tracing::info!(plex_account = account_id, "signed in");
     see_other(
         "/",
-        &[
-            set_cookie(SESSION_COOKIE, &token, SESSION_DAYS * 86_400),
-            clear_pin,
-        ],
+        &[set_cookie(SESSION_COOKIE, &token, lifetime), clear_pin],
     )
 }
 

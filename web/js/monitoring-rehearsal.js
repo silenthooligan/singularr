@@ -155,7 +155,7 @@
         ${fact('Subtitles','Inventory and examples only. Keep any existing subtitle service until placement is verified.')}
         ${fact('Processing',state(s.processing))}
       </dl></details>
-      <p class="pi-loss">Transfer is blocked. Export watch lists, exclusions, overrides and history from the previous manager. Verify every cut and episode, then compare changes before returning.</p>
+      <p class="pi-loss">To transfer monitoring, open the destination in Settings → Libraries after switching to Singularr. Choose Move monitoring. Export watch lists, exclusions and history separately. Verify every cut and episode before resuming automation.</p>
       <div class="pi-evidence" data-exercise></div>
     </details>`;
   }

@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.4.0"
+    "version": "0.4.2"
   },
   "paths": {
     "/api/v1/account": {
@@ -15393,6 +15393,110 @@
         }
       }
     },
+    "/api/v1/requests/viewers/policy": {
+      "get": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Review who can sign in and where new requests go.",
+        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal.",
+        "operationId": "policy",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortalPolicy"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Change portal admission and routing. Existing sessions must sign in again.",
+        "description": "**Grant:** the owner's alone. The owner manages access to the viewer portal.",
+        "operationId": "save_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyChange"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortalPolicy"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/requests/viewers/{plex_account_id}": {
       "put": {
         "tags": [
@@ -15451,6 +15555,15 @@
             }
           },
           "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
             "content": {
               "application/json": {
                 "schema": {
@@ -16335,6 +16448,74 @@
             }
           },
           "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/setup/monitoring-transfer": {
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "List sources, preview a batch, or confirm the exact reviewed changes. Only\nsaved local monitoring changes. No action is sent to a manager or downloader.",
+        "description": "**Grant:** the owner's alone. The owner controls installation setup.",
+        "operationId": "run",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Transfer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Local catalog, monitoring comparison or transfer receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
             "content": {
               "application/json": {
                 "schema": {
@@ -22955,6 +23136,10 @@
               "null"
             ],
             "description": "Optional label for this viewer. The verified Plex account ID controls admission."
+          },
+          "onlyIfSynced": {
+            "type": "boolean",
+            "description": "Keep an existing Seerr viewer independently, with manual approval. Fail if access changed."
           }
         },
         "additionalProperties": false
@@ -40928,6 +41113,38 @@
           }
         }
       },
+      "PolicyChange": {
+        "type": "object",
+        "required": [
+          "revision",
+          "singularrOnly",
+          "autoEnroll",
+          "connectionRevision"
+        ],
+        "properties": {
+          "autoEnroll": {
+            "type": "boolean"
+          },
+          "connectionRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "machine": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "singularrOnly": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
       "PolicySummary": {
         "type": "object",
         "required": [
@@ -41027,6 +41244,52 @@
           },
           "url": {
             "type": "string"
+          }
+        }
+      },
+      "PortalPolicy": {
+        "type": "object",
+        "required": [
+          "revision",
+          "singularrOnly",
+          "autoEnroll",
+          "active",
+          "connectionRevision",
+          "inherited"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "autoEnroll": {
+            "type": "boolean"
+          },
+          "connectionRevision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "inherited": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "machine": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "singularrOnly": {
+            "type": "boolean"
           }
         }
       },
@@ -51273,6 +51536,50 @@
           }
         }
       },
+      "Transfer": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "confirm": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finalize": {
+            "type": "boolean"
+          },
+          "importerPaused": {
+            "type": "boolean"
+          },
+          "manager": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "target": {
+            "type": "string"
+          },
+          "titles": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
       "TrialComparison": {
         "type": "object",
         "required": [
@@ -51878,7 +52185,7 @@
           },
           "source": {
             "type": "string",
-            "description": "`native` for owner-managed access or `seerr` for a synced account."
+            "description": "`native` for owner-managed access, `seerr` for synced access or `plex` for a verified share."
           }
         }
       },

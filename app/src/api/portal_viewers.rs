@@ -5,6 +5,7 @@ use super::{
     routes::{ApiJson, ApiPath},
     state::AppState,
 };
+use crate::requests::store::{PolicyChange, PortalPolicy};
 use crate::{
     core::{
         auth::Caller,
@@ -31,7 +32,7 @@ struct ViewerAccess {
     plex_account_id: String,
     display_name: String,
     allowed: bool,
-    /// `native` for owner-managed access or `seerr` for a synced account.
+    /// `native` for owner-managed access, `seerr` for synced access or `plex` for a verified share.
     source: String,
     /// Their requests are approved at once.
     auto_approve: bool,
@@ -58,6 +59,9 @@ struct ChangeAccess {
     /// Approve their requests at once; unchanged when absent.
     #[serde(default)]
     auto_approve: Option<bool>,
+    /// Keep an existing Seerr viewer independently, with manual approval. Fail if access changed.
+    #[serde(default)]
+    only_if_synced: bool,
 }
 
 fn label(id: i64, name: Option<&str>) -> AppResult<String> {
@@ -101,7 +105,8 @@ async fn viewers(
 /// Allow or revoke viewer access for one verified Plex account. Revocation ends its active portal sessions.
 #[utoipa::path(put, path="/api/v1/requests/viewers/{plex_account_id}", tag="requests",
     params(("plex_account_id"=i64, Path)), request_body=ChangeAccess, responses(
-    (status=200, body=ViewerAccess), (status=400, body=ProblemDoc), (status=401, body=ProblemDoc), (status=403, body=ProblemDoc)))]
+    (status=200, body=ViewerAccess), (status=400, body=ProblemDoc), (status=401, body=ProblemDoc), (status=403, body=ProblemDoc),
+    (status=409, body=ProblemDoc)))]
 async fn update(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -110,6 +115,24 @@ async fn update(
 ) -> AppResult<Response> {
     // Another site's page cannot make this change: `api::origin` refuses it first.
     caller.owner_only("Viewer portal access")?;
+    if change.only_if_synced {
+        if id <= 0
+            || !change.allowed
+            || change.auto_approve.is_some()
+            || change.display_name.is_some()
+        {
+            return Err(AppError::bad_request(
+                "Keep access applies only to a synced Plex account with manual approval.",
+            ));
+        }
+        let Some(viewer) = store::retain_synced_viewer(&state.pool, id).await? else {
+            return Ok(super::config::conflict_of(
+                "Viewer access changed",
+                "Refresh viewers and review access again.",
+            ));
+        };
+        return Ok(reply(ViewerAccess::from(viewer)));
+    }
     let name = label(id, change.display_name.as_deref())?;
     let mut viewer = store::set_portal_viewer(&state.pool, id, &name, change.allowed).await?;
     if let Some(on) = change.auto_approve {
@@ -269,19 +292,73 @@ pub async fn attention(state: &AppState) -> AppResult<Vec<Attention>> {
     }])
 }
 
+/// Review who can sign in and where new requests go.
+#[utoipa::path(get, path="/api/v1/requests/viewers/policy", tag="requests", responses(
+    (status=200, body=PortalPolicy), (status=401, body=ProblemDoc), (status=403, body=ProblemDoc)))]
+async fn policy(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> AppResult<Response> {
+    caller.owner_only("Viewer portal access")?;
+    let server = state.engines.plex_server().map(|s| s.id());
+    Ok(reply(store::portal_policy(&state.pool, server).await?))
+}
+
+/// Change portal admission and routing. Existing sessions must sign in again.
+#[utoipa::path(put, path="/api/v1/requests/viewers/policy", tag="requests",
+    request_body=PolicyChange, responses(
+    (status=200, body=PortalPolicy), (status=400, body=ProblemDoc), (status=401, body=ProblemDoc),
+    (status=403, body=ProblemDoc), (status=409, body=ProblemDoc)))]
+async fn save_policy(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(change): ApiJson<PolicyChange>,
+) -> AppResult<Response> {
+    caller.owner_only("Viewer portal access")?;
+    let server = state.engines.plex_server();
+    if change.auto_enroll {
+        if !change.singularr_only || change.machine.as_deref().is_none_or(str::is_empty) {
+            return Err(AppError::bad_request(
+                "Choose Singularr and a synced Plex server to admit shared viewers.",
+            ));
+        }
+        let identity = match server {
+            Some(s) => s.identity().await.ok().and_then(|i| i.machine_id),
+            None => None,
+        };
+        if identity != change.machine {
+            return Ok(super::config::conflict_of(
+                "Cannot verify this Plex server",
+                "Check the connection and sync its libraries before trying again.",
+            ));
+        }
+    }
+    let id = server.map(|s| s.id());
+    if !store::change_portal_policy(&state.pool, id, &change).await? {
+        return Ok(super::config::conflict_of(
+            "Viewer settings changed",
+            "Refresh viewers and review the server again.",
+        ));
+    }
+    Ok(reply(store::portal_policy(&state.pool, id).await?))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/requests/viewers", get(viewers))
+        .route("/requests/viewers/policy", get(policy).put(save_policy))
         .route("/requests/viewers/{plex_account_id}", put(update))
         .route("/requests/removals", post(apply_removals))
 }
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(viewers, update, apply_removals),
+    paths(viewers, update, policy, save_policy, apply_removals),
     components(schemas(
         ViewerAccess,
         ChangeAccess,
+        PolicyChange,
+        PortalPolicy,
         ApplyRemovals,
         RemovalHold,
         RemovalsApplied

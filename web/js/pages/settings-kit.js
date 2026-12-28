@@ -315,7 +315,7 @@
   /** One field as a row: label and help on the left, the control, its source and its error on the right. */
   function row(f, opts = {}) {
     if (f.key === 'general.managementPath') {
-      f = {...f, label:'Workspace default', help:'Choose who manages individual libraries in Settings → Libraries.',
+      f = {...f, label:'Workspace default', help:'Existing libraries keep their manager.',
         options:f.options?.map(o=>({...o,label: o.value === 'native' ? 'Singularr' : o.value === 'connected' ? 'Radarr or Sonarr' : o.label}))};
     }
     const id = `st-${++seq}`;
@@ -331,7 +331,7 @@
     const tags = [f.scope === 'user' && !opts.userSection ? html`<span class="st-tag" data-tip="Saved for this account only">Per account</span>` : '', f.restart && !off ? html`<span class="st-tag" data-tip="Applies after restart">Restart</span>` : ''];
     const hide = opts.values && f.when && !shown(f.when, opts.values);
     return html`<div class="st-row${off ? ' st-row--off' : ''}${opts.solo ? ' st-row--solo' : ''}" data-key="${f.key}" data-type="${f.type}"${raw(widget ? ` data-widget="${f.widget}"` : '')}${raw(hide ? ' hidden' : '')}>
-      <div class="st-row-label"><label${raw(off ? '' : ` for="${id}"`)}${raw(opts.solo ? ' class="sr"' : '')}>${f.label}${tags}</label>${f.help ? html`<small>${f.help}</small>` : ''}</div>
+      <div class="st-row-label"><label${raw(off ? '' : ` for="${id}"`)}${raw(opts.solo ? ' class="sr"' : '')}>${f.label}${tags}</label>${f.help ? html`<small>${f.help}</small>` : ''}${f.key === 'general.managementPath' && MQ.librarySetup?.desktop() && MQ.permits('settings') ? html`<a class="mq-link" href="/settings#tab=libraries">Switch manager in Libraries</a>` : ''}</div>
       <div class="st-row-control">${control}
         <div class="st-row-foot">${off ? (!opts.quiet && (f.source !== 'default' || opts.locked) ? html`<span class="st-why" data-src="${f.source}">${icon(f.source === 'environment' ? 'code' : f.source === 'file' ? 'file' : 'lock', 'mq-icon--sm')}<span>${f.withheld ? 'Requires the settings scope' : opts.locked && f.editable ? 'Sample value' : lockedWhy(f)}</span></span>` : '') : mark(f)}${f.instance && f.scope === 'user' ? html`<span class="st-src" data-tip="Workspace default">${icon('users', 'mq-icon--sm')}<span>Default: ${display(f, f.instance.value)}</span></span>` : ''}<span class="st-err" role="alert"></span></div></div></div>`;
   }

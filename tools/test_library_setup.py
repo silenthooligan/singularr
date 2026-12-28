@@ -22,7 +22,8 @@ def exercise(browser, base, width, theme):
     movie = dict(source="plex", machine="server-b", section="2", kind="movie")
     options = dict(managers=[], nativeProfiles=["standard"])
     choices = dict(displayName=None, mode="connected", manager="sonarr", profile="external", visible=False)
-    section = dict(binding=binding, revision=2, observedName="Series", choices=choices, **options)
+    section = dict(binding=binding, revision=2, observedName="Series", choices=choices,
+                   discoveredManager="sonarr-second", **options)
     show = dict(id="tv", name="Series", kind="show", plexKey="1", manager="sonarr", management="connected",
                 canConfigure=True, sidebarHidden=False, locations=["/catalog/tv"])
     films = dict(id="film", name="Movies", kind="movie", ownerDefined=True, sourceLibrary="old",
@@ -75,6 +76,7 @@ def exercise(browser, base, width, theme):
             root = "/media/tv" if "kind=show" in url.query else "/media/movies"
             return route.fulfill(json=dict(root=root, visible=True, relative="", children=[], more=False))
         data = {"workspace": dict(name="Test", libraries=libraries, integrations=[]),
+                "setup/impact": dict(work=[], claims=[dict(manager="sonarr-second", claims=2, overlapping=0)]),
                 "libraries": inventory, "libraries/readiness": dict(records=[record, film_record]),
                 "libraries/tv/configuration": section, "libraries/film": definition,
                 "libraries/linked": linked, "libraries/old/configuration": dict(binding=movie, revision=0),
@@ -97,7 +99,8 @@ def exercise(browser, base, width, theme):
     expect(row.get_by_role("link", name="Folders")).to_have_attribute("href", folder_url + "&library=tv")
     expect(page.locator("[data-storage-route]")).to_have_attribute("href", folder_url)
     expect(page.locator('.st-folder-actions > a').filter(has_text="Library folders")).to_have_attribute("href", folder_url)
-    row.get_by_role("link", name="Use Singularr").press("Enter")
+    row.get_by_role("link", name="Switch manager").press("Enter")
+    page.locator('[data-target="native"]').press("Enter")
     form = page.locator("#library-configuration")
     expect(form.locator('[name="displayName"]')).to_have_value("Series")
     expect(form).to_contain_text("Another library has this name")
@@ -112,7 +115,7 @@ def exercise(browser, base, width, theme):
     capture(page, "guided-library-" + theme, width)
     page.keyboard.press("Escape")
     button = row.locator("[data-configure-library]")
-    expect(button).to_be_focused()
+    expect(row.locator('[data-switch-library]')).to_be_focused()
     expect(page.locator('.mq-nav a[href="/settings#tab=libraries&library=tv"]')).to_have_count(1)
     row.locator('[data-folders-library]').press("Enter")
     drawer = page.locator(".mq-drawer")
@@ -141,6 +144,14 @@ def exercise(browser, base, width, theme):
     page.locator("[data-add-library]").press("Enter")
     expect(form.locator('[name="kind"]')).to_be_enabled()
     page.keyboard.press("Escape")
+    button.press("Enter")
+    form.locator("[data-library-defaults]").click()
+    page.get_by_role("button", name="Review switch").click()
+    expect(page.locator(".lc-change")).to_contain_text("sonarr-second")
+    expect(page.locator(".lc-caution")).to_contain_text("Queue claims across all libraries · 2")
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
+    assert not writes
     record["link"] = "ambiguous"
     button.press("Enter")
     form.locator("[data-native-library]").press("Enter")
@@ -187,6 +198,7 @@ def exercise(browser, base, width, theme):
     form.locator("[data-pick]").press("Enter")
     form.locator('[data-plex-folder]').select_option("/catalog/tv")
     page.locator("[data-save-library]").press("Enter")
+    page.locator("[data-confirm-manager]").press("Enter")
     expect(form.get_by_role("alert")).to_contain_text("Library changed")
     expect(page.locator("[data-save-library]")).to_be_disabled()
     route, method, body, key = writes[0]
@@ -219,9 +231,9 @@ def exercise(browser, base, width, theme):
     form.locator('[data-plex-folder]').select_option("/catalog/tv")
     form.locator('[name="visible"]').check()
     page.locator("[data-save-library]").press("Enter")
+    page.locator("[data-confirm-manager]").press("Enter")
     expect(page.locator('[data-overview-pick]')).to_have_value("linked")
-    expect(drawer.get_by_role("heading", name="Series", exact=True)).to_be_visible()
-    page.keyboard.press("Escape")
+    expect(page.locator('[data-overview-body]')).to_contain_text("Managed by")
     link = page.locator('.mq-nav a[href="/settings#tab=libraries&library=linked"]')
     group = link.locator('xpath=ancestor::*[.//button[@data-nav-toggle]][1]')
     toggle = group.locator("[data-nav-toggle]").first
@@ -242,6 +254,20 @@ def exercise(browser, base, width, theme):
     expect(form.get_by_role("alert")).to_contain_text("Library changed")
     assert [w[:2] for w in writes[2:]] == [("libraries", "POST"), ("libraries/linked", "PATCH")]
     page.keyboard.press("Escape")
+    options.update(managers=[dict(id="sonarr", name="TV", profiles=["external"])])
+    page.locator('[data-libs] [data-switch-library="linked"]').press("Enter")
+    page.get_by_role("button", name="Use Sonarr").press("Enter")
+    expect(form.locator('[name="manager"]')).to_have_value("sonarr")
+    form.locator('[name="profile"]').select_option("external")
+    page.locator('[data-save-library]').click()
+    expect(page.locator('.lc-summary')).to_contain_text("Sonarr root folders")
+    page.locator('[data-confirm-manager]').press("Enter")
+    expect(form.get_by_role("alert")).to_contain_text("Library changed")
+    assert writes[-1][:2] == ("libraries/linked", "PATCH")
+    restored = writes[-1][2]["definition"]
+    assert restored["choices"]["manager"] == "sonarr" and restored["plexSource"] == binding
+    assert restored["destinations"] == linked["definition"]["destinations"]
+    page.keyboard.press("Escape")
     options.update(managers=[dict(id="radarr", name="Cinema", profiles=["hd"])])
     films.update(manager="radarr", management="connected")
     definition["definition"]["choices"].update(manager="radarr",mode="connected",profile="hd")
@@ -252,6 +278,15 @@ def exercise(browser, base, width, theme):
     page.locator("[data-save-library]").click()
     expect(form.get_by_role("alert")).to_contain_text("Checked retained settings")
     page.keyboard.press("Escape")
+    # Ordinary Edit assignment must check the linked section as rigorously as the switch.
+    definition["revision"] = film_record["revision"]
+    page.locator('[data-configure-library="film"]').click()
+    form.locator('[name="mode"]').select_option("native")
+    form.locator('[name="profile"]').select_option("standard")
+    film_record["discovery"] = dict(state="stale", next="Sync the library again.")
+    page.locator("[data-save-library]").click()
+    expect(form.get_by_role("alert")).to_contain_text("Sync the library again")
+    page.keyboard.press("Escape")
     libraries[1] = show
     show["canConfigure"] = inventory["canCreate"] = False
     page.goto(base + "/settings?restricted=1#tab=libraries&native=tv")
@@ -259,9 +294,148 @@ def exercise(browser, base, width, theme):
     expect(button).to_have_count(0)
     expect(form).to_have_count(0)
     no_sideways(page)
-    assert len(writes) == 4 and not errors, (errors, writes)
+    expect(row.locator('[data-switch-library]')).to_have_count(0)
+    assert len(writes) == 5 and not errors, (errors, writes)
     page.close()
     print("Library setup", width, theme, "passed", flush=True)
+
+
+def round_trip(browser, base, width, theme):
+    """Two identically named libraries and services. Change one definition twice."""
+    fallback = empty_api({"step": "libraries", "path": "connected", "writes": []})
+    managers = [dict(id="radarr-" + key, name="Cinema", profiles=["hd"]) for key in ("a", "b")]
+    options = dict(nativeProfiles=["standard"], managers=[])
+    destination = dict(root="/movies", relative="features")
+    choices = dict(mode="native", displayName="Movies", manager=None, visible=True, profile="standard")
+    definition = dict(kind="movie", choices=choices, destinations=[destination], downloadCategory="films")
+    saved = dict(definition=definition, revision=5, archived=False, id="movies")
+    lib = dict(kind="movie", name="Movies", management="native", canConfigure=True, profile="standard",
+               id="movies", ownerDefined=True, roots=["/movies/features"])
+    other = dict(lib, id="other", management="connected", manager="radarr-a")
+    imported = dict(id="remote", name="Series", manager="sonarr", managerLibrary="remote",
+                    canConfigure=False, kind="show")
+    inventory = dict(libraries=[lib, other, imported], canCreate=True)
+    row = dict(kind="movie", link="unbound", definitionId="movies", identity="active", revision=5, mode="native")
+    impact = dict(work=[], claims=[], identities=[], schedules=[])
+    reads = [dict(manager="radarr-a", library="films", kind="movie")]
+    comparisons = []
+    writes = []
+
+    def api(route):
+        req = route.request
+        key = urlsplit(req.url).path.removeprefix("/api/v1/")
+        if req.method != "GET":
+            assert (req.method, key) == ("PATCH", "libraries/movies")
+            payload = req.post_data_json
+            assert payload["revision"] == saved["revision"]
+            changed = payload["definition"]
+            assert changed["destinations"] == [destination] and changed["downloadCategory"] == "films"
+            c = changed["choices"]
+            writes.append(c)
+            lib.update(management=c["mode"], profile=c["profile"], manager=c["manager"],
+                       managerLibrary="films" if c["manager"] else None)
+            saved.update(definition=changed, revision=saved["revision"] + 1)
+            row.update(revision=saved["revision"], mode=c["mode"], manager=c["manager"])
+            return route.fulfill(json=saved)
+        if key == "setup/comparison":
+            comparisons.append(parse_qs(urlsplit(req.url).query))
+            return route.fulfill(status=409, json={})
+        data = {"libraries": inventory, "libraries/movies": saved, "setup/impact": impact, "setup/managers": reads,
+                "libraries/readiness": dict(records=[row]), "libraries/options": dict(
+                    movie=options, show=dict(managers=[], nativeProfiles=["series"]), plexSources=[]),
+                "libraries/folders": dict(root="/movies", relative="", visible=True, children=["features"]),
+                "workspace": dict(libraries=inventory["libraries"], integrations=managers, name="Test")}
+        return route.fulfill(json=data[key]) if key in data else fallback(route)
+
+    page, errors = open_page(browser, width, api)
+    page.emulate_media(color_scheme=theme)
+    page.set_default_timeout(5000)
+    page.goto(base + "/settings#tab=libraries")
+    select = page.locator('[data-libs] [data-switch-library="movies"]')
+    remote = page.locator('[data-switch-library="remote"]')
+    remote.click()
+    expect(page.locator(".lc-choice")).to_contain_text("separate library")
+    page.locator('[data-target="create"]').click()
+    expect(page.locator("#library-configuration")).to_contain_text("New Shows library")
+    expect(page.locator('[name="mode"]')).to_have_value("native")
+    page.keyboard.press("Escape")
+    select.press("Enter")
+    expect(page.get_by_role("link", name="Connect Radarr")).to_have_attribute("href", "#tab=integrations&configure=radarr")
+    page.keyboard.press("Escape")
+    expect(select).to_be_focused()
+    options["managers"] = [dict(managers[0], profiles=[])]
+    select.press("Enter")
+    expect(page.locator(".lc-choice")).to_contain_text("Target → Manager profiles")
+    page.keyboard.press("Escape")
+    options["managers"] = managers
+    select.press("Enter")
+    go = page.get_by_role("button", name="Use Radarr")
+    expect(go).to_be_visible()
+    expect(page.locator(".lc-choice")).to_contain_text("Built in")
+    capture(page, "switch-manager-" + theme, width)
+    go.press("Enter")
+    form = page.locator("#library-configuration")
+    manager = form.locator('[name="manager"]')
+    expect(manager).to_have_value("")
+    manager.select_option(label="Cinema · radarr-b")
+    form.locator('[name="profile"]').select_option("hd")
+    review = page.get_by_role("button", name="Review switch")
+    page.set_viewport_size(dict(width=900, height=900))
+    del impact["work"]
+    review.click()
+    expect(page.locator(".lc-caution")).to_contain_text("Queue check unavailable")
+    expect(page.locator("[data-confirm-manager]")).to_have_count(0)
+    page.keyboard.press("Escape")
+    assert not writes
+    page.set_viewport_size(dict(width=width, height=900))
+    impact["work"] = [dict(library="movies", imports=1, unsettledGrabs=0, activeDownloads=1)]
+    review.press("Enter")
+    expect(page.locator(".lc-caution")).to_contain_text("Finish pending work first")
+    confirm = page.locator("[data-confirm-manager]")
+    expect(confirm).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(review).to_be_focused()
+    impact["work"][0]["library"] = "other"
+    review.click()
+    expect(page.locator(".lc-change")).to_contain_text("Cinema · radarr-b")
+    expect(confirm).to_have_text("Switch to Radarr")
+    page.keyboard.press("Escape")
+    assert not writes
+    expect(manager).to_have_value("radarr-b")
+    review.click()
+    confirm.click()
+    expect(select).to_be_visible()
+    expect(page.locator('[data-libs] tr[data-id="movies"]')).to_contain_text("radarr-b")
+    expect(page.locator('[data-libs] tr[data-id="movies"]')).not_to_contain_text("Singularr library")
+    assert writes == [dict(choices, mode="connected", profile="hd", manager="radarr-b")]
+    page.locator('[data-select-library][href$="library=movies"]').click()
+    page.locator('[data-overview] [data-switch-library="movies"]').click()
+    compare = page.locator("[data-compare-library]")
+    compare.click()
+    expect(page.locator("[data-compare-host]")).to_contain_text("selected manager library is unavailable")
+    expect(page.locator("[data-compare-manager]")).to_have_count(0)
+    assert not comparisons
+    page.keyboard.press("Escape")
+    reads.append(dict(manager="radarr-b", library="films", kind="movie"))
+    compare.click()
+    expect(page.locator("[data-compare-body]")).to_contain_text("Comparison unavailable")
+    assert comparisons == [dict(manager=["radarr-b"], library=["films"])]
+    page.keyboard.press("Escape")
+    page.locator('[data-target="native"]').click()
+    expect(form.locator('[name="profile"]')).to_have_value("")
+    form.locator('[name="profile"]').select_option("standard")
+    expect(form.locator("[data-destinations]")).to_contain_text("/movies/features")
+    expect(form.locator('[name="downloadCategory"]')).to_have_value("films")
+    review.click()
+    expect(confirm).to_have_text("Switch to Singularr")
+    expect(page.locator(".lc-summary")).to_contain_text("/movies/features")
+    no_sideways(page)
+    capture(page, "review-manager-" + theme, width)
+    confirm.click()
+    expect(page.locator(".lo-owner h2")).to_have_text("Singularr")
+    assert len(writes) == 2 and writes[-1] == choices and not errors, (errors, writes)
+    page.close()
+    print("Manager round trip", width, theme, "passed", flush=True)
 
 
 if __name__ == "__main__":
@@ -272,5 +446,6 @@ if __name__ == "__main__":
         for width in map(int, os.getenv("WIDTHS", "1280,1366,1440,1600,1920").split(",")):
             for theme in ("light", "dark"):
                 exercise(browser, f"http://127.0.0.1:{server.server_port}", width, theme)
+                round_trip(browser, f"http://127.0.0.1:{server.server_port}", width, theme)
         browser.close()
         server.shutdown()

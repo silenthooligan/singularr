@@ -14,6 +14,9 @@ use sqlx::types::Json;
 use sqlx::{Connection, PgConnection, PgPool, Postgres, QueryBuilder};
 
 mod passes;
+mod portal;
+
+pub use portal::*;
 
 pub use passes::*;
 
@@ -1084,7 +1087,11 @@ pub const REQUEST_SESSIONS: FaceGrant = FaceGrant {
 /// Every view the portal reads: the one list its statements below, its readiness
 /// ([`face_ready`]), the role script's grants and the doctor's reading of the role
 /// ([`role_state`]) are made from or checked against.
-pub const FACE_READS: [FaceGrant; 9] = [
+pub const FACE_READS: [FaceGrant; 10] = [
+    FaceGrant {
+        relation: "face_plex_enrollment",
+        columns: "revision",
+    },
     FACE_SESSION,
     FACE_ACCOUNT,
     FACE_AVAILABILITY,
@@ -1141,6 +1148,34 @@ pub async fn portal_viewers(pool: &PgPool) -> Result<Vec<PortalViewer>, sqlx::Er
     )
     .fetch_all(pool)
     .await
+}
+
+/// Keep an inherited viewer independently of Seerr. Recheck under the same account lock as
+/// revocation and mirror removal. A stale confirmation must never overwrite a grant or block.
+pub async fn retain_synced_viewer(
+    pool: &PgPool,
+    plex_account_id: i64,
+) -> Result<Option<PortalViewer>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT lock_request_viewer($1)")
+        .bind(plex_account_id)
+        .execute(&mut *tx)
+        .await?;
+    let viewer = sqlx::query_as(
+        "INSERT INTO request_viewer_grants (plex_account_id, display_name, allowed, generation, auto_approve)
+         SELECT plex_account_id,
+                CASE WHEN length(btrim(display_name)) BETWEEN 1 AND 120 AND display_name !~ '[[:cntrl:]@]'
+                     THEN btrim(display_name) ELSE 'Plex account ' || plex_account_id::text END,
+                true, 0, false
+         FROM request_viewer_access WHERE plex_account_id = $1 AND allowed AND source = 'seerr'
+         ON CONFLICT (plex_account_id) DO NOTHING
+         RETURNING plex_account_id, display_name, allowed, 'native'::text AS source, auto_approve",
+    )
+    .bind(plex_account_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(viewer)
 }
 
 /// An explicit block also suppresses inherited access. Each transition to blocked retires

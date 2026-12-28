@@ -185,7 +185,6 @@
       const type = l.kind === 'movie' ? 'Radarr' : 'Sonarr';
       const localManager = mode(l) === 'Native' && l.ownerDefined;
       const canEdit = l.canConfigure && MQ.permits('settings');
-      const canGuide = MQ.librarySetup.canGuide(l,inventory);
       const managerReady = connected && assigned(l,services) && row?.manager === l.manager && !changed;
       const destination = connected ? (!l.ownerDefined && l.roots?.length ? l.roots.join(' · ') : managerReady ? 'See ' + type + ' folders' : 'Unavailable') :
         mode(l) === 'Native' ? l.roots?.join(' · ') || 'Unassigned' : 'No import destination';
@@ -199,9 +198,10 @@
           connected ? type + ' chooses releases and imports files. Singularr tracks progress and shows which actions are allowed.' :
           'Choose who handles searches, downloads and imports.'}</p></div>
         <div class="lo-actions">
+          ${MQ.librarySwitch.button(l,inventory)}
+          ${localManager && l.ownerDefined && MQ.pathImpact?.enabled() ? html`<button type="button" class="mq-btn" data-move-monitoring="${l.id}">Move monitoring</button>` : ''}
           ${managerReady && MQ.caller?.kind==='owner' ? html`<button class="mq-btn mq-btn--primary" data-manager-folders-open="${l.id}">${type} folders</button>` : ''}
           ${canEdit ? html`<button class="mq-btn ${localManager ? 'mq-btn--primary' : ''}" data-configure-library="${l.id}">${localManager ? 'Edit library' : 'Edit assignment'}</button>` : ''}
-          ${!localManager && canGuide && next.label!=='Use Singularr' ? html`<button class="mq-btn" data-native-library="${l.id}">Use Singularr</button>` : ''}
         </div></div>
         <div class="lo-info">
         <div><small>${connected ? type + ' profile' : 'Quality profile'}</small>${l.profile ? connected ? profName(l.profile) : direct(profile(l),profName(l.profile)) : 'None assigned'}</div>

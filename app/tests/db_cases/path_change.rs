@@ -1278,3 +1278,134 @@ async fn preview_uses_exact_title_identity_and_leaves_the_installation_alone() {
     assert_eq!(report["queue"][0]["observedAt"], "2022-01-01T00:00:00Z");
     t.drop_db().await;
 }
+
+#[tokio::test]
+async fn switching_manager_rechecks_only_the_selected_library_at_save() {
+    let Some(t) = TestDb::new("switch_manager").await else {
+        return;
+    };
+    let p = &t.pool;
+    let recorded = Recorded::new();
+    record_plex(&recorded, SHOWS);
+    let server = plex(&recorded);
+    let st = state_on(p, Journal::new(), &PLEX_VARS, recorded);
+    let app = routes::router(st.clone());
+    let original = json!({"kind":"movie","choices":{"displayName":"Movies","visible":true,
+        "mode":"native","profile":"movies-hd"},"destinations":[]});
+    for id in ["native", "idle"] {
+        sqlx::query("INSERT INTO defined_libraries(id,creation_key,definition) VALUES ($1,$1,$2)")
+            .bind(id)
+            .bind(&original)
+            .execute(p)
+            .await
+            .unwrap();
+    }
+    let preview = get_ok(&app, "/api/v1/setup/impact").await;
+    assert_eq!(preview["work"], json!([]));
+    // The library revision is unchanged, but an import started after preview.
+    native_catalog(p, &st.settings, &server).await;
+    let change = json!({"revision":1,"definition":{"kind":"movie","choices":{
+        "displayName":"Movies","visible":true,"mode":"catalog"},"destinations":[]}})
+    .to_string();
+    let path = "/api/v1/libraries/native";
+    let blocked = call(&app, "PATCH", path, &OWNER, Some(&change)).await;
+    assert_eq!(blocked.0, StatusCode::CONFLICT, "{}", blocked.2);
+    assert_eq!(get_ok(&app, path).await["revision"], 1);
+    let other = "/api/v1/libraries/idle";
+    assert_eq!(
+        call(&app, "PATCH", other, &OWNER, Some(&change)).await.0,
+        StatusCode::OK
+    );
+    sqlx::raw_sql(
+        "UPDATE native_grabs SET download_id=(SELECT download_id FROM native_imports);
+         DELETE FROM native_imports;
+         UPDATE acts SET state='confirmed' WHERE idempotency_key='grab-path-change';",
+    )
+    .execute(p)
+    .await
+    .unwrap();
+    assert_eq!(
+        call(&app, "PATCH", path, &OWNER, Some(&change)).await.0,
+        StatusCode::CONFLICT
+    );
+    sqlx::query("UPDATE downloads SET absent_since=now()")
+        .execute(p)
+        .await
+        .unwrap();
+    let impact = "/api/v1/setup/impact";
+    assert_eq!(get_ok(&app, impact).await["work"], json!([]));
+    // Another process holds the same shared lock as a grab. Its new transfer
+    // is invisible to the switch until the revision-checked update can run.
+    let mut grab = p.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM defined_libraries WHERE id='native' FOR SHARE",
+    )
+    .fetch_one(&mut *grab)
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "UPDATE native_grabs SET download_id='awaiting-first-sync',listed_at=NULL;
+         UPDATE acts SET settled_at=now() WHERE idempotency_key='grab-path-change';",
+    )
+    .execute(&mut *grab)
+    .await
+    .unwrap();
+    let finish = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database()
+                        AND $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(p)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Switch did not wait for the grab");
+        grab.commit().await.unwrap();
+    };
+    let (blocked, ()) = tokio::join!(call(&app, "PATCH", path, &OWNER, Some(&change)), finish);
+    assert_eq!(blocked.0, StatusCode::CONFLICT, "{}", blocked.2);
+    assert_eq!(get_ok(&app, path).await["revision"], 1);
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE subject_id='native' AND kind='library_updated'",
+    )
+    .fetch_one(p)
+    .await
+    .unwrap();
+    assert_eq!(events, 0);
+    let work = get_ok(&app, impact).await;
+    assert_eq!(work["work"][0]["activeDownloads"], 1);
+    assert_eq!(work["work"][0]["unsettledGrabs"], 0);
+    sqlx::query("UPDATE acts SET settled_at=now()-interval '2 days' WHERE action='grab'")
+        .execute(p)
+        .await
+        .unwrap();
+    assert_eq!(get_ok(&app, impact).await["work"], json!([]));
+    // A manually confirmed but unnamed grab is only retried for one hour.
+    sqlx::raw_sql(
+        "UPDATE native_grabs SET download_id=NULL;
+         UPDATE acts SET sent_at=now(),settled_at=now() WHERE action='grab';",
+    )
+    .execute(p)
+    .await
+    .unwrap();
+    assert_eq!(get_ok(&app, impact).await["work"][0]["unsettledGrabs"], 1);
+    sqlx::query("UPDATE acts SET sent_at=now()-interval '2 hours' WHERE action='grab'")
+        .execute(p)
+        .await
+        .unwrap();
+    assert_eq!(get_ok(&app, impact).await["work"], json!([]));
+    assert_eq!(
+        call(&app, "PATCH", path, &OWNER, Some(&change)).await.0,
+        StatusCode::OK
+    );
+    t.drop_db().await;
+}

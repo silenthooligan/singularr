@@ -6,7 +6,8 @@
 //!    URL.
 //! 3. `GET https://plex.tv/api/v2/pins/{id}` gives the PIN's auth token once approved.
 //! 4. `GET https://plex.tv/api/v2/user` with that token names the account: its id and name.
-//! 5. `DELETE https://plex.tv/api/v2/users/signout` with that token signs it out: the token
+//! 5. For opt-in shared access, GET the viewer's Plex resources. Use only shared server IDs.
+//! 6. `DELETE https://plex.tv/api/v2/users/signout` with that token signs it out: the token
 //!    is good for nothing after the sign-in.
 //!
 //! Each sign-in has a client identifier of its own (`session::new_client_id`): every call of
@@ -140,6 +141,43 @@ impl PlexSignIn {
         Ok(PlexAccount { id, username })
     }
 
+    /// Only the viewer's current shared media servers. Ignore addresses, friends,
+    /// clients, unaccepted shares and resources the viewer controls. No resource
+    /// token or connection is used or returned.
+    pub async fn shared_servers(
+        &self,
+        client: &str,
+        token: &str,
+    ) -> Result<Vec<String>, PlexError> {
+        let url = format!("https://{PLEX_TV_HOST}/api/v2/resources");
+        let res = self
+            .out
+            .send(Self::headers(client, OutRequest::get(&url)).header("X-Plex-Token", token))
+            .await?;
+        expect_ok(&url, &res)?;
+        let rows: Vec<serde_json::Value> = Self::decode(&res.body)?;
+        Ok(rows
+            .iter()
+            .filter(|r| {
+                r["owned"] == false
+                    && r["product"] == "Plex Media Server"
+                    && r["provides"]
+                        .as_str()
+                        .is_some_and(|v| v.split(',').any(|s| s.trim() == "server"))
+                    && r["accessToken"]
+                        .as_str()
+                        .is_some_and(|v| !v.trim().is_empty())
+            })
+            .filter_map(|r| r["clientIdentifier"].as_str())
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            .map(str::to_owned)
+            .collect())
+    }
+
     /// Sign the token out at plex.tv: it is good for nothing after this. The token is dropped
     /// here.
     pub async fn sign_out(&self, client: &str, token: String) -> Result<(), PlexError> {
@@ -176,6 +214,30 @@ mod tests {
             Allowlist::for_requests_face(),
             recorded,
         ))
+    }
+
+    #[tokio::test]
+    async fn only_current_shared_media_servers_can_admit_viewers() {
+        let recorded = Recorded::new();
+        let url = "https://plex.tv/api/v2/resources";
+        recorded.answer(
+            Method::Get,
+            url,
+            200,
+            r#"[
+                {"product":"Plex Media Server","owned":false,"clientIdentifier":"shared","provides":"server","accessToken":"fixture"},
+                {"product":"Plex Media Server","owned":true,"clientIdentifier":"own","provides":"server","accessToken":"fixture"},
+                {"product":"Plex Media Server","owned":false,"clientIdentifier":"pending","provides":"server"},
+                {"product":"Plex Media Server","owned":false,"clientIdentifier":"client","provides":"player","accessToken":"fixture"},
+                {"product":"Plex Media Server","clientIdentifier":"unknown","provides":"server","accessToken":"fixture"},
+                {"product":"Other","owned":false,"clientIdentifier":"other","provides":"server","accessToken":"fixture"}
+            ]"#,
+        );
+        let ids = plex(recorded)
+            .shared_servers("fixture-client", "viewer-token")
+            .await
+            .unwrap();
+        assert_eq!(ids, ["shared"]);
     }
 
     #[tokio::test]

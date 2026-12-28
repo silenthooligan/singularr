@@ -259,6 +259,19 @@
   @media (min-width: 901px) {
     .st:has(.sv:not([hidden])) { max-inline-size: 1510px; }
     .st-body:has(.sv-top:not([hidden])) { --st-gap: 14px; }
+    .st-body .mq-head-actions:has([data-add-integration]) { margin-inline-start: 0; }
+    .st-role-main > .mq-section-head:has([data-add-integration]) { justify-content: flex-start; flex-wrap: wrap; gap: 14px; }
+    .st-role-main > .mq-section-head [data-add-integration] { margin-inline-start: 0; }
+    .st-viewer-setup { display:flex; align-items:center; flex-wrap:wrap; gap:14px; margin-block:16px; }
+    .st-viewer-setup p { margin:0; color:var(--text-2); }
+    .st-install { overflow-wrap:anywhere; }
+    .st-install ol { counter-reset:instruction; list-style:none; padding:0; margin:0; }
+    .st-install li { position:relative; padding:16px 0 16px 42px; border-top:1px solid var(--line); }
+    .st-install li:last-child { padding-block-end:0; }
+    .st-install li::before { counter-increment:instruction; content:counter(instruction); position:absolute; inset-inline-start:0; display:grid; place-items:center; width:28px; height:28px; background:var(--raised); color:var(--accent-text); border-radius:50%; font-weight:700; }
+    .st-install h3 { margin:0; font-size:var(--fs-base); }
+    .st-install li p { color:var(--text-2); margin:6px 0 0; }
+    .st-install .mq-code { margin:10px 0; white-space:pre-wrap; overflow-wrap:anywhere; }
     .st-body:has(.sv-top:not([hidden])) > .mq-head { padding-bottom: 0; border: 0; }
     .sv { min-width: 0; font-size: var(--fs-md); }
     .sv-top, .sv-views, .sv-path, .sv-tools, .sv-options summary, .sv-gaps a { display: flex; align-items: center; gap: 8px; }

@@ -9,6 +9,7 @@
 
 mod backlog;
 mod series;
+mod transfer;
 use super::config::conflict_of;
 use super::native_search::title_tags;
 use super::routes::{ApiJson, ApiPath, ApiQuery};
@@ -909,6 +910,10 @@ async fn monitoring_delete(
 /// The monitoring routes, relative to `/api/v1`.
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/setup/monitoring-transfer",
+            axum::routing::post(transfer::run),
+        )
         .route("/acquire/series-backlog", get(series::calendar))
         .route("/acquire/backlog", get(backlog::backlog))
         .route(
@@ -922,6 +927,7 @@ pub fn router() -> Router<AppState> {
 #[derive(OpenApi)]
 #[openapi(
     paths(
+        transfer::run,
         series::calendar,
         backlog::backlog,
         monitoring_get,
@@ -929,6 +935,7 @@ pub fn router() -> Router<AppState> {
         monitoring_delete
     ),
     components(schemas(
+        transfer::Transfer,
         NativeBacklog,
         SeriesCalendar,
         TitleMonitoring,

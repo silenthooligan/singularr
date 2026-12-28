@@ -44,8 +44,12 @@ def check(browser, base, width):
         if key == "indexers" and route.request.method == "POST":
             write = route.request.post_data_json
             assert write["protocol"] == "torznab" and write["enabled"]
+            if write["endpoint"] == provider["endpoint"]:
+                assert "apiKey" not in write
+            else:
+                assert write["apiKey"] == "fixture"
             row = {k:v for k,v in write.items() if k != "apiKey"}
-            feeds.append({**row,"id":"test-feed","revision":1,"keySet":bool(write["apiKey"])})
+            feeds.append({**row,"id":"test-feed","revision":1,"keySet":bool(write.get("apiKey"))})
             return route.fulfill(status=201,json=feeds[0])
         if key == "indexers":
             return route.fulfill(json=feeds)
@@ -82,6 +86,11 @@ def check(browser, base, width):
     page.route("**/api/v1/**", route_api)
     page.goto(base + "/settings#tab=integrations")
     if width > 900:
+        add = page.locator("[data-add-integration]")
+        expect(add).to_be_enabled()
+        expect(page.locator(".sv-views")).to_be_visible()
+        heading = page.get_by_role("heading", name="Integrations", exact=True)
+        assert 0 <= add.bounding_box()["x"] - heading.bounding_box()["x"] < 340
         page.locator('.sv-views [data-view="roles"]').press("Enter")
     main = page.locator("[data-role-main]")
     nav = page.get_by_role("navigation", name="Integration roles")
@@ -101,6 +110,14 @@ def check(browser, base, width):
         expect(fill.locator(".mq-state")).to_have_text((["Singularr"] if own else []) + names)
     expect(main.get_by_text("Singularr", exact=True).first).to_be_visible()
     capture("overview")
+    if width > 900:
+        main.get_by_role("link", name="Request sources", exact=True).press("Enter")
+        setup = main.get_by_role("link", name="Set up Plex viewer access")
+        expect(setup).to_be_visible()
+        assert setup.get_attribute("href").endswith("/requests#tab=viewers")
+        page.locator('.sv-views [data-view="roles"]').press("Enter")
+        expect(main.get_by_role("heading", name="Overview")).to_be_visible()
+        expect(page.locator("[data-add-integration]")).to_have_count(1)
     search = main.get_by_role("searchbox").first
     search.fill("Tautulli")
     expect(main.locator("tbody tr")).to_have_count(1)
@@ -125,7 +142,7 @@ def check(browser, base, width):
     capture("drawer")
     page.keyboard.press("Escape")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    page.get_by_role("button", name="Connect existing client" if width >= 901 else "Add integration").press("Enter")
+    page.get_by_role("button", name="Add download client" if width >= 901 else "Add integration").press("Enter")
     expect(page.get_by_role("dialog")).to_contain_text("qBittorrent")
     expect(page.get_by_role("dialog")).not_to_contain_text("Radarr")
     page.keyboard.press("Escape")

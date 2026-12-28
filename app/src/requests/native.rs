@@ -325,12 +325,14 @@ pub async fn library_of(
     .await
 }
 
-/// Whether the viewer of an intent is set to automatic approval (and still allowed).
+/// Only the same still-active grant can approve a receipt. Plex shares have a negative
+/// generation and can never acquire automatic approval from a later individual grant.
 pub async fn auto_approves(conn: &mut PgConnection, id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM request_intents i
                         JOIN request_viewer_grants g ON g.plex_account_id = i.plex_account_id
-                        WHERE i.id = $1 AND g.allowed AND g.auto_approve)",
+                        WHERE i.id = $1 AND i.viewer_generation = g.generation
+                          AND g.allowed AND g.auto_approve)",
     )
     .bind(id)
     .fetch_one(conn)
@@ -346,7 +348,8 @@ pub async fn auto_due(pool: &PgPool, limit: i64) -> Result<Vec<i64>, sqlx::Error
          JOIN request_intents i ON i.id = m.id
          JOIN request_viewer_grants g ON g.plex_account_id = i.plex_account_id
          WHERE m.status = 'requested' AND i.state = 'shadow'
-           AND i.outcome ->> 'auto_approve' = 'true' AND g.allowed AND g.auto_approve
+           AND i.outcome ->> 'auto_approve' = 'true' AND i.viewer_generation = g.generation
+           AND g.allowed AND g.auto_approve
          ORDER BY m.id LIMIT $1",
     )
     .bind(limit)

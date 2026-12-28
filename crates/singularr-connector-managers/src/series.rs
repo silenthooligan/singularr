@@ -290,6 +290,16 @@ impl LibraryEngine for Sonarr {
         self.0.title_record("series", series).await
     }
 
+    async fn monitoring_episodes(
+        &self,
+        series: i64,
+    ) -> Result<Option<Vec<singularr_sdk::kinds::EpisodeWatch>>, EngineError> {
+        self.0
+            .get("episode monitoring", &format!("/episode?seriesId={series}"))
+            .await
+            .map(Some)
+    }
+
     async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {
         self.0
             .get("quality profiles", "/qualityprofile")

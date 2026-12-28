@@ -109,6 +109,8 @@ mod manager_imports;
 mod managers;
 #[path = "db_cases/metadata.rs"]
 mod metadata;
+#[path = "db_cases/monitoring_transfer.rs"]
+mod monitoring_transfer;
 #[path = "db_cases/movie_browse.rs"]
 mod movie_browse;
 #[path = "db_cases/movie_browse_index.rs"]

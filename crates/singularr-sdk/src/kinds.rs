@@ -303,6 +303,25 @@ pub struct ManagerEpisode {
     pub file_id: Option<i64>,
 }
 
+/// Only the fields needed to compare a manager snapshot with local monitoring.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MovieWatch {
+    pub id: i64,
+    pub tmdb_id: Option<i64>,
+    pub monitored: Option<bool>,
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeWatch {
+    pub id: i64,
+    pub series_id: i64,
+    pub tvdb_id: Option<i64>,
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub monitored: bool,
+}
+
 /// The manager's queue entry of one download, as it answers now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueEntry {
@@ -806,6 +825,16 @@ pub trait LibraryEngine: Send + Sync {
     }
     /// The quality profiles as the manager writes them (`/qualityprofile`). `None`: not offered.
     async fn profile_records(&self) -> Result<Option<Vec<Value>>, EngineError> {
+        Ok(None)
+    }
+    /// Strict monitoring reads. Missing flags must remain unknown during transfer.
+    async fn monitoring_movies(&self) -> Result<Option<Vec<MovieWatch>>, EngineError> {
+        Ok(None)
+    }
+    async fn monitoring_episodes(
+        &self,
+        _series: i64,
+    ) -> Result<Option<Vec<EpisodeWatch>>, EngineError> {
         Ok(None)
     }
     /// The current catalog record for this movie or series, including its library directory.

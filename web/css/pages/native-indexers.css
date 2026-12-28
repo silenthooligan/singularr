@@ -8,3 +8,21 @@
 .ix-foot {margin-top:1rem;padding-inline:0}
 .ix-name {font-weight:600;text-align:start}
 [data-panels] [data-view][hidden] {display:none}
+
+@media (min-width:901px) {
+  .mq-section-head.ix-head {justify-content:flex-start;gap:1rem;flex-wrap:wrap}
+  .ix-head [data-add] {order:-1}
+  .ix-review {font-size:.92rem;overflow-wrap:anywhere}
+  .ix-check-status {margin-right:auto;color:var(--text-2);max-width:55%}
+  .ix-review [data-report],.ix-review section {display:grid;gap:.85rem;min-width:0}
+  .ix-review p,.ix-review small {color:var(--text-2);line-height:1.5;margin:0}
+  .ix-overview {display:flex;gap:1.2rem;flex-wrap:wrap;border-inline-start:3px solid var(--accent);padding:.45rem .8rem}
+  .ix-review table {width:100%;border-collapse:collapse;table-layout:fixed}
+  .ix-review th,.ix-review td {padding:.55rem .45rem;text-align:start;border-bottom:1px solid var(--line)}
+  .ix-review th:first-child {width:30%}
+  .ix-review small,.ix-match span {display:block;font-weight:400}
+  .ix-review [data-support=Advertised] {color:var(--ok)}
+  .ix-review section {border-top:1px solid var(--line);padding-top:1rem}
+  .ix-match {display:grid;grid-template-columns:1fr 1fr 1.4fr;gap:.7rem;align-items:center}
+  .ix-match select {min-width:0;width:100%}
+}

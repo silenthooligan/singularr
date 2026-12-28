@@ -55,6 +55,62 @@ struct PathImpact {
     claims: Vec<ManagerClaims>,
 }
 
+/// Recheck only the affected library under the journal lock. The owner preview
+/// may predate a new grab or import, and a restricted editor cannot read it.
+pub(super) async fn library_busy(
+    conn: &mut sqlx::PgConnection,
+    library: &str,
+) -> Result<bool, sqlx::Error> {
+    let (work, _) = pending_work(conn, Some(library)).await?;
+    Ok(!work.is_empty())
+}
+
+async fn pending_work(
+    conn: &mut sqlx::PgConnection,
+    library: Option<&str>,
+) -> Result<(Vec<PendingWork>, Vec<String>), sqlx::Error> {
+    // A client can confirm a named transfer before the downloads pass lists it.
+    // Use Activity's one-day window for these. An observed absence ends the hold.
+    let active: Vec<(String, String)> = sqlx::query_as(
+        "SELECT g.library_id,g.download_id FROM native_grabs g
+         JOIN acts a ON a.id=g.act_id AND a.state='confirmed'
+         LEFT JOIN downloads d ON d.client=g.client AND d.hash=g.download_id
+         WHERE ($1::text IS NULL OR g.library_id=$1)
+           AND g.download_id IS NOT NULL AND d.absent_since IS NULL
+           AND (d.hash IS NOT NULL OR (g.listed_at IS NULL
+                AND a.settled_at > now() - interval '1 day'))
+           AND NOT EXISTS (SELECT FROM native_imports i WHERE i.grab_act_id=g.act_id)
+           AND NOT EXISTS (SELECT FROM failed_releases f WHERE f.act_id=g.act_id)
+         ORDER BY g.act_id",
+    )
+    .bind(library)
+    .fetch_all(&mut *conn)
+    .await?;
+    let (libraries, downloads): (Vec<_>, Vec<_>) = active.into_iter().unzip();
+    let closed = crate::import::model::CLOSED.as_slice();
+    let work=sqlx::query_as(
+        "WITH pending AS (
+            SELECT library_id,count(*) AS imports FROM native_imports WHERE state<>ALL($1)
+              AND ($3::text IS NULL OR library_id=$3) GROUP BY library_id
+         ), unsettled AS (
+            SELECT g.library_id,count(*) AS grabs FROM native_grabs g JOIN acts a ON a.id=g.act_id
+            WHERE ($3::text IS NULL OR g.library_id=$3)
+              AND (a.state IN ('pending','sending','sent','unknown')
+               OR (a.state='confirmed' AND g.download_id IS NULL
+                   AND COALESCE(a.sent_at,a.created_at) > now() - interval '1 hour'
+                   AND NOT EXISTS (SELECT FROM native_imports i WHERE i.grab_act_id=g.act_id)
+                   AND NOT EXISTS (SELECT FROM failed_releases f WHERE f.act_id=g.act_id)))
+            GROUP BY g.library_id
+         ), underway AS (
+            SELECT id AS library_id,count(*) AS downloads FROM unnest($2::text[]) l(id) GROUP BY id
+         )
+         SELECT library_id AS library,coalesce(imports,0) AS imports,coalesce(grabs,0) AS unsettled_grabs,
+                coalesce(downloads,0) AS active_downloads
+         FROM pending FULL JOIN unsettled USING(library_id) FULL JOIN underway USING(library_id) ORDER BY 1")
+        .bind(closed).bind(libraries).bind(library).fetch_all(&mut *conn).await?;
+    Ok((work, downloads))
+}
+
 #[utoipa::path(get,path="/api/v1/setup/impact",tag="settings",responses(
     (status=200,body=PathImpact),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
 async fn impact(
@@ -77,35 +133,8 @@ async fn impact(
          FROM title_engines e JOIN owners o USING(title_id) LEFT JOIN known k USING(title_id)
          GROUP BY e.engine,e.library_id ORDER BY 1,2")
         .fetch_all(&mut *tx).await?;
-    // A confirmed download belongs to its Native grab before the import
-    // pass can pick it up. A manager claiming it can prevent that handoff.
-    let active: Vec<(String, String)> = sqlx::query_as(
-        "SELECT g.library_id,g.download_id FROM native_grabs g
-         JOIN acts a ON a.id=g.act_id AND a.state='confirmed'
-         JOIN downloads d ON d.client=g.client AND d.hash=g.download_id AND d.absent_since IS NULL
-         WHERE NOT EXISTS (SELECT FROM native_imports i WHERE i.grab_act_id=g.act_id)
-           AND NOT EXISTS (SELECT FROM failed_releases f WHERE f.act_id=g.act_id)
-         ORDER BY g.act_id",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    let (libraries, downloads): (Vec<_>, Vec<_>) = active.into_iter().unzip();
+    let (work, downloads) = pending_work(&mut tx, None).await?;
     let closed = crate::import::model::CLOSED.as_slice();
-    let work=sqlx::query_as(
-        "WITH pending AS (
-            SELECT library_id,count(*) AS imports FROM native_imports WHERE state<>ALL($1) GROUP BY library_id
-         ), unsettled AS (
-            SELECT g.library_id,count(*) AS grabs FROM native_grabs g JOIN acts a ON a.id=g.act_id
-            WHERE a.state IN ('pending','sending','sent','unknown')
-               OR (a.state='confirmed' AND g.download_id IS NULL)
-            GROUP BY g.library_id
-         ), underway AS (
-            SELECT id AS library_id,count(*) AS downloads FROM unnest($2::text[]) l(id) GROUP BY id
-         )
-         SELECT library_id AS library,coalesce(imports,0) AS imports,coalesce(grabs,0) AS unsettled_grabs,
-                coalesce(downloads,0) AS active_downloads
-         FROM pending FULL JOIN unsettled USING(library_id) FULL JOIN underway USING(library_id) ORDER BY 1")
-        .bind(closed).bind(libraries).fetch_all(&mut *tx).await?;
     let claims=sqlx::query_as(
         "WITH queue AS (
             SELECT manager,download_id,count(*) OVER (PARTITION BY download_id)>1 AS shared

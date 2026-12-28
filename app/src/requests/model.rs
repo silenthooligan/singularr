@@ -376,7 +376,7 @@ pub struct PortalViewer {
     pub plex_account_id: i64,
     pub display_name: String,
     pub allowed: bool,
-    /// `native` for an explicit owner decision, or `seerr` for a connected account.
+    /// `native` for an explicit owner decision, `seerr` for synced access or `plex` for a verified share.
     pub source: String,
     /// Their requests are approved at once (Native requests, #66).
     #[serde(default)]

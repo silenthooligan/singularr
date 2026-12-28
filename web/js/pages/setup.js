@@ -130,7 +130,7 @@
             <label class="su-path-card"><input type="radio" name="managementPath" value="${value}"${raw(picked === value ? ' checked' : '')}>
             <span><b>${pathNames[value]}</b><small>${copy}</small></span></label>`)}
           </fieldset>
-          ${MQ.connectedSetup.enabled() ? html`<p class="su-note">This sets the workspace default. Choose a different manager for each library in <a class="mq-link" href="/settings#tab=libraries">Settings → Libraries</a>.</p>` : ''}
+          ${MQ.connectedSetup.enabled() ? html`<p class="su-note">This sets the workspace default. Existing libraries keep their manager. <a class="mq-link" href="/settings#tab=libraries">Switch manager in Libraries</a></p>` : ''}
           ${MQ.pathImpact?.link() || ''}
           <div class="su-path-details" aria-live="polite"></div>
           ${locked ? html`<p class="su-note">Workspace default · ${pathNames[active]}<span>${guidance}</span></p>` : ''}
@@ -323,7 +323,7 @@
             ...(setup.desktop() && MQ.permits('settings') ? [{key:'setup', label:'Setup', sort:false, render:l => html`<div class="st-folder-actions">
               <a class="mq-btn mq-btn--sm" href="${edit(setup.media(l) && MQ.folderRoutes() ? {tab:'folders', library:l.id} : {open:l.id})}">Folders</a>
               ${setup.media(l) && MQ.folderRoutes() ? html`<a class="mq-btn mq-btn--sm" href="${edit({library:l.id})}">Check library</a>` : ''}
-              ${setup.canGuide(l, inventory) ? html`<a class="mq-btn mq-btn--sm" href="${edit({native:l.id})}">${setup.label(l)}</a>` : ''}</div>`}] : []),
+              ${setup.canGuide(l, inventory) ? html`<a class="mq-btn mq-btn--sm" href="${edit({switchManager:l.id})}">Switch manager</a>` : ''}</div>`}] : []),
             { key: 'profile', label: 'Quality profile', m: 'hide', cls: 'hide-md', render: l => (l.profile ? profileName(l.profile) : html`<span class="faint">None</span>`) },
           ],
         });

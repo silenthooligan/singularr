@@ -9,7 +9,6 @@
   const nameOf = i => i.name || i.typeLabel || i.type;
   const job = i => ({ radarr: 'Movies', sonarr: 'Shows', qbittorrent: 'Torrents', transmission: 'Torrents', deluge: 'Torrents', sabnzbd: 'Usenet' }[i.type] || fmt.cap(i.role || i.typeLabel || i.type));
   const label = key => MQ.stack.role(key)?.label || key;
-  const pathName = path => path === 'native' ? 'Singularr' : 'External managers';
   const isManager = i => ['radarr', 'sonarr'].includes(i.type);
   const actionName = (i, action) => {
     if (action.id === 'edit' && i.type === 'radarr') return 'Assign an existing profile or change the movie folder during processing';
@@ -24,6 +23,7 @@
     const offered = movie && actions.some(a => a.id === 'edit');
     return html`<section class="sv-owner">
       <h3>Saved in Singularr</h3>
+      <p><a class="mq-link" href="#tab=libraries">Switch manager in Libraries</a> to choose Singularr or ${movie ? 'Radarr' : 'Sonarr'} for each library.</p>
       <p><a class="mq-link" href="${MQ.to('rules')}">Quality profiles</a> score releases here. Saving one leaves the profiles in ${nameOf(i)} unchanged.</p>
       <h3>Through ${nameOf(i)}</h3>
       ${usable.length ? html`<ul>${usable.map(a => html`<li>${actionName(i, a)}</li>`)}</ul>` : html`<p>Read-only for this account.</p>`}
@@ -102,15 +102,16 @@
         <td data-guide-role="${id}">${MQ.guideStatus(r)}</td></tr>`;
     };
     return html`<div class="sv-guide">
-      <div class="mq-section-head"><h2>${native ? 'Using Singularr' : 'Using Radarr or Sonarr'}</h2>
-        ${available('general') ? html`<a class="mq-link" href="#tab=general">Management settings ${icon('right', 'mq-icon--sm')}</a>` : ''}</div>
+      <div class="mq-section-head"><h2>Who manages each library</h2>
+        ${available('general') ? html`<a class="mq-link" href="#tab=general">Change default ${icon('right', 'mq-icon--sm')}</a>` : ''}</div>
+      ${available('libraries') ? html`<p>Existing libraries keep their manager. <a class="mq-link" href="#tab=libraries">Switch manager in Libraries</a></p>` : ''}
       <p>${native ? 'Check the media server, indexers and download client before searching. Review Import before relying on automatic placement.' :
         'Keep your Arr apps. Open Manage to test each connection and sync its library. Start read-only and allow individual actions in Access as needed.'}</p>
       ${managers.length ? html`<div class="sv-steps">${managers.map(i => html`<a class="mq-btn mq-btn--sm" href="#tab=integrations&view=paths&open=${encodeURIComponent(i.id)}">Manage ${nameOf(i)} <small>${accessSummary([i])}</small></a>`)}</div>` :
         !native ? html`<a class="mq-link" href="${roleHref('catalog')}">Connect a manager</a>` : ''}
       ${MQ.pathImpact?.link() || ''}
       <section class="mq-panel sv-library-check" data-library-check aria-label="Library check"></section>
-      <div class="mq-panel"><table><thead><tr><th>Role</th><th>Singularr${native ? ' · Current' : ''}</th><th>External managers${!native ? ' · Current' : ''}</th><th>This workspace</th></tr></thead>
+      <div class="mq-panel"><table><thead><tr><th>Role</th><th>Singularr${native ? ' · Default' : ''}</th><th>Radarr or Sonarr${!native ? ' · Default' : ''}</th><th>This workspace</th></tr></thead>
         <tbody>${jobs.map(step)}</tbody></table></div>
       <div class="sv-next">
         <section><h3>Compare a release</h3><p>Open a movie or episode and search for releases. <a class="mq-link" href="${MQ.to('rules')}">Quality profiles</a> score them here. Saving a rule leaves Radarr and Sonarr profiles unchanged.</p></section>
@@ -138,7 +139,8 @@
           <a data-view="config" href="#tab=integrations&view=config">Configuration</a>
           <a data-view="paths" href="#tab=integrations&view=paths">Who manages what</a>
         </nav>
-        <span class="sv-path">${icon('layers', 'mq-icon--sm')}Workspace default · ${pathName(path)}</span>
+        <span class="sv-path">${icon('layers', 'mq-icon--sm')}<span>Workspace default · ${path === 'native' ? 'Singularr' : 'Radarr or Sonarr'}</span>
+          <a class="mq-link" href="#tab=libraries">Switch manager</a></span>
       </div>
       <p class="mq-callout" data-missing-service role="status" hidden></p>
       <div class="sv-gaps"></div>

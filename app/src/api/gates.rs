@@ -570,6 +570,8 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/journal/{id}/movie-history"),
     ("get", "/journal/{id}/movie-recycle-bin"),
     ("get", "/requests/viewers"),
+    ("get", "/requests/viewers/policy"),
+    ("put", "/requests/viewers/policy"),
     ("put", "/requests/viewers/{plex_account_id}"),
     ("post", "/notifications/deliveries/{id}/replay"),
     ("post", "/requests/removals"),
@@ -590,6 +592,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("delete", "/integrations/plex/connection"),
     ("get", "/setup/impact"),
     ("get", "/setup/comparison"),
+    ("post", "/setup/monitoring-transfer"),
     ("get", "/setup"),
     ("get", "/setup/managers"),
     ("patch", "/setup"),
@@ -888,7 +891,11 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
             "Plex connection credentials"
         } else if matches!(
             path,
-            "/setup" | "/setup/managers" | "/setup/impact" | "/setup/comparison"
+            "/setup"
+                | "/setup/managers"
+                | "/setup/impact"
+                | "/setup/comparison"
+                | "/setup/monitoring-transfer"
         ) {
             "Installation setup"
         } else if path == "/signout" || path.starts_with("/account") {
@@ -1024,7 +1031,11 @@ pub fn grant_line(method: &str, path: &str) -> String {
     }
     if matches!(
         path,
-        "/setup" | "/setup/managers" | "/setup/impact" | "/setup/comparison"
+        "/setup"
+            | "/setup/managers"
+            | "/setup/impact"
+            | "/setup/comparison"
+            | "/setup/monitoring-transfer"
     ) && OWNER_ONLY.contains(&(method, path))
     {
         return "**Grant:** the owner's alone. The owner controls installation setup.".to_string();

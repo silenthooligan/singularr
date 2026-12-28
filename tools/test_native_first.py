@@ -854,6 +854,13 @@ def setup_native_with_seerr(browser, base, width):
     expect(page.get_by_role("radio", name="Manage with Singularr", exact=False)).to_be_checked()
     no_sideways(page)
     capture(page, "setup-native-seerr", width)
+    if width > 900:
+        page.goto(base + "/settings#tab=integrations&configure=radarr")
+        dialog = page.get_by_role("dialog", name="Add Radarr")
+        expect(dialog).to_contain_text("Resolve the server setting before adding Radarr")
+        expect(dialog).to_contain_text("SINGULARR_MANAGEMENT_PATH=native")
+        expect(dialog).to_contain_text("Singularr cannot start")
+        expect(dialog).to_contain_text('access = "read"')
     assert not errors, errors
     page.close()
 
