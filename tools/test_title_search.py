@@ -146,6 +146,25 @@ def run(page):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
+def scoped_search(page):
+    workspace = dict(name="Test", user=dict(name="Owner", role="owner"), integrations=INTEGRATIONS,
+                     libraries=[dict(kind="movie", name="Selected", id="selected", management="connected",
+                                     manager="archive"),
+                                dict(kind="movie", name="Other", id="local", management="native",
+                                     nativeSearchRevision=1)])
+    page.route("**/api/v1/workspace", lambda route: route.fulfill(json=workspace))
+    page.goto("http://singularr.test/title.html?id=movie-10&library=selected")
+    expect(page.locator("[data-title-search=title][data-mode=automatic]")).to_be_disabled()
+    expect(page.locator("[data-title-search=title][data-mode=interactive]")).to_be_disabled()
+    expect(page.locator("[data-native-search]")).to_have_count(0)
+    expect(page.locator("[data-native-auto]")).to_have_count(0)
+    expect(file_drawer(page, "movies.mkv").get_by_role("button", name="Automatic search")).to_be_disabled()
+    page.keyboard.press("Escape")
+    expect(file_drawer(page, "archive.mkv").get_by_role("button", name="Automatic search")).to_be_enabled()
+    page.keyboard.press("Escape")
+    page.unroute("**/api/v1/workspace")
+
+
 def check_episode_release_decisions(page):
     reason = "This search is for one episode. The release includes other episodes."
     common = {"indexerId": 7, "indexer": "Fixture", "quality": "WEBDL-1080p", "size": 2048,
@@ -560,6 +579,8 @@ if __name__ == "__main__":
             page = browser.new_page(viewport={"width": width, "height": 900}, reduced_motion="reduce")
             page.route("**/*", serve)
             try:
+                if width >= 901:
+                    scoped_search(page)
                 run(page)
                 check_episode_release_decisions(page)
                 check_native_search(page)

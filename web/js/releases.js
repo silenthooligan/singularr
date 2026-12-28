@@ -2,6 +2,7 @@
 (() => {
   'use strict';
   const { html, icon, fmt, $ } = MQ;
+  const selected = matchMedia('(min-width: 901px)').matches ? MQ.param('library') : null;
   const nameOf = id => (MQ.workspace?.integrations || []).find(i => i.id === id)?.name || id;
   const number = n => n == null ? 'Unknown' : fmt.num(n);
   const words = a => (a || []).join(', ');
@@ -216,6 +217,11 @@
         return;
       }
       if (!alive()) return;
+      if (selected && !MQ.workspace?.libraries?.some(l => l.id === selected && l.kind === t.kind &&
+          l.manager && l.manager === list.manager?.id && !['native','catalog'].includes(l.management))) {
+        body.textContent = 'Manager changed. Reload the selected library before searching again.';
+        return;
+      }
       rows = list.releases.map((r, id) => ({ ...r, id }));
       current = list.held[0];
       body.innerHTML = String(html`<div class="mq-release-head"><h3>${MQ.plural(rows.length, 'release')}</h3><span class="muted">${[list.manager.name, list.profile?.label, list.searched && fmt.datetime(list.searched)].filter(Boolean).join(' · ')}</span></div>
@@ -466,7 +472,8 @@
   }
 
   function nativeLibraries(t) {
-    return MQ.live ? (MQ.workspace?.libraries || []).filter(l => l.kind === t.kind && Number.isSafeInteger(l.nativeSearchRevision)) : [];
+    return MQ.live ? (MQ.workspace?.libraries || []).filter(l => l.kind === t.kind &&
+      (!selected || selected === l.id) && Number.isSafeInteger(l.nativeSearchRevision)) : [];
   }
 
   function openNative(t, scope = {}) {

@@ -40,3 +40,33 @@
 [data-libs] [data-select-library] {font-size:var(--fs-md); font-weight:600}
 [data-libs] .st-folder-actions {flex-wrap:wrap; justify-content:flex-end}
 [data-libs] .st-paths code {overflow-wrap:anywhere}
+
+/* Desktop library manager selection and review. */
+.lc-choice {display:grid; gap:16px; font-size:var(--fs-md); line-height:1.5; overflow-wrap:anywhere}
+.lc-choice p,.lc-choice h3,.lc-choice dl,.lc-choice dd {margin:0}
+.lc-choice small,.lc-from span,.lc-muted,.lc-summary dt {color:var(--text-2);font-size:var(--fs-sm)}
+.lc-choice button.mq-link {justify-self:start}
+.lc-from {display:flex;align-items:center;gap:8px 20px;justify-content:space-between;flex-wrap:wrap;overflow-wrap:anywhere}
+.lc-options,.lc-change {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.lc-options > :only-child {grid-column:1/-1}
+.lc-option,.lc-caution,.lc-change {padding:16px;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--head)}
+.lc-option {display:flex;flex-direction:column;gap:4px;align-items:flex-start}
+.lc-option h3 {font-size:var(--fs-xl,1.35rem)}
+.lc-option p {color:var(--text-2);margin-bottom:16px}
+.lc-option > div {margin-top:auto}
+.lc-option small {display:flex;align-items:center;gap:7px;font-weight:600}
+.lc-option[data-current-manager=true] {border-color:var(--accent);background:var(--select)}
+.lc-option[data-current-manager=true] small,.lc-change > div:last-child strong {color:var(--accent)}
+.lc-change {grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center}
+.lc-change strong,.lc-summary code {display:block}
+.lc-summary {display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 24px}
+.lc-summary code {white-space:normal}
+.lc-caution {border-left:3px solid var(--accent);font-size:var(--fs-sm)}
+.lc-caution p {margin-top:4px}
+.lc-switch {color:var(--accent-text)}
+[data-libs] .mq-cell-two .lc-switch {margin-top:3px;justify-self:start;font-weight:600}
+.st-native-form > .lc-from,.st-native-form > [data-management-note] {grid-column:1/-1}
+.st-native-form > .lc-from {padding-bottom:10px;border-bottom:1px solid var(--line)}
+.st-native-form > .lc-from span {color:var(--text);font-size:var(--fs-md);font-weight:600}
+.lc-summary dt,.lc-summary dd {min-width:0;overflow-wrap:anywhere}
+.lc-from strong {max-width:75%;text-align:right}

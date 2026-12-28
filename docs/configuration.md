@@ -58,6 +58,19 @@ PostgreSQL holds the encrypted Plex credential. By default the owner service kee
 
 Open **Settings → Libraries** to verify the manager of each library. Movies can use Singularr or Radarr. Shows can use Singularr or Sonarr. You can keep one manager while you evaluate another library in Singularr. A change of default leaves library assignments, files and permissions in place. Review any pending jobs, monitoring and overlaps before a switch. Do not run competing automation against the same folder.
 
+### Switch a library between Singularr and Radarr or Sonarr
+
+**Singularr** is the built-in manager. Earlier versions called it Native. Choose **Settings → Libraries → Switch manager** under the current manager, or expand a library in the sidebar and choose **Manage library → Switch manager**. This choice applies to one movie or show library.
+
+1. Back up both setups. Check downloads and imports in both apps. For a linked section, use **Compare** to review available inventory and monitoring differences. Pause competing automation before enabling a second importer.
+2. Choose **Use Singularr** to pick a local quality profile, download category and destination. Confirm the Plex folder mapping. Check **Indexers**, **Download clients** and the placement worker before starting any work.
+3. For the reverse direction, choose **Use Radarr** for movies or **Use Sonarr** for shows. Connect the service if prompted, then return to the same library. Choose the exact instance and its mapped profile. If no matching profile is available, open **Rules → Quality profiles**, edit the matching profile and find **Target → Manager profiles**. Saved Singularr destinations and download category stay inactive while the external manager handles imports.
+4. Choose **Review switch** and verify the library, manager, profile and destination. Confirm the switch, then check **Managed by**. To reverse it, repeat the steps with the previous manager and profile.
+
+The assignment changes inside Singularr. Files and existing title records stay in place. A search for a title or file from another manager is unavailable in the selected library. Check the destination manager's catalog before relying on it. Neither app copies rules, monitoring or history, changes permissions or stops the other app. Verify monitoring and folder ownership before resuming automation. Keep the previous manager available for recovery.
+
+**Set up Singularr** on an external catalog creates a separate library. If the matching Plex section already appears in Libraries, switch that section instead. A separate library does not transfer the catalog.
+
 ### Browse and change a folder
 
 **Singularr** uses mounted paths. In the library editor, choose **Browse folders** and a destination. Confirm the folder as Plex sees it. **Save in Singularr** saves the local library definition. A container administrator must mount additional roots before you can select them.

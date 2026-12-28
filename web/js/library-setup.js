@@ -23,9 +23,9 @@
   const stale = row => row?.discovery?.state === 'stale' ? row.discovery.next || changed : '';
   const conflict = message => MQ.dialog({title: 'Check the library', body: html`<p>${message || changed}</p>`,
     foot: html`<button type="button" class="mq-btn" data-close>Close</button><button type="button" class="mq-btn mq-btn--primary" data-reload-libraries>Reload libraries</button>`});
-  const load = async (l, inventory) => {
+  const load = async (l, inventory, editor) => {
     if (!canGuide(l, inventory)) return null;
-    const [row, options] = await Promise.all([report(l), get('/libraries/options')]);
+    const [row, options] = await Promise.all([report(l), editor?.options || get('/libraries/options')]);
     if (!options.ok || !row || !['active', 'sectionOnly'].includes(row.identity)) return null;
     if (stale(row)) return {error:stale(row)};
     const linked = row.link === 'matched';
@@ -34,7 +34,7 @@
     if (linked) {
       if (!binding?.machine || !binding.source || !binding.section || binding.kind !== l.kind ||
           binding.section !== l.plexKey || row.sourceLibrary !== (l.ownerDefined ? l.sourceLibrary : l.id)) return null;
-      const source = exact(options.data.plexSources.filter(o => key(o.binding) === key(binding)));
+      const source = exact(options.data?.plexSources?.filter(o => key(o.binding) === key(binding)));
       if (!source || (source.linkedLibrary || null) !== (row.definitionId || null)) return null;
       const result = await get(route(row.sourceLibrary) + '/configuration');
       if (!result.ok || key(result.data?.binding) !== key(binding) || !Number.isSafeInteger(result.data.revision)) return null;
@@ -46,8 +46,8 @@
       return {options, row, section, choices: {...c, displayName: c.displayName || section.observedName}};
     }
     const target = exact(inventory.libraries.filter(x => x.id === row.definitionId));
-    if (!target?.ownerDefined || !canGuide(target, inventory) || target.kind !== l.kind) return null;
-    const result = await get(route(target.id));
+    if (!target?.ownerDefined || target.id !== l.id || !canGuide(target, inventory) || target.kind !== l.kind) return null;
+    const result = editor?.result || await get(route(target.id));
     const saved = result.data;
     if (!result.ok || saved.archived || saved.revision !== row.revision || saved.definition.kind !== l.kind ||
         (key(saved.definition.plexSource) || null) !== (key(binding) || null)) return null;

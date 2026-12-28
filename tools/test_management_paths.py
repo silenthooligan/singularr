@@ -242,7 +242,7 @@ def check(browser, base, width, locked):
             expect(pane.locator('[data-compare-group="managerOnly"]')).to_have_attribute("aria-pressed","true")
         else:
             expect(pane).to_contain_text("No configured manager")
-        expect(pane.get_by_role("button", name="Switch path")).to_have_count(0)
+        expect(pane.get_by_role("button", name="Change default")).to_have_count(0)
         page.keyboard.press("Escape")
         assert not writes
 
@@ -317,7 +317,7 @@ def check(browser, base, width, locked):
         page.goto(base + "/setup.html")
         expect(connected).to_be_checked()
         native.check()
-        switch = page.get_by_role("dialog", name="Use Singularr by default?").get_by_role("button", name="Switch path")
+        switch = page.get_by_role("dialog", name="Use Singularr by default?").get_by_role("button", name="Change default")
         go.click()
         switch.click()
         expect(page.get_by_role("alert")).to_have_text("Please retry")
@@ -375,7 +375,7 @@ def library_editor(browser, base, width):
                 managers=[dict(id="radarr",name="Film manager", profiles=["hd"])]))
         answers = {"whoami":{"kind":"owner"},"workspace":{"name":"Test","libraries":[lib]},
                    "settings":{"sections":[{"id":"libraries","label":"Libraries","groups":[],"panels":["libraries"]}]},
-                   "libraries":{"libraries":[lib]},"integrations":{"integrations":[],"types":[],"groups":[]},
+                   "setup/impact":{"work":[], "claims":[]}, "libraries":{"libraries":[lib],"canCreate":True},"integrations":{"integrations":[],"types":[],"groups":[]},
                    "rules":{"profiles":[{"id":"film","label":"Film quality"},{"id":"hd","label":"HD"}]}}
         route.fulfill(json=answers.get(name, {}))
 
@@ -390,21 +390,25 @@ def library_editor(browser, base, width):
     form = page.locator("#library-configuration")
     form.get_by_label("Managed by", exact=True).select_option("connected")
     form.get_by_label("Manager", exact=True).select_option("radarr")
-    form.get_by_label("Default quality profile").select_option("hd")
+    form.get_by_label("Mapped quality profile" if width >= 901 else "Default quality profile").select_option("hd")
     page.locator("[data-save-library]").click()
+    if width >= 901:
+        page.locator("[data-confirm-manager]").click()
     expect(form.get_by_role("alert")).to_contain_text("Library changed")
     page.get_by_role("button", name="Reload configuration").click()
     if width >= 901:
         assert form.locator('[name="mode"] option[value="native"]').evaluate("option => option.disabled")
         form.get_by_label("Managed by", exact=True).select_option("connected")
         form.get_by_label("Manager", exact=True).select_option("radarr")
-        form.get_by_label("Default quality profile").select_option("hd")
+        form.get_by_label("Mapped quality profile" if width >= 901 else "Default quality profile").select_option("hd")
     else:
         form.get_by_label("Managed by", exact=True).select_option("native")
         form.get_by_label("Default quality profile").select_option("film")
     form.get_by_label("Display name", exact=False).fill("Weekend movies")
     form.get_by_label("Show in the workspace sidebar").uncheck()
     page.locator("[data-save-library]").click()
+    if width >= 901:
+        page.locator("[data-confirm-manager]").click()
     expect(table.get_by_text("Weekend movies", exact=True)).to_be_visible()
     expect(table.get_by_text("Radarr" if width >= 901 else "Singularr Native", exact=True)).to_be_visible()
     expect(page.locator(".mq-nav a").filter(has_text="Weekend movies")).to_have_count(0)
@@ -646,7 +650,7 @@ def onboarding(browser, base, width):
     page.bring_to_front()
     page.get_by_role("radio",name="Keep Radarr or Sonarr",exact=False).check()
     state["fail"] = True
-    switch = page.get_by_role("dialog",name="Use Radarr or Sonarr by default?").get_by_role("button",name="Switch path")
+    switch = page.get_by_role("dialog",name="Use Radarr or Sonarr by default?").get_by_role("button",name="Change default")
     page.get_by_role("button",name="Continue").click()
     switch.click()
     expect(page.get_by_role("status")).to_contain_text("Could not save")

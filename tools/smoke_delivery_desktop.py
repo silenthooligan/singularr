@@ -23,7 +23,8 @@ def setup(page):
         print("Opening the discovered", kind, "library", flush=True)
         page.goto(BASE + "/settings#tab=libraries")
         row = page.locator("[data-libs] tbody tr", has_text=name)
-        row.locator("[data-native-library]").press("Enter")
+        row.get_by_role("button", name="Switch manager", exact=True).press("Enter")
+        page.get_by_role("button", name="Use Singularr", exact=True).press("Enter")
         form = page.locator("#library-configuration")
         expect(form.locator('[name="plexSource"]')).to_be_disabled()
         form.locator('[name="displayName"]').fill(name)
@@ -35,9 +36,11 @@ def setup(page):
         expect(form.locator("[data-current]")).to_have_text(path)
         form.locator("[data-pick]").press("Enter")
         form.locator("[data-plex-folder]").select_option(path)
+        page.get_by_role("button", name="Review switch", exact=True).press("Enter")
+        expect(page.locator(".lc-summary")).to_contain_text(path)
         with page.expect_response(lambda r: r.request.method == "POST" and
                                   urlsplit(r.url).path == "/api/v1/libraries") as answer:
-            page.locator("[data-save-library]").press("Enter")
+            page.get_by_role("button", name="Switch to Singularr", exact=True).press("Enter")
         assert answer.value.status == 201, (kind, answer.value.status)
         record = answer.value.json()
         definition = record["definition"]
@@ -48,7 +51,7 @@ def setup(page):
         page.goto(BASE + "/settings#tab=folders&library=" + record["id"])
         expect(page.locator("body")).to_contain_text(path)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
-        print("Verified Native folder, category and profile for", kind, flush=True)
+        print("Verified Singularr folder, category and profile for", kind, flush=True)
 
 
 def placed(page, kind):

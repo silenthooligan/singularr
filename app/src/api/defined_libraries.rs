@@ -649,6 +649,9 @@ pub(super) async fn update_defined_library(
     if current.definition == u.definition {
         return Ok(Json(visible_definition(&caller, current)).into_response());
     }
+    let prior = &current.definition.choices;
+    let next = &u.definition.choices;
+    let switching = prior.mode != next.mode || prior.manager != next.manager;
     check_folders(tx.conn(), &u.definition, Some(&id)).await?;
     validate(&s, &mut u.definition, &current.definition.destinations).await?;
     // A destination's Plex folder is read against the section's folders: all of them again
@@ -697,6 +700,14 @@ pub(super) async fn update_defined_library(
         json!({"revision":saved.revision}),
     ))
     .await?;
+    // The revision-checked update has waited for grabs holding FOR SHARE and
+    // excludes new ones. Recheck under both locks in a fresh statement. A
+    // conflict rolls back the definition and its unpublished journal event.
+    if switching && super::impact::library_busy(tx.conn(), &id).await? {
+        return Ok(conflict(
+            "Finish pending work for this library before switching managers.",
+        ));
+    }
     tx.commit().await?;
     Ok(Json(visible_definition(&caller, saved)).into_response())
 }

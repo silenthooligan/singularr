@@ -178,6 +178,10 @@
   }
 
   function compare(slot, reads, restored) {
+    if (restored && reads.filter(r => r.manager === restored.manager && r.library === restored.library).length !== 1) {
+      slot.textContent = 'The selected manager library is unavailable. Check the connection and sync it before comparing again.';
+      return;
+    }
     if (!reads.length) return;
     let selection = {}, loss = false, generation = 0;
     function display(r) {
@@ -308,7 +312,7 @@
           <p>You can keep using Radarr or Sonarr. To leave a manager, review its queue and back up first. Removing its configuration and restarting can remove its copies and manager-only titles from the catalog. Plex-linked titles retain their identity.</p>
           ${to ? '' : html`<section class="pi-compare" data-compare-host></section>`}<div data-inventory role="status"></div></div>`,
         foot: html`<button type="button" class="mq-btn" data-close>${to ? 'Cancel' : 'Close'}</button>
-          ${to ? html`<button type="button" class="mq-btn mq-btn--primary" disabled data-switch-path>Switch path</button>` : ''}`,
+          ${to ? html`<button type="button" class="mq-btn mq-btn--primary" disabled data-switch-path>Change default</button>` : ''}`,
         onClose: () => done(confirmed),
       });
       const root = dialog.el;

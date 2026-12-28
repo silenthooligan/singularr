@@ -69,6 +69,12 @@
   const fileScope = f => ({ file: f, label: f.fileName || f.edition, held: true });
   const managerFor = (t, scope) => {
     const id = scope.file ? scope.file.manager : t.library?.manager;
+    if (chosen) {
+      // Files from other libraries remain visible, but never borrow their manager.
+      const matches = MQ.workspace?.libraries?.filter(l => l.kind === kind && l.id === chosen);
+      if (matches?.length !== 1 || matches[0].manager !== id ||
+          ['native','catalog'].includes(matches[0].management) || Number.isSafeInteger(matches[0].nativeSearchRevision)) return;
+    }
     return (MQ.workspace?.integrations || []).find(i => i.id === id && i.type === (show ? 'sonarr' : 'radarr'));
   };
   const searchParams = (scope, manual) => {
@@ -140,10 +146,11 @@
     const canSearch = scope => capable(scope) && MQ.managerAction(managerFor(t, scope), 'search');
     const ready = scopes.every(canSearch);
     const sameManager = manager && scopes.every(s => managerFor(t, s)?.id === manager.id);
-    const who = sameManager ? manager.name : 'Each episode’s manager';
+    const who = sameManager ? MQ.choiceName(manager, MQ.workspace.integrations) : 'Each episode’s manager';
     const profile = first.file?.profile || (sameManager && manager.id === t.library?.manager && t.library?.profile);
     const rules = profile ? `the ${profile} quality profile` : 'its quality profile';
-    const automatic = !scopes.every(capable) ? 'Requires a connected manager for this selection.'
+    const missing = chosen ? 'This title or file needs a matching manager in the selected library.' : 'Requires a connected manager for this selection.';
+    const automatic = !scopes.every(capable) ? missing
       : !ready ? `Automatic search is read-only for this account on ${who}.`
       : `${who} searches for ${scopes.every(s => s.held) ? 'an upgrade' : scopes.some(s => s.held) || series || (show && first.episode == null) ? 'missing files and upgrades' : 'a first file'} using ${rules}.`;
     const choices = series ? (t.seasons || []).map(seasonScope) : scopes;
@@ -152,11 +159,13 @@
     return [
       { name: 'Automatic search', detail: automatic, icon: 'search', disabled: !ready, run: () => automaticSearch(t, scopes) },
       { name: 'Interactive search', detail: !choices.length ? 'No seasons are listed for this series.'
-        : !manual ? (choices.some(capable) ? 'Your account needs search access.' : 'Requires a connected manager for this selection.')
+        : !manual ? (choices.some(capable) ? 'Your account needs search access.' : missing)
         : series ? 'Pick a season, then compare the releases Sonarr finds.'
         : choose ? 'Pick one of the selected episodes to compare releases.'
         : `Compare ${who} decisions and Singularr scores, then choose a release to grab.`, icon: 'table', disabled: !manual, run: () => {
-          const open = scope => MQ.releases.open(t, searchParams(scope, true));
+          const open = scope => {
+            if (capable(scope)) MQ.releases.open(t, searchParams(scope, true));
+          };
           if (!choose) { open(first); return; }
           choiceMenu(anchor, series ? 'Choose a season' : 'Choose an episode', choices.map(s => ({
             name: s.label, disabled: !capable(s), detail: capable(s) ? '' : 'No connected manager', run: () => open(s),
@@ -207,7 +216,7 @@
   /* Native monitoring (`/titles/{id}/monitoring`): each Native library's choice for the movie, the whole show, a
      season or an episode, and the state each reads. For a title no manager holds, where a Native library of its
      kind is; a Connected title keeps its manager's monitoring unless a Native library was selected. A change sends nothing. */
-  const monitorLibraries = () => (MQ.workspace?.libraries || []).filter(l => l.kind === kind && Number.isSafeInteger(l.nativeSearchRevision));
+  const monitorLibraries = () => MQ.releases.nativeLibraries({kind});
   const selectedNative = () => !!chosen && monitorLibraries().some(l => l.id === chosen);
   const monitors = t => selectedNative() || (!t.library?.manager && monitorLibraries().length > 0);
   /* The manager's own search controls, for a title a manager may hold: none where the Native libraries decide. */
@@ -494,6 +503,8 @@
       have && !show && !uhd && !plexOnly(t) ? html`<button class="mq-btn" data-request="4K">${icon('plus')}Request in 4K</button>` : '',
       monitors(t) ? html`<span class="mq-monitor-slot" data-monitor-slot></span>` : '',
       managerControls(t) ? searchButtons('title', t, titleScope(t)) : '',
+      chosen && managerControls(t) && lib.manager && !managerFor(t,{}) ?
+        html`<span class="mq-section-note">Title managed by ${fileSource(lib)} · Search unavailable in this library</span>` : '',
       show ? '' : nativeAutoButton(t, { label: t.title }),
       MQ.releases.nativeLibraries(t).length ? html`<button class="mq-btn" data-native-search>${icon('table')}Search with Singularr</button>` : '',
       trailer ? html`<a class="mq-btn" href="https://www.youtube.com/watch?v=${trailer.key}" target="_blank" rel="noopener noreferrer">${icon('play')}Trailer</a>` : '',
