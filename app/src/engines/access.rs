@@ -22,9 +22,19 @@ pub const REPLACE_IMPORT: &str = "replace-import";
 /// Bring the original of a replacement back. Not a switch of its own: whoever may replace may undo.
 pub const UNDO_REPLACEMENT: &str = "undo-replacement";
 
-/// An act on a library's file that only the owner reads and asks for.
+/// Rename a title's files in a library, after an owner's review.
+pub const RENAME_FILES: &str = "rename-files";
+/// Delete a title's files from a library, after an owner's review.
+pub const DELETE_FILES: &str = "delete-files";
+/// Take a rename or a deletion back. Not a switch of its own: it needs the one of what it undoes.
+pub const UNDO_FILES: &str = "undo-files";
+
+/// An act on a library's files that only the owner reads and asks for.
 pub fn replaces(action: &str) -> bool {
-    matches!(action, REPLACE_IMPORT | UNDO_REPLACEMENT)
+    matches!(
+        action,
+        REPLACE_IMPORT | UNDO_REPLACEMENT | RENAME_FILES | DELETE_FILES | UNDO_FILES
+    )
 }
 
 /// Export a processed recording without removing the original.
@@ -40,6 +50,14 @@ pub const PLACEMENT_ACTIONS: &[Action] = &[
     Action {
         id: REPLACE_IMPORT,
         label: "Replace a library's file and keep the original",
+    },
+    Action {
+        id: RENAME_FILES,
+        label: "Rename a library's files",
+    },
+    Action {
+        id: DELETE_FILES,
+        label: "Delete a library's files and keep them for recovery",
     },
     Action {
         id: EXPORT_RECORDING,

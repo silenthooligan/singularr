@@ -178,7 +178,7 @@ async fn one(deps: &ImportDeps, id: i64, ordinal: i32) -> AppResult<()> {
 }
 
 /// An import whose decision no longer holds (another file, another policy) is decided anew.
-async fn decide_again(deps: &ImportDeps, id: i64) -> Result<(), sqlx::Error> {
+pub(super) async fn decide_again(deps: &ImportDeps, id: i64) -> Result<(), sqlx::Error> {
     let Some(row) = store::one(&deps.pool, id)
         .await?
         .filter(|r| r.state == "decided" && r.wait_class.as_deref() == Some("upgrade_held"))

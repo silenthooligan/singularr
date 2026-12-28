@@ -646,6 +646,340 @@
         }
       }
     },
+    "/api/v1/acquire/file-changes/{id}/undo": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Take a rename or a deletion back: the files return to their names, and what the library stopped\nlooking for is looked for again. The placement worker checks every file first and moves all of\nthem or none. Asked again while it is on its way, it changes nothing.",
+        "description": "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files.",
+        "operationId": "undo",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The change's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "On its way to the placement worker"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/libraries/{library}/files": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "A title's files in a Native library as they are on disk now, each with the name the naming\nconvention gives it and why it cannot be renamed or deleted. Reading it changes nothing.",
+        "description": "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files.",
+        "operationId": "read",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "`movie` or `show`.",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/TitleKind"
+            }
+          },
+          {
+            "name": "tmdb",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "season",
+            "in": "query",
+            "description": "A show's season. Left out: the first one with a file.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryFiles"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such library, or a title the catalog does not hold",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/libraries/{library}/files/changes": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "The files renamed and deleted in a library, the newest first.",
+        "description": "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "One title's changes: both, or neither.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/TitleKind"
+            }
+          },
+          {
+            "name": "tmdb",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "kept",
+            "in": "query",
+            "description": "Only the deleted files that are still kept.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileChanges"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Rename or delete the reviewed files. Each is read again first: one that is not as reviewed\nstops all of them. A renamed file keeps its folder. A deleted one goes to the library's\nrecovery folder for the days the library keeps replaced files, and can be restored until then.\nSubtitles and other files that carry a video's name go with it.",
+        "description": "**Grant:** only the owner may review, rename, delete or restore a library's files. A change needs the placement action for it, rename-files or delete-files.",
+        "operationId": "change",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileChangeAsk"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "On its way to the placement worker",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileChangesQueued"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such library, or a title the catalog does not hold",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/acquire/replacements/{act}/undo": {
       "post": {
         "tags": [
@@ -5125,7 +5459,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `export-recording` and\n`replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
+        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `rename-files`,\n`delete-files`, `export-recording` and `replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
         "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: access`.",
         "operationId": "integration_patch",
         "parameters": [
@@ -25219,6 +25553,59 @@
           }
         }
       },
+      "ChangedFile": {
+        "type": "object",
+        "description": "A file as a change records it.",
+        "required": [
+          "name",
+          "size",
+          "episodes",
+          "companions"
+        ],
+        "properties": {
+          "companions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The files that went with it, by name."
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its new name. None: it was deleted."
+          }
+        }
+      },
       "ChannelInput": {
         "type": "object",
         "description": "A channel to add (`POST /api/v1/notifications/channels`). It holds secrets, so it has no\n`Debug`.",
@@ -25868,6 +26255,30 @@
           "type": {
             "type": "string",
             "description": "`text` or `path`."
+          }
+        }
+      },
+      "Companion": {
+        "type": "object",
+        "description": "A file that carries a video's name and goes where the video goes.",
+        "required": [
+          "name",
+          "size"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "proposed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its name after a rename."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -30261,6 +30672,184 @@
           "withheld": {
             "type": "boolean",
             "description": "The value is not shown to this caller (it needs the `settings` grant)."
+          }
+        }
+      },
+      "FileChangeAsk": {
+        "type": "object",
+        "description": "What the owner confirms.",
+        "required": [
+          "kind",
+          "tmdb",
+          "action",
+          "files"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`rename` or `delete`."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReviewedFile"
+            },
+            "description": "1 to 500 files of the review."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The season that was reviewed."
+          },
+          "stopLooking": {
+            "type": "boolean",
+            "description": "After a deletion, stop looking for what the library no longer holds."
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "FileChangeRow": {
+        "type": "object",
+        "description": "One set of files renamed or deleted together, and what became of it.",
+        "required": [
+          "id",
+          "action",
+          "kind",
+          "tmdb",
+          "title",
+          "files",
+          "bytes",
+          "askedAt",
+          "state",
+          "stopped"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`rename` or `delete`."
+          },
+          "askedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "doneAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChangedFile"
+            }
+          },
+          "goesAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the deleted files are removed. None: never, or there is nothing to remove."
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it was not done, not taken back, or not removed."
+          },
+          "removedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string",
+            "description": "`waiting`; `failed`: no file was moved; `done`: it can be taken back; `restoring`;\n`restored`; `removed`: the deleted files are gone."
+          },
+          "stopped": {
+            "type": "boolean",
+            "description": "The library stopped looking for what was deleted."
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "undoneAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "FileChanges": {
+        "type": "object",
+        "required": [
+          "library",
+          "page",
+          "more",
+          "rows"
+        ],
+        "properties": {
+          "library": {
+            "type": "string"
+          },
+          "more": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FileChangeRow"
+            }
+          }
+        }
+      },
+      "FileChangesQueued": {
+        "type": "object",
+        "required": [
+          "queued"
+        ],
+        "properties": {
+          "queued": {
+            "type": "integer",
+            "description": "How many sets of files went to the placement worker: each moves together or not at all.",
+            "minimum": 0
           }
         }
       },
@@ -36062,6 +36651,91 @@
           }
         }
       },
+      "LibraryFiles": {
+        "type": "object",
+        "description": "A title's files in a Native library, as they are on disk now.",
+        "required": [
+          "library",
+          "kind",
+          "tmdb",
+          "title",
+          "seasons",
+          "files",
+          "others",
+          "canRename",
+          "canDelete"
+        ],
+        "properties": {
+          "canDelete": {
+            "type": "boolean"
+          },
+          "canRename": {
+            "type": "boolean",
+            "description": "The placement worker may rename, and delete."
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibraryFile"
+            }
+          },
+          "folder": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The title's folder. None: the library has none."
+          },
+          "keepDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Days a deleted file is kept. None: it is never removed."
+          },
+          "kind": {
+            "type": "string"
+          },
+          "library": {
+            "type": "string"
+          },
+          "others": {
+            "type": "integer",
+            "description": "Other files and folders beside them, which no change touches.",
+            "minimum": 0
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the files could not be read."
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The season read, and every season with a file."
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "LibraryFolderPage": {
         "type": "object",
         "required": [
@@ -36707,7 +37381,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "Days a replaced original is kept. None: it is never removed."
+            "description": "Days a replaced or deleted file is kept. None: it is never removed."
           },
           "kind": {
             "type": "string",
@@ -48208,6 +48882,23 @@
           }
         }
       },
+      "ReviewedFile": {
+        "type": "object",
+        "required": [
+          "path",
+          "review"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The file's `path` and its `review`, as the review gave them."
+          },
+          "review": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "RoleView": {
         "type": "object",
         "required": [
@@ -49498,9 +50189,20 @@
           "held",
           "replaced",
           "kept",
-          "keptBytes"
+          "keptBytes",
+          "deleted",
+          "deletedBytes"
         ],
         "properties": {
+          "deleted": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Deletions whose files are still kept, and their size."
+          },
+          "deletedBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
           "held": {
             "type": "integer",
             "format": "int64",
@@ -49582,7 +50284,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "1 to 365, or 0 to keep every original. Left out: as saved."
+            "description": "1 to 365, or 0 to keep every replaced or deleted file. Left out: as saved."
           },
           "liveSource": {
             "type": "string",
@@ -50152,9 +50854,14 @@
         "required": [
           "libraries",
           "sources",
-          "canReplace"
+          "canReplace",
+          "canDelete"
         ],
         "properties": {
+          "canDelete": {
+            "type": "boolean",
+            "description": "The placement worker may delete library files, and remove them after their days."
+          },
           "canReplace": {
             "type": "boolean",
             "description": "Both placement actions, place and replace-import, are on. Without them nothing is replaced,\nbrought back or removed."

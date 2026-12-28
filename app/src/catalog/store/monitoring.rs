@@ -48,6 +48,25 @@ pub async fn monitoring_rows(
     .await
 }
 
+/// Every choice a library made for a title, broadest first.
+pub async fn title_choices(
+    conn: &mut PgConnection,
+    library: &str,
+    kind: &str,
+    tmdb: i64,
+) -> Result<Vec<MonitoringRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT library_id, season, episode, episode_tmdb_id, monitored, set_by, set_at
+         FROM native_monitoring WHERE library_id=$1 AND kind=$2 AND tmdb_id=$3
+         ORDER BY season NULLS FIRST, episode NULLS FIRST",
+    )
+    .bind(library)
+    .bind(kind)
+    .bind(tmdb)
+    .fetch_all(conn)
+    .await
+}
+
 /// Include explicit overrides in other seasons. Identifiers can move across
 /// season boundaries and must never silently move an override with them.
 pub async fn show_choices(
@@ -161,6 +180,22 @@ pub async fn set_monitoring(
     .execute(&mut *conn)
     .await?;
     Ok(Some(ChoiceMade { before, replaced }))
+}
+
+/// Take one scope's own choice away: the choice above it covers it again.
+pub async fn remove_choice(conn: &mut PgConnection, c: &Choice<'_>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM native_monitoring WHERE library_id=$1 AND kind=$2 AND tmdb_id=$3
+           AND season IS NOT DISTINCT FROM $4 AND episode IS NOT DISTINCT FROM $5",
+    )
+    .bind(c.library)
+    .bind(c.kind)
+    .bind(c.tmdb)
+    .bind(c.season)
+    .bind(c.episode)
+    .execute(conn)
+    .await
+    .map(|_| ())
 }
 
 /// Remove from library: every choice a library made for a title (its kind and TMDB id), on or

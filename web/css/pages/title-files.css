@@ -1,0 +1,44 @@
+/* A title's files, renamed or deleted: the dialog on the title page. */
+@layer pages {
+  .mq-dialog:has(.tf) { inline-size: min(1200px, calc(100vw - 48px)); }
+  .tf { display: grid; gap: 12px; font-size: var(--fs-md); min-inline-size: 0; }
+  .tf-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+  .tf-bar label { display: flex; align-items: center; gap: 8px; min-inline-size: 0; }
+  .tf-bar select { min-inline-size: 0; max-inline-size: 22rem; }
+  .tf-bar [data-tf-refresh] { margin-inline-start: auto; }
+  .tf-folder { color: var(--text-2); overflow-wrap: anywhere; }
+  [data-tf-body] { display: grid; gap: 12px; min-inline-size: 0; }
+  .tf-list { max-block-size: min(44dvh, 560px); overflow: auto; border-block: 1px solid var(--line); }
+  .tf table { inline-size: 100%; table-layout: fixed; border-collapse: collapse; }
+  .tf :is(th, td) { padding: 10px 12px; text-align: start; vertical-align: top; overflow-wrap: anywhere; border-block-end: 1px solid var(--line); }
+  .tf th { position: sticky; inset-block-start: 0; z-index: 1; background: var(--head); }
+  .tf :is(th, td):first-child { inline-size: 44px; }
+  .tf :is(th, td):last-child { inline-size: 20%; }
+  .tf tr:last-child td { border-block-end: 0; }
+  .tf small { display: block; color: var(--text-2); font-size: var(--fs-sm); }
+  .tf [data-held] td:nth-child(2) { color: var(--text-2); }
+  .tf-access { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+  .tf-stop { display: flex; align-items: flex-start; gap: 10px; inline-size: fit-content; }
+  .tf-stop[hidden], .tf-changes:empty { display: none; }
+  .tf-changes { border-block-start: 1px solid var(--line); padding-block-start: 12px; }
+  .tf-changes ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 10px; }
+  .tf-changes li { display: grid; grid-template-columns: 10rem minmax(0, 1fr) auto; align-items: start; gap: 4px 16px; overflow-wrap: anywhere; }
+  .tf .tf-problem { color: var(--bad); }
+  @media (max-width: 900px) {
+    .mq-dialog:has(.tf) { inline-size: 100%; }
+    .tf-bar :is(select, .mq-btn), .tf-bar .mq-seg button, .tf-changes .mq-btn { block-size: 44px; }
+    .tf-list { max-block-size: none; overflow: visible; }
+    /* A row becomes a block beside its box: the file, its new name, its status. */
+    .tf thead th:not(:first-child) { display: none; }
+    .tf thead tr { display: block; }
+    .tf thead th { position: static; background: none; }
+    .tf tbody tr { display: grid; grid-template-columns: 44px minmax(0, 1fr); border-block-end: 1px solid var(--line); padding-block: 8px; }
+    .tf tbody td { inline-size: auto; padding: 2px 0; border: 0; }
+    .tf tbody td:not(:first-child) { grid-column: 2; inline-size: auto; }
+    .tf tbody td:first-child { grid-row: 1 / span 3; padding-inline-start: 12px; }
+    .tf td:empty { display: none; }
+    .tf td[data-label]:not(:empty)::before { content: attr(data-label); display: block; color: var(--text-2); font-size: var(--fs-sm); }
+    .tf-changes li { grid-template-columns: minmax(0, 1fr) auto; }
+    .tf-changes li > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+  }
+}

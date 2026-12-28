@@ -22,8 +22,8 @@
 
 use super::model::{FileRow, ImportRow};
 use super::{
-    ACTOR, CHANGED, ImportDeps, NO_WORKER, NOT_MAPPED, Next, READ_ONLY, UNREADABLE, Wait, ev,
-    examine, name, replacements,
+    ACTOR, CHANGED, ImportDeps, NO_WORKER, NOT_MAPPED, Next, READ_ONLY, UNREADABLE, Wait, changes,
+    ev, examine, name, replacements,
 };
 use crate::core::journal::JournalTx;
 use crate::core::model::{Area, Need};
@@ -79,7 +79,7 @@ pub(super) use singularr_platform::placement::socket as wire;
 /// Placement needs the worker's Unix socket: elsewhere every call says so.
 #[cfg(not(target_os = "linux"))]
 pub(super) mod wire {
-    use singularr_platform::placement::{Placement, Receipt};
+    use singularr_platform::placement::{FileChange, Placement, Receipt};
     use std::io::{Error, Result};
     use std::path::{Path, PathBuf};
 
@@ -104,6 +104,15 @@ pub(super) mod wire {
         none()
     }
     pub fn undo(_: &Path, _: &Placement, _: bool) -> Result<bool> {
+        none()
+    }
+    pub fn change(_: &Path, _: &FileChange, _: bool) -> Result<bool> {
+        none()
+    }
+    pub fn undo_change(_: &Path, _: &FileChange, _: bool) -> Result<bool> {
+        none()
+    }
+    pub fn purge_change(_: &Path, _: &FileChange) -> Result<u64> {
         none()
     }
 }
@@ -821,7 +830,7 @@ pub fn with_upgrade(acts: Outbox, deps: &ImportDeps, sync: bool) -> Outbox {
     );
     delivery.upgrade = Some(Arc::new(deps.clone()));
     let acts = acts.deliver(KIND, REPLACE_IMPORT, Arc::new(delivery));
-    replacements::with_undo(acts, deps, sync)
+    changes::with(replacements::with_undo(acts, deps, sync), deps, sync)
 }
 
 pub(super) fn own(acts: Outbox, delivery: Placing) -> Outbox {

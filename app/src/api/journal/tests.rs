@@ -846,6 +846,34 @@ fn every_kind() -> Vec<Event> {
             "system:import",
             json!({"act": 41, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "file": "The Matrix (1999).mkv", "bytes": 4200, "kept": null, "returned": false}),
         ),
+        ev(
+            "library_files_renamed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"change": "6f1c", "action": "rename", "title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "library_name": "Movies", "bytes": 4200, "files": [{"name": "matrix.mkv", "to": "The Matrix (1999).mkv"}]}),
+        ),
+        ev(
+            "library_files_deleted",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"change": "6f1c", "action": "delete", "title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "library_name": "Movies", "bytes": 4200, "files": [{"name": "The Matrix (1999).mkv", "to": null}]}),
+        ),
+        ev(
+            "library_files_restored",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"change": "6f1c", "action": "delete", "title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "library_name": "Movies", "bytes": 4200, "files": [{"name": "The Matrix (1999).mkv", "to": null}]}),
+        ),
+        ev(
+            "library_files_removed",
+            "title",
+            "7",
+            "system:import",
+            json!({"change": "6f1c", "action": "delete", "title_id": 7, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "library_name": null, "bytes": 4200, "kept": null, "files": [{"name": "The Matrix (1999).mkv", "to": null}]}),
+        ),
     ]
 }
 

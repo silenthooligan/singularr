@@ -30,6 +30,7 @@
 //!   link (`singularr_platform::storage::tree`). The files read once are read again by their
 //!   version at each pass: a download that changed is examined again.
 
+pub mod changes;
 pub mod decide;
 pub mod evidence;
 pub mod examine;
@@ -323,6 +324,9 @@ pub async fn pass(deps: &ImportDeps) -> Result<Report, sqlx::Error> {
     // Before the steps: a replacement queued now is read at this pass's look.
     if let Err(e) = replacements::pass(deps).await {
         tracing::warn!(error = %e, "the pass over replacements did not finish");
+    }
+    if let Err(e) = changes::pass(deps).await {
+        tracing::warn!(error = %e, "the pass over changed library files did not finish");
     }
     let begun = std::time::Instant::now();
     let listings = decide::Listings::default();

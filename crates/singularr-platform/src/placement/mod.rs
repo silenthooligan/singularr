@@ -9,6 +9,8 @@ use uuid::Uuid;
 #[cfg(target_os = "linux")]
 mod filesystem;
 #[cfg(target_os = "linux")]
+mod moves;
+#[cfg(target_os = "linux")]
 pub use filesystem::{place, stage_input};
 
 #[cfg(target_os = "linux")]
@@ -143,6 +145,43 @@ pub const FOLDERS: u8 = 2;
 
 fn no_folders(folders: &u8) -> bool {
     *folders == 0
+}
+
+/// A library file to move, as the review saw it.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Moved {
+    pub from: PathBuf,
+    /// Its new name, in the same folder. None: aside, into the recovery folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<PathBuf>,
+    pub bytes: u64,
+    /// Its [`sampled_print`].
+    pub print: String,
+}
+
+/// Files of one library that move together: all of them, or none.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FileChange {
+    pub id: Uuid,
+    pub files: Vec<Moved>,
+    /// How many folders above a file set aside are removed once nothing is in them: the season's
+    /// and the title's. [`FOLDERS`] at most.
+    #[serde(default, skip_serializing_if = "no_folders")]
+    pub folders: u8,
+}
+
+/// The most files one change moves, and the most bytes its request takes on the worker's socket.
+pub const CHANGE_FILES: usize = 40;
+pub const CHANGE_BYTES: usize = 24 * 1024;
+
+impl FileChange {
+    /// Whether the worker's protocol can carry it.
+    pub fn fits(&self) -> bool {
+        self.files.len() <= CHANGE_FILES
+            && serde_json::to_vec(self).is_ok_and(|b| b.len() <= CHANGE_BYTES)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

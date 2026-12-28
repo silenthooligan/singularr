@@ -1,0 +1,512 @@
+//! A title's files in a Native library renamed and deleted by the owner (#650): reviewed first,
+//! moved together with what carries a video's name, kept after a deletion for the library's days,
+//! and taken back on request. The placement worker runs as its own process on the test's folders.
+use super::native_import::{FILM, Fx, OWNER, kinds_after, library, settle, video, write};
+use super::native_place::{act_state, entries, grow, with_worker};
+use super::native_replacements::{days_pass, held_film, read, rule};
+use super::{Area, Grant, StatusCode, call, granted, routes};
+use serde_json::{Value, json};
+use singularr::import;
+use std::path::{Path, PathBuf};
+
+const FOLDER: &str = "Films/Fixture Film (1999) {tmdb-4242}";
+const SERIES: &str = "Series/Fixture Show (2001) {tvdb-74343}";
+
+async fn allow(fx: &Fx, on: bool) {
+    let to = if on { "act" } else { "read" };
+    let body = json!({"actions": {"rename-files": to, "delete-files": to}});
+    let (status, _, detail) = call(
+        &routes::router(fx.st.clone()),
+        "PATCH",
+        "/api/v1/integrations/placement",
+        OWNER,
+        Some(&body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+}
+
+async fn known(fx: &Fx) {
+    sqlx::query(
+        "INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title,year) VALUES
+            ('movie:4242','movie',4242,'Fixture Film','fixture film',1999),
+            ('show:4343','show',4343,'Fixture Show','fixture show',2001)",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+}
+
+async fn monitor(fx: &Fx, library: &str, kind: &str, tmdb: i64) {
+    sqlx::query(
+        "INSERT INTO native_monitoring(library_id,kind,tmdb_id,monitored,set_by)
+         VALUES($1,$2,$3,true,'user:owner@example.com')",
+    )
+    .bind(library)
+    .bind(kind)
+    .bind(tmdb)
+    .execute(fx.pool())
+    .await
+    .unwrap();
+}
+
+/// Each monitoring choice: season, episode, monitored.
+async fn choices(fx: &Fx) -> Vec<(Option<i32>, Option<i32>, bool)> {
+    sqlx::query_as(
+        "SELECT season,episode,monitored FROM native_monitoring
+         ORDER BY season NULLS FIRST,episode NULLS FIRST",
+    )
+    .fetch_all(fx.pool())
+    .await
+    .unwrap()
+}
+
+/// The film's folder: a video under a release name, its subtitle, and a poster of its own.
+fn film_folder(fx: &Fx) -> PathBuf {
+    let folder = fx.movies.join(FOLDER);
+    video(&folder.join(format!("{FILM}.mkv")));
+    write(&folder.join(format!("{FILM}.en.srt")), b"1\n");
+    write(&folder.join("poster.jpg"), b"poster");
+    folder
+}
+
+fn names(folder: &Path) -> Vec<String> {
+    entries(folder).into_iter().map(|e| e.0).collect()
+}
+
+/// The path of a library's files, of the film or of the show's first season.
+fn path(library: &str) -> String {
+    format!("/api/v1/acquire/libraries/{library}/files")
+}
+
+fn film_files() -> String {
+    format!("{}?kind=movie&tmdb=4242", path("films"))
+}
+
+async fn post(fx: &Fx, path: &str, body: Option<&Value>, expected: StatusCode) -> Value {
+    let (status, _, answer) = call(
+        &routes::router(fx.st.clone()),
+        "POST",
+        path,
+        OWNER,
+        body.map(Value::to_string).as_deref(),
+    )
+    .await;
+    assert_eq!(status, expected, "{answer}");
+    answer
+}
+
+/// The change the owner confirms: these files as the review showed them.
+fn confirmed(review: &Value, action: &str, pick: impl Fn(&Value) -> bool) -> Value {
+    let files: Vec<Value> = review["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| pick(f))
+        .map(|f| json!({"path": f["path"], "review": f["review"]}))
+        .collect();
+    json!({"kind": review["kind"], "tmdb": review["tmdb"], "season": review["season"],
+        "action": action, "files": files})
+}
+
+async fn change(fx: &Fx, library: &str, body: &Value, expected: StatusCode) -> Value {
+    post(
+        fx,
+        &format!("{}/changes", path(library)),
+        Some(body),
+        expected,
+    )
+    .await
+}
+
+/// The library's changes, the newest first.
+async fn changes(fx: &Fx, library: &str) -> Vec<Value> {
+    let list = read(fx, &format!("{}/changes", path(library))).await;
+    list["rows"].as_array().unwrap().clone()
+}
+
+/// Every act of the worker sent and read, then the pass that takes note of it.
+async fn finish(fx: &Fx) {
+    for states in [&["pending"][..], &["sent", "unknown"][..]] {
+        let open: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM acts WHERE integration='placement' AND state=ANY($1) ORDER BY id",
+        )
+        .bind(states)
+        .fetch_all(fx.pool())
+        .await
+        .unwrap();
+        for id in open {
+            if states[0] == "pending" {
+                fx.deps.outbox.send(id).await.unwrap();
+            } else {
+                let (_, sends) = act_state(fx, id).await;
+                fx.deps.outbox.confirm(id, sends, 1).await.unwrap();
+            }
+        }
+    }
+    import::pass(&fx.deps).await.unwrap();
+}
+
+/// A review shows what a rename does and changes nothing. Confirmed, the video and its subtitle
+/// move together, the poster stays, and both names come back on request.
+#[tokio::test]
+async fn a_reviewed_rename_takes_the_subtitles_along_and_can_be_taken_back() {
+    let Some((fx, _top, _worker)) = with_worker("files_rename").await else {
+        return;
+    };
+    library(&fx, "films", "movie", "Films", true).await;
+    known(&fx).await;
+    let folder = film_folder(&fx);
+    let before = entries(&folder);
+
+    let review = read(&fx, &film_files()).await;
+    assert_eq!(review["canRename"], false, "off until the owner allows it");
+    let body = confirmed(&review, "rename", |_| true);
+    change(&fx, "films", &body, StatusCode::FORBIDDEN).await;
+    allow(&fx, true).await;
+    let review = read(&fx, &film_files()).await;
+    let file = &review["files"][0];
+    assert_eq!(review["files"].as_array().unwrap().len(), 1, "{review}");
+    assert_eq!(file["status"], "changed", "{review}");
+    assert_eq!(review["others"], 1, "the poster stays: {review}");
+    let to = file["proposed"].as_str().unwrap().to_string();
+    let subtitle = file["companions"][0]["proposed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(subtitle, to.replace(".mkv", ".en.srt"));
+    assert!(to.starts_with("Fixture Film (1999)"), "{to}");
+    assert_eq!(entries(&folder), before);
+
+    // Only the owner, whatever a key may do.
+    let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::All)]).await;
+    let key = [("authorization", token.as_str())];
+    let app = routes::router(fx.st.clone());
+    let (status, _, _) = call(&app, "GET", &film_files(), &key, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let body = confirmed(&review, "rename", |_| true);
+    let queued = change(&fx, "films", &body, StatusCode::ACCEPTED).await;
+    assert_eq!(queued["queued"], 1);
+    assert_eq!(changes(&fx, "films").await[0]["state"], "waiting");
+    // The same ask again waits for the first.
+    change(&fx, "films", &body, StatusCode::BAD_REQUEST).await;
+    finish(&fx).await;
+    let mut now = names(&folder);
+    let mut wanted = vec![to.clone(), subtitle.clone(), "poster.jpg".to_string()];
+    now.sort();
+    wanted.sort();
+    assert_eq!(now, wanted);
+    let row = changes(&fx, "films").await[0].clone();
+    assert_eq!(
+        (&row["state"], &row["goesAt"]),
+        (&json!("done"), &Value::Null),
+        "{row}"
+    );
+    assert_eq!(row["files"][0]["to"], json!(to));
+    assert_eq!(kinds_after(fx.pool(), "library_files_renamed").await, 1);
+    let review = read(&fx, &film_files()).await;
+    assert_eq!(review["files"][0]["status"], "unchanged", "{review}");
+
+    let undo = format!(
+        "/api/v1/acquire/file-changes/{}/undo",
+        row["id"].as_str().unwrap()
+    );
+    for _ in 0..2 {
+        post(&fx, &undo, None, StatusCode::ACCEPTED).await;
+    }
+    assert_eq!(changes(&fx, "films").await[0]["state"], "restoring");
+    finish(&fx).await;
+    assert_eq!(entries(&folder), before);
+    assert_eq!(changes(&fx, "films").await[0]["state"], "restored");
+    assert_eq!(kinds_after(fx.pool(), "library_files_restored").await, 1);
+    post(&fx, &undo, None, StatusCode::BAD_REQUEST).await;
+    fx.db.drop_db().await;
+}
+
+/// A deleted movie leaves its folder but not the disk: it comes back while its days run, with its
+/// monitoring, and is gone after them.
+#[tokio::test]
+async fn a_deleted_movie_is_kept_for_its_days_and_the_library_stops_looking() {
+    for back in [true, false] {
+        let Some((fx, _top, _worker)) = with_worker(&format!("files_delete_{back}")).await else {
+            return;
+        };
+        library(&fx, "films", "movie", "Films", true).await;
+        known(&fx).await;
+        monitor(&fx, "films", "movie", 4242).await;
+        allow(&fx, true).await;
+        let folder = film_folder(&fx);
+        let before = entries(&folder);
+        let review = read(&fx, &film_files()).await;
+        assert_eq!(review["files"][0]["monitored"], true, "{review}");
+        let mut body = confirmed(&review, "delete", |_| true);
+        body["stopLooking"] = json!(true);
+        change(&fx, "films", &body, StatusCode::ACCEPTED).await;
+        assert_eq!(
+            choices(&fx).await,
+            [(None, None, true)],
+            "not before it is done"
+        );
+        finish(&fx).await;
+        assert_eq!(names(&folder), ["poster.jpg"]);
+        assert_eq!(choices(&fx).await, [(None, None, false)]);
+        let row = changes(&fx, "films").await[0].clone();
+        assert_eq!(
+            (&row["state"], &row["stopped"], &row["goesAt"]),
+            (&json!("done"), &json!(true), &Value::Null),
+            "{row}"
+        );
+        let undo = format!(
+            "/api/v1/acquire/file-changes/{}/undo",
+            row["id"].as_str().unwrap()
+        );
+        // No days were set: it stays, however old. Then the days count from when they were set.
+        days_pass(&fx, 400).await;
+        import::pass(&fx.deps).await.unwrap();
+        rule(&fx, "films", json!({"keepDays": 7})).await;
+        days_pass(&fx, 6).await;
+        import::pass(&fx.deps).await.unwrap();
+        let row = changes(&fx, "films").await[0].clone();
+        assert!(row["goesAt"].is_string(), "{row}");
+        assert_eq!(row["state"], "done", "{row}");
+        if back {
+            post(&fx, &undo, None, StatusCode::ACCEPTED).await;
+            days_pass(&fx, 30).await;
+            import::pass(&fx.deps).await.unwrap();
+            finish(&fx).await;
+            assert_eq!(entries(&folder), before);
+            assert_eq!(choices(&fx).await, [(None, None, true)]);
+        } else {
+            days_pass(&fx, 1).await;
+            import::pass(&fx.deps).await.unwrap();
+            let row = changes(&fx, "films").await[0].clone();
+            assert_eq!(row["state"], "removed", "{row}");
+            assert_eq!(kinds_after(fx.pool(), "library_files_removed").await, 1);
+            post(&fx, &undo, None, StatusCode::BAD_REQUEST).await;
+            let kept = fx.movies.join(".singularr-recovery");
+            let left: Vec<_> = entries(&kept)
+                .into_iter()
+                .filter(|e| e.1.len() > 4096)
+                .map(|e| e.0)
+                .collect();
+            assert!(left.is_empty(), "the space is free: {left:?}");
+        }
+        fx.db.drop_db().await;
+    }
+}
+
+/// Every file of a season deleted: its folders go with it and come back with it, and the library
+/// stops looking for these episodes alone.
+#[tokio::test]
+async fn a_deleted_season_takes_its_empty_folders_and_only_its_episodes() {
+    let Some((fx, _top, _worker)) = with_worker("files_season").await else {
+        return;
+    };
+    library(&fx, "series", "show", "Series", true).await;
+    known(&fx).await;
+    monitor(&fx, "series", "show", 4343).await;
+    allow(&fx, true).await;
+    let show = fx.shows.join(SERIES);
+    for n in 1..=3 {
+        let name = format!("Fixture Show (2001) - S01E0{n} - Episode {n} [WEBDL-720p]-OLD.mkv");
+        video(&show.join("Season 01").join(name));
+    }
+    let before = names(&show);
+    let at = format!("{}?kind=show&tmdb=4343", path("series"));
+    let review = read(&fx, &at).await;
+    assert_eq!(
+        (&review["season"], &review["others"]),
+        (&json!(1), &json!(0)),
+        "{review}"
+    );
+    assert_eq!(review["files"].as_array().unwrap().len(), 3, "{review}");
+    // One episode first: the others stay, and so does their folder.
+    let mut body = confirmed(&review, "delete", |f| f["episodes"] == json!([2]));
+    body["stopLooking"] = json!(true);
+    change(&fx, "series", &body, StatusCode::ACCEPTED).await;
+    finish(&fx).await;
+    assert_eq!(names(&show.join("Season 01")).len(), 2);
+    assert_eq!(
+        choices(&fx).await,
+        [(None, None, true), (Some(1), Some(2), false)]
+    );
+
+    let review = read(&fx, &at).await;
+    let body = confirmed(&review, "delete", |_| true);
+    change(&fx, "series", &body, StatusCode::ACCEPTED).await;
+    finish(&fx).await;
+    assert!(!show.exists(), "nothing was left in it");
+    assert!(
+        fx.shows.join("Series").exists(),
+        "the library's own folder stays"
+    );
+    assert_eq!(choices(&fx).await.len(), 2, "still looked for");
+    for row in changes(&fx, "series").await {
+        let undo = format!(
+            "/api/v1/acquire/file-changes/{}/undo",
+            row["id"].as_str().unwrap()
+        );
+        post(&fx, &undo, None, StatusCode::ACCEPTED).await;
+        finish(&fx).await;
+    }
+    assert_eq!(names(&show), before);
+    assert_eq!(choices(&fx).await, [(None, None, true)]);
+    fx.db.drop_db().await;
+}
+
+/// What changed after the review, a name in use, a protected title and an import under way: the
+/// files stay, and each says why.
+#[tokio::test]
+async fn a_change_that_may_not_be_made_moves_nothing_and_says_why() {
+    let Some((fx, _top, _worker)) = with_worker("files_stay").await else {
+        return;
+    };
+    library(&fx, "films", "movie", "Films", true).await;
+    known(&fx).await;
+    allow(&fx, true).await;
+    let folder = film_folder(&fx);
+    let film = folder.join(format!("{FILM}.mkv"));
+
+    // Changed before the ask, and changed between the ask and the worker.
+    let review = read(&fx, &film_files()).await;
+    grow(&film, 10);
+    let body = confirmed(&review, "delete", |_| true);
+    change(&fx, "films", &body, StatusCode::BAD_REQUEST).await;
+    let review = read(&fx, &film_files()).await;
+    let to = review["files"][0]["proposed"].as_str().unwrap().to_string();
+    change(
+        &fx,
+        "films",
+        &confirmed(&review, "rename", |_| true),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    grow(&film, 10);
+    let before = entries(&folder);
+    finish(&fx).await;
+    assert_eq!(entries(&folder), before);
+    let row = changes(&fx, "films").await[0].clone();
+    assert_eq!(
+        (&row["state"], &row["problem"]),
+        (&json!("failed"), &json!("A file changed since the review")),
+        "{row}"
+    );
+
+    // The new name taken by the time the worker looks, and by the time of a review.
+    let review = read(&fx, &film_files()).await;
+    change(
+        &fx,
+        "films",
+        &confirmed(&review, "rename", |_| true),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    write(&folder.join(&to), b"another");
+    let before = entries(&folder);
+    finish(&fx).await;
+    assert_eq!(
+        entries(&folder),
+        before,
+        "all or none, and nothing overwritten"
+    );
+    assert_eq!(changes(&fx, "films").await[0]["problem"], "Name in use");
+    let review = read(&fx, &film_files()).await;
+    let mine = |f: &Value| f["name"].as_str().unwrap().starts_with(FILM);
+    let shown = review["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| mine(f))
+        .unwrap();
+    assert_eq!(shown["status"], "conflict", "{review}");
+    change(
+        &fx,
+        "films",
+        &confirmed(&review, "rename", mine),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    std::fs::remove_file(folder.join(&to)).unwrap();
+
+    // Protected: it may get its name, but it is not deleted.
+    sqlx::query("INSERT INTO processing_protections (kind,tmdb_id,reason,set_by) VALUES ('movie',4242,'Keep','user:owner')")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    let review = read(&fx, &film_files()).await;
+    assert!(review["files"][0]["kept"].is_string(), "{review}");
+    assert_eq!(review["files"][0]["status"], "changed", "{review}");
+    change(
+        &fx,
+        "films",
+        &confirmed(&review, "delete", |_| true),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    sqlx::query("DELETE FROM processing_protections")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+
+    // Another library, another kind, a title nobody holds.
+    let missing = format!("{}?kind=movie&tmdb=1", path("films"));
+    let app = routes::router(fx.st.clone());
+    for (path, expected) in [
+        (missing, StatusCode::NOT_FOUND),
+        (
+            format!("{}?kind=movie&tmdb=4242", path("none")),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("{}?kind=show&tmdb=4343", path("films")),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, _, answer) = call(&app, "GET", &path, OWNER, None).await;
+        assert_eq!(status, expected, "{answer}");
+    }
+    fx.db.drop_db().await;
+}
+
+/// A better file waits for the owner: the held file cannot be deleted under it but can get its
+/// name, and the import is decided again against the new name.
+#[tokio::test]
+async fn a_file_with_a_better_one_waiting_can_be_renamed_not_deleted() {
+    let Some((fx, _top, _worker)) = with_worker("files_waiting").await else {
+        return;
+    };
+    let folder = fx.movies.join(FOLDER);
+    held_film(&fx, "FILES1").await;
+    known(&fx).await;
+    allow(&fx, true).await;
+    let review = read(&fx, &film_files()).await;
+    let file = &review["files"][0];
+    assert_eq!(file["kept"], "An import is under way", "{review}");
+    change(
+        &fx,
+        "films",
+        &confirmed(&review, "delete", |_| true),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(file["status"], "changed", "{review}");
+    change(
+        &fx,
+        "films",
+        &confirmed(&review, "rename", |_| true),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    finish(&fx).await;
+    settle(&fx.deps).await;
+    assert_eq!(names(&folder), [file["proposed"].as_str().unwrap()]);
+    let held: String = sqlx::query_scalar(
+        "SELECT wait_reason FROM native_imports WHERE closed_at IS NULL AND state='decided'",
+    )
+    .fetch_one(fx.pool())
+    .await
+    .unwrap();
+    assert_eq!(held, "Upgrade held");
+    fx.db.drop_db().await;
+}

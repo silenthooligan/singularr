@@ -480,12 +480,12 @@ scope the saving of settings.
 
 Start with read access. Review the actions for each instance in **Settings → Integrations**. A setting in the environment or instance file can fix its permissions. Check the active permissions before allowing a viewer's requests to proceed automatically. An approved request can trigger search, download and import without another owner click.
 
-Use a comma-separated list to grant only the actions you need. The broad `act` setting excludes the following eight actions, which require explicit grants.
+Use a comma-separated list to grant only the actions you need. The broad `act` setting excludes the following ten actions, which require explicit grants.
 
 - Seerr requires `request` to send a request.
 - Radarr requires `manage-folders` to register a root. Changing the destination of one missing movie also needs `edit`. Neither folder action moves files.
 - Radarr import rules require `import-edit` and `edit` to change a movie, `delete-file` to recycle its file, or `mark-failed` to mark a grab failed. Recycling can remove media permanently. Check the manager's recycling settings and your backup first.
-- The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
+- The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `rename-files` and `delete-files` let the owner [rename or delete a title's files](profiles.md#rename-or-delete-files) in a library Singularr manages. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
 
 | Setting | Meaning |
 |---|---|
@@ -515,7 +515,7 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | Radarr | `edit` Change a movie's profile and folder. `manage-folders` Register an existing root, or with `edit` change the next destination of one missing movie. `import-edit`, `delete-file` and `mark-failed` control the import actions above. |
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
-| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `export-recording` and `replace-recording` control replacement and recording outputs as described above. |
+| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `rename-files`, `delete-files`, `export-recording` and `replace-recording` control replacement, changes to library files and recording outputs as described above. |
 
 With Seerr connected, **Jobs → Publisher ratings** shows the result of the latest batch.
 Singularr checks up to 12 titles per site every two minutes across movies, shows and Discover.

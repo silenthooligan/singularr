@@ -102,7 +102,7 @@ A profile has a one-line summary made from these answers. Its card shows the sum
 
 A **naming convention** has a template for each named thing: movie folder, movie file, series folder, season folder and episode file. A template is built from tokens picked from a list (title, year, edition, quality, dynamic range, audio, codec, release group, the ids), with literal text between them.
 
-- On a movie or show, open **Files** and choose **Preview names**. Select all files, one season or one file. The preview uses the saved local file rule. Without one, it identifies the Detailed preset as an example. It never reads a manager's settings. A rule that needs manager format settings shows why the file was skipped. Files found by a folder scan count toward conflicts and appear as Untracked.
+- On a movie or show, open **Files** and choose **Preview names**. Select all files, one season or one file. The preview uses the saved local file rule. Without one, it identifies the Detailed preset as an example. It never reads a manager's settings. A rule that needs manager format settings shows why the file was skipped. Files found by a folder scan count toward conflicts and appear as Untracked. The preview changes nothing. In a library Singularr manages, [Rename or delete](#rename-or-delete-files) applies the rule.
 - Each row shows a file's current and proposed names without its folder. Shared episode files appear once with all episode numbers. Movie editions and file extensions stay in the name. Conflicts include another catalog file in the same folder on that title or two files that would get the same name, even outside the selection.
 - **Copy name** copies a changed name. **Cancel** closes the preview. Neither action moves a file or saves a rule. The preview checks up to 2,000 catalog files for this title. If the list is incomplete, it marks changed names as skipped. Files outside the title or absent from the catalog are outside this check.
 - The preview in Rules is live and uses real files from the library. It shows the current name beside the template's name for a handful of titles. The titles can be changed.
@@ -189,21 +189,41 @@ A better file for a movie or episode you already hold waits as **Upgrade held** 
 
 1. In **Downloads → Wanted**, find the library under **Automatic search**.
 2. Set **Better files** to **Replace automatically** and choose **Replacements per day**.
-3. Choose how long to **Keep replaced originals**, then **Save** and confirm.
+3. Choose how long to **Keep replaced and deleted files**, then **Save** and confirm.
 
 | Setting | What it does |
 | --- | --- |
-| Better files | **Ask me first** leaves each better file waiting for you. **Replace automatically** runs the same checks as your own confirmation: the same cut or the same single episode, a better result in the quality profile, unchanged files and no protection. A file that does not pass keeps waiting, and the import says why. |
+| Better files | **Confirm each one** leaves each better file waiting for you. **Replace automatically** runs the same checks as your own confirmation: the same cut or the same single episode, a better result in the quality profile, unchanged files and no protection. A file that does not pass keeps waiting, and the import says why. |
 | Replacements per day | The limit in any 24 hours. The rest wait for room. A restart does not reset it. |
-| Keep replaced originals | **Always** deletes nothing. With a number of days, the original is deleted once they pass. A new number counts from the day you save it, for the originals already kept too. |
+| Keep replaced and deleted files | **No limit** removes nothing. With a number of days, a replaced original or a [deleted file](#rename-or-delete-files) is removed for good once they pass. A new number counts from the day you save it, for the files already kept too. |
 
-Each original is kept in `.singularr-recovery` below the library's folder, on the same disk, until it is deleted. Check free space before choosing a long time or a high limit.
+Each file is kept in `.singularr-recovery` below the library's folder, on the same disk, until it is removed. Check free space before choosing a long time or a high limit.
 
 **Replaced files** lists each replacement with its original. **Bring back** returns the original to its name and keeps the replacement in its place. That title is not replaced automatically again until you confirm a replacement yourself. An original that was already deleted cannot come back. If either file changed since, nothing is moved or deleted and the row says so.
 
-Setting the library back to **Ask me first** also stops a replacement that has not reached the placement worker.
+Setting the library back to **Confirm each one** also stops a replacement that has not reached the placement worker.
 
 Scripts can read `GET /api/v1/acquire/schedules/{library}/replacements` and bring an original back with `POST /api/v1/acquire/replacements/{act}/undo`, with the owner's session.
+
+## Rename or delete files
+
+In a library Singularr manages, open the title and choose **Rename or delete** beside **Files**. The placement worker makes the change. Switch on its **Rename a library's files** or **Delete a library's files** in **Settings → Integrations** first. Both are off until you do.
+
+1. Choose **Rename** or **Delete**. For a show, choose the season.
+2. Check the list and select the files. **Rename** starts with every file whose name differs from your saved file rule. **Delete** starts with none.
+3. When deleting, leave **Unmonitor this movie** or **Unmonitor these episodes** on unless you want them searched for again.
+4. Confirm with the button at the bottom. **Changes** shows when it is done.
+
+- Subtitles, artwork and other files that start with the video's name go with it. The list names them. Everything else in the folder stays.
+- A renamed file stays in its folder. A name already in use is a conflict and is not overwritten.
+- If a file changed after the list was read, nothing in its set moves. A change covers up to 40 files at a time, so a long season can take several.
+- A deleted file moves to `.singularr-recovery` and still takes up space. **Restore** brings it back, with its folder and its monitoring. It is removed for good after the days set for **Keep replaced and deleted files**. With **No limit** it stays.
+- A protected title cannot be deleted. Neither can a file with an import under way, or one whose replaced original is still kept.
+- Plex is asked to look at the folder when its scan action is on. Otherwise it notices at its own next scan.
+
+**Downloads → Wanted → Deleted files** lists every deletion a library still keeps.
+
+Scripts can read `GET /api/v1/acquire/libraries/{library}/files` and send the files with their `review` to `POST /api/v1/acquire/libraries/{library}/files/changes`, with the owner's session. `POST /api/v1/acquire/file-changes/{id}/undo` takes a change back.
 
 ## Following a series without Sonarr
 

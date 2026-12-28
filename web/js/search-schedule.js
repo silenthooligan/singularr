@@ -1,7 +1,7 @@
 /* What each library Singularr manages does by itself. Searches: off, a trial that sends nothing, or on; the live
    source it may ask and how often; for missing titles alone or upgrades too. Better files: asked or replaced, how
-   many a day, and how long a replaced original is kept. Then what the last search of each title came to, and the
-   files replaced, each with the way back. The owner's, on Wanted. Nothing is saved before Save. Requests and failed
+   many a day, and how long a replaced or deleted file is kept. Then what the last search of each title came to, and
+   the files replaced and deleted, each with the way back. The owner's, on Wanted. Nothing is saved before Save. Requests and failed
    downloads use the live source in every mode. */
 (() => {
   'use strict';
@@ -17,13 +17,13 @@
   const KEEP = [0, 3, 7, 14, 30, 90];
   /* A replaced file: its state in words. */
   const KEPT = { kept: ['Original kept', 'info'], returning: ['Returning', 'warn'], returned: ['Original back', 'ok'], removed: ['Original removed', 'mute'] };
-  const days = n => (n ? MQ.plural(n, 'day') : 'Always');
+  const days = n => (n ? MQ.plural(n, 'day') : 'No limit');
 
   MQ.searchSchedule = host => {
     let data = null, wanted = null, generation = 0, resultsRead = 0;
-    /* The library whose list is open, which list ('results' or 'replacements'), the outcome picked and the page. */
+    /* The library whose list is open, which list ('results', 'replacements' or 'deleted'), the outcome picked and the page. */
     const open = { library: null, list: null, outcome: null, page: 1 };
-    const lists = { results: () => results(), replacements: () => replacements() };
+    const lists = { results: () => results(), replacements: () => replacements(), deleted: () => deleted() };
     const draftKey = { liveSource: String, dailyLimit: Number, repeatHours: Number, upgrades: v => v === 'true', replaceMode: String, replaceLimit: Number, keepDays: Number };
     const saved = (l, key) => (key === 'keepDays' ? l.keepDays || 0 : l[key]);
     const libraries = () => (data?.libraries || []).filter(l => !wanted || wanted === 'all' || l.kind === wanted);
@@ -43,14 +43,17 @@
       const c = l.counts;
       return [c.held ? MQ.plural(c.held, 'better file waiting', 'better files waiting') : '',
         l.replaceMode === 'auto' ? `${fmt.num(c.replaced)} of ${fmt.num(l.replaceLimit)} replaced in 24 h` : '',
-        c.kept ? `${MQ.plural(c.kept, 'replaced file')} kept, ${fmt.size(c.keptBytes)}` : ''].filter(Boolean).join(' · ');
+        c.kept ? `${MQ.plural(c.kept, 'replaced file')} kept, ${fmt.size(c.keptBytes)}` : '',
+        c.deleted ? `${MQ.plural(c.deleted, 'deletion')} kept, ${fmt.size(c.deletedBytes)}` : ''].filter(Boolean).join(' · ');
     }
     function problems(l) {
       const blocked = !data.canReplace && (l.replaceMode === 'auto' || (l.keepDays && l.counts.kept));
+      const stays = !data.canDelete && l.keepDays && l.counts.deleted;
       return html`${l.problem && l.mode !== 'off' ? html`<p class="ss-problem" role="status">${MQ.stateDot('failed', 'Not searching')} ${l.problem}</p>` : ''}
-        ${blocked ? html`<p class="ss-problem" role="status">${MQ.stateDot('failed', 'Not replacing')} The placement worker may not replace files.
-          <a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations' })}">Open Integrations</a></p>` : ''}`;
+        ${blocked ? noAccess('Not replacing', 'replace') : ''}${stays ? noAccess('Not removing', 'delete') : ''}`;
     }
+    const noAccess = (state, verb) => html`<p class="ss-problem" role="status">${MQ.stateDot('failed', state)} The placement worker may not ${verb} files.
+      <a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations' })}">Open Integrations</a></p>`;
     function library(l) {
       const id = 'ss-' + l.library;
       const searched = l.revision > 0;
@@ -81,12 +84,12 @@
         <p class="ss-counts">${counts(l)}</p>
         <div class="ss-fields" role="group" aria-label="Replacements">
           <div class="mq-field"><label for="${id}-replace">Better files</label>
-            <select class="mq-input" id="${id}-replace" name="replaceMode">${pick('ask', l.replaceMode, 'Ask me first')}${pick('auto', l.replaceMode, 'Replace automatically')}</select>
+            <select class="mq-input" id="${id}-replace" name="replaceMode">${pick('ask', l.replaceMode, 'Confirm each one')}${pick('auto', l.replaceMode, 'Replace automatically')}</select>
             <small>From searches and requests</small></div>
           <div class="mq-field"><label for="${id}-replaces">Replacements per day</label>
             <input class="mq-input" id="${id}-replaces" name="replaceLimit" type="number" inputmode="numeric" min="1" max="200" required value="${l.replaceLimit}"${MQ.raw(l.replaceMode === 'auto' ? '' : ' disabled')}>
             <small>Without asking</small></div>
-          <div class="mq-field"><label for="${id}-keep">Keep replaced originals</label>
+          <div class="mq-field"><label for="${id}-keep">Keep replaced and deleted files</label>
             <select class="mq-input" id="${id}-keep" name="keepDays">${keeps.map(n => pick(n, kept, days(n)))}</select>
             <small data-ss-keep>${keepSays(kept)}</small></div>
         </div>
@@ -94,10 +97,11 @@
         ${problems(l)}
         <div class="ss-actions"><button type="submit" class="mq-btn mq-btn--primary" disabled>Save</button>
           <button type="button" class="mq-btn" data-ss-open="results" aria-expanded="${shown('results')}"${MQ.raw(searched ? '' : ' hidden')}>Results</button>
-          <button type="button" class="mq-btn" data-ss-open="replacements" aria-expanded="${shown('replacements')}"${MQ.raw(l.counts.kept || l.counts.replaced || searched ? '' : ' hidden')}>Replaced files</button></div>
+          <button type="button" class="mq-btn" data-ss-open="replacements" aria-expanded="${shown('replacements')}"${MQ.raw(l.counts.kept || l.counts.replaced || searched ? '' : ' hidden')}>Replaced files</button>
+          <button type="button" class="mq-btn" data-ss-open="deleted" aria-expanded="${shown('deleted')}"${MQ.raw(l.counts.deleted ? '' : ' hidden')}>Deleted files</button></div>
         <div data-ss-list${MQ.raw(open.library === l.library ? '' : ' hidden')}></div></form>`;
     }
-    const keepSays = n => (n ? 'Then deleted' : 'Never deleted');
+    const keepSays = n => (n ? 'Then removed for good' : 'Never removed');
     function draw() {
       const rows = libraries();
       host.hidden = !rows.length;
@@ -127,7 +131,7 @@
       }
       /* What starts to happen to files, said before it does. */
       const says = [to.replaceMode === 'auto' && l.replaceMode !== 'auto' ? `Better files replace the ones in ${l.name}, up to ${to.replaceLimit} a day` : '',
-        to.keepDays && to.keepDays !== saved(l, 'keepDays') ? `Replaced originals are deleted after ${days(to.keepDays)}` : ''].filter(Boolean);
+        to.keepDays && to.keepDays !== saved(l, 'keepDays') ? `Replaced and deleted files are removed for good after ${days(to.keepDays)}` : ''].filter(Boolean);
       if (says.length && !await MQ.ask('Save these settings?', says.join('. '), 'Save', to.keepDays ? { danger: true } : {})) return;
       const button = $('[type="submit"]', form);
       button.disabled = true;
@@ -197,7 +201,7 @@
         <td data-label="Replacement">${r.installed}<small>${fmt.size(r.bytes)} · ${r.reason}</small></td>
         <td data-label="Replaced original">${r.original}<small>${fmt.size(r.originalBytes)}</small></td>
         <td><span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${label}</span>
-          <small title="${fmt.datetime(r.replacedAt)}">${r.automatic ? 'Replaced automatically' : 'Replaced by you'} ${fmt.rel(r.replacedAt)}</small>
+          <small title="${fmt.datetime(r.replacedAt)}">${r.automatic ? 'Replaced automatically' : 'Replaced manually'} ${fmt.rel(r.replacedAt)}</small>
           ${r.goesAt ? html`<small>${r.state === 'returned' ? 'Replacement' : 'Original'} kept until ${fmt.datetime(r.goesAt)}</small>` : ''}
           ${r.problem ? html`<small>${r.problem}</small>` : ''}
           ${r.state === 'kept' ? html`<button type="button" class="mq-btn mq-btn--sm" data-ss-back="${r.act}" data-name="${r.original}"${MQ.raw(data.canReplace ? '' : ' disabled')} aria-label="Bring back ${r.original}">Bring back</button>` : ''}</td></tr>`;
@@ -224,6 +228,36 @@
       const r = await MQ.send('POST', `/acquire/replacements/${button.dataset.ssBack}/undo`);
       MQ.toast(r.ok ? 'Bringing the original back' : r.data?.detail || r.data?.title || "Couldn't bring the original back", r.ok ? 'ok' : 'bad');
       if (open.list === 'replacements') replacements();
+    }
+
+    function deletion(c, l) {
+      const row = MQ.fileChange(c);
+      return html`<tr><td><a class="mq-link" href="${MQ.to('title', { id: `${l.kind}-${c.tmdb}`, library: l.library }, { at: 'library' })}">${c.title}</a></td>
+        <td>${row.what}</td><td>${fmt.size(c.bytes)}</td>
+        <td>${row.state}<small title="${fmt.datetime(c.doneAt)}">${fmt.rel(c.doneAt)}</small>${row.until ? html`<small>${row.until}</small>` : ''}${c.problem ? html`<small>${c.problem}</small>` : ''}
+          ${row.back ? html`<button type="button" class="mq-btn mq-btn--sm" data-ss-restore="${c.id}"${MQ.raw(data.canDelete ? '' : ' disabled')} aria-label="Restore ${c.title}">Restore</button>` : ''}</td></tr>`;
+    }
+    async function deleted() {
+      const id = open.library, seq = ++resultsRead;
+      const l = data.libraries.find(x => x.library === id);
+      const list = panel(id) && $('[data-ss-list]', panel(id));
+      if (!l || !list) return;
+      begin(list);
+      try {
+        const page = await MQ.fetchJson(`/acquire/libraries/${encodeURIComponent(id)}/files/changes?kept=true&page=${open.page}`, { tries: 1 });
+        if (seq !== resultsRead || open.library !== id || open.list !== 'deleted') return;
+        list.innerHTML = String(html`${page.rows.length ? html`<div class="ss-table ss-table--deleted"><table aria-label="Deleted files">
+          <thead><tr><th>${l.kind === 'show' ? 'Show' : 'Movie'}</th><th>File</th><th>Size</th><th>State</th></tr></thead>
+          <tbody>${page.rows.map(c => deletion(c, l))}</tbody></table></div>` : html`<p>No deleted files</p>`}${pages(page)}`);
+      } catch {
+        if (seq === resultsRead) list.innerHTML = String(html`<p role="status">Couldn't load deleted files <button type="button" class="mq-link" data-ss-again>Retry</button></p>`);
+      }
+    }
+    async function restore(button) {
+      button.disabled = true;
+      const r = await MQ.send('POST', `/acquire/file-changes/${encodeURIComponent(button.dataset.ssRestore)}/undo`);
+      MQ.toast(r.ok ? 'Restoring files' : r.data?.detail || r.data?.title || "Couldn't restore the files", r.ok ? 'ok' : 'bad');
+      if (open.list === 'deleted') deleted();
     }
 
     async function load() {
@@ -265,6 +299,7 @@
         Object.assign(open, { library: same ? null : id, list: same ? null : b.dataset.ssOpen, outcome: null, page: 1 });
         if (open.library) { b.setAttribute('aria-expanded', 'true'); lists[open.list](); }
       } else if (b.dataset.ssBack) back(b);
+      else if (b.dataset.ssRestore) restore(b);
       else if ('ssOutcome' in b.dataset) { Object.assign(open, { outcome: b.dataset.ssOutcome || null, page: 1 }); results(); }
       else if (b.dataset.ssPage) { open.page = Number(b.dataset.ssPage); lists[open.list](); }
       else if ('ssAgain' in b.dataset) lists[open.list]();

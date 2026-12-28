@@ -898,6 +898,9 @@
   }
 
   const previewButton = hasFiles => MQ.live && hasFiles ? html`<button type="button" class="mq-btn mq-btn--sm" data-rename-preview>Preview names</button>` : '';
+  /* Renamed or deleted from here in the libraries Singularr manages: a title they hold, or held. */
+  const filesButton = t => (MQ.live && MQ.caller?.kind === 'owner' && monitors(t)
+    ? html`<button type="button" class="mq-btn mq-btn--sm" data-title-files>Rename or delete</button>` : '');
 
   /* The server checks neighbors across the title before we filter, so selecting
      a single file cannot hide a conflict. Keep one row per physical copy. */
@@ -999,9 +1002,9 @@
     const radarr = folderManager(t);
     const monitoring = html`${radarr ? html`<div class="mf-title"><b>Managed by Radarr · ${radarr.name}</b>
       <button type="button" class="mq-btn mq-btn--sm" data-radarr-folder="${radarr.id}">Change movie folder</button></div>` : ''}${placedFiles(t)}${protectionLine(t)}${monitors(t) ? html`<div data-monitoring></div><div data-failed-releases></div>` : ''}`;
-    if (t.placedFiles?.length && !rows.length && matchMedia('(min-width: 901px)').matches) return band('library', 'Files', monitoring);
-    if (plexOnly(t) && !rows.some(r => !r.missing)) return band('library', 'Files', html`${monitoring}<p class="mq-file-summary">${plexLibraries(lib)} <span>File details unknown</span></p>`);
-    if (!lib || !rows.length) return band('library', 'Files', html`${monitoring}<div class="mq-files-empty">${askBox(t)}</div>`);
+    if (t.placedFiles?.length && !rows.length && matchMedia('(min-width: 901px)').matches) return band('library', 'Files', monitoring, { tools: filesButton(t) });
+    if (plexOnly(t) && !rows.some(r => !r.missing)) return band('library', 'Files', html`${monitoring}<p class="mq-file-summary">${plexLibraries(lib)} <span>File details unknown</span></p>`, { tools: filesButton(t) });
+    if (!lib || !rows.length) return band('library', 'Files', html`${monitoring}<div class="mq-files-empty">${askBox(t)}</div>`, { tools: filesButton(t) });
     const real = rows.filter(r => !r.missing);
     const bytes = real.every(f => f.size > 0) ? real.reduce((n, f) => n + f.size, 0) : null;
     const missing = rows.filter(row => row.missing);
@@ -1011,7 +1014,7 @@
       ${otherRuns(t, real)}</div>
       ${MQ.live && lib.manager ? html`<div data-companions aria-live="polite"></div>` : ''}
       ${!real.length ? html`<button type="button" class="mq-file-details-btn" data-library-open>Library details</button>` : ''}`, {
-        count: real.length, tools: html`${real.length > 1 && bytes ? html`<small class="mq-copy-total">${fileSize(bytes)} total</small>` : ''}${previewButton(real.length)}`,
+        count: real.length, tools: html`${real.length > 1 && bytes ? html`<small class="mq-copy-total">${fileSize(bytes)} total</small>` : ''}${previewButton(real.length)}${filesButton(t)}`,
       });
   }
   function wireFiles(t, root) {
@@ -1140,7 +1143,7 @@
       <details class="mq-episode-inventory"${raw(opened ? ' open' : '')}><summary>Browse seasons and episodes${seasons ? html`<span>${MQ.plural(seasons, 'season')}</span>` : ''}</summary>
         <div id="seasons"></div>${folderLine(lib, true)}
         ${tracked ? MQ.kv([['Quality profile', lib.profile], ['Monitored', lib.monitored == null || monitors(t) ? '' : lib.monitored ? 'Yes' : 'No'],
-          ['Added', fmt.date(lib.added)], ['Plays', lib.plays ? fmt.num(lib.plays.count) : '']]) : ''}</details>`, { tools: previewButton(lib && (counts.have || lib.have || t.seasons?.some(s => s.have || s.inLibrary?.length))) });
+          ['Added', fmt.date(lib.added)], ['Plays', lib.plays ? fmt.num(lib.plays.count) : '']]) : ''}</details>`, { tools: html`${previewButton(lib && (counts.have || lib.have || t.seasons?.some(s => s.have || s.inLibrary?.length)))}${filesButton(t)}` });
   }
   function wireSeasons(t, root) {
     const host = $('#seasons', root); if (!host) return;
@@ -1645,6 +1648,8 @@
         if (manager && manager.id === e.currentTarget.dataset.radarrFolder) MQ.managerFolders(manager.id,'movie',Number(id.slice(6)));
       });
       $('[data-rename-preview]', root)?.addEventListener('click', () => previewNames(t));
+      $('[data-title-files]', root)?.addEventListener('click', () => MQ.titleFiles({ kind, tmdb: Number(t.id.replace(/^\D+/, '')), title: t.title,
+        libraries: monitorLibraries(), library: chosen || mon.library, season: show && MQ.hash.get('season') ? Number(MQ.hash.get('season')) : null }));
       wireMonitoring(t, root);
       wireFailed(t, root);
       wireHistory(t, root);

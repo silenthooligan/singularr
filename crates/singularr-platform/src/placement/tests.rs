@@ -3,6 +3,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+mod moves;
+
 struct Library(PathBuf);
 impl Drop for Library {
     fn drop(&mut self) {

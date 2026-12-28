@@ -27,6 +27,9 @@
   .ss-table--files :is(th, td):nth-child(2) { inline-size: 31%; }
   .ss-table--files :is(th, td):nth-child(4) { inline-size: 20%; }
   .ss-table--files .mq-btn { margin-block-start: 6px; }
+  .ss-table--deleted :is(th, td):nth-child(2) { inline-size: 42%; }
+  .ss-table--deleted :is(th, td):nth-child(4) { inline-size: 20%; }
+  .ss-table--deleted .mq-btn { margin-block-start: 6px; }
   @media (max-width: 900px) {
     .ss-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); justify-content: stretch; }
     .ss-fields > :first-child, .ss-fields > :nth-child(4) { grid-column: 1 / -1; }

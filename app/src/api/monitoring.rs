@@ -8,6 +8,7 @@
 //! the title leaves the catalog only when nothing else holds it. No file is ever touched.
 
 mod backlog;
+mod files;
 mod schedule;
 mod series;
 mod transfer;
@@ -934,6 +935,15 @@ pub fn router() -> Router<AppState> {
             "/acquire/replacements/{act}/undo",
             axum::routing::post(schedule::replacement_undo),
         )
+        .route("/acquire/libraries/{library}/files", get(files::read))
+        .route(
+            "/acquire/libraries/{library}/files/changes",
+            get(files::list).post(files::change),
+        )
+        .route(
+            "/acquire/file-changes/{id}/undo",
+            axum::routing::post(files::undo),
+        )
         .route(
             "/titles/{id}/monitoring",
             get(monitoring_get)
@@ -953,6 +963,10 @@ pub fn router() -> Router<AppState> {
         schedule::results,
         schedule::replacements,
         schedule::replacement_undo,
+        files::read,
+        files::change,
+        files::list,
+        files::undo,
         monitoring_get,
         monitoring_put,
         monitoring_delete
@@ -964,6 +978,10 @@ pub fn router() -> Router<AppState> {
         schedule::ScheduleRequest,
         schedule::ScheduleResults,
         schedule::Replacements,
+        crate::import::changes::LibraryFiles,
+        crate::import::changes::FileChangeAsk,
+        files::FileChangesQueued,
+        files::FileChanges,
         SeriesCalendar,
         TitleMonitoring,
         LibraryMonitoring,

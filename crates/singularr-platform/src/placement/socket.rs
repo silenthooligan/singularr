@@ -1,5 +1,5 @@
 //! Local IPC. Only the dedicated process needs writable library mounts or a recovery journal.
-use super::{Placement, Receipt, WriterRoots};
+use super::{FileChange, Placement, Receipt, WriterRoots};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Error, Read, Write};
@@ -45,6 +45,20 @@ enum Request {
         placement: Placement,
         begin: bool,
     },
+    /// Move library files together. `begin` false only finishes a change already begun.
+    Change {
+        change: FileChange,
+        begin: bool,
+    },
+    /// Take such a change back. `begin` false only finishes one already begun.
+    UndoChange {
+        change: FileChange,
+        begin: bool,
+    },
+    /// Remove for good the files such a change set aside.
+    PurgeChange {
+        change: FileChange,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -63,6 +77,7 @@ enum Reply {
         bytes: u64,
     },
     Undone,
+    Changed,
     /// A status the worker could not read for a reason that may pass, in its words: the
     /// placement may still be under way, and the next read answers.
     Unread {
@@ -297,6 +312,54 @@ pub fn undo(socket: &Path, placement: &Placement, begin: bool) -> io::Result<boo
     }
 }
 
+/// What the worker said to a change of library files or to its way back: true once it is done, false
+/// while it is at it. A definite no is `InvalidData`, one never begun `NotConnected`.
+fn moved(reply: Reply) -> io::Result<bool> {
+    match reply {
+        Reply::Changed => Ok(true),
+        Reply::Pending => Ok(false),
+        Reply::Absent => Err(Error::new(
+            io::ErrorKind::NotConnected,
+            "The worker has no record of this change",
+        )),
+        Reply::Review { message } => Err(Error::new(io::ErrorKind::InvalidData, message)),
+        Reply::Unread { message } => Err(Error::other(Unread(message))),
+        _ => Err(Error::other("unexpected placement worker response")),
+    }
+}
+
+/// Move library files together, all of them or none. `begin` false starts nothing and only finishes
+/// what was begun.
+pub fn change(socket: &Path, change: &FileChange, begin: bool) -> io::Result<bool> {
+    let change = change.clone();
+    moved(request(socket, Request::Change { change, begin })?)
+}
+
+/// Take such a change back: every file returns to its name. `begin` as for [`change`].
+pub fn undo_change(socket: &Path, change: &FileChange, begin: bool) -> io::Result<bool> {
+    let change = change.clone();
+    moved(request(socket, Request::UndoChange { change, begin })?)
+}
+
+/// Remove for good the files a change set aside. Answers the bytes this call removed.
+pub fn purge_change(socket: &Path, change: &FileChange) -> io::Result<u64> {
+    let change = change.clone();
+    match request(socket, Request::PurgeChange { change })? {
+        Reply::Released { bytes } => Ok(bytes),
+        Reply::Pending => Err(Error::new(
+            io::ErrorKind::WouldBlock,
+            "The change is in progress",
+        )),
+        Reply::Absent => Err(Error::new(
+            io::ErrorKind::NotConnected,
+            "The worker has no record of this change",
+        )),
+        Reply::Review { message } => Err(Error::new(io::ErrorKind::InvalidData, message)),
+        Reply::Unread { message } => Err(Error::other(Unread(message))),
+        _ => Err(Error::other("unexpected placement worker response")),
+    }
+}
+
 /// The connections being read at once. One more is closed unread until one of them is read: a
 /// connection whose request is read, including a queued Place, holds no slot.
 const CONNECTIONS: usize = 64;
@@ -355,7 +418,11 @@ fn take(
 ) -> io::Result<()> {
     let placing = match &request {
         Request::Place { placement } => Some(placement.id),
-        Request::Release { .. } | Request::Undo { .. } => None,
+        Request::Release { .. }
+        | Request::Undo { .. }
+        | Request::Change { .. }
+        | Request::UndoChange { .. }
+        | Request::PurgeChange { .. } => None,
         _ => return answer(socket, request, roots, taken),
     };
     // Keep admission and the pending count together. A fast writer cannot
@@ -454,6 +521,21 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
                 }
             }
         }
+        Request::Change { change, begin } => settled(
+            change.id,
+            super::moves::change(roots, &change, begin),
+            |()| Reply::Changed,
+        ),
+        Request::UndoChange { change, begin } => {
+            settled(change.id, super::moves::undo(roots, &change, begin), |()| {
+                Reply::Changed
+            })
+        }
+        Request::PurgeChange { change } => {
+            settled(change.id, super::moves::purge(roots, &change), |bytes| {
+                Reply::Released { bytes }
+            })
+        }
         Request::Release { placement } => match super::filesystem::release(roots, &placement) {
             Ok(bytes) => Reply::Released { bytes },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
@@ -462,6 +544,25 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
                 message: e.to_string(),
             },
         },
+    }
+}
+
+/// The reply to a change of library files. Only a definite answer is one to review: any other error
+/// may pass, and the next request answers.
+fn settled<T>(id: Uuid, done: io::Result<T>, reply: impl FnOnce(T) -> Reply) -> Reply {
+    match done {
+        Ok(done) => reply(done),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => Reply::Absent,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Reply::Review {
+            message: e.to_string(),
+        },
+        Err(e) => {
+            tracing::warn!(change = %id, error = %e, "a change of library files was not finished");
+            Reply::Unread {
+                message: e.to_string(),
+            }
+        }
     }
 }
 

@@ -125,6 +125,9 @@ mod native_auto_search;
 mod native_catalog;
 #[path = "db_cases/native_decision.rs"]
 mod native_decision;
+#[cfg(target_os = "linux")]
+#[path = "db_cases/native_files.rs"]
+mod native_files;
 #[path = "db_cases/native_flows_down.rs"]
 mod native_flows_down;
 #[path = "db_cases/native_fulfillments_down.rs"]
@@ -144,7 +147,6 @@ mod native_monitoring_holds;
 mod native_place;
 #[path = "db_cases/native_plex_files.rs"]
 mod native_plex_files;
-#[cfg(target_os = "linux")]
 #[path = "db_cases/native_replacements.rs"]
 mod native_replacements;
 #[path = "db_cases/native_requests.rs"]

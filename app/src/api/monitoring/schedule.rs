@@ -3,7 +3,7 @@
 //! download client, and replaces files, with nobody at the page.
 use super::*;
 use crate::acquire::schedule::{self, Settings};
-use crate::engines::access::{PLACE, PLACEMENT, REPLACE_IMPORT};
+use crate::engines::access::{DELETE_FILES, PLACE, PLACEMENT, REPLACE_IMPORT};
 use crate::import::replacements::{self as replaced, GOES_AT, MADE};
 
 const PAGE: i64 = 25;
@@ -18,6 +18,8 @@ pub(super) struct SearchSchedules {
     /// Both placement actions, place and replace-import, are on. Without them nothing is replaced,
     /// brought back or removed.
     can_replace: bool,
+    /// The placement worker may delete library files, and remove them after their days.
+    can_delete: bool,
 }
 
 /// One library's schedule. Without a saved one it is off, with revision 0.
@@ -44,7 +46,7 @@ struct LibrarySchedule {
     replace_mode: String,
     /// Files replaced without asking in any 24 hours.
     replace_limit: i32,
-    /// Days a replaced original is kept. None: it is never removed.
+    /// Days a replaced or deleted file is kept. None: it is never removed.
     keep_days: Option<i32>,
     revision: i64,
     changed_at: Option<DateTime<Utc>>,
@@ -79,7 +81,14 @@ struct ScheduleCounts {
     /// Replaced files still kept, and their size.
     kept: i64,
     kept_bytes: i64,
+    /// Deletions whose files are still kept, and their size.
+    deleted: i64,
+    deleted_bytes: i64,
 }
+
+/// A deletion whose files can still come back.
+const DELETED: &str =
+    "action='delete' AND done_at IS NOT NULL AND undone_at IS NULL AND purged_at IS NULL";
 
 async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCounts, sqlx::Error> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -99,7 +108,11 @@ async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCoun
             (SELECT count(*) FROM native_replacements
              WHERE library_id=$1 AND released_at IS NULL) AS kept,
             (SELECT coalesce(sum(CASE WHEN undone_at IS NULL THEN original_bytes ELSE bytes END),0)
-             ::bigint FROM native_replacements WHERE library_id=$1 AND released_at IS NULL) AS kept_bytes
+             ::bigint FROM native_replacements WHERE library_id=$1 AND released_at IS NULL) AS kept_bytes,
+            (SELECT count(*) FROM native_file_changes
+             WHERE library_id=$1 AND {DELETED}) AS deleted,
+            (SELECT coalesce(sum(bytes),0)::bigint FROM native_file_changes
+             WHERE library_id=$1 AND {DELETED}) AS deleted_bytes
          FROM native_search_checks WHERE library_id=$1"
     )))
     .bind(library)
@@ -182,6 +195,7 @@ pub(super) async fn schedules(
             sources,
             can_replace: s.engines.access.allows(PLACEMENT, PLACE)
                 && s.engines.access.allows(PLACEMENT, REPLACE_IMPORT),
+            can_delete: s.engines.access.allows(PLACEMENT, DELETE_FILES),
         }),
     ))
 }
@@ -208,7 +222,7 @@ pub(super) struct ScheduleRequest {
     /// 1 to 200. Left out: as saved.
     #[serde(default)]
     replace_limit: Option<i32>,
-    /// 1 to 365, or 0 to keep every original. Left out: as saved.
+    /// 1 to 365, or 0 to keep every replaced or deleted file. Left out: as saved.
     #[serde(default)]
     keep_days: Option<i32>,
 }

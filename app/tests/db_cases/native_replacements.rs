@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 const SCHEDULES: &str = "/api/v1/acquire/schedules";
 
-async fn read(fx: &Fx, path: &str) -> Value {
+pub(super) async fn read(fx: &Fx, path: &str) -> Value {
     let (status, _, answer) = call(&routes::router(fx.st.clone()), "GET", path, OWNER, None).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     answer
@@ -34,7 +34,7 @@ async fn schedule(fx: &Fx, library: &str) -> Value {
 }
 
 /// Save a library's settings with these changed, its searches off.
-async fn rule(fx: &Fx, library: &str, change: Value) {
+pub(super) async fn rule(fx: &Fx, library: &str, change: Value) {
     let now = schedule(fx, library).await;
     let mut body = json!({"revision": now["revision"], "mode": "off", "liveSource": "none",
         "dailyLimit": 50, "repeatHours": 72});
@@ -96,7 +96,7 @@ fn old_film(fx: &Fx) -> PathBuf {
 }
 
 /// A better file of the film waiting beside its original, with the original's bytes.
-async fn held_film(fx: &Fx, hash: &str) -> Vec<u8> {
+pub(super) async fn held_film(fx: &Fx, hash: &str) -> Vec<u8> {
     let original = old_film(fx);
     video(&original);
     let bytes = grow(&original, 320);
@@ -143,10 +143,11 @@ async fn kept(fx: &Fx) -> (i64, Placement, PathBuf) {
 }
 
 /// Move what the days are counted from into the past.
-async fn days_pass(fx: &Fx, days: i32) {
+pub(super) async fn days_pass(fx: &Fx, days: i32) {
     for sql in [
         "UPDATE native_replacements SET replaced_at=replaced_at-make_interval(days=>$1),
             undone_at=undone_at-make_interval(days=>$1),tried_at=NULL",
+        "UPDATE native_file_changes SET done_at=done_at-make_interval(days=>$1),tried_at=NULL",
         "UPDATE native_search_schedules SET keep_since=keep_since-make_interval(days=>$1)",
     ] {
         sqlx::query(sql)

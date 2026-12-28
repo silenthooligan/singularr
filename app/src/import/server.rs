@@ -141,7 +141,11 @@ fn folder_of(f: &FileRow) -> Option<String> {
 /// path than the workspace does: only the destination's Plex folder says where. `None`: no
 /// destination of the library holds the file, and nothing is asked.
 fn target(f: &FileRow, destinations: &[LibraryDestination]) -> Option<Option<String>> {
-    let folder = folder_of(f)?;
+    seen_by_plex(&folder_of(f)?, destinations)
+}
+
+/// The same for a folder.
+fn seen_by_plex(folder: &str, destinations: &[LibraryDestination]) -> Option<Option<String>> {
     let (rest, d) = destinations
         .iter()
         .filter_map(|d| {
@@ -456,6 +460,57 @@ pub(super) async fn look_at(
     let last = store::scans(&deps.pool, row.id, ACTOR).await?.last_attempt;
     for (n, folder) in folders.iter().enumerate() {
         let act = scan_act(row, &at, folder.as_deref(), last + n as i64 + 1, ACTOR);
+        match deps.outbox.enqueue(tx, act).await {
+            // One of the folder is open already.
+            Ok(_) | Err(crate::core::outbox::EnqueueError::Mismatch(_)) => {}
+            Err(crate::core::outbox::EnqueueError::Db(e)) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Ask Plex to look at folders of a library whose files changed names, went or came back: where a
+/// scan is allowed, once for each. Without it, Plex's own look or the next sync finds the change.
+pub(super) async fn look_in(
+    deps: &ImportDeps,
+    tx: &mut crate::core::journal::JournalTx,
+    library: &defined::DefinedLibrary,
+    about: (&str, &str, Option<i64>),
+    folders: &BTreeSet<String>,
+) -> Result<(), sqlx::Error> {
+    let (key, title, title_id) = about;
+    let Some(at) = &library.definition.plex_source else {
+        return Ok(());
+    };
+    if !deps.access.allows(&at.source, plex::SCAN) {
+        return Ok(());
+    }
+    let mut seen: BTreeSet<Option<String>> = folders
+        .iter()
+        .filter_map(|f| seen_by_plex(f, &library.definition.destinations))
+        .collect();
+    if seen.contains(&None) {
+        seen = BTreeSet::from([None]);
+    }
+    for (n, folder) in seen.iter().enumerate() {
+        let act = NewAct {
+            integration: at.source.clone(),
+            kind: plex::KIND.to_string(),
+            action: plex::SCAN.to_string(),
+            key: format!("{key}:scan:{}", n + 1),
+            ask: None,
+            open_key: Some(format!(
+                "scan:{}:{}:{}",
+                at.source,
+                at.section,
+                folder.as_deref().unwrap_or_default()
+            )),
+            request: json!({"section": at.section, "folder": folder, "title": title,
+                "library": library.id}),
+            subject: title_id.map(|id| ("title".to_string(), id.to_string())),
+            actor: ACTOR.to_string(),
+            caused_by: None,
+        };
         match deps.outbox.enqueue(tx, act).await {
             // One of the folder is open already.
             Ok(_) | Err(crate::core::outbox::EnqueueError::Mismatch(_)) => {}

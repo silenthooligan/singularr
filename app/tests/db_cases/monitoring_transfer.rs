@@ -233,6 +233,10 @@ async fn episodes_require_complete_identity_and_later_changes_block_recovery() {
     )
     .await;
     assert_eq!(data["items"][0]["transferred"], false);
+    sqlx::raw_sql(include_str!("../../rollback/0130_library_file_changes.sql"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
     sqlx::raw_sql(include_str!("../../rollback/0129_library_replacements.sql"))
         .execute(&db.pool)
         .await

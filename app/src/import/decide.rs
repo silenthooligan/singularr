@@ -56,6 +56,23 @@ impl Probes {
             held.insert(path, (version, probed));
         }
     }
+
+    /// What a held video's probe read, kept while the video's version stands. `None`: it cannot be
+    /// probed.
+    pub(super) async fn read(
+        &self,
+        file: &std::fs::File,
+        full: &Path,
+        version: &str,
+    ) -> Option<Probed> {
+        let key = full.display().to_string();
+        if let Some(probed) = self.get(&key, version) {
+            return Some(probed);
+        }
+        let probed = examine::summarize(&examine::probe(file, full).await.ok()?)?;
+        self.put(key, version.to_string(), probed.clone());
+        Some(probed)
+    }
 }
 
 /// The provider ids a folder or file name tags: `{tmdb-603}`, `[tmdbid-603]`, `[tvdbid=81189]`,
@@ -119,7 +136,7 @@ fn destination_below(d: &LibraryDestination) -> String {
     d.relative.trim_matches('/').to_string()
 }
 
-fn join(a: &str, b: &str) -> String {
+pub(super) fn join(a: &str, b: &str) -> String {
     if a.is_empty() {
         b.to_string()
     } else {
@@ -127,7 +144,9 @@ fn join(a: &str, b: &str) -> String {
     }
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+pub(super) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(io::Error::other)
@@ -218,6 +237,25 @@ pub fn season_of_folder(name: &str) -> Option<i32> {
         .flatten()
 }
 
+/// The season and the episodes a held video's own name gives.
+pub(super) fn slot_of(file: &str) -> (Option<i32>, Vec<i32>) {
+    let name = parse_library_name(file);
+    let parsed = release::parse(file);
+    let numbers = if name.episodes.is_empty() {
+        &parsed.episodes
+    } else {
+        &name.episodes
+    };
+    let mut episodes: Vec<i32> = numbers.iter().map(|n| i32::from(*n)).collect();
+    episodes.sort_unstable();
+    (name.season.or(parsed.season).map(i32::from), episodes)
+}
+
+/// Whether a folder's name carries a provider's id.
+pub(super) fn tagged(name: &str) -> bool {
+    IDS.is_match(name)
+}
+
 /// The videos of a title's folder (a show's: in its season folders too), each opened and probed,
 /// a probe kept while the video's version stands. `None`: a folder or a file could not be read,
 /// or a season's folder or a video is a link.
@@ -259,15 +297,7 @@ pub async fn held_files(folder: &Folder, show: bool, probes: &Probes) -> Option<
                 EntryKind::Folder => continue,
             }
             let path = join(&below, &e.relative);
-            let name = parse_library_name(&e.relative);
-            let parsed = release::parse(&e.relative);
-            let file_season = name.season.or(parsed.season).map(i32::from).or(season);
-            let mut episodes: Vec<i32> = if name.episodes.is_empty() {
-                parsed.episodes.iter().map(|n| i32::from(*n)).collect()
-            } else {
-                name.episodes.iter().map(|n| i32::from(*n)).collect()
-            };
-            episodes.sort_unstable();
+            let (named, episodes) = slot_of(&e.relative);
             let (root, at) = (folder.root.clone(), path.clone());
             let file = blocking(move || tree::open(Path::new(&root), &at))
                 .await
@@ -276,16 +306,7 @@ pub async fn held_files(folder: &Folder, show: bool, probes: &Probes) -> Option<
             let meta = file.metadata().ok()?;
             let version = version(&meta);
             let full = Path::new(&folder.root).join(&path);
-            let key = full.display().to_string();
-            let probed = match probes.get(&key, &version) {
-                Some(probed) => probed,
-                None => {
-                    let probe = examine::probe(&file, &full).await;
-                    let probed = examine::summarize(&probe.ok()?)?;
-                    probes.put(key, version.clone(), probed.clone());
-                    probed
-                }
-            };
+            let probed = probes.read(&file, &full, &version).await?;
             out.push(Held {
                 root: folder.root.clone(),
                 below: path,
@@ -293,7 +314,7 @@ pub async fn held_files(folder: &Folder, show: bool, probes: &Probes) -> Option<
                 size: i64::try_from(meta.len()).unwrap_or(i64::MAX),
                 version,
                 probed: Some(probed),
-                season: file_season,
+                season: named.or(season),
                 episodes,
             });
         }

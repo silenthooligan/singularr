@@ -10,7 +10,7 @@ use std::io::{self, Error, Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
-const RECOVERY: &str = ".singularr-recovery";
+pub(super) const RECOVERY: &str = ".singularr-recovery";
 const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -20,7 +20,7 @@ const READ: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::CLOEXEC);
 
-fn child(parent: &File, name: &OsStr) -> io::Result<File> {
+pub(super) fn child(parent: &File, name: &OsStr) -> io::Result<File> {
     Ok(openat(parent, name, DIR, Mode::empty())?.into())
 }
 
@@ -54,7 +54,7 @@ fn create(parent: &File, name: &str) -> io::Result<File> {
     .into())
 }
 
-fn remove_partial(parent: &File, name: &str) -> io::Result<()> {
+pub(super) fn remove_partial(parent: &File, name: &str) -> io::Result<()> {
     match unlinkat(parent, name, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => Ok(()),
         Err(e) => Err(e.into()),
@@ -73,7 +73,7 @@ fn clone_or_copy(mut source: &File, mut output: &File) -> io::Result<()> {
     }
 }
 
-fn publish_record(dir: &File, name: &str, data: &[u8]) -> io::Result<()> {
+pub(super) fn publish_record(dir: &File, name: &str, data: &[u8]) -> io::Result<()> {
     remove_partial(dir, "record.tmp")?;
     let mut file = create(dir, "record.tmp")?;
     file.write_all(data)?;
@@ -99,7 +99,10 @@ fn configured_root<'a>(roots: &'a [std::path::PathBuf], path: &Path) -> io::Resu
 
 /// The root a path lies under, the longest of them, and the path's folders below it: plain names
 /// only, the journal's name never among them.
-fn chosen<'a>(roots: &[std::path::PathBuf], path: &'a Path) -> io::Result<(File, Vec<&'a OsStr>)> {
+pub(super) fn chosen<'a>(
+    roots: &[std::path::PathBuf],
+    path: &'a Path,
+) -> io::Result<(File, Vec<&'a OsStr>)> {
     let root = configured_root(roots, path)?;
     let mut names = Vec::new();
     for component in path.strip_prefix(root).map_err(Error::other)?.components() {
@@ -114,7 +117,10 @@ fn chosen<'a>(roots: &[std::path::PathBuf], path: &'a Path) -> io::Result<(File,
     Ok((open(root, DIR, Mode::empty())?.into(), names))
 }
 
-fn open_directory(roots: &[std::path::PathBuf], path: &Path) -> io::Result<(File, File)> {
+pub(super) fn open_directory(
+    roots: &[std::path::PathBuf],
+    path: &Path,
+) -> io::Result<(File, File)> {
     let (root, names) = chosen(roots, path)?;
     let mut dir = root.try_clone()?;
     for name in names {
@@ -125,7 +131,7 @@ fn open_directory(roots: &[std::path::PathBuf], path: &Path) -> io::Result<(File
 
 /// A folder opened from its root as far as it exists: the root, the deepest folder that exists
 /// and the names below it that do not, outermost first.
-fn nearest<'a>(
+pub(super) fn nearest<'a>(
     roots: &[std::path::PathBuf],
     path: &'a Path,
 ) -> io::Result<(File, File, Vec<&'a OsStr>)> {
@@ -213,10 +219,15 @@ const MADE: &str = "folders.json";
 /// intent at a time. Another request of it meanwhile is told the placement is in progress
 /// (`WouldBlock`), and a status read answers Pending.
 fn lock_job(root: &File, request: &Placement) -> io::Result<File> {
+    lock_named(root, request.id)
+}
+
+/// The journal folder of a request of this id, made where it is missing and locked as above.
+pub(super) fn lock_named(root: &File, id: uuid::Uuid) -> io::Result<File> {
     #[cfg(test)]
     LOCKS.with(|n| n.set(n.get() + 1));
     let journal = directory(root, RECOVERY.as_ref())?;
-    let job = directory(&journal, request.id.to_string().as_ref())?;
+    let job = directory(&journal, id.to_string().as_ref())?;
     flock(&job, FlockOperation::NonBlockingLockExclusive)?;
     Ok(job)
 }
@@ -233,7 +244,7 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
         .destination
         .parent()
         .ok_or_else(|| Error::other("a parent directory is required"))?;
-    let (root, mut dir, missing) = nearest(&roots.libraries, folder)?;
+    let (root, dir, missing) = nearest(&roots.libraries, folder)?;
     if missing.is_empty() {
         return Ok(None);
     }
@@ -254,6 +265,19 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
             .collect();
         publish_record(&job, MADE, &serde_json::to_vec(&names)?)?;
     }
+    make_all(roots, folder, &root, dir, missing)?;
+    Ok(Some((root, job)))
+}
+
+/// Make the named folders, one inside the other below `dir`, each with the library's mode and
+/// group. Answers the innermost.
+pub(super) fn make_all(
+    roots: &WriterRoots,
+    folder: &Path,
+    root: &File,
+    mut dir: File,
+    missing: Vec<&OsStr>,
+) -> io::Result<File> {
     for name in missing {
         let made = match mkdirat(&dir, name, Mode::from_raw_mode(0o750)) {
             Ok(()) => true,
@@ -261,7 +285,7 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
             Err(e) => return Err(e.into()),
         };
         let next = child(&dir, name)?;
-        check_mount(roots, folder, &root, &next)?;
+        check_mount(roots, folder, root, &next)?;
         if made {
             // A parent kept with setgid passes the bit on, as a folder made by hand keeps it.
             let inherited = next.metadata()?.mode() & 0o2000;
@@ -272,7 +296,7 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
         }
         dir = next;
     }
-    Ok(Some((root, job)))
+    Ok(dir)
 }
 
 /// What a test does where a placement's folders are made and `make_folders` has returned, its job
@@ -388,7 +412,7 @@ pub(super) fn simulate_remount(job: Option<&Path>) {
 
 /// A job lock can predate the final path walk. Even the same root inode can be
 /// reopened on a new mount. Check the two handles actually used for publication.
-fn check_journal_mount(job: &File, parent: &File) -> io::Result<()> {
+pub(super) fn check_journal_mount(job: &File, parent: &File) -> io::Result<()> {
     if different_mount(mount_key(job)?, mount_key(parent)?) {
         return Err(Error::new(
             io::ErrorKind::InvalidInput,
@@ -399,7 +423,12 @@ fn check_journal_mount(job: &File, parent: &File) -> io::Result<()> {
 }
 
 /// Check the handles in use now, even if a previous import check passed.
-fn check_mount(roots: &WriterRoots, folder: &Path, root: &File, dir: &File) -> io::Result<()> {
+pub(super) fn check_mount(
+    roots: &WriterRoots,
+    folder: &Path,
+    root: &File,
+    dir: &File,
+) -> io::Result<()> {
     let unavailable = || Error::new(io::ErrorKind::InvalidInput, "Library folder unavailable");
     let mount = |file: &File| mount_key(file).map_err(|_| unavailable());
     if different_mount(mount(root)?, mount(dir)?) {
@@ -556,7 +585,7 @@ pub fn stage_input(
     result
 }
 
-fn present(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
+pub(super) fn present(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
     match regular(dir, name) {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -564,7 +593,7 @@ fn present(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
     }
 }
 
-fn same_file(a: &File, b: &File) -> io::Result<bool> {
+pub(super) fn same_file(a: &File, b: &File) -> io::Result<bool> {
     let (a, b) = (a.metadata()?, b.metadata()?);
     Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
@@ -1094,11 +1123,11 @@ pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Op
 }
 
 /// The marker of a placement whose retained files were released.
-const RELEASED: &str = "released";
+pub(super) const RELEASED: &str = "released";
 
 /// The markers of a replacement taken back ([`undo`]): begun, then done.
-const UNDOING: &str = "undoing";
-const UNDONE: &str = "undone";
+pub(super) const UNDOING: &str = "undoing";
+pub(super) const UNDONE: &str = "undone";
 /// The replacement's file on its way out of the library.
 const REMOVED: &str = "removed";
 
@@ -1130,7 +1159,7 @@ fn held_job(roots: &WriterRoots, request: &Placement) -> io::Result<File> {
 }
 
 /// A definite no: asked again, the answer is the same.
-fn refused(why: &str) -> Error {
+pub(super) fn refused(why: &str) -> Error {
     Error::new(io::ErrorKind::InvalidData, why)
 }
 
@@ -1632,6 +1661,9 @@ pub(super) fn recover(roots: &WriterRoots) -> io::Result<()> {
             let result = (|| -> io::Result<()> {
                 let job = child(&journal, &name)?;
                 flock(&job, FlockOperation::NonBlockingLockExclusive)?;
+                if super::moves::recover(roots, &root, &job)? {
+                    return Ok(());
+                }
                 let Some(intent) = present(&job, "intent.json".as_ref())? else {
                     return Ok(());
                 };
