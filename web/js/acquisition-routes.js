@@ -8,17 +8,23 @@
   const stamp = value => new Date(value).toLocaleString();
   const link = (text, hash) => html`<a class="mq-link" href="#${new URLSearchParams(hash).toString()}">${text}</a>`;
   const service = (id, name, context = {}) => link(name, {tab:'integrations', ...context, open:id});
-  const guide = d => html`<div class="ar-install">
-    <p>Downloads require an external torrent or Usenet client. Browsing, scoring and playback work independently.</p>
-    <div class="mq-row">${d.types?.some(t => t.group === 'downloads' && t.available !== false)
-      ? '' : html`<span>No download connector available. Review the deployment.</span>`}
-      ${d.editable === false ? html`<span>Managed by deployment. Choose the connector for configuration instructions.</span>` : ''}</div>
-    <details><summary>Installation guide</summary>
-      <ol><li>Run a separate client for your protocol, such as qBittorrent for torrents or SABnzbd for Usenet. Singularr does not install download engines.</li>
-        <li>For libraries managed by Singularr, enter the client's private address and credentials in the connector. Verify the service is reachable from Singularr and run Test. Keep the existing connection when reconnecting so queued jobs retain their client identity.</li>
-        <li>Use a category the client recognizes. Usenet needs one. Map completed downloads read-only in the workspace and review the separate placement service in Library folders.</li>
-        <li>For Radarr or Sonarr libraries, configure downloads in the manager. Its client credentials can stay there. A direct connection here is optional for queue visibility.</li></ol></details>
-  </div>`;
+  function guide(d, choices) {
+    const managed = d.editable === false;
+    const connected = d.integrations.some(i => i.group === 'downloads' && i.configured !== false);
+    return html`<section class="ar-install" aria-labelledby="ar-guide">
+      <div class="ar-install-title"><h3 id="ar-guide">Installation guide</h3>
+        <span>${managed ? 'Server setup' : 'In-app setup'}</span></div>
+      <ol class="ar-steps">
+        <li><b>Run a download client</b><p>Use qBittorrent for torrents or SABnzbd for Usenet. Run it separately and enable its web interface.</p></li>
+        <li><b>${managed ? 'Configure on the server' : 'Connect to Singularr'}</b><p>${managed ?
+          'Choose a client below for its configuration. Apply it to the workspace, then return here and run Test.' :
+          'Choose a client below. Enter its address and credentials, save the connection and run Test.'}</p></li>
+        <li><b>Check the library</b><p>Check send access, the download category and the completed folder. Usenet requires a category. <span data-ar-folders></span></p></li>
+      </ol>
+      ${choices}
+      <p class="ar-hint">${connected ? 'Use the existing connection to keep its queue history.' : html`<b>No download client</b> connected directly to Singularr.`} For Radarr or Sonarr, configure the client in that app.</p>
+    </section>`;
+  }
 
   function sourceRows(data, n, l, search) {
     if (!n.sources.length) return html`<p>No direct sources configured. Add a Newznab or Torznab endpoint below.</p>`;
@@ -94,19 +100,22 @@
       <small>Review a release on the title before sending it. This check does not start a search or download.</small>`;
   }
 
-  MQ.acquisitionRoutes = (host, mode, data) => {
+  MQ.acquisitionRoutes = (host, mode, data, choices = '') => {
     const sources = mode === 'sources';
     host.innerHTML = String(html`<div class="ar">
-      ${sources ? html`<p>Test checks the endpoint or login. Live search asks for a specific title. Collected releases are saved from earlier checks. Sources sharing an account draw from the same allowance. Prowlarr is optional.</p>` : guide(data)}
+      ${sources ? html`<p>Test checks the endpoint or login. Live search asks for a specific title. Collected releases are saved from earlier checks. Sources sharing an account draw from the same allowance. Prowlarr is optional.</p>` : guide(data, choices)}
+      ${sources ? '' : html`<h3 class="ar-library-heading">Who handles downloads?</h3>`}
       <div class="ar-pick"><label class="mq-field">Library<select data-ar-library class="mq-input"></select></label>
         <button class="mq-btn mq-btn--sm" type="button" data-ar-refresh>Refresh route</button></div>
       <div data-ar-result aria-live="polite"></div></div>`);
     const picker = $('[data-ar-library]',host), refresh = $('[data-ar-refresh]',host), out = $('[data-ar-result]',host);
+    const folderLink = $('[data-ar-folders]', host);
     let generation = 0;
     const load = async requested => {
       const ticket = ++generation;
       const current = () => ticket === generation && out.isConnected;
       const message = text => { out.textContent = text; };
+      folderLink?.replaceChildren();
       message('Checking the library…');
       if (!MQ.permits('library')) {
         picker.disabled = true;
@@ -117,7 +126,7 @@
       if (!inventory.ok || !Array.isArray(inventory.data?.libraries)) return message('Libraries unavailable. Refresh the route.');
       const libs = inventory.data.libraries.filter(MQ.librarySetup.media);
       const l = requested ? one(libs.filter(x => x.id === requested)) : libs[0];
-      picker.replaceChildren(...libs.map(x => new Option(`${x.name} · ${x.kind === 'movie' ? 'Movies' : 'Episodes'}${libs.some(y => y.id !== x.id && y.name === x.name) ? ' · ' + x.id : ''}`, x.id)));
+      picker.replaceChildren(...libs.map(x => new Option(MQ.choiceName(x, libs), x.id)));
       picker.disabled = !libs.length;
       if (!l) {
         picker.value = '';
@@ -134,9 +143,13 @@
         const state = !available ? 'Services unavailable' : !manager ? 'Manager missing' :
           manager.configured === false || manager.state === 'off' ? 'Manager disabled' :
             manager.state === 'down' ? 'Manager offline' : manager.state !== 'ok' ? 'Manager unverified' : '';
-        out.innerHTML = String(html`<p><b>${type === 'radarr' ? 'Radarr' : 'Sonarr'} · ${manager ? service(l.manager, manager.name, {role:'catalog'}) : state}</b></p>
+        const label = type === 'radarr' ? 'Radarr' : 'Sonarr';
+        const name = manager && (manager.name || manager.id);
+        const title = manager && (name.toLowerCase() === type ? label : label + ' · ' + name);
+        out.innerHTML = String(html`<div class="ar-owner"><b>Managed by ${manager ? service(l.manager, title, {role:'catalog'}) : label + ' · ' + state}</b>
+          ${MQ.librarySetup.canGuide(l, inventory.data) ? link('Switch manager', {tab:'libraries',switchManager:l.id}) : ''}</div>
           ${state ? html`<p>${manager ? state + '. ' : ''}Review ${link('Radarr and Sonarr', {tab:'integrations', role:'catalog'})} and the library assignment. Avoid sending a second copy.</p>`
-            : html`<p>The manager handles search, submission and import through its own indexers and external download client. Keep credentials there. Singularr does not submit a second copy.</p>`}`);
+            : html`<p>${label} searches, sends downloads and imports files. Manage its download client there. A connection here can show the queue. Singularr does not submit a second copy.</p>`}`);
         return;
       }
       if (!l.ownerDefined || l.management !== 'native') {
@@ -144,6 +157,7 @@
         out.innerHTML = String(html`<p>Singularr does not manage this library yet. ${configure ? link('Use Singularr', {tab:'libraries', native:l.id}) : link('Library details', {tab:'libraries', open:l.id})}</p>`);
         return;
       }
+      if (folderLink) folderLink.innerHTML = String(link('Review folders', {tab:'folders', library:l.id}));
       if (!MQ.permits('acquire')) return message('Acquire access required to verify this route.');
       const checks = await read('/libraries/readiness');
       if (!current()) return;

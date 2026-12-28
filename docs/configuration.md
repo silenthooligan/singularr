@@ -215,9 +215,25 @@ Once each file is placed, Singularr reads the library's Plex section until Plex 
 
 Plex often sees the library under another path than Singularr does, for example when it runs in its own container. So each destination folder of a movie or show library names its **Plex folder**: the same folder as Plex sees it. In **Settings → Libraries**, open the library, link its Plex section and choose each destination's Plex folder from the section's folders. The list holds the destination's own path when Plex lists it, and that is the default. A scan then asks Plex for the folder below the Plex folder, such as `/data/movies/Film (1999)` for a file Singularr placed in `/library/movies/Film (1999)`. A Plex folder outside the section's folders is refused when you save. A destination without a Plex folder (**Whole section**) has Plex scan the whole section. An API key's **Scan again** needs its **Acquire** grant to include Plex's `scan` action.
 
+### Connect an external download client
+
+Open **Download clients** in the sidebar. Select a client in the installation guide or choose **Add download client** beside the heading. Use the instructions for the selected service. An existing connection keeps its queue identity, so edit it in place when changing credentials.
+
+| What you want | Where to do it | How to check it |
+| --- | --- | --- |
+| Send a torrent or Usenet download | Run qBittorrent or SABnzbd separately and enable its web interface. Use an address reachable from Singularr. | Open the service under **Settings → Integrations** and run **Test**. |
+| Read an existing queue | Choose the matching client. Transmission, Deluge and NZBGet support queue monitoring. | Confirm the service reports the expected queue. |
+| Configure a client on the server | Use **Copy configuration** for the example entry. Set the real address, uncomment the user line if needed and keep the credential in the workspace environment. Recreate the workspace with its usual Compose files. | Confirm the service appears with the expected ID. Test checks the connection. Send access is a separate choice. |
+| Verify a Singularr library | Under **Who handles downloads?**, select the library. Check the protocol, category and completed folder. Review the import destination and placement worker. | Confirm that one importer owns the destination. Try a single approved release in an isolated library. |
+| Keep Radarr or Sonarr | Set up the download client in that manager. A direct Singularr connection can show the queue. | Check **Managed by** before enabling automation. |
+
+Use a fresh ID when adding a new service. The desktop configuration example fixes access to read-only. Before changing that setting, check saved permissions for the ID. Reusing an ID can restore previous permissions. If adding Radarr or Sonarr, remove an explicit `SINGULARR_MANAGEMENT_PATH=native` from the server or change it to `connected` before restarting. A default saved in the workspace can stay in place.
+
 ### Give someone access to Requests
 
-Ask the viewer to open the Requests portal and sign in with Plex. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal. Configure the portal's `SINGULARR_TMDB_TOKEN` to enable title search and episode selection on a new installation without Seerr.
+In **Requests → Viewer access**, choose **Copy portal link** and share the separate viewer site. Ask the viewer to open it and sign in with Plex. Membership on the Plex server alone does not grant access to Requests. If they need access, the portal shows them their own numeric Plex account ID. In the owner workspace, open **Requests → Viewer access**, enter that ID and grant access. The viewer can then sign in and request a title or individual episode. Viewer access applies only to the portal. Configure the portal's `SINGULARR_TMDB_TOKEN` to enable title search and episode selection on a new installation without Seerr.
+
+Before disconnecting Seerr, check **Access source** for each viewer. For each person to keep, choose **Keep access without Seerr** and confirm their Plex ID. Verify a fresh sign-in and **Manual** approval for Singularr requests. Keeping access leaves Seerr forwarding and its approval rules unchanged while linked. For a first trial, leave approvals manual and follow [the household checks](household-requests.md#invite-one-plex-viewer).
 
 With Seerr, Singularr admits the Plex accounts Seerr knows, on either path, until the owner revokes one. Without Seerr, the owner grants each account. An explicit owner decision takes precedence. Revoking access ends the viewer’s active sessions and keeps their request history. Granting the same account access again requires a fresh Plex sign-in.
 

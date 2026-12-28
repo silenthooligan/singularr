@@ -15458,6 +15458,15 @@
                 }
               }
             }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -22955,6 +22964,10 @@
               "null"
             ],
             "description": "Optional label for this viewer. The verified Plex account ID controls admission."
+          },
+          "onlyIfSynced": {
+            "type": "boolean",
+            "description": "Keep an existing Seerr viewer independently, with manual approval. Fail if access changed."
           }
         },
         "additionalProperties": false

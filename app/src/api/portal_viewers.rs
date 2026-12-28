@@ -58,6 +58,9 @@ struct ChangeAccess {
     /// Approve their requests at once; unchanged when absent.
     #[serde(default)]
     auto_approve: Option<bool>,
+    /// Keep an existing Seerr viewer independently, with manual approval. Fail if access changed.
+    #[serde(default)]
+    only_if_synced: bool,
 }
 
 fn label(id: i64, name: Option<&str>) -> AppResult<String> {
@@ -101,7 +104,8 @@ async fn viewers(
 /// Allow or revoke viewer access for one verified Plex account. Revocation ends its active portal sessions.
 #[utoipa::path(put, path="/api/v1/requests/viewers/{plex_account_id}", tag="requests",
     params(("plex_account_id"=i64, Path)), request_body=ChangeAccess, responses(
-    (status=200, body=ViewerAccess), (status=400, body=ProblemDoc), (status=401, body=ProblemDoc), (status=403, body=ProblemDoc)))]
+    (status=200, body=ViewerAccess), (status=400, body=ProblemDoc), (status=401, body=ProblemDoc), (status=403, body=ProblemDoc),
+    (status=409, body=ProblemDoc)))]
 async fn update(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -110,6 +114,24 @@ async fn update(
 ) -> AppResult<Response> {
     // Another site's page cannot make this change: `api::origin` refuses it first.
     caller.owner_only("Viewer portal access")?;
+    if change.only_if_synced {
+        if id <= 0
+            || !change.allowed
+            || change.auto_approve.is_some()
+            || change.display_name.is_some()
+        {
+            return Err(AppError::bad_request(
+                "Keep access applies only to a synced Plex account with manual approval.",
+            ));
+        }
+        let Some(viewer) = store::retain_synced_viewer(&state.pool, id).await? else {
+            return Ok(super::config::conflict_of(
+                "Viewer access changed",
+                "Refresh viewers and review access again.",
+            ));
+        };
+        return Ok(reply(ViewerAccess::from(viewer)));
+    }
     let name = label(id, change.display_name.as_deref())?;
     let mut viewer = store::set_portal_viewer(&state.pool, id, &name, change.allowed).await?;
     if let Some(on) = change.auto_approve {

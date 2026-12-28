@@ -353,6 +353,20 @@
         const off = t.available === false || full;
         return html`<button type="button" class="st-cat" data-type="${t.type}"${raw(off ? ' disabled' : '')}>${mono(t.label, t.group)}<span><b>${t.label}</b><small>${t.description || ''}</small></span>${t.available === false ? html`<span class="mq-badge mq-badge--line">Not available</span>` : full ? html`<span class="mq-badge mq-badge--plain">Added</span>` : count ? html`<span class="st-cat-n">${count} added</span>` : ''}</button>`;
       }
+      function clientChoices(d, types) {
+        if (!types.length) return html`<p>No download clients are available in this build.</p>`;
+        return html`<div class="st-addable ar-clients" aria-label="Download client choices">${types.map(t => {
+          const added = d.integrations.filter(i => i.type === t.type && i.configured !== false).length;
+          const full = t.max && added >= t.max;
+          const disabled = t.available === false || full;
+          const kind = ['sabnzbd','nzbget'].includes(t.type) ? 'Usenet' : 'Torrents';
+          const status = t.available === false ? 'Unavailable' : full ? 'Already connected' :
+            added ? 'Add another' : d.editable === false ? 'Setup instructions' : 'Connect';
+          return html`<button type="button" class="ar-client" data-type="${t.type}"${raw(disabled ? ' disabled' : '')}>
+            <b>${t.label}</b><small>${kind} · ${t.writes?.length ? 'Supports sending' : 'Queue only'}</small>
+            <span>${status}${disabled ? '' : icon('right','mq-icon--sm')}</span></button>`;
+        })}</div>`;
+      }
       /* The types of integration a role takes, in the server's order. */
       const typesOf = (d, r) => (d.types || []).filter(t => r.groups.includes(t.group) && (!r.types || r.types.includes(t.type)));
       const integrationGroups = () => sections.find(s => s.id === 'integrations')?.groups || [];
@@ -420,6 +434,8 @@
         testResult = services.tested;
         let shown = null;
         const section = $('[data-role-main]', slot);
+        const add = slot.closest('.st-body')?.querySelector('[data-add-integration]');
+        const pageActions = add?.parentElement;
         const syncJobs = async id => {
           const jobs = (await get('jobs.json'))?.jobs || [];
           if (!slot.isConnected || shown !== id) return;
@@ -500,15 +516,15 @@
             if (MQ.live) MQ.libraryCheck(check, { inventory, d, roles, feeds, ws, roleHref });
             else check.remove();
           } else extra.replaceChildren();
-          /* Adding is the page's one primary action, but not where Singularr fills the role, nor where every type
-             that would fill it selects the Connected stack (Import on Native). */
-          const add = body?.querySelector('[data-add-integration]');
+          // Keep one keyboard target. Return it to the heading before replacing a role.
           if (add) {
+            if (add.parentElement !== pageActions) pageActions.append(add);
             add.dataset.addIntegration = id;
             add.classList.toggle('mq-btn--primary', !r?.builtIn && !r?.leavesNative);
             const clients = desktop && id === 'downloads';
-            add.innerHTML = String(html`${icon('plus', 'mq-icon--sm')}${clients ? 'Connect existing client' : 'Add integration'}`);
-            add.disabled = !!clients && !typesOf(d, r).some(t => t.available !== false);
+            add.innerHTML = String(html`${icon('plus', 'mq-icon--sm')}${clients ? 'Add download client' : 'Add integration'}`);
+            add.disabled = !!clients && !typesOf(d, r).some(t => t.available !== false &&
+              (!t.max || d.integrations.filter(i => i.type === t.type && i.configured !== false).length < t.max));
           }
           $$('[data-role-nav]', slot).forEach(a => {
             if (mode === 'roles' && a.dataset.roleNav === id) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
@@ -517,17 +533,22 @@
           /* A role Singularr does not fill says here what happens in it (its status and line), as its row does. */
           const lineOf = x => (!x.builtIn && x.line ? html`<p class="st-role-line">${MQ.stack.status(x)}<span>${x.line}</span></p>` : '');
           section.innerHTML = String(html`<div class="mq-section-head"><h2 tabindex="-1">${r?.label || 'Overview'}</h2>${r?.required ? html`<span class="mq-badge mq-badge--line">Required</span>` : ''}</div>
-            <p class="mq-section-note">${r ? r.note : `Workspace default · ${path === 'native' ? 'Singularr' : 'External managers'}`}</p>${r ? lineOf(r) : ''}<div data-result aria-live="polite"></div>
+            <p class="mq-section-note">${desktop && id === 'downloads' ? 'Use a separate torrent or Usenet client. Browsing and playback work without one.' : r ? r.note : `Workspace default · ${path === 'native' ? 'Singularr' : 'External managers'}`}</p>${r ? lineOf(r) : ''}<div data-result aria-live="polite"></div>
             ${desktop && id === 'processing' ? html`<div class="mq-row">
               ${MQ.permits('processing') ? html`<a class="mq-btn" href="${MQ.to('processing')}">Open Processing</a>` : ''}
               ${integrationGroups().some(g => g.id === 'processing') ? html`<a class="mq-btn" href="${configHref('processing')}">Processing settings</a>` : ''}
             </div>` : ''}
             ${r?.builtIn ? selfBlock(r) : ''}<div data-role-table></div>${r ? addBlock(r) : ''}`);
+          if (desktop && r && add) $('.mq-section-head',section).append(add);
           const host = $('[data-role-table]', section);
+          if (desktop && id === 'requests' && MQ.live && MQ.caller?.kind === 'owner') {
+            host.before(MQ.el(html`<div class="st-viewer-setup"><a class="mq-btn" href="${MQ.to('requests',null,{tab:'viewers'})}">Set up Plex viewer access</a>
+              <p>Invite viewers to Singularr Requests with their Plex accounts. Seerr is optional.</p></div>`));
+          }
           if (desktop && MQ.live && id === 'downloads') {
             const overview = document.createElement('div');
             host.before(overview);
-            MQ.acquisitionRoutes(overview, 'clients', d);
+            MQ.acquisitionRoutes(overview, 'clients', d, clientChoices(d, typesOf(d,r)));
           }
           if (!r) {
             MQ.table(host, { id: 'integration-roles', rows: roles, noun: 'role', pageSize: 0, api: 'GET /api/v1/integrations',
@@ -556,6 +577,7 @@
             const heading = document.createElement('h3'); heading.textContent = 'Indexer managers'; host.before(heading);
           }
           if (!r.services.length) {
+            if (desktop && MQ.live && id === 'downloads') return;
             if (r.required && !r.builtIn) host.innerHTML = String(MQ.empty({ server: 'No media server', downloads: 'No download client', catalog: 'No manager', search: 'No manager', import: 'No manager' }[id] || 'Not configured', '', 'plug'));
             return;
           }
@@ -929,7 +951,7 @@
         const pinnedNote = d.editable === false
           ? MQ.callout('Connect a service', 'Choose a connector for its configuration and restart instructions.', 'info') : '';
         const dlg = MQ.dialog({
-          title: 'Add integration', wide: true,
+          title: MQ.librarySetup.desktop() && role?.id === 'downloads' ? 'Add download client' : 'Add integration', wide: true,
           body: html`${pinnedNote}<div class="st-catalog">${groups.map(g => html`<div class="st-cat-group"><h4>${g.label}</h4>${need(g)}${MQ.live && g.id === 'indexers' && (!MQ.librarySetup.desktop() || MQ.permits('settings','singularr','indexers')) ? html`<button type="button" class="st-cat" data-direct-indexer><span class="st-mono">${icon('search', 'mq-icon--sm')}</span><span><b>Direct indexer</b><small>Choose a provider or enter a Newznab or Torznab endpoint</small></span></button>` : ''}${types.filter(t => t.group === g.id).map(t => typeButton(d, t))}</div>`)}</div>`,
           foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button>`,
         });
@@ -941,6 +963,41 @@
           });
         });
         dlg.el.addEventListener('click', e => { const b = e.target.closest('[data-type]'); if (!b || b.disabled) return; dlg.close(); integrationForm(d, d.typeMap.get(b.dataset.type)); });
+      }
+      function serverSetup(d, t, config, variable, secret, username) {
+        const custom = d.file && d.file !== '/etc/singularr/instance.toml';
+        const path = allFields().find(f => f.key === PATH);
+        const pinned = path?.value === 'native' && path.source === 'environment';
+        const manager = ['radarr', 'sonarr'].includes(t.type);
+        const launch = 'docker compose -f docker-compose.yml -f compose.instance.yml up -d --force-recreate singularr';
+        const dlg = MQ.dialog({
+          title: 'Add ' + t.label, wide: true,
+          body: html`<div class="st-install">
+            <p>Configure ${t.label} on the server running Singularr. This template fixes access to read-only.</p>
+            ${manager ? MQ.callout(pinned ? 'Resolve the server setting before adding ' + t.label : 'Check the server setting first',
+              (pinned ? 'This server sets ' : 'If the server sets ') + 'SINGULARR_MANAGEMENT_PATH=native' +
+              (pinned ? '. Remove' : ', remove') + ' that setting or change it to connected before adding a manager. Otherwise Singularr cannot start. A default saved in the workspace can stay in place.', pinned ? 'warn' : 'info') : ''}
+            <ol>
+              <li><h3>Set the service address</h3>
+                <p>${custom ? html`Append this entry to the mounted file <code>${d.file}</code>.` :
+                  html`Add this entry to <code>singularr.toml</code> beside <code>docker-compose.yml</code>.`}
+                Use a fresh ID for a new service. Replace the example URL with the address reachable from Singularr.${username ? ' If a login is required, remove the # and enter your username.' : ''}</p>
+                <pre class="mq-code">${config}</pre>
+                <button type="button" class="mq-btn mq-btn--sm" data-template>${icon('copy','mq-icon--sm')}Copy configuration</button>
+              </li>
+              <li><h3>Keep the credential separate</h3>
+                <p>Set <code>${variable}</code> to the ${t.label} ${secret.label || 'credential'} in the workspace environment${custom ? '.' : html` (the Compose <code>.env</code> file).`} Only the variable name belongs in the configuration above.</p>
+              </li>
+              <li><h3>Apply and test</h3>
+                ${custom ? html`<p>Recreate the workspace with its existing deployment settings.</p>` :
+                  html`<p>For the standard Compose installation, include <code>compose.instance.yml</code> to mount the file. Keep any storage and worker files in your usual command.</p>
+                  <pre class="mq-code">${launch}</pre>`}
+                <p>Return to Integrations, open the entry for your ID and run <b>Test</b>. Review saved permissions before changing <code>access = "read"</code>. Reusing an old ID can restore its previous permissions.${t.group === 'downloads' ? ' A successful test checks the connection. Review send access and library folders separately.' : ''}</p>
+              </li>
+            </ol></div>`,
+          foot: html`<button type="button" class="mq-btn" data-close>Close</button>`,
+        });
+        $('[data-template]', dlg.el).onclick = () => MQ.copy(config, 'Configuration');
       }
       async function integrationForm(d, t) {
         if (t.type === 'plex' && MQ.plexConnection.available()) {
@@ -970,6 +1027,9 @@
               ? html`Add this to the mounted instance file <code>${d.file}</code>. Check the address and set <code>${variable}</code> in the application environment. With Compose, recreate the workspace using your active files.`
               : html`Save this in <code>singularr.toml</code> beside <code>docker-compose.yml</code>. Check the address and set <code>${variable}</code> in <code>.env</code>. The optional Compose file mounts it read-only and sets <code>SINGULARR_INSTANCE=/etc/singularr/instance.toml</code>. Apply both files with <code>docker compose -f docker-compose.yml -f compose.instance.yml up -d --force-recreate singularr</code>.`;
             config = lines.join('\n');
+            if (MQ.live && MQ.librarySetup.desktop()) {
+              return serverSetup(d, t, config + '\naccess = "read"', variable, secret, t.fields.some(f => f.key === 'username'));
+            }
           }
           MQ.dialog({ title: `Add ${t.label}`, body: html`<p class="muted mb-3">${instructions}</p><pre class="mq-code">${config}</pre>`, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-copy>${icon('copy', 'mq-icon--sm')}Copy</button><button type="button" class="mq-btn mq-btn--primary" data-close>Close</button>` })
             .el.querySelector('[data-copy]').addEventListener('click', () => MQ.copy(config, 'Configuration'));

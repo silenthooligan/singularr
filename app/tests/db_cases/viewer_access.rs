@@ -440,6 +440,65 @@ async fn synced_viewers_survive_upgrade_and_owner_blocks_take_precedence_over_sy
 }
 
 #[tokio::test]
+async fn only_the_owner_can_keep_an_inherited_viewer_without_seerr() {
+    let Some(t) = TestDb::new("retain_viewer").await else {
+        return;
+    };
+    face_data(&t.pool).await;
+    let (role, face) = face_role(&t).await;
+    let id = 1_000_007;
+    let before = sign_viewer(&face, id).await.unwrap();
+    let st = state_with(&t.pool, Journal::new(), &[]);
+    let (token, _) = granted(&st, "All permissions", vec![Grant::whole(Area::All)]).await;
+    let app = routes::router(st);
+    let path = "/api/v1/requests/viewers/1000007";
+    let keep = Some(r#"{"allowed":true,"onlyIfSynced":true}"#);
+    let key = [("authorization", token.as_str())];
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    assert_eq!(
+        call(&app, "PUT", path, &key, keep).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let invalid = Some(r#"{"allowed":true,"onlyIfSynced":true,"autoApprove":true}"#);
+    assert_eq!(
+        call(&app, "PUT", path, &owner, invalid).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, _, body) = call(&app, "PUT", path, &owner, keep).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["source"], "native");
+    assert_eq!(body["allowed"], true);
+    assert_eq!(body["autoApprove"], false);
+    assert_eq!(
+        call(&app, "PUT", path, &owner, keep).await.0,
+        StatusCode::CONFLICT
+    );
+    // An explicit block or the loss of a synced account wins over a stale confirmation.
+    rs::set_portal_viewer(&t.pool, 1_000_009, "Blocked", false)
+        .await
+        .unwrap();
+    for stale in [1_000_009, 1_000_088] {
+        let route = format!("/api/v1/requests/viewers/{stale}");
+        assert_eq!(
+            call(&app, "PUT", &route, &owner, keep).await.0,
+            StatusCode::CONFLICT
+        );
+        assert!(rs::face_account(&face, stale).await.unwrap().is_none());
+    }
+    sqlx::query("DELETE FROM seerr_users WHERE plex_id = $1")
+        .bind(id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    for session in [before, sign_viewer(&face, id).await.unwrap()] {
+        let who = rs::face_session(&face, &session).await.unwrap().unwrap();
+        assert_eq!(who.seerr_user_id, None);
+        assert!(!who.is_owner);
+    }
+    drop_role(t, &role, face).await;
+}
+
+#[tokio::test]
 async fn a_sign_in_and_a_request_wait_for_an_in_flight_revocation() {
     let Some(t) = TestDb::new("viewerrevoke").await else {
         return;

@@ -35,6 +35,17 @@
   .rq-limit-l { display: none; }
   .rq-source { font-size: var(--fs-sm); margin-block-start: 6px; }
   .rq-access { display: grid; gap: 16px; padding-block: 16px; }
+  .rq-steps { padding:16px 18px; display:grid; gap:14px; min-inline-size:0; }
+  .rq-portal-address { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+  .rq-portal-address a { display:inline-flex; align-items:center; gap:8px; overflow-wrap:anywhere; }
+  .rq-portal-address .mq-icon { flex:none; }
+  .rq-steps ol { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:22px; padding:14px 0 0; border-block-start:1px solid var(--line-2); margin:0; list-style:none; counter-reset:guide; }
+  .rq-steps li { counter-increment:guide; position:relative; padding-inline-start:36px; }
+  .rq-steps li::before { content:counter(guide); position:absolute; inset-inline-start:0; display:grid; place-items:center; width:26px; height:26px; color:var(--accent-text); font-weight:700; background:color-mix(in srgb,var(--accent) 16%,transparent); border-radius:50%; }
+  .rq-steps li p, .rq-access-scope { color:var(--text-2); font-size:var(--fs-sm); line-height:1.55; }
+  .rq-steps li p { padding-block-start:4px; }
+  .rq-no-portal { overflow-wrap:anywhere; }
+  .rq-no-portal strong { display:block; color:var(--warn); margin-block-end:4px; }
   .rq-access h2, .rq-access h3, .rq-access p { margin: 0; }
   .rq-access header p, .rq-admit p { margin-block-start: 4px; color: var(--text-2); }
   .rq-admit { display: grid; gap: 16px; padding: 16px; }
@@ -81,6 +92,8 @@
   .rq-person b { font-weight: 600; }
   .rq-person b a:hover { color: var(--accent-2); }
   .rq-person small { color: var(--text-2); font-size: var(--fs-sm); }
+  .rq-inherited { display:grid; justify-items:start; gap:4px; }
+  .rq-inherited button { font-size:var(--fs-sm); white-space:normal; text-align:start; }
   .rq-approval { color: var(--text-2); font-size: var(--fs-sm); white-space: nowrap; }
   .rq-meters { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px 24px; margin-block-start: 14px; }
   .rq-meters .mq-meter > small { font-size: var(--fs-sm); }
