@@ -42,3 +42,48 @@ Open **Requests → Viewer access** in the owner workspace. Choose how to handle
 A linked site account can supply history and season reservations. An eligible movie or season can be sent to the linked request service only with the appropriate saved permission. A queued or unconfirmed send is distinct from an approval. A single episode uses its separate fulfillment path. The owner can review the history and pending decisions without exposing service settings to a viewer.
 
 Singularr can accept household requests without Seerr. Moving an account between modes does not migrate its prior history into new requests. Viewer withdrawal, automatic cut selection by a viewer, independent streaming permission checks and custom per-person limits require separate work. Keep the owner workspace private and confirm access to the intended Plex library separately.
+
+## Preview a request policy
+
+Use an owner session to send a draft to `POST /api/v1/requests/policies/simulate`. The API accepts sample data. It does not look up any viewer, save the draft, reserve a season, send a message or start a download. A successful preview does not establish that the library can deliver a particular edition or quality.
+
+For example, a viewer with a Plex share asks for five seasons of one show.
+
+```json
+{
+  "policy": {
+    "defaults": {
+      "movies": "automatic",
+      "seasons": "automatic",
+      "episodes": "review",
+      "seasonsPerShow": 2,
+      "seasonQuota": { "limit": 6, "days": 7 }
+    }
+  },
+  "scenario": {
+    "plexAccountId": "101",
+    "admission": "plexShare",
+    "at": "2026-05-01T12:00:00Z",
+    "media": "seasons",
+    "quality": "hd",
+    "seasons": [1, 2, 3, 4, 5]
+  }
+}
+```
+
+The decision keeps seasons 1 and 2, declines 3 through 5 and charges two of six seasons in the rolling week. It returns `automatic` with reasons `seasonLimit` and `automaticApproval`. Add `"heldSeasons": [1, 2]` to the scenario to see the refusal when the show has no room. An episode from a held season uses the episode rule and costs no extra season.
+
+### Which rule wins?
+
+For each setting Singularr uses the viewer override first, then that viewer's group, then the household default. If none applies, HD requests need review, 4K requests are disabled, the show limit is two and rolling quotas are unlimited. An exception uses the viewer's decimal Plex ID. It grants no access by itself. A blocked or unverified viewer cannot receive approval. A linked Seerr request returns `external` and consumes no local quota.
+
+| Setting | Meaning |
+| --- | --- |
+| `movies`, `seasons`, `episodes` | Set each HD action to `automatic`, `review` or `deny`. |
+| `movies4k`, `seasons4k`, `episodes4k` | Set each 4K action independently of the HD choice. |
+| `seasonsPerShow` | Simultaneous reservations for one show. Zero removes this cap. |
+| `movieQuota`, `seasonQuota` | A count and a rolling number of days. Zero for `limit` removes that quota. The portal's separate submission rate limit still applies. |
+
+Give a group an `id`, a `name` and a `rules` object in `policy.groups`. A record in `policy.viewers` has a `plexAccountId`, an optional `groupId` and a `rules` object. Omit fields to inherit them. A viewer can have one group. Duplicate assignments and dangling references are rejected.
+
+For a movie, omit seasons. For an episode, use `"media": "episode"`, one season and a positive `episodeNumber`. Include any current reservations for that show and quality in `heldSeasons`. For `usage`, supply this viewer's earlier charges across all titles and qualities of the same type, for example `[{"at":"2026-04-29T12:00:00Z","units":2}]` for TV. A charge expires exactly at the end of its rolling window. The result reports usage before and after, the first expiry including any projected charge, the exact scope and the source of each rule. An `external` verdict leaves the decision to Seerr. It makes no promise that Seerr supports the selected scope or will receive a request. See the OpenAPI schemas `RequestSimulation` and `RequestDecision` for all fields.

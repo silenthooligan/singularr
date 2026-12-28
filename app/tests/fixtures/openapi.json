@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "version": "0.4.2"
+    "version": "0.4.3-dev.1"
   },
   "paths": {
     "/api/v1/account": {
@@ -15273,6 +15273,64 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/requests/policies/simulate": {
+      "post": {
+        "tags": [
+          "requests"
+        ],
+        "summary": "Test a draft against hypothetical viewer access, reservations and usage. Never applies a decision.",
+        "description": "**Grant:** the owner's alone. Only the owner may simulate request policies.",
+        "operationId": "simulate_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestSimulation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestDecision"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
             "content": {
               "application/json": {
                 "schema": {
@@ -41145,6 +41203,30 @@
         },
         "additionalProperties": false
       },
+      "PolicyReason": {
+        "type": "string",
+        "enum": [
+          "blocked",
+          "admissionRequired",
+          "seerrManaged",
+          "disabled",
+          "alreadyHeld",
+          "seasonLimit",
+          "rollingLimit",
+          "sameSeason",
+          "manualReview",
+          "automaticApproval"
+        ]
+      },
+      "PolicySource": {
+        "type": "string",
+        "enum": [
+          "builtIn",
+          "default",
+          "group",
+          "viewer"
+        ]
+      },
       "PolicySummary": {
         "type": "object",
         "required": [
@@ -42961,6 +43043,26 @@
           }
         }
       },
+      "QuotaCharge": {
+        "type": "object",
+        "required": [
+          "at",
+          "units"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "units": {
+            "type": "integer",
+            "format": "int32",
+            "maximum": 100,
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
       "RatingSource": {
         "type": "object",
         "description": "A named publisher's score. The connector in `via` is the system that supplied it.",
@@ -44236,6 +44338,133 @@
           }
         }
       },
+      "RequestAction": {
+        "type": "string",
+        "enum": [
+          "review",
+          "automatic",
+          "deny"
+        ]
+      },
+      "RequestDecision": {
+        "type": "object",
+        "description": "Counters describe the rolling window immediately before the request.",
+        "required": [
+          "verdict",
+          "reasons",
+          "action",
+          "actionSource",
+          "quota",
+          "quotaSource",
+          "seasonsPerShow",
+          "seasonLimitSource",
+          "used",
+          "charge",
+          "heldSeasons",
+          "keptSeasons",
+          "declinedSeasons"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/RequestAction"
+          },
+          "actionSource": {
+            "$ref": "#/components/schemas/PolicySource"
+          },
+          "charge": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "declinedSeasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "episodeNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "groupId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "heldSeasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "keptSeasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "nextExpiry": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "First expiry including the projected charge. Does not release the per-show reservation."
+          },
+          "quota": {
+            "$ref": "#/components/schemas/RequestQuota"
+          },
+          "quotaSource": {
+            "$ref": "#/components/schemas/PolicySource"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicyReason"
+            }
+          },
+          "remainingAfter": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "remainingBefore": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Null for an unlimited quota. Includes only charges still active at the decision time.",
+            "minimum": 0
+          },
+          "seasonLimitSource": {
+            "$ref": "#/components/schemas/PolicySource"
+          },
+          "seasonsPerShow": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "used": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "verdict": {
+            "$ref": "#/components/schemas/RequestVerdict"
+          }
+        }
+      },
       "RequestDetail": {
         "allOf": [
           {
@@ -44257,6 +44486,27 @@
           }
         ],
         "description": "The answer of `GET /api/v1/requests/{id}`: the request, and the other requests for the\nsame title."
+      },
+      "RequestGroup": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "rules"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Stable ASCII identifier. Renaming a group leaves its assignments intact."
+          },
+          "name": {
+            "type": "string"
+          },
+          "rules": {
+            "$ref": "#/components/schemas/RequestRuleset"
+          }
+        },
+        "additionalProperties": false
       },
       "RequestIntent": {
         "type": "object",
@@ -44469,6 +44719,70 @@
           }
         }
       },
+      "RequestMedia": {
+        "type": "string",
+        "enum": [
+          "movie",
+          "seasons",
+          "episode"
+        ]
+      },
+      "RequestPolicy": {
+        "type": "object",
+        "description": "Defaults apply to newly admitted viewers as well as those without a personal assignment.",
+        "required": [
+          "defaults"
+        ],
+        "properties": {
+          "defaults": {
+            "$ref": "#/components/schemas/RequestRuleset"
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RequestGroup"
+            }
+          },
+          "viewers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ViewerRules"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "RequestQuality": {
+        "type": "string",
+        "enum": [
+          "hd",
+          "4k"
+        ]
+      },
+      "RequestQuota": {
+        "type": "object",
+        "required": [
+          "limit",
+          "days"
+        ],
+        "properties": {
+          "days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rolling days of 24 hours each.",
+            "maximum": 365,
+            "minimum": 1
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Zero means unlimited. A quota counts movies or newly reserved seasons.",
+            "maximum": 10000,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "RequestRuleView": {
         "type": "object",
         "description": "A rule a request meets before anything is searched.",
@@ -44530,6 +44844,188 @@
             ]
           }
         }
+      },
+      "RequestRuleset": {
+        "type": "object",
+        "description": "Omitted fields inherit. A 4K action is independent of the HD action.",
+        "properties": {
+          "episodes": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "episodes4k": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "movieQuota": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestQuota"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "movies": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "movies4k": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasonQuota": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestQuota"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasons": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasons4k": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RequestAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "seasonsPerShow": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Zero explicitly removes the per-show limit, independently of rolling quotas.",
+            "maximum": 100,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "RequestScenario": {
+        "type": "object",
+        "description": "Facts for one authenticated account. All quantities are scoped to that account.\nIn a simulation these are examples, never evidence of permission to act.",
+        "required": [
+          "plexAccountId",
+          "admission",
+          "media",
+          "quality",
+          "at"
+        ],
+        "properties": {
+          "admission": {
+            "$ref": "#/components/schemas/ViewerAdmission"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "episodeNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "heldSeasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Already held seasons of this show for the requested quality."
+          },
+          "media": {
+            "$ref": "#/components/schemas/RequestMedia"
+          },
+          "plexAccountId": {
+            "type": "string"
+          },
+          "quality": {
+            "$ref": "#/components/schemas/RequestQuality"
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "Empty for a movie. For an episode, exactly one season, including zero for a special."
+          },
+          "usage": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QuotaCharge"
+            },
+            "description": "Earlier movie charges for movies or season charges for TV, across titles and qualities."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RequestSimulation": {
+        "type": "object",
+        "required": [
+          "policy",
+          "scenario"
+        ],
+        "properties": {
+          "policy": {
+            "$ref": "#/components/schemas/RequestPolicy"
+          },
+          "scenario": {
+            "$ref": "#/components/schemas/RequestScenario"
+          }
+        },
+        "additionalProperties": false
+      },
+      "RequestVerdict": {
+        "type": "string",
+        "enum": [
+          "automatic",
+          "review",
+          "decline",
+          "external"
+        ]
       },
       "RequestWhat": {
         "type": "object",
@@ -52188,6 +52684,40 @@
             "description": "`native` for owner-managed access, `seerr` for synced access or `plex` for a verified share."
           }
         }
+      },
+      "ViewerAdmission": {
+        "type": "string",
+        "enum": [
+          "individual",
+          "plexShare",
+          "blocked",
+          "unverified",
+          "seerr"
+        ]
+      },
+      "ViewerRules": {
+        "type": "object",
+        "required": [
+          "plexAccountId",
+          "rules"
+        ],
+        "properties": {
+          "groupId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A viewer has at most one group. Individual fields take precedence."
+          },
+          "plexAccountId": {
+            "type": "string",
+            "description": "Canonical positive decimal ID, never a display name or a Seerr user number."
+          },
+          "rules": {
+            "$ref": "#/components/schemas/RequestRuleset"
+          }
+        },
+        "additionalProperties": false
       },
       "Wanted": {
         "type": "string",

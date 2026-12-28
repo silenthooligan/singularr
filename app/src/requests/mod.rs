@@ -21,6 +21,8 @@ pub mod intents;
 #[cfg(feature = "ssr")]
 pub mod native;
 #[cfg(feature = "ssr")]
+pub mod policy;
+#[cfg(feature = "ssr")]
 pub mod ratings;
 /// The portal's database role, kept by the full process at each start.
 #[cfg(feature = "ssr")]

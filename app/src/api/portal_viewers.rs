@@ -5,6 +5,7 @@ use super::{
     routes::{ApiJson, ApiPath},
     state::AppState,
 };
+use crate::requests::policy::{RequestDecision, RequestSimulation};
 use crate::requests::store::{PolicyChange, PortalPolicy};
 use crate::{
     core::{
@@ -343,8 +344,26 @@ async fn save_policy(
     Ok(reply(store::portal_policy(&state.pool, id).await?))
 }
 
+/// Test a draft against hypothetical viewer access, reservations and usage. Never applies a decision.
+#[utoipa::path(post,path="/api/v1/requests/policies/simulate",tag="requests",
+    request_body=RequestSimulation,responses(
+        (status=200,body=RequestDecision),(status=400,body=ProblemDoc),
+        (status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
+async fn simulate_policy(
+    Extension(caller): Extension<Caller>,
+    ApiJson(draft): ApiJson<RequestSimulation>,
+) -> AppResult<Response> {
+    caller.owner_only("Request policy preview")?;
+    let decision = draft
+        .policy
+        .decide(&draft.scenario)
+        .map_err(AppError::bad_request)?;
+    Ok(reply(decision))
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/requests/policies/simulate", post(simulate_policy))
         .route("/requests/viewers", get(viewers))
         .route("/requests/viewers/policy", get(policy).put(save_policy))
         .route("/requests/viewers/{plex_account_id}", put(update))
@@ -353,11 +372,13 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(viewers, update, policy, save_policy, apply_removals),
+    paths(viewers, update, policy, save_policy, simulate_policy, apply_removals),
     components(schemas(
         ViewerAccess,
         ChangeAccess,
         PolicyChange,
+        RequestSimulation,
+        RequestDecision,
         PortalPolicy,
         ApplyRemovals,
         RemovalHold,

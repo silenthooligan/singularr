@@ -3,6 +3,10 @@
 Versions follow semantic versioning. Releases before 1.0 are betas. A minor release before 1.0 may
 change settings or behavior.
 
+## Unreleased
+
+- Owners can preview movie, season, episode and 4K request policies with sample viewer and quota data. [Test a policy](docs/household-requests.md#preview-a-request-policy).
+
 ## 0.4.2 (beta)
 
 ### Before upgrading

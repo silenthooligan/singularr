@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/singularr-connector-downloads", "crates/singularr-connector-managers", "crates/singularr-connector-metadata", "crates/singularr-connector-notifications", "crates/singularr-connector-processing", "crates/singularr-connector-znab", "crates/singularr-connector-prowlarr", "crates/singularr-connector-requests", "crates/singularr-connector-servers", "crates/singularr-connector-tautulli", "crates/singularr-core", "crates/singularr-sdk", "crates/singularr-platform", "crates/singularr-api", "crates/singularr-ui", "app"]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.4.3-dev.1"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
