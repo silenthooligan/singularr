@@ -222,8 +222,15 @@ pub async fn remove_choices(
     .bind(library)
     .bind(kind)
     .bind(tmdb)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
+    if kind == "movie" {
+        sqlx::query("DELETE FROM native_title_editions WHERE library_id = $1 AND tmdb_id = $2")
+            .bind(library)
+            .bind(tmdb)
+            .execute(conn)
+            .await?;
+    }
     removed.sort_by_key(|c| (c.season.is_some(), c.season, c.episode.is_some(), c.episode));
     Ok(removed)
 }

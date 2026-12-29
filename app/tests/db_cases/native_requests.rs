@@ -1205,6 +1205,14 @@ async fn approval_selects_the_first_release_for_this_viewers_movie() {
     let before = get_ok(&fx.app, "/api/v1/requests/intents?scope=native").await;
     assert_eq!(before["items"][0]["nativeEdition"], "Extended");
     assert!(decided_for(pool, id).await.is_empty());
+    // The library wants that edition of the movie from now on, not any.
+    let wanted: Vec<(String, String)> =
+        sqlx::query_as("SELECT library_id,key FROM native_title_editions WHERE tmdb_id=603")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(wanted, [("films".to_string(), "extended".to_string())]);
+    assert_eq!(bodies(pool, "title_editions_changed").await.len(), 1);
 
     // Simulate stopping after the worker claimed the request, before
     // a grab exists. A new worker reads the choice from the database.

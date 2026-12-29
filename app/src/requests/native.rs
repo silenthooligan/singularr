@@ -22,11 +22,13 @@
 
 use super::model::RequestIntent;
 use super::store;
+use crate::catalog::cuts::{self, Cut};
 use crate::catalog::store as catalog;
 use crate::core::journal::{Journal, JournalTx, NewEvent, event};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
+use singularr_core::edition::EditionList;
 use sqlx::{PgConnection, PgPool};
 
 /// The channel an approval or Search again notifies: a search is asked for.
@@ -775,6 +777,28 @@ pub(crate) async fn approve_edition_in(
                 "before": made.before,
                 "after": true,
                 "replaced": made.replaced,
+                "request": intent.id,
+            }),
+        ));
+    }
+    // The edition stays wanted beside the ones the library has until it is there.
+    if let Some(cut) = edition.and_then(|e| Cut::read(EditionList::shipped(), e))
+        && let Some((before, after)) =
+            cuts::add(tx.conn(), &library, intent.tmdb_id, &cut, actor).await?
+    {
+        events.push(event(
+            "title_editions_changed",
+            "title",
+            &subject,
+            actor,
+            json!({
+                "title_id": title_id,
+                "kind": intent.kind,
+                "tmdb_id": intent.tmdb_id,
+                "title": record.title,
+                "library": library,
+                "before": before,
+                "after": after,
                 "request": intent.id,
             }),
         ));

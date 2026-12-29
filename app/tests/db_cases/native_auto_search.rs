@@ -1101,6 +1101,59 @@ pub(super) fn finished_at_100(fx: &Fx) {
         .replace(ActivePolicy::from_text(&text, PolicySource::Builtin).unwrap());
 }
 
+/// A press that names no edition searches each edition chosen for the movie (#732), each for its
+/// own releases; once one is on its way, a second press holds it and sends nothing twice.
+#[tokio::test]
+async fn a_press_searches_each_edition_chosen_for_the_movie() {
+    let Some(fx) = setup("native_auto_editions").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let directors = "Fixture.Film.1999.Directors.Cut.1080p.WEB-DL.x265-GRP";
+    sqlx::query(
+        "INSERT INTO native_title_editions(library_id,tmdb_id,key,label,set_by)
+         VALUES('films',603,'directors-cut','Director''s Cut','user:o'),
+               ('films',603,'theatrical','Theatrical','user:o')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    found(
+        &fx,
+        vec![
+            offer("rel-1", WEB_DL, Some(603), None),
+            offer("rel-2", directors, Some(603), None),
+        ],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    let ask = json!({"library": "films", "revision": 1});
+    let (status, answer) = press(&fx, "movie-603", ask.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let results = |answer: &Value, of: fn(&Value) -> &Value| -> Vec<(String, String)> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let searches = answer["searches"].as_array().unwrap();
+        let one = |x: &Value| (text(&x["edition"]), text(of(x)));
+        searches.iter().map(one).collect()
+    };
+    let row = |edition: &str, words: &str| (edition.to_string(), words.to_string());
+    assert_eq!(
+        results(&answer, |x| &x["release"]["name"]),
+        [row("Director's Cut", directors), row("Theatrical", WEB_DL)],
+        "{answer}"
+    );
+    let (_, again) = press(&fx, "movie-603", ask).await;
+    let held: Vec<String> = results(&again, |x| &x["held"]["reason"])
+        .into_iter()
+        .map(|(_, why)| why)
+        .collect();
+    assert_eq!(held.len(), 2, "{again}");
+    assert!(held.iter().all(|why| !why.is_empty()), "{again}");
+    running.stop().await;
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (2, 2));
+    fx.t.drop_db().await;
+}
+
 /// Every hold of the decision sends nothing and says why in the decision's words: no release, none
 /// accepted, the first release's identity unconfirmed, the cutoff met, a protected file, a file the
 /// library holds and did not read. Each is journaled with the hold.

@@ -732,7 +732,7 @@
 
   function wantedColumns(kind) {
     return [
-      { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, value: r => r.title.title, width: '30%', render: r => MQ.titleCell(r.title, r.monitored === false ? 'Unmonitored' : '') },
+      { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, value: r => r.title.title, width: '30%', render: r => MQ.titleCell(r.title, [r.edition, r.monitored === false && 'Unmonitored'].filter(Boolean).join(' · ')) },
       kind === 'show' && { key: 'episode', label: 'Episode', m: 'sub', value: r => epText(r), render: epLine },
       { key: 'why', label: 'Reason', m: 'side', value: r => (r.why === 'upgrade' ? 'Can be upgraded' : notOut(r) ? MQ.state(r.kind === 'show' ? 'unaired' : 'unreleased').label : 'Missing'), render: r => (r.why === 'upgrade' ? html`<span class="mq-state" data-tone="warn"><span class="mq-dot"></span>Can be upgraded</span>` : MQ.stateDot(notOut(r) ? (r.kind === 'show' ? 'unaired' : 'unreleased') : 'missing')) },
       { key: 'released', label: kind === 'show' ? 'Aired' : 'Released', type: 'date', cls: 'c-dim' },

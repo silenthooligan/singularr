@@ -852,6 +852,14 @@ fn every_kind() -> Vec<Event> {
                    "after": {"profile": "uhd", "label": "UHD 4K", "folder": "/library/shows-4k"}}),
         ),
         ev(
+            "title_editions_changed",
+            "title",
+            "9",
+            "user:owner@example.com",
+            json!({"title_id": 9, "title": "Fixture Film", "kind": "movie", "tmdb_id": 603, "library": "films", "library_name": "Films", "before": [],
+                   "after": [{"key": "directors-cut", "label": "Director's Cut"}, {"key": "theatrical", "label": "Theatrical"}]}),
+        ),
+        ev(
             "title_tags_changed",
             "title",
             "7",

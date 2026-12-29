@@ -23,6 +23,7 @@ change settings or behavior.
 - The automatic search uses its daily searches for missing titles and files below the cutoff quality. A better score alone comes from new releases.
 - What a trial of the automatic search chose is asked for at once when the search is turned on, within the daily limit
 - **Import lists** adds the missing parts of your collections, TMDB's popular and coming titles, a genre or studio, and public lists of StevenLu and MDBList, within a daily limit. Each library starts off. Excluded titles stay out, and those of Radarr and Sonarr can be taken over.
+- A movie can be wanted in several editions, such as Theatrical and Director's Cut. Each is searched for, kept and upgraded by itself, and none replaces another. Choose them on the movie's page.
 - A title can have its own quality profile and folder in a library, and a library takes folders from several mounts. One Plex, Jellyfin or Emby library can hold HD and 4K folders.
 - Move a whole library's monitoring from Radarr or Sonarr after one review, with each title's profile and folder. Titles that cannot move are listed with the reason, and everything moved can be restored in one step.
 - **Discover** on Singularr Requests works without Seerr: its lists come from TMDB

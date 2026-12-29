@@ -2090,3 +2090,155 @@ async fn a_title_has_a_profile_and_a_folder_of_its_own() {
     assert_eq!(kept, 0);
     fx.t.drop_db().await;
 }
+
+/// The editions of a movie a library wants (#732): any until some are chosen; each with its own
+/// state; read by key, name or alias, one of its own kept by its words; journaled once; a key that
+/// may change monitoring can choose them; gone when the movie leaves the library.
+#[tokio::test]
+async fn a_library_wants_a_movie_in_several_editions() {
+    let Some(fx) = setup("monitoring_editions").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let path = "/api/v1/titles/movie-603/monitoring/editions";
+    let put = async |header: (&str, &str), path: &str, library: &str, names: Value| {
+        let body = json!({"library": library, "editions": names}).to_string();
+        let (status, _, answer) = call(&fx.app, "PUT", path, &[header], Some(&body)).await;
+        (status, answer)
+    };
+    let owner = OWNER[0];
+    let (status, answer) = put(owner, path, "films", json!(["extended"])).await;
+    assert_eq!(
+        (status, &answer["title"]),
+        (StatusCode::CONFLICT, &json!("Not in this library")),
+        "{answer}"
+    );
+    put_ok(
+        &fx,
+        "movie-603",
+        json!({"library": "films", "changes": [{"monitored": true}]}),
+    )
+    .await;
+    pass(pool, &[item("603", "movie", "s1", 603, None)]).await;
+    file(
+        pool,
+        603,
+        "s1",
+        1,
+        None,
+        "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
+    )
+    .await;
+    let listed = |answer: &Value| -> Vec<(String, bool, bool, Option<String>)> {
+        first(answer)["editions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{answer}"))
+            .iter()
+            .map(|e| {
+                (
+                    e["key"].as_str().unwrap().to_string(),
+                    e["wanted"].as_bool().unwrap(),
+                    e["held"].as_bool().unwrap(),
+                    e["state"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    };
+    let row = |key: &str, wanted: bool, held: bool, state: Option<&str>| {
+        (key.to_string(), wanted, held, state.map(str::to_string))
+    };
+    let before = view(&fx.app, "movie-603", "").await;
+    assert!(
+        before["editions"].as_array().unwrap().len() > 10,
+        "{before}"
+    );
+    assert_eq!(
+        listed(&before),
+        [row("theatrical", false, true, Some("available"))]
+    );
+    assert_eq!(state_of(first(&before)), (Some("available"), None));
+
+    // The one held is at its target; the two others are missing, and so is the movie.
+    let names = json!([
+        "theatrical",
+        " Director's Cut",
+        "Ulysses Cut",
+        "directors-cut"
+    ]);
+    for _ in 0..2 {
+        let (status, answer) = put(owner, path, "films", names.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let mut rows = listed(&answer);
+        rows.sort();
+        assert_eq!(
+            rows,
+            [
+                row("directors-cut", true, false, Some("missing")),
+                row("other:ulysses-cut", true, false, Some("missing")),
+                row("theatrical", true, true, Some("available")),
+            ]
+        );
+        assert_eq!(state_of(first(&answer)), (Some("missing"), None));
+    }
+    let journal = bodies_of(pool, "title_editions_changed").await;
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    assert_eq!(journal[0]["before"], json!([]), "{journal:?}");
+    assert_eq!(journal[0]["after"].as_array().unwrap().len(), 3);
+    // The title's page lists what is missing beside the file it has.
+    let page = get_ok(&fx.app, "/api/v1/metadata/titles/movie/603").await;
+    let missing: Vec<&str> = page["library"]["editions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{page}"))
+        .iter()
+        .filter(|e| e["wanted"] == true && e["files"].as_array().is_some_and(Vec::is_empty))
+        .map(|e| e["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(missing.len(), 2, "{page}");
+
+    let many: Vec<String> = (0..13).map(|n| format!("Cut {n}")).collect();
+    for wrong in [
+        json!(["!!!"]),
+        json!(["other:made-up"]),
+        json!(["x".repeat(61)]),
+        json!(many),
+    ] {
+        let (status, answer) = put(owner, path, "films", wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    }
+    let show = "/api/v1/titles/show-1396/monitoring/editions";
+    let (status, _) = put(owner, show, "series", json!([])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = put(owner, path, "series", json!([])).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = put(owner, path, "nowhere", json!([])).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A key: refused without the change; with it, one edition is chosen by its key.
+    let auth = "authorization";
+    let (reads, _) = granted(&fx.st, "Reads", vec![Grant::whole(Area::Library)]).await;
+    let (status, _) = put((auth, &reads), path, "films", json!([])).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let monitoring = vec![Grant::only(Area::Acquire, &[(SINGULARR, &["monitoring"])])];
+    let (key, _) = granted(&fx.st, "Monitor", monitoring).await;
+    let (status, answer) = put((auth, &key), path, "films", json!(["other:ulysses-cut"])).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let mut rows = listed(&answer);
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            row("other:ulysses-cut", true, false, Some("missing")),
+            row("theatrical", false, true, None),
+        ]
+    );
+
+    let gone = "/api/v1/titles/movie-603/monitoring?library=films";
+    let (status, _, answer) = call(&fx.app, "DELETE", gone, &OWNER, None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM native_title_editions")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+    fx.t.drop_db().await;
+}

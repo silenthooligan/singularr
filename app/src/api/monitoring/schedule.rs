@@ -342,6 +342,8 @@ struct ScheduleResult {
     year: Option<i32>,
     season: Option<i32>,
     episode: Option<i32>,
+    /// The movie's edition searched for. None: any.
+    edition: Option<String>,
     /// False once it is held at its target or no longer monitored.
     wanted: bool,
     /// Held below its target: the search was for a better file.
@@ -378,7 +380,7 @@ pub(super) async fn results(
         return Err(AppError::bad_request("Choose a page and one outcome."));
     }
     let mut rows: Vec<ScheduleResult> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT c.tmdb_id AS tmdb,t.title,t.year,c.season,c.episode,c.wanted,c.upgrade,
+        "SELECT c.tmdb_id AS tmdb,t.title,t.year,c.season,c.episode,c.edition_label AS edition,c.wanted,c.upgrade,
             c.checked_at,c.source,
             c.outcome,c.reason,c.release,c.act_id AS act,c.live_at,
             CASE WHEN c.wanted AND s.mode<>'off' AND s.live_source<>'none' THEN {} END AS live_again
@@ -403,6 +405,7 @@ pub(super) async fn results(
     rows.truncate(PAGE as usize);
     for row in &mut rows {
         row.title = row.title.take().map(backlog::label);
+        row.edition = row.edition.take().map(backlog::label);
         row.reason = row.reason.take().map(backlog::label);
         row.release = row.release.take().map(backlog::label);
     }

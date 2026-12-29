@@ -19,6 +19,7 @@ use super::place::{self, call, wire};
 use super::upgrade::{self, UpgradeAsk};
 use super::{ACTOR, ImportDeps, Next, commit, decide, store};
 use crate::acquire::schedule;
+use crate::catalog::cuts::Cut;
 use crate::catalog::defined;
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::{JournalTx, NewEvent, event};
@@ -198,6 +199,9 @@ struct Waiting {
     tmdb_id: i64,
     season: Option<i32>,
     episodes: Vec<i32>,
+    /// The first file's edition, of a movie.
+    cut: Option<String>,
+    cut_label: Option<String>,
     actor: Option<String>,
 }
 
@@ -205,6 +209,8 @@ struct Waiting {
 async fn replace(deps: &ImportDeps) -> Result<usize, sqlx::Error> {
     let waiting: Vec<Waiting> = sqlx::query_as(
         "SELECT i.id,min(f.ordinal) AS ordinal,i.library_id,i.kind,i.tmdb_id,i.season,i.episodes,
+            (array_agg(f.cut ORDER BY f.ordinal))[1] AS cut,
+            (array_agg(f.cut_label ORDER BY f.ordinal))[1] AS cut_label,
             coalesce(i.matched_by,(SELECT actor FROM acts a WHERE a.id=i.grab_act_id)) AS actor
          FROM native_imports i JOIN native_search_schedules s ON s.library_id=i.library_id
          JOIN native_import_files f ON f.import_id=i.id AND f.state='decided' AND f.reason=$1
@@ -226,7 +232,18 @@ async fn replace(deps: &ImportDeps) -> Result<usize, sqlx::Error> {
             later(&deps.pool, w.id, LIMIT, at).await?;
             continue;
         }
-        if schedule::brought_back(&deps.pool, &w.library_id, &w.kind, w.tmdb_id, scope).await? {
+        let cut = w.cut.clone().zip(w.cut_label.clone());
+        let cut = cut.map(|(key, label)| Cut { key, label });
+        if schedule::brought_back(
+            &deps.pool,
+            &w.library_id,
+            &w.kind,
+            w.tmdb_id,
+            scope,
+            cut.as_ref(),
+        )
+        .await?
+        {
             let at = Utc::now() + chrono::Duration::hours(6);
             later(&deps.pool, w.id, schedule::BROUGHT_BACK, at).await?;
             continue;

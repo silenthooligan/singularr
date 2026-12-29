@@ -230,6 +230,13 @@ pub const GATES: &[Gate] = &[
         ACQUIRE,
         Does::Change("monitoring"),
     ),
+    // The editions of a movie a Native library wants.
+    gate_of(
+        "put",
+        "/titles/{id}/monitoring/editions",
+        ACQUIRE,
+        Does::Change("monitoring"),
+    ),
     // A title's own tags, which the protections go by.
     gate_of("get", "/titles/{id}/tags", ACQUIRE, Does::Read),
     gate_of(

@@ -200,7 +200,7 @@
      server's to say: the drawer shows them. */
   function nativeAuto(anchor, t, scope) {
     if (anchor.getAttribute('aria-disabled') === 'true') return;
-    const libraries = MQ.releases.nativeLibraries(t);
+    const libraries = MQ.releases.nativeLibraries(t).filter(l => !scope.library || l.id === scope.library);
     if (!libraries.length) return;
     const season = scope.season != null && scope.episode == null;
     const run = async (library, source) => {
@@ -261,6 +261,72 @@
     return html`${others.length ? pick('profile', 'Profile', [['', label(standard) + ' · Library'], ...others], own) : ''}${folders.length > 1
       ? pick('folder', 'Folder', [['', 'First with room'], ...folders.map(f => [f, f])], l.ownFolder || '', 'Where new files of this title go') : ''}`;
   }
+  /** A movie's editions in a library that keeps it: those wanted, each with its own state, and those held beside
+      them. None wanted: any will do. */
+  function monitorCuts(l) {
+    if (show || !l.inLibrary || !l.editions) return '';
+    const why = monitorTip(), off = tip => raw(tip ? ` aria-disabled="true" data-tip="${MQ.esc(tip)}"` : '');
+    const any = !l.editions.some(e => e.wanted);
+    const one = e => {
+      const stop = MQ.releases.autoUnavailable();
+      const find = e.wanted && !e.held && l.monitored && MQ.releases.nativeLibraries({ kind: 'movie' }).some(x => x.id === l.id);
+      return html`<li class="mq-cut"><b>${e.label}</b>${e.state ? monitorState(e, true) : html`<small data-tip="The file stays. No better one is searched for.">Not chosen</small>`}
+        ${find ? html`<button type="button" class="mq-cut-btn" data-native-auto data-library="${l.id}" data-edition="${e.label}" aria-label="${AUTO} for ${e.label}"${raw(stop ? '' : ` data-tip="${AUTO}"`)}${off(stop)}>${icon('search', 'mq-icon--sm')}</button>` : ''}
+        ${e.wanted ? html`<button type="button" class="mq-cut-btn" data-cut-drop="${e.key}" data-library="${l.id}" aria-label="Stop looking for ${e.label} in ${l.name}"${raw(why ? '' : ' data-tip="Stop looking for this edition"')}${off(why)}>${icon('x', 'mq-icon--sm')}</button>` : ''}</li>`;
+    };
+    return html`<div class="mq-monitor-cuts"><span class="mq-monitor-cuts-name" id="mq-cuts-${l.id}">Editions</span>
+      ${any ? html`<span>Any edition</span>` : ''}
+      ${any && l.editions.length < 2 ? '' : html`<ul aria-labelledby="mq-cuts-${l.id}">${l.editions.map(one)}</ul>`}
+      <button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-cut-add="${l.id}" aria-label="Add edition in ${l.name}"${raw(why ? '' : ' data-tip="Each edition is searched for and kept separately"')}${off(why)}>${icon('plus', 'mq-icon--sm')}Add edition</button></div>`;
+  }
+  /** The editions a library wants of the movie sent, and the row drawn from the answer. */
+  async function cutsSend(l, editions) {
+    if (mon.busy) return false;
+    mon.busy = true;
+    const r = await MQ.send('PUT', `/titles/${encodeURIComponent(id)}/monitoring/editions`, { library: l.id, editions });
+    mon.busy = false;
+    if (r.ok && Array.isArray(r.data?.libraries)) {
+      monitorTake(r.data, {});
+      monitorPaint();
+      mon.root?.querySelector(`[data-cut-add="${CSS.escape(l.id)}"]`)?.focus({ preventScroll: true });
+      return true;
+    }
+    const word = 'Couldn’t change editions';
+    MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">${word}</span>` : word, 'bad');
+    return false;
+  }
+  const cutLibrary = key => (mon.view?.libraries || []).find(l => l.id === key);
+  /** An edition added to those wanted. A movie that wanted any keeps the ones it holds. */
+  function cutAdd(anchor) {
+    if (anchor.getAttribute('aria-disabled') === 'true') return;
+    const l = cutLibrary(anchor.dataset.cutAdd); if (!l) return;
+    const wanted = l.editions.filter(e => e.wanted), kept = (wanted.length ? wanted : l.editions).map(e => e.key);
+    const add = name => cutsSend(l, [...kept, name]);
+    const rows = new Map(l.editions.filter(e => !e.wanted).map(e => [e.key, { name: e.label, detail: 'In the library', run: () => add(e.key) }]));
+    for (const e of mon.view.editions || []) if (!l.editions.some(x => x.key === e.key)) rows.set(e.key, { name: e.label, run: () => add(e.key) });
+    choiceMenu(anchor, 'Add edition', [...rows.values(), { name: 'Another edition', detail: 'By name', run: () => cutName(anchor, add) }]);
+  }
+  /** An edition the list does not know, by name, in place of the button. */
+  function cutName(anchor, add) {
+    const form = MQ.el(html`<form class="mq-cut-form"><input class="mq-input" name="edition" maxlength="60" required aria-label="Edition name" placeholder="Edition name" autocomplete="off">
+      <button type="submit" class="mq-btn mq-btn--sm">Add</button><button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-cancel>Cancel</button></form>`);
+    const back = () => { form.replaceWith(anchor); anchor.focus({ preventScroll: true }); };
+    anchor.replaceWith(form);
+    form.elements.edition.focus({ preventScroll: true });
+    form.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); back(); } });
+    form.querySelector('[data-cancel]').addEventListener('click', back);
+    form.addEventListener('submit', async e => {
+      e.preventDefault();
+      const name = form.elements.edition.value.trim();
+      if (name) await add(name);
+    });
+  }
+  /** One edition no longer wanted. A file of it stays. */
+  function cutDrop(button) {
+    if (button.getAttribute('aria-disabled') === 'true') return;
+    const l = cutLibrary(button.dataset.library); if (!l) return;
+    cutsSend(l, l.editions.filter(e => e.wanted && e.key !== button.dataset.cutDrop).map(e => e.key));
+  }
   /** The movie's or the whole show's choice in each Native library, and its state there. */
   function monitorBlock() {
     if (mon.failed) return html`<p class="mq-monitor-failed">Couldn’t load monitoring <button type="button" data-mon-retry>Retry</button></p>`;
@@ -268,7 +334,7 @@
     return libraries.length ? html`<div class="mq-monitoring">${libraries.map(l => html`<div class="mq-monitor">
       <label class="mq-monitor-switch">${monitorSwitch(l.id, {}, l.monitored, `Monitored in ${MQ.choiceName(l, libraries)}`)}<span>Monitored</span></label>
       <span class="mq-monitor-library" id="mq-mon-lib-${l.id}">${MQ.choiceName(l, libraries)}</span>
-      <span class="mq-monitor-state">${monitorState(l)}${l.reason && l.reason !== l.stateReason ? html`<small class="mq-monitor-why">${l.reason}</small>` : ''}</span>${monitorOwn(l)}${monitorRemoveButton(l)}</div>`)}</div>` : '';
+      <span class="mq-monitor-state">${monitorState(l)}${l.reason && l.reason !== l.stateReason ? html`<small class="mq-monitor-why">${l.reason}</small>` : ''}</span>${monitorOwn(l)}${monitorRemoveButton(l)}</div>${monitorCuts(l)}`)}</div>` : '';
   }
   /** Monitor: a title the catalog lacks, brought in by a Native library's choice. */
   function monitorButton() {
@@ -290,6 +356,8 @@
     if (slot) slot.innerHTML = String(monitorButton());
     const block = $('[data-monitoring]', root);
     if (block) block.innerHTML = String(monitorBlock());
+    // The block lists the editions wanted, with their states: the page's own list of missing ones would say them twice.
+    if (mon.view?.libraries?.some(l => l.inLibrary && l.editions)) $$('.mq-copy-missing', root).forEach(el => el.remove());
     const flags = $('.mq-hero-flags', root);
     const flag = $('[data-unmonitored]', flags);
     if (flags && !selectedNative() && mon.view?.titleId != null) {
@@ -1749,7 +1817,11 @@
         const native = e.target.closest('[data-native-search]');
         if (native) { MQ.releases.openNative(t, native.dataset); return; }
         const auto = e.target.closest('[data-native-auto]');
-        if (auto) { nativeAuto(auto, t, { label: t.title }); return; }
+        if (auto) { nativeAuto(auto, t, { label: t.title, edition: auto.dataset.edition, library: auto.dataset.library }); return; }
+        const adds = e.target.closest('[data-cut-add]');
+        if (adds) { cutAdd(adds); return; }
+        const drops = e.target.closest('[data-cut-drop]');
+        if (drops) { cutDrop(drops); return; }
         const search = e.target.closest('[data-title-search="title"]');
         if (search) { runSearch(search, t, titleScope(t)); return; }
         const all = e.target.closest('[data-castall]');

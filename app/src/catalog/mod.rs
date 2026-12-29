@@ -5,6 +5,8 @@ pub mod model;
 #[cfg(feature = "ssr")]
 pub mod configuration;
 #[cfg(feature = "ssr")]
+pub mod cuts;
+#[cfg(feature = "ssr")]
 pub mod defined;
 
 #[cfg(feature = "ssr")]

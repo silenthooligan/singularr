@@ -108,6 +108,26 @@ pub async fn title_editions(
     .await
 }
 
+/// The editions of a movie the active Native libraries that monitor it want, held or not, by key
+/// and label.
+pub async fn wanted_editions(
+    pool: &PgPool,
+    title_id: i64,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.key, min(e.label) FROM titles t
+         JOIN native_title_editions e ON e.tmdb_id = t.tmdb_id
+         JOIN defined_libraries d ON d.id = e.library_id AND NOT d.archived
+          AND d.definition->'choices'->>'mode'='native'
+         JOIN native_monitoring m ON m.library_id = e.library_id AND m.kind = 'movie'
+          AND m.tmdb_id = e.tmdb_id AND m.monitored
+         WHERE t.id = $1 AND t.kind = 'movie' GROUP BY e.key",
+    )
+    .bind(title_id)
+    .fetch_all(pool)
+    .await
+}
+
 /// One file that holds an edition: a copy, or an untracked file.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct HoldingRow {

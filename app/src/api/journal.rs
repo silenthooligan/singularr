@@ -279,6 +279,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("title_removed", "title.removed"),
     ("monitoring_changed", "monitoring.changed"),
     ("title_profile_changed", "title.profile"),
+    ("title_editions_changed", "title.editions"),
     ("title_tags_changed", "title.tags"),
     ("search_schedule_changed", "search.scheduled"),
     ("subtitle_schedule_changed", "subtitles.scheduled"),
@@ -796,6 +797,18 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ => "Folder changed".to_string(),
             };
             format!("{profile} in {}", library())
+        }
+        "title_editions_changed" => {
+            let wanted: Vec<&str> = b
+                .get("after")
+                .and_then(Value::as_array)
+                .map(|e| e.iter().filter_map(|e| text(e, "label")).collect())
+                .unwrap_or_default();
+            if wanted.is_empty() {
+                format!("Any edition in {}", library())
+            } else {
+                format!("Editions {} in {}", wanted.join(", "), library())
+            }
         }
         "title_tags_changed" => {
             let tags: Vec<&str> = b

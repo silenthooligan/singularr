@@ -8,6 +8,7 @@
 //! (`singularr_core::airing`, GitHub #12): the episode state a season's record gives the title
 //! page goes by it too.
 
+use crate::catalog::cuts::Cut;
 use crate::catalog::{defined::DefinedLibrary, model::CopyQuery, store};
 use crate::core::error::AppResult;
 use crate::core::model::Paging;
@@ -437,8 +438,106 @@ pub fn below_target(held: &Holding, policy: &Policy, lane: &Lane) -> Option<Belo
     }
 }
 
-/// A movie's state in a library: its choice, whether it is out ([`released`]), what the library
-/// holds ([`holding`]) and the library's quality profile (`None`: not in the policy in force).
+/// What a library wants of a movie, one part per edition: each has a state, a search and a better
+/// file of its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    /// None: any edition.
+    pub cut: Option<Cut>,
+    /// What is held of it.
+    pub held: Holding,
+}
+
+impl Part {
+    /// What its file lacks of the target ([`below_target`]). Nothing better is looked for in place
+    /// of a file that is another edition first and only names this one too.
+    pub fn below(&self, policy: &Policy, lane: &Lane) -> Option<Below> {
+        let other = match (&self.cut, &self.held) {
+            (Some(cut), Holding::Files(files)) => files.iter().any(|f| f.edition.key != cut.key),
+            _ => false,
+        };
+        if other {
+            None
+        } else {
+            below_target(&self.held, policy, lane)
+        }
+    }
+}
+
+/// What is held of one edition: its files, else those that name it beside another. A file whose
+/// name says no edition is the default one.
+pub fn of_cut(held: &Holding, key: &str) -> Holding {
+    let Holding::Files(files) = held else {
+        return held.clone();
+    };
+    let some = |keep: &dyn Fn(&HeldFile) -> bool| -> Vec<HeldFile> {
+        files.iter().filter(|f| keep(f)).cloned().collect()
+    };
+    let mut mine = some(&|f| f.edition.key == key);
+    if mine.is_empty() {
+        mine = some(&|f| f.edition.also.iter().any(|k| k == key));
+    }
+    if mine.is_empty() {
+        Holding::Nothing
+    } else {
+        Holding::Files(mine)
+    }
+}
+
+/// The parts of a movie: each edition wanted; else each edition held, once there are several; else
+/// the movie, in any edition.
+pub fn parts(wanted: &[Cut], held: &Holding) -> Vec<Part> {
+    let mut cuts = wanted.to_vec();
+    if cuts.is_empty()
+        && let Holding::Files(files) = held
+    {
+        cuts = files
+            .iter()
+            .map(|f| Cut {
+                key: f.edition.key.clone(),
+                label: f.edition.label.clone(),
+            })
+            .collect();
+        cuts.sort();
+        cuts.dedup_by(|a, b| a.key == b.key);
+        if cuts.len() < 2 {
+            cuts.clear();
+        }
+    }
+    if cuts.is_empty() {
+        return vec![Part {
+            cut: None,
+            held: held.clone(),
+        }];
+    }
+    cuts.into_iter()
+        .map(|cut| Part {
+            held: of_cut(held, &cut.key),
+            cut: Some(cut),
+        })
+        .collect()
+}
+
+/// A movie's state over its [`parts`]: the first of Missing, Can be upgraded, In Plex, Available
+/// and Not released that one of them reads.
+pub fn movie_overall(
+    monitored: bool,
+    out: bool,
+    parts: &[Part],
+    policy: &Policy,
+    lane: Option<&Lane>,
+) -> Reading {
+    overall(
+        parts
+            .iter()
+            .map(|p| movie_state(monitored, out, &p.held, policy, lane)),
+    )
+    .unwrap_or(Reading::of(Wanted::Unmonitored))
+}
+
+/// The state of a movie, or of one edition of it, in a library: its choice, whether it is out
+/// ([`released`]), what the library holds ([`holding`]) and the library's quality profile (`None`:
+/// not in the policy in force).
 pub fn movie_state(
     monitored: bool,
     out: bool,

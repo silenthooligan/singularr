@@ -139,9 +139,23 @@ pub fn edition_filter_key(text: &str) -> Option<String> {
 }
 
 /// A title's editions, each with the files that hold it: its copies and the files in its
-/// folders no engine tracks.
+/// folders no engine tracks. An edition a Native library wants and nobody holds is listed too.
 pub async fn title_editions(pool: &PgPool, id: i64) -> AppResult<Vec<TitleEdition>> {
-    let rows = store::title_editions(pool, id).await?;
+    let mut rows = store::title_editions(pool, id).await?;
+    let list = EditionList::shipped();
+    for (key, label) in store::wanted_editions(pool, id).await? {
+        if !rows.iter().any(|r| r.key == key) {
+            rows.push(store::TitleEditionRow {
+                rank: i32::try_from(list.rank(&key)).unwrap_or(i32::MAX),
+                key,
+                label,
+                wanted: true,
+                is_default: false,
+                set_by: None,
+            });
+        }
+    }
+    rows.sort_by(|a, b| (a.rank, &a.key).cmp(&(b.rank, &b.key)));
     let holdings = store::edition_holdings(pool, id).await?;
     Ok(rows
         .into_iter()

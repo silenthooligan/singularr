@@ -8,6 +8,7 @@ use super::*;
 use crate::{ActivePolicy, Area, BUILTIN, Grant, PolicySource, granted};
 use singularr::acquire::inbox;
 use singularr::acquire::schedule::{self, Settings};
+use singularr::catalog::cuts::Cut;
 use singularr::engines::feeds::Sources;
 use singularr::workflows::scheduled::{self, Passed};
 
@@ -82,6 +83,37 @@ async fn results(fx: &Fx, library: &str) -> Vec<(Option<i64>, String, String, Op
             )
         })
         .collect()
+}
+
+/// Choose the editions of a movie a library wants, as the owner's title page does. None: any.
+async fn editions(app: &axum::Router, library: &str, tmdb: i64, names: &[&str]) -> Value {
+    let body = json!({"library": library, "editions": names});
+    let path = format!("/api/v1/titles/movie-{tmdb}/monitoring/editions");
+    let (status, _, answer) = call(app, "PUT", &path, &OWNER, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    answer
+}
+
+/// What is still wanted of a library's movies, by edition: its outcome, its release, an upgrade.
+async fn by_edition(fx: &Fx, library: &str) -> Vec<(String, String, String, bool)> {
+    let page = get_ok(&fx.app, &format!("{SCHEDULES}/{library}/results")).await;
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let mut rows: Vec<_> = page["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["wanted"] == true)
+        .map(|r| {
+            (
+                text(&r["edition"]),
+                text(&r["outcome"]),
+                text(&r["release"]),
+                r["upgrade"] == true,
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
 }
 
 /// The live searches Prowlarr was sent.
@@ -851,6 +883,250 @@ async fn a_change_during_the_search_stops_its_grab() {
     let second = pass_once(&fx).await;
     assert_eq!((second.live, second.taken), (1, 0), "{second:?}");
     assert_eq!((grabs(pool).await, adds(&fx.recorded)), (0, 0));
+    fx.t.drop_db().await;
+}
+
+/// Each edition chosen for a movie is a search of its own (#732): both releases go out in one pass,
+/// each for its edition, and neither is asked for again. Without a choice one release is enough.
+#[tokio::test]
+async fn each_edition_chosen_is_searched_and_taken_by_itself() {
+    let Some(fx) = setup("scheduled_editions").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let directors = "Fixture.Film.1999.Directors.Cut.1080p.WEB-DL.x265-GRP";
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    found(
+        &fx,
+        vec![
+            offer("rel-1", WEB_DL, Some(603), None),
+            offer("rel-2", directors, Some(603), None),
+        ],
+    )
+    .await;
+    plan(&fx, "films", "trial", "none", 50).await;
+    assert_eq!(pass_once(&fx).await.trial, 1);
+    let one = by_edition(&fx, "films").await;
+    assert_eq!((one.len(), one[0].0.as_str()), (1, ""), "{one:?}");
+
+    editions(&fx.app, "films", 603, &["Theatrical", "directors cut"]).await;
+    let first = pass_once(&fx).await;
+    assert_eq!((first.collected, first.trial), (2, 2), "{first:?}");
+    let row = |edition: &str, outcome: &str, release: &str| {
+        (edition.into(), outcome.into(), release.into(), false)
+    };
+    let both = |outcome: &str| {
+        [
+            row("Director's Cut", outcome, directors),
+            row("Theatrical", outcome, WEB_DL),
+        ]
+    };
+    assert_eq!(by_edition(&fx, "films").await, both("trial"));
+    let wanted = get_ok(&fx.app, "/api/v1/activity/wanted").await;
+    let listed: Vec<&str> = wanted["wanted"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{wanted}"))
+        .iter()
+        .filter_map(|r| r["edition"].as_str())
+        .collect();
+    assert_eq!(listed.len(), 2, "{wanted}");
+
+    plan(&fx, "films", "on", "none", 50).await;
+    let running = acts_runtime(&fx.st);
+    assert_eq!(pass_once(&fx).await.taken, 2);
+    assert_eq!(by_edition(&fx, "films").await, both("taken"));
+    sqlx::query("UPDATE native_search_checks SET collected_due=true,hold_until=NULL")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(pass_once(&fx).await.taken, 0);
+    running.stop().await;
+    let sent: Vec<(Option<String>, String)> =
+        sqlx::query_as("SELECT edition,release FROM native_grabs ORDER BY release")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        sent,
+        [
+            (Some("Theatrical".to_string()), WEB_DL.to_string()),
+            (Some("Director's Cut".to_string()), directors.to_string()),
+        ]
+    );
+    fx.t.drop_db().await;
+}
+
+/// An edition chosen beside the one held is missing, and the file held is not replaced by it. Held
+/// in two editions with none chosen, the movie's files are each improved by releases of their own;
+/// one whose original the owner brought back rests, and the other goes on.
+#[tokio::test]
+async fn an_edition_never_takes_the_place_of_another() {
+    let Some(fx) = setup("scheduled_two_editions").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    auto::linked(pool).await;
+    auto::finished_at_100(&fx);
+    movie_record(&fx.recorded, 4444, "Kept Tide");
+    monitor(pool, "linked", "movie", 4444, true).await;
+    sqlx::raw_sql(
+        "UPDATE title_engines SET tags='{}';
+         UPDATE copies SET release_name='Kept.Tide.2021.1080p.WEB-DL.x264-GRP' WHERE engine_file_id=3;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let theatrical = "Kept.Tide.2021.1080p.BluRay.REMUX.x265-GRP";
+    let directors = "Kept.Tide.2021.Directors.Cut.1080p.BluRay.REMUX.x265-GRP";
+    found(
+        &fx,
+        vec![
+            offer("rel-1", theatrical, Some(4444), None),
+            offer("rel-2", directors, Some(4444), None),
+        ],
+    )
+    .await;
+    let read_again = || async {
+        sqlx::raw_sql(
+            "UPDATE native_search_titles SET next_at=now();
+             UPDATE native_search_checks SET collected_due=true,hold_until=NULL;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        pass_once(&fx).await
+    };
+    plan(&fx, "linked", "trial", "none", 50).await;
+    let now = get_ok(&fx.app, SCHEDULES).await;
+    let mut all = now["libraries"].as_array().unwrap().iter();
+    let row = all.find(|l| l["library"] == "linked").unwrap();
+    let body = json!({"revision": row["revision"], "mode": "trial", "liveSource": "none",
+        "dailyLimit": 50, "repeatHours": 72, "upgrades": true});
+    let path = format!("{SCHEDULES}/linked");
+    let (status, _, saved) = call(&fx.app, "PUT", &path, &OWNER, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+
+    let answer = editions(&fx.app, "linked", 4444, &["directors-cut"]).await;
+    let listed = &answer["libraries"][0]["editions"];
+    let states: Vec<_> = listed
+        .as_array()
+        .unwrap_or_else(|| panic!("{answer}"))
+        .iter()
+        .map(|e| {
+            (
+                e["key"].as_str().unwrap(),
+                e["wanted"].as_bool().unwrap(),
+                e["held"].as_bool().unwrap(),
+                e["state"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(states.len(), 2, "{answer}");
+    assert!(
+        states.contains(&("directors-cut", true, false, Some("missing")))
+            && states.contains(&("theatrical", false, true, None)),
+        "{answer}"
+    );
+    assert_eq!(answer["libraries"][0]["state"], "missing", "{answer}");
+    read_again().await;
+    let row = |edition: &str, release: &str, upgrade: bool| {
+        (edition.into(), "trial".into(), release.into(), upgrade)
+    };
+    assert_eq!(
+        by_edition(&fx, "linked").await,
+        [row("Director's Cut", directors, false)]
+    );
+
+    // A second file, of the other edition, and no choice.
+    sqlx::query(
+        "INSERT INTO copies (title_id,library_id,engine,engine_title_id,engine_file_id,relative_path,
+             release_name,name_source,size_bytes,parsed,held,edition_key,edition_label)
+         SELECT title_id,library_id,engine,engine_title_id,4,
+             'Kept Tide (2021)/Kept.Tide.2021.Directors.Cut.1080p.WEB-DL.x264-GRP.mkv',
+             'Kept.Tide.2021.Directors.Cut.1080p.WEB-DL.x264-GRP','scene',8589934592,'{}','{}',
+             'directors-cut','Director''s Cut'
+         FROM copies WHERE engine_file_id=3",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    editions(&fx.app, "linked", 4444, &[]).await;
+    read_again().await;
+    assert_eq!(
+        by_edition(&fx, "linked").await,
+        [
+            row("Director's Cut", directors, true),
+            row("Theatrical", theatrical, true),
+        ]
+    );
+
+    sqlx::raw_sql(
+        "INSERT INTO acts(integration,kind,action,idempotency_key,request_hash,request,actor,state,sent_at)
+             SELECT 'test','test','send','back-'||n,'','{}','user:o','confirmed',now()
+             FROM generate_series(1,3) n;
+         INSERT INTO native_imports(id,grab_act_id,client,download_id,library_id,library_revision,kind,
+                 tmdb_id,title,episodes,profile,release,protocol,state,closed_at)
+             SELECT 950,id,'qbit','d9','linked',1,'movie',4444,'Kept Tide','{}','movies-hd',
+                 'Kept.Tide.2021.1080p.WEB-DL.x265-NEW','torrent','imported',now()-interval '9 days'
+             FROM acts WHERE idempotency_key='back-1';
+         UPDATE native_imports SET updated_at=now()-interval '9 days' WHERE id=950;
+         INSERT INTO native_replacements(act_id,import_id,ordinal,library_id,kind,tmdb_id,title,edition,
+                 automatic,reason,release,original,original_bytes,installed,bytes,placement,replaced_at,
+                 undo_act_id,undone_at)
+             SELECT a.id,950,1,'linked','movie',4444,'Kept Tide','Theatrical',true,'Better quality',
+                 'Kept.Tide.2021.1080p.WEB-DL.x265-NEW','/library/old.mkv',4000,'/library/new.mkv',9000,
+                 '{}',now(),b.id,now()
+             FROM acts a,acts b WHERE a.idempotency_key='back-2' AND b.idempotency_key='back-3';",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let theatrical_cut = Cut {
+        key: "theatrical".into(),
+        label: "Theatrical".into(),
+    };
+    let other = Cut {
+        key: "directors-cut".into(),
+        label: "Director's Cut".into(),
+    };
+    for (cut, back) in [(&theatrical_cut, true), (&other, false)] {
+        let rests = schedule::resting(pool, "linked", "movie", 4444, None, Some(cut), true).await;
+        let why = back.then_some(schedule::BROUGHT_BACK);
+        assert_eq!(rests.unwrap(), why, "{cut:?}");
+    }
+    fx.t.drop_db().await;
+}
+
+/// The editions wanted of a movie changed while its search is on its way: what it found is not
+/// sent. Chosen again, it is.
+#[tokio::test]
+async fn a_choice_of_editions_during_the_search_stops_its_grab() {
+    let Some(fx) = setup("scheduled_edition_change").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    editions(&fx.app, "films", 603, &["theatrical"]).await;
+    plan(&fx, "films", "on", "prowlarr", 1000).await;
+    let app = fx.app.clone();
+    fx.hooked.on(
+        "/api/v1/search?",
+        hook(async move {
+            editions(&app, "films", 603, &["directors-cut"]).await;
+        }),
+    );
+    let running = acts_runtime(&fx.st);
+    let first = pass_once(&fx).await;
+    assert_eq!((first.live, first.taken), (1, 0), "{first:?}");
+    assert_eq!(results(&fx, "films").await[0].2, "Schedule changed");
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (0, 0));
+    editions(&fx.app, "films", 603, &["theatrical"]).await;
+    hours_pass(pool, 100).await;
+    let second = pass_once(&fx).await;
+    assert_eq!((second.live, second.taken), (1, 1), "{second:?}");
+    running.stop().await;
     fx.t.drop_db().await;
 }
 

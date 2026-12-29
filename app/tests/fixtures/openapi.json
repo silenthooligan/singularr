@@ -23788,6 +23788,108 @@
         }
       }
     },
+    "/api/v1/titles/{id}/monitoring/editions": {
+      "put": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Choose which editions of a movie one Native library wants. Each is missing until it is held,\nsearched by the library's schedule and upgraded by itself; an edition never replaces another.\nNone leaves any edition to do. The files held stay whatever is chosen. The same request again\nwrites and journals nothing.",
+        "description": "**Grant:** `acquire`, or `acquire` narrowed to `singularr: monitoring`.",
+        "operationId": "title_editions_put",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "movie and TMDB ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TitleEditions"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The library's choices and states now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TitleMonitoring"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An edition without a name, or too many",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A key without the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived, of another kind, not Native, or does not keep the movie",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A show has no editions to choose",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/titles/{id}/native-grab": {
       "post": {
         "tags": [
@@ -26653,6 +26755,13 @@
                 "type": "null"
               }
             ]
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The movie's edition searched for, where the library's chosen editions are searched in turn."
           },
           "episode": {
             "type": [
@@ -31603,6 +31712,64 @@
           "tracked": {
             "type": "boolean",
             "description": "False: the engine does not track the file; the folder scan found it."
+          }
+        }
+      },
+      "EditionMonitoring": {
+        "type": "object",
+        "description": "One edition of a movie in a library: wanted, held, or both.",
+        "required": [
+          "key",
+          "label",
+          "wanted",
+          "held"
+        ],
+        "properties": {
+          "held": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Wanted",
+                "description": "Null for one that is held and not wanted."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stateReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "wanted": {
+            "type": "boolean",
+            "description": "Chosen. An edition held but not chosen stays, and nothing better is looked for."
+          }
+        }
+      },
+      "EditionOption": {
+        "type": "object",
+        "description": "An edition of the edition list.",
+        "required": [
+          "key",
+          "label"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
           }
         }
       },
@@ -39365,6 +39532,16 @@
           "inLibrary"
         ],
         "properties": {
+          "editions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/EditionMonitoring"
+            },
+            "description": "A movie's editions there: those wanted, each with its state, and those held beside them.\nWith none wanted, any edition will do."
+          },
           "folders": {
             "type": [
               "array",
@@ -42892,7 +43069,7 @@
             "items": {
               "$ref": "#/components/schemas/AutoSearch"
             },
-            "description": "One result for a movie or an episode; one per wanted episode of a season, in order, each as\nsoon as it is decided."
+            "description": "One result for a movie or an episode; one per chosen edition of a movie or wanted episode of\na season, in order, each as soon as it is decided."
           },
           "season": {
             "type": [
@@ -54155,6 +54332,13 @@
             "type": "string",
             "format": "date-time"
           },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The movie's edition searched for. None: any."
+          },
           "episode": {
             "type": [
               "integer",
@@ -59765,6 +59949,27 @@
           }
         }
       },
+      "TitleEditions": {
+        "type": "object",
+        "required": [
+          "library",
+          "editions"
+        ],
+        "properties": {
+          "editions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The editions wanted, by key or name, in place of those wanted before. A name the edition\nlist does not know is an edition of its own. None: any edition."
+          },
+          "library": {
+            "type": "string",
+            "description": "The Native library's id."
+          }
+        },
+        "additionalProperties": false
+      },
       "TitleExclusion": {
         "type": "object",
         "description": "A title no list adds.",
@@ -60000,6 +60205,16 @@
           "profiles"
         ],
         "properties": {
+          "editions": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/EditionOption"
+            },
+            "description": "The editions a movie can be asked in. A library can want others, by name."
+          },
           "libraries": {
             "type": "array",
             "items": {
@@ -62070,6 +62285,13 @@
           "monitored"
         ],
         "properties": {
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The movie's edition that is wanted, where one is chosen or several are held."
+          },
           "episode": {
             "oneOf": [
               {

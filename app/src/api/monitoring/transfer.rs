@@ -934,6 +934,18 @@ pub(super) async fn run(
       SELECT $1,$2,w.tmdb,w.season,w.episode,w.episode_id,w.monitored,$3 FROM jsonb_to_recordset($4)
       AS w(tmdb bigint,season int,episode int,episode_id bigint,monitored boolean)")
       .bind(&target.id).bind(kind).bind(&actor).bind(DbJson(&after)).execute(tx.conn()).await?;
+    if kind == "movie" {
+        // The editions chosen for a movie go with it when the move is taken back.
+        sqlx::query(
+            "DELETE FROM native_title_editions e WHERE e.library_id=$1 AND e.tmdb_id=ANY($2)
+             AND NOT EXISTS (SELECT FROM native_monitoring m WHERE m.library_id=e.library_id
+                             AND m.kind='movie' AND m.tmdb_id=e.tmdb_id)",
+        )
+        .bind(&target.id)
+        .bind(&ids)
+        .execute(tx.conn())
+        .await?;
+    }
     if let Some(wanted) = &own_after {
         own::set(tx.conn(), &target.id, kind, wanted, &actor).await?;
     }

@@ -1056,6 +1056,7 @@ pub async fn wanted(state: &AppState) -> AppResult<Vec<WantedRow>> {
                         number: x.number,
                         title: x.title.clone(),
                     }),
+                    edition: None,
                     why: why.to_string(),
                     released: e.released.map(|r| r.date_naive()),
                     profile: title_id.and_then(|t| cards.profile(t, Some(&w.engine))),

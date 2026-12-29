@@ -308,6 +308,10 @@ pub(super) async fn backlog(
         let mut conn = s.pool.acquire().await?;
         own::of(&mut conn, &library.id, kind.as_str(), &ids).await?
     };
+    let wants = {
+        let ids: Vec<_> = rows.iter().map(|r| r.tmdb).collect();
+        cuts::of_many(&s.pool, &library.id, &ids).await?
+    };
     let editions = edition_list(&s)?;
     for (r, key) in rows.into_iter().zip(keys) {
         let entry = entries.get(&key);
@@ -357,7 +361,8 @@ pub(super) async fn backlog(
             row.physical = dates.physical;
             out
         });
-        let reading = wanted::movie_state(r.monitored, out, &holding, &active.policy, lane);
+        let parts = wanted::parts(wants.get(&r.tmdb).map_or(&[][..], Vec::as_slice), &holding);
+        let reading = wanted::movie_overall(r.monitored, out, &parts, &active.policy, lane);
         row.state = Some(reading.state);
         row.reason = reading.reason;
         if r.monitored && fresh.is_none() && matches!(holding, Holding::Nothing) {

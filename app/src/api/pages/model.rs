@@ -251,6 +251,9 @@ pub struct WantedRow {
     pub title: TitleCard,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub episode: Option<EpisodeLine>,
+    /// The movie's edition that is wanted, where one is chosen or several are held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
     /// `missing`, or `upgrade` (held below the profile's cutoff).
     pub why: String,
     /// When the movie came out for a home library, or the episode aired.

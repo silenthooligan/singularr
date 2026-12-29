@@ -50,6 +50,7 @@ struct Want {
     tmdb_id: i64,
     season: Option<i32>,
     episode: Option<i32>,
+    edition: Option<String>,
     out_on: Option<NaiveDate>,
     upgrade: bool,
     last_search: Option<DateTime<Utc>>,
@@ -77,7 +78,8 @@ fn card(cards: &Cards, title_id: Option<i64>, kind: &str, tmdb: i64, name: &str)
 /// What these libraries want: what is missing first, then the newest.
 pub async fn wanted(state: &AppState) -> AppResult<Vec<WantedRow>> {
     let rows: Vec<Want> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT c.id,d.definition->>'kind' AS kind,c.tmdb_id,c.season,c.episode,c.out_on,c.upgrade,
+        "SELECT c.id,d.definition->>'kind' AS kind,c.tmdb_id,c.season,c.episode,
+            c.edition_label AS edition,c.out_on,c.upgrade,
             greatest(c.checked_at,c.live_at) AS last_search,
             coalesce(p.profile,d.definition->'choices'->>'profile') AS profile,
             t.id AS title_id,
@@ -85,6 +87,7 @@ pub async fn wanted(state: &AppState) -> AppResult<Vec<WantedRow>> {
                  WHERE f.title_id=t.id AND f.engine=x.source AND f.library_id=x.library
                    AND (c.season IS NULL
                         OR (f.season_number=c.season AND c.episode=ANY(f.episode_numbers)))
+                   AND (c.edition IS NULL OR f.edition_key=c.edition)
                  ORDER BY f.id LIMIT 1) END AS have
          FROM {SEARCHING} JOIN native_search_checks c ON c.library_id=s.library_id
          LEFT JOIN defined_plex_sections x ON x.id=c.library_id
@@ -111,6 +114,7 @@ pub async fn wanted(state: &AppState) -> AppResult<Vec<WantedRow>> {
                 title: card(&cards, r.title_id, &r.kind, r.tmdb_id, "Unknown title"),
                 kind: r.kind,
                 episode: episode(r.season, r.episode.as_slice()),
+                edition: r.edition,
                 why: if r.upgrade { "upgrade" } else { "missing" }.to_string(),
                 released: r.out_on,
                 profile: lane.map(|l| l.label.clone()),

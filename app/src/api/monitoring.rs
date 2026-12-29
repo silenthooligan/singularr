@@ -8,6 +8,7 @@
 //! the title leaves the catalog only when nothing else holds it. No file is ever touched.
 
 mod backlog;
+mod editions;
 mod files;
 mod profile;
 mod retention;
@@ -23,6 +24,7 @@ use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::acquire::wanted::{self, ARCHIVED, Chosen, NO_PROFILE, Reading, Wanted};
 use crate::catalog::configuration::Mode;
+use crate::catalog::cuts;
 use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::model::TitleKind;
 use crate::catalog::own::{self, Own};
@@ -41,9 +43,11 @@ use axum::routing::get;
 use axum::{Extension, Json, Router};
 use backlog::NativeBacklog;
 use chrono::{DateTime, Utc};
+use editions::{EditionMonitoring, EditionOption};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use series::SeriesCalendar;
+use singularr_core::decision::Holding;
 use singularr_core::edition::EditionList;
 use sqlx::PgPool;
 use std::collections::btree_map::Entry;
@@ -109,6 +113,9 @@ pub(super) struct TitleMonitoring {
     libraries: Vec<LibraryMonitoring>,
     /// The quality profiles a title of its kind can have of its own.
     profiles: Vec<ProfileChoice>,
+    /// The editions a movie can be asked in. A library can want others, by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editions: Option<Vec<EditionOption>>,
 }
 
 /// A quality profile, by id and name.
@@ -156,6 +163,10 @@ pub(super) struct LibraryMonitoring {
     /// Null when it cannot be read: a season's record that TMDB does not give.
     state: Option<Wanted>,
     state_reason: Option<String>,
+    /// A movie's editions there: those wanted, each with its state, and those held beside them.
+    /// With none wanted, any edition will do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    editions: Option<Vec<EditionMonitoring>>,
     /// A show's seasons as its record lists them, the specials (0) first.
     #[serde(skip_serializing_if = "Option::is_none")]
     seasons: Option<Vec<SeasonMonitoring>>,
@@ -429,6 +440,10 @@ async fn view(
         title_id,
         libraries: Vec::with_capacity(libraries.len()),
         profiles: profile::choices(s, kind),
+        editions: match (kind, &read) {
+            (TitleKind::Movie, Ok((_, list))) => Some(editions::options(list)),
+            _ => None,
+        },
     };
     if libraries.is_empty() {
         return Ok(answer);
@@ -458,6 +473,7 @@ async fn view(
                     set_at: title_row.map(|r| r.set_at),
                     state: None,
                     state_reason: None,
+                    editions: None,
                     seasons: None,
                     id: library.id,
                     revision: library.revision,
@@ -498,17 +514,18 @@ async fn view(
                 r
             }
         };
+        let mut cuts_there = None;
         let (state, season_views) = match kind {
             TitleKind::Movie => {
                 let held = wanted::holding(pool, &library, title_id, None, editions, &tags).await?;
                 let out = wanted::released(&record.dates, now);
-                let r = wanted::movie_state(
-                    chosen.title == Some(true),
-                    out,
-                    &held,
-                    &active.policy,
-                    lane,
-                );
+                let on = chosen.title == Some(true);
+                let wants = cuts::of(pool, &library.id, tmdb).await?;
+                cuts_there = Some(editions::listed(&wants, &held, editions, |mine| {
+                    mark(wanted::movie_state(on, out, mine, &active.policy, lane))
+                }));
+                let parts = wanted::parts(&wants, &held);
+                let r = wanted::movie_overall(on, out, &parts, &active.policy, lane);
                 (Some(mark(r)), None)
             }
             TitleKind::Show => {
@@ -619,6 +636,7 @@ async fn view(
             set_at: title_row.map(|r| r.set_at),
             state: state.map(|r| r.state),
             state_reason: state.and_then(|r| r.reason).map(str::to_string),
+            editions: cuts_there,
             seasons: season_views,
         });
     }
@@ -1120,6 +1138,10 @@ pub fn router() -> Router<AppState> {
             axum::routing::put(profile::title_profile_put),
         )
         .route(
+            "/titles/{id}/monitoring/editions",
+            axum::routing::put(editions::title_editions_put),
+        )
+        .route(
             "/titles/{id}/tags",
             get(tags::title_tags_get).put(tags::title_tags_put),
         )
@@ -1167,6 +1189,7 @@ pub fn router() -> Router<AppState> {
         title_lists::title_allow,
         title_lists::title_exclusions_import,
         profile::title_profile_put,
+        editions::title_editions_put,
         tags::title_tags_get,
         tags::title_tags_put,
         monitoring_get,

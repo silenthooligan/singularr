@@ -19,6 +19,7 @@ use super::search::target;
 use crate::acquire::eligibility;
 use crate::acquire::schedule::{self, Check, Missing, NONE, Names, Schedule, TRIAL, Turn};
 use crate::acquire::wanted::{self, Chosen, below_target, holding, show_holding};
+use crate::catalog::cuts;
 use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::model::TitleKind;
 use crate::catalog::own;
@@ -272,13 +273,17 @@ async fn read_title(
             if on.is_some_and(|d| ended(d, now)) {
                 let held = holding(s.pool(), library, title_id, None, editions, &named.tags);
                 let held = held.await?;
-                let below = better.and_then(|l| below_target(&held, &policy.policy, l));
-                if below.is_some() || matches!(held, Holding::Nothing) {
-                    missing.push(Missing {
-                        scope: None,
-                        out_on: on,
-                        below,
-                    });
+                let wanted = cuts::of(s.pool(), &library.id, tmdb).await?;
+                for part in wanted::parts(&wanted, &held) {
+                    let below = better.and_then(|l| part.below(&policy.policy, l));
+                    if below.is_some() || matches!(part.held, Holding::Nothing) {
+                        missing.push(Missing {
+                            scope: None,
+                            cut: part.cut,
+                            out_on: on,
+                            below,
+                        });
+                    }
                 }
             } else if let Some(at) = on.and_then(out_at) {
                 next = next.min(at);
@@ -326,6 +331,7 @@ async fn read_title(
             if below.is_some() || matches!(file, Holding::Nothing) {
                 missing.push(Missing {
                     scope: Some((season.number, e.number)),
+                    cut: None,
                     out_on: Some(on),
                     below,
                 });

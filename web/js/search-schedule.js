@@ -160,7 +160,7 @@
       const name = r.title || 'TMDB ' + r.tmdb;
       const at = MQ.to('title', { id: `${l.kind}-${r.tmdb}`, library: l.library }, { at: 'library', season: r.season == null ? null : String(r.season) });
       const state = html`<span class="mq-state" data-tone="${known.tone}"><span class="mq-dot"></span>${known.label}</span>`;
-      return html`<tr><td><a class="mq-link" href="${at}">${name}</a><small>${r.season == null ? r.year || '' : fmt.ep(r.season, r.episode)}</small></td>
+      return html`<tr><td><a class="mq-link" href="${at}">${name}</a><small>${r.season == null ? [r.year, r.edition].filter(Boolean).join(' · ') : fmt.ep(r.season, r.episode)}</small></td>
         <td>${r.act && MQ.delivery?.enabled() ? html`<a class="mq-link" href="${MQ.to('activity', null, { tab: 'history', delivery: r.act })}">${state}</a>` : state}
           ${r.wanted ? (r.upgrade ? html`<small>Upgrade</small>` : '') : html`<small>No longer wanted</small>`}</td>
         <td>${r.release || r.reason || ''}${r.release && r.reason && !['taken', 'trial'].includes(r.outcome) ? html`<small>${r.reason}</small>` : ''}</td>
