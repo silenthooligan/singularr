@@ -9,7 +9,7 @@ use crate::engines::feeds;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use singularr_core::release;
+use singularr_core::{decision, release};
 use singularr_sdk::{
     error::OutboundError,
     http::{OutResponse, QueryEndpoint},
@@ -349,7 +349,7 @@ async fn record(
 ) -> AppResult<()> {
     let evidence = json!(offer);
     let parsed = release::parse(&offer.name);
-    let title = native::words(parsed.title.as_deref().unwrap_or(&offer.name));
+    let title = decision::title_key(parsed.title.as_deref().unwrap_or(&offer.name));
     // The caller holds the global release-change lock. Thus sequence order also follows commit order.
     let changed:Option<bool>=sqlx::query_scalar("INSERT INTO release_observations(source_id,item_key,title_key,tmdb,imdb,tvdb,evidence) VALUES($1::text::uuid,$2,$3,$4,$5,$6,$7)
       ON CONFLICT(source_id,item_key) DO UPDATE SET title_key=excluded.title_key,tmdb=excluded.tmdb,imdb=excluded.imdb,tvdb=excluded.tvdb,evidence=excluded.evidence,last_seen=now()
@@ -402,7 +402,10 @@ pub async fn changes(pool: &PgPool, after: i64) -> AppResult<Value> {
 pub async fn scored(pool: &PgPool, judge: &Judge<'_>) -> AppResult<Results> {
     use futures::TryStreamExt;
     let target = judge.wanted;
-    let mut rows=sqlx::query("SELECT n.id::text,n.name,n.preferences,o.evidence FROM release_observations o JOIN native_indexers n ON n.id=o.source_id WHERE n.enabled AND coalesce((n.preferences->>CASE WHEN $5 THEN 'episodes' ELSE 'movies' END)::boolean,true) AND (title_key=$1 OR tmdb=$2 OR tvdb=$3 OR imdb=$4) ORDER BY n.id,item_key").bind(native::words(&target.title)).bind(target.tmdb).bind(target.tvdb).bind(target.imdb).bind(target.episode.is_some()).fetch(pool);
+    let mut keys = target.keys();
+    // Releases collected before 0.4.4 are kept by the words of their name.
+    keys.push(decision::title_words(&target.title));
+    let mut rows=sqlx::query("SELECT n.id::text,n.name,n.preferences,o.evidence FROM release_observations o JOIN native_indexers n ON n.id=o.source_id WHERE n.enabled AND coalesce((n.preferences->>CASE WHEN $5 THEN 'episodes' ELSE 'movies' END)::boolean,true) AND (title_key=ANY($1) OR tmdb=$2 OR tvdb=$3 OR imdb=$4) ORDER BY n.id,item_key").bind(keys).bind(target.tmdb).bind(target.tvdb).bind(target.imdb).bind(target.episode.is_some()).fetch(pool);
     let mut results = Results::default();
     while let Some(row) = rows.try_next().await? {
         let offer: IndexerOffer = serde_json::from_value(row.get("evidence"))

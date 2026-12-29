@@ -207,17 +207,25 @@ pub struct DecisionView {
     pub offer: Option<usize>,
 }
 
-pub(super) fn words(s: &str) -> String {
-    decision::title_words(s)
+/// A title as an indexer is asked for it: the words release names use for it.
+fn asked_title(title: &str) -> String {
+    let bare = decision::bare_title(title).0;
+    let words = decision::release_words(bare).join(" ");
+    if words.is_empty() {
+        bare.to_string()
+    } else {
+        words
+    }
 }
 
 fn query(w: &Wanted) -> String {
+    let title = asked_title(&w.title);
     if let Some((s, e)) = w.episode {
-        format!("{} S{s:02}E{e:02}", w.title)
+        format!("{title} S{s:02}E{e:02}")
     } else if let Some(y) = w.year {
-        format!("{} {y}", w.title)
+        format!("{title} {y}")
     } else {
-        w.title.clone()
+        title
     }
 }
 
@@ -316,6 +324,21 @@ impl Results {
             returned: 0,
             omitted: 0,
         });
+    }
+
+    /// The names whose other titles decide an offer (`Identity::asks`), each once.
+    pub(crate) fn asks(&self) -> Vec<String> {
+        let mut asks: Vec<String> = Vec::new();
+        for name in self
+            .offers
+            .iter()
+            .filter_map(|f| f.candidate.identity.asks.as_ref())
+        {
+            if !asks.contains(name) {
+                asks.push(name.clone());
+            }
+        }
+        asks
     }
 
     /// What the answer shows.
@@ -514,7 +537,7 @@ pub async fn lookup(
                 let q = IndexerQuery {
                     indexer: *indexer,
                     text: query(target),
-                    title: target.title.clone(),
+                    title: asked_title(&target.title),
                     year: target.year,
                     episode: target.episode,
                     tmdb: target.tmdb.unwrap_or_default(),
@@ -602,6 +625,16 @@ fn order(result: &mut Results) {
     result
         .offers
         .sort_by(|a, b| decision::prefer(&a.candidate, &b.candidate));
+}
+
+/// The offers whose title waited for the other titles of its name, judged again with them.
+pub(crate) fn judge_again(result: &mut Results, judge: &Judge<'_>) {
+    for f in &mut result.offers {
+        if f.candidate.identity.asks.is_some() {
+            f.candidate = decision::assess(judge, &f.candidate.offer);
+        }
+    }
+    order(result);
 }
 
 /// A direct source may ignore the requested page size. Apply both live

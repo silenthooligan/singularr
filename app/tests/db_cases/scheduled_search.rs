@@ -398,6 +398,79 @@ async fn aired_episodes_are_taken_as_their_releases_come_in() {
     fx.t.drop_db().await;
 }
 
+/// Episodes named without a provider number or the show's year: taken by the show's name and by
+/// another TMDB lists, left alone where a better known show has the name.
+#[tokio::test]
+async fn an_episode_is_taken_by_a_name_of_its_show() {
+    let Some(fx) = setup("scheduled_names").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    show_record(&fx);
+    // What TMDB knows of the names, and who else goes by each.
+    let names = json!({"id": 1396, "name": "Breaking Bad", "original_name": "Breaking Bad",
+        "origin_country": ["US"], "first_air_date": "2008-01-20", "vote_count": 1000,
+        "alternative_titles": {"results": [
+            {"iso_3166_1": "ES", "title": "Metástasis total"},
+            {"iso_3166_1": "DE", "title": "Der Fall"}]}});
+    let tmdb = |path: &str, body: Value| {
+        fx.recorded.answer(
+            Method::Get,
+            &format!("https://api.themoviedb.org/3{path}"),
+            200,
+            &body.to_string(),
+        );
+    };
+    let show = |id: i64, name: &str, date: &str, votes: i64| {
+        json!({"id": id, "name": name, "original_name": name, "first_air_date": date,
+               "vote_count": votes, "origin_country": ["DE"]})
+    };
+    tmdb("/tv/1396?append_to_response=alternative_titles", names);
+    tmdb(
+        "/search/tv?query=Breaking%20Bad&",
+        json!({"results": [show(1396, "Breaking Bad", "2008-01-20", 1000),
+                           show(9, "Breaking Bad", "1999-01-01", 4)]}),
+    );
+    tmdb(
+        "/search/tv?query=Met%C3%A1stasis%20total&",
+        json!({"results": []}),
+    );
+    tmdb(
+        "/search/tv?query=Der%20Fall&",
+        json!({"results": [show(7, "Der Fall", "2001-01-01", 5000)]}),
+    );
+    monitor(pool, "series", "show", 1396, true).await;
+    let bare = |n: i32, name: &str| {
+        let release = format!("{name}.S01E0{n}.1080p.WEB-DL.x265-GRP");
+        offer(&format!("ep-{n}"), &release, None, None)
+    };
+    found(&fx, vec![bare(1, "Breaking.Bad"), bare(2, "Der.Fall")]).await;
+    plan(&fx, "series", "on", "none", 50).await;
+    let running = acts_runtime(&fx.st);
+    let first = pass_once(&fx).await;
+    assert_eq!((first.collected, first.taken), (2, 1), "{first:?}");
+    let held = results(&fx, "series").await;
+    let two = held.iter().find(|r| r.0 == Some(2)).unwrap();
+    assert_eq!(two.2, "Another title could fit", "{held:?}");
+    // Its other name, which no other show has.
+    found(&fx, vec![bare(2, "Metastasis.Total")]).await;
+    let second = pass_once(&fx).await;
+    assert_eq!((second.collected, second.taken), (1, 1), "{second:?}");
+    running.stop().await;
+    let taken: Vec<String> = sqlx::query_scalar("SELECT release FROM native_grabs ORDER BY act_id")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        taken,
+        [
+            "Breaking.Bad.S01E01.1080p.WEB-DL.x265-GRP",
+            "Metastasis.Total.S01E02.1080p.WEB-DL.x265-GRP"
+        ]
+    );
+    fx.t.drop_db().await;
+}
+
 /// The live source is asked for one title at a time, spread over the day and never past its
 /// limit; a source that does not answer uses its turn and the next title goes on.
 #[tokio::test]
@@ -439,6 +512,40 @@ async fn live_searches_keep_to_the_day_and_to_their_turn() {
     hours_pass(pool, 72).await;
     assert_eq!(pass_once(&fx).await.live, 1);
     assert_eq!(grabs(pool).await, 0);
+    fx.t.drop_db().await;
+}
+
+/// What a trial picked from the live source is asked for again as soon as the schedule is turned
+/// on, without waiting for the next turn, and only that.
+#[tokio::test]
+async fn a_trials_pick_goes_out_once_the_schedule_is_on() {
+    let Some(fx) = setup("scheduled_promised").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    plan(&fx, "films", "trial", "prowlarr", 24).await;
+    let tried = pass_once(&fx).await;
+    assert_eq!((tried.live, tried.trial), (1, 1), "{tried:?}");
+    // Another title is wanted meanwhile: its turn is an hour later.
+    movie_record(&fx.recorded, 604, "Second Film");
+    monitor(pool, "films", "movie", 604, true).await;
+    let asked = asked_live(&fx);
+    assert_eq!(pass_once(&fx).await.live, 0);
+
+    plan(&fx, "films", "on", "prowlarr", 24).await;
+    let running = acts_runtime(&fx.st);
+    let on = pass_once(&fx).await;
+    assert_eq!((on.live, on.taken), (1, 1), "{on:?}");
+    assert_eq!(pass_once(&fx).await.live, 0);
+    running.stop().await;
+    assert!(asked_live(&fx) > asked);
+    let sent: Vec<i64> = sqlx::query_scalar("SELECT tmdb_id FROM native_grabs")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(sent, [603]);
     fx.t.drop_db().await;
 }
 
@@ -968,7 +1075,7 @@ async fn a_library_searches_the_jackett_it_names() {
         asked_jackett(&fx)
             .iter()
             .all(|u| u.contains("&Category%5B%5D=2000&")
-                && u.contains("query=Fixture%20Film%201999")
+                && u.contains("query=fixture%20film%201999")
                 && u.ends_with("&apikey=fixture-key"))
     );
 

@@ -17,7 +17,7 @@ use super::Runtime;
 use super::automatic as native_auto;
 use super::search::target;
 use crate::acquire::eligibility;
-use crate::acquire::schedule::{self, Check, Missing, NONE, Names, Schedule, TRIAL};
+use crate::acquire::schedule::{self, Check, Missing, NONE, Names, Schedule, TRIAL, Turn};
 use crate::acquire::wanted::{self, Chosen, below_target, holding, show_holding};
 use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::model::TitleKind;
@@ -131,8 +131,12 @@ async fn one_library(
             search(s, &caller, &library, schedule, &check, "collected", out).await?;
         }
     }
-    if schedule.live_source != NONE && schedule::live_open(s.pool(), schedule).await? {
-        for check in schedule::live_due(s.pool(), schedule, LIVE).await? {
+    let turn = match schedule.live_source.as_str() {
+        NONE => Turn::None,
+        _ => schedule::live_open(s.pool(), schedule).await?,
+    };
+    if turn != Turn::None {
+        for check in schedule::live_due(s.pool(), schedule, turn, LIVE).await? {
             // A scope that is held uses no turn: the next one takes it.
             if search(
                 s,
@@ -200,7 +204,11 @@ async fn read_titles(
             own::seen_by(&mut conn, library.clone(), kind.as_str(), tmdb).await?
         };
         match read_title(s, &seen, kind, tmdb, upgrades, &editions.list).await {
-            Ok((names, missing, next)) => {
+            Ok((mut names, missing, next)) => {
+                if !missing.is_empty() {
+                    let records = s.metadata().records(s.pool());
+                    names.known = records.names(kind, tmdb, &names.title, names.year).await;
+                }
                 schedule::read_title(s.pool(), &library.id, tmdb, &names, &missing, next).await?;
                 out.titles += 1;
             }
@@ -239,8 +247,10 @@ async fn read_title(
     let (named, title_id) = target(s, kind, tmdb, None, None).await?;
     let names = Names {
         title: named.title.clone(),
+        year: named.year,
         tvdb: named.tvdb,
         imdb: named.imdb,
+        known: None,
     };
     let records = s.metadata().records(s.pool());
     let policy = s.policy().current();

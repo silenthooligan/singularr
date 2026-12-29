@@ -318,7 +318,7 @@
   /* The installation's choices of a field that names them (`from`): libraries, managers, queue roots. */
   const fromChoices = (f, all) => {
     if (f.from === 'libraries') return (MQ.workspace?.libraries || []).filter(l => ['movie', 'show'].includes(l.kind)).map(l => [l.id, l.name]);
-    if (f.from === 'managers') return (MQ.workspace?.integrations || []).filter(i => ['radarr', 'sonarr'].includes(i.type)).map(i => [i.id, i.name]);
+    if (f.from === 'managers') return [...(MQ.workspace?.integrations || []).filter(i => ['radarr', 'sonarr'].includes(i.type)).map(i => [i.id, i.name]), ['singularr', 'Singularr']];
     if (f.from === 'roots') return (all?.controller?.roots || []).map(r => [r.id, r.id]);
     return null;
   };

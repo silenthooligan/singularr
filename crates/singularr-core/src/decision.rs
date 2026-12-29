@@ -22,6 +22,51 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+/// Another title of the same name, as the title database lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Namesake {
+    pub year: Option<i32>,
+    /// How many rated it there: how well it is known.
+    pub votes: i64,
+}
+
+/// One name a title is released under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Name {
+    pub title: String,
+    /// The other titles of this name. `None`: not asked for yet ([`Identity::asks`]).
+    pub namesakes: Option<Vec<Namesake>>,
+}
+
+/// What the title database knows about a title's names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Known {
+    /// Every name it goes by, its own first.
+    pub names: Vec<Name>,
+    /// The years its releases may carry beside its own: those of its first releases.
+    pub years: Vec<i32>,
+    /// How many rated it, beside its namesakes' numbers.
+    pub votes: i64,
+}
+
+impl Known {
+    fn named(&self, key: &str) -> Option<&Name> {
+        self.names.iter().find(|n| title_key(&n.title) == key)
+    }
+
+    /// Known well enough beside the title to be what a name means.
+    fn near(&self, other: &Namesake) -> bool {
+        other.votes.saturating_mul(10) >= self.votes
+    }
+
+    /// A name without its year could mean this other show: the name alone belongs to the first
+    /// of its name, unless a later one is the better known.
+    fn doubtful(&self, year: Option<i32>, other: &Namesake) -> bool {
+        let first = year.zip(other.year).is_some_and(|(own, y)| own < y);
+        self.near(other) && !(first && self.votes >= other.votes)
+    }
+}
+
 /// What a search is for.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Wanted {
@@ -32,6 +77,9 @@ pub struct Wanted {
     pub tvdb: Option<i64>,
     /// The years of the other catalog titles with this name; `None` for one with no year.
     pub namesake_years: Vec<Option<i32>>,
+    /// Its other names and namesakes. `None`: the title database did not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<Known>,
     /// A show's season and one episode of it. `None`: a movie.
     pub episode: Option<(i32, i32)>,
     /// The movie edition asked for, as written: `Director's Cut`, `directors-cut`.
@@ -43,6 +91,29 @@ pub struct Wanted {
 }
 
 impl Wanted {
+    /// The keys a release of this title is found by ([`title_key`]), its own first.
+    pub fn keys(&self) -> Vec<String> {
+        let mut keys = vec![title_key(bare_title(&self.title).0), title_key(&self.title)];
+        for name in self.known.iter().flat_map(|k| &k.names) {
+            keys.push(title_key(&name.title));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        keys.retain(|k| !k.is_empty() && seen.insert(k.clone()));
+        keys
+    }
+
+    /// The key of the name a release goes by when it is one of this title's: its own before
+    /// another. A release may give two (`Flow AKA Straume`).
+    fn goes_by(&self, name: &str) -> Option<String> {
+        let words = title_words(name).replace(" a k a ", " aka ");
+        let mut given = vec![title_key(name)];
+        if words.contains(" aka ") {
+            given.extend(words.split(" aka ").map(title_key));
+        }
+        let mine = self.keys();
+        mine.into_iter().find(|k| given.contains(k))
+    }
+
     /// The edition asked for, as a key of `editions`: a key, label or alias of the list, else
     /// the edition the text names.
     pub fn cut(&self, editions: &EditionList) -> Option<String> {
@@ -221,6 +292,105 @@ pub struct Identity {
     pub edition: EditionRead,
     /// Every reason against the identity.
     pub reasons: Vec<Reason>,
+    /// The name whose other titles decide it and were not asked for yet ([`Name::namesakes`]).
+    pub asks: Option<String>,
+}
+
+/// A letter without its accent, as release names write it.
+fn plain(c: char) -> Option<&'static str> {
+    Some(match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ĵ' => "j",
+        'ķ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' => "n",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ș' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' | 'ț' => "t",
+        'þ' => "th",
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        '\'' | '’' | '‘' | '`' | '´' | 'ʻ' | 'ʼ' => "",
+        '&' | '+' => " and ",
+        _ => return None,
+    })
+}
+
+/// The words of a title as release names write them: lower case, without accents or
+/// apostrophes, `&` as `and`: `Marvel's Agents` is `marvels agents`.
+pub fn release_words(s: &str) -> Vec<String> {
+    let mut text = String::with_capacity(s.len());
+    for c in s.chars().flat_map(char::to_lowercase) {
+        // A mark of its own over the letter before it.
+        if ('\u{300}'..='\u{36f}').contains(&c) {
+            continue;
+        }
+        match plain(c) {
+            Some(p) => text.push_str(p),
+            None if c.is_alphanumeric() => text.push(c),
+            None => text.push(' '),
+        }
+    }
+    text.split_whitespace().map(str::to_string).collect()
+}
+
+/// The key two names of one title share however a release writes them: its [`release_words`]
+/// without `and` and `the`, a roman number as its digits, and no spaces: `Part II`, `Part Two`
+/// and `Part 2` are one.
+pub fn title_key(s: &str) -> String {
+    let words = release_words(s);
+    let filler = |w: &str| matches!(w, "and" | "the");
+    let all = words.iter().all(|w| filler(w));
+    let mut key = String::new();
+    let mut part = false;
+    for w in &words {
+        if !all && filler(w) {
+            continue;
+        }
+        key.push_str(match w.as_str() {
+            "i" | "one" if part => "1",
+            "two" if part => "2",
+            "three" if part => "3",
+            "four" if part => "4",
+            "v" | "five" if part => "5",
+            "ii" => "2",
+            "iii" => "3",
+            "iv" => "4",
+            "vi" => "6",
+            "vii" => "7",
+            "viii" => "8",
+            "ix" => "9",
+            other => other,
+        });
+        part = matches!(
+            w.as_str(),
+            "part" | "chapter" | "volume" | "vol" | "episode"
+        );
+    }
+    key
+}
+
+/// A title without the year a manager adds to tell it from another: `Invasion (2021)`.
+pub fn bare_title(title: &str) -> (&str, Option<i32>) {
+    let t = title.trim_end();
+    let year = t
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once('('))
+        .filter(|(name, y)| !name.trim().is_empty() && y.len() == 4)
+        .and_then(|(name, y)| Some((name.trim_end(), y.parse::<i32>().ok()?)));
+    year.map_or((t, None), |(name, y)| (name, Some(y)))
 }
 
 /// The words of a title as names are compared: lower case, letters and digits.
@@ -307,6 +477,7 @@ pub fn identify(
         pack: parsed.kind == MediaKind::SeasonPack,
         edition: editions.read_release(parsed),
         reasons: Vec::new(),
+        asks: None,
     };
     let mismatch = |mut identity: Identity, code: &str, label: &str| {
         identity.status = Status::Mismatch;
@@ -336,31 +507,63 @@ pub fn identify(
         let Some(name) = parsed.title.as_deref() else {
             return mismatch(identity, "unconfirmed_title", "Title unconfirmed");
         };
-        if title_words(name) != title_words(&wanted.title) {
+        let Some(key) = wanted.goes_by(name) else {
             return mismatch(identity, "other_title", "Other title");
-        }
+        };
         let year = parsed.year.map(i32::from);
-        if wanted.year.zip(year).is_some_and(|(a, b)| a != b) {
-            return mismatch(identity, "other_year", "Different release year");
-        }
-        if !wanted.namesake_years.is_empty()
-            && (year.is_none()
-                || year != wanted.year
-                || wanted
-                    .namesake_years
-                    .iter()
-                    .any(|y| y.is_none() || *y == year))
-        {
-            ambiguous(&mut identity, "another_title", "Another title could fit");
-        }
-        // A namesake the catalog does not hold may fit a name without its year: a movie's or,
-        // for a show, the year of its first season.
-        if wanted.year.is_none() || year.is_none() {
-            ambiguous(
+        // The other titles of the name the release goes by, once they were asked for.
+        let listed = wanted
+            .known
+            .as_ref()
+            .and_then(|k| Some((k, k.named(&key)?)));
+        let others = listed.and_then(|(k, n)| Some((k, n.namesakes.as_deref()?)));
+        let own_year =
+            wanted.year == year || bare_title(&wanted.title).1.is_some_and(|y| year == Some(y));
+        let mut doubt = false;
+        match (year, wanted.year) {
+            (Some(y), Some(own)) if !own_year => {
+                // A year beside the title's own: of its first showing, or a year off.
+                let close =
+                    (own - y).abs() <= 1 || listed.is_some_and(|(k, _)| k.years.contains(&y));
+                let taken = others
+                    .is_some_and(|(k, list)| list.iter().any(|o| o.year == Some(y) && k.near(o)));
+                if listed.is_none() || !close || taken {
+                    return mismatch(identity, "other_year", "Different release year");
+                }
+                doubt = others.is_none();
+            }
+            (Some(y), Some(_)) => {
+                doubt = match (listed, others) {
+                    (None, _) => false,
+                    (Some(_), None) => key != title_key(bare_title(&wanted.title).0),
+                    (_, Some((k, list))) => list.iter().any(|o| o.year == Some(y) && k.near(o)),
+                };
+            }
+            // Episodes seldom carry their show's year: what else has the name decides.
+            (None, own) if wanted.episode.is_some() && listed.is_some() => {
+                doubt = others.is_none_or(|(k, list)| list.iter().any(|o| k.doubtful(own, o)));
+            }
+            // A namesake the catalog does not hold may fit a name without its year.
+            _ => ambiguous(
                 &mut identity,
                 "unconfirmed_year",
                 "Release year unconfirmed",
-            );
+            ),
+        }
+        if doubt && others.is_none() {
+            identity.asks = listed.map(|(_, n)| n.title.clone());
+        }
+        let twice = !wanted.namesake_years.is_empty()
+            && (year.is_none()
+                || wanted.year.is_none()
+                || wanted
+                    .namesake_years
+                    .iter()
+                    .any(|y| y.is_none() || *y == year));
+        if doubt || twice {
+            ambiguous(&mut identity, "another_title", "Another title could fit");
+            // The title is doubted before its year.
+            identity.reasons.rotate_right(1);
         }
     }
     if let Some((season, episode)) = wanted.episode {
@@ -567,11 +770,23 @@ impl Candidate {
             && self.reasons.iter().all(|r| r.kind == Kind::Identity)
     }
 
+    /// An episode that only its title is doubted for: it does not hold the search back from a
+    /// release whose title is told.
+    fn only_title_doubted(&self) -> bool {
+        self.identity.season.is_some()
+            && self
+                .identity
+                .reasons
+                .iter()
+                .all(|r| TITLE_DOUBTS.contains(&r.code.as_str()))
+    }
+
     /// The title confirmed by a provider ID another source gave for the same release name.
     fn confirm_title(&mut self) {
         let doubt =
             |r: &Reason| r.kind == Kind::Identity && TITLE_DOUBTS.contains(&r.code.as_str());
         self.identity.by = MatchedBy::Id;
+        self.identity.asks = None;
         self.identity.reasons.retain(|r| !doubt(r));
         self.reasons.retain(|r| !doubt(r));
         self.restate();
@@ -972,9 +1187,11 @@ pub fn choose(
     }
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by(|a, b| prefer(&candidates[*a], &candidates[*b]));
-    let best = order
-        .into_iter()
-        .find(|i| candidates[*i].accepted || candidates[*i].contends());
+    let told = candidates.iter().any(|c| c.accepted);
+    let best = order.into_iter().find(|i| {
+        let c = &candidates[*i];
+        c.accepted || (c.contends() && !(told && c.only_title_doubted()))
+    });
     match best {
         Some(i) if candidates[i].accepted => Choice::Take {
             index: i,

@@ -118,8 +118,26 @@ fn told(
         });
     }
     let hidden = obfuscated(&own);
+    let rel = release::parse(&row.release);
+    // The release was taken for this title, by one of its names: a file that goes by the same
+    // name is that title too.
+    if let Some(name) = rel.title.as_ref().filter(|_| !hidden && !row.by_hand()) {
+        let taken = Wanted {
+            title: name.clone(),
+            year: rel.year.map(i32::from),
+            namesake_years: Vec::new(),
+            known: None,
+            ..wanted.clone()
+        };
+        if settled(&decision::identify(&taken, &offer, &read, editions, &[])) {
+            return Ok(Told {
+                by: "release",
+                parsed: own,
+                release: false,
+            });
+        }
+    }
     if hidden || mine.status == Status::Ambiguous {
-        let rel = release::parse(&row.release);
         let read = if episode.is_some() {
             one_episode(rel.clone())
         } else {

@@ -7,7 +7,7 @@ change settings or behavior.
 
 ### Your files and data
 
-- Automatic search, the search for subtitles, automatic replacement, the removal of watched or unplayed titles and the removal of replaced files are off until you turn them on, library by library. Renaming, deleting and writing subtitles each need a new switch of the placement worker.
+- Automatic search, the search for subtitles, automatic replacement, the removal of watched or unplayed titles and the removal of replaced files are off until you turn them on, library by library. Renaming, deleting, replacing with a processed file and writing subtitles each need a new switch of the placement worker.
 - Every replaced or deleted file is kept until you set a number of days. Then it is removed for good once they pass, and can no longer be brought back.
 - An API key with every area can now also change library files and decide requests. Make it a narrower key if it should not.
 
@@ -17,6 +17,8 @@ change settings or behavior.
 - Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
 - Jackett connects as an indexer manager with `JACKETT_URL` and `JACKETT_API_KEY`. All of its indexers can be searched, on request and by schedule.
 - A torrent from Prowlarr or Jackett that nobody shares is not taken.
+- Releases are found by every name TMDB lists for a title, however they write its accents, `&` or part number. An episode needs no year unless another known show has the same name.
+- What a trial of the automatic search chose is asked for at once when the search is turned on, within the daily limit
 - A title can have its own quality profile and folder in a library, and a library takes folders from several mounts. One Plex, Jellyfin or Emby library can hold HD and 4K folders.
 - Move a whole library's monitoring from Radarr or Sonarr after one review, with each title's profile and folder. Titles that cannot move are listed with the reason, and everything moved can be restored in one step.
 - A library Singularr manages has its files read while Radarr or Sonarr stay connected beside it
@@ -24,6 +26,8 @@ change settings or behavior.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set
 - Automatic search for upgrades, and automatic replacement of a movie or episode file with a better one, within a daily limit
 - **Replaced files** lists each original and can bring it back, also after Tdarr or another tool re-encoded or renamed the new file
+- Tdarr can process the files of a library Singularr manages, by hand or on each import. The result replaces the file, and the original can be brought back. It needs a new switch of the placement worker.
+- The media server is read again within minutes after Singularr changed its files, not only once an hour
 - Kept originals and deleted files are checked every few hours. One that can no longer be restored is shown at once.
 - `/metrics` counts every change to your library files, what is kept for recovery, and changes that failed or still wait
 - Import a finished download by hand from **Downloads**, or say what its files are when they could not be matched

@@ -843,7 +843,7 @@
         });
         const acc = accessOf(i);
         if (acc) {
-          const needsOwner = id => ['manage-folders', 'request', 'import-edit', 'delete-file', 'mark-failed', 'export-recording', 'replace-recording', 'replace-import', 'rename-files', 'delete-files', 'write-subtitles', 'download-subtitles', 'make-subtitles', 'translate-subtitles', 'remove-download', 'place'].includes(id);
+          const needsOwner = id => ['manage-folders', 'request', 'import-edit', 'delete-file', 'mark-failed', 'export-recording', 'replace-recording', 'replace-import', 'replace-processed', 'rename-files', 'delete-files', 'write-subtitles', 'download-subtitles', 'make-subtitles', 'translate-subtitles', 'remove-download', 'place'].includes(id);
           const ownerOnly = id => MQ.live && needsOwner(id) && MQ.caller?.kind !== 'owner';
           const set = async (action, v) => {
             if (!MQ.live || !local('access') || acc.fixed || (v === 'act' && ownerOnly(action.id))) return false;

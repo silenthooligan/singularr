@@ -440,7 +440,8 @@ pub(super) struct Replacements {
 struct Replacement {
     /// The replacement's act, which names it to the way back.
     act: i64,
-    import: i64,
+    /// The import that replaced it. None: a processing run did.
+    import: Option<i64>,
     tmdb: i64,
     title: String,
     season: Option<i32>,
@@ -448,7 +449,7 @@ struct Replacement {
     edition: Option<String>,
     /// Without asking, by the library's setting.
     automatic: bool,
-    /// Why the new file is better.
+    /// Why the new file is better, or the flow that processed it.
     reason: String,
     release: String,
     /// The two file names, and their sizes.

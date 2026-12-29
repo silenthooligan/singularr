@@ -152,6 +152,37 @@ pub const HERE: &str = "coalesce((
     WHERE starts_with(c.relative_path,rtrim(x->>'plexFolder','/')||'/')
     ORDER BY length(rtrim(x->>'plexFolder','/')) DESC LIMIT 1),c.relative_path)";
 
+/// The library Singularr manages that holds the copy `c` its media server lists, and the file on
+/// this host ([`HERE`]): `own.library`, `own.folder` and `own.name`. No row for any other copy.
+pub fn own_file() -> String {
+    format!(
+        "SELECT o.library,regexp_replace(o.path,'/[^/]*$','') AS folder,
+            regexp_replace(o.path,'^.*/','') AS name
+         FROM (SELECT d.id AS library,{HERE} AS path
+               FROM defined_plex_sections p
+               JOIN defined_libraries d ON d.id=p.id AND NOT d.archived
+                    AND d.definition->'choices'->>'mode'='native'
+               WHERE p.library=c.library_id AND p.source=c.engine) o"
+    )
+}
+
+/// The library Singularr manages that holds a copy now: its id and its name.
+pub async fn holder(
+    conn: &mut PgConnection,
+    copy: i64,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT d.id,d.definition->'choices'->>'displayName' FROM copies c
+         JOIN defined_plex_sections p ON p.library=c.library_id AND p.source=c.engine
+         JOIN defined_libraries d ON d.id=p.id AND NOT d.archived
+              AND d.definition->'choices'->>'mode'='native'
+         WHERE c.id=$1",
+    )
+    .bind(copy)
+    .fetch_optional(conn)
+    .await
+}
+
 /// The paths on this host ([`HERE`]) of those copies that media servers list for owner-defined
 /// libraries, by copy.
 pub async fn here(pool: &PgPool, copies: &[i64]) -> Result<HashMap<i64, String>, sqlx::Error> {

@@ -101,6 +101,14 @@ fn every_kind() -> Vec<Event> {
             ),
         ),
         ev(
+            "copy_imported",
+            "copy",
+            "5",
+            "imports",
+            json!({"copy_id": 5, "title_id": 7, "kind": "show", "tmdb_id": 1396, "title": "Breaking Bad", "library": "library-1",
+                   "file": "Breaking Bad - S01E03.mkv", "size_bytes": 3_221_225_472_i64}),
+        ),
+        ev(
             "copy_replaced",
             "copy",
             "4",

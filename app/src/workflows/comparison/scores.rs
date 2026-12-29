@@ -128,6 +128,7 @@ pub(super) async fn compare(
             .as_deref()
             .and_then(|v| v.trim_start_matches("tt").parse().ok()),
         namesake_years,
+        known: None,
         episode,
         edition: episode.is_none().then(|| file.edition.key.clone()),
         language: title.original_language.clone(),

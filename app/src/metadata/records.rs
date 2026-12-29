@@ -14,6 +14,7 @@
 //! The library state of each card is not TMDB's to say; the API layer fills it from the
 //! catalog and the requests.
 
+mod names;
 mod streaming;
 use super::MetadataError;
 use super::record::{
@@ -232,8 +233,11 @@ pub(crate) fn valid_episode_rows(raw: &Value, show: i64, record: &SeasonRecord) 
 impl Records<'_> {
     /// One TMDB answer through the cache. `Ok(None)`: TMDB has no such record.
     pub async fn cached(&self, path: &str, ttl_days: i64) -> AppResult<Option<Value>> {
-        let asked = localized(path, &self.language);
-        let path = asked.as_str();
+        self.kept(&localized(path, &self.language), ttl_days).await
+    }
+
+    /// [`Records::cached`] for the path as it stands, in the language it asks for.
+    async fn kept(&self, path: &str, ttl_days: i64) -> AppResult<Option<Value>> {
         let hit = store::get(self.pool, path).await?;
         if let Some(h) = &hit
             && Utc::now() - h.fetched_at < Duration::days(ttl_days)

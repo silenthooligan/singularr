@@ -117,7 +117,9 @@ pub(super) async fn discover(
     source: &str,
     asked: native::Asked,
 ) -> AppResult<Found> {
-    let (wanted, title_id) = target(s, kind, tmdb, episode, edition).await?;
+    let (mut wanted, title_id) = target(s, kind, tmdb, episode, edition).await?;
+    let records = s.metadata().records(s.pool());
+    wanted.known = records.names(kind, tmdb, &wanted.title, wanted.year).await;
     let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
     let editions = editions.list;
@@ -177,9 +179,25 @@ pub(super) async fn discover(
         }
         results
     };
+    // A release under another of the title's names: who else goes by it decides.
+    let mut results = results;
+    let asks = results.asks();
+    if !asks.is_empty()
+        && let Some(known) = wanted.known.as_mut()
+    {
+        records.ask_names(kind, tmdb, known, &asks).await;
+        let judge = Judge {
+            wanted: &wanted,
+            policy: &policy.policy,
+            policy_hash: &policy.hash,
+            lane,
+            editions: &editions,
+            holding: &held,
+        };
+        native::judge_again(&mut results, &judge);
+    }
     // A release that failed in its download client for this scope is refused for it
     // (`acquire::failed`), here and so in the automatic search.
-    let mut results = results;
     let (season, episodes) = match episode {
         Some((season, number)) => (Some(season), vec![number]),
         None => (None, Vec::new()),
@@ -260,6 +278,7 @@ pub(crate) async fn target(
     Ok((
         Target {
             namesake_years,
+            known: None,
             title,
             year,
             tmdb: Some(tmdb),

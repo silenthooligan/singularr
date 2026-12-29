@@ -6637,7 +6637,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `rename-files`,\n`delete-files`, `write-subtitles`, `download-subtitles`, `make-subtitles`,\n`translate-subtitles`, `remove-download`, `export-recording` and `replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
+        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`,\n`replace-processed`, `rename-files`, `delete-files`, `write-subtitles`, `download-subtitles`, `make-subtitles`,\n`translate-subtitles`, `remove-download`, `export-recording` and `replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
         "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: access`.",
         "operationId": "integration_patch",
         "parameters": [
@@ -49474,7 +49474,6 @@
         "description": "One file that replaced another, and what became of the original.",
         "required": [
           "act",
-          "import",
           "tmdb",
           "title",
           "episodes",
@@ -49532,8 +49531,12 @@
             "description": "When the kept file is removed. None: never, or it is gone."
           },
           "import": {
-            "type": "integer",
-            "format": "int64"
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The import that replaced it. None: a processing run did."
           },
           "installed": {
             "type": "string"
@@ -49555,7 +49558,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why the new file is better."
+            "description": "Why the new file is better, or the flow that processed it."
           },
           "release": {
             "type": "string"

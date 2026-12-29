@@ -728,6 +728,26 @@ async fn returned(
     Ok(())
 }
 
+/// A processed file took a video's place, or the original came back: the subtitles beside it stay
+/// where they are and belong to the file that is there now.
+pub(super) async fn taken_on(
+    conn: &mut PgConnection,
+    library: &str,
+    (from, to, bytes): (&str, &str, i64),
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE library_subtitles SET video=$3,video_bytes=$4
+         WHERE library_id=$1 AND video=$2 AND state IN ('waiting','written','removing')",
+    )
+    .bind(library)
+    .bind(from)
+    .bind(to)
+    .bind(bytes)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// The placement worker renamed files or set them aside, or took that back: the subtitles among
 /// them, and those not written yet, go with their video.
 pub(super) async fn moved(

@@ -85,6 +85,14 @@ impl Preview<'_> {
             title: file.title.clone(),
             year: file.year,
             namesake_years: self.namesakes.clone(),
+            // The file is this title's: a release of it need not carry a show's year.
+            known: Some(decision::Known {
+                names: vec![decision::Name {
+                    title: file.title.clone(),
+                    namesakes: Some(Vec::new()),
+                }],
+                ..decision::Known::default()
+            }),
             episode,
             language: file.original_language.clone(),
             tags: file.tags.clone(),

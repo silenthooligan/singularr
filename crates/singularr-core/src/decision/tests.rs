@@ -1100,17 +1100,176 @@ fn a_show_matched_by_name_needs_its_year() {
     by_id.tvdb = Some(77);
     let found = id(&wanted, &by_id);
     assert_eq!((found.status, found.by), (Status::Matched, MatchedBy::Id));
-    // The automatic search holds on the release by name when it ranks first.
+    // The automatic search takes a release whose title is told before a better one by name
+    // alone, and holds when there is only the latter.
+    let by_name = offer("Quiet.Coast.S01E02.1080p.BluRay.x265-GRP");
     let c = judge(
         "shows",
         &show(),
         &Holding::Nothing,
-        &[offer("Quiet.Coast.S01E02.1080p.BluRay.x265-GRP"), by_id],
+        &[by_name.clone(), by_id],
     );
+    assert_eq!(
+        taken(&decide_on("shows", &Holding::Nothing, &c)),
+        Some((1, "no_file"))
+    );
+    let c = judge("shows", &show(), &Holding::Nothing, &[by_name]);
     assert_eq!(
         held_for(&decide_on("shows", &Holding::Nothing, &c)),
         Some(("unconfirmed_year", Some(0)))
     );
+}
+
+/// Other titles of a name: the year and the votes of each.
+type Others = [(i32, i64)];
+
+/// What the title database says of a title: its names with the other titles of each.
+fn known(votes: i64, names: &[(&str, Option<&Others>)]) -> Option<Known> {
+    let others = |list: &Others| {
+        let of = list.iter().map(|(y, votes)| Namesake {
+            year: Some(*y),
+            votes: *votes,
+        });
+        of.collect()
+    };
+    Some(Known {
+        votes,
+        years: Vec::new(),
+        names: names
+            .iter()
+            .map(|(title, list)| Name {
+                title: title.to_string(),
+                namesakes: list.map(others),
+            })
+            .collect(),
+    })
+}
+
+#[test]
+fn names_are_one_however_a_release_writes_them() {
+    for (title, release) in [
+        ("Valerie's Day", "Valeries Day"),
+        ("Don’t Look Back", "Dont Look Back"),
+        ("Rosa & Ines", "Rosa and Ines"),
+        ("The Café Noir", "Cafe Noir"),
+        ("Æther Flux", "Aether Flux"),
+        ("The Long Road: Part 2", "The Long Road - Part II"),
+        ("Night Tide: Part Two", "Night Tide Part 2"),
+        ("S.H.O.R.E.", "SHORE"),
+        ("Over·There", "Over-There"),
+    ] {
+        assert_eq!(title_key(title), title_key(release), "{title}");
+    }
+    for (one, other) in [
+        ("Rocky Coast", "Rocky Coast II"),
+        ("The The", "And"),
+        ("Night Harbor", "Night Harbour"),
+        ("I Am Here", "1 Am Here"),
+    ] {
+        assert_ne!(title_key(one), title_key(other), "{one}");
+    }
+    assert_eq!(bare_title("Invasive (2021)"), ("Invasive", Some(2021)));
+    assert_eq!(bare_title("Ghost House (US)"), ("Ghost House (US)", None));
+    assert_eq!(bare_title("(1984)"), ("(1984)", None));
+}
+
+#[test]
+fn an_episode_without_a_year_is_taken_unless_another_show_could_be_meant() {
+    let mut wanted = show();
+    wanted.tvdb = None;
+    let year = wanted.year.unwrap();
+    let told = |w: &Wanted, name: &str| {
+        let i = identify(w, &offer(name), &parse(name), editions(), &[]);
+        (i.status, i.label)
+    };
+    let bare = "Quiet.Coast.S01E02.1080p.WEB-DL.x265-GRP";
+    let doubted = (Status::Ambiguous, "Another title could fit".to_string());
+    let matched = (Status::Matched, "Matched by release name".to_string());
+    for (votes, others, expected) in [
+        // Alone, or beside a show hardly anybody knows.
+        (500, &[][..], &matched),
+        (500, &[(year - 9, 12)][..], &matched),
+        // A well known one of the name before it, or a better known one after it.
+        (500, &[(year - 9, 60)][..], &doubted),
+        (500, &[(year + 3, 900)][..], &doubted),
+        // The first of its name and the better known: a later one carries its year.
+        (500, &[(year + 3, 200)][..], &matched),
+        // Neither known: nothing tells.
+        (0, &[(year - 1, 0)][..], &doubted),
+    ] {
+        wanted.known = known(votes, &[("Quiet Coast", Some(others))]);
+        assert_eq!(&told(&wanted, bare), expected, "{votes} {others:?}");
+    }
+    // The year or the country tells it, whoever else has the name.
+    wanted.known = known(
+        500,
+        &[
+            ("Quiet Coast", Some(&[(year - 9, 900)])),
+            ("Quiet Coast UK", Some(&[])),
+        ],
+    );
+    let dated = format!("Quiet.Coast.{year}.S01E02.1080p.WEB-DL.x265-GRP");
+    assert_eq!(told(&wanted, &dated), matched);
+    assert_eq!(told(&wanted, "Quiet.Coast.UK.S01E02.1080p.WEB-DL"), matched);
+    assert_eq!(told(&wanted, bare), doubted);
+    // The catalog's title may carry the year itself.
+    wanted.title = format!("Quiet Coast ({year})");
+    assert_eq!(told(&wanted, &dated), matched);
+    // Nobody asked who else goes by the name: it is asked for.
+    wanted.known = known(500, &[("Quiet Coast", None)]);
+    let i = identify(&wanted, &offer(bare), &parse(bare), editions(), &[]);
+    assert_eq!(i.status, Status::Ambiguous);
+    assert_eq!(i.asks.as_deref(), Some("Quiet Coast"));
+}
+
+#[test]
+fn a_movie_is_found_by_its_other_names_and_years() {
+    let mut wanted = movie();
+    wanted.tmdb = None;
+    let year = wanted.year.unwrap();
+    let told = |w: &Wanted, name: &str| {
+        let i = identify(w, &offer(name), &parse(name), editions(), &[]);
+        (i.status, i.label)
+    };
+    let matched = (Status::Matched, "Matched by release name".to_string());
+    let other_year = (Status::Mismatch, "Different release year".to_string());
+    let before = format!("Night.Harbor.{}.1080p.BluRay", year - 1);
+    // Without the title database only the title's own year counts.
+    assert_eq!(told(&wanted, &before), other_year);
+    wanted.known = known(
+        500,
+        &[
+            ("Night Harbor", Some(&[(year - 1, 3)])),
+            ("Redeemed", None),
+            ("Puerto de noche", Some(&[(year, 300)])),
+        ],
+    );
+    // Shown the year before, and nobody means the other movie of that year.
+    assert_eq!(told(&wanted, &before), matched);
+    wanted.known.as_mut().unwrap().names[0].namesakes = Some(vec![Namesake {
+        year: Some(year - 1),
+        votes: 90,
+    }]);
+    assert_eq!(told(&wanted, &before), other_year);
+    // Two years off only when it was shown then.
+    let early = format!("Night.Harbor.{}.1080p.BluRay", year - 2);
+    assert_eq!(told(&wanted, &early), other_year);
+    wanted.known.as_mut().unwrap().years = vec![year - 2];
+    assert_eq!(told(&wanted, &early), matched);
+    // Another name: who else goes by it has to be known, and may be the one that is meant.
+    let renamed = format!("Redeemed.{year}.1080p.BluRay");
+    let i = identify(&wanted, &offer(&renamed), &parse(&renamed), editions(), &[]);
+    assert_eq!(
+        (i.status, i.asks.as_deref()),
+        (Status::Ambiguous, Some("Redeemed"))
+    );
+    wanted.known.as_mut().unwrap().names[1].namesakes = Some(Vec::new());
+    assert_eq!(told(&wanted, &renamed), matched);
+    let shared = format!("Puerto.de.noche.{year}.1080p.BluRay");
+    assert_eq!(told(&wanted, &shared).0, Status::Ambiguous);
+    // Two names in one release: one of them is the title's own.
+    let both = format!("Night.Harbor.AKA.Puerto.de.noche.{year}.1080p.BluRay");
+    assert_eq!(told(&wanted, &both), matched);
 }
 
 #[test]

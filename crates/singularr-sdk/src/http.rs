@@ -311,6 +311,7 @@ pub fn requires_named_grant(action: &str) -> bool {
             | "export-recording"
             | "replace-recording"
             | "replace-import"
+            | "replace-processed"
             | "rename-files"
             | "delete-files"
             | "write-subtitles"

@@ -43,8 +43,9 @@ use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-/// The events an import is: a file the catalog did not hold, or one that took another's place.
-pub const IMPORT_KINDS: [&str; 2] = ["copy_added", "copy_replaced"];
+/// The events an import is: a file of a manager the catalog did not hold, or one that took
+/// another's place, and a file Singularr imported once its media server lists it.
+pub const IMPORT_KINDS: [&str; 3] = ["copy_added", "copy_replaced", "copy_imported"];
 /// Events the import pass reads at once.
 pub const EVENTS_AT_ONCE: i64 = 500;
 /// Files one request sends at most; the answer says how many matched.

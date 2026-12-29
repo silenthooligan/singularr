@@ -487,6 +487,7 @@ async fn look(
                 .and_then(|i| i.trim_start_matches("tt").parse().ok()),
             tvdb: record.as_ref().and_then(|r| r.tvdb).or(known.tvdb_id),
             namesake_years: Vec::new(),
+            known: None,
             episode: None,
             edition: None,
             language: None,

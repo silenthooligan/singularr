@@ -465,6 +465,95 @@ async fn a_placed_movie_read_back_from_plex_closes_imported_and_fulfills_its_req
     fx.db.drop_db().await;
 }
 
+/// The processing rules for imports hear of an imported file once, when the catalog holds it as its
+/// media server lists it.
+#[tokio::test]
+async fn an_imported_file_is_announced_once_the_catalog_lists_it() {
+    let Some((fx, _top, _worker, deps)) = with_plex("server_announced").await else {
+        return;
+    };
+    placed_movie(&fx, "SRVA1").await;
+    let (_, path, bytes) = placed_file(&fx).await;
+    sections(&fx);
+    films(&fx, vec![movie("501", 4242, None, &path, bytes)]);
+    started_ago(&fx, 20).await;
+    import::pass(&deps).await.unwrap();
+    assert_eq!(states(&fx).await, ["imported:in_server"]);
+    // The catalog did not read the section yet: a read is asked for at once, and once.
+    let reads = "SELECT count(*) FROM jobs WHERE schedule_key='plex:server'";
+    assert_eq!(count(&fx, reads).await, 0);
+    sqlx::raw_sql(
+        "INSERT INTO job_schedules(key,kind,integration,queue,every_secs,floor_secs,next_run_at,
+                                   last_run_at,last_took_ms)
+         VALUES ('plex:server','server.pass','plex','sync',3600,300,now()+interval '1 hour',
+                 now()-interval '2 minutes',1000);
+         INSERT INTO engine_state (engine, kind) VALUES ('plex', 'plex') ON CONFLICT DO NOTHING;
+         INSERT INTO libraries (id, name, kind, integration, section_key, machine_id)
+         VALUES ('plex-1', 'Films', 'movie', 'plex', '1', 'm1');",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    // The server was read two minutes ago: it gets its rest.
+    import::pass(&deps).await.unwrap();
+    assert_eq!(count(&fx, reads).await, 0);
+    sqlx::query("UPDATE job_schedules SET last_run_at=now()-interval '10 minutes'")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+    import::pass(&deps).await.unwrap();
+    import::pass(&deps).await.unwrap();
+    assert_eq!(count(&fx, reads).await, 1);
+    // It read the section after the import and did not find the file: its next turn will do.
+    sqlx::raw_sql(
+        "UPDATE jobs SET state='done',finished_at=now() WHERE schedule_key='plex:server';
+         UPDATE native_import_files SET in_server_at=now()-interval '30 minutes';",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    import::pass(&deps).await.unwrap();
+    assert_eq!(count(&fx, reads).await, 1);
+    assert_eq!(kinds_after(fx.pool(), "copy_imported").await, 0);
+    sqlx::raw_sql(
+        "INSERT INTO titles (ext_key, kind, tmdb_id, title, sort_title, year)
+         SELECT 'movie:4242', 'movie', 4242, 'Fixture Film', 'fixture film', 1999
+         WHERE NOT EXISTS (SELECT FROM titles WHERE kind = 'movie' AND tmdb_id = 4242);",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    // Another file of the title, and then this one: its part names it.
+    for (part, file) in [(602, "/elsewhere/other.mkv"), (601, path.as_str())] {
+        sqlx::query(
+            "INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                                 episode_numbers, relative_path, release_name, name_source,
+                                 size_bytes, parsed, held)
+             SELECT id, 'plex-1', 'plex', 501, $1, '{}', $2, 'Fixture.Film.1999', 'file', $3, '{}', '{}'
+             FROM titles WHERE kind = 'movie' AND tmdb_id = 4242",
+        )
+        .bind(i64::from(part))
+        .bind(file)
+        .bind(bytes)
+        .execute(fx.pool())
+        .await
+        .unwrap();
+        import::pass(&deps).await.unwrap();
+        import::pass(&deps).await.unwrap();
+        let said = kinds_after(fx.pool(), "copy_imported").await;
+        assert_eq!(said, i64::from(part == 601), "{part}");
+    }
+    let named: bool = sqlx::query_scalar(
+        "SELECT e.subject_id = c.id::text AND e.body->>'library' = 'films'
+         FROM events e JOIN copies c ON c.engine_file_id = 601 WHERE e.kind = 'copy_imported'",
+    )
+    .fetch_one(fx.pool())
+    .await
+    .unwrap();
+    assert!(named);
+    fx.db.drop_db().await;
+}
+
 #[test]
 fn area_of_act_keeps_placement_with_acquire() {
     use singularr::acquire::acts::area_of_act;

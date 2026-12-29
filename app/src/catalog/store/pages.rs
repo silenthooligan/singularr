@@ -725,13 +725,15 @@ pub async fn title_files_named(
     title_id: i64,
     name: &str,
 ) -> Result<Vec<TitleFile>, sqlx::Error> {
-    sqlx::query_as::<_, TitleFile>(
+    sqlx::query_as::<_, TitleFile>(sqlx::AssertSqlSafe(format!(
         r"SELECT copy_id, folder, path, size_bytes, resolution, tags
           FROM (
-              SELECT c.id AS copy_id, te.path AS folder, c.relative_path AS path, c.size_bytes,
-                     NULL::text AS resolution, COALESCE(te.tags, '{}'::text[]) AS tags,
+              SELECT c.id AS copy_id, COALESCE(own.folder, te.path) AS folder,
+                     COALESCE(own.name, c.relative_path) AS path, c.size_bytes,
+                     NULL::text AS resolution, COALESCE(te.tags, '{{}}'::text[]) AS tags,
                      0 AS untracked, c.id AS ord
               FROM copies c
+              LEFT JOIN LATERAL ({own}) own ON true
               LEFT JOIN title_engines te
                      ON te.engine = c.engine AND te.engine_title_id = c.engine_title_id
                     AND te.title_id = c.title_id AND te.library_id = c.library_id
@@ -741,13 +743,14 @@ pub async fn title_files_named(
                      COALESCE((SELECT array_agg(DISTINCT tag)
                                FROM title_engines tu, unnest(tu.tags) AS tag
                                WHERE tu.title_id = u.title_id AND tu.engine = u.engine),
-                              '{}'::text[]),
+                              '{{}}'::text[]),
                      1, u.id
               FROM untracked_files u WHERE u.title_id = $1
           ) f
           WHERE regexp_replace(f.path, '^.*[/\\]', '') = $2
           ORDER BY untracked, ord",
-    )
+        own = crate::catalog::defined::own_file(),
+    )))
     .bind(title_id)
     .bind(name)
     .fetch_all(pool)

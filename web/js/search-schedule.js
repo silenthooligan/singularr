@@ -205,11 +205,11 @@
         <td data-label="Replacement">${r.installed}<small>${fmt.size(r.bytes)} · ${r.reason}</small></td>
         <td data-label="Replaced original">${r.original}<small>${fmt.size(r.originalBytes)}</small></td>
         <td><span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${label}</span>
-          <small title="${fmt.datetime(r.replacedAt)}">${r.automatic ? 'Replaced automatically' : 'Replaced manually'} ${fmt.rel(r.replacedAt)}</small>
+          <small title="${fmt.datetime(r.replacedAt)}">${r.import == null ? 'Replaced' : r.automatic ? 'Replaced automatically' : 'Replaced manually'} ${fmt.rel(r.replacedAt)}</small>
           ${r.goesAt ? html`<small>${r.state === 'returned' ? 'Replacement' : 'Original'} kept until ${fmt.datetime(r.goesAt)}</small>` : ''}
           ${r.checkedAt && r.state !== 'lost' ? html`<small title="${fmt.datetime(r.checkedAt)}">Kept file checked ${fmt.rel(r.checkedAt)}</small>` : ''}
           ${r.problem ? html`<small>${r.problem}</small>` : ''}
-          ${r.state === 'kept' ? html`<button type="button" class="mq-btn mq-btn--sm" data-ss-back="${r.act}" data-name="${r.original}"${MQ.raw(data.canReplace ? '' : ' disabled')} aria-label="Bring back ${r.original}">Bring back</button>` : ''}</td></tr>`;
+          ${r.state === 'kept' ? html`<button type="button" class="mq-btn mq-btn--sm" data-ss-back="${r.act}" data-name="${r.original}"${MQ.raw(r.import == null ? ' data-processed' : data.canReplace ? '' : ' disabled')} aria-label="Bring back ${r.original}">Bring back</button>` : ''}</td></tr>`;
     }
     async function replacements() {
       const id = open.library, seq = ++resultsRead;
@@ -228,7 +228,7 @@
       }
     }
     async function back(button) {
-      if (!await MQ.ask('Bring this original back?', `“${button.dataset.name}” returns to the library. The file in its place is kept aside, and this title is not replaced automatically again.`, 'Bring back')) return;
+      if (!await MQ.ask('Bring this original back?', `“${button.dataset.name}” returns to the library. The file in its place is kept aside${'processed' in button.dataset ? '' : ', and this title is not replaced automatically again'}.`, 'Bring back')) return;
       button.disabled = true;
       const r = await MQ.send('POST', `/acquire/replacements/${button.dataset.ssBack}/undo`);
       MQ.toast(r.ok ? 'Bringing the original back' : r.data?.detail || r.data?.title || "Couldn't bring the original back", r.ok ? 'ok' : 'bad');

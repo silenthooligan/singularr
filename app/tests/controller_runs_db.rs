@@ -47,6 +47,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tower::ServiceExt;
 
+#[cfg(target_os = "linux")]
+#[path = "runs_cases/library_files.rs"]
+mod library_files;
+
 struct TestDb {
     pool: PgPool,
     admin: PgPool,
@@ -964,11 +968,28 @@ async fn call_as(
     )
 }
 
+/// What the import pass runs with.
+fn imports_of(st: &AppState) -> singularr::import::ImportDeps {
+    singularr::import::ImportDeps::of(
+        &st.config,
+        st.pool.clone(),
+        st.journal.clone(),
+        st.policy.clone(),
+        Arc::new(singularr_core::edition::EditionList::shipped().clone()),
+        st.metadata.clone(),
+    )
+}
+
+/// The outbox as the server runs it: the acts of the placement worker on library files with it.
+fn every_act(st: &AppState) -> outbox::Outbox {
+    singularr::import::place::with_upgrade(st.outbox(), &imports_of(st), true)
+}
+
 fn acts_runtime(st: &AppState) -> runtime::Running {
     let own = PgPoolOptions::new()
         .max_connections(8)
         .connect_lazy_with(st.pool.connect_options().as_ref().clone());
-    let acts = Arc::new(st.outbox());
+    let acts = Arc::new(every_act(st));
     runtime::Runtime::new(
         own,
         runtime::Timing {

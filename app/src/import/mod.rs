@@ -378,6 +378,12 @@ async fn over(deps: &ImportDeps, steps: usize) -> Result<Report, sqlx::Error> {
     if let Err(e) = subtitles::pass(deps).await {
         tracing::warn!(error = %e, "the pass over subtitles did not finish");
     }
+    if let Err(e) = server::listed(deps).await {
+        tracing::warn!(error = %e, "the imported files were not announced");
+    }
+    if let Err(e) = server::read_soon(deps).await {
+        tracing::warn!(error = %e, "the media server was not asked for a new read");
+    }
     Ok(report)
 }
 
@@ -1126,6 +1132,7 @@ async fn title_of(
                     .and_then(|i| i.trim_start_matches("tt").parse().ok()),
                 tvdb,
                 namesake_years,
+                known: None,
                 episode: None,
                 edition: row.edition.clone(),
                 language: record.as_ref().and_then(|r| r.language.clone()),

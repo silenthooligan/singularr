@@ -27,7 +27,7 @@ use super::model::{self, FileRow, ImportRow};
 use super::{ACTOR, Asked, ImportDeps, NO_SECTION, Next, Wait, store};
 use crate::catalog::configuration::Binding;
 use crate::catalog::defined::{self, LibraryDestination};
-use crate::core::journal::{Journal, JournalTx};
+use crate::core::journal::{Journal, JournalTx, event};
 use crate::core::model::Area;
 use crate::core::outbox::{
     ACCESS, Act, ConfirmBy, Confirmation, Deliver, Delivered, Enqueued, Held, Hold, NewAct, Outbox,
@@ -511,6 +511,113 @@ fn scannable(deps: &ImportDeps, source: &str) -> Option<&'static str> {
         .as_ref()?
         .library_server(source)
         .map(|s| s.kind())
+}
+
+/// An imported file the catalog now holds as its media server lists it.
+#[derive(sqlx::FromRow)]
+struct Listed {
+    copy: i64,
+    title_id: i64,
+    kind: String,
+    tmdb_id: i64,
+    title: String,
+    library: String,
+    file: String,
+    bytes: i64,
+}
+
+/// Say once of each imported file that the catalog holds it: the processing rules for imports read
+/// that (`processing::rules::IMPORT_KINDS`), as they read a manager's.
+pub(super) async fn listed(deps: &ImportDeps) -> Result<(), sqlx::Error> {
+    let mut tx = deps.journal.begin(&deps.pool).await?;
+    let found: Vec<Listed> = sqlx::query_as(
+        "WITH found AS (
+            SELECT DISTINCT ON (f.import_id,f.ordinal) f.import_id,f.ordinal,c.id AS copy,
+                t.id AS title_id,i.kind,i.tmdb_id,i.title,i.library_id AS library,
+                regexp_replace(c.relative_path,'^.*/','') AS file,c.size_bytes AS bytes
+            FROM native_import_files f JOIN native_imports i ON i.id=f.import_id
+            JOIN defined_library_revisions r
+              ON r.library_id=i.library_id AND r.revision=i.library_revision
+            CROSS JOIN LATERAL (SELECT r.definition->'plexSource' AS at) b
+            JOIN libraries l ON l.integration=b.at->>'source' AND l.machine_id=b.at->>'machine'
+             AND l.section_key=b.at->>'section' AND l.kind=i.kind
+            JOIN titles t ON t.kind=i.kind AND t.tmdb_id=i.tmdb_id
+            JOIN copies c ON c.library_id=l.id AND c.engine=b.at->>'source' AND c.title_id=t.id
+             AND c.engine_file_id::text=f.plex_part
+            WHERE f.listed_at IS NULL AND f.in_server_at>now()-interval '7 days'
+            ORDER BY f.import_id,f.ordinal,c.id LIMIT 200
+         ), said AS (
+            UPDATE native_import_files f SET listed_at=now() FROM found x
+            WHERE f.import_id=x.import_id AND f.ordinal=x.ordinal AND f.listed_at IS NULL
+            RETURNING x.*
+         )
+         SELECT copy,title_id,kind,tmdb_id,title,library,file,bytes FROM said ORDER BY copy",
+    )
+    .fetch_all(tx.conn())
+    .await?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let events = found
+        .iter()
+        .map(|f| {
+            event(
+                "copy_imported",
+                "copy",
+                f.copy.to_string(),
+                ACTOR,
+                json!({"copy_id": f.copy, "title_id": f.title_id, "kind": f.kind,
+                    "tmdb_id": f.tmdb_id, "title": f.title, "library": f.library,
+                    "file": f.file, "size_bytes": f.bytes}),
+            )
+        })
+        .collect();
+    tx.append(events).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Have a media server read again soon after Singularr changed its files, and not only at its next
+/// turn, an hour away as a rule: the catalog, the title's page and the rules for imports wait for
+/// it. An imported file is listed already when this asks; any other change gets the server a minute
+/// to see it. Once for each change, and never more than a tenth of the time.
+pub(super) async fn read_soon(deps: &ImportDeps) -> Result<(), sqlx::Error> {
+    let due: Vec<String> = sqlx::query_scalar(
+        "WITH changed AS (
+            SELECT i.library_id,max(f.in_server_at) AS at
+            FROM native_import_files f JOIN native_imports i ON i.id=f.import_id
+            WHERE f.listed_at IS NULL AND f.in_server_at>now()-interval '1 day'
+            GROUP BY i.library_id
+            UNION ALL
+            SELECT library_id,max(coalesce(undone_at,replaced_at))+interval '1 minute'
+            FROM native_replacements
+            WHERE (import_id IS NULL OR undone_at IS NOT NULL)
+              AND coalesce(undone_at,replaced_at)>now()-interval '1 day'
+            GROUP BY library_id
+            UNION ALL
+            SELECT library_id,max(coalesce(undone_at,done_at))+interval '1 minute'
+            FROM native_file_changes WHERE coalesce(undone_at,done_at)>now()-interval '1 day'
+            GROUP BY library_id
+         ), servers AS (
+            SELECT key,integration,last_run_at,
+                last_run_at-make_interval(secs=>coalesce(last_took_ms,0)/1000.0) AS began,
+                greatest(interval '5 minutes',
+                    make_interval(secs=>coalesce(last_took_ms,0)/100.0)) AS rest
+            FROM job_schedules WHERE enabled AND kind=$1
+         )
+         SELECT DISTINCT s.key FROM changed c
+         JOIN defined_plex_sections p ON p.id=c.library_id
+         JOIN servers s ON s.integration=p.source
+         WHERE c.at<=now()
+           AND (s.last_run_at IS NULL OR (c.at>s.began AND s.last_run_at+s.rest<=now()))",
+    )
+    .bind(crate::lifecycle::sync::SERVER)
+    .fetch_all(&deps.pool)
+    .await?;
+    for key in due {
+        runtime::run_now(&deps.pool, &key).await?;
+    }
+    Ok(())
 }
 
 /// Ask Plex to look at an import's folders again, its original back in them: where a scan is

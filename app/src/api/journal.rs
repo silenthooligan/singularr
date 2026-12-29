@@ -290,6 +290,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("copy_added", "file.added"),
     ("copy_replaced", "file.replaced"),
     ("copy_replaced", "file.upgraded"),
+    ("copy_imported", "file.listed"),
     ("copy_removed", "file.removed"),
     ("copy_changed", "file.changed"),
     ("score_changed", "file.rescored"),
@@ -911,6 +912,7 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 format!("{verb} {}, was {}", file_words(&new), file_words(&old))
             }
         }
+        "copy_imported" => labeled("In the library", text(b, "file").map(str::to_string)),
         "copy_removed" => format!("File removed: {}", file_words(b)),
         "copy_changed" => {
             let what: Vec<String> = list(b, "changed")

@@ -645,23 +645,29 @@ async fn content_of(
     }
 }
 
-/// The acts a run's hand-back makes of the title's manager, as Process asks them of its caller
-/// before it creates work: the manager's `import-file`, and for Radarr with steps after the
-/// import its `edit`. None for a flow that only checks. `Err` names what the plan lacks.
+/// The grants a run's hand-back needs, as Process asks them of its caller before it creates work:
+/// the manager's `import-file`, and for Radarr with steps after the import its `edit`; the change
+/// of a library's files where Singularr manages it. None for a flow that only checks. `Err` names
+/// what the plan lacks.
 pub fn handback_acts<'a>(
     plan: &Plan,
     manager: Option<&'a Value>,
-) -> Result<Vec<(&'a str, &'static str)>, &'static str> {
+) -> Result<Vec<crate::core::model::Need<'a>>, &'static str> {
+    use crate::core::model::{Area, Need};
     if plan.output.to == singularr_core::flow::To::CheckOnly {
         return Ok(Vec::new());
     }
     let manager = manager.ok_or("The plan has no manager.")?;
+    if manager["type"] == super::handback::LIBRARY {
+        return Ok(vec![super::handback::LIBRARY_NEED]);
+    }
     let id = manager["integration"]
         .as_str()
         .ok_or("The plan has no manager integration.")?;
-    let mut acts = vec![(id, crate::engines::arr::IMPORT_FILE)];
+    let act = |action| Need::act(Area::Processing, id, action);
+    let mut acts = vec![act(crate::engines::arr::IMPORT_FILE)];
     if manager["type"] == "radarr" && !plan.output.after.is_empty() {
-        acts.push((id, crate::engines::arr::EDIT));
+        acts.push(act(crate::engines::arr::EDIT));
     }
     Ok(acts)
 }
@@ -1190,6 +1196,16 @@ pub async fn stage(deps: &RunsDeps, run: &Run, roots: &[Root]) -> Result<bool, S
         return Ok(false);
     }
     if !run.trial
+        && plan.output.to != singularr_core::flow::To::CheckOnly
+        && let Some(file) = super::handback::LibraryFile::of(&frame)
+    {
+        if let Some(why) =
+            super::handback::library_refused(&deps.pool, &deps.engines, run, &file).await?
+        {
+            fail_stage(deps, run, why).await?;
+            return Ok(false);
+        }
+    } else if !run.trial
         && plan.output.to != singularr_core::flow::To::CheckOnly
         && let Some(manager) = frame["manager"]["integration"].as_str()
     {
@@ -2200,15 +2216,20 @@ pub async fn cancel(
     {
         let cancel_pending_import = a.state == outbox::PENDING
             && (super::handback::is_recording(&a)
+                || super::handback::is_processed(&a)
                 || (a.kind == super::handback::KIND
                     && a.action == crate::engines::arr::IMPORT_FILE
                     && a.request["phase"] != "rescan"));
         if cancel_pending_import {
-            let need = crate::core::model::Need::act(
-                crate::core::model::Area::Processing,
-                &a.integration,
-                &a.action,
-            );
+            let need = if super::handback::is_processed(&a) {
+                super::handback::LIBRARY_NEED
+            } else {
+                crate::core::model::Need::act(
+                    crate::core::model::Area::Processing,
+                    &a.integration,
+                    &a.action,
+                )
+            };
             if let Some(held) = outbox::Outbox::key_hold(&deps.pool, actor, need).await? {
                 return Err(Refused::ReadOnly(held.error).into());
             }
