@@ -361,6 +361,22 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
                 source: Source::Default,
             });
         }
+        // What the catalog knows of titles no manager holds, and the days of the calendar.
+        if sync.is_some() && config.tmdb_token.is_some() {
+            out.push(Schedule {
+                key: crate::catalog::facts::JOB.into(),
+                kind: crate::catalog::facts::KIND.into(),
+                integration: None,
+                queue: "index".into(),
+                every: crate::catalog::facts::EVERY,
+                floor: crate::catalog::facts::EVERY,
+                first: Duration::from_secs(60),
+                jitter: Duration::from_secs(10),
+                on_start: true,
+                lease: LEASE,
+                source: Source::Default,
+            });
+        }
         out.push(Schedule {
             key: "singularr:release-inbox".into(),
             kind: "acquire.collect".into(),
@@ -807,6 +823,13 @@ pub async fn start_with(
             .handle(sync::ACCOUNTS, Arc::new(sync::AccountsJob(jobs.clone())))
             .handle(sync::DISCOVER, Arc::new(sync::DiscoverJob(jobs.clone())))
             .handle(sync::RATINGS, Arc::new(sync::RatingsJob(jobs.clone())))
+            .handle(
+                crate::catalog::facts::KIND,
+                Arc::new(crate::catalog::facts::FactsJob {
+                    pool: deps.pool.clone(),
+                    metadata: deps.metadata.clone(),
+                }),
+            )
             .handle(
                 crate::requests::sync::LISTS_KIND,
                 Arc::new(crate::requests::sync::ListsJob {

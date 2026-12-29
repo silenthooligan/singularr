@@ -9,6 +9,7 @@ use super::model::{
     Activity, EpisodeLine, HistoryRow, Pack, QueueAttention, QueueRemoval, QueueRow, TimelineStep,
     TitleCard, TraceStep, WantedRow,
 };
+use super::own;
 use crate::acquire::grabs::store::{self as grabs, GrabRow};
 use crate::acquire::refusal;
 use crate::api::state::AppState;
@@ -24,7 +25,7 @@ use crate::lifecycle::model::Download;
 use crate::lifecycle::store as downloads_store;
 use chrono::{DateTime, Utc};
 use singularr_core::EvalContext;
-use singularr_core::policy::evaluate;
+use singularr_core::policy::{Lane, evaluate};
 use singularr_core::release::{self, MediaKind, ParsedRelease};
 use std::collections::HashMap;
 
@@ -47,7 +48,7 @@ impl Queued {
 }
 
 /// `Stalled: no seeds` from `stalled: no seeds`.
-fn sentence(text: &str) -> String {
+pub(super) fn sentence(text: &str) -> String {
     labels::stream(text.trim())
 }
 
@@ -838,7 +839,8 @@ async fn queue_rows(
     Ok(out)
 }
 
-/// The managers' history, newest first, with upgrades folded into one row.
+/// The managers' history, with upgrades folded into one row, and what Singularr did itself, newest
+/// first.
 pub async fn history(state: &AppState) -> AppResult<Vec<HistoryRow>> {
     let lists = managers::history(state).await;
     let wanted: Vec<(String, Vec<i64>)> = lists
@@ -914,19 +916,28 @@ pub async fn history(state: &AppState) -> AppResult<Vec<HistoryRow>> {
             });
         }
     }
+    rows.extend(own::history(state).await?);
     rows.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)));
     rows.truncate(HISTORY_ROWS);
     Ok(rows)
 }
 
 /// The folder a path is in.
-fn parent(path: &str) -> &str {
+pub(super) fn parent(path: &str) -> &str {
     path.trim_end_matches(['/', '\\'])
         .rsplit_once(['/', '\\'])
         .map_or("", |(p, _)| p)
 }
 
-/// The managers' wanted lists: missing first, then below the cutoff.
+/// The quality a profile wants: its cutoff, else the first of its best step.
+pub(super) fn wants(lane: &Lane) -> Option<String> {
+    lane.cutoff_quality
+        .clone()
+        .or_else(|| lane.ladder.first().and_then(|s| s.first().cloned()))
+}
+
+/// What is wanted: the managers' lists, each missing first, then below the cutoff; then what the
+/// libraries Singularr manages want.
 pub async fn wanted(state: &AppState) -> AppResult<Vec<WantedRow>> {
     let lists = managers::wanted(state).await;
     let engine_ids: Vec<(String, Vec<i64>)> = lists
@@ -972,17 +983,14 @@ pub async fn wanted(state: &AppState) -> AppResult<Vec<WantedRow>> {
                     released: e.released.map(|r| r.date_naive()),
                     profile: title_id.and_then(|t| cards.profile(t, Some(&w.engine))),
                     have: e.have.clone(),
-                    want: lane.and_then(|l| {
-                        l.cutoff_quality
-                            .clone()
-                            .or_else(|| l.ladder.first().and_then(|s| s.first().cloned()))
-                    }),
+                    want: lane.and_then(wants),
                     last_search: e.last_search,
                     monitored: e.monitored,
                 });
             }
         }
     }
+    rows.extend(own::wanted(state).await?);
     Ok(rows)
 }
 

@@ -67,6 +67,13 @@ pub(crate) const FAKE: [&str; 3] = [EXECUTABLE, NO_VIDEO, UNREADABLE];
 /// Why it refuses one that may be, in a form it cannot take. [`CONTAINER`] can name the container
 /// after these words.
 const FORM: [&str; 3] = [DISC, ARCHIVE, CONTAINER];
+/// Whether a grab an import refused for `why` is recorded here as a failed release: its refusal
+/// is told once, as that.
+pub(crate) fn takes_over(why: &str) -> bool {
+    let said = why.split(':').next().unwrap_or(why);
+    FAKE.contains(&said) || FORM.contains(&said)
+}
+
 /// How long after an import closed its refusal is still recorded: one older than Singularr's record
 /// of them starts no search.
 const REFUSED_DAYS: i32 = 2;

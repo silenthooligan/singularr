@@ -15,6 +15,28 @@ impl LibraryEngine for Sonarr {
             .await
     }
 
+    async fn exclusions(&self) -> Result<Vec<super::Excluded>, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            tvdb_id: Option<i64>,
+            title: Option<String>,
+        }
+        let raw: Vec<Raw> = self
+            .0
+            .get("import exclusions", "/importlistexclusion")
+            .await?;
+        Ok(raw
+            .into_iter()
+            .map(|x| super::Excluded {
+                tmdb: None,
+                tvdb: x.tvdb_id,
+                title: x.title.unwrap_or_default(),
+                year: None,
+            })
+            .collect())
+    }
+
     fn engine(&self) -> &EngineRef {
         &self.0.engine
     }

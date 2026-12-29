@@ -387,6 +387,10 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
     ) {
         return Err(why);
     }
+    let streams = crate::catalog::streams::complete(&deps.pool, server.as_ref(), &mut held)
+        .await
+        .map_err(|e| e.to_string())?;
+    let listed = crate::catalog::streams::listed(&held);
     let write = async {
         let mut tx = deps.journal.begin(&deps.pool).await?;
         catalog_store::lock_inventory(tx.conn()).await?;
@@ -403,6 +407,7 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
             .await?;
         let files =
             server_files::write_server_files(tx.conn(), server.id(), held, &deps.assess).await?;
+        crate::catalog::streams::keep(tx.conn(), server.id(), listed.as_deref(), &streams).await?;
         if let Some(at) = observed {
             // A catalog mismatch cannot prove absence either. Compare the actual
             // usable inventory with the server's complete listing.

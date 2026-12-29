@@ -272,12 +272,12 @@ async fn read_title(
             if on.is_some_and(|d| ended(d, now)) {
                 let held = holding(s.pool(), library, title_id, None, editions, &named.tags);
                 let held = held.await?;
-                let upgrade = better.is_some_and(|l| below_target(&held, &policy.policy, l));
-                if upgrade || matches!(held, Holding::Nothing) {
+                let below = better.and_then(|l| below_target(&held, &policy.policy, l));
+                if below.is_some() || matches!(held, Holding::Nothing) {
                     missing.push(Missing {
                         scope: None,
                         out_on: on,
-                        upgrade,
+                        below,
                     });
                 }
             } else if let Some(at) = on.and_then(out_at) {
@@ -322,12 +322,12 @@ async fn read_title(
                 continue;
             }
             let file = held.episode(season.number, e.number);
-            let upgrade = better.is_some_and(|l| below_target(&file, &policy.policy, l));
-            if upgrade || matches!(file, Holding::Nothing) {
+            let below = better.and_then(|l| below_target(&file, &policy.policy, l));
+            if below.is_some() || matches!(file, Holding::Nothing) {
                 missing.push(Missing {
                     scope: Some((season.number, e.number)),
                     out_on: Some(on),
-                    upgrade,
+                    below,
                 });
             }
         }

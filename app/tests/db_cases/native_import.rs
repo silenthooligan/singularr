@@ -382,6 +382,30 @@ pub(super) async fn kinds_after(pool: &PgPool, kind: &str) -> i64 {
         .unwrap()
 }
 
+/// What the channels are told of downloads and files: each event with its facts, sizes left out.
+pub(super) async fn told(pool: &PgPool) -> Vec<(&'static str, Vec<String>)> {
+    let events: Vec<(String, Value)> = sqlx::query_as("SELECT kind, body FROM events ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    events
+        .iter()
+        .filter_map(|(kind, body)| {
+            let event = singularr::notify::model::event_of(kind, body)?;
+            let own = event.starts_with("file.")
+                || ["download.attention", "download.failed", "act.failed"].contains(&event);
+            own.then(|| {
+                let facts = singularr::notify::model::facts(kind, body);
+                let facts = facts.iter().filter(|f| f.label != "Size");
+                (
+                    event,
+                    facts.map(|f| format!("{}: {}", f.label, f.value)).collect(),
+                )
+            })
+        })
+        .collect()
+}
+
 /// The import of a grab's act, if one started.
 pub(super) async fn import_of(pool: &PgPool, act: i64) -> Option<ImportRow> {
     let id: Option<i64> =
@@ -785,6 +809,14 @@ async fn two_feature_files_of_one_cut_need_a_match() {
                 && f.reason.as_deref() == Some("Two feature-length files"))
     );
     assert_eq!(kinds_after(fx.pool(), "import_unmatched").await, 1);
+    let release = format!("Release: {FILM}");
+    assert_eq!(
+        told(fx.pool()).await,
+        [(
+            "download.attention",
+            vec!["Reason: Needs a match".to_string(), release]
+        )]
+    );
     fx.db.drop_db().await;
 }
 

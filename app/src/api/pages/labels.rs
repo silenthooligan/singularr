@@ -475,9 +475,9 @@ mod tests {
     #[test]
     fn a_title_s_files_are_its_sets_of_names_the_most_files_first() {
         let infos = json!([
-            {"info": {"videoCodec": "x265", "videoBitDepth": 10, "audioCodec": "EAC3", "audioChannels": 5.1}, "files": 3},
+            {"info": {"videoCodec": "x265", "videoBitDepth": 10, "videoDynamicRange": "", "audioCodec": "EAC3", "audioChannels": 5.1}, "files": 3},
             {"info": {"videoCodec": "h264", "videoBitDepth": 8, "audioCodec": "AAC", "audioChannels": 2}, "files": 1},
-            {"info": {"videoCodec": "HEVC", "videoBitDepth": 10, "audioCodec": "EAC3", "audioChannels": 5.1}, "files": 2},
+            {"info": {"videoCodec": "HEVC", "videoBitDepth": 10, "videoDynamicRange": "", "audioCodec": "EAC3", "audioChannels": 5.1}, "files": 2},
             {"info": {}, "files": 4}
         ]);
         let p = media_profiles(Some(&infos));
@@ -490,7 +490,7 @@ mod tests {
             p[0],
             json!({"video": "HEVC", "bitDepth": 10, "range": "SDR", "audio": "EAC3", "channels": "5.1", "files": 5})
         );
-        assert_eq!(p[1]["video"], "H.264");
+        assert_eq!((&p[1]["video"], p[1].get("range")), (&json!("H.264"), None));
         assert_eq!(p[1]["channels"], "2.0");
         assert!(media_profiles(None).is_empty());
         let one = media::read(&json!({"videoCodec": "XviD", "audioCodec": "TrueHD Atmos"})).names();

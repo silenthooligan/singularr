@@ -214,17 +214,17 @@ pub struct TimelineStep {
     pub detail: String,
 }
 
-/// One record of a manager's history.
+/// One record of a manager's history, or of what Singularr did itself.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 pub struct HistoryRow {
-    /// `h-<integration>-<the manager's record id>`.
+    /// `h-<integration>-<the manager's record id>`, or `h-singularr-<what>-<its id>`.
     pub id: String,
     pub at: DateTime<Utc>,
     pub kind: String,
     pub title: TitleCard,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub episode: Option<EpisodeLine>,
-    /// `grabbed`, `imported`, `upgraded`, `failed` or `removed`.
+    /// `grabbed`, `imported`, `upgraded`, `processed`, `failed` or `removed`.
     pub event: String,
     /// The manager's quality name: `WEBDL-1080p`.
     pub quality: Option<String>,
@@ -241,11 +241,11 @@ pub struct HistoryRow {
     pub indexer: Option<String>,
 }
 
-/// One entry of a manager's wanted lists.
+/// One entry of a manager's wanted lists, or of what a library Singularr manages wants.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WantedRow {
-    /// `w-<integration>-<missing|cutoff>-<the manager's id>`.
+    /// `w-<integration>-<missing|cutoff>-<the manager's id>`, or `w-singularr-<id>`.
     pub id: String,
     pub kind: String,
     pub title: TitleCard,

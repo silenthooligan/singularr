@@ -397,7 +397,7 @@ pub async fn sim_rows(pool: &PgPool) -> Result<Vec<SimRow>, sqlx::Error> {
     sqlx::query_as::<_, SimRow>(
         "SELECT c.id, c.title_id, t.title, c.library_id, c.lane, c.release_name, c.size_bytes,
                 c.held, c.indexer_flags, c.media_info, c.languages, t.original_language,
-                COALESCE(te.tags, '{}') AS tags
+                COALESCE(te.tags, title_tags_of(c.title_id)) AS tags
          FROM copies c
          JOIN titles t ON t.id = c.title_id
          LEFT JOIN title_engines te
@@ -459,11 +459,11 @@ pub async fn lock_rule_demand(
 }
 
 /// What a rule reads of a file in a library Singularr manages (`own`, [`own_file`]): its place on
-/// this host, and no tags, which belong to a manager.
+/// this host, and every tag of its title.
 const OWN_COLUMNS: &str = "c.id, c.title_id, t.title, t.kind, t.tmdb_id, t.year, c.library_id,
     jsonb_build_array(c.engine,c.engine_title_id,c.engine_file_id,t.kind,t.tmdb_id) AS import_identity,
     own.folder, own.name AS relative_path, c.size_bytes, c.held, c.indexer_flags, c.media_info,
-    c.languages, t.original_language, '{}'::text[] AS tags";
+    c.languages, t.original_language, title_tags_of(t.id) AS tags";
 
 /// The eligibility window starts when this statement runs, after any lock wait.
 pub async fn current_rule_demand(
@@ -606,7 +606,7 @@ pub fn rule_file_rows<'p>(
                 COALESCE(own.folder, te.path) AS folder,
                 COALESCE(own.name, c.relative_path) AS relative_path,
                 c.size_bytes, c.held, c.indexer_flags, c.media_info,
-                c.languages, t.original_language, COALESCE(te.tags, '{{}}') AS tags
+                c.languages, t.original_language, COALESCE(te.tags, title_tags_of(c.title_id)) AS tags
          FROM copies c
          JOIN titles t ON t.id = c.title_id
          LEFT JOIN demand d ON d.id=t.id

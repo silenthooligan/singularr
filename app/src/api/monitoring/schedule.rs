@@ -100,7 +100,7 @@ async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCoun
             (SELECT count(*) FROM native_search_titles WHERE library_id=$1) AS read,
             count(*) FILTER (WHERE wanted AND NOT upgrade AND {out}) AS missing,
             count(*) FILTER (WHERE wanted AND upgrade) AS upgrades,
-            count(*) FILTER (WHERE wanted AND live_at IS NULL AND {out}) AS waiting,
+            count(*) FILTER (WHERE wanted AND live_at IS NULL AND {out} AND {asked}) AS waiting,
             count(*) FILTER (WHERE wanted AND outcome='trial') AS trial,
             count(*) FILTER (WHERE outcome='taken' AND checked_at>now()-interval '7 days') AS taken,
             (SELECT count(*) FROM native_live_searches
@@ -117,7 +117,8 @@ async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCoun
             (SELECT coalesce(sum(bytes),0)::bigint FROM native_file_changes
              WHERE library_id=$1 AND {DELETED}) AS deleted_bytes
          FROM native_search_checks WHERE library_id=$1",
-        out = schedule::is_out()
+        out = schedule::is_out(),
+        asked = schedule::ASKED_FOR
     )))
     .bind(library)
     .bind(kind)

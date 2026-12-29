@@ -293,18 +293,9 @@ pub(crate) async fn target(
     ))
 }
 
-/// The title's tags in its managers: the tags the Connected decision applies the policy's
-/// protections by (`hush-keep` and the like), from every manager that holds the title.
+/// The title's tags, its own and its managers': what the policy's protections go by.
 pub(crate) async fn title_tags(pool: &PgPool, title_id: i64) -> AppResult<Vec<String>> {
-    let mut tags: Vec<String> = Vec::new();
-    for engine in store::title_engines(pool, title_id).await? {
-        for tag in engine.tags {
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
-                tags.push(tag);
-            }
-        }
-    }
-    Ok(tags)
+    Ok(crate::catalog::tags::of(pool, title_id).await?)
 }
 
 fn current(holding: &Holding, policy: &Policy, lane: &Lane) -> Current {

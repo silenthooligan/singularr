@@ -228,8 +228,12 @@ mod show_browse;
 mod subtitle_library;
 #[path = "db_cases/support.rs"]
 mod support;
+#[path = "db_cases/title_facts.rs"]
+mod title_facts;
 #[path = "db_cases/title_history.rs"]
 mod title_history;
+#[path = "db_cases/title_lists.rs"]
+mod title_lists;
 #[path = "db_cases/viewer_access.rs"]
 mod viewer_access;
 

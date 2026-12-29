@@ -597,6 +597,15 @@ pub struct DownloadPathMapping {
     pub local_path: String,
 }
 
+/// A title a manager's import lists never add.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Excluded {
+    pub tmdb: Option<i64>,
+    pub tvdb: Option<i64>,
+    pub title: String,
+    pub year: Option<i32>,
+}
+
 /// A companion file reported by a catalog connector, relative to the title folder.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -626,6 +635,10 @@ pub trait LibraryEngine: Send + Sync {
     }
     /// Configured remote-to-local translations. These do not attest that the files match.
     async fn download_path_mappings(&self) -> Result<Vec<DownloadPathMapping>, EngineError> {
+        Ok(Vec::new())
+    }
+    /// The titles its import lists never add.
+    async fn exclusions(&self) -> Result<Vec<Excluded>, EngineError> {
         Ok(Vec::new())
     }
     fn engine(&self) -> &EngineRef;
@@ -1375,9 +1388,71 @@ pub struct ServerFile {
     pub audio_languages: Vec<String>,
     pub subtitle_languages: Vec<String>,
     pub subtitle_tracks: Option<Vec<SubtitleTrack>>,
+    pub bit_depth: Option<i64>,
+    /// The dynamic range in a manager's words (`DV HDR10`, `HDR10Plus`, `HLG`): empty for SDR,
+    /// `None` when the server does not say.
+    pub range: Option<String>,
+    /// The channels as a layout (`5.1`).
+    pub audio_layout: Option<String>,
     /// The edition title of the movie it belongs to (`Director's Cut`).
     pub edition: Option<String>,
     pub added: Option<DateTime<Utc>>,
+    /// Where the listing leaves out the file's streams: what [`MediaServer::file_streams`] reads
+    /// them by.
+    pub streams_at: Option<StreamsAt>,
+}
+
+/// The server's own item of a file, and when the server last changed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamsAt {
+    pub key: String,
+    pub changed: Option<i64>,
+}
+
+/// What a file's streams say beyond a listing without them, as [`ServerFile`] has it.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FileStreams {
+    pub bit_depth: Option<i64>,
+    pub range: Option<String>,
+    pub audio_profile: Option<String>,
+    pub audio_layout: Option<String>,
+    pub audio_languages: Vec<String>,
+    pub subtitle_languages: Vec<String>,
+    pub subtitle_tracks: Option<Vec<SubtitleTrack>>,
+}
+
+impl ServerFile {
+    /// Add what its streams say.
+    pub fn read_streams(&mut self, s: &FileStreams) {
+        self.bit_depth = s.bit_depth;
+        self.range = s.range.clone();
+        if s.audio_profile.is_some() {
+            self.audio_profile = s.audio_profile.clone();
+        }
+        self.audio_layout = s.audio_layout.clone();
+        self.audio_languages = s.audio_languages.clone();
+        self.subtitle_languages = s.subtitle_languages.clone();
+        self.subtitle_tracks = s.subtitle_tracks.clone();
+    }
+}
+
+/// The most items one [`MediaServer::file_streams`] asks for.
+pub const STREAM_ITEMS: usize = 50;
+
+/// An audio layout as a manager counts channels (`5.1`), from a server's words: `5.1(side)`,
+/// `stereo`, `mono`.
+pub fn audio_layout(words: &str) -> Option<String> {
+    let words = words.split('(').next().unwrap_or("").trim();
+    match words.to_ascii_lowercase().as_str() {
+        "mono" => Some("1.0".into()),
+        "stereo" | "downmix" => Some("2.0".into()),
+        w => {
+            let (main, low) = w.split_once('.')?;
+            let number = |n: &str| (n.len() == 1).then(|| n.parse::<u8>().ok()).flatten();
+            number(main).zip(number(low)).map(|_| w.to_string())
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1673,6 +1748,11 @@ pub trait MediaServer: Send + Sync {
                 files,
                 ..EpisodeInventory::default()
             }))
+    }
+    /// The streams of the files of these items, at most [`STREAM_ITEMS`], by the file's id. For a
+    /// server whose listings leave them out ([`ServerFile::streams_at`]).
+    async fn file_streams(&self, _keys: &[String]) -> Result<Vec<(i64, FileStreams)>, EngineError> {
+        Ok(Vec::new())
     }
     async fn artists(&self, section: &str) -> Result<Vec<ServerArtist>, EngineError>;
     async fn albums(&self, section: &str) -> Result<Vec<ServerAlbum>, EngineError>;

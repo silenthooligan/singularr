@@ -852,6 +852,13 @@ fn every_kind() -> Vec<Event> {
                    "after": {"profile": "uhd", "label": "UHD 4K", "folder": "/library/shows-4k"}}),
         ),
         ev(
+            "title_tags_changed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"title_id": 7, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396, "before": [], "after": ["keep", "open-matte"]}),
+        ),
+        ev(
             "search_schedule_changed",
             "library",
             "series",
@@ -885,6 +892,34 @@ fn every_kind() -> Vec<Event> {
             "series",
             "user:owner@example.com",
             json!({"library": "series", "kind": "show", "tmdb_id": 1396, "title": "Breaking Bad", "season": null}),
+        ),
+        ev(
+            "title_lists_changed",
+            "library",
+            "films",
+            "user:owner@example.com",
+            json!({"library": "films", "library_name": "Films", "before": null, "after": {"mode": "on", "daily_limit": 5, "lists": [{"source": "collections", "name": "Missing parts of collections"}]}}),
+        ),
+        ev(
+            "title_excluded",
+            "title",
+            "movie-603",
+            "user:owner@example.com",
+            json!({"kind": "movie", "tmdb_id": 603, "title": "The Matrix"}),
+        ),
+        ev(
+            "title_allowed",
+            "title",
+            "movie-603",
+            "user:owner@example.com",
+            json!({"kind": "movie", "tmdb_id": 603, "title": "The Matrix"}),
+        ),
+        ev(
+            "title_exclusions_imported",
+            "integration",
+            "radarr",
+            "user:owner@example.com",
+            json!({"manager": "radarr", "kind": "movie", "added": 12}),
         ),
         ev(
             "subtitle_schedule_changed",

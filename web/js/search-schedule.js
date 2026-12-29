@@ -83,7 +83,7 @@
             <small>New releases repeat sooner</small></div>
           <div class="mq-field"><label for="${id}-upgrades">Search for</label>
             <select class="mq-input" id="${id}-upgrades" name="upgrades">${pick(false, l.upgrades, 'Missing titles')}${pick(true, l.upgrades, 'Missing titles and upgrades')}</select>
-            <small>Upgrades follow the quality profile</small></div>
+            <small>Better scores come from new releases</small></div>
         </div>
         <p class="ss-counts">${counts(l)}</p>
         <div class="ss-fields" role="group" aria-label="Replacements">

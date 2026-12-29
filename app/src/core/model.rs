@@ -12,11 +12,12 @@ pub use singularr_platform::model::{
 };
 
 /// The kinds of event the journal holds, for filters and for stream listeners.
-pub const EVENT_KINDS: [&str; 37] = [
+pub const EVENT_KINDS: [&str; 38] = [
     "title_added",
     "title_removed",
     "monitoring_changed",
     "title_profile_changed",
+    "title_tags_changed",
     "copy_added",
     "copy_replaced",
     "copy_removed",

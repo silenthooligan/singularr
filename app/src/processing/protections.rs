@@ -348,8 +348,7 @@ async fn read_tags_of(
          SELECT DISTINCT ON (t.kind, t.tmdb_id) t.kind, t.tmdb_id,
                 left('Tag ' || lower(btrim(tag)), 200), $4 || lower(btrim(tag))
          FROM titles t
-         JOIN title_engines te ON te.title_id = t.id
-         CROSS JOIN LATERAL unnest(te.tags) AS tag
+         CROSS JOIN LATERAL unnest(title_tags_of(t.id)) AS tag
          WHERE t.tmdb_id > 0 AND lower(btrim(tag)) = ANY($1)
            AND ($2::text IS NULL OR (t.kind = $2 AND t.tmdb_id = $3))
          ORDER BY t.kind, t.tmdb_id, lower(btrim(tag))
@@ -379,8 +378,7 @@ pub async fn protected_titles(
          LEFT JOIN processing_protections p ON p.kind = t.kind AND p.tmdb_id = t.tmdb_id
          WHERE t.id = ANY($1)
            AND CASE WHEN p.kind IS NOT NULL THEN p.cleared_at IS NULL
-                    ELSE EXISTS (SELECT FROM title_engines te CROSS JOIN LATERAL unnest(te.tags) AS tag
-                                 WHERE te.title_id = t.id AND lower(btrim(tag)) = ANY($2))
+                    ELSE EXISTS (SELECT FROM unnest(title_tags_of(t.id)) AS tag WHERE tag = ANY($2))
                END",
     )
     .bind(titles.to_vec())
@@ -498,9 +496,7 @@ pub async fn in_force(
         // No row: the tag, when the title carries one.
         Some((_, _, _, false)) if !tags.is_empty() => {
             let tag: Option<String> = sqlx::query_scalar(
-                "SELECT lower(btrim(tag)) FROM title_engines te CROSS JOIN LATERAL unnest(te.tags) AS tag
-                 WHERE te.title_id = $1 AND lower(btrim(tag)) = ANY($2)
-                 ORDER BY 1 LIMIT 1",
+                "SELECT tag FROM unnest(title_tags_of($1)) AS tag WHERE tag = ANY($2) ORDER BY 1 LIMIT 1",
             )
             .bind(title)
             .bind(tags.to_vec())

@@ -1253,7 +1253,8 @@ mod tests {
                 assert_eq!(origin, "https://image.tmdb.org:443");
                 let paths: Vec<_> = rule.gets.iter().map(|get| get.path.as_str()).collect();
                 assert_eq!(paths, ["/t/p/w500/{any}", "/t/p/w1280/{any}"]);
-            } else if rule.label == guides::LABEL {
+            } else if rule.label == guides::LABEL || rule.label == singularr_sdk::title_lists::LABEL
+            {
                 assert!(!rule.gets.is_empty() && rule.reads.is_empty(), "{origin}");
             } else {
                 assert!(rule.gets.is_empty(), "{origin}");

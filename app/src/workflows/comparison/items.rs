@@ -168,7 +168,7 @@ impl Selection<'_> {
             .rows(
                 conn,
                 "SELECT c.id,c.title,c.year,c.tmdb_id,c.tvdb_id,c.imdb_id,c.original_language,
-            coalesce(e.tags,'{}') AS tags,c.class AS \"group\",coalesce(c.ids,'{}') AS manager_ids,
+            coalesce(e.tags,title_tags_of(c.id)) AS tags,c.class AS \"group\",coalesce(c.ids,'{}') AS manager_ids,
             c.manager_at,c.server_at,coalesce(c.editions,'{}') AS editions,e.profile,
             (c.id>0 AND ($10::text[] IS NULL OR c.ids IS NULL OR
                EXISTS(SELECT FROM title_engines x WHERE x.title_id=c.id AND x.engine=ANY($10)) OR

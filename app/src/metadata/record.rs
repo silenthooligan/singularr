@@ -579,6 +579,9 @@ pub struct LibraryFacts {
     pub profile: Option<String>,
     pub path: Option<String>,
     pub added: Option<DateTime<Utc>>,
+    /// The title's tags, its own and its managers'.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// A movie: its editions, each with its files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editions: Option<Vec<LibraryEdition>>,

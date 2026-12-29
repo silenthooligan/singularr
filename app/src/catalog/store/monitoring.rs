@@ -455,16 +455,32 @@ pub async fn episode_unknown(
 
 /// A title's choice as the title page reads it: monitored when any active Native library of its
 /// kind monitors any of it, unmonitored when none does, and `None` without an active Native
-/// library of its kind.
+/// library of its kind. With it the title's quality profile there, its own or the library's, and
+/// when the title came in: with its first file, else with its first choice.
+#[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
+pub struct NativeChoice {
+    pub monitored: Option<bool>,
+    pub profile: Option<String>,
+    pub added: Option<DateTime<Utc>>,
+}
+
 pub async fn native_choice(
     pool: &PgPool,
     kind: &str,
     tmdb: i64,
-) -> Result<Option<bool>, sqlx::Error> {
-    sqlx::query_scalar(
+) -> Result<NativeChoice, sqlx::Error> {
+    sqlx::query_as(
         "SELECT CASE WHEN count(d.id) = 0 THEN NULL ELSE COALESCE(bool_or(m.monitored), false) END
+                    AS monitored,
+                (array_agg(COALESCE(p.profile, d.definition->'choices'->>'profile')
+                           ORDER BY m.monitored DESC, d.id) FILTER (WHERE m.library_id IS NOT NULL))[1]
+                    AS profile,
+                COALESCE((SELECT min(s.added_at) FROM title_server s JOIN titles t ON t.id = s.title_id
+                           WHERE t.kind = $1 AND t.tmdb_id = $2),
+                         min(m.set_at)) AS added
          FROM defined_libraries d
          LEFT JOIN native_monitoring m ON m.library_id = d.id AND m.kind = $1 AND m.tmdb_id = $2
+         LEFT JOIN native_title_profiles p ON p.library_id = d.id AND p.kind = $1 AND p.tmdb_id = $2
          WHERE NOT d.archived AND d.definition->>'kind' = $1
            AND d.definition->'choices'->>'mode' = 'native'",
     )

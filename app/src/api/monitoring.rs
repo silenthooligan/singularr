@@ -14,6 +14,8 @@ mod retention;
 mod schedule;
 mod series;
 mod subtitle_search;
+mod tags;
+mod title_lists;
 mod transfer;
 use super::config::conflict_of;
 use super::native_search::title_tags;
@@ -974,6 +976,26 @@ async fn monitoring_delete(
         for gone in store::remove_unheld_titles(tx.conn(), &ids).await? {
             events.push(title_left(&gone, &library, &actor, false));
         }
+        // A list of the library must not bring back what was removed by hand.
+        if crate::title_lists::store::in_use(tx.conn(), &library.id).await?
+            && crate::title_lists::store::exclude(
+                tx.conn(),
+                kind.as_str(),
+                tmdb,
+                &title,
+                record.as_ref().and_then(|r| r.year),
+                &actor,
+            )
+            .await?
+        {
+            events.push(title_lists::decided(
+                "title_excluded",
+                kind,
+                tmdb,
+                &title,
+                &actor,
+            ));
+        }
         tx.append(events).await?;
     }
     tx.commit().await?;
@@ -1072,9 +1094,34 @@ pub fn router() -> Router<AppState> {
             "/acquire/retention/{library}/release",
             axum::routing::post(retention::release),
         )
+        .route("/acquire/title-lists", get(title_lists::title_lists))
+        .route(
+            "/acquire/title-lists/{library}",
+            axum::routing::put(title_lists::title_lists_put),
+        )
+        .route(
+            "/acquire/title-lists/{library}/titles",
+            get(title_lists::title_list_titles),
+        )
+        .route(
+            "/acquire/title-exclusions",
+            get(title_lists::title_exclusions),
+        )
+        .route(
+            "/acquire/title-exclusions/import",
+            axum::routing::post(title_lists::title_exclusions_import),
+        )
+        .route(
+            "/acquire/title-exclusions/{id}",
+            axum::routing::put(title_lists::title_exclude).delete(title_lists::title_allow),
+        )
         .route(
             "/titles/{id}/profile",
             axum::routing::put(profile::title_profile_put),
+        )
+        .route(
+            "/titles/{id}/tags",
+            get(tags::title_tags_get).put(tags::title_tags_put),
         )
         .route(
             "/titles/{id}/monitoring",
@@ -1112,7 +1159,16 @@ pub fn router() -> Router<AppState> {
         retention::list,
         retention::keep,
         retention::release,
+        title_lists::title_lists,
+        title_lists::title_lists_put,
+        title_lists::title_list_titles,
+        title_lists::title_exclusions,
+        title_lists::title_exclude,
+        title_lists::title_allow,
+        title_lists::title_exclusions_import,
         profile::title_profile_put,
+        tags::title_tags_get,
+        tags::title_tags_put,
         monitoring_get,
         monitoring_put,
         monitoring_delete
@@ -1139,6 +1195,12 @@ pub fn router() -> Router<AppState> {
         retention::RetentionRequest,
         retention::RetentionTitles,
         retention::RetentionScope,
+        title_lists::TitleLists,
+        title_lists::TitleListsRequest,
+        title_lists::ListTitles,
+        title_lists::TitleExclusions,
+        title_lists::ExclusionsImport,
+        title_lists::ExclusionsImported,
         SeriesCalendar,
         TitleMonitoring,
         LibraryMonitoring,

@@ -287,7 +287,7 @@
 
   /* ------------------------------------------------------------------ views */
   let paint = () => {};
-  const tool={subtitles:['Subtitles',root=>MQ.subtitleWorkspace(root)],cleanup:['Cleanup',root=>MQ.retentionWorkspace(root)]}[MQ.param('workspace')];
+  const tool={subtitles:['Subtitles',root=>MQ.subtitleWorkspace(root)],cleanup:['Cleanup',root=>MQ.retentionWorkspace(root)],lists:['Import lists',root=>MQ.titleListsWorkspace(root)]}[MQ.param('workspace')];
   const desk=tool && matchMedia('(min-width: 901px)').matches;
   MQ.page({
     id: desk?MQ.param('workspace'):'library:' + libId, title: desk?tool[0]:'Library',

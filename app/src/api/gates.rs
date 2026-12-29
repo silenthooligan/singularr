@@ -230,6 +230,14 @@ pub const GATES: &[Gate] = &[
         ACQUIRE,
         Does::Change("monitoring"),
     ),
+    // A title's own tags, which the protections go by.
+    gate_of("get", "/titles/{id}/tags", ACQUIRE, Does::Read),
+    gate_of(
+        "put",
+        "/titles/{id}/tags",
+        ACQUIRE,
+        Does::Change("monitoring"),
+    ),
     // The acts of the outbox: of the act's own area, integration and action.
     gate_of("get", "/acts/{id}", ACTS, Does::Read),
     gate_of("post", "/acts/{id}/cancel", ACTS, Does::Act(&[])),
@@ -672,6 +680,38 @@ pub const GATES: &[Gate] = &[
         "/acquire/retention/{library}/release",
         FILES,
         Does::Change("cleanup"),
+    ),
+    gate_of("get", "/acquire/title-lists", FILES, Does::Read),
+    gate_of(
+        "put",
+        "/acquire/title-lists/{library}",
+        FILES,
+        Does::Change("automation"),
+    ),
+    gate_of(
+        "get",
+        "/acquire/title-lists/{library}/titles",
+        FILES,
+        Does::Read,
+    ),
+    gate_of("get", "/acquire/title-exclusions", FILES, Does::Read),
+    gate_of(
+        "put",
+        "/acquire/title-exclusions/{id}",
+        FILES,
+        Does::Change("automation"),
+    ),
+    gate_of(
+        "delete",
+        "/acquire/title-exclusions/{id}",
+        FILES,
+        Does::Change("automation"),
+    ),
+    gate_of(
+        "post",
+        "/acquire/title-exclusions/import",
+        FILES,
+        Does::Change("automation"),
     ),
     // Requests: the owner's decisions, the viewers' reports and the policies.
     gate_of("get", "/requests/issues", REQUESTS, Does::Read),

@@ -506,7 +506,7 @@
     return [
       { key: 'at', label: 'Date', type: 'rel', always: true, width: '96px', cls: 'c-dim', m: 'sub' },
       { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, m: 'main', value: r => r.title.title, width: '26%', render: r => MQ.titleCell(r.title, r.group || '') },
-      kind === 'show' && { key: 'episode', label: 'Episode', value: r => epText(r), render: epLine },
+      kind === 'show' && { key: 'episode', label: 'Episode', m: 'sub', value: r => epText(r), render: epLine },
       { key: 'event', label: 'Event', value: r => r.label || (EVENT[r.event] || [r.event])[0], render: r => { const e = r.delivery ? [r.label,r.tone] : EVENT[r.event] || [r.event, 'mute']; return html`<span class="mq-state" data-tone="${e[1]}"><span class="mq-dot"></span>${e[0]}</span>`; } },
       { key: 'quality', label: 'Quality', value: r => fmt.quality(r.quality), render: r => (r.from ? html`<span class="mq-inline" style="gap:5px"><span class="muted">${fmt.quality(r.from)}</span>${icon('right', 'mq-icon--sm')}<b style="font-weight:550">${fmt.quality(r.quality)}</b></span>` : fmt.quality(r.quality)) },
       { key: 'source', label: 'Source', cls: 'hide-lg c-dim' },
@@ -733,22 +733,24 @@
   function wantedColumns(kind) {
     return [
       { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, value: r => r.title.title, width: '30%', render: r => MQ.titleCell(r.title, r.monitored === false ? 'Unmonitored' : '') },
-      kind === 'show' && { key: 'episode', label: 'Episode', value: r => epText(r), render: epLine },
+      kind === 'show' && { key: 'episode', label: 'Episode', m: 'sub', value: r => epText(r), render: epLine },
       { key: 'why', label: 'Reason', m: 'side', value: r => (r.why === 'upgrade' ? 'Can be upgraded' : notOut(r) ? MQ.state(r.kind === 'show' ? 'unaired' : 'unreleased').label : 'Missing'), render: r => (r.why === 'upgrade' ? html`<span class="mq-state" data-tone="warn"><span class="mq-dot"></span>Can be upgraded</span>` : MQ.stateDot(notOut(r) ? (r.kind === 'show' ? 'unaired' : 'unreleased') : 'missing')) },
       { key: 'released', label: kind === 'show' ? 'Aired' : 'Released', type: 'date', cls: 'c-dim' },
       { key: 'have', label: 'Current', value: r => fmt.quality(r.have), render: r => fmt.quality(r.have) || html`<span class="faint">No file</span>` },
       { key: 'want', label: 'Cutoff', value: r => fmt.quality(r.want) },
       { key: 'profile', label: 'Quality profile', cls: 'hide-lg c-dim' },
       { key: 'lastSearch', label: 'Last search', type: 'rel', cls: 'hide-md c-dim' },
-      { key: 'actions', label: '', sort: false, always: true, m: 'sub', td: 'c-actions', render: r => (notOut(r) ? '' : r.title?.id ? MQ.actBtn('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search', data: `data-wsearch="${r.id}"` }) : MQ.act('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search' })) },
+      { key: 'actions', label: '', sort: false, always: true, m: 'sub', td: 'c-actions', render: r => (notOut(r) || ownRow(r) ? '' : r.title?.id ? MQ.actBtn('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search', data: `data-wsearch="${r.id}"` }) : MQ.act('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search' })) },
     ].filter(Boolean);
   }
+  /* A row of a library Singularr manages: its own schedule searches, not a manager. */
+  const ownRow = r => /^[hw]-singularr-/.test(r.id);
   /* A wanted title with a release or air date still ahead: there is nothing to search for yet. */
   const notOut = w => w.why !== 'upgrade' && !!w.released && new Date(w.released) > MQ.now;
   /* Ask the managers to search for wanted movies and episodes: at most 50 at a time, one command per manager. */
   async function searchWanted(rows) {
-    const items = rows.filter(w => w.title?.id && !notOut(w)).map(w => (w.episode ? { title: w.title.id, season: w.episode.season, episode: w.episode.number } : { title: w.title.id }));
-    if (!items.length) return;
+    const items = rows.filter(w => w.title?.id && !notOut(w) && !ownRow(w)).map(w => (w.episode ? { title: w.title.id, season: w.episode.season, episode: w.episode.number } : { title: w.title.id }));
+    if (!items.length) { if (rows.some(ownRow)) MQ.toast('Singularr searches for these by schedule', 'warn'); return; }
     if (items.length > 50) { MQ.toast('At most 50 at a time', 'warn'); return; }
     const r = await rested(await MQ.send('POST', '/search', { items }));
     if (!r.ok) { MQ.toast(r.data?.detail || r.data?.title || "Couldn't search", 'bad'); return; }
@@ -930,7 +932,7 @@
         },
         history: {
           part: 'history', rows: data.history, dflt: 'all', api: 'GET /api/v1/activity/history',
-          chips: [['all', 'All', () => true], ...(MQ.delivery?.enabled() ? [['native','Singularr',h => !!h.delivery]] : []), ...Object.entries(EVENT).map(([k, v]) => [k, v[0], h => h.event === k, k === 'failed' ? 'bad' : ''])],
+          chips: [['all', 'All', () => true], ...(MQ.delivery?.enabled() ? [['native','Singularr',h => !!h.delivery || ownRow(h)]] : []), ...Object.entries(EVENT).map(([k, v]) => [k, v[0], h => h.event === k, k === 'failed' ? 'bad' : ''])],
           columns: historyColumns, sort: { key: 'at', dir: 'desc' }, onRow: historyDrawer, search: h => `${h.title.title} ${epText(h)} ${h.detail} ${h.source} ${h.quality} ${h.delivery?.downloadId || ''} ${h.label || ''}`, pageSize: 50,
           summary: rows => { const last = rows.reduce((m, h) => (h.at > m ? h.at : m), ''); return [last ? `last event ${fmt.rel(last)}` : '', count(rows.filter(h => h.event === 'failed').length, 'failed', 'failed')]; },
           empty: { title: 'No history' },
@@ -944,6 +946,8 @@
           empty: { title: 'Nothing wanted' },
         },
       };
+      // The owner's desktop lists what these libraries miss above the managers' entries.
+      if (nativeDesktop) SETS.wanted.elsewhere = /^w-singularr-/;
       if (proc) {
         const P = MQ.proc;
         const problem = r => ['failed', 'refused'].includes(r.state);
@@ -1013,6 +1017,8 @@
       /* After an act on a download, the queue is read again. */
       if (MQ.delivery?.enabled()) {
         const set = SETS.history;
+        // The deliveries below name these releases and files, with their steps.
+        set.elsewhere = /^h-singularr-(grab|file|failed)-/;
         let epoch = 0;
         const further = async () => {
           if (set.loadingMore === epoch) return;
@@ -1078,6 +1084,7 @@
             try {
               rows = (await MQ.fetchJson(`/activity/${set.part}`))?.[set.part];
               if (!Array.isArray(rows)) throw Object.assign(new Error('Incomplete answer'), { kind: 'parse', url: `/api/v1/activity/${set.part}` });
+              if (set.elsewhere) rows = rows.filter(r => !set.elsewhere.test(r.id));
               if (set.start) set.head = '';
             } catch (error) {
               if (!set.start) throw error;

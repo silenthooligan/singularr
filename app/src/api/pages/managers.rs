@@ -87,17 +87,25 @@ pub async fn wanted(state: &AppState) -> Arc<Vec<ManagerWanted>> {
         .await
 }
 
-/// The total of the wanted lists, when the managers answer within `wait`; `None` without a
-/// manager or when they are slower. The lists are read to the end in the background either
-/// way, so the next page has them.
+/// How much is wanted: by the libraries Singularr manages, and on the managers' lists when they
+/// answer within `wait`. `None` when nothing looks for titles, or a manager is slower: the lists
+/// are read to the end in the background either way, so the next page has them.
 pub async fn wanted_total(state: &AppState, wait: Duration) -> Option<i64> {
+    let own = match super::own::wanted_total(&state.pool).await {
+        Ok(own) => own,
+        Err(err) => {
+            tracing::warn!(error = %err, "the wanted titles could not be counted");
+            None
+        }
+    };
     if state.engines.arrs.is_empty() {
-        return None;
+        return own;
     }
     let s = state.clone();
     let task = tokio::spawn(async move { wanted(&s).await });
     let lists = tokio::time::timeout(wait, task).await.ok()?.ok()?;
-    Some(lists.iter().map(|w| w.missing.total + w.cutoff.total).sum())
+    let managed: i64 = lists.iter().map(|w| w.missing.total + w.cutoff.total).sum();
+    Some(managed + own.unwrap_or(0))
 }
 
 /// Every manager's calendar over these days.

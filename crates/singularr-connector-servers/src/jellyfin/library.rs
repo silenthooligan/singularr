@@ -27,7 +27,7 @@ use crate::plex::{
 };
 use serde_json::json;
 use singularr_sdk::http::{BodyRule, Method};
-use singularr_sdk::kinds::SubtitleTrack;
+use singularr_sdk::kinds::{SubtitleTrack, audio_layout};
 use std::collections::{HashMap, HashSet};
 
 /// Where a changed folder is named.
@@ -123,6 +123,38 @@ fn languages(source: &Value, kind: &'static str) -> Vec<String> {
     out
 }
 
+/// The dynamic range of a video stream in a manager's words: empty for SDR, `None` where the server
+/// does not say. Jellyfin names the type, Emby the range and the transfer.
+fn range_word(video: &Value) -> Option<String> {
+    let word = match text(video, "VideoRangeType").as_deref() {
+        Some("SDR" | "DOVIInvalid") => "",
+        Some("HDR10") => "HDR10",
+        Some("HDR10Plus") => "HDR10Plus",
+        Some("HLG") => "HLG",
+        Some("DOVI") => "DV",
+        Some("DOVIWithHDR10" | "DOVIWithEL") => "DV HDR10",
+        Some("DOVIWithHDR10Plus" | "DOVIWithELHDR10Plus") => "DV HDR10Plus",
+        Some("DOVIWithHLG") => "DV HLG",
+        Some("DOVIWithSDR") => "DV SDR",
+        _ => {
+            let range = text(video, "VideoRange")?.to_ascii_lowercase();
+            let transfer = text(video, "ColorTransfer").unwrap_or_default();
+            match range.replace([' ', '_'], "").as_str() {
+                "sdr" => "",
+                "hdr10+" | "hdr10plus" => "HDR10Plus",
+                "hdr10" => "HDR10",
+                "hlg" | "hyperloggamma" => "HLG",
+                "dolbyvision" => "DV",
+                "hdr" if transfer == "smpte2084" => "HDR10",
+                "hdr" if transfer == "arib-std-b67" => "HLG",
+                "hdr" => "HDR",
+                _ => return None,
+            }
+        }
+    };
+    Some(word.to_string())
+}
+
 /// The files of a movie or an episode: each of its media sources that has a number and a path.
 pub fn files(v: &Value, item_key: &str, season: Option<i32>, episodes: &[i32]) -> Vec<ServerFile> {
     list(v, "MediaSources")
@@ -169,8 +201,14 @@ pub fn files(v: &Value, item_key: &str, season: Option<i32>, episodes: &[i32]) -
                         })
                         .collect()
                 }),
+                bit_depth: video.and_then(|v| int(v, "BitDepth")).filter(|n| *n > 0),
+                range: video.and_then(range_word),
+                audio_layout: audio
+                    .and_then(|a| text(a, "ChannelLayout"))
+                    .and_then(|words| audio_layout(&words)),
                 edition: None,
                 added: date(v, "DateCreated"),
+                streams_at: None,
             })
         })
         .collect()
@@ -607,6 +645,43 @@ mod tests {
         let file = &emby.files.unwrap()[0];
         assert_eq!((file.id, file.item_key.as_str()), (4321, "4321"));
         assert_eq!(file.audio_languages, ["eng"]);
+    }
+
+    #[test]
+    fn a_dynamic_range_reads_in_a_manager_s_words() {
+        for (video, word) in [
+            (
+                json!({"VideoRange": "SDR", "VideoRangeType": "SDR"}),
+                Some(""),
+            ),
+            (json!({"VideoRangeType": "HDR10"}), Some("HDR10")),
+            (json!({"VideoRangeType": "DOVI"}), Some("DV")),
+            (json!({"VideoRangeType": "DOVIWithHDR10"}), Some("DV HDR10")),
+            (
+                json!({"VideoRangeType": "DOVIWithELHDR10Plus"}),
+                Some("DV HDR10Plus"),
+            ),
+            // Emby names no type.
+            (json!({"VideoRange": "SDR"}), Some("")),
+            (json!({"VideoRange": "HDR 10"}), Some("HDR10")),
+            (json!({"VideoRange": "HyperLogGamma"}), Some("HLG")),
+            (json!({"VideoRange": "Dolby Vision"}), Some("DV")),
+            (
+                json!({"VideoRange": "HDR", "ColorTransfer": "smpte2084"}),
+                Some("HDR10"),
+            ),
+            (json!({"VideoRange": "HDR"}), Some("HDR")),
+            (
+                json!({"VideoRange": "Unknown", "VideoRangeType": "Unknown"}),
+                None,
+            ),
+            (json!({}), None),
+        ] {
+            assert_eq!(range_word(&video).as_deref(), word, "{video}");
+        }
+        assert_eq!(audio_layout("5.1(side)").as_deref(), Some("5.1"));
+        assert_eq!(audio_layout("stereo").as_deref(), Some("2.0"));
+        assert_eq!(audio_layout("quad"), None);
     }
 
     #[test]

@@ -647,7 +647,7 @@ fn library_facts(
     libs: &Libraries,
     server: &[TitleServerRow],
     engines: &crate::engines::service::EngineSet,
-    native: Option<bool>,
+    native: catalog_store::NativeChoice,
 ) -> LibraryFacts {
     let engine = detail.engines.first();
     let is_movie = detail.kind == TitleKind::Movie.as_str();
@@ -750,13 +750,27 @@ fn library_facts(
         state: state.to_string(),
         monitored: match engine {
             Some(_) => Some(detail.engines.iter().any(|e| e.monitored)),
-            None => native,
+            None => native.monitored,
         },
         library,
         library_id,
-        profile: engine.and_then(|e| e.profile.clone()),
+        profile: match engine {
+            Some(e) => e.profile.clone(),
+            None => native.profile.map(|id| {
+                policy
+                    .policy
+                    .lane(&id)
+                    .map_or(id.clone(), |lane| lane.label.clone())
+            }),
+        },
         path: engine.and_then(|e| e.path.clone()),
-        added: detail.engines.iter().filter_map(|e| e.added_at).min(),
+        added: detail
+            .engines
+            .iter()
+            .filter_map(|e| e.added_at)
+            .min()
+            .or(native.added),
+        tags: Vec::new(),
         editions,
         protections: is_movie.then(|| detail.protections.clone()),
         size: counts
@@ -1128,7 +1142,7 @@ async fn title_record(
         let native = if detail.engines.is_empty() {
             catalog_store::native_choice(pool, kind.as_str(), tmdb).await?
         } else {
-            None
+            Default::default()
         };
         let mut library = library_facts(
             &detail,
@@ -1139,6 +1153,7 @@ async fn title_record(
             &state.engines,
             native,
         );
+        library.tags = crate::catalog::tags::of(pool, id).await?;
         // Each file with what processing did or does to it.
         if let Some(editions) = library.editions.as_mut() {
             let marks = FileMarks::of(&state, id).await?;

@@ -87,7 +87,7 @@ pub async fn stale_copies(
     }
     let mut qb = QueryBuilder::<Postgres>::new(COPY_SELECT.replacen(
         " FROM copies c",
-        ", COALESCE(te.tags, '{}') AS tags FROM copies c",
+        ", COALESCE(te.tags, title_tags_of(c.title_id)) AS tags FROM copies c",
         1,
     ));
     qb.push(

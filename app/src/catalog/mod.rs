@@ -10,6 +10,10 @@ pub mod defined;
 #[cfg(feature = "ssr")]
 pub mod edition_tags;
 #[cfg(feature = "ssr")]
+pub mod facts;
+#[cfg(feature = "ssr")]
+pub mod file_releases;
+#[cfg(feature = "ssr")]
 pub mod folders;
 #[cfg(feature = "ssr")]
 pub mod ingest;
@@ -30,4 +34,8 @@ pub mod service;
 #[cfg(feature = "ssr")]
 pub mod store;
 #[cfg(feature = "ssr")]
+pub mod streams;
+#[cfg(feature = "ssr")]
 pub mod sync;
+#[cfg(feature = "ssr")]
+pub mod tags;

@@ -1,14 +1,16 @@
-//! The calendar: episodes airing and movies releasing, from the managers' own calendars, each
-//! with the title's card and its state.
+//! The calendar: episodes airing and movies releasing, from the managers' own calendars and from
+//! the days kept of what a library here monitors, each with the title's card and its state.
 
 use super::cards::Cards;
 use super::labels;
 use super::managers;
 use super::model::{Calendar, CalendarItem, EpisodeLine};
 use crate::api::state::AppState;
+use crate::catalog::facts;
 use crate::core::error::{AppError, AppResult};
-use chrono::{Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use serde::Deserialize;
+use std::collections::HashSet;
 use utoipa::IntoParams;
 
 /// The longest span one answer covers.
@@ -56,7 +58,14 @@ pub fn span(q: &CalendarQuery, today: NaiveDate) -> AppResult<(NaiveDate, NaiveD
     Ok((from, to))
 }
 
-/// The managers' calendars over these days, day by day.
+/// When an air date without a time has ended everywhere (`singularr_core::airing`): until then its
+/// episode is not missing.
+fn over(day: NaiveDate) -> Option<DateTime<Utc>> {
+    let noon = NaiveTime::from_hms_opt(12, 0, 0)?;
+    Some(day.succ_opt()?.and_time(noon).and_utc())
+}
+
+/// The calendars over these days, day by day.
 pub async fn items(
     state: &AppState,
     from: NaiveDate,
@@ -76,10 +85,16 @@ pub async fn items(
     let now = Utc::now();
     let today = now.date_naive();
     let mut out = Vec::new();
+    // What a manager listed, so a library here that monitors it too lists it no second time.
+    let mut listed: HashSet<(i64, &str, i32, i32)> = HashSet::new();
     for list in lists.iter() {
         let kind = list.kind.as_str();
         for e in &list.entries {
             let title_id = cards.title_of(&list.engine, e.engine_title_id);
+            if let Some(id) = title_id {
+                let (season, episode) = e.episode.as_ref().map_or((0, 0), |x| (x.season, x.number));
+                listed.insert((id, e.release.unwrap_or("episode"), season, episode));
+            }
             let motion = title_id.map(|t| cards.motion(t)).unwrap_or_default();
             let state = match (&e.episode, e.release) {
                 (Some(_), _) => labels::episode_state(e.has_file, motion, e.airs_at, e.date, now),
@@ -102,6 +117,37 @@ pub async fn items(
                 state: state.to_string(),
             });
         }
+    }
+    let own = facts::calendar(&state.pool, from, to).await?;
+    let ids: Vec<i64> = own.iter().map(|d| d.title_id).collect();
+    let cards = Cards::of_titles(&state.pool, &ids).await?;
+    for d in own {
+        if listed.contains(&(d.title_id, d.what.as_str(), d.season, d.episode)) {
+            continue;
+        }
+        let Some(title) = cards.card(d.title_id) else {
+            continue;
+        };
+        let motion = cards.motion(d.title_id);
+        let episode = d.what == "episode";
+        let state = if episode {
+            labels::episode_state(d.held, motion, over(d.day), d.day, now)
+        } else {
+            labels::release_state(d.held, motion, &d.what, d.day, today)
+        };
+        out.push(CalendarItem {
+            date: d.day,
+            time: None,
+            kind: d.kind,
+            title,
+            episode: episode.then_some(EpisodeLine {
+                season: d.season,
+                number: d.episode,
+                title: d.name,
+            }),
+            release: (!episode).then_some(d.what),
+            state: state.to_string(),
+        });
     }
     out.sort_by(|a, b| {
         a.date

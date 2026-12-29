@@ -18,10 +18,18 @@ change settings or behavior.
 - Jackett connects as an indexer manager with `JACKETT_URL` and `JACKETT_API_KEY`. All of its indexers can be searched, on request and by schedule.
 - A torrent from Prowlarr or Jackett that nobody shares is not taken.
 - Releases are found by every name TMDB lists for a title, however they write its accents, `&` or part number. An episode needs no year unless another known show has the same name.
+- **Wanted**, **History** and the start page include the libraries Singularr manages, also on a phone and without Radarr or Sonarr
+- Notifications tell what Singularr itself imported, upgraded or deleted, once per download, and which download needs a hand. **Download failed** is new in a channel's events.
+- The automatic search uses its daily searches for missing titles and files below the cutoff quality. A better score alone comes from new releases.
 - What a trial of the automatic search chose is asked for at once when the search is turned on, within the daily limit
+- **Import lists** adds the missing parts of your collections, TMDB's popular and coming titles, a genre or studio, and public lists of StevenLu and MDBList, within a daily limit. Each library starts off. Excluded titles stay out, and those of Radarr and Sonarr can be taken over.
 - A title can have its own quality profile and folder in a library, and a library takes folders from several mounts. One Plex, Jellyfin or Emby library can hold HD and 4K folders.
 - Move a whole library's monitoring from Radarr or Sonarr after one review, with each title's profile and folder. Titles that cannot move are listed with the reason, and everything moved can be restored in one step.
 - **Discover** on Singularr Requests works without Seerr: its lists come from TMDB
+- A title keeps its genres, collection, dates and episode counts without Radarr or Sonarr, and the calendar shows what a library here monitors. TMDB gives them.
+- The picture and sound details of files without a manager come from Plex or Jellyfin
+- A title keeps the tags Radarr or Sonarr gave it when it moves. **Edit tags** on its page changes them, also those that protect its files from replacement.
+- A file keeps the release name, quality and group Radarr or Sonarr recorded after they are disconnected, and with them its score and its protection
 - A library Singularr manages has its files read while Radarr or Sonarr stay connected beside it
 - New releases of the indexers in Prowlarr or Jackett are read every 10 minutes to once a day and taken as they appear, also on an episode's air date. Choose the indexers under **Integrations → Indexers**.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set

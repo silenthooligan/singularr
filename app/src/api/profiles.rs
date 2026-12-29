@@ -170,7 +170,7 @@ async fn current(state: &AppState) -> Result<Current, Refused> {
 }
 
 /// Assess the library's files again under the policy now in force, in the background.
-fn reassess_later(state: &AppState, cause: Option<i64>) {
+pub(crate) fn reassess_later(state: &AppState, cause: Option<i64>) {
     let (editions, _) = crate::policy::load_editions(&state.config.editions_path)
         .unwrap_or_else(|_| (ActiveEditions::shipped(), None));
     let assess: Arc<dyn Assess> = Arc::new(Assessor::live(

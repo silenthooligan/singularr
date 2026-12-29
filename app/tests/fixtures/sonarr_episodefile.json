@@ -47,7 +47,7 @@
   "releaseType": "singleEpisode",
   "mediaInfo": {
    "videoCodec": "x265",
-   "videoBitDepth": 10,
+   "videoBitDepth": 10, "videoDynamicRange": "",
    "audioCodec": "EAC3",
    "audioChannels": 5.1
   },
@@ -101,7 +101,7 @@
   "releaseType": "singleEpisode",
   "mediaInfo": {
    "videoCodec": "x265",
-   "videoBitDepth": 10,
+   "videoBitDepth": 10, "videoDynamicRange": "",
    "audioCodec": "EAC3",
    "audioChannels": 5.1
   },

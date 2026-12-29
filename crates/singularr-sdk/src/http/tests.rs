@@ -353,15 +353,20 @@ fn a_host_that_declares_its_paths_takes_gets_of_those_alone() {
         Calls::default()
             .get("/Items")
             .get("/Items/{any}/Images/{any}")
-            .get("/library/metadata/{id}"),
+            .get("/library/metadata/{ids}")
+            .get("/library/metadata/{id}/thumb"),
     )
     .unwrap();
     let at = |rest: &str| format!("http://10.0.0.40:8096/jellyfin{rest}");
+    let many = |n: usize| vec!["109882"; n].join(",");
     for url in [
         at("/Items?ParentId=abc&Recursive=true&Fields=ProviderIds,Path"),
         at("/Items"),
         at("/Items/0123abcd/Images/Primary?maxWidth=300"),
         at("/library/metadata/109882"),
+        at("/library/metadata/109882,109883"),
+        at(&format!("/library/metadata/{}", many(50))),
+        at("/library/metadata/109882/thumb"),
     ] {
         assert!(a.check(Method::Get, &url).is_ok(), "{url}");
     }
@@ -371,6 +376,10 @@ fn a_host_that_declares_its_paths_takes_gets_of_those_alone() {
         at("/Items/0123abcd/Images"),
         at("/Items/0123abcd/Images/Primary/0"),
         at("/library/metadata/abc"),
+        at("/library/metadata/109882,"),
+        at("/library/metadata/109882,abc"),
+        at(&format!("/library/metadata/{}", many(51))),
+        at("/library/metadata/109882,109883/thumb"),
         at("/library/sections/1/refresh"),
         "http://10.0.0.40:8096/Items".to_string(),
     ] {

@@ -39,6 +39,7 @@
           html`<p>Choose a manager for this library. Existing files and titles stay with their original service.</p>`}
         <div class="lc-options" data-options role="status">Checking available managers…</div>
         ${!separate ? html`<p class="lc-muted">Other libraries and the workspace default stay the same.</p>` : ''}
+        <a class="mq-link" href="/docs/managed-libraries" target="_blank" rel="noopener noreferrer">Guide to a library without ${type}</a>
         ${MQ.pathImpact?.enabled() && l.manager && l.managerLibrary ? html`<button type="button" class="mq-link" data-compare-library>Compare ${type} with Singularr</button>` : ''}
       </div>`,
       foot:html`<button type="button" class="mq-btn" data-close>Cancel</button>`,

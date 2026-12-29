@@ -176,6 +176,24 @@ async fn a_reviewed_rename_takes_the_subtitles_along_and_can_be_taken_back() {
         .to_string();
     assert_eq!(subtitle, to.replace(".mkv", ".en.srt"));
     assert!(to.starts_with("Fixture Film (1999)"), "{to}");
+    // How it was released, as a manager left it.
+    let old = file["name"].as_str().unwrap().to_string();
+    sqlx::query(
+        "INSERT INTO file_releases (title_id, file, scene_name)
+         SELECT id, $1, 'Fixture.Film.1999.1080p.BluRay.x265-NTb' FROM titles WHERE tmdb_id = 4242",
+    )
+    .bind(&old)
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    let released = |file: String| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM file_releases WHERE file = $1 AND scene_name IS NOT NULL",
+        )
+        .bind(file)
+        .fetch_one(fx.pool())
+    };
+    assert_eq!(released(old.clone()).await.unwrap(), 1);
     assert_eq!(entries(&folder), before);
 
     // A key without the grant sees none of it.
@@ -210,6 +228,11 @@ async fn a_reviewed_rename_takes_the_subtitles_along_and_can_be_taken_back() {
     );
     assert_eq!(row["files"][0]["to"], json!(to));
     assert_eq!(kinds_after(fx.pool(), "library_files_renamed").await, 1);
+    assert_eq!(
+        released(to.clone()).await.unwrap(),
+        1,
+        "it goes with the file"
+    );
     let review = read(&fx, &film_files()).await;
     assert_eq!(review["files"][0]["status"], "unchanged", "{review}");
 

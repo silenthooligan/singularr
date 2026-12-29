@@ -319,6 +319,94 @@ async fn a_movie_plex_holds_reads_by_the_file_plex_lists() {
     fx.t.drop_db().await;
 }
 
+/// Plex's listing says nothing of a file's depth, range and languages. The pass reads them from the
+/// item once, and again when the item or the file changed; without an answer the file says nothing
+/// of them rather than SDR.
+#[tokio::test]
+async fn the_streams_of_a_file_are_read_once() {
+    let Some((fx, server)) = plex_setup("plex_file_streams").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let held = || async {
+        sqlx::query_as::<
+            _,
+            (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ),
+        >(
+            "SELECT media_info->>'videoBitDepth', media_info->>'videoDynamicRangeType',
+                    media_info->>'audioChannels', media_info->>'audioLanguages'
+             FROM copies WHERE engine = 'plex' AND engine_file_id = 26031",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let asked = || {
+        fx.recorded
+            .urls_seen()
+            .iter()
+            .filter(|u| u.contains("/library/metadata/"))
+            .count()
+    };
+    plex_pass(pool, &server, true).await.unwrap();
+    assert_eq!(held().await, (None, None, Some("6".into()), None));
+    let listing: Value = serde_json::from_str(&fixture("plex_native_movies.json")).unwrap();
+    let answer = |layout: &str| {
+        let mut film = listing["MediaContainer"]["Metadata"][0].clone();
+        film["Media"][0]["Part"][0]["Stream"] = json!([
+            {"streamType": 1, "bitDepth": 10, "colorTrc": "smpte2084", "DOVIPresent": true, "DOVIBLCompatID": 1},
+            {"streamType": 2, "codec": "eac3", "channels": 6, "audioChannelLayout": layout, "language": "English"}]);
+        fx.recorded.answer(
+            Method::Get,
+            &format!("{PLEX}/library/metadata/"),
+            200,
+            &json!({"MediaContainer": {"size": 1, "Metadata": [film]}}).to_string(),
+        );
+    };
+    answer("5.1(side)");
+    plex_pass(pool, &server, true).await.unwrap();
+    let read = (
+        Some("10".to_string()),
+        Some("DV HDR10".to_string()),
+        Some("5.1".to_string()),
+        Some("English".to_string()),
+    );
+    assert_eq!(held().await, read);
+    // The film is not asked for again: what it said is kept.
+    let film_asked = |from: usize| {
+        fx.recorded
+            .urls_seen()
+            .into_iter()
+            .filter(|u| u.contains("/library/metadata/"))
+            .skip(from)
+            .any(|u| u.contains("1603"))
+    };
+    let before = asked();
+    plex_pass(pool, &server, true).await.unwrap();
+    assert_eq!(held().await, read);
+    assert!(!film_asked(before));
+    // Its item changed: it is read again.
+    let mut changed = listing.clone();
+    changed["MediaContainer"]["Metadata"][0]["updatedAt"] = json!(1_765_009_999);
+    fx.recorded.answer(
+        Method::Get,
+        &format!("{PLEX}{MOVIES}"),
+        200,
+        &changed.to_string(),
+    );
+    answer("7.1");
+    let before = asked();
+    plex_pass(pool, &server, true).await.unwrap();
+    assert!(film_asked(before));
+    assert_eq!(held().await.2.as_deref(), Some("7.1"));
+    fx.t.drop_db().await;
+}
+
 /// An episode Plex holds reads Available by the file Plex lists, not Unverified; an episode of the
 /// show with no part still reads Unverified, its current file unknown. A part Plex lists under two
 /// episodes is one file holding both.
@@ -538,6 +626,130 @@ async fn a_new_plex_connection_keeps_title_holds_and_manager_files_only() {
             .unwrap(),
         1
     );
+    fx.t.drop_db().await;
+}
+
+/// How the catalog reads the one file of the film 603: its number, release, quality, group, score,
+/// and whether it is said to differ from a manager.
+async fn film_file(pool: &PgPool) -> (i64, String, String, Option<String>, Option<i32>, bool) {
+    sqlx::query_as(
+        "SELECT c.engine_file_id, c.release_name, concat_ws(' ', c.held->>'source', c.held->>'resolution'),
+                c.held->>'group', c.mq_score,
+                c.diff_quality OR c.diff_group OR c.diff_edition OR c.diff_score
+           FROM copies c JOIN titles t ON t.id = c.title_id
+          WHERE c.engine = 'plex' AND t.kind = 'movie' AND t.tmdb_id = 603",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_file_keeps_how_it_was_released_when_its_manager_goes() {
+    let Some((fx, server)) = plex_setup("plex_files_released").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let at = format!("{PLEX}{MOVIES}");
+    plex_pass(pool, &server, true).await.unwrap();
+    let alone = film_file(pool).await;
+    assert_eq!(alone.3.as_deref(), Some("GRP"));
+    // Radarr holds the same file under another path, and knows what its library name leaves out.
+    let release = "Fixture.Film.1999.REMASTERED.1080p.AMZN.BluRay.x265-NTb";
+    sqlx::raw_sql(
+        "INSERT INTO libraries (id, name, kind, integration) VALUES ('radarr', 'Radarr', 'movie', 'radarr');
+         INSERT INTO title_engines (engine, engine_title_id, title_id, library_id, monitored)
+         SELECT 'radarr', 1, id, 'radarr', true FROM titles WHERE tmdb_id = 603;
+         INSERT INTO copies (title_id, library_id, engine, engine_title_id, engine_file_id,
+                             relative_path, scene_name, release_name, name_source, size_bytes,
+                             arr_quality, arr_group, arr_score, parsed, held)
+         SELECT id, 'radarr', 'radarr', 1, 1,
+                'Fixture Film (1999)/Fixture.Film.1999.1080p.WEB-DL.x265-GRP.mkv',
+                'Fixture.Film.1999.REMASTERED.1080p.AMZN.BluRay.x265-NTb', '', 'scene_name',
+                4294967296, 'Bluray-1080p', 'NTb', 400, '{}', '{}'
+           FROM titles WHERE tmdb_id = 603;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    plex_pass(pool, &server, true).await.unwrap();
+    let known = film_file(pool).await;
+    assert_eq!(
+        (known.0, known.1.as_str(), known.3.as_deref(), known.5),
+        (26031, release, Some("NTb"), false),
+        "{known:?}"
+    );
+    assert_ne!(
+        (&known.2, known.4),
+        (&alone.2, alone.4),
+        "{known:?} {alone:?}"
+    );
+    // Radarr is disconnected.
+    let mut tx = pool.begin().await.unwrap();
+    singularr::catalog::store::prune_engines(&mut tx, &["plex".to_string()])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let managers: i64 = sqlx::query_scalar("SELECT count(*) FROM copies WHERE engine = 'radarr'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(managers, 0);
+    plex_pass(pool, &server, true).await.unwrap();
+    assert_eq!(film_file(pool).await, known);
+    // Plex gives the file another number, then it gets another name here.
+    let listed = fixture("plex_native_movies.json");
+    let again = listed.replace("26031", "26039");
+    fx.recorded.answer(Method::Get, &at, 200, &again);
+    plex_pass(pool, &server, true).await.unwrap();
+    let numbered = film_file(pool).await;
+    assert_eq!(numbered.0, 26039);
+    assert_eq!(
+        (&numbered.1, &numbered.2, numbered.4),
+        (&known.1, &known.2, known.4)
+    );
+    let title: i64 = sqlx::query_scalar("SELECT id FROM titles WHERE tmdb_id = 603")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let (from, to) = (
+        "Fixture.Film.1999.1080p.WEB-DL.x265-GRP.mkv",
+        "Fixture Film (1999).mkv",
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    singularr::catalog::file_releases::renamed(&mut conn, title, from, to)
+        .await
+        .unwrap();
+    drop(conn);
+    fx.recorded.answer(
+        Method::Get,
+        &at,
+        200,
+        &again.replace("26039", "26040").replace(from, to),
+    );
+    plex_pass(pool, &server, true).await.unwrap();
+    let renamed = film_file(pool).await;
+    assert_eq!(renamed.0, 26040);
+    assert_eq!(
+        (&renamed.1, &renamed.2, renamed.4),
+        (&known.1, &known.2, known.4)
+    );
+    // What is kept of the old name goes after 90 days; the file held stays known.
+    let kept = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT file FROM file_releases WHERE title_id = $1 ORDER BY file COLLATE \"C\"",
+        )
+        .bind(title)
+        .fetch_all(pool)
+    };
+    assert_eq!(kept().await.unwrap(), [to, from]);
+    sqlx::query("UPDATE file_releases SET kept_at = now() - interval '91 days'")
+        .execute(pool)
+        .await
+        .unwrap();
+    plex_pass(pool, &server, true).await.unwrap();
+    assert_eq!(kept().await.unwrap(), [to]);
+    assert_eq!(film_file(pool).await, renamed);
     fx.t.drop_db().await;
 }
 

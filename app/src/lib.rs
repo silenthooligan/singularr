@@ -67,6 +67,8 @@ pub mod subtitles;
 /// long time.
 #[cfg(feature = "ssr")]
 pub mod retention;
+#[cfg(feature = "ssr")]
+pub mod title_lists;
 
 pub mod music;
 

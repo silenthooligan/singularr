@@ -87,6 +87,7 @@
   {"id": "download.added", "group": "downloads", "label": "Download added"},
   {"id": "download.completed", "group": "downloads", "label": "Download completed"},
   {"id": "download.attention", "group": "downloads", "label": "Download needs attention"},
+  {"id": "download.failed", "group": "downloads", "label": "Download failed"},
   {"id": "download.orphaned", "group": "downloads", "label": "Download orphaned"},
   {"id": "title.added", "group": "library", "label": "Title added"},
   {"id": "file.added", "group": "library", "label": "File imported"},

@@ -708,16 +708,3 @@ pub async fn list(
     let rows = qb.build_query_as::<ImportRow>().fetch_all(pool).await?;
     Ok((rows, total))
 }
-
-/// The tags of a title in its managers, for the protections that key on them.
-pub async fn title_tags(pool: &PgPool, title_id: i64) -> Result<Vec<String>, sqlx::Error> {
-    let mut tags: Vec<String> = Vec::new();
-    for engine in crate::catalog::store::title_engines(pool, title_id).await? {
-        for tag in engine.tags {
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
-                tags.push(tag);
-            }
-        }
-    }
-    Ok(tags)
-}

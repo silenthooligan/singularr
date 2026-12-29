@@ -458,11 +458,17 @@ pub fn read(info: &Value) -> Facts {
         }
     };
     let video = Video::read(&text("videoCodec"));
-    let range = Range::read(
-        &text("videoDynamicRange"),
-        &text("videoDynamicRangeType"),
-        video.is_some(),
-    );
+    // A manager writes an empty text for SDR. Without either field nobody read the range.
+    let told = |key: &str| m.get(key).is_some_and(Value::is_string);
+    let range = (told("videoDynamicRange") || told("videoDynamicRangeType"))
+        .then(|| {
+            Range::read(
+                &text("videoDynamicRange"),
+                &text("videoDynamicRangeType"),
+                video.is_some(),
+            )
+        })
+        .flatten();
     let mut languages: Vec<String> = Vec::new();
     for lang in text("audioLanguages").split(['/', ',']) {
         let lang = lang.trim().to_ascii_lowercase();

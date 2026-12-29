@@ -15,6 +15,8 @@ pub struct ProviderSet {
     pub providers: Vec<Arc<dyn MetadataProvider>>,
     /// TMDB, the source of the rich records.
     pub tmdb: Arc<Tmdb>,
+    /// Where the public lists of titles are read (`title_lists`).
+    pub lists: Outbound,
     /// The language and the region the providers are asked in: `general.language` and
     /// `general.region` of the settings, which hold the same handle, so a save takes effect at
     /// once.
@@ -31,6 +33,7 @@ impl ProviderSet {
                 Arc::new(tvmaze::connect(out.clone())),
             ],
             tmdb,
+            lists: out.clone(),
             locale: Locale::new("en-US", &config.watch_region),
         }
     }
@@ -235,9 +238,10 @@ mod tests {
                     tvdb.then(|| "tvdb-key".to_string()),
                     out.clone(),
                 )),
-                Arc::new(tvmaze::connect(out)),
+                Arc::new(tvmaze::connect(out.clone())),
             ],
             tmdb,
+            lists: out,
             locale: Locale::default(),
         }
     }

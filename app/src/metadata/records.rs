@@ -69,6 +69,16 @@ pub fn title_path(kind: TitleKind, tmdb: i64) -> String {
     }
 }
 
+/// The TMDB path of what the catalog itself keeps of a title.
+fn facts_path(kind: TitleKind, tmdb: i64) -> String {
+    match kind {
+        TitleKind::Movie => format!("/movie/{tmdb}?append_to_response=release_dates"),
+        TitleKind::Show => {
+            format!("/tv/{tmdb}?append_to_response=content_ratings,external_ids")
+        }
+    }
+}
+
 pub fn season_path(tmdb: i64, number: i32) -> String {
     format!("/tv/{tmdb}/season/{number}")
 }
@@ -325,6 +335,36 @@ impl Records<'_> {
         Ok(title_record(kind, &raw, &self.region))
     }
 
+    /// A title's record for the catalog's own facts (`catalog::facts`), a day old at most. The full
+    /// record is stored where the searches and the pages read it too (`stored`). For any other title
+    /// TMDB is asked for the facts alone, and nothing is stored: a large library would fill the
+    /// cache with what nobody reads. `None`: TMDB has no such title.
+    pub(crate) async fn for_catalog(
+        &self,
+        kind: TitleKind,
+        tmdb: i64,
+        stored: bool,
+    ) -> AppResult<Option<TitleRecord>> {
+        let raw = if stored {
+            self.cached(&title_path(kind, tmdb), LIST_TTL).await?
+        } else {
+            let path = localized(&facts_path(kind, tmdb), &self.language);
+            self.tmdb.get_json(&path).await.map_err(upstream)?
+        };
+        Ok(raw.map(|raw| title_record(kind, &raw, &self.region)))
+    }
+
+    /// A season a day old at most: its episodes get their days while it runs.
+    pub(crate) async fn season_today(&self, tmdb: i64, number: i32) -> AppResult<SeasonRecord> {
+        let raw = self.cached(&season_path(tmdb, number), LIST_TTL).await?;
+        raw.and_then(|raw| season_record(tmdb, number, &raw))
+            .ok_or_else(|| {
+                AppError::Upstream(format!(
+                    "TMDB did not confirm season {number} of show {tmdb}."
+                ))
+            })
+    }
+
     /// Everything of a title's cast and crew, from the same stored answer as its record.
     pub async fn credits(&self, kind: TitleKind, tmdb: i64) -> AppResult<TitleCredits> {
         let raw = self
@@ -396,7 +436,7 @@ impl Records<'_> {
     }
 
     /// The list's title: a fixed name, or the genre, studio or network by its TMDB name.
-    async fn list_title(&self, list: ListKey) -> AppResult<String> {
+    pub(crate) async fn list_title(&self, list: ListKey) -> AppResult<String> {
         Ok(match list {
             ListKey::Trending => "Trending".to_string(),
             ListKey::PopularMovies => "Popular movies".to_string(),

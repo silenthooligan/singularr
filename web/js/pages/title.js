@@ -566,7 +566,7 @@
           MQ.join((t.genres || []).slice(0, 4), ', '),
           show ? fmt.cap(t.status) : '',
         ])}
-        ${lib ? html`<dl class="mq-library-strip">${[['Quality profile', lib.profile], ['File size', lib.size ? fileSize(lib.size) : ''], ['Original language', fmt.lang(t.language)]].filter(([, value]) => value).map(([label, value]) => html`<div><dt>${label}</dt><dd>${value}</dd></div>`)}</dl>` : ''}
+        ${lib ? html`<dl class="mq-library-strip">${[['Quality profile', lib.profile], ['File size', lib.size ? fileSize(lib.size) : ''], ['Original language', fmt.lang(t.language)], ['Tags', (lib.tags || []).join(', ')]].filter(([, value]) => value).map(([label, value]) => html`<div><dt>${label}</dt><dd>${value}</dd></div>`)}</dl>` : ''}
         ${t.tagline ? html`<p class="mq-hero-tagline">${t.tagline}</p>` : ''}
         <div class="mq-hero-actions">${actions}</div>
       </div></div></div>`;
@@ -781,6 +781,34 @@
     if (!r.ok) { MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">Couldn’t clear protection</span>` : 'Couldn’t clear protection', 'bad'); return; }
     MQ.toast('Protection cleared', 'ok');
     location.reload();
+  }
+  /* The title's own tags. A tag the rules go by protects its files from replacement. */
+  async function editTags(t) {
+    const path = `/titles/${encodeURIComponent(id)}/tags`;
+    let state;
+    try { state = await MQ.api(path); } catch { state = null; }
+    if (!state) { MQ.toast('Couldn’t read the tags', 'bad'); return; }
+    const given = new Map(state.tags.filter(x => x.manager).map(x => [x.tag, x.manager]));
+    const own = state.tags.filter(x => x.own).map(x => x.tag);
+    const known = new Set(state.protecting.map(x => x.tag));
+    const others = [...given.keys()].filter(x => !known.has(x));
+    const nameOf = x => (MQ.workspace?.integrations || []).find(i => i.id === x)?.name || fmt.cap(x);
+    const d = MQ.dialog({ title: `Tags of ${t.title}`, body: html`<div class="mq-stack">
+        ${state.protecting.length ? html`<fieldset class="mq-fgroup"><legend>Protect from replacement</legend>${state.protecting.map(p => html`<label class="tl-tag"><input type="checkbox" class="mq-check" data-protecting value="${p.tag}"${raw(own.includes(p.tag) || given.has(p.tag) ? ' checked' : '')}${raw(given.has(p.tag) ? ' disabled' : '')}><span>${p.tag}</span><small>${given.has(p.tag) ? `Set in ${nameOf(given.get(p.tag))}` : fmt.cap(p.label)}</small></label>`)}</fieldset>` : ''}
+        <label class="mq-field"><span>Other tags</span><input class="mq-input" data-tags maxlength="600" value="${own.filter(x => !known.has(x)).join(', ')}"><small>Separated by commas</small></label>
+        ${others.length ? html`<p class="c-dim">Set in the manager: ${others.join(', ')}</p>` : ''}</div>`,
+      foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-yes>Save</button>` });
+    $('[data-yes]', d.el).addEventListener('click', async e => {
+      const tags = [...$$('[data-protecting]:checked:not(:disabled)', d.el).map(x => x.value),
+        ...$('[data-tags]', d.el).value.split(',').map(x => x.trim()).filter(Boolean)];
+      e.target.disabled = true;
+      const r = await MQ.send('PUT', path, { tags });
+      e.target.disabled = false;
+      if (!r.ok) { MQ.toast(r.data?.detail || 'Couldn’t save the tags', 'bad'); return; }
+      d.close();
+      MQ.toast('Tags saved', 'ok');
+      location.reload();
+    });
   }
   const fileSize = bytes => fmt.size(bytes).replace(/([KMGT])B$/, '$1iB');
   const qualityName = f => [resolutionWord(f), f.source].filter(Boolean).join(' ') || fmt.quality(f.quality);
@@ -1733,7 +1761,7 @@
           MQ.menu(more, [
             plexOnly(t) ? null : { label: 'Refresh metadata', icon: 'refresh', disabled: true, tip: MQ.needTip('manager', kind) },
             inLibrary(t) && !plexOnly(t) ? { label: 'Edit quality profile and monitoring', icon: 'edit', disabled: true, tip: MQ.needTip('manager', kind) } : null,
-            inLibrary(t) && !plexOnly(t) ? { label: 'Protect from replacement', icon: 'shield', disabled: true, tip: MQ.needTip('manager', kind) } : null,
+            MQ.live && inLibrary(t) && m ? { label: 'Edit tags', icon: 'tag', onClick: () => editTags(t) } : null,
             t.processing && MQ.live ? (t.processing.protection
               ? { label: 'Clear processing protection', icon: 'shield', onClick: () => unprotect() }
               : { label: 'Protect from processing', icon: 'shield', onClick: () => protect(t) }) : null,

@@ -261,9 +261,9 @@ impl ShowHolding {
 
     /// Whether any episode of a season is held below its target ([`below_target`]).
     pub fn upgradable(&self, season: i32, policy: &Policy, lane: &Lane) -> bool {
-        self.files
-            .keys()
-            .any(|(s, e)| *s == season && below_target(&self.episode(season, *e), policy, lane))
+        self.files.keys().any(|(s, e)| {
+            *s == season && below_target(&self.episode(season, *e), policy, lane).is_some()
+        })
     }
 
     /// What the library holds of one episode, as [`holding`] reads it.
@@ -406,18 +406,35 @@ fn files_state(files: &[HeldFile], policy: &Policy, lane: Option<&Lane>) -> Read
     })
 }
 
-/// Whether the one file of a movie or an episode is below the target of the library's quality
-/// profile ([`Lane::seeks_better`]), so a better release may replace it. Never one the policy
+/// What a held file lacks of its quality profile's target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Below {
+    /// The cutoff quality ([`Lane::seeks_quality`]).
+    Quality,
+    /// Only the target score.
+    Score,
+}
+
+/// What the one file of a movie or an episode lacks of the target of the library's quality
+/// profile ([`Lane::seeks_better`]), so a better release may replace it. Never of one the policy
 /// keeps whatever is offered, one of several files, nor a file that holds other episodes too: no
 /// replacement could take their place.
-pub fn below_target(held: &Holding, policy: &Policy, lane: &Lane) -> bool {
+pub fn below_target(held: &Holding, policy: &Policy, lane: &Lane) -> Option<Below> {
     let Holding::Files(files) = held else {
-        return false;
+        return None;
     };
-    files.len() == 1
-        && files[0].parsed.episodes.len() <= 1
-        && !policy.keeps(&files[0].parsed, &files[0].ctx)
-        && lane.seeks_better(&evaluate(policy, lane, &files[0].parsed, &files[0].ctx))
+    let [file] = files.as_slice() else {
+        return None;
+    };
+    if file.parsed.episodes.len() > 1 || policy.keeps(&file.parsed, &file.ctx) {
+        return None;
+    }
+    let verdict = evaluate(policy, lane, &file.parsed, &file.ctx);
+    if lane.seeks_quality(&verdict) {
+        Some(Below::Quality)
+    } else {
+        lane.seeks_better(&verdict).then_some(Below::Score)
+    }
 }
 
 /// A movie's state in a library: its choice, whether it is out ([`released`]), what the library

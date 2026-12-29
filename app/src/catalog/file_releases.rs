@@ -1,0 +1,113 @@
+//! How each file of a title was released: the name of its release, and what the manager that
+//! imported it recorded of it. A library's own file name leaves most of that out, so a file read
+//! by its name alone scores lower than it did and may lose its protection. A trigger on `copies`
+//! keeps it when a manager lets the file go or is disconnected (0151).
+
+use crate::releases::assess::file_name;
+use sqlx::{AssertSqlSafe, PgConnection};
+use std::collections::HashMap;
+
+/// What is known of a file's release.
+#[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct Released {
+    pub scene_name: Option<String>,
+    pub original_path: Option<String>,
+    pub quality: Option<String>,
+    pub release_group: Option<String>,
+    pub edition: Option<String>,
+    pub proper: bool,
+    pub repack: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct Row {
+    title_id: i64,
+    file: String,
+    #[sqlx(flatten)]
+    released: Released,
+}
+
+/// The releases of the files of the titles in `$1`: from the copies `of` names, else as kept.
+fn known(of: &str) -> String {
+    format!(
+        "SELECT DISTINCT ON (x.title_id, x.file) x.title_id, x.file, x.scene_name, x.original_path,
+                x.quality, x.release_group, x.edition, x.proper, x.repack
+           FROM (SELECT c.title_id, regexp_replace(c.relative_path, '^.*[/\\\\]', '') AS file,
+                        c.scene_name, c.original_path, c.arr_quality AS quality,
+                        c.arr_group AS release_group,
+                        coalesce(nullif(btrim(c.arr_edition), ''),
+                                 CASE WHEN c.edition_marked THEN c.edition_label END) AS edition,
+                        c.arr_proper AS proper, c.arr_repack AS repack, true AS held, c.id
+                   FROM copies c
+                  WHERE c.title_id = ANY($1) AND {of}
+                    AND (c.scene_name <> '' OR c.original_path <> '' OR c.arr_quality <> ''
+                         OR c.arr_group <> '')
+                 UNION ALL
+                 SELECT r.title_id, r.file, r.scene_name, r.original_path, r.quality,
+                        r.release_group, r.edition, r.proper, r.repack, false, 0
+                   FROM file_releases r WHERE r.title_id = ANY($1)) x
+          ORDER BY x.title_id, x.file, x.held DESC, x.quality IS NULL, x.id DESC"
+    )
+}
+
+/// How the files of these titles were released, by title and file name: as a manager that holds
+/// the file records it, else as it was kept.
+pub async fn of_titles(
+    conn: &mut PgConnection,
+    titles: &[i64],
+) -> Result<HashMap<i64, HashMap<String, Released>>, sqlx::Error> {
+    let rows: Vec<Row> = sqlx::query_as(AssertSqlSafe(known(
+        "c.engine IN (SELECT engine FROM title_engines)",
+    )))
+    .bind(titles)
+    .fetch_all(conn)
+    .await?;
+    let mut out: HashMap<i64, HashMap<String, Released>> = HashMap::new();
+    for r in rows {
+        out.entry(r.title_id)
+            .or_default()
+            .insert(r.file, r.released);
+    }
+    Ok(out)
+}
+
+/// A file of a title got another name: what is known of its release goes with it.
+pub async fn renamed(
+    conn: &mut PgConnection,
+    title: i64,
+    from: &str,
+    to: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO file_releases (title_id, file, scene_name, original_path, quality,
+                                    release_group, edition, proper, repack)
+         SELECT k.title_id, $3, k.scene_name, k.original_path, k.quality, k.release_group,
+                k.edition, k.proper, k.repack
+           FROM ({}) k WHERE k.file = $2
+             ON CONFLICT (title_id, file) DO UPDATE SET scene_name = EXCLUDED.scene_name,
+                original_path = EXCLUDED.original_path, quality = EXCLUDED.quality,
+                release_group = EXCLUDED.release_group, edition = EXCLUDED.edition,
+                proper = EXCLUDED.proper, repack = EXCLUDED.repack, kept_at = now()",
+        known("true")
+    )))
+    .bind([title].as_slice())
+    .bind(file_name(from))
+    .bind(file_name(to))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// Forget the files long gone from titles whose files are read.
+pub async fn forget(conn: &mut PgConnection) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "DELETE FROM file_releases r
+          WHERE r.kept_at < now() - interval '90 days'
+            AND EXISTS (SELECT FROM copies c WHERE c.title_id = r.title_id)
+            AND NOT EXISTS (SELECT FROM copies c WHERE c.title_id = r.title_id
+                   AND regexp_replace(c.relative_path, '^.*[/\\\\]', '') = r.file)",
+    )
+    .execute(conn)
+    .await?
+    .rows_affected())
+}

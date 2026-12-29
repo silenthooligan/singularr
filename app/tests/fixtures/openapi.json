@@ -2386,6 +2386,501 @@
         }
       }
     },
+    "/api/v1/acquire/title-exclusions": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "The titles no list adds, by name, 25 to a page.",
+        "description": "**Grant:** `files`, whole or narrowed.",
+        "operationId": "title_exclusions",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "`movie` or `show`; both when left out.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Part of a title.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TitleExclusions"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/title-exclusions/import": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Read the titles a manager's lists never add, and exclude them here too. The manager is read, not\nchanged.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: automation`.",
+        "operationId": "title_exclusions_import",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExclusionsImport"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExclusionsImported"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such manager",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The manager does not answer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/title-exclusions/{id}": {
+      "put": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Exclude a title from every list. One a library holds or looks for stays. Asked twice, it changes\nnothing.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: automation`.",
+        "operationId": "title_exclude",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "movie or show and TMDB ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Excluded"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "TMDB does not know the title",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Let lists add a title again. Asked twice, it changes nothing.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: automation`.",
+        "operationId": "title_allow",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "movie or show and TMDB ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "No longer excluded"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/title-lists": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "The lists each active Native library adds titles from.",
+        "description": "**Grant:** `files`, whole or narrowed.",
+        "operationId": "title_lists",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TitleLists"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/title-lists/{library}": {
+      "put": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Save the lists a library adds titles from. The next pass, within a minute, reads them. Journaled\nas `title_lists_changed`.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: automation`.",
+        "operationId": "title_lists_put",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TitleListsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryLists"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived or not Native, or the lists changed since they were read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/title-lists/{library}/titles": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "What a library's lists name and nothing holds, or what they added, 25 to a page.",
+        "description": "**Grant:** `files`, whole or narrowed.",
+        "operationId": "title_list_titles",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "show",
+            "in": "query",
+            "description": "`waiting` (the default) or `added`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Part of a title.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListTitles"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/activity/deliveries": {
       "get": {
         "tags": [
@@ -2487,7 +2982,7 @@
         "tags": [
           "pages"
         ],
-        "summary": "Activity's history: the managers' history, newest first, at most 500 rows, an upgrade as one\nrow. Each row says whether it is a movie or a show.",
+        "summary": "Activity's history: the managers' and what Singularr did itself, newest first, at most 500 rows,\nan upgrade as one row. Each row says whether it is a movie or a show.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "activity_history",
         "responses": {
@@ -2888,7 +3383,7 @@
         "tags": [
           "pages"
         ],
-        "summary": "Activity's wanted list: the managers' missing titles and episodes, and those held below the\nprofile's cutoff. Each row says whether it is a movie or a show.",
+        "summary": "Activity's wanted list: the missing titles and episodes of the managers and of the libraries\nSingularr manages, and those held below the profile's cutoff. Each row says whether it is a movie\nor a show.",
         "description": "**Grant:** none. The owner and every key may call it.",
         "operationId": "activity_wanted",
         "responses": {
@@ -24073,6 +24568,164 @@
         }
       }
     },
+    "/api/v1/titles/{id}/tags": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "The tags of a title, and the tags that protect files from replacement.",
+        "description": "**Grant:** `acquire`, whole or narrowed.",
+        "operationId": "title_tags_get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "movie or show and TMDB ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TitleTags"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The library does not hold the title",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Two titles of the library have this TMDB ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Give a title these tags of its own, in place of the ones it has. A manager's tags stay as the\nmanager has them. The title's files are assessed again with the new tags. The same request\nagain writes and journals nothing.",
+        "description": "**Grant:** `acquire`, or `acquire` narrowed to `singularr: monitoring`.",
+        "operationId": "title_tags_put",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "movie or show and TMDB ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnTags"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TitleTags"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Too many tags, or one that is too long",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The library does not hold the title",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Two titles of the library have this TMDB ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/whoami": {
       "get": {
         "tags": [
@@ -31717,6 +32370,45 @@
           }
         }
       },
+      "ExclusionsImport": {
+        "type": "object",
+        "required": [
+          "manager"
+        ],
+        "properties": {
+          "manager": {
+            "type": "string",
+            "description": "The manager's integration id."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExclusionsImported": {
+        "type": "object",
+        "required": [
+          "added",
+          "known",
+          "unmatched"
+        ],
+        "properties": {
+          "added": {
+            "type": "integer",
+            "description": "Titles excluded now, and those that were already.",
+            "minimum": 0
+          },
+          "known": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unmatched": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Titles of the manager TMDB does not know by their id."
+          }
+        }
+      },
       "Explanation": {
         "type": "object",
         "description": "A small reference for the interactive list, background run and journal.",
@@ -35151,7 +35843,7 @@
       },
       "HistoryRow": {
         "type": "object",
-        "description": "One record of a manager's history.",
+        "description": "One record of a manager's history, or of what Singularr did itself.",
         "required": [
           "id",
           "at",
@@ -35180,7 +35872,7 @@
           },
           "event": {
             "type": "string",
-            "description": "`grabbed`, `imported`, `upgraded`, `failed` or `removed`."
+            "description": "`grabbed`, `imported`, `upgraded`, `processed`, `failed` or `removed`."
           },
           "from": {
             "type": [
@@ -35197,7 +35889,7 @@
           },
           "id": {
             "type": "string",
-            "description": "`h-<integration>-<the manager's record id>`."
+            "description": "`h-<integration>-<the manager's record id>`, or `h-singularr-<what>-<its id>`."
           },
           "indexer": {
             "type": [
@@ -37994,6 +38686,13 @@
             "type": "string",
             "description": "A native Plex observation without tracked file details is `inPlex`."
           },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The title's tags, its own and its managers'."
+          },
           "total": {
             "type": [
               "integer",
@@ -38386,6 +39085,137 @@
           "missing",
           "changed"
         ]
+      },
+      "LibraryList": {
+        "type": "object",
+        "required": [
+          "source",
+          "name",
+          "titles"
+        ],
+        "properties": {
+          "leastRating": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "leastVotes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "name": {
+            "type": "string"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it was not read."
+          },
+          "readAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "source": {
+            "type": "string"
+          },
+          "titles": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Titles it named when it was last read."
+          }
+        }
+      },
+      "LibraryLists": {
+        "type": "object",
+        "description": "One library's lists. Without saved ones it is off, with revision 0.",
+        "required": [
+          "library",
+          "name",
+          "kind",
+          "mode",
+          "dailyLimit",
+          "revision",
+          "search",
+          "lists",
+          "waiting",
+          "today"
+        ],
+        "properties": {
+          "changedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "dailyLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Titles added in any 24 hours."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "library": {
+            "type": "string"
+          },
+          "lists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibraryList"
+            }
+          },
+          "mode": {
+            "type": "string",
+            "description": "`off`; `trial`: says what would be added; `on`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "passedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The last pass, and why it added nothing."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "search": {
+            "type": "string",
+            "description": "The library searches for its titles by itself (`off`, `trial` or `on`)."
+          },
+          "today": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Titles added in the last 24 hours."
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Titles the lists name and nothing holds."
+          }
+        }
       },
       "LibraryManagementOptions": {
         "type": "object",
@@ -39522,6 +40352,152 @@
               "null"
             ],
             "description": "Regional watch options returned by TMDB and JustWatch."
+          }
+        }
+      },
+      "ListManager": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "ListRequest": {
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "leastRating": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "1 to 9, by TMDB's rating, or null."
+          },
+          "leastVotes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "1 to 1000000, or null."
+          },
+          "source": {
+            "type": "string",
+            "description": "`collections`; a list of TMDB: `trending`, `popular-movies`, `upcoming-movies`, `popular-shows`,\n`on-the-air`, `genre-movie-<id>`, `genre-show-<id>`, `studio-<id>`, `network-<id>`; or the address of a\npublic list of MDBList or StevenLu."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ListTitle": {
+        "type": "object",
+        "required": [
+          "kind",
+          "tmdb",
+          "title",
+          "list"
+        ],
+        "properties": {
+          "addedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "list": {
+            "type": "string",
+            "description": "The list that names it."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it was not added, and when that was tried."
+          },
+          "rating": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "TMDB's, where the list says it."
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "triedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "votes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "ListTitles": {
+        "type": "object",
+        "required": [
+          "library",
+          "page",
+          "more",
+          "rows"
+        ],
+        "properties": {
+          "library": {
+            "type": "string"
+          },
+          "more": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ListTitle"
+            }
           }
         }
       },
@@ -42658,6 +43634,26 @@
           }
         }
       },
+      "OfferedList": {
+        "type": "object",
+        "required": [
+          "source",
+          "name",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`movie`, `show`, or `all` for a list of both."
+          },
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
       "OpenGrab": {
         "type": "object",
         "description": "The grab of the title open now in the library: a grab of another release waits for it.",
@@ -42908,6 +43904,22 @@
             "type": "boolean"
           }
         }
+      },
+      "OwnTags": {
+        "type": "object",
+        "required": [
+          "tags"
+        ],
+        "properties": {
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The title's own tags from now on, at most 20 of at most 40 characters."
+          }
+        },
+        "additionalProperties": false
       },
       "Pack": {
         "type": "object",
@@ -47612,6 +48624,23 @@
           }
         },
         "additionalProperties": false
+      },
+      "ProtectingTag": {
+        "type": "object",
+        "description": "A tag the policy's protections go by.",
+        "required": [
+          "tag",
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "The protection's name."
+          },
+          "tag": {
+            "type": "string"
+          }
+        }
       },
       "ProtectionList": {
         "type": "object",
@@ -57361,6 +58390,30 @@
           }
         }
       },
+      "TagOnTitle": {
+        "type": "object",
+        "description": "One tag of a title.",
+        "required": [
+          "tag",
+          "own"
+        ],
+        "properties": {
+          "manager": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The manager that gives it, for a tag that is changed there."
+          },
+          "own": {
+            "type": "boolean",
+            "description": "Whether the title has it of its own."
+          },
+          "tag": {
+            "type": "string"
+          }
+        }
+      },
       "Tape": {
         "type": "object",
         "description": "One recording: one video file in a library's folders, as the owner sees it. Every field\nbelow `size_bytes` is the owner's annotation where there is one, else the reading.",
@@ -58556,12 +59609,145 @@
           }
         }
       },
+      "TitleExclusion": {
+        "type": "object",
+        "description": "A title no list adds.",
+        "required": [
+          "kind",
+          "tmdb",
+          "title",
+          "excludedBy",
+          "excludedAt"
+        ],
+        "properties": {
+          "excludedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "excludedBy": {
+            "type": "string",
+            "description": "A person, a key, or the manager it was read from."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "TitleExclusions": {
+        "type": "object",
+        "required": [
+          "page",
+          "more",
+          "rows"
+        ],
+        "properties": {
+          "more": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TitleExclusion"
+            }
+          }
+        }
+      },
       "TitleKind": {
         "type": "string",
         "enum": [
           "movie",
           "show"
         ]
+      },
+      "TitleLists": {
+        "type": "object",
+        "description": "The lists of the Native libraries.",
+        "required": [
+          "libraries",
+          "offered",
+          "excluded",
+          "managers"
+        ],
+        "properties": {
+          "excluded": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Titles no list adds."
+          },
+          "libraries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibraryLists"
+            }
+          },
+          "managers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ListManager"
+            },
+            "description": "Managers whose exclusions can be read."
+          },
+          "offered": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OfferedList"
+            },
+            "description": "Lists to choose from, by kind. A genre as `genre-movie-28`, a studio as `studio-420`, a network as\n`network-49` and a public list by its address can be named besides them."
+          }
+        }
+      },
+      "TitleListsRequest": {
+        "type": "object",
+        "required": [
+          "revision",
+          "mode",
+          "dailyLimit",
+          "lists"
+        ],
+        "properties": {
+          "dailyLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1 to 100."
+          },
+          "lists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ListRequest"
+            },
+            "description": "At most 20, in their order."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`off`, `trial` or `on`."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision the change was made over: 0 while none is saved."
+          }
+        },
+        "additionalProperties": false
       },
       "TitleMonitoring": {
         "type": "object",
@@ -59346,6 +60532,29 @@
             }
           }
         ]
+      },
+      "TitleTags": {
+        "type": "object",
+        "description": "The tags of a title.",
+        "required": [
+          "tags",
+          "protecting"
+        ],
+        "properties": {
+          "protecting": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProtectingTag"
+            },
+            "description": "The tags that protect a title's files from replacement."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TagOnTitle"
+            }
+          }
+        }
       },
       "Top": {
         "type": "object",
@@ -60573,7 +61782,7 @@
       },
       "WantedRow": {
         "type": "object",
-        "description": "One entry of a manager's wanted lists.",
+        "description": "One entry of a manager's wanted lists, or of what a library Singularr manages wants.",
         "required": [
           "id",
           "kind",
@@ -60601,7 +61810,7 @@
           },
           "id": {
             "type": "string",
-            "description": "`w-<integration>-<missing|cutoff>-<the manager's id>`."
+            "description": "`w-<integration>-<missing|cutoff>-<the manager's id>`, or `w-singularr-<id>`."
           },
           "kind": {
             "type": "string"
@@ -61419,7 +62628,7 @@
               "null"
             ],
             "format": "int64",
-            "description": "Entries of the managers' wanted lists (missing and below the cutoff). Absent when the\nmanagers did not answer in time."
+            "description": "What is wanted (missing and below the cutoff), by the managers and the libraries Singularr\nmanages. Absent when the managers did not answer in time."
           }
         }
       },

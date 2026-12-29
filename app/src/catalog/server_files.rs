@@ -13,11 +13,13 @@
 //! back to a manager loses the server's files at the next pass. While a manager still lists the
 //! same files, the totals count each once (`counted_copies`).
 
+use super::file_releases::{self, Released};
 use super::ingest::{self, Assess, EngineRef, FileFacts, TitleContext};
 use super::model::TitleKind;
 use super::store::{self, CopyWrite};
 use crate::engines::ServerFile;
 use crate::engines::jellyfin::item_number;
+use crate::releases::assess::file_name;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -140,8 +142,8 @@ fn languages(listed: &[String]) -> Vec<String> {
 }
 
 /// What the server read of a file, under the keys of a manager's probe (`policy::media_from_arr`
-/// and the title page read these): the codecs, the channels, the frame size, the container, the
-/// run time and the languages where the listing gives them.
+/// and the title page read these): the codecs, the depth and the range, the channels, the frame
+/// size, the container, the run time and the languages, each where the server gives it.
 pub fn media_info(f: &ServerFile) -> Option<Value> {
     let mut m = Map::new();
     let mut put = |key: &str, value: Option<Value>| {
@@ -154,7 +156,22 @@ pub fn media_info(f: &ServerFile) -> Option<Value> {
         "audioCodec",
         audio_name(f.audio_codec.as_deref(), f.audio_profile.as_deref()).map(Value::from),
     );
-    put("audioChannels", f.audio_channels.map(Value::from));
+    put("videoBitDepth", f.bit_depth.map(Value::from));
+    if let Some(range) = &f.range {
+        put(
+            "videoDynamicRange",
+            Some(if range.is_empty() { "" } else { "HDR" }.into()),
+        );
+        let kind = if range == "HDR" { "" } else { range };
+        put("videoDynamicRangeType", Some(kind.into()));
+    }
+    let layout = f.audio_layout.as_ref().and_then(|l| l.parse::<f64>().ok());
+    put(
+        "audioChannels",
+        layout
+            .map(Value::from)
+            .or_else(|| f.audio_channels.map(Value::from)),
+    );
     put(
         "resolution",
         f.width
@@ -204,14 +221,10 @@ struct Imported {
     relative: String,
 }
 
-/// A file as the catalog assesses it. Nothing a manager records: Plex's edition title stands
-/// where a manager's edition would. A placed file is named by its import (the release of a
-/// movie, the file's own name in the download for an episode).
-pub fn file_facts(
-    f: &ServerFile,
-    scene_name: Option<String>,
-    original: Option<String>,
-) -> FileFacts {
+/// A file as the catalog assesses it, with what is known of its release. A placed file is named by
+/// its import (the release of a movie, the file's own name in the download for an episode), one a
+/// manager imported as that manager recorded it. Plex's edition title comes before a manager's.
+pub fn file_facts(f: &ServerFile, released: Released) -> FileFacts {
     FileFacts {
         indexer_flags: None,
         engine_file_id: f.id,
@@ -219,15 +232,15 @@ pub fn file_facts(
         episode_numbers: f.episodes.clone(),
         episode_name: None,
         relative_path: f.path.clone(),
-        scene_name,
-        original_path: original,
+        scene_name: released.scene_name,
+        original_path: released.original_path,
         size_bytes: f.size.unwrap_or(0),
         date_added: f.added,
-        arr_quality: None,
-        arr_group: None,
-        arr_edition: f.edition.clone(),
-        arr_proper: false,
-        arr_repack: false,
+        arr_quality: released.quality,
+        arr_group: released.release_group,
+        arr_edition: f.edition.clone().or(released.edition),
+        arr_proper: released.proper,
+        arr_repack: released.repack,
         arr_custom_formats: Vec::new(),
         arr_score: None,
         languages: languages(&f.audio_languages),
@@ -246,6 +259,7 @@ pub async fn write_server_files(
     assess: &Arc<dyn Assess>,
 ) -> Result<FilesReport, sqlx::Error> {
     let mut report = FilesReport::default();
+    file_releases::forget(&mut *conn).await?;
     let libraries: Vec<String> = sections.iter().map(|s| s.library.clone()).collect();
     let mut touched: HashSet<i64> = HashSet::new();
     // The files of libraries no Native library stands for any more.
@@ -420,18 +434,31 @@ pub async fn write_server_files(
         .await?
         .into_iter()
         .collect();
+        let tagged: Vec<i64> = titles.values().map(|(id, _)| *id).collect();
+        let tags = super::tags::many(&mut *conn, &tagged).await?;
+        let released = file_releases::of_titles(&mut *conn, &tagged).await?;
         for f in section.files.iter().flatten() {
             let Some((title_id, language)) = titles.get(&f.item_key) else {
                 continue;
             };
             let title_id = *title_id;
-            let (scene, original) =
+            let released =
                 match imported.get(&(section.library.clone(), title_id, f.id.to_string())) {
-                    Some(i) if i.kind == "movie" => (Some(i.release.clone()), None),
-                    Some(i) => (None, Some(i.relative.clone())),
-                    None => (None, None),
+                    Some(i) if i.kind == "movie" => Released {
+                        scene_name: Some(i.release.clone()),
+                        ..Released::default()
+                    },
+                    Some(i) => Released {
+                        original_path: Some(i.relative.clone()),
+                        ..Released::default()
+                    },
+                    None => released
+                        .get(&title_id)
+                        .and_then(|files| files.get(file_name(&f.path)))
+                        .cloned()
+                        .unwrap_or_default(),
                 };
-            let facts = file_facts(f, scene, original);
+            let facts = file_facts(f, released);
             let lane = own
                 .get(&title_id)
                 .map(String::as_str)
@@ -439,7 +466,7 @@ pub async fn write_server_files(
             let ctx = TitleContext {
                 engine: server,
                 lane,
-                tags: &[],
+                tags: tags.get(&title_id).map_or(&[], Vec::as_slice),
                 original_language: language.as_deref(),
             };
             let hash = ingest::file_facts_hash(&facts, &ctx);
@@ -448,7 +475,8 @@ pub async fn write_server_files(
             if before.is_some_and(|(t, key, h)| *t == title_id && *key == item && *h == hash) {
                 continue;
             }
-            let assessment = assess.assess(&facts, &ctx);
+            let mut assessment = assess.assess(&facts, &ctx);
+            assessment.compared_with_nothing();
             assessed += 1;
             if assessed.is_multiple_of(64) {
                 tokio::task::yield_now().await;
@@ -536,7 +564,7 @@ mod tests {
     #[test]
     fn a_plex_file_reads_as_a_probe_and_its_edition_as_a_manager_s() {
         let f = file();
-        let facts = file_facts(&f, None, None);
+        let facts = file_facts(&f, Released::default());
         assert_eq!(
             facts.media_info,
             Some(
@@ -567,6 +595,30 @@ mod tests {
             assert_eq!(audio_name(Some(codec), profile).as_deref(), Some(word));
         }
         assert_eq!(media_info(&ServerFile::default()), None);
+        // Nothing is said of a range nobody read. Once read, no range is SDR.
+        let names = |f: &ServerFile| singularr_core::media::read(&media_info(f).unwrap()).names();
+        let mut f = file();
+        assert_eq!((names(&f).range, names(&f).bit_depth), (None, None));
+        for (range, name) in [
+            ("", "SDR"),
+            ("DV HDR10Plus", "DV HDR10+"),
+            ("HDR", "HDR"),
+            ("HLG", "HLG"),
+        ] {
+            f.read_streams(&singularr_sdk::kinds::FileStreams {
+                bit_depth: Some(10),
+                range: Some(range.into()),
+                audio_layout: Some("5.1".into()),
+                ..Default::default()
+            });
+            let names = names(&f);
+            assert_eq!(names.range.as_deref(), Some(name));
+            assert_eq!(
+                (names.bit_depth, names.channels.as_deref()),
+                (Some(10), Some("5.1"))
+            );
+        }
+        assert_eq!(f.audio_profile.as_deref(), Some("ma"));
     }
 
     #[test]

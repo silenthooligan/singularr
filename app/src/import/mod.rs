@@ -143,6 +143,25 @@ pub fn expected(class: &str) -> bool {
     EXPECTED.contains(&class)
 }
 
+/// The wait classes that mostly clear by themselves: a record a service gives later, a worker or
+/// a media server that comes back. Activity shows them as needing attention; no channel is told.
+const PASSING: [&str; 9] = [
+    "no_running_time",
+    "no_episode_list",
+    "placement_check",
+    "worker_offline",
+    "sync_off",
+    "plex_unavailable",
+    "plex_scan_refused",
+    "plex_file_unopened",
+    "not_in_plex",
+];
+
+/// Whether only the owner can end a wait of this class: the channels are told.
+pub fn needs_owner(class: &str) -> bool {
+    !expected(class) && !PASSING.contains(&class)
+}
+
 /// When a pass looks again at an import that waits so, in seconds: later for a wait that seldom
 /// changes, with a growing pause for a title record TMDB did not give; `None`: the next pass.
 fn next_look(class: &str, waited: i64) -> Option<i64> {
@@ -274,6 +293,7 @@ impl ImportDeps {
 fn ev(kind: &str, row: &ImportRow, actor: &str, extra: Value) -> NewEvent {
     let mut body = json!({
         "import": row.id,
+        "grab": row.grab_act_id,
         "name": row.release,
         "client": row.client,
         "title": row.title,
@@ -598,12 +618,15 @@ async fn commit(
                 .map(|w| w.reason.clone())
                 .filter(|_| unmatched)
         });
-        events.push(ev(
-            kind,
-            row,
-            actor,
-            json!({"from": row.state, "to": next.state, "detail": next.detail, "reason": reason}),
-        ));
+        let mut body =
+            json!({"from": row.state, "to": next.state, "detail": next.detail, "reason": reason});
+        match next.state.as_str() {
+            "placed" => body["placed"] = place::placed_facts(row, &next.files),
+            // A refusal beside a placed file is recorded as no failed release.
+            "refused" => body["kept"] = json!(next.files.iter().any(|f| model::kept(&f.state))),
+            _ => {}
+        }
+        events.push(ev(kind, row, actor, body));
     }
     if let Some((class, reason)) = wait
         && wait != had
@@ -1116,7 +1139,7 @@ async fn title_of(
         crate::catalog::store::namesake_years(&deps.pool, kind.as_str(), row.tmdb_id, &row.title)
             .await?;
     let tags = match row.title_id {
-        Some(id) => store::title_tags(&deps.pool, id).await?,
+        Some(id) => crate::catalog::tags::of(&deps.pool, id).await?,
         None => Vec::new(),
     };
     let imdb = record.as_ref().and_then(|r| r.imdb.clone());

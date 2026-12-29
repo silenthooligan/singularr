@@ -419,11 +419,25 @@ impl Search {
                 CASE WHEN nullif(e.profile,'') IS NULL THEN '{}'::jsonb
                      ELSE jsonb_build_object('profile',jsonb_build_array(e.profile)) END AS facets
              FROM movie_browse_titles r
-             LEFT JOIN (SELECT title_id, max(profile) AS profile FROM title_engines WHERE engine=")
-            .push_bind(c.manager())
-            .push(" GROUP BY title_id HAVING count(*)=1) e ON e.title_id=r.title_id
-                CROSS JOIN LATERAL (SELECT r.title_id=ANY(").push_bind(c.missing.clone())
-            .push(") AND r.item->>'state'<>'unreleased' AS gap) evidence) b ");
+             LEFT JOIN (");
+        if c.source.as_ref().is_some_and(|s| s.native) {
+            let (titles, names): (Vec<i64>, Vec<String>) = c.profiles.clone().into_iter().unzip();
+            b.push("SELECT * FROM unnest(")
+                .push_bind(titles)
+                .push("::bigint[],")
+                .push_bind(names)
+                .push("::text[]) AS p(title_id,profile)");
+        } else {
+            b.push("SELECT title_id, max(profile) AS profile FROM title_engines WHERE engine=")
+                .push_bind(c.manager())
+                .push(" GROUP BY title_id HAVING count(*)=1");
+        }
+        b.push(
+            ") e ON e.title_id=r.title_id
+                CROSS JOIN LATERAL (SELECT r.title_id=ANY(",
+        )
+        .push_bind(c.missing.clone())
+        .push(") AND r.item->>'state'<>'unreleased' AS gap) evidence) b ");
     }
 
     fn scope(&self, b: &mut Builder) {
@@ -662,7 +676,8 @@ async fn read(state: &AppState, mut q: Search) -> AppResult<MovieBrowse> {
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;
-        q.choices = scope::scope(&mut tx, id, "movie", q.acquire).await?;
+        let active = state.policy.current();
+        q.choices = scope::scope(&mut tx, id, "movie", q.acquire, &active.policy).await?;
         if let Some(c) = &mut q.choices {
             c.below = scope::below(state, &mut tx, Some(c), "movie")
                 .await?

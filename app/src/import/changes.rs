@@ -19,6 +19,7 @@ use super::{ACTOR, ImportDeps, conventions, examine, replacements, server, subti
 use crate::acquire::wanted::Chosen;
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, DefinedLibrary};
+use crate::catalog::file_releases;
 use crate::catalog::model::TitleKind;
 use crate::catalog::store::{self as catalog, Choice};
 use crate::core::error::{AppError, AppResult};
@@ -1383,6 +1384,13 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
         || format!("{}-{}", row.kind, row.tmdb_id),
         |id| id.to_string(),
     );
+    if let Some(title) = title_id {
+        for f in &row.files {
+            let Some(to) = &f.to else { continue };
+            let (from, to) = if undo { (to, &f.name) } else { (&f.name, to) };
+            file_releases::renamed(tx.conn(), title, from, to).await?;
+        }
+    }
     let library_name = library.as_ref().map(|l| {
         let name = l.definition.choices.display_name.clone();
         name.unwrap_or_else(|| l.id.clone())

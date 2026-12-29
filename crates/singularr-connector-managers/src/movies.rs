@@ -235,6 +235,26 @@ impl LibraryEngine for Radarr {
             .await
     }
 
+    async fn exclusions(&self) -> Result<Vec<super::Excluded>, EngineError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            tmdb_id: Option<i64>,
+            movie_title: Option<String>,
+            movie_year: Option<i32>,
+        }
+        let raw: Vec<Raw> = self.client.get("import exclusions", "/exclusions").await?;
+        Ok(raw
+            .into_iter()
+            .map(|x| super::Excluded {
+                tmdb: x.tmdb_id,
+                tvdb: None,
+                title: x.movie_title.unwrap_or_default(),
+                year: x.movie_year.filter(|y| *y > 1800),
+            })
+            .collect())
+    }
+
     fn engine(&self) -> &EngineRef {
         &self.client.engine
     }

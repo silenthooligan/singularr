@@ -5,7 +5,7 @@
 
 use super::auto::{Fx, JACKETT, adds, decided, found, grabs, hook, offer, setup, setup_with};
 use super::*;
-use crate::{Area, Grant, granted};
+use crate::{ActivePolicy, Area, BUILTIN, Grant, PolicySource, granted};
 use singularr::acquire::inbox;
 use singularr::acquire::schedule::{self, Settings};
 use singularr::engines::feeds::Sources;
@@ -297,6 +297,255 @@ async fn upgrades_are_looked_for_only_when_asked() {
     assert_eq!(grabs(pool).await, 1);
     fx.t.drop_db().await;
 }
+
+/// A file that only misses the target score uses none of the day's live searches and is not listed
+/// as wanted. A release that comes in is still taken for it. One below the cutoff quality is asked
+/// for and listed.
+#[tokio::test]
+async fn a_better_score_alone_waits_for_a_release_that_comes_in() {
+    let Some(fx) = setup("scheduled_score").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    auto::linked(pool).await;
+    let text = BUILTIN.replacen(
+        "id = \"movies-hd\"",
+        "id = \"movies-hd\"\ncutoff_score = 100\ncutoff_quality = \"WEBDL-1080p\"",
+        1,
+    );
+    fx.st
+        .policy
+        .replace(ActivePolicy::from_text(&text, PolicySource::Builtin).unwrap());
+    movie_record(&fx.recorded, 4444, "Kept Tide");
+    monitor(pool, "linked", "movie", 4444, true).await;
+    let holds = async |release: &str| {
+        sqlx::query("UPDATE copies SET release_name=$1 WHERE engine_file_id=3")
+            .bind(release)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE native_search_titles SET next_at=now()")
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    holds("Kept.Tide.2021.1080p.WEB-DL.x264-GRP").await;
+    fx.recorded.answer(
+        Method::Get,
+        "http://192.0.2.63:9696/api/v1/search",
+        200,
+        "[]",
+    );
+    let body = json!({"revision": 0, "mode": "trial", "liveSource": "prowlarr",
+        "dailyLimit": 50, "repeatHours": 72, "upgrades": true});
+    let path = format!("{SCHEDULES}/linked");
+    let (status, _, saved) = call(&fx.app, "PUT", &path, &OWNER, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let counts = async || {
+        let all = get_ok(&fx.app, SCHEDULES).await;
+        let mut libraries = all["libraries"].as_array().unwrap().iter();
+        libraries.find(|l| l["library"] == "linked").unwrap()["counts"].clone()
+    };
+    let wanted = async || get_ok(&fx.app, "/api/v1/activity/wanted").await["wanted"].clone();
+
+    let first = pass_once(&fx).await;
+    assert_eq!((first.collected, first.live), (1, 0), "{first:?}");
+    assert_eq!(asked_live(&fx), 0);
+    let now = counts().await;
+    assert_eq!(
+        (&now["upgrades"], &now["waiting"]),
+        (&json!(1), &json!(0)),
+        "{now}"
+    );
+    assert_eq!(wanted().await, json!([]));
+
+    holds("Kept.Tide.2021.720p.WEB-DL.x264-GRP").await;
+    let second = pass_once(&fx).await;
+    // Found by neither its number nor its name.
+    assert_eq!((second.live, asked_live(&fx)), (1, 2), "{second:?}");
+    let listed = wanted().await;
+    assert_eq!(
+        (
+            &listed[0]["why"],
+            &listed[0]["want"],
+            &listed[0]["title"]["id"]
+        ),
+        (
+            &json!("upgrade"),
+            &json!("WEBDL-1080p"),
+            &json!("movie-4444")
+        ),
+        "{listed}"
+    );
+
+    holds("Kept.Tide.2021.1080p.WEB-DL.x264-GRP").await;
+    let better = "Kept.Tide.2021.REPACK.1080p.BluRay.x265-GRP";
+    found(&fx, vec![offer("tide", better, Some(4444), None)]).await;
+    let third = pass_once(&fx).await;
+    assert_eq!((third.trial, asked_live(&fx)), (1, 2), "{third:?}");
+    fx.t.drop_db().await;
+}
+
+/// What a library Singularr manages misses, and what was done for it, are listed and counted
+/// without a manager. Its search off, it wants nothing.
+#[tokio::test]
+async fn what_own_libraries_miss_and_did_is_listed_without_a_manager() {
+    let Some(fx) = setup("scheduled_lists").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let wanted = async || get_ok(&fx.app, "/api/v1/activity/wanted").await["wanted"].clone();
+    let count = async || get_ok(&fx.app, "/api/v1/workspace").await["counts"]["wanted"].clone();
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    show_record(&fx);
+    monitor(pool, "films", "movie", 603, true).await;
+    monitor(pool, "series", "show", 1396, true).await;
+    assert_eq!((wanted().await, count().await), (json!([]), Value::Null));
+    plan(&fx, "films", "trial", "none", 50).await;
+    plan(&fx, "series", "trial", "none", 50).await;
+    pass_once(&fx).await;
+    let rows = wanted().await;
+    let of = |kind: &str| -> Vec<Value> {
+        let all = rows.as_array().unwrap().iter();
+        all.filter(|r| r["kind"] == kind).cloned().collect()
+    };
+    let (films, episodes) = (of("movie"), of("show"));
+    assert_eq!((films.len(), episodes.len()), (1, 2), "{rows}");
+    assert_eq!(
+        (
+            &films[0]["why"],
+            &films[0]["title"]["id"],
+            &films[0]["profile"]
+        ),
+        (&json!("missing"), &json!("movie-603"), &json!("Movies HD")),
+        "{rows}"
+    );
+    assert!(films[0]["id"].as_str().unwrap().starts_with("w-singularr-"));
+    assert!(films[0]["released"].is_string(), "{rows}");
+    let mut numbers: Vec<_> = episodes
+        .iter()
+        .map(|e| {
+            (
+                e["episode"]["season"].as_i64(),
+                e["episode"]["number"].as_i64(),
+            )
+        })
+        .collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, [(Some(1), Some(1)), (Some(1), Some(2))]);
+    assert_eq!(count().await, 3);
+    let home = get_ok(&fx.app, "/api/v1/home").await;
+    let stats = home["stats"].as_array().unwrap();
+    let stat = stats.iter().find(|s| s["id"] == "wanted").unwrap();
+    assert_eq!(stat["value"], 3, "{stat}");
+
+    plan(&fx, "series", "off", "none", 50).await;
+    assert_eq!(count().await, 1);
+    plan(&fx, "films", "off", "none", 50).await;
+    assert_eq!((wanted().await, count().await), (json!([]), Value::Null));
+
+    // One record of each kind, as the workers leave them.
+    sqlx::raw_sql(DONE).execute(pool).await.unwrap();
+    let history = get_ok(&fx.app, "/api/v1/activity/history").await["history"].clone();
+    let read: Vec<_> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            [&r["event"], &r["quality"], &r["from"], &r["detail"]]
+                .map(|v| v.as_str().unwrap_or("-").to_string())
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ["removed", "-", "-", "2 files deleted"],
+            ["failed", "WEBDL-1080p", "-", "Not completed"],
+            ["processed", "WEBDL-1080p", "-", "Processed by Convert"],
+            [
+                "upgraded",
+                "Bluray-1080p",
+                "WEBDL-720p",
+                "Fixture.Film.1999.1080p.BluRay.mkv into /library/films/Fixture Film (1999)"
+            ],
+            [
+                "imported",
+                "WEBDL-1080p",
+                "-",
+                "Fixture.Show.S01E02.mkv into /library/series/Fixture Show/Season 01"
+            ],
+            [
+                "grabbed",
+                "WEBDL-1080p",
+                "-",
+                "Season 1, 2 episodes. From Feed: Fixture.Show.S01.1080p.WEB-DL.x264-GRP"
+            ],
+        ],
+        "{history}"
+    );
+    assert_eq!(history[4]["episode"], json!({"season": 1, "number": 2}));
+    assert_eq!(history[3]["title"]["id"], "movie-603");
+    fx.t.drop_db().await;
+}
+
+/// A grab, two imports (the second in place of a file), a processed file, a failed download and a
+/// deletion, a minute apart.
+const DONE: &str = r#"
+    INSERT INTO acts(integration,kind,action,idempotency_key,request_hash,request,actor,state,sent_at)
+        SELECT 'test','test','send','done-'||n,'','{}','user:o','confirmed',now()-interval '10 minutes'
+        FROM generate_series(1,6) n;
+    INSERT INTO native_grabs(act_id,library_id,library_revision,library_name,kind,tmdb_id,title,
+            season,episodes,profile,source,indexer_id,indexer,release_key,release,size_bytes,protocol,
+            client,mark,searched_at,verdict)
+        SELECT id,'series',1,'Series','show',1396,'Fixture Show',1,'{1,2}','shows-hd','feed',1,'Feed',
+               'k1','Fixture.Show.S01.1080p.WEB-DL.x264-GRP',5000,'torrent','qbit','m1',now(),'accepted'
+        FROM acts WHERE idempotency_key='done-1';
+    INSERT INTO native_imports(id,grab_act_id,client,download_id,library_id,library_revision,kind,
+            tmdb_id,title,season,episodes,profile,release,protocol)
+        SELECT 901,id,'qbit','d1','series',1,'show',1396,'Fixture Show',1,'{1,2}'::integer[],'shows-hd',
+               'Fixture.Show.S01.1080p.WEB-DL.x264-GRP','torrent'
+        FROM acts WHERE idempotency_key='done-1'
+        UNION ALL SELECT 902,id,'qbit','d2','films',1,'movie',603,'Fixture Film',NULL,'{}','movies-hd',
+               'Fixture.Film.1999.1080p.BluRay.x264-GRP','torrent'
+        FROM acts WHERE idempotency_key='done-2';
+    INSERT INTO native_import_files(import_id,ordinal,relative,source,size_bytes,kind,season,episodes,
+            destination,state,placed_at)
+        VALUES (901,1,'e2.mkv','/downloads/e2.mkv',2500,'video',1,'{2}',
+                '/library/series/Fixture Show/Season 01/Fixture.Show.S01E02.mkv','placed',
+                now()-interval '9 minutes'),
+               (901,2,'e2.srt','/downloads/e2.srt',10,'subtitle',1,'{2}',
+                '/library/series/Fixture Show/Season 01/Fixture.Show.S01E02.srt','placed',
+                now()-interval '9 minutes'),
+               (902,1,'f.mkv','/downloads/f.mkv',9000,'video',NULL,'{}',
+                '/library/films/Fixture Film (1999)/Fixture.Film.1999.1080p.BluRay.mkv','placed',
+                now()-interval '8 minutes');
+    INSERT INTO native_replacements(act_id,import_id,ordinal,library_id,kind,tmdb_id,title,automatic,
+            reason,release,original,original_bytes,installed,bytes,placement,replaced_at)
+        SELECT id,902,1,'films','movie',603,'Fixture Film',true,'Better quality',
+               'Fixture.Film.1999.1080p.BluRay.x264-GRP',
+               '/library/films/Fixture Film (1999)/Fixture.Film.1999.720p.WEB-DL.mkv',4000,
+               '/library/films/Fixture Film (1999)/Fixture.Film.1999.1080p.BluRay.mkv',9000,'{}',
+               now()-interval '8 minutes'
+        FROM acts WHERE idempotency_key='done-3';
+    INSERT INTO native_replacements(act_id,import_id,ordinal,library_id,kind,tmdb_id,title,automatic,
+            reason,release,original,original_bytes,installed,bytes,placement,replaced_at)
+        SELECT id,NULL,0,'films','movie',604,'Second Film',true,'Processed by Convert',
+               'Second.Film.2001.1080p.WEB-DL.mkv','/library/films/Second.Film.2001.1080p.WEB-DL.mkv',
+               9000,'/library/films/Second.Film.2001.1080p.WEB-DL.mkv',4000,'{}',
+               now()-interval '7 minutes'
+        FROM acts WHERE idempotency_key='done-4';
+    INSERT INTO failed_releases(act_id,open_key,library_id,kind,tmdb_id,title,source,indexer_id,indexer,
+            release_key,download_id,release,protocol,client,client_name,message,failed_at)
+        SELECT id,'k5','films','movie',605,'Third Film','feed',1,'Feed','k5','d5',
+               'Third.Film.2002.1080p.WEB-DL.x264-GRP','usenet','sab','SABnzbd','not completed',
+               now()-interval '6 minutes'
+        FROM acts WHERE idempotency_key='done-5';
+    INSERT INTO native_file_changes(id,act_id,library_id,kind,tmdb_id,title,action,files,bytes,change,
+            asked_by,done_at)
+        SELECT 'c6',id,'films','movie',606,'Fourth Film','delete','[{},{}]',7000,'{}','user:o',
+               now()-interval '5 minutes'
+        FROM acts WHERE idempotency_key='done-6';
+"#;
 
 /// A release already taken for a movie whose import was refused is passed over from then on; the
 /// next best one is taken.

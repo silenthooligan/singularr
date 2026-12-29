@@ -18,6 +18,7 @@ pub(in crate::api) mod labels;
 mod library;
 mod managers;
 pub mod model;
+mod own;
 mod projection;
 mod requests;
 mod workspace;
@@ -267,8 +268,8 @@ async fn activity_queue(
     ))
 }
 
-/// Activity's history: the managers' history, newest first, at most 500 rows, an upgrade as one
-/// row. Each row says whether it is a movie or a show.
+/// Activity's history: the managers' and what Singularr did itself, newest first, at most 500 rows,
+/// an upgrade as one row. Each row says whether it is a movie or a show.
 #[utoipa::path(get, path = "/api/v1/activity/history", tag = "pages",
     responses((status = 200, description = "`{history}`", body = Activity), (status = 401, body = ProblemDoc)))]
 async fn activity_history(State(state): State<AppState>) -> ApiResult<Activity> {
@@ -277,8 +278,9 @@ async fn activity_history(State(state): State<AppState>) -> ApiResult<Activity> 
     ))
 }
 
-/// Activity's wanted list: the managers' missing titles and episodes, and those held below the
-/// profile's cutoff. Each row says whether it is a movie or a show.
+/// Activity's wanted list: the missing titles and episodes of the managers and of the libraries
+/// Singularr manages, and those held below the profile's cutoff. Each row says whether it is a movie
+/// or a show.
 #[utoipa::path(get, path = "/api/v1/activity/wanted", tag = "pages",
     responses((status = 200, description = "`{wanted}`", body = Activity), (status = 401, body = ProblemDoc)))]
 async fn activity_wanted(State(state): State<AppState>) -> ApiResult<Activity> {

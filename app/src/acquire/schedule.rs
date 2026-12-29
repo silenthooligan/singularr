@@ -11,6 +11,7 @@
 //! - What the library does with a better file (`import::replacements`): asks, or replaces up to a
 //!   number a day; and how long a replaced original is kept.
 use super::failed::Offered;
+use super::wanted::Below;
 use crate::core::config::IntegrationType;
 use crate::core::outbox;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -289,7 +290,8 @@ impl Names {
 pub struct Missing {
     pub scope: Option<(i32, i32)>,
     pub out_on: Option<NaiveDate>,
-    pub upgrade: bool,
+    /// What the held file lacks. None: nothing is held.
+    pub below: Option<Below>,
 }
 
 /// A title as just read: what of it is missing, in one transaction with when to read it again. A
@@ -305,7 +307,11 @@ pub async fn read_title(
     let (seasons, episodes): (Vec<Option<i32>>, Vec<Option<i32>>) =
         missing.iter().map(|m| m.scope.unzip()).unzip();
     let dates: Vec<Option<NaiveDate>> = missing.iter().map(|m| m.out_on).collect();
-    let upgrades: Vec<bool> = missing.iter().map(|m| m.upgrade).collect();
+    let upgrades: Vec<bool> = missing.iter().map(|m| m.below.is_some()).collect();
+    let below_quality: Vec<bool> = missing
+        .iter()
+        .map(|m| m.below == Some(Below::Quality))
+        .collect();
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO native_search_titles(library_id,tmdb_id,title_key,tvdb_id,imdb_id,next_at,
@@ -324,18 +330,20 @@ pub async fn read_title(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO native_search_checks(library_id,tmdb_id,season,episode,out_on,upgrade)
-         SELECT $1,$2,m.season,m.episode,m.out_on,m.upgrade
-         FROM unnest($3::integer[],$4::integer[],$5::date[],$6::boolean[])
-              AS m(season,episode,out_on,upgrade)
+        "INSERT INTO native_search_checks(library_id,tmdb_id,season,episode,out_on,upgrade,
+                                           below_quality)
+         SELECT $1,$2,m.season,m.episode,m.out_on,m.upgrade,m.below_quality
+         FROM unnest($3::integer[],$4::integer[],$5::date[],$6::boolean[],$7::boolean[])
+              AS m(season,episode,out_on,upgrade,below_quality)
          ON CONFLICT ON CONSTRAINT native_search_checks_scope DO UPDATE SET out_on=excluded.out_on,
-            upgrade=excluded.upgrade,
+            upgrade=excluded.upgrade,below_quality=excluded.below_quality,
             collected_due=native_search_checks.collected_due OR NOT native_search_checks.wanted
                 OR native_search_checks.upgrade<>excluded.upgrade,
             wanted_at=CASE WHEN native_search_checks.wanted THEN native_search_checks.wanted_at ELSE now() END,
             wanted=true
          WHERE NOT native_search_checks.wanted
             OR native_search_checks.upgrade<>excluded.upgrade
+            OR native_search_checks.below_quality<>excluded.below_quality
             OR native_search_checks.out_on IS DISTINCT FROM excluded.out_on",
     )
     .bind(library)
@@ -344,6 +352,7 @@ pub async fn read_title(
     .bind(&episodes)
     .bind(&dates)
     .bind(&upgrades)
+    .bind(&below_quality)
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -568,6 +577,11 @@ pub fn live_again(repeat: &str) -> String {
     )
 }
 
+/// The scopes the live source is asked for: what is missing, and a file below the cutoff quality.
+/// One that only scores below its target waits for a release that comes in: its profile may name a
+/// score no release reaches, and a day's searches would go to such files for good.
+pub const ASKED_FOR: &str = "(NOT upgrade OR below_quality)";
+
 /// The scopes whose turn at the live source comes next: what a trial picked, once the schedule is
 /// turned on, then what is missing before what could be better, recent ones first, and every
 /// fourth turn the one that waited longest, whichever it is. `turn` false: only a trial's picks.
@@ -586,7 +600,7 @@ pub async fn live_due(
     .await?;
     let rest = run.len() as i64 == RECENT_RUN && run.iter().all(|recent| *recent);
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "{CHECK} AND coalesce({}<=now(),true) AND (promised OR $5)
+        "{CHECK} AND coalesce({}<=now(),true) AND (promised OR ($5 AND {ASKED_FOR}))
          ORDER BY promised DESC,(upgrade AND NOT $3),
                   (coalesce(out_on>=current_date-{RECENT_DAYS},false)<>$3) DESC,
                   live_at NULLS FIRST,out_on DESC NULLS LAST,id LIMIT $4",
@@ -675,7 +689,8 @@ pub async fn claim_live(
     }
     let recent: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE native_search_checks c SET live_at=now(),promised=false
-         WHERE id=$1 AND wanted AND coalesce({}<=now(),true) AND (promised OR $3)
+         WHERE id=$1 AND wanted AND coalesce({}<=now(),true)
+           AND (promised OR ($3 AND {ASKED_FOR}))
          RETURNING coalesce(out_on>=current_date-{RECENT_DAYS},false)",
         live_again("$2::integer")
     )))
