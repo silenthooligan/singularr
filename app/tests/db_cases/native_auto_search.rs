@@ -1512,13 +1512,13 @@ async fn a_library_or_profile_changed_during_the_search_is_held() {
 }
 
 /// A torrent as qBittorrent lists it.
-fn torrent(hash: &str, tags: &str, state: &str) -> Value {
+pub(super) fn torrent(hash: &str, tags: &str, state: &str) -> Value {
     json!({"hash": hash.to_lowercase(), "state": state, "name": "Fixture.Film", "tags": tags,
         "progress": 0.25})
 }
 
 /// What qBittorrent lists from now on: these torrents.
-fn lists(fx: &Fx, torrents: &[Value]) {
+pub(super) fn lists(fx: &Fx, torrents: &[Value]) {
     fx.recorded.answer(
         Method::Get,
         "/api/v2/torrents/info",
@@ -1555,13 +1555,31 @@ pub(super) async fn confirm(fx: &Fx, act: i64, hash: &str) {
 }
 
 /// A grab sent and confirmed two days ago.
-async fn aged(pool: &PgPool, act: i64) {
+pub(super) async fn aged(pool: &PgPool, act: i64) {
     sqlx::query(
         "UPDATE acts SET created_at = now() - interval '2 days', sent_at = now() - interval '2 days',
                          settled_at = now() - interval '2 days'
          WHERE id = $1",
     )
     .bind(act)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The import of a grab's download, in this state.
+pub(super) async fn import_stands(pool: &PgPool, act: i64, state: &str) {
+    sqlx::query(
+        "INSERT INTO native_imports(grab_act_id,client,download_id,library_id,library_revision,kind,
+             tmdb_id,title,season,episodes,edition,profile,release,protocol,state,closed_at)
+         SELECT act_id,client,download_id,library_id,library_revision,kind,tmdb_id,title,season,
+             episodes,edition,profile,release,protocol,$2,CASE WHEN $2<>'placing' THEN now() END
+         FROM native_grabs WHERE act_id=$1
+         ON CONFLICT(grab_act_id) DO UPDATE SET state=excluded.state,closed_at=excluded.closed_at,
+             updated_at=now()",
+    )
+    .bind(act)
+    .bind(state)
     .execute(pool)
     .await
     .unwrap();
@@ -1677,6 +1695,43 @@ async fn a_grab_holds_its_movie_while_its_download_is_in_the_client() {
         "{answer}"
     );
     assert_eq!((adds(&fx.recorded), decided(pool).await.len()), (2, 2));
+    fx.t.drop_db().await;
+}
+
+/// A torrent seeds on after its import. Until the import has ended in the library, or while the
+/// owner may still retry it, its download holds the movie. Then it does not: a better release is
+/// searched for and sent, though qBittorrent still lists the first.
+#[tokio::test]
+async fn a_torrent_that_seeds_after_its_import_leaves_the_movie_free() {
+    let Some(fx) = setup("native_auto_seeding").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let better = "Fixture.Film.1999.1080p.BluRay.x265-GRP";
+    found(&fx, vec![offer("rel-1", WEB_DL, Some(603), None)]).await;
+    let body = json!({"library": "films", "revision": 1});
+    let running = acts_runtime(&fx.st);
+    let (_, answer) = press(&fx, "movie-603", body.clone()).await;
+    let first = only(&answer)["grab"]["act"].as_i64().unwrap();
+    running.stop().await;
+    confirm(&fx, first, HASH_1).await;
+    aged(pool, first).await;
+    lists(&fx, &[torrent(HASH_1, "singularr", "stalledUP")]);
+    found(&fx, vec![offer("rel-2", better, Some(603), None)]).await;
+    for state in ["placing", "cancelled"] {
+        import_stands(pool, first, state).await;
+        let (_, answer) = press(&fx, "movie-603", body.clone()).await;
+        assert_eq!(held(only(&answer)).1, Some(first), "{state}: {answer}");
+    }
+    assert_eq!(adds(&fx.recorded), 1);
+    import_stands(pool, first, "imported").await;
+    let running = acts_runtime(&fx.st);
+    let (_, answer) = press(&fx, "movie-603", body).await;
+    running.stop().await;
+    let one = only(&answer);
+    assert_eq!(held(one), (None, None), "{answer}");
+    assert_eq!(one["release"]["key"], "rel-2", "{answer}");
+    assert_eq!(adds(&fx.recorded), 2);
     fx.t.drop_db().await;
 }
 

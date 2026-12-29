@@ -52,6 +52,7 @@ use self::examine::Exam;
 use self::matching::{Matched, Title};
 use self::model::{FileRow, ImportLibrary, ImportRow, ImportView};
 use self::name::Naming;
+use crate::acquire::schedule;
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, LibraryDefinition};
 use crate::catalog::ingest::Assess;
@@ -619,6 +620,8 @@ async fn commit(
         store::in_server(tx.conn(), row.id, &next.files).await?;
     }
     if next.fulfill {
+        // The library holds it now: the scheduled search reads the title again.
+        schedule::title_due(tx.conn(), &row.library_id, row.tmdb_id).await?;
         let (written, gone) = fulfill(&mut tx, row, &next.files).await?;
         next.events.extend(written);
         if gone {

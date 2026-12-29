@@ -1,6 +1,7 @@
 //! The editions of a movie a Native library wants (0154, #732), by library and TMDB id. None: any
 //! edition will do. Each is missing, searched and upgraded by itself (`acquire::wanted::parts`),
 //! and none takes another's place. Files of other editions stay; nothing better is looked for.
+use crate::acquire::schedule;
 use serde::Serialize;
 use singularr_core::edition::EditionList;
 use sqlx::{PgConnection, PgExecutor};
@@ -145,11 +146,7 @@ pub async fn set(
     .bind(actor)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("UPDATE native_search_titles SET next_at=now() WHERE library_id=$1 AND tmdb_id=$2")
-        .bind(library)
-        .bind(tmdb)
-        .execute(conn)
-        .await?;
+    schedule::title_due(conn, library, tmdb).await?;
     Ok(Some(before))
 }
 

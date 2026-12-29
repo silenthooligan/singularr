@@ -19,7 +19,7 @@ use crate::core::outbox;
 use chrono::{DateTime, NaiveDate, Utc};
 use singularr_core::decision::{self, Kind, Known, Reason, Wanted};
 use singularr_core::release;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use std::collections::BTreeSet;
 
 pub const OFF: &str = "off";
@@ -228,6 +228,20 @@ pub async fn passed(
 }
 
 // What is wanted -----------------------------------------------------------------------------------
+
+/// What the library holds or wants of a title has changed: the next pass reads the title again.
+pub async fn title_due(
+    db: impl PgExecutor<'_>,
+    library: &str,
+    tmdb: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE native_search_titles SET next_at=now() WHERE library_id=$1 AND tmdb_id=$2")
+        .bind(library)
+        .bind(tmdb)
+        .execute(db)
+        .await?;
+    Ok(())
+}
 
 /// The monitored titles due to be read: never read, past their time, or with a choice changed
 /// since. Titles without any choice left are forgotten with their results.
@@ -786,9 +800,9 @@ pub async fn claim_follow_up(
     Ok(Some(schedule.live_source))
 }
 
-/// Why a scope is left alone: a grab of it went out within a day, or its file was imported and the
-/// media server need not have listed it yet (a library without a section never does), or an
-/// import of it is still open. And for an upgrade: the owner brought the last one's original back.
+/// Why a scope is left alone: a grab of it went out within a day, or an import of it is still open.
+/// An import ends with the file in the library, and what the library holds says the rest. And for
+/// an upgrade: the owner brought the last one's original back.
 /// A movie's edition rests by itself; what named no edition may be any, and rests each.
 pub async fn resting(
     pool: &PgPool,
@@ -803,14 +817,8 @@ pub async fn resting(
         return Ok(Some(BROUGHT_BACK));
     }
     let (season, episode) = scope.unzip();
-    let (imported, waiting, grabbed): (bool, bool, bool) = sqlx::query_as(
+    let (waiting, grabbed): (bool, bool) = sqlx::query_as(
         "SELECT EXISTS (SELECT FROM native_imports i
-             WHERE i.library_id=$1 AND i.kind=$2 AND i.tmdb_id=$3 AND i.state IN ('in_server','imported')
-               AND ($4::integer IS NULL OR (i.season=$4 AND $5=ANY(i.episodes)))
-               AND ($7::text[] IS NULL OR i.edition IS NULL OR lower(btrim(i.edition))=ANY($7))
-               AND (i.updated_at>now()-interval '2 days'
-                    OR NOT EXISTS (SELECT FROM defined_plex_sections p WHERE p.id=$1))),
-          EXISTS (SELECT FROM native_imports i
              WHERE i.library_id=$1 AND i.kind=$2 AND i.tmdb_id=$3
                AND i.state NOT IN ('imported','not_needed','refused','failed','cancelled')
                AND ($4::integer IS NULL OR (i.season=$4 AND $5=ANY(i.episodes)))
@@ -831,9 +839,7 @@ pub async fn resting(
     .bind(cut.map(Cut::names))
     .fetch_one(pool)
     .await?;
-    Ok(if imported {
-        Some("Imported")
-    } else if waiting {
+    Ok(if waiting {
         Some("Import open")
     } else if grabbed {
         Some("Grabbed today")
@@ -906,8 +912,9 @@ pub const ANOTHER_EDITION: &str = "another_edition";
 
 /// What a schedule passes over, though the search accepts it: a release already taken for the
 /// scope whose import was refused, failed, not needed or canceled, or whose file was taken back
-/// (nobody is at the page to see it come round again); and for an upgrade, one of another cut,
-/// which would be added beside the file and not replace it.
+/// (nobody is at the page to see it come round again); and for an upgrade, any release taken
+/// before, the held file's own included (its name can promise more than the file has), and one of
+/// another cut, which would be added beside the file and not replace it.
 pub async fn pass_over(
     pool: &PgPool,
     results: &mut super::native::Results,
@@ -928,7 +935,7 @@ pub async fn pass_over(
          WHERE g.library_id=$1 AND g.kind=$2 AND g.tmdb_id=$3
            AND ($4::integer IS NULL OR (g.season=$4 AND $5=ANY(g.episodes)))
            AND a.state<>ALL($6)
-           AND (i.id IS NULL OR i.state IN ('not_needed','refused','failed','cancelled')
+           AND ($7 OR i.id IS NULL OR i.state IN ('not_needed','refused','failed','cancelled')
                 OR EXISTS (SELECT FROM native_replacements r
                            WHERE r.import_id=i.id AND r.undone_at IS NOT NULL))",
     )
@@ -938,6 +945,7 @@ pub async fn pass_over(
     .bind(season)
     .bind(episode)
     .bind([outbox::FAILED, outbox::CANCELLED])
+    .bind(upgrade)
     .fetch_all(pool)
     .await?;
     let links = super::failed::links(pool, results).await?;

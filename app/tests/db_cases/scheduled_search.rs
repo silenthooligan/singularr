@@ -330,6 +330,84 @@ async fn upgrades_are_looked_for_only_when_asked() {
     fx.t.drop_db().await;
 }
 
+/// A movie the schedule brought in is upgraded once the day after its grab has passed, though its
+/// torrent still seeds. The release it came from is never taken as its own upgrade, however much
+/// better its name reads than the file.
+#[tokio::test]
+async fn an_import_is_upgraded_while_its_torrent_seeds() {
+    let Some(fx) = setup("scheduled_seeding").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    auto::linked(pool).await;
+    auto::finished_at_100(&fx);
+    movie_record(&fx.recorded, 4444, "Kept Tide");
+    monitor(pool, "linked", "movie", 4444, true).await;
+    sqlx::raw_sql(
+        "UPDATE title_engines SET tags='{}';
+         UPDATE copies SET release_name='Kept.Tide.2021.720p.WEB-DL.x264-GRP' WHERE engine_file_id=3",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let first = "Kept.Tide.2021.1080p.WEB-DL.x264-GRP";
+    found(&fx, vec![offer("tide-1", first, Some(4444), None)]).await;
+    let body = json!({"revision": 0, "mode": "on", "liveSource": "none", "dailyLimit": 50,
+        "repeatHours": 72, "upgrades": true});
+    let path = format!("{SCHEDULES}/linked");
+    let (status, _, saved) = call(&fx.app, "PUT", &path, &OWNER, Some(&body.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let running = acts_runtime(&fx.st);
+    assert_eq!(pass_once(&fx).await.taken, 1);
+    running.stop().await;
+    let act: i64 = sqlx::query_scalar("SELECT act_id FROM native_grabs")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    auto::confirm(&fx, act, auto::HASH_1).await;
+    auto::lists(
+        &fx,
+        &[auto::torrent(auto::HASH_1, "singularr", "stalledUP")],
+    );
+    auto::import_stands(pool, act, "imported").await;
+    let read_again = async || {
+        sqlx::raw_sql(
+            "UPDATE native_search_titles SET next_at=now();
+             UPDATE native_search_checks SET collected_due=true,hold_until=NULL",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        pass_once(&fx).await
+    };
+    // The day of the grab.
+    let better = "Kept.Tide.2021.1080p.BluRay.REMUX.x265-GRP";
+    assert_eq!(read_again().await.taken, 0);
+    assert_eq!(results(&fx, "linked").await[0].2, "Grabbed today");
+    // The file still reads as less than its release's name.
+    auto::aged(pool, act).await;
+    assert_eq!(read_again().await.taken, 0);
+    assert_eq!(results(&fx, "linked").await[0].2, "Taken before");
+    found(
+        &fx,
+        vec![
+            offer("tide-1", first, Some(4444), None),
+            offer("tide-2", better, Some(4444), None),
+        ],
+    )
+    .await;
+    let running = acts_runtime(&fx.st);
+    assert_eq!(read_again().await.taken, 1);
+    running.stop().await;
+    let last: String =
+        sqlx::query_scalar("SELECT release FROM native_grabs ORDER BY act_id DESC LIMIT 1")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(last, better);
+    fx.t.drop_db().await;
+}
+
 /// A file that only misses the target score uses none of the day's live searches and is not listed
 /// as wanted. A release that comes in is still taken for it. One below the cutoff quality is asked
 /// for and listed.

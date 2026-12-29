@@ -1006,8 +1006,8 @@ fn status_word(status: DownloadStatus) -> &'static str {
 /// What holds a title's scope (its grab's open key), so that nothing is searched or sent for
 /// it: a grab of it open; else a grab of it confirmed whose download its client still lists, in
 /// whatever status, or whose client cannot be read. A grab no read named, done by hand, holds
-/// nothing, nor one whose client is no longer configured. Each hold names the act and its
-/// release.
+/// nothing, nor one whose client is no longer configured, nor one whose import has ended in the
+/// library. Each hold names the act and its release.
 async fn held(s: &impl Runtime, open_key: &str) -> AppResult<Option<NotSent>> {
     let open = {
         let mut conn = s.pool().acquire().await?;
@@ -1099,7 +1099,7 @@ async fn one(
 }
 
 /// Why a scheduled search stops before it asks anything: the movie's choice was taken off, a
-/// grab or an import of the scope is recent, the library holds it or may hold it, or its turn
+/// grab of the scope is recent or an import open, the library holds it or may hold it, or its turn
 /// at the live source is gone. Takes that turn.
 async fn stops(
     s: &impl Runtime,

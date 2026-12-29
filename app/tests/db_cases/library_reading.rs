@@ -635,6 +635,20 @@ async fn an_import_ends_in_the_library_without_a_media_server() {
     read(&fx).await;
     let release = fx.downloads.join(FILM);
     video(&release.join(format!("{FILM}.mkv")));
+    // The scheduled search read the movie as missing and looks at it again in an hour.
+    sqlx::query(
+        "WITH s AS (
+             INSERT INTO native_search_schedules(library_id,mode,live_source,daily_limit,
+                                                 repeat_hours,changed_by)
+             VALUES('films','trial','none',1,72,'owner') RETURNING library_id
+         )
+         INSERT INTO native_search_titles(library_id,tmdb_id,next_at)
+         SELECT s.library_id,t.id,now()+interval '1 hour'
+         FROM s,unnest(ARRAY[4242,4244]::bigint[]) AS t(id)",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
     grab(&fx, &film("films", "READ1"), "confirmed", true).await;
     download(&fx, "READ1", &fx.content(FILM), 1.0).await;
     let assess = reader(&fx).assess;
@@ -648,6 +662,12 @@ async fn an_import_ends_in_the_library_without_a_media_server() {
     assert_eq!(wait_of(&row).0, "imported", "{:?}", wait_of(&row));
     let held: Vec<Option<i64>> = copies(&fx, "films").await.iter().map(|c| c.1).collect();
     assert_eq!(held, [Some(4242), Some(4244)]);
+    let due: Vec<i64> =
+        sqlx::query_scalar("SELECT tmdb_id FROM native_search_titles WHERE next_at<=now()")
+            .fetch_all(fx.pool())
+            .await
+            .unwrap();
+    assert_eq!(due, [4242], "the imported movie alone is read again");
     // The next reading of the whole library finds nothing new.
     let events = kinds(fx.pool(), 0).await.len();
     let report = read(&fx).await;

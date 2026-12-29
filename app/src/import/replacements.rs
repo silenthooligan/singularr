@@ -688,13 +688,7 @@ async fn returned(deps: &ImportDeps) -> Result<(), sqlx::Error> {
         if fresh == 0 {
             continue;
         }
-        sqlx::query(
-            "UPDATE native_search_titles SET next_at=now() WHERE library_id=$1 AND tmdb_id=$2",
-        )
-        .bind(&b.library_id)
-        .bind(b.tmdb_id)
-        .execute(tx.conn())
-        .await?;
+        schedule::title_due(tx.conn(), &b.library_id, b.tmdb_id).await?;
         let Some(import) = b.import_id else {
             let video = (b.installed.as_str(), b.original.as_str(), b.original_bytes);
             super::subtitles::taken_on(tx.conn(), &b.library_id, video).await?;

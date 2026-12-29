@@ -16,6 +16,7 @@ use super::model::{CLOSED, FileRow, ImportRow, Probed};
 use super::name::{self, Record};
 use super::place::{self, call, wire};
 use super::{ACTOR, ImportDeps, conventions, examine, replacements, server, subtitles, title_of};
+use crate::acquire::schedule;
 use crate::acquire::wanted::Chosen;
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, DefinedLibrary};
@@ -1411,11 +1412,7 @@ async fn finish(deps: &ImportDeps, row: Row, undo: bool) -> Result<(), sqlx::Err
             }),
         ));
     }
-    sqlx::query("UPDATE native_search_titles SET next_at=now() WHERE library_id=$1 AND tmdb_id=$2")
-        .bind(&row.library_id)
-        .bind(row.tmdb_id)
-        .execute(tx.conn())
-        .await?;
+    schedule::title_due(tx.conn(), &row.library_id, row.tmdb_id).await?;
     if let Some(library) = &library {
         let key = format!("files:{}{}", row.id, if undo { ":undo" } else { "" });
         server::look_in(deps, &mut tx, library, (&key, &row.title, title_id), &look).await?;
