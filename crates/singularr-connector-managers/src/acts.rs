@@ -49,10 +49,10 @@ pub(super) const NEVER_RADARR: [&str; 3] = [
     "/api/v3/moviefile/bulk",
     "/api/v3/moviefile/editor",
 ];
-/// Sonarr's paths that delete or edit a series or an episode's file, and its language
-/// profiles.
-pub(super) const NEVER_SONARR: [&str; 6] = [
-    "/api/v3/series/{id}",
+/// Sonarr's paths that delete or edit series or files in bulk, an episode's file, and its
+/// language profiles. A series' own record (`/series/{id}`) is read when its monitoring moves to
+/// a library here; no call beyond that GET is declared, so none passes.
+pub(super) const NEVER_SONARR: [&str; 5] = [
     "/api/v3/series/editor",
     "/api/v3/episodefile/{id}",
     "/api/v3/episodefile/bulk",

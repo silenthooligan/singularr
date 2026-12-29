@@ -517,7 +517,7 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 | `DELUGE_URL`, `DELUGE_PASS` | Deluge (id `deluge`): its torrents through its Web UI, signed in with the web password. The Web UI must be connected to its daemon. The category is the Label plugin's label |
 | `SABNZBD_URL`, `SABNZBD_API_KEY` | SABnzbd (id `sabnzbd`): its queue and the jobs of its history that finished in the last 7 days, at most 100 |
 | `NZBGET_URL`, `NZBGET_USER`, `NZBGET_PASS` | NZBGet (id `nzbget`): its queue, the jobs of its history that finished in the last 7 days (at most 100) and its download rate |
-| `SEERR_URL`, `SEERR_API_KEY` | Seerr (id `seerr`) supplies requests, accounts, discovery lists and publisher ratings |
+| `SEERR_URL`, `SEERR_API_KEY` | Seerr (id `seerr`) supplies requests, accounts, discovery lists and publisher ratings. Without it the lists on Singularr Requests come from TMDB |
 | `TAUTULLI_URL`, `TAUTULLI_API_KEY` | Tautulli (id `tautulli`): its play history imports into Statistics |
 | `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, a library's flow, and Singularr's own flows and libraries (write, remove, queue a file, clear a file's record) |
 | `PROWLARR_URL`, `PROWLARR_API_KEY` | Prowlarr indexers, search capabilities, sync profiles and current availability. Open Settings → Integrations → Indexers and select the connection. |

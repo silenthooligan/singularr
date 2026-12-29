@@ -28,6 +28,8 @@ use super::tmdb::Tmdb;
 use crate::catalog::model::TitleKind;
 use crate::core::error::{AppError, AppResult};
 use crate::core::outbound::encode_component;
+use crate::engines::DiscoverEntry;
+use crate::engines::model::DiscoverList;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use singularr_core::airing::aired;
@@ -90,6 +92,17 @@ pub enum ListKey {
     Genre(TitleKind, i64),
     Studio(i64),
     Network(i64),
+}
+
+impl From<DiscoverList> for ListKey {
+    fn from(list: DiscoverList) -> Self {
+        match list {
+            DiscoverList::Trending => ListKey::Trending,
+            DiscoverList::PopularMovies => ListKey::PopularMovies,
+            DiscoverList::PopularShows => ListKey::PopularShows,
+            DiscoverList::UpcomingMovies => ListKey::UpcomingMovies,
+        }
+    }
 }
 
 impl ListKey {
@@ -526,6 +539,31 @@ impl Records<'_> {
             })
             .collect();
         page
+    }
+
+    /// The first page of a list with TMDB's own numbers, as the household's portal keeps it.
+    pub async fn entries(&self, list: ListKey) -> AppResult<Vec<DiscoverEntry>> {
+        let raw = self
+            .cached(&list.path(1, &self.region), LIST_TTL)
+            .await?
+            .unwrap_or(Value::Null);
+        Ok(arr(&raw, "results")
+            .iter()
+            .filter_map(|v| {
+                let card = card(v, list.kind())?;
+                Some(DiscoverEntry {
+                    kind: kind_of(v.get("media_type").and_then(Value::as_str), list.kind())?,
+                    tmdb_id: int(v, "id")?,
+                    title: card.title,
+                    year: card.year,
+                    overview: text(v, "overview"),
+                    rating: v.get("vote_average").and_then(Value::as_f64),
+                    rating_votes: int(v, "vote_count"),
+                    poster_path: card.poster,
+                    backdrop_path: image(v, "backdrop_path"),
+                })
+            })
+            .collect())
     }
 
     pub async fn browse(&self, list: ListKey, page: u32) -> AppResult<BrowseList> {

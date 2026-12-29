@@ -38,11 +38,18 @@ struct Remark {
     reason: String,
 }
 
+const SONARR: &str = "Sonarr";
+const TMDB: &str = "TMDB";
+/// The wait before a series is read once more after a service did not answer.
+const AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Why a title's choices could not be read.
 enum Stop {
     /// Its own evidence does not add up: this title stays, others can move.
     Title(String),
-    /// A service did not answer: nothing can be said of any title.
+    /// This service did not answer for it, or not in full.
+    Silent(&'static str),
+    /// Nothing can be said of any title.
     Service(AppError),
 }
 
@@ -197,10 +204,16 @@ fn unknown() -> AppError {
         "The manager did not confirm unique titles and complete monitoring choices. Refresh the catalog and check episode order.",
     )
 }
-fn offline() -> AppError {
-    AppError::Upstream(
-        "Could not verify current monitoring. Check the manager and metadata connections.".into(),
-    )
+fn offline(service: &str) -> AppError {
+    AppError::Upstream(format!(
+        "{service} gave no complete answer, so current monitoring could not be verified. Try again."
+    ))
+}
+
+/// A read of `service` that failed: the log keeps why.
+fn silent(service: &'static str, why: impl std::fmt::Display) -> Stop {
+    tracing::warn!(service, error = %why, "current monitoring could not be read");
+    Stop::Silent(service)
 }
 fn root(tmdb: i64, monitored: bool) -> Watch {
     Watch {
@@ -218,8 +231,11 @@ async fn movies(engine: &dyn LibraryEngine, selected: &[Item]) -> AppResult<Vec<
     let rows = engine
         .monitoring_movies()
         .await
-        .map_err(|_| offline())?
-        .ok_or_else(offline)?;
+        .map_err(|e| {
+            tracing::warn!(error = %e, "Radarr's movies could not be read");
+            offline("Radarr")
+        })?
+        .ok_or_else(|| offline("Radarr"))?;
     let mut seen = BTreeSet::new();
     let mut by_id: BTreeMap<i64, Vec<(i64, Option<bool>)>> = BTreeMap::new();
     let wanted: BTreeSet<_> = selected.iter().filter_map(|i| i.tmdb).collect();
@@ -271,7 +287,7 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
     let show = engine
         .title_record(item.source)
         .await
-        .map_err(|_| offline())?
+        .map_err(|e| silent(SONARR, e))?
         .ok_or_else(|| stays("No longer in Sonarr"))?;
     if show["id"].as_i64() != Some(item.source)
         || show["tmdbId"].as_i64() != Some(tmdb)
@@ -302,7 +318,7 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
     let episodes = engine
         .monitoring_episodes(item.source)
         .await
-        .map_err(|_| offline())?
+        .map_err(|e| silent(SONARR, e))?
         .ok_or_else(incomplete)?;
     if episodes.is_empty() || seasons.is_empty() {
         return Err(incomplete());
@@ -329,7 +345,7 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
         .tmdb
         .get_json(&format!("/tv/{tmdb}?append_to_response=external_ids"))
         .await
-        .map_err(|_| offline())?
+        .map_err(|e| silent(TMDB, e))?
         .ok_or_else(|| stays("Not on TMDB"))?;
     let unread = || stays("TMDB did not list its seasons in full");
     if details["id"].as_i64() != Some(tmdb) {
@@ -424,7 +440,11 @@ async fn one_by_one(
         .metadata
         .records(&s.pool)
         .checked_season(tmdb, n)
-        .await?
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) => stays(format!("Season {n} differs between TVDB and TMDB")),
+            e => silent(TMDB, e),
+        })?
         .record;
     if record.episodes.len() != season.episodes.len() {
         return Ok(None);
@@ -443,7 +463,7 @@ async fn one_by_one(
             .tmdb
             .get_json(&path)
             .await
-            .map_err(|_| offline())?;
+            .map_err(|e| silent(TMDB, e))?;
         let same = result.is_some_and(|r| {
             r["id"].as_i64() == Some(id) && tvdb.is_some() && r["tvdb_id"].as_i64() == *tvdb
         });
@@ -715,8 +735,14 @@ pub(super) async fn run(
                 }
             }
         } else {
+            let mut away = None;
             for item in selected {
-                match series(&s, engine.as_ref(), &item).await {
+                let mut read = series(&s, engine.as_ref(), &item).await;
+                if matches!(read, Err(Stop::Silent(_))) {
+                    tokio::time::sleep(AGAIN).await;
+                    read = series(&s, engine.as_ref(), &item).await;
+                }
+                match read {
                     Ok((rows, note)) => {
                         proposed.extend(rows);
                         if let Some(reason) = note {
@@ -730,8 +756,20 @@ pub(super) async fn run(
                     }
                     Err(Stop::Title(reason)) if body.partial => stay(&item, reason),
                     Err(Stop::Title(_)) => return Err(unknown()),
+                    // One series stays for the next review. A batch without an answer for any of
+                    // them says that the service is away.
+                    Err(Stop::Silent(service)) if body.partial => {
+                        away = Some(service);
+                        stay(&item, format!("{service} gave no complete answer"));
+                    }
+                    Err(Stop::Silent(service)) => return Err(offline(service)),
                     Err(Stop::Service(e)) => return Err(e),
                 }
+            }
+            if let Some(service) = away
+                && readable.is_empty()
+            {
+                return Err(offline(service));
             }
         }
         selected = readable;

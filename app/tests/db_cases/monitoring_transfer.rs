@@ -508,6 +508,38 @@ async fn numbers_have_to_match_only_where_they_decide_something() {
         left(&review().await),
         [(50, "TMDB links another TVDB series".to_string())]
     );
+
+    // One series without an answer stays for the next review, and the others move. Without an
+    // answer for any of them the review names the service.
+    tmdb(json!(700), &[(0, 9), (1, 1)]);
+    sqlx::raw_sql(
+        "INSERT INTO titles(id,ext_key,kind,title,sort_title,tmdb_id,tvdb_id)
+           VALUES (6,'fixture-f','show','Silent','f',514,701);
+         INSERT INTO title_engines(engine,engine_title_id,title_id,library_id,monitored)
+           VALUES ('sonarr',60,6,'sonarr',true);",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    transport.answer(
+        Method::Get,
+        &format!("{SONARR}/api/v3/series/60"),
+        500,
+        "{}",
+    );
+    let mut body = json!({"target":"tv","manager":"sonarr","titles":[50,60],"partial":true});
+    let plan = submit(app, &body, StatusCode::OK).await;
+    assert_eq!(plan["sources"], json!([50]));
+    assert_eq!(
+        left(&plan),
+        [(60, "Sonarr gave no complete answer".to_string())]
+    );
+    body["titles"] = json!([60]);
+    let said = submit(app, &body, StatusCode::BAD_GATEWAY).await;
+    assert!(
+        said["detail"].as_str().unwrap().starts_with("Sonarr gave"),
+        "{said}"
+    );
 }
 
 /// Titles of another quality profile or library folder of their manager keep both here, and

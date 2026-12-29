@@ -740,10 +740,11 @@ pub struct DiscoverWrite {
     pub backdrop_path: Option<String>,
 }
 
-/// Replace one stored discover list.
+/// Replace one stored discover list, read from `via` (`seerr` or `tmdb`).
 pub async fn replace_discover(
     conn: &mut PgConnection,
     list: &str,
+    via: &str,
     items: &[DiscoverWrite],
 ) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM discover_items WHERE list = $1")
@@ -753,8 +754,8 @@ pub async fn replace_discover(
     for (position, item) in items.iter().enumerate() {
         sqlx::query(
             "INSERT INTO discover_items (list, position, kind, tmdb_id, title, year, overview,
-                                         rating, poster_path, backdrop_path, rating_votes, fetched_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())",
+                                         rating, poster_path, backdrop_path, rating_votes, via, fetched_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())",
         )
         .bind(list)
         .bind(i32::try_from(position).unwrap_or(i32::MAX))
@@ -767,6 +768,7 @@ pub async fn replace_discover(
         .bind(&item.poster_path)
         .bind(&item.backdrop_path)
         .bind(item.rating_votes)
+        .bind(via)
         .execute(&mut *conn)
         .await?;
     }

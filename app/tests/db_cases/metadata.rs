@@ -444,6 +444,88 @@ async fn title_artwork_belongs_to_the_current_record_and_owner() {
 }
 
 #[tokio::test]
+async fn the_households_lists_come_from_tmdb_without_seerr() {
+    use singularr::requests::{store::face_discover, sync::own_discover_pass};
+    let Some(t) = TestDb::new("own_discover").await else {
+        return;
+    };
+    let recorded = Recorded::new();
+    let list = |path: &str| format!("https://api.themoviedb.org/3{path}");
+    for path in [
+        "/trending/all/week",
+        "/movie/popular",
+        "/movie/upcoming",
+        "/tv/popular",
+    ] {
+        recorded.answer(
+            Method::Get,
+            &list(path),
+            200,
+            &fixture("tmdb_trending.json"),
+        );
+    }
+    let with = |more: &[(&str, &str)]| {
+        let mut env = vec![("SINGULARR_TMDB_TOKEN", "test-token")];
+        env.extend_from_slice(more);
+        state_on(&t.pool, Journal::new(), &env, recorded.clone())
+    };
+    // The job runs where no Seerr is connected.
+    let own = |st: &AppState| {
+        runtime_jobs::schedules(&st.config, &st.settings, Some(&st.engines))
+            .iter()
+            .any(|s| s.key == "singularr:discover")
+    };
+    let st = with(&[]);
+    assert!(own(&st));
+    assert!(!own(&with(&[
+        ("SEERR_URL", SEERR),
+        ("SEERR_API_KEY", "test-key")
+    ])));
+
+    // What Seerr left is replaced, each title with TMDB's own rating and no person among them.
+    sqlx::query("INSERT INTO discover_items(list,position,kind,tmdb_id,title,rating) VALUES ('trending',0,'movie',5,'Left by Seerr',5)")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(own_discover_pass(&t.pool, &st.metadata).await, 4);
+    let kept = face_discover(&t.pool).await.unwrap();
+    let trending: Vec<_> = kept.iter().filter(|i| i.list == "trending").collect();
+    assert_eq!(
+        trending
+            .iter()
+            .map(|i| (i.kind.as_str(), i.tmdb_id, i.title.as_str(), i.year))
+            .collect::<Vec<_>>(),
+        [
+            ("movie", 603, "The Matrix", Some(1999)),
+            ("show", 1396, "Breaking Bad", Some(2008))
+        ]
+    );
+    let rating = &trending[0].rating_sources[0];
+    assert_eq!(
+        (rating.source.as_str(), rating.via.as_str()),
+        ("tmdb", "tmdb")
+    );
+
+    // An empty answer leaves the kept list.
+    sqlx::query("DELETE FROM metadata_cache")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    recorded.answer(
+        Method::Get,
+        &list("/trending/all/week"),
+        200,
+        r#"{"page":1,"results":[]}"#,
+    );
+    assert_eq!(own_discover_pass(&t.pool, &st.metadata).await, 3);
+    assert_eq!(
+        face_discover(&t.pool).await.unwrap().len(),
+        kept.len(),
+        "the list stays"
+    );
+}
+
+#[tokio::test]
 async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
     let Some(t) = TestDb::new("metadata").await else {
         return;

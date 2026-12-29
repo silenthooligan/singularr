@@ -345,6 +345,22 @@ pub fn schedules(config: &Config, settings: &Settings, sync: Option<&EngineSet>)
                 source: Source::Default,
             });
         }
+        // The household's Discover lists: from Seerr where one is connected, else from TMDB.
+        if sync.is_some_and(|e| e.request_sites.is_empty()) && config.tmdb_token.is_some() {
+            out.push(Schedule {
+                key: crate::requests::sync::LISTS_JOB.into(),
+                kind: crate::requests::sync::LISTS_KIND.into(),
+                integration: None,
+                queue: "default".into(),
+                every: crate::requests::sync::LISTS_EVERY,
+                floor: Duration::from_secs(1800),
+                first: Duration::from_secs(10),
+                jitter: Duration::ZERO,
+                on_start: true,
+                lease: LEASE,
+                source: Source::Default,
+            });
+        }
         out.push(Schedule {
             key: "singularr:release-inbox".into(),
             kind: "acquire.collect".into(),
@@ -790,7 +806,14 @@ pub async fn start_with(
             .handle(sync::REQUESTS, Arc::new(sync::RequestsJob(jobs.clone())))
             .handle(sync::ACCOUNTS, Arc::new(sync::AccountsJob(jobs.clone())))
             .handle(sync::DISCOVER, Arc::new(sync::DiscoverJob(jobs.clone())))
-            .handle(sync::RATINGS, Arc::new(sync::RatingsJob(jobs.clone())));
+            .handle(sync::RATINGS, Arc::new(sync::RatingsJob(jobs.clone())))
+            .handle(
+                crate::requests::sync::LISTS_KIND,
+                Arc::new(crate::requests::sync::ListsJob {
+                    pool: deps.pool.clone(),
+                    metadata: deps.metadata.clone(),
+                }),
+            );
     }
     if let Some(p) = &deps.processing {
         runtime = runtime

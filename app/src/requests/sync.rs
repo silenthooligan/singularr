@@ -30,11 +30,14 @@ use crate::catalog::model::TitleKind;
 use crate::catalog::store::{self as catalog_store, TitleLink};
 use crate::core::journal::{Journal, NewEvent, event};
 use crate::core::outbound::OutboundError;
+use crate::core::runtime::{Cx, Done, Failed, Handler};
 use crate::core::store::lock_timed_out;
 use crate::core::units;
 use crate::engines::model::DiscoverList;
 use crate::engines::service::PassOk;
-use crate::engines::{EngineError, RequestSite, SiteRequest, SiteUser};
+use crate::engines::{DiscoverEntry, EngineError, RequestSite, SiteRequest, SiteUser};
+use crate::metadata::service::ProviderSet;
+use async_trait::async_trait;
 use chrono::{DateTime, SubsecRound, Utc};
 use serde_json::{Value, json};
 use singularr_sdk::read::plain_text;
@@ -961,42 +964,86 @@ pub async fn users_pass(
 pub async fn discover_pass(pool: &PgPool, site: &Arc<dyn RequestSite>) -> usize {
     let mut stored = 0;
     for list in DiscoverList::ALL {
-        let page = match site.discover(list, 1).await {
-            Ok(p) => p,
+        match site.discover(list, 1).await {
+            Ok(p) => stored += usize::from(keep_list(pool, list, "seerr", p.entries).await),
             Err(e) => {
                 tracing::warn!(site = site.id(), list = list.as_str(), error = %e, "a discover list was not stored");
-                continue;
-            }
-        };
-        let items: Vec<store::DiscoverWrite> = page
-            .entries
-            .into_iter()
-            .map(|e| store::DiscoverWrite {
-                kind: e.kind.as_str().to_string(),
-                tmdb_id: e.tmdb_id,
-                title: e.title,
-                year: e.year,
-                overview: e.overview,
-                rating: e.rating,
-                rating_votes: e.rating_votes,
-                poster_path: e.poster_path,
-                backdrop_path: e.backdrop_path,
-            })
-            .collect();
-        let written = async {
-            let mut tx = pool.begin().await?;
-            store::replace_discover(&mut tx, list.as_str(), &items).await?;
-            tx.commit().await
-        }
-        .await;
-        match written {
-            Ok(()) => stored += 1,
-            Err(e) => {
-                tracing::warn!(list = list.as_str(), error = %e, "a discover list was not stored")
             }
         }
     }
     stored
+}
+
+/// The same four lists from TMDB itself, for a household without Seerr. A list TMDB does not give
+/// keeps its stored copy.
+pub async fn own_discover_pass(pool: &PgPool, metadata: &ProviderSet) -> usize {
+    let mut stored = 0;
+    for list in DiscoverList::ALL {
+        match metadata.records(pool).entries(list.into()).await {
+            Ok(entries) if entries.is_empty() => {
+                tracing::warn!(list = list.as_str(), "TMDB gave an empty discover list");
+            }
+            Ok(entries) => stored += usize::from(keep_list(pool, list, "tmdb", entries).await),
+            Err(e) => {
+                tracing::warn!(list = list.as_str(), error = %e, "a discover list was not read from TMDB");
+            }
+        }
+    }
+    stored
+}
+
+/// Store a discover list as it was read. Whether it was stored.
+async fn keep_list(
+    pool: &PgPool,
+    list: DiscoverList,
+    via: &str,
+    entries: Vec<DiscoverEntry>,
+) -> bool {
+    let items: Vec<store::DiscoverWrite> = entries
+        .into_iter()
+        .map(|e| store::DiscoverWrite {
+            kind: e.kind.as_str().to_string(),
+            tmdb_id: e.tmdb_id,
+            title: e.title,
+            year: e.year,
+            overview: e.overview,
+            rating: e.rating,
+            rating_votes: e.rating_votes,
+            poster_path: e.poster_path,
+            backdrop_path: e.backdrop_path,
+        })
+        .collect();
+    let written = async {
+        let mut tx = pool.begin().await?;
+        store::replace_discover(&mut tx, list.as_str(), via, &items).await?;
+        tx.commit().await
+    }
+    .await;
+    if let Err(e) = &written {
+        tracing::warn!(list = list.as_str(), error = %e, "a discover list was not stored");
+    }
+    written.is_ok()
+}
+
+/// The key, the kind and the interval of the job that keeps the household's lists without Seerr.
+/// TMDB's answers are kept for a day, so most runs ask it nothing.
+pub const LISTS_JOB: &str = "singularr:discover";
+pub const LISTS_KIND: &str = "requests.lists";
+pub const LISTS_EVERY: Duration = Duration::from_secs(6 * 3600);
+
+pub struct ListsJob {
+    pub pool: PgPool,
+    pub metadata: Arc<ProviderSet>,
+}
+
+#[async_trait]
+impl Handler for ListsJob {
+    async fn run(&self, _: Cx) -> Result<Done, Failed> {
+        match own_discover_pass(&self.pool, &self.metadata).await {
+            0 => Err(Failed::from("TMDB gave no list".to_string())),
+            n => Ok(Done::from(units::counted(n as i64, "list", "lists"))),
+        }
+    }
 }
 
 #[cfg(test)]

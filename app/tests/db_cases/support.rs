@@ -23,9 +23,17 @@ pub(super) fn outbound_through(transport: Arc<dyn Transport>) -> Outbound {
 pub(super) fn test_allowlist() -> Allowlist {
     let mut allow = Allowlist::with_metadata_providers();
     allow.allow_subtitles();
-    allow.allow_engine("radarr", RADARR, &[]).unwrap();
-    allow.allow_engine("radarr-4k", RADARR4K, &[]).unwrap();
-    allow.allow_engine("sonarr", SONARR, &[]).unwrap();
+    // The managers take what their adapter declares and refuse what it bars, as in the program.
+    use singularr::engines::arr::{self, ArrKind};
+    for (label, address, kind) in [
+        ("radarr", RADARR, ArrKind::Radarr),
+        ("radarr-4k", RADARR4K, ArrKind::Radarr),
+        ("sonarr", SONARR, ArrKind::Sonarr),
+    ] {
+        allow
+            .allow_integration(label, address, arr::calls(kind))
+            .unwrap();
+    }
     allow
         .allow_engine("qbittorrent", QBIT, &["/api/v2/auth/login"])
         .unwrap();

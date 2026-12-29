@@ -1308,6 +1308,37 @@ mod tests {
         }
     }
 
+    /// A title's own record is read when its monitoring moves here. Nothing changes it: no write
+    /// to a series is declared, and one to a movie waits for the owner's word.
+    #[test]
+    fn a_managers_single_title_is_read_and_never_written_under_read_access() {
+        let env = BTreeMap::from([
+            ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
+            ("RADARR_URL", "http://10.0.0.61:7979"),
+            ("RADARR_API_KEY", "k1"),
+            ("SONARR_URL", "http://10.0.0.61:8989"),
+            ("SONARR_API_KEY", "k2"),
+        ]);
+        let allow = allowlist(&Config::from(&env).unwrap()).unwrap();
+        for title in [
+            "http://10.0.0.61:7979/api/v3/movie/1",
+            "http://10.0.0.61:8989/api/v3/series/1",
+        ] {
+            assert!(allow.check(Method::Get, title).is_ok(), "{title}");
+            for method in [Method::Post, Method::Put, Method::Delete] {
+                assert!(allow.check(method, title).is_err(), "{title}");
+            }
+        }
+        for barred in [
+            "http://10.0.0.61:8989/api/v3/series/editor",
+            "http://10.0.0.61:8989/api/v3/episodefile/1",
+        ] {
+            for method in [Method::Get, Method::Post, Method::Put, Method::Delete] {
+                assert!(allow.check(method, barred).is_err(), "{barred}");
+            }
+        }
+    }
+
     #[test]
     fn the_location_download_is_listed_unless_a_file_or_the_environment_says_otherwise() {
         let listed = |extra: &[(&'static str, &'static str)]| {

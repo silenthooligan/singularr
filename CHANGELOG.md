@@ -21,6 +21,7 @@ change settings or behavior.
 - What a trial of the automatic search chose is asked for at once when the search is turned on, within the daily limit
 - A title can have its own quality profile and folder in a library, and a library takes folders from several mounts. One Plex, Jellyfin or Emby library can hold HD and 4K folders.
 - Move a whole library's monitoring from Radarr or Sonarr after one review, with each title's profile and folder. Titles that cannot move are listed with the reason, and everything moved can be restored in one step.
+- **Discover** on Singularr Requests works without Seerr: its lists come from TMDB
 - A library Singularr manages has its files read while Radarr or Sonarr stay connected beside it
 - New releases of the indexers in Prowlarr or Jackett are read every 10 minutes to once a day and taken as they appear, also on an episode's air date. Choose the indexers under **Integrations → Indexers**.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set
@@ -49,6 +50,11 @@ change settings or behavior.
 - Download cleanup for qBittorrent: give up on stuck torrents and search for another release, and remove failed and finished ones. Each rule starts off.
 - An API key can manage library files and decide requests, with two new grants. Other keys made before do not gain them.
 - **Cleanup** removes movies and seasons that were watched or not played for a while, by rules you set. Each title is listed days before it goes, can be kept, and can be restored afterwards.
+
+### Fixed
+
+- A show's monitoring can be moved from Sonarr. Every show was refused before.
+- One show that Sonarr gives no complete answer for no longer stops the review of the others. It is listed with the reason.
 
 ## 0.4.3 (beta)
 
