@@ -181,6 +181,17 @@ pub struct FileChange {
     pub folders: u8,
 }
 
+/// The library's file that holds a title's place now, as it was just read: another tool may have
+/// re-encoded or renamed what was placed there.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Standing {
+    pub path: PathBuf,
+    pub bytes: u64,
+    /// Its [`sampled_print`].
+    pub print: String,
+}
+
 /// The most files one change moves, and the most bytes its request takes on the worker's socket.
 pub const CHANGE_FILES: usize = 40;
 pub const CHANGE_BYTES: usize = 24 * 1024;

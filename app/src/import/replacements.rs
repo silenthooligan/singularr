@@ -7,9 +7,11 @@
 //!   not yet with the worker is refused and waits for the owner again.
 //! - **The originals** ([`release`]): kept until the owner's number of days has passed, counted
 //!   from the replacement or from the day that number was last changed. The worker removes one
-//!   only while both files are the ones it recorded.
-//! - **The way back** ([`bring_back`]): the original returns to its name and the replacement's
-//!   file is kept in its place. Nothing replaces that title by itself again until the owner does.
+//!   only while the title has a file: the one it placed, or whatever another tool made of it.
+//! - **The way back** ([`bring_back`]): the original returns to its name and the file in its place
+//!   is kept aside, the replacement or what another tool made of it. Nothing replaces that title by
+//!   itself again until the owner does.
+use super::changes::{Slot, stands};
 use super::place::{self, call, wire};
 use super::upgrade::{self, UpgradeAsk};
 use super::{ACTOR, ImportDeps, Next, commit, decide, store};
@@ -26,7 +28,7 @@ use crate::processing::sends::{NO_SYNC, SYNC_IS_OFF};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
-use singularr_platform::placement::Placement;
+use singularr_platform::placement::{Placement, Standing};
 use sqlx::{PgConnection, PgPool};
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -264,7 +266,81 @@ pub const GOES_AT: &str = "greatest(coalesce(r.undone_at,r.replaced_at),s.keep_s
 const NOT_ASKED_BACK: &str = "(r.undo_act_id IS NULL OR r.undone_at IS NOT NULL
     OR EXISTS (SELECT FROM acts a WHERE a.id=r.undo_act_id AND a.state IN ('failed','cancelled')))";
 
-/// Remove the kept files whose days have passed. One the worker refuses stays, with why.
+/// What a kept file was or is the replacement of.
+#[derive(sqlx::FromRow)]
+struct Place {
+    library_id: String,
+    season: Option<i32>,
+    episodes: Vec<i32>,
+    edition: Option<String>,
+    /// The library's file as Singularr last put it there.
+    path: String,
+}
+
+impl Place {
+    async fn read(pool: &PgPool, act: i64) -> Result<Option<Place>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT library_id,season,episodes,edition,
+                CASE WHEN undone_at IS NULL THEN installed ELSE original END AS path
+             FROM native_replacements WHERE act_id=$1",
+        )
+        .bind(act)
+        .fetch_optional(pool)
+        .await
+    }
+
+    async fn stands(
+        &self,
+        deps: &ImportDeps,
+    ) -> Result<Result<Option<Standing>, String>, sqlx::Error> {
+        let slot = Slot {
+            library: &self.library_id,
+            season: self.season,
+            episodes: &self.episodes,
+            edition: self.edition.as_deref(),
+            path: &self.path,
+        };
+        stands(deps, &slot).await
+    }
+}
+
+const ONLY_COPY: &str = "The library has no file in its place";
+
+/// One kept file removed: beside the file Singularr put in the library or, once another tool
+/// changed that one, beside whichever file the title has. `Err`: why it stays.
+async fn remove(
+    deps: &ImportDeps,
+    act: i64,
+    placement: Value,
+) -> Result<std::io::Result<u64>, sqlx::Error> {
+    let placement: Placement = match serde_json::from_value(placement) {
+        Ok(placement) => placement,
+        Err(e) => return Ok(Err(std::io::Error::new(ErrorKind::InvalidData, e))),
+    };
+    let again = placement.clone();
+    let first = call(deps.socket.as_deref(), move |s| {
+        wire::release(s, &placement, None)
+    })
+    .await;
+    if !matches!(&first, Err(e) if e.kind() == ErrorKind::InvalidData) {
+        return Ok(first);
+    }
+    let Some(place) = Place::read(&deps.pool, act).await? else {
+        return Ok(first);
+    };
+    let no = |why: String| Ok(Err(std::io::Error::new(ErrorKind::InvalidData, why)));
+    match place.stands(deps).await? {
+        Err(why) => no(why),
+        Ok(None) => no(ONLY_COPY.to_string()),
+        Ok(Some(standing)) => Ok(call(deps.socket.as_deref(), move |s| {
+            wire::release(s, &again, Some(&standing))
+        })
+        .await),
+    }
+}
+
+/// Remove the kept files whose days have passed. One that cannot go stays, with why, and is tried
+/// again each day.
 async fn release(deps: &ImportDeps) -> Result<(), sqlx::Error> {
     for _ in 0..10 {
         // One at a time, each read just before it goes: a setting changed meanwhile counts.
@@ -274,7 +350,8 @@ async fn release(deps: &ImportDeps) -> Result<(), sqlx::Error> {
                 JOIN native_search_schedules s ON s.library_id=r.library_id
                 JOIN defined_libraries d ON d.id=r.library_id AND NOT d.archived
                      AND d.definition->'choices'->>'mode'='native'
-                WHERE r.released_at IS NULL AND r.kept_why IS NULL AND s.keep_days IS NOT NULL
+                WHERE r.released_at IS NULL AND s.keep_days IS NOT NULL
+                  AND (r.kept_why IS NULL OR r.tried_at<now()-interval '1 day')
                   AND {GOES_AT}<=now() AND {NOT_ASKED_BACK}
                   AND (r.tried_at IS NULL OR r.tried_at<now()-interval '1 hour')
                 ORDER BY r.replaced_at LIMIT 1 FOR UPDATE OF r SKIP LOCKED)
@@ -285,11 +362,7 @@ async fn release(deps: &ImportDeps) -> Result<(), sqlx::Error> {
         let Some((act, import, placement)) = due else {
             break;
         };
-        let answer = match serde_json::from_value::<Placement>(placement) {
-            Ok(p) => call(deps.socket.as_deref(), move |s| wire::release(s, &p)).await,
-            Err(e) => Err(std::io::Error::new(ErrorKind::InvalidData, e)),
-        };
-        let (freed, why) = match answer {
+        let (freed, why) = match remove(deps, act, placement).await? {
             Ok(bytes) => (Some(i64::try_from(bytes).unwrap_or(i64::MAX)), None),
             Err(e) if e.kind() == ErrorKind::InvalidData => (None, Some(e.to_string())),
             Err(e) if e.kind() == ErrorKind::NotConnected => (
@@ -302,6 +375,12 @@ async fn release(deps: &ImportDeps) -> Result<(), sqlx::Error> {
             }
         };
         let mut tx = deps.journal.begin(&deps.pool).await?;
+        let before: Option<String> = sqlx::query_scalar(
+            "SELECT kept_why FROM native_replacements WHERE act_id=$1 FOR UPDATE",
+        )
+        .bind(act)
+        .fetch_one(tx.conn())
+        .await?;
         let row: (String, i64, String, String, bool) = sqlx::query_as(
             "UPDATE native_replacements SET released_bytes=$2,kept_why=$3,
                 released_at=CASE WHEN $3::text IS NULL THEN now() END WHERE act_id=$1
@@ -313,6 +392,11 @@ async fn release(deps: &ImportDeps) -> Result<(), sqlx::Error> {
         .bind(&why)
         .fetch_one(tx.conn())
         .await?;
+        // Said once, not at every try.
+        if why.is_some() && why == before {
+            tx.commit().await?;
+            continue;
+        }
         let (kind, tmdb, title, path, undone) = row;
         tx.append_one(event(
             REMOVED,
@@ -344,18 +428,12 @@ struct Kept {
     undo_act_id: Option<i64>,
 }
 
-/// The owner asks a replaced original back. The worker checks both files again before it moves
-/// either. Queued once: a second ask while the first is open changes nothing.
+/// The owner asks a replaced original back. Whatever file holds its place now makes way and is kept
+/// aside. The worker checks both files again before it moves either. Queued once: a second ask while
+/// the first is open changes nothing.
 pub async fn bring_back(deps: &ImportDeps, act: i64, actor: &str) -> AppResult<()> {
     let missing = || AppError::not_found("This replacement does not exist.");
-    let known: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM native_replacements WHERE act_id=$1)")
-            .bind(act)
-            .fetch_one(&deps.pool)
-            .await?;
-    if !known {
-        return Err(missing());
-    }
+    let place = Place::read(&deps.pool, act).await?.ok_or_else(missing)?;
     deps.access.refresh_actions(&deps.pool, PLACEMENT).await?;
     if deps.socket.is_none()
         || !deps.access.allows(PLACEMENT, PLACE)
@@ -363,6 +441,7 @@ pub async fn bring_back(deps: &ImportDeps, act: i64, actor: &str) -> AppResult<(
     {
         return Err(AppError::Forbidden(upgrade::NO_ACCESS.into()));
     }
+    let standing = place.stands(deps).await?.map_err(AppError::bad_request)?;
     let mut tx = deps.journal.begin(&deps.pool).await?;
     let kept: Option<Kept> = sqlx::query_as(
         "SELECT import_id,ordinal,library_id,title,original,installed,placement,released_at,
@@ -404,7 +483,7 @@ pub async fn bring_back(deps: &ImportDeps, act: i64, actor: &str) -> AppResult<(
         request: json!({
             "replacement": act.to_string(), "import": kept.import_id, "file": kept.ordinal,
             "name": kept.original.rsplit('/').next(), "title": kept.title,
-            "library": kept.library_id, "placement": kept.placement,
+            "library": kept.library_id, "placement": kept.placement, "standing": standing,
         }),
         subject: Some((SUBJECT.to_string(), kept.import_id.to_string())),
         actor: actor.into(),
@@ -565,8 +644,10 @@ impl Deliver for Undoing {
         if !self.access.allows(PLACEMENT, PLACE) || !self.access.allows(PLACEMENT, REPLACE_IMPORT) {
             return no(super::READ_ONLY, ACCESS);
         }
+        let standing: Option<Standing> =
+            serde_json::from_value(act.request["standing"].clone()).unwrap_or_default();
         match call(self.socket.as_deref(), move |s| {
-            wire::undo(s, &intent, true)
+            wire::undo(s, &intent, standing.as_ref(), true)
         })
         .await
         {
@@ -588,7 +669,7 @@ impl Deliver for Undoing {
     async fn confirm(&self, act: &Act) -> Result<Confirmation, String> {
         let intent = intent(act).ok_or("No placement intent")?;
         match call(self.socket.as_deref(), move |s| {
-            wire::undo(s, &intent, false)
+            wire::undo(s, &intent, None, false)
         })
         .await
         {

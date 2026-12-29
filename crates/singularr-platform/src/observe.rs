@@ -40,6 +40,23 @@ pub fn gauge_labeled(name: &'static str, label: &'static str, value_of: &str, va
     metrics::gauge!(name, label => value_of.to_string()).set(value as f64);
 }
 
+/// One gauge under several labels.
+pub fn set(name: &'static str, labels: &[(&'static str, &str)], value: f64) {
+    metrics::gauge!(name, owned(labels)).set(value);
+}
+
+/// A total read from the records: it never goes back, also over a restart.
+pub fn total(name: &'static str, labels: &[(&'static str, &str)], value: i64) {
+    metrics::counter!(name, owned(labels)).absolute(u64::try_from(value).unwrap_or_default());
+}
+
+fn owned(labels: &[(&'static str, &str)]) -> Vec<metrics::Label> {
+    labels
+        .iter()
+        .map(|(key, value)| metrics::Label::new(*key, value.to_string()))
+        .collect()
+}
+
 /// The process's resident memory, in bytes: `VmRSS` of `/proc/self/status`.
 pub const MEMORY_RESIDENT: &str = "process_resident_memory_bytes";
 /// The anonymous part of it (the heap and the threads' stacks, no file): `Anonymous` of

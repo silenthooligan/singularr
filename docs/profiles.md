@@ -199,7 +199,11 @@ A better file for a movie or episode you already hold waits as **Upgrade held** 
 
 Each file is kept in `.singularr-recovery` below the library's folder, on the same disk, until it is removed. Check free space before choosing a long time or a high limit.
 
-**Replaced files** lists each replacement with its original. **Bring back** returns the original to its name and keeps the replacement in its place. That title is not replaced automatically again until you confirm a replacement yourself. An original that was already deleted cannot come back. If either file changed since, nothing is moved or deleted and the row says so.
+**Replaced files** lists each replacement with its original. **Bring back** returns the original to its name and moves the file in its place aside, where it is kept for the same number of days. It does not matter whether Tdarr or another tool re-encoded or renamed that file since, or deleted it. If the folder has several files of the same movie or episode, keep one first. That title is not replaced automatically again until you confirm a replacement yourself.
+
+After its days, an original is removed only while the title still has a file. Otherwise it stays, and the row says why.
+
+Every kept file is checked about every 6 hours. One that is missing or damaged shows **Cannot be restored** here, in **Activity** and in the [metrics](configuration.md#metrics).
 
 Setting the library back to **Confirm each one** also stops a replacement that has not reached the placement worker.
 

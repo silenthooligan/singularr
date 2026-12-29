@@ -103,12 +103,15 @@ struct FileChangeRow {
     asked_at: DateTime<Utc>,
     done_at: Option<DateTime<Utc>>,
     /// `waiting`; `failed`: no file was moved; `done`: it can be taken back; `restoring`;
-    /// `restored`; `removed`: the deleted files are gone.
+    /// `restored`; `lost`: the kept files are gone or changed and cannot be restored; `removed`:
+    /// the deleted files were removed.
     state: String,
     /// When the deleted files are removed. None: never, or there is nothing to remove.
     goes_at: Option<DateTime<Utc>>,
     undone_at: Option<DateTime<Utc>>,
     removed_at: Option<DateTime<Utc>>,
+    /// When the kept files were last read and found as they were, or not (`lost`).
+    checked_at: Option<DateTime<Utc>>,
     /// The library stopped looking for what was deleted.
     stopped: bool,
     /// Why it was not done, not taken back, or not removed.
@@ -138,16 +141,20 @@ pub(super) async fn list(
             CASE WHEN c.purged_at IS NOT NULL THEN 'removed'
                  WHEN c.undone_at IS NOT NULL THEN 'restored'
                  WHEN u.state NOT IN ('failed','cancelled') THEN 'restoring'
+                 WHEN c.lost IS NOT NULL THEN 'lost'
                  WHEN c.done_at IS NOT NULL THEN 'done'
                  WHEN a.state IN ('failed','cancelled') THEN 'failed'
                  ELSE 'waiting' END AS state,
             CASE WHEN c.action='delete' AND c.done_at IS NOT NULL AND c.undone_at IS NULL
                   AND c.purged_at IS NULL AND c.kept_why IS NULL AND s.keep_days IS NOT NULL
                  THEN {GOES_AT} END AS goes_at,
-            c.undone_at,c.purged_at AS removed_at,jsonb_array_length(c.stopped)>0 AS stopped,
+            c.undone_at,c.purged_at AS removed_at,
+            CASE WHEN c.purged_at IS NULL AND c.undone_at IS NULL THEN c.checked_at END AS checked_at,
+           jsonb_array_length(c.stopped)>0 AS stopped,
             CASE WHEN a.state IN ('failed','cancelled') THEN coalesce(a.error,'Not done')
                  WHEN u.state IN ('failed','cancelled') THEN coalesce(u.error,'Not restored')
-                 ELSE c.kept_why END AS problem
+                 WHEN c.purged_at IS NULL AND c.undone_at IS NULL
+                 THEN coalesce(c.lost,c.kept_why) END AS problem
          FROM native_file_changes c JOIN acts a ON a.id=c.act_id
          LEFT JOIN acts u ON u.id=c.undo_act_id
          LEFT JOIN native_search_schedules s ON s.library_id=c.library_id

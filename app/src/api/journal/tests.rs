@@ -854,6 +854,13 @@ fn every_kind() -> Vec<Event> {
             json!({"act": 41, "kind": "movie", "tmdb_id": 603, "title": "The Matrix", "file": "The Matrix (1999).mkv", "bytes": 4200, "kept": null, "returned": false}),
         ),
         ev(
+            "kept_file_lost",
+            "title",
+            "movie-603",
+            "system:import",
+            json!({"kind": "movie", "tmdb_id": 603, "title": "The Matrix", "library": "lib-movies", "deleted": false, "why": "The kept file is gone"}),
+        ),
+        ev(
             "library_files_renamed",
             "title",
             "7",

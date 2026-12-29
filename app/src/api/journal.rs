@@ -281,6 +281,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("library_files_deleted", "file.deleted"),
     ("library_files_restored", "file.restored"),
     ("library_files_removed", "file.purged"),
+    ("kept_file_lost", "file.lost"),
     ("copy_added", "file.added"),
     ("copy_replaced", "file.replaced"),
     ("copy_replaced", "file.upgraded"),
@@ -800,6 +801,15 @@ pub fn summary(e: &Event, names: &Names) -> String {
             (None, true) => "Replacement kept aside removed".to_string(),
             (None, false) => "Replaced original removed".to_string(),
         },
+        "kept_file_lost" => {
+            let which = if flag(b, "deleted") {
+                "Deleted file"
+            } else {
+                "Replaced original"
+            };
+            let why = text(b, "why").unwrap_or("The kept file is gone");
+            format!("{which} cannot be restored: {why}")
+        }
         "library_files_renamed"
         | "library_files_deleted"
         | "library_files_restored"

@@ -5,7 +5,7 @@
 (() => {
   'use strict';
   const { $, $$, html, raw, fmt } = MQ;
-  const STATE = { waiting: ['Waiting', 'info'], failed: ['Failed', 'bad'], restoring: ['Restoring', 'info'], restored: ['Restored', 'ok'], removed: ['Removed for good', 'mute'] };
+  const STATE = { waiting: ['Waiting', 'info'], failed: ['Failed', 'bad'], restoring: ['Restoring', 'info'], restored: ['Restored', 'ok'], removed: ['Removed for good', 'mute'], lost: ['Cannot be restored', 'bad'] };
   const DONE = { rename: ['Renamed', 'ok'], delete: ['Deleted', 'warn'] };
   const open = c => c.state === 'waiting' || c.state === 'restoring';
   const dot = ([label, tone]) => html`<span class="mq-state" data-tone="${tone}"><span class="mq-dot"></span>${label}</span>`;

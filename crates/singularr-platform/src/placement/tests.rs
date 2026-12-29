@@ -5,6 +5,7 @@ use std::path::Path;
 
 mod moves;
 mod subtitles;
+mod way_back;
 
 struct Library(PathBuf);
 impl Drop for Library {
@@ -464,14 +465,14 @@ fn a_release_removes_the_retained_copies_only_while_the_receipt_holds() {
             job.mode = mode;
         }
         // Nothing to release before a placement finished.
-        assert!(super::filesystem::release(&roots, &job).is_err());
+        assert!(super::filesystem::release(&roots, &job, None).is_err());
         place(&roots, &job).unwrap();
         let journal = roots.libraries[0]
             .join(".singularr-recovery")
             .join(job.id.to_string());
         let backup = journal.join("original");
         assert_eq!(digest(&backup), *job.expected.as_ref().unwrap());
-        let freed = super::filesystem::release(&roots, &job).unwrap();
+        let freed = super::filesystem::release(&roots, &job, None).unwrap();
         assert_eq!(freed, job.expected.as_ref().unwrap().bytes);
         assert!(!backup.exists() && !journal.join("original.verified").exists());
         // The library's entry stays; the worker's second name of it goes.
@@ -484,7 +485,7 @@ fn a_release_removes_the_retained_copies_only_while_the_receipt_holds() {
         assert!(!dest_journal.join(job.id.to_string()).join("ready").exists());
         assert!(super::filesystem::receipt(&roots, &job).is_err());
         assert!(place(&roots, &job).is_err());
-        assert_eq!(super::filesystem::release(&roots, &job).unwrap(), 0);
+        assert_eq!(super::filesystem::release(&roots, &job, None).unwrap(), 0);
         assert_eq!(digest(&job.destination), job.output);
     }
     // A library file changed since the placement keeps everything for review.
@@ -492,7 +493,7 @@ fn a_release_removes_the_retained_copies_only_while_the_receipt_holds() {
     place(&roots, &job).unwrap();
     fs::rename(&job.destination, job.destination.with_extension("moved")).unwrap();
     fs::write(&job.destination, b"a later download").unwrap();
-    let error = super::filesystem::release(&roots, &job).unwrap_err();
+    let error = super::filesystem::release(&roots, &job, None).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     let kept = roots.libraries[0]
         .join(".singularr-recovery")
@@ -515,7 +516,7 @@ fn a_replacement_is_taken_back_once_and_its_file_goes_with_the_release() {
         if renamed {
             job.destination = job.original.with_file_name("Film [1080p].mkv");
         }
-        let undo = |begin| super::filesystem::undo(&roots, &job, begin);
+        let undo = |begin| super::filesystem::undo(&roots, &job, None, begin);
         // Nothing to take back before the placement finished, and nothing begun by a read.
         assert_eq!(undo(true).unwrap_err().kind(), io::ErrorKind::NotConnected);
         place(&roots, &job).unwrap();
@@ -536,7 +537,7 @@ fn a_replacement_is_taken_back_once_and_its_file_goes_with_the_release() {
         assert_eq!(digest(&job.original), *job.expected.as_ref().unwrap());
         // Its end removes the replacement's file, never the library's.
         assert_eq!(
-            super::filesystem::release(&roots, &job).unwrap(),
+            super::filesystem::release(&roots, &job, None).unwrap(),
             job.output.bytes
         );
         assert!(!kept.join("ready").exists() && !kept.join("original").exists());
@@ -551,7 +552,7 @@ fn a_replacement_that_changed_or_was_released_is_not_taken_back() {
     place(&roots, &job).unwrap();
     fs::rename(&job.destination, job.destination.with_extension("moved")).unwrap();
     fs::write(&job.destination, b"a later download").unwrap();
-    let error = super::filesystem::undo(&roots, &job, true).unwrap_err();
+    let error = super::filesystem::undo(&roots, &job, None, true).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(fs::read(&job.destination).unwrap(), b"a later download");
     assert!(journal_of(&roots, &job).join("original").exists());
@@ -560,7 +561,7 @@ fn a_replacement_that_changed_or_was_released_is_not_taken_back() {
     job.destination = job.original.with_file_name("Film [1080p].mkv");
     place(&roots, &job).unwrap();
     fs::write(&job.original, b"another film").unwrap();
-    let error = super::filesystem::undo(&roots, &job, true).unwrap_err();
+    let error = super::filesystem::undo(&roots, &job, None, true).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(fs::read(&job.original).unwrap(), b"another film");
     assert_eq!(digest(&job.destination), job.output);
@@ -568,13 +569,13 @@ fn a_replacement_that_changed_or_was_released_is_not_taken_back() {
     let (_area, roots, job) = fixture();
     place(&roots, &job).unwrap();
     fs::write(journal_of(&roots, &job).join("original"), b"damaged video!").unwrap();
-    assert!(super::filesystem::undo(&roots, &job, true).is_err());
+    assert!(super::filesystem::undo(&roots, &job, None, true).is_err());
     assert_eq!(digest(&job.destination), job.output);
     // Its original was removed.
     let (_area, roots, job) = fixture();
     place(&roots, &job).unwrap();
-    super::filesystem::release(&roots, &job).unwrap();
-    let error = super::filesystem::undo(&roots, &job, true).unwrap_err();
+    super::filesystem::release(&roots, &job, None).unwrap();
+    let error = super::filesystem::undo(&roots, &job, None, true).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(digest(&job.destination), job.output);
 }
@@ -601,13 +602,15 @@ fn a_way_back_cut_short_is_finished_by_the_worker_s_start_or_the_next_read() {
         }
         // Nothing of it is removed meanwhile.
         assert_eq!(
-            super::filesystem::release(&roots, &job).unwrap_err().kind(),
+            super::filesystem::release(&roots, &job, None)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::WouldBlock
         );
         if start {
             super::filesystem::recover(&roots).unwrap();
         } else {
-            super::filesystem::undo(&roots, &job, false).unwrap();
+            super::filesystem::undo(&roots, &job, None, false).unwrap();
         }
         assert_eq!(digest(&job.original), *job.expected.as_ref().unwrap());
         assert_eq!(digest(&kept.join("ready")), job.output);
@@ -623,7 +626,7 @@ fn a_name_taken_on_the_way_back_returns_the_replacement() {
     let kept = journal_of(&roots, &job);
     fs::write(kept.join("undoing"), b"").unwrap();
     fs::write(&job.original, b"another film").unwrap();
-    let error = super::filesystem::undo(&roots, &job, false).unwrap_err();
+    let error = super::filesystem::undo(&roots, &job, None, false).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(digest(&job.destination), job.output);
     assert_eq!(fs::read(&job.original).unwrap(), b"another film");
@@ -655,7 +658,7 @@ fn a_receipt_holds_when_the_placed_file_s_times_and_mode_change() {
         Some(placed)
     );
     assert_eq!(
-        super::filesystem::release(&roots, &job).unwrap(),
+        super::filesystem::release(&roots, &job, None).unwrap(),
         job.expected.as_ref().unwrap().bytes
     );
     // The same bytes under another inode are not the placed file.
@@ -851,7 +854,7 @@ fn the_status_of_an_import_never_placed_reads_absent_while_its_folder_is_missing
     let (_area, roots, _) = fixture();
     let job = import_job(&roots, "New Film (2002)/New Film (2002).mkv", 0);
     let status = super::filesystem::receipt(&roots, &job).map(|_| ());
-    let release = super::filesystem::release(&roots, &job).map(|_| ());
+    let release = super::filesystem::release(&roots, &job, None).map(|_| ());
     for answer in [status, release] {
         assert_eq!(answer.unwrap_err().kind(), io::ErrorKind::NotConnected);
     }

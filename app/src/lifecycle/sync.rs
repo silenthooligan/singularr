@@ -1173,8 +1173,8 @@ pub async fn refresh_gauges(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 /// Refresh the gauges every 30 seconds. Started by the server on its own, so the numbers
 /// are there when the sync is switched off.
-pub fn spawn_gauges(pool: PgPool) -> JoinHandle<()> {
-    tokio::spawn(gauges_loop(pool))
+pub fn spawn_gauges(pool: PgPool, placement: Option<std::path::PathBuf>) -> JoinHandle<()> {
+    tokio::spawn(gauges_loop(pool, placement))
 }
 
 /// The key of the movie folders' scan in the job runtime.
@@ -1235,12 +1235,15 @@ impl Handler for FolderScan {
     }
 }
 
-async fn gauges_loop(pool: PgPool) {
+async fn gauges_loop(pool: PgPool, placement: Option<std::path::PathBuf>) {
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     loop {
         tick.tick().await;
         if let Err(e) = refresh_gauges(&pool).await {
             tracing::debug!(error = %e, "gauges were not refreshed");
+        }
+        if let Err(e) = crate::import::watch::gauges(&pool, placement.as_deref()).await {
+            tracing::warn!(error = %e, "the gauges of the library files were not refreshed");
         }
     }
 }

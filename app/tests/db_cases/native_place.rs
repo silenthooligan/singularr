@@ -458,6 +458,34 @@ async fn a_movie_and_one_episode_of_a_season_pack_are_copied_into_empty_slots() 
     fx.db.drop_db().await;
 }
 
+/// A run takes an import through every step that waits for nothing. It stops at the worker and at a
+/// wait, which it looks at once.
+#[tokio::test]
+async fn one_run_takes_a_download_to_the_worker_and_one_more_to_placed() {
+    let Some((fx, _top, _worker)) = with_worker("place_one_run").await else {
+        return;
+    };
+    feature_download(&fx, "films", "PAPB1").await;
+    let state = async || only(fx.pool()).await.0;
+    // Not switched on: named, and waiting for the owner.
+    let first = import::run(&fx.deps).await.unwrap();
+    let row = state().await;
+    assert_eq!((first.started, row.state.as_str()), (1, "named"), "{row:?}");
+    assert_eq!(row.wait_class.as_deref(), Some("read_only"), "{row:?}");
+    assert_eq!(import::run(&fx.deps).await.unwrap().moved, 0);
+    switch_on(&fx).await;
+    import::run(&fx.deps).await.unwrap();
+    assert_eq!(state().await.state, "placing");
+    assert_eq!(place_acts(&fx).await.len(), 1);
+    // The worker has it: another run changes nothing.
+    import::run(&fx.deps).await.unwrap();
+    assert_eq!(state().await.state, "placing");
+    deliver(&fx).await;
+    import::run(&fx.deps).await.unwrap();
+    assert_eq!(state().await.state, "placed");
+    fx.db.drop_db().await;
+}
+
 #[tokio::test]
 async fn a_worker_started_again_after_the_placement_answers_the_same_receipt() {
     let Some((fx, top, worker)) = with_worker("place_restart").await else {

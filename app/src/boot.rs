@@ -210,7 +210,13 @@ async fn serve_owner() -> Result<(), String> {
         }),
     );
     announce_sign_in(&sign_in).await;
-    let gauges = sync::spawn_gauges(pool.clone());
+    let gauges = sync::spawn_gauges(
+        pool.clone(),
+        config
+            .placement_socket
+            .clone()
+            .map(std::path::PathBuf::from),
+    );
     let (requested, mut requests) = tokio::sync::watch::channel(0);
     let (applied, _) = tokio::sync::watch::channel(-1);
     let updates = Arc::new(ConnectionUpdates {

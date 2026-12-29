@@ -10,7 +10,8 @@
 //!   grab's facts in one transaction: a second pass, a restart or a second process finds the row
 //!   and writes nothing ([`store::start`]).
 //! - **The pass.** `singularr:imports` (kind `import.pass`) every 15 s while the sync runs, and at
-//!   once after a `download_completed`. It moves each open import one step. A step reads what it
+//!   once after a `download_completed` and after the end of a placement. The job goes on with an
+//!   import it moved until one waits ([`run`]); [`pass`] moves each one step. A step reads what it
 //!   needs, then writes its result by compare and set on the import's revision, its row locked
 //!   with `FOR UPDATE SKIP LOCKED`, with its events: a step another writer passed writes nothing.
 //! - **Holds.** An archived library, one no longer Native, one without a Plex section; a
@@ -44,6 +45,7 @@ pub mod server;
 pub mod store;
 pub mod subtitles;
 pub mod upgrade;
+pub mod watch;
 
 use self::decide::{Found, Verdict};
 use self::examine::Exam;
@@ -56,8 +58,10 @@ use crate::catalog::model::TitleKind;
 use crate::core::config::Config;
 use crate::core::error::AppError;
 use crate::core::journal::{Journal, NewEvent, event};
+use crate::core::outbox::{ACT_CONFIRMED, ACT_FAILED};
 use crate::core::runtime::{self, Cx, Done, Failed, Handler};
 use crate::core::units;
+use crate::engines::access::PLACEMENT;
 use crate::metadata::MetadataProvider;
 use crate::metadata::service::ProviderSet;
 use crate::policy::PolicyHandle;
@@ -114,6 +118,8 @@ pub const PACKED: &str = "Archives not unpacked yet";
 const RETRY_COOLDOWN: i64 = 30;
 /// How long an import waits for a tool to unpack a torrent's archives, in minutes.
 const UNPACKING: i64 = 10;
+/// Steps a run takes with one import: every state from its record to its read-back, and a few more.
+const STEPS: usize = 12;
 /// How long a pass starts steps: past it, the imports left wait for the next pass.
 const BUDGET: Duration = Duration::from_secs(60);
 
@@ -305,6 +311,16 @@ impl Report {
 /// download a confirmed grab names, then one step for each
 /// open import due a look, those looked at longest ago first, until the pass's time budget.
 pub async fn pass(deps: &ImportDeps) -> Result<Report, sqlx::Error> {
+    over(deps, 1).await
+}
+
+/// The same, and on with each import it moved while its next step waits for nothing: a finished
+/// download comes from its record to its placement in one run.
+pub async fn run(deps: &ImportDeps) -> Result<Report, sqlx::Error> {
+    over(deps, STEPS).await
+}
+
+async fn over(deps: &ImportDeps, steps: usize) -> Result<Report, sqlx::Error> {
     // What the owner switched since the last pass, the placement worker's `place` among it.
     deps.access.load(&deps.pool).await?;
     let mut tx = deps.journal.begin(&deps.pool).await?;
@@ -335,15 +351,26 @@ pub async fn pass(deps: &ImportDeps) -> Result<Report, sqlx::Error> {
     if let Err(e) = changes::pass(deps).await {
         tracing::warn!(error = %e, "the pass over changed library files did not finish");
     }
+    if let Err(e) = watch::check(deps).await {
+        tracing::warn!(error = %e, "the check of the kept files did not finish");
+    }
     let begun = std::time::Instant::now();
     let listings = decide::Listings::default();
     for row in store::take_open(&deps.pool, BATCH).await? {
-        if begun.elapsed() > BUDGET {
-            break;
-        }
-        store::looked(&deps.pool, row.id).await?;
-        if step(deps, &row, &listings).await? {
+        let mut due = Some(row);
+        for _ in 0..steps {
+            let Some(row) = due.take().filter(|_| begun.elapsed() <= BUDGET) else {
+                break;
+            };
+            store::looked(&deps.pool, row.id).await?;
+            if !step(deps, &row, &listings).await? {
+                break;
+            }
             report.moved += 1;
+            // The worker has a file in hand: the end of its act asks for the next run.
+            due = store::due(&deps.pool, row.id)
+                .await?
+                .filter(|r| r.state != "placing" && r.wait_class.is_none());
         }
     }
     // After the steps: a file they placed gets its subtitles now.
@@ -1735,7 +1762,7 @@ pub async fn views(pool: &PgPool, rows: &[ImportRow]) -> Result<Vec<ImportView>,
         .collect())
 }
 
-/// `import.pass`: one pass of the imports ([`pass`]), its writes fenced by the run's lease.
+/// `import.pass`: one run of the imports ([`run`]), its writes fenced by the run's lease.
 pub struct ImportJob(pub ImportDeps);
 
 #[async_trait]
@@ -1745,7 +1772,7 @@ impl Handler for ImportJob {
             journal: self.0.journal.fenced(Arc::new(cx.lease)),
             ..self.0.clone()
         };
-        match pass(&deps).await {
+        match run(&deps).await {
             Ok(report) => Ok(Done::from(report.line())),
             Err(e) => {
                 tracing::warn!(error = %e, "the import pass did not finish");
@@ -1755,13 +1782,16 @@ impl Handler for ImportJob {
     }
 }
 
-/// Ask for a pass at once after each `download_completed`.
+/// Ask for a run at once after each `download_completed` and once a placement ended, well or not.
 pub fn spawn_trigger(pool: PgPool, journal: &Journal) -> JoinHandle<()> {
     let mut events = journal.subscribe();
     tokio::spawn(async move {
         loop {
             match events.recv().await {
                 Ok(e) if e.kind == "download_completed" => {}
+                Ok(e)
+                    if matches!(e.kind.as_str(), ACT_CONFIRMED | ACT_FAILED)
+                        && e.body["integration"] == PLACEMENT => {}
                 Ok(_) => continue,
                 Err(RecvError::Lagged(_)) => {}
                 Err(RecvError::Closed) => return,

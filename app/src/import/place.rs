@@ -79,7 +79,7 @@ pub(super) use singularr_platform::placement::socket as wire;
 /// Placement needs the worker's Unix socket: elsewhere every call says so.
 #[cfg(not(target_os = "linux"))]
 pub(super) mod wire {
-    use singularr_platform::placement::{FileChange, Placement, Receipt, SubtitleFile};
+    use singularr_platform::placement::{FileChange, Placement, Receipt, Standing, SubtitleFile};
     use std::io::{Error, Result};
     use std::path::{Path, PathBuf};
 
@@ -100,16 +100,22 @@ pub(super) mod wire {
     pub fn receipt(_: &Path, _: &Placement) -> Result<Option<Receipt>> {
         none()
     }
-    pub fn release(_: &Path, _: &Placement) -> Result<u64> {
+    pub fn release(_: &Path, _: &Placement, _: Option<&Standing>) -> Result<u64> {
         none()
     }
-    pub fn undo(_: &Path, _: &Placement, _: bool) -> Result<bool> {
+    pub fn undo(_: &Path, _: &Placement, _: Option<&Standing>, _: bool) -> Result<bool> {
         none()
     }
     pub fn change(_: &Path, _: &FileChange, _: bool) -> Result<bool> {
         none()
     }
     pub fn undo_change(_: &Path, _: &FileChange, _: bool) -> Result<bool> {
+        none()
+    }
+    pub fn intact(_: &Path, _: &Placement) -> Result<bool> {
+        none()
+    }
+    pub fn intact_change(_: &Path, _: &FileChange) -> Result<bool> {
         none()
     }
     pub fn purge_change(_: &Path, _: &FileChange) -> Result<u64> {

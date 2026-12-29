@@ -31534,6 +31534,14 @@
             "type": "integer",
             "format": "int64"
           },
+          "checkedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the kept files were last read and found as they were, or not (`lost`)."
+          },
           "doneAt": {
             "type": [
               "string",
@@ -31577,7 +31585,7 @@
           },
           "state": {
             "type": "string",
-            "description": "`waiting`; `failed`: no file was moved; `done`: it can be taken back; `restoring`;\n`restored`; `removed`: the deleted files are gone."
+            "description": "`waiting`; `failed`: no file was moved; `done`: it can be taken back; `restoring`;\n`restored`; `lost`: the kept files are gone or changed and cannot be restored; `removed`:\nthe deleted files were removed."
           },
           "stopped": {
             "type": "boolean",
@@ -48567,6 +48575,14 @@
             "type": "integer",
             "format": "int64"
           },
+          "checkedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the kept file was last read and found as it was, or not (`lost`)."
+          },
           "edition": {
             "type": [
               "string",
@@ -48637,7 +48653,7 @@
           },
           "state": {
             "type": "string",
-            "description": "`kept`: the original can come back; `returning`; `returned`: it did, and the replacement's\nfile is kept in its place; `removed`: the original is gone."
+            "description": "`kept`: the original can come back; `returning`; `returned`: it did, and the replacement's\nfile is kept in its place; `lost`: the kept file is gone or changed, so nothing can come\nback; `removed`: the original was removed."
           },
           "title": {
             "type": "string"

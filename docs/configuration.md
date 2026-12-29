@@ -603,6 +603,26 @@ An address is never written to the log.
 IP geolocation by [DB-IP](https://db-ip.com), licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
+## Metrics
+
+`/metrics` answers in the Prometheus text format. Set `SINGULARR_METRICS_TOKEN` to ask for a bearer token. These describe what Singularr does to your files, from its own records, so a restart loses no count:
+
+| Metric | Labels | What it says |
+|---|---|---|
+| `singularr_library_files_total` | `library`, `change` | files `placed` (replacements included), `replaced`, `renamed`, `deleted`, `restored`, `removed` for good, and each `subtitle` written |
+| `singularr_file_acts` | `action`, `state` | changes `under_way`, and those the placement worker has not answered (`unanswered`) |
+| `singularr_file_acts_oldest_seconds` | | the age of the oldest of them. 0: none |
+| `singularr_file_acts_failed_total` | `action` | changes that failed |
+| `singularr_kept_files`, `singularr_kept_bytes` | `library` | replaced originals and deleted files that can be restored, and their size |
+| `singularr_kept_lost` | `library` | kept files that are missing or damaged. Anything above 0 needs a look |
+| `singularr_kept_stuck` | `library` | kept files past their days that could not be removed |
+| `singularr_kept_checked_seconds` | `library` | the longest time since a kept file was checked. Each is due every 6 hours |
+| `singularr_placement_up` | | 1 while the placement worker answers. Absent without one |
+| `singularr_automatic` | `library`, `work` | 1 where `search`, `upgrades`, `replace` or `subtitles` runs by itself |
+| `singularr_replacements_day`, `singularr_replacements_day_limit` | `library` | files replaced automatically in the last 24 hours, and the limit |
+| `singularr_imports`, `singularr_imports_waiting` | `state`, `why` | open imports, and what they wait for |
+| `singularr_subtitle_work` | `task` | subtitles being compared with the sound (`time`) or written by Whisper (`make`) |
+
 ## Guides
 
 Singularr reads the whole TRaSH Guides catalog for Radarr and Sonarr: custom formats, format

@@ -1,5 +1,5 @@
 //! Local IPC. Only the dedicated process needs writable library mounts or a recovery journal.
-use super::{FileChange, Placement, Receipt, SUBTITLE_BYTES, SubtitleFile, WriterRoots};
+use super::{FileChange, Placement, Receipt, SUBTITLE_BYTES, Standing, SubtitleFile, WriterRoots};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Error, Read, Write};
@@ -37,13 +37,25 @@ enum Request {
     Status {
         placement: Placement,
     },
+    /// `standing`: the title's file, when it is no longer the one placed.
     Release {
         placement: Placement,
+        #[serde(default)]
+        standing: Option<Standing>,
     },
     /// Take a replacement back. `begin` false only finishes one already begun.
     Undo {
         placement: Placement,
+        #[serde(default)]
+        standing: Option<Standing>,
         begin: bool,
+    },
+    /// Whether what a replacement retains, or a change set aside, is there and unchanged.
+    Intact {
+        placement: Placement,
+    },
+    IntactChange {
+        change: FileChange,
     },
     /// Move library files together. `begin` false only finishes a change already begun.
     Change {
@@ -287,13 +299,18 @@ pub fn receipt(socket: &Path, placement: &Placement) -> io::Result<Option<Receip
 }
 
 /// Release what a finished placement retains, once its installed file is still the one its
-/// receipt recorded. Answers the bytes of the original removed by this call (0 when an earlier
+/// receipt recorded, or the title has the file `standing` names. Answers the bytes of the original removed by this call (0 when an earlier
 /// call removed it).
-pub fn release(socket: &Path, placement: &Placement) -> io::Result<u64> {
+pub fn release(
+    socket: &Path,
+    placement: &Placement,
+    standing: Option<&Standing>,
+) -> io::Result<u64> {
     match request(
         socket,
         Request::Release {
             placement: placement.clone(),
+            standing: standing.cloned(),
         },
     )? {
         Reply::Released { bytes } => Ok(bytes),
@@ -310,14 +327,20 @@ pub fn release(socket: &Path, placement: &Placement) -> io::Result<u64> {
     }
 }
 
-/// Take a replacement back: its original returns to the library, its own file stays in the
-/// journal. True once it did, false while the worker is at it. `begin` false starts nothing and
+/// Take a replacement back: its original returns to the library, and the file in its place
+/// (`standing` where it is no longer the one placed) stays in the journal. True once it did, false while the worker is at it. `begin` false starts nothing and
 /// only finishes what was begun. A definite no is `InvalidData`, one never begun `NotConnected`.
-pub fn undo(socket: &Path, placement: &Placement, begin: bool) -> io::Result<bool> {
+pub fn undo(
+    socket: &Path,
+    placement: &Placement,
+    standing: Option<&Standing>,
+    begin: bool,
+) -> io::Result<bool> {
     match request(
         socket,
         Request::Undo {
             placement: placement.clone(),
+            standing: standing.cloned(),
             begin,
         },
     )? {
@@ -360,6 +383,19 @@ pub fn change(socket: &Path, change: &FileChange, begin: bool) -> io::Result<boo
 pub fn undo_change(socket: &Path, change: &FileChange, begin: bool) -> io::Result<bool> {
     let change = change.clone();
     moved(request(socket, Request::UndoChange { change, begin })?)
+}
+
+/// Whether what a replacement retains is there and unchanged. A definite no is `InvalidData`, one
+/// the worker never had `NotConnected`. False while the worker is at it.
+pub fn intact(socket: &Path, placement: &Placement) -> io::Result<bool> {
+    let placement = placement.clone();
+    moved(request(socket, Request::Intact { placement })?)
+}
+
+/// The same of the files a change set aside.
+pub fn intact_change(socket: &Path, change: &FileChange) -> io::Result<bool> {
+    let change = change.clone();
+    moved(request(socket, Request::IntactChange { change })?)
 }
 
 /// Remove for good the files a change set aside. Answers the bytes this call removed.
@@ -551,22 +587,24 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
             }
         },
         // Only a definite answer is one to review, as for a status: any other error may pass.
-        Request::Undo { placement, begin } => {
-            match super::filesystem::undo(roots, &placement, begin) {
-                Ok(()) => Reply::Undone,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
-                Err(e) if e.kind() == io::ErrorKind::NotConnected => Reply::Absent,
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => Reply::Review {
+        Request::Undo {
+            placement,
+            standing,
+            begin,
+        } => match super::filesystem::undo(roots, &placement, standing.as_ref(), begin) {
+            Ok(()) => Reply::Undone,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Reply::Absent,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Reply::Review {
+                message: e.to_string(),
+            },
+            Err(e) => {
+                tracing::warn!(placement = %placement.id, error = %e, "an original was not brought back");
+                Reply::Unread {
                     message: e.to_string(),
-                },
-                Err(e) => {
-                    tracing::warn!(placement = %placement.id, error = %e, "an original was not brought back");
-                    Reply::Unread {
-                        message: e.to_string(),
-                    }
                 }
             }
-        }
+        },
         Request::Change { change, begin } => settled(
             change.id,
             super::moves::change(roots, &change, begin),
@@ -587,7 +625,20 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
             super::subtitles::subtitle(roots, &subtitle, &content),
             |()| Reply::Changed,
         ),
-        Request::Release { placement } => match super::filesystem::release(roots, &placement) {
+        Request::Intact { placement } => settled(
+            placement.id,
+            super::filesystem::intact(roots, &placement),
+            |()| Reply::Changed,
+        ),
+        Request::IntactChange { change } => {
+            settled(change.id, super::moves::intact(roots, &change), |()| {
+                Reply::Changed
+            })
+        }
+        Request::Release {
+            placement,
+            standing,
+        } => match super::filesystem::release(roots, &placement, standing.as_ref()) {
             Ok(bytes) => Reply::Released { bytes },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Reply::Pending,
             Err(e) if e.kind() == io::ErrorKind::NotConnected => Reply::Absent,

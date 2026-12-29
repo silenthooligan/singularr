@@ -15,7 +15,9 @@ change settings or behavior.
 - Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set
 - Automatic search for upgrades, and automatic replacement of a movie or episode file with a better one, within a daily limit
-- **Replaced files** lists each original and can bring it back
+- **Replaced files** lists each original and can bring it back, also after Tdarr or another tool re-encoded or renamed the new file
+- Kept originals and deleted files are checked every few hours. One that can no longer be restored is shown at once.
+- `/metrics` counts every change to your library files, what is kept for recovery, and changes that failed or still wait
 - Import a finished download by hand from **Downloads**, or say what its files are when they could not be matched
 - A torrent that another tool unpacked in its folder is imported. One with only archives waits ten minutes for that.
 - Rename a title's files to your file rule, or delete them, from its page in a library Singularr manages. Subtitles go with their video, and each change can be taken back.
