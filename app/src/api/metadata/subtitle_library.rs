@@ -142,7 +142,7 @@ pub(super) async fn inventory(
                    coalesce(nullif(c.arr_edition,''),c.edition_label) AS edition,
                    c.season_number,c.episode_numbers,c.size_bytes,c.media_info,
                    EXISTS (SELECT 1 FROM title_server ts WHERE ts.server=c.engine AND ts.library_id=c.library_id
-                             AND ts.title_id=c.title_id AND ts.rating_key=c.engine_title_id::text
+                             AND ts.title_id=c.title_id AND ts.item_number=c.engine_title_id
                              AND CASE WHEN t.kind='movie' THEN c.engine_file_id=ANY(ts.readable_movie_parts)
                                       ELSE c.engine_file_id=ANY(ts.readable_episode_parts) END) AS readable
              FROM defined_plex_sections p JOIN defined_libraries d ON d.id=p.id

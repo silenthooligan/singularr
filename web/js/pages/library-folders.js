@@ -2,7 +2,7 @@
    music, home videos and other videos. Only the mount the installation declares for the kind is browsable; the mount
    says where it comes from, as settings do. A folder that is read is read once: it may not be, hold or lie in another
    folder of the library or of another library of a read kind (`others`: their names and folders). A destination of a
-   movie or show library linked to a Plex section names its Plex folder: the folder as Plex sees it, one of the section's
+   movie or show library linked to a media server section names its server folder: the folder as Plex sees it, one of the section's
    locations or a folder below one (the destination's own path by default when Plex lists it). Without one, Plex is
    asked to scan the whole section. */
 (() => {
@@ -36,10 +36,10 @@
     const outside = d => mountRoot != null && trimmed(d.root) !== trimmed(mountRoot);
     /* A folder Plex lists: one of the section's locations, or a folder below one. */
     const listed = path => locations.some(l => { const t = trimmed(l); return trimmed(path) === t || trimmed(path).startsWith(t === '/' ? '/' : t + '/'); });
-    /* The Plex folders a destination may name: the section's locations, its own path when Plex lists it, and the one
+    /* The server folders a destination may name: the section's locations, its own path when Plex lists it, and the one
        it names. */
     const plexChoices = d => [...new Set([...locations.map(trimmed), ...(listed(pathOf(d)) ? [trimmed(pathOf(d))] : []), ...(d.plexFolder ? [d.plexFolder] : [])])];
-    /* A destination without a Plex folder takes its own path when Plex lists it; one that names a folder the section
+    /* A destination without a server folder takes its own path when Plex lists it; one that names a folder the section
        no longer lists takes that default again. */
     const settle = d => {
       if (d.plexFolder && !listed(d.plexFolder)) d.plexFolder = undefined;
@@ -71,7 +71,7 @@
     function drawSelected() {
       const plex = imports(kind) && locations.length;
       selected.innerHTML = String(html`${chosen.map((d,i) => html`<li><code>${pathOf(d)}</code>${outside(d) ? html`<span class="tone-warn" title="Outside the mount">Unavailable</span>` : ''}
-        ${plex ? html`<label class="mq-field"><span>Plex folder</span><select class="mq-input" data-plex-folder="${i}" aria-label="Plex folder for ${pathOf(d)}">
+        ${plex ? html`<label class="mq-field"><span>Server folder</span><select class="mq-input" data-plex-folder="${i}" aria-label="Server folder for ${pathOf(d)}">
           <option value="">Whole section</option>${plexChoices(d).map(f => html`<option value="${f}">${f}</option>`)}</select></label>` : ''}
         ${i ? html`<button class="mq-btn mq-btn--sm" type="button" data-up="${i}" aria-label="Move ${pathOf(d)} earlier">Move up</button>` : ''}
         <button class="mq-btn mq-btn--sm" type="button" data-remove="${i}" aria-label="Remove ${pathOf(d)}">Remove</button></li>`)}`);
@@ -177,7 +177,7 @@
     browse();
     return {
       value: () => chosen.map(({root, relative, plexFolder}) => (plexFolder && imports(kind) && locations.length ? {root, relative, plexFolder} : {root, relative})),
-      /* The folders of the linked Plex section as Plex sees them; none without a section. */
+      /* The folders of the linked media server section as Plex sees them; none without a section. */
       setLocations(next) {
         locations = (next || []).filter(l => typeof l === 'string' && l.startsWith('/'));
         chosen.forEach(settle);

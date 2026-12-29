@@ -125,7 +125,7 @@
           : pathField?.source === 'environment' ? 'The deployment sets the path with SINGULARR_MANAGEMENT_PATH.'
           : 'This account can view the current setup path.';
         body.innerHTML = String(html`<fieldset class="su-paths-choice"><legend class="sr">Management path</legend>
-          ${[['native', 'Singularr chooses releases, sends downloads and places files when import is enabled. Connect an indexer, a download client and Plex.'],
+          ${[['native', 'Singularr chooses releases, sends downloads and places files when import is enabled. Connect an indexer, a download client and a media server.'],
              ['connected', MQ.connectedSetup.enabled() ? 'Radarr manages movies and Sonarr manages shows. Review them from Singularr.' : 'Radarr and Sonarr keep the catalog, search and import']].map(([value, copy]) => html`
             <label class="su-path-card"><input type="radio" name="managementPath" value="${value}"${raw(picked === value ? ' checked' : '')}>
             <span><b>${pathNames[value]}</b><small>${copy}</small></span></label>`)}
@@ -139,7 +139,7 @@
             <span class="su-need-links">${incomplete.map(i => html`<a class="mq-chip" data-incomplete-manager="${i.id}" href="${MQ.to('settings', null, {tab:'integrations',service:i.id,open:i.id})}">Manage ${i.name} · ${i.id}</a>`)}</span></div>` : ''}
           <details class="su-helpers">
             <summary>Music, subtitles, retention and cleanup</summary>
-            <p>On either path, you can browse the music in Plex. Use separate tools to download new albums, apply retention rules or clean up downloads automatically. The search for missing subtitles is on <b>Subtitles</b>.</p>
+            <p>On either path, you can browse the music on the media server. Use separate tools to download new albums, apply retention rules or clean up downloads automatically. The search for missing subtitles is on <b>Subtitles</b>.</p>
             <p>Choosing a path leaves write access unchanged. Check each service in Settings → Integrations.</p>
           </details>
           <div role="alert" data-path-error></div>`);
@@ -318,7 +318,7 @@
           columns: [
             { key: 'name', label: 'Library', always: true, m: 'main', render: l => html`<span class="su-lib">${icon(l.kind, 'mq-icon--sm')}<span class="mq-cell-two"><b>${l.name}</b><small>${MQ.join([l.name === KIND[l.kind] ? '' : KIND[l.kind] || humanize(l.kind), held(l), fmt.size(l.size)], ' · ')}</small></span></span>` },
             { key: 'manager', label: 'Manager', m: 'side', render: l => setup.media(l) ? setup.owner(l, name) : (l.manager ? name(l.manager) : l.management === 'native' ? 'Singularr' : html`<span class="muted">None</span>`) },
-            { key: 'folders', label: 'Folders', m: 'sub', sort: false, td: 'c-wrap', render: l => setup.media(l) ? html`<span class="su-paths">${l.plexKey ? `Plex section ${l.plexKey}` : 'No linked section'}
+            { key: 'folders', label: 'Folders', m: 'sub', sort: false, td: 'c-wrap', render: l => setup.media(l) ? html`<span class="su-paths">${l.plexKey ? MQ.sectionName(l.plexKey) : 'No linked section'}
               <small>${l.manager ? 'Folders in ' + setup.owner(l,name) : l.ownerDefined && l.roots?.length ? 'Destination · ' + l.roots.join(', ') : 'No destination assigned'}</small></span>` : html`<span class="su-paths">${(l.locations || []).map((p, n) => html`<code>${p}</code>${l.manager && l.roots?.[n] && l.roots[n] !== p ? html`<span class="muted"> as ${l.roots[n]}</span>` : ''}`)}</span>` },
             ...(setup.desktop() && MQ.permits('settings') ? [{key:'setup', label:'Setup', sort:false, render:l => html`<div class="st-folder-actions">
               <a class="mq-btn mq-btn--sm" href="${edit(setup.media(l) && MQ.folderRoutes() ? {tab:'folders', library:l.id} : {open:l.id})}">Folders</a>

@@ -39,7 +39,7 @@ async fn with_plex(name: &str) -> Option<(Fx, Folder, Worker, ImportDeps)> {
 
 /// The Plex folder a library's destination names.
 #[derive(Clone, Copy)]
-enum PlexFolder<'a> {
+pub(super) enum PlexFolder<'a> {
     /// The destination's own path: Plex sees the library where the workspace does.
     Same,
     /// None: Plex is asked to scan the whole section.
@@ -61,6 +61,18 @@ async fn library_at(
     kind: &str,
     relative: &str,
     section: &str,
+    plex: PlexFolder<'_>,
+) {
+    library_on(fx, id, kind, relative, ("plex", section), plex).await;
+}
+
+/// The same, bound to a section of the server with this integration id.
+async fn library_on(
+    fx: &Fx,
+    id: &str,
+    kind: &str,
+    relative: &str,
+    (source, section): (&str, &str),
     plex: PlexFolder<'_>,
 ) {
     let root = if kind == "movie" {
@@ -85,7 +97,7 @@ async fn library_at(
         "choices": {"displayName": format!("Native {id}"), "mode": "native", "manager": null,
                     "profile": profile, "visible": true},
         "destinations": [destination],
-        "plexSource": {"source": "plex", "machine": "m1", "section": section, "kind": kind}});
+        "plexSource": {"source": source, "machine": "m1", "section": section, "kind": kind}});
     sqlx::query("INSERT INTO defined_libraries(id, creation_key, definition) VALUES ($1, $1, $2)")
         .bind(id)
         .bind(definition)
@@ -143,8 +155,13 @@ async fn placed_movie(fx: &Fx, hash: &str) {
 
 /// The same, the destination's Plex folder `plex`.
 async fn placed_movie_at(fx: &Fx, hash: &str, plex: PlexFolder<'_>) {
+    placed_movie_on(fx, hash, ("plex", "1"), plex).await;
+}
+
+/// The same, its library on a section of the server with this integration id.
+pub(super) async fn placed_movie_on(fx: &Fx, hash: &str, at: (&str, &str), plex: PlexFolder<'_>) {
     switch_on(fx).await;
-    library_at(fx, "films", "movie", "Films", "1", plex).await;
+    library_on(fx, "films", "movie", "Films", at, plex).await;
     video(&fx.downloads.join(FILM).join(format!("{FILM}.mkv")));
     grab(fx, &film("films", hash), "confirmed", true).await;
     request(fx, hash, "films", "movie", 4242, None).await;
@@ -157,8 +174,13 @@ async fn placed_movie_at(fx: &Fx, hash: &str, plex: PlexFolder<'_>) {
 
 /// Episode 2 of a season pack, grabbed for the request, downloaded and placed.
 async fn placed_episode(fx: &Fx, hash: &str) {
+    placed_episode_on(fx, hash, ("plex", "2")).await;
+}
+
+/// The same, its library on a section of the server with this integration id.
+pub(super) async fn placed_episode_on(fx: &Fx, hash: &str, at: (&str, &str)) {
     switch_on(fx).await;
-    library(fx, "series", "show", "Series", "2").await;
+    library_on(fx, "series", "show", "Series", at, PlexFolder::Same).await;
     for n in 1..=3 {
         video(&fx.downloads.join(SHOW).join(format!(
             "Fixture.Show.S01E0{n}.1080p.WEB-DL.DDP5.1.H.264-GRP.mkv"
@@ -187,7 +209,7 @@ async fn placed_episode(fx: &Fx, hash: &str) {
 }
 
 /// The import's state and its files' states: `import:file,file`.
-async fn states(fx: &Fx) -> Vec<String> {
+pub(super) async fn states(fx: &Fx) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT i.state || ':' || string_agg(f.state, ',' ORDER BY f.ordinal)
            FROM native_imports i JOIN native_import_files f ON f.import_id = i.id
@@ -199,7 +221,7 @@ async fn states(fx: &Fx) -> Vec<String> {
 }
 
 /// The placed file as Plex lists its part: the name, the path and the bytes.
-async fn placed_file(fx: &Fx) -> (String, String, i64) {
+pub(super) async fn placed_file(fx: &Fx) -> (String, String, i64) {
     let (destination, bytes): (String, i64) = sqlx::query_as(
         "SELECT destination, (receipt->'output'->>'bytes')::bigint FROM native_import_files
           WHERE state IN ('placed', 'in_server') ORDER BY import_id, ordinal LIMIT 1",
@@ -212,7 +234,7 @@ async fn placed_file(fx: &Fx) -> (String, String, i64) {
 }
 
 /// The read-back's schedule began `seconds` ago, and the next pass looks at once.
-async fn started_ago(fx: &Fx, seconds: i64) {
+pub(super) async fn started_ago(fx: &Fx, seconds: i64) {
     sqlx::query(
         "UPDATE native_import_files SET placed_at = now() - make_interval(secs => $1::float8)
           WHERE placed_at IS NOT NULL",
@@ -332,7 +354,7 @@ fn sent_to_plex(fx: &Fx) -> Vec<String> {
         .collect()
 }
 
-async fn count(fx: &Fx, sql: &str) -> i64 {
+pub(super) async fn count(fx: &Fx, sql: &str) -> i64 {
     sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string()))
         .fetch_one(fx.pool())
         .await
@@ -340,7 +362,7 @@ async fn count(fx: &Fx, sql: &str) -> i64 {
 }
 
 /// The import's wait and how far its next look is, in seconds.
-async fn wait(fx: &Fx) -> (Option<String>, i64) {
+pub(super) async fn wait(fx: &Fx) -> (Option<String>, i64) {
     sqlx::query_as(
         "SELECT wait_reason, coalesce(extract(epoch FROM next_look_at - now())::bigint, -1)
            FROM native_imports ORDER BY id LIMIT 1",
@@ -350,7 +372,7 @@ async fn wait(fx: &Fx) -> (Option<String>, i64) {
     .unwrap()
 }
 
-async fn request_state(fx: &Fx) -> String {
+pub(super) async fn request_state(fx: &Fx) -> String {
     native_requests::pass(&fx.st).await.unwrap();
     sqlx::query_scalar("SELECT state FROM native_requests WHERE intent_id = $1")
         .bind(INTENT)
@@ -750,14 +772,14 @@ async fn a_folder_outside_the_section_sends_no_scan_and_says_why() {
             .unwrap();
     assert_eq!(
         (state.as_str(), error.as_deref()),
-        ("failed", Some("Folder outside the Plex library"))
+        ("failed", Some("Folder outside the server's library"))
     );
     assert!(sent_to_plex(&fx).iter().all(|c| !c.contains("/refresh")));
     started_ago(&fx, 20).await;
     import::pass(&deps).await.unwrap();
     assert_eq!(
         wait(&fx).await.0.as_deref(),
-        Some("Folder outside the Plex library")
+        Some("Folder outside the server's library")
     );
     fx.db.drop_db().await;
 }
@@ -932,7 +954,7 @@ async fn scan_on(fx: &Fx) {
 }
 
 /// The scan acts: id, state and the folder asked (null: the whole section).
-async fn scans(fx: &Fx) -> Vec<(i64, String, Value)> {
+pub(super) async fn scans(fx: &Fx) -> Vec<(i64, String, Value)> {
     sqlx::query_as(
         "SELECT id, state, request->'folder' FROM acts WHERE action = 'scan' ORDER BY id",
     )
@@ -1963,7 +1985,10 @@ async fn a_plex_folder_outside_the_section_s_folders_is_refused_at_save() {
     };
     let (status, _, problem) = create("plex-folder-1", films(Some("/elsewhere/films"))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
-    assert!(problem.to_string().contains("Plex folder"), "{problem}");
+    assert!(
+        problem.to_string().contains("media server section"),
+        "{problem}"
+    );
     // The same folder twice, with two Plex folders, or with one and none.
     for (key, second) in [
         ("plex-folder-3", Some("/plexdata/films/a")),
@@ -2028,7 +2053,10 @@ async fn a_plex_folder_outside_the_section_s_folders_is_refused_at_save() {
         StatusCode::BAD_REQUEST,
         "changed destination: {problem}"
     );
-    assert!(problem.to_string().contains("Plex folder"), "{problem}");
+    assert!(
+        problem.to_string().contains("media server section"),
+        "{problem}"
+    );
     // Another section: every destination is read against its folders.
     let other = definition(
         "Native films",
@@ -2041,7 +2069,10 @@ async fn a_plex_folder_outside_the_section_s_folders_is_refused_at_save() {
         StatusCode::BAD_REQUEST,
         "changed section: {problem}"
     );
-    assert!(problem.to_string().contains("Plex folder"), "{problem}");
+    assert!(
+        problem.to_string().contains("media server section"),
+        "{problem}"
+    );
     // Unlinked, a destination may not name a Plex folder.
     let (status, _, problem) = update(
         count(&fx, &revision_sql).await,
@@ -2055,7 +2086,9 @@ async fn a_plex_folder_outside_the_section_s_folders_is_refused_at_save() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "unlinked: {problem}");
     assert!(
-        problem.to_string().contains("Choose a Plex section"),
+        problem
+            .to_string()
+            .contains("Choose a media server section"),
         "{problem}"
     );
     // A destination outside today's mount, saved before the mount changed: setting its Plex

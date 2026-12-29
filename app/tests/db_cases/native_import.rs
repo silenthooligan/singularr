@@ -990,7 +990,7 @@ async fn a_library_without_a_plex_section_holds_the_import() {
         (
             "found",
             Some("no_plex_section"),
-            Some("Needs a Plex section")
+            Some("Needs a media server library")
         )
     );
     fx.db.drop_db().await;
@@ -2120,7 +2120,10 @@ async fn a_stop_the_owner_can_act_on_needs_attention() {
     settle(&fx.deps).await;
     let app = routes::router(fx.st.clone());
     let row = queue_row(&app, "ADAD1").await;
-    assert_eq!(row["attention"]["reason"], "Needs a Plex section", "{row}");
+    assert_eq!(
+        row["attention"]["reason"], "Needs a media server library",
+        "{row}"
+    );
     assert_eq!(row["import"]["expected"], false, "{row}");
     assert!(stages(&row).iter().any(|s| s == "attention"), "{row}");
     let (status, _, summary) = call(&app, "GET", "/api/v1/summary", OWNER, None).await;

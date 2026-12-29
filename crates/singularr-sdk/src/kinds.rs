@@ -1326,6 +1326,9 @@ pub struct EpisodeInventory {
     pub complete_versions: bool,
     pub files: Vec<ServerFile>,
     pub readable_shows: std::collections::HashSet<String>,
+    /// The episodes of each show that have a file, by the show's key: for a server whose shows do
+    /// not count them so themselves.
+    pub episode_counts: Option<std::collections::HashMap<String, i64>>,
 }
 
 /// Only the subtitle facts needed by the library. Never retain the server's stream URL.
@@ -1645,6 +1648,11 @@ pub trait MediaServer: Send + Sync {
     async fn sections(&self) -> Result<Vec<ServerSection>, EngineError>;
     /// The movies or shows of a movie or show section.
     async fn items(&self, section: &ServerSection) -> Result<Vec<ServerItem>, EngineError>;
+    /// The same for a section a library Singularr runs itself stands for: each movie with its
+    /// files, which an adapter may leave out of [`MediaServer::items`].
+    async fn library_items(&self, section: &ServerSection) -> Result<Vec<ServerItem>, EngineError> {
+        self.items(section).await
+    }
     /// The files of the episodes of a show section, each under its show's key, in one listing
     /// of the section's episodes. `None` for a server whose adapter does not read them.
     async fn episode_files(

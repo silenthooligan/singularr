@@ -6,7 +6,7 @@ use super::arr;
 use super::clients;
 use super::jellyfin::{self, Dialect};
 use super::model::{EngineStatus, IntegrationView, ShadowParseRequest, ShadowParseResponse};
-use super::plex::{self, Plex};
+use super::plex;
 use super::seerr;
 use super::store;
 use super::tautulli::{self, Tautulli};
@@ -27,7 +27,7 @@ use crate::guides::source as guides;
 use crate::policy::{ActivePolicy, first_lane_of_arr};
 use crate::releases::service::{differences, reading_of};
 use serde_json::json;
-use singularr_connector_servers as servers;
+use singularr_connector_servers::{self as servers, LibraryServer};
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -62,8 +62,8 @@ pub struct EngineSet {
     /// The media servers that are configured (Plex, Jellyfin, Emby), in the configuration's
     /// order.
     pub media_servers: Vec<Arc<dyn MediaServer>>,
-    /// The Plex servers among them, as the Native import reads and scans them (part 3).
-    pub plexes: Vec<Arc<Plex>>,
+    /// The same servers as the library of an import reads and scans them.
+    pub library_servers: Vec<Arc<dyn LibraryServer>>,
     /// The processing services that are configured: workers and bridges.
     pub processors: Vec<Arc<dyn Processor>>,
     /// The play history plays are imported from (Tautulli), when it is configured.
@@ -224,7 +224,7 @@ impl servers::Endpoints for ConfiguredServer<'_> {
     fn plex(&self) -> Option<Arc<dyn servers::PlexEndpoint>> {
         Some(Arc::new(plex::Configured::new(self.0, self.1.clone())?))
     }
-    fn alternate(&self, dialect: Dialect) -> Option<Arc<dyn servers::Endpoint>> {
+    fn alternate(&self, dialect: Dialect) -> Option<Arc<dyn servers::ActEndpoint>> {
         Some(Arc::new(jellyfin::Configured::new(
             self.0,
             dialect,
@@ -237,7 +237,7 @@ fn media_server(
     m: &MediaServerConfig,
     config: &Config,
     out: &Outbound,
-    plexes: &mut Vec<Arc<Plex>>,
+    libraries: &mut Vec<Arc<dyn LibraryServer>>,
 ) -> Option<Arc<dyn MediaServer>> {
     let web = if m.kind == MediaServerKind::Plex {
         config.plex_web_url.as_str()
@@ -246,9 +246,7 @@ fn media_server(
     };
     let server =
         (media_registration(m.kind).connect)(m.id.clone(), web, &ConfiguredServer(m, out))?;
-    if let Some(plex) = server.plex() {
-        plexes.push(plex);
-    }
+    libraries.push(server.library());
     Some(server.reader())
 }
 
@@ -409,9 +407,9 @@ impl EngineSet {
             }
         }
         let mut media_servers: Vec<Arc<dyn MediaServer>> = Vec::new();
-        let mut plexes = Vec::new();
+        let mut library_servers = Vec::new();
         for m in &config.media_servers {
-            let server = media_server(m, config, out, &mut plexes);
+            let server = media_server(m, config, out, &mut library_servers);
             slots.push(EngineSlot {
                 id: m.id.clone(),
                 kind: m.kind.as_str().to_string(),
@@ -478,7 +476,7 @@ impl EngineSet {
             .and(config.placement_socket.as_ref())
             .map(std::path::PathBuf::from);
         set.media_servers = media_servers;
-        set.plexes = plexes;
+        set.library_servers = library_servers;
         set.play_history = play_history;
         set.feeds = super::feeds::Sources::beside(indexers.clone());
         set.indexers = indexers;
@@ -503,7 +501,7 @@ impl EngineSet {
             download_clients: download_clients.into_iter().collect(),
             request_sites: Vec::new(),
             media_servers: Vec::new(),
-            plexes: Vec::new(),
+            library_servers: Vec::new(),
             processors: Vec::new(),
             play_history: None,
             indexers: Vec::new(),
@@ -549,6 +547,11 @@ impl EngineSet {
     /// The media server of an integration, when it is configured.
     pub fn media_server_of(&self, id: &str) -> Option<&Arc<dyn MediaServer>> {
         self.media_servers.iter().find(|s| s.id() == id)
+    }
+
+    /// The same server as the library of an import uses it: its read-back and its scan.
+    pub fn library_server(&self, id: &str) -> Option<&Arc<dyn LibraryServer>> {
+        self.library_servers.iter().find(|s| s.id() == id)
     }
 
     /// The Plex server, when one is configured: the server a play history of Plex (Tautulli)
@@ -960,15 +963,15 @@ mod tests {
             let (root, calls) = media_server_calls(&config, base);
             rules.allow_integration("other", &root, calls).unwrap();
             let out = Outbound::with_transport(rules, recorded.clone());
-            let mut plexes = Vec::new();
-            let server = media_server(&config, &settings, &out, &mut plexes).unwrap();
+            let mut libraries = Vec::new();
+            let server = media_server(&config, &settings, &out, &mut libraries).unwrap();
             assert!(server.identity().await.is_err());
             assert!(recorded.calls_sent().is_empty(), "{}", server.kind());
             let missing = MediaServerConfig {
                 secret: None,
                 ..config
             };
-            assert!(media_server(&missing, &settings, &out, &mut plexes).is_none());
+            assert!(media_server(&missing, &settings, &out, &mut libraries).is_none());
         }
     }
 
@@ -1603,17 +1606,28 @@ mod tests {
         let config = Config::from(&e).unwrap();
         let allow = allowlist(&config).unwrap();
         // Each is listed at its API's root: Emby's is under /emby.
-        for (address, label) in [
-            ("http://10.0.0.31:8096", "jellyfin"),
-            ("http://10.0.0.32:8096/emby", "emby"),
+        for (address, label, root) in [
+            ("http://10.0.0.31:8096", "jellyfin", ""),
+            ("http://10.0.0.32:8096/emby", "emby", "/emby"),
         ] {
             let rule = allow
                 .hosts()
                 .find(|(h, _)| h.as_str() == address)
                 .map(|(_, r)| r.clone())
                 .unwrap_or_else(|| panic!("{label} is listed"));
-            assert!(rule.read_only && rule.reads.is_empty() && rule.acts.is_empty());
+            assert!(rule.read_only && rule.reads.is_empty());
             assert_eq!((rule.label.as_str(), rule.gets.len()), (label, 6));
+            // Its one act names folders of a library that changed, or asks for every library.
+            assert_eq!(
+                rule.acts
+                    .iter()
+                    .map(|a| (a.action, a.path.clone()))
+                    .collect::<Vec<_>>(),
+                [
+                    (plex::SCAN, format!("{root}/Library/Media/Updated")),
+                    (plex::SCAN, format!("{root}/Library/Refresh"))
+                ]
+            );
         }
         // Emby's API is under /emby; a GET that would start a stream is refused on both.
         assert!(
@@ -1651,9 +1665,17 @@ mod tests {
         assert_eq!(set.media_server().map(|s| s.id()), Some("plex"));
         assert_eq!(set.media_server_of("emby").map(|s| s.kind()), Some("emby"));
         assert_eq!(set.slot("jellyfin").unwrap().kind, "jellyfin");
-        // A media server is read: `act` gives it nothing to do.
-        assert_eq!(set.access.of("emby").access, Access::Read);
-        assert!(set.access.acting().is_empty());
+        // Each is a library's server too. `act` gives Emby its one act; Jellyfin stays read-only.
+        assert_eq!(
+            set.library_servers
+                .iter()
+                .map(|s| (s.id(), s.names_editions()))
+                .collect::<Vec<_>>(),
+            [("plex", true), ("jellyfin", false), ("emby", false)]
+        );
+        assert!(set.library_server("sonarr").is_none());
+        assert!(set.access.allows("emby", plex::SCAN));
+        assert!(!set.access.allows("jellyfin", plex::SCAN));
         let view = integration_view(
             config.integration("jellyfin").unwrap(),
             None,

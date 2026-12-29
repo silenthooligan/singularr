@@ -430,7 +430,7 @@
   const libraryLink = () => link('#tab=libraries', 'Open libraries');
   const denied = r => r?.status === 403 || r?.status === 401;
   const words = { unmonitored: 'Unmonitored', unreleased: 'Not released', unaired: 'Not aired', missing: 'Missing',
-    inPlex: 'In Plex', unverified: 'Unverified', upgrade: 'Below cutoff', available: 'Available' };
+    get inPlex() { return MQ.inServer(); }, unverified: 'Unverified', upgrade: 'Below cutoff', available: 'Available' };
 
   function report(ctx, lib, t, mon, season, episode, queue) {
     const { roles, feeds, ws, d, roleHref } = ctx;

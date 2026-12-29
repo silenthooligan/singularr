@@ -319,6 +319,8 @@ mod tests {
                         | IntegrationType::Sabnzbd
                         | IntegrationType::Seerr
                         | IntegrationType::Plex
+                        | IntegrationType::Jellyfin
+                        | IntegrationType::Emby
                 ),
                 "{}",
                 kind.as_str()
@@ -327,8 +329,14 @@ mod tests {
         // The managers: search, grab, import a refused download, remove a download, import a
         // processed file; and Radarr's change of a movie.
         let ids = |kind| -> Vec<&str> { actions_of(kind).iter().map(|a| a.id).collect() };
-        // Plex: the Native import's scan of a library folder (import part 3).
-        assert_eq!(ids(IntegrationType::Plex), ["scan"]);
+        // A media server: the Native import's scan of a library folder (import part 3).
+        for kind in [
+            IntegrationType::Plex,
+            IntegrationType::Jellyfin,
+            IntegrationType::Emby,
+        ] {
+            assert_eq!(ids(kind), ["scan"]);
+        }
         assert_eq!(
             ids(IntegrationType::Radarr),
             [

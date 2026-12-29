@@ -599,6 +599,8 @@ pub struct LibraryNow {
     pub current: Option<i64>,
     pub archived: Option<bool>,
     pub native: Option<bool>,
+    /// The kind of media server its section is on.
+    pub server: Option<String>,
 }
 
 /// The libraries of these imports: each at the revision named, with its revision now.
@@ -611,10 +613,11 @@ pub async fn libraries(
     sqlx::query_as::<_, LibraryNow>(
         "SELECT x.id, x.revision, r.definition->'choices'->>'displayName' AS name,
                 d.revision AS current, d.archived,
-                (d.definition->'choices'->>'mode' = 'native') AS native
+                (d.definition->'choices'->>'mode' = 'native') AS native, e.kind AS server
          FROM unnest($1::text[], $2::bigint[]) AS x(id, revision)
          LEFT JOIN defined_library_revisions r ON r.library_id = x.id AND r.revision = x.revision
-         LEFT JOIN defined_libraries d ON d.id = x.id",
+         LEFT JOIN defined_libraries d ON d.id = x.id
+         LEFT JOIN engine_state e ON e.engine = r.definition->'plexSource'->>'source'",
     )
     .bind(&ids)
     .bind(&revisions)

@@ -1214,14 +1214,14 @@
           id: 'libs', rows: libs, toolbar: 'mini', title: overview ? 'All libraries' : 'Libraries', pageSize: 0, sticky: false, api: 'GET /api/v1/libraries',
           empty: { title: 'No libraries', text: '', icon: 'layers' },
           columns: [
-            { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', td: 'c-wrap', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${overview && setup.media(l) ? html`<a class="mq-link" href="#tab=libraries&library=${encodeURIComponent(l.id)}" data-select-library>${l.name}</a>` : l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.ownerDefined ? (l.plexKey ? ` · Linked to Plex section ${l.plexKey}` : setup.media(l) ? '' : ' · Singularr library') : l.plexKey ? ` · Plex section ${l.plexKey}` : ''}${l.sidebarHidden ? ' · Hidden from sidebar' : ''}</small></span></span>` },
+            { key: 'name', label: 'Library', always: true, m: 'main', width: '20%', td: 'c-wrap', render: l => html`<span class="st-int"><span class="st-kind">${icon(l.kind)}</span><span class="mq-cell-two"><b>${overview && setup.media(l) ? html`<a class="mq-link" href="#tab=libraries&library=${encodeURIComponent(l.id)}" data-select-library>${l.name}</a>` : l.name}</b><small>${KIND[l.kind] || humanize(l.kind)}${l.ownerDefined ? (l.plexKey ? ` · Linked to ${MQ.sectionName(l.plexKey).replace('Media', 'media')}` : setup.media(l) ? '' : ' · Singularr library') : l.plexKey ? ` · ${MQ.sectionName(l.plexKey)}` : ''}${l.sidebarHidden ? ' · Hidden from sidebar' : ''}</small></span></span>` },
             ...(setup.desktop() ? [
               { key:'owner', label:'Managed by', always:true, width:'25%', td:'c-wrap', render:l => html`<span class="mq-cell-two"><b>${labels.get(l.id)?.detail || setup.owner(l, intName)}</b>
                 <small>${l.profile ? profName(l.profile) : setup.media(l) ? 'No profile' : ''}</small>
                 <small>${l.canConfigure ? '' : l.manager && !l.plexKey ? 'External catalog' : 'Read-only'}</small>${MQ.librarySwitch.button(l,inventory)}</span>` },
               { key:'destination', label:'Library folder', sort:false, td:'c-wrap', render:l => html`<span class="st-paths">
                 ${l.manager && l.management !== 'native' ? html`<small>${!l.ownerDefined && l.roots?.length ? 'Manager roots' : 'Managed in ' + setup.owner(l,intName)}</small>` :
-                  html`<small>${l.ownerDefined ? (setup.media(l) ? 'Import destination' : 'Read from') : 'Plex catalog'}</small>`}
+                  html`<small>${l.ownerDefined ? (setup.media(l) ? 'Import destination' : 'Read from') : 'Media server catalog'}</small>`}
                 ${(l.manager && l.management !== 'native' ? (!l.ownerDefined && l.roots || []) : l.ownerDefined ? l.roots || [] : l.locations || []).map(p=>html`<code>${p}</code>`)}
                 ${!l.ownerDefined && !l.manager && setup.media(l) ? 'No destination assigned' : ''}</span>` },
               {key:'setup',label:'',always:true,sort:false,render:l=>html`<div class="st-folder-actions">
@@ -1324,7 +1324,7 @@
           const current = result?.data || {};
           if (current.archived) { MQ.toast('This library was archived.', 'bad'); return; }
           // Capture the source now, including for ordinary Edit assignment. A
-          // later change to the Plex section does not bump the definition revision.
+          // later change to the media server section does not bump the definition revision.
           let assignmentCheck = guide;
           if (!guide && mediaEditor && owned && current.definition?.plexSource) {
             const linked = await setup.load(l, inventory, {result, options});
@@ -1354,15 +1354,15 @@
           let writing = false;
           const dlg = MQ.dialog({
             canClose: () => !writing,
-            wide: !!guide || desktop, title: switchTitle || (separate ? 'Create separate Singularr library' : guide ? setup.label(guide.source) + ' · ' + MQ.choiceName(guide.source,libs) : creating ? 'Add library' : 'Configure ' + MQ.choiceName(l, libs)), sub: owned ? (creating ? '' : mediaEditor ? KIND[kind] : KIND[kind] + ' · Singularr library') : (KIND[kind] || kind) + ' · Plex section ' + l.plexKey,
+            wide: !!guide || desktop, title: switchTitle || (separate ? 'Create separate Singularr library' : guide ? setup.label(guide.source) + ' · ' + MQ.choiceName(guide.source,libs) : creating ? 'Add library' : 'Configure ' + MQ.choiceName(l, libs)), sub: owned ? (creating ? '' : mediaEditor ? KIND[kind] : KIND[kind] + ' · Singularr library') : (KIND[kind] || kind) + ' · ' + MQ.sectionName(l.plexKey),
             body: html`<form class="mq-stack${guide ? ' st-native-form' : ''}" id="library-configuration">
               ${separate ? html`<p>New ${KIND[kind]} library · ${external} keeps its catalog and monitoring.</p>` : ''}
               ${forced && source ? html`<div class="lc-from"><span>Current manager · ${setup.owner(source,intName)}</span>
                 <button type="button" class="mq-link" data-change-choice>Switch manager</button></div>` : ''}
               ${creating && !forced ? html`<label class="mq-field"><span id="lc-kind-label">Media type</span><select name="kind" class="mq-input" aria-labelledby="lc-kind-label" aria-describedby="lc-kind-note">${Object.entries(TYPE_NOTE).map(([k]) => html`<option value="${k}">${KIND[k]}</option>`)}</select><small id="lc-kind-note" data-kind-note>${TYPE_NOTE[kind]}</small></label>` : ''}
-              <label class="mq-field">Display name<input class="mq-input" name="displayName" maxlength="160" value="${c.displayName || ''}" placeholder="${current.observedName || ''}">${owned ? '' : html`<small>Leave empty to use the Plex section name.</small>`}</label>
-              ${owned ? html`<label class="mq-field"><span id="lc-source-label">Plex source</span><select class="mq-input" name="plexSource" aria-labelledby="lc-source-label" aria-describedby="lc-source-help"></select>
-                <small id="lc-source-help">The Plex section this library stands for</small></label>` : ''}
+              <label class="mq-field">Display name<input class="mq-input" name="displayName" maxlength="160" value="${c.displayName || ''}" placeholder="${current.observedName || ''}">${owned ? '' : html`<small>Leave empty to use the media server section name.</small>`}</label>
+              ${owned ? html`<label class="mq-field"><span id="lc-source-label">Media server section</span><select class="mq-input" name="plexSource" aria-labelledby="lc-source-label" aria-describedby="lc-source-help"></select>
+                <small id="lc-source-help">The media server section this library stands for</small></label>` : ''}
               <label class="mq-field"${raw(forced ? ' hidden' : '')}><span id="lc-mode-label">Managed by</span><select class="mq-input" aria-labelledby="lc-mode-label" name="mode">${owned ? '' : html`<option value="discovery">Follow discovery</option>`}<option value="native">Singularr</option><option value="connected">${kind === 'movie' ? 'Radarr' : 'Sonarr'}</option><option value="catalog">Catalog only</option></select></label>
               <p class="st-fine" data-management-note></p>
               ${!owned && !forced && canGuide(l) ? html`<div class="st-folder-actions">${guideButton(l)}<small>Choose a profile and destination for this section.</small></div>` : ''}
@@ -1413,28 +1413,29 @@
           const sources = options?.data?.plexSources || [];
           const sourceKey = setup.key;
           const sourceSelect = form.elements.plexSource;
+          const sectionOf = b => (MQ.sectionNumber(b.section) ? ` · Section ${b.section}` : '');
           const populateSources = saved => {
             if (!sourceSelect) return;
             sourceSelect.replaceChildren(new Option('No linked section', ''));
             for (const {name, binding, linkedLibrary} of sources.filter(o => o.binding.kind === sectionKind(kind))) {
               const claimed = linkedLibrary && linkedLibrary !== l?.id;
-              const option = new Option(`${name} · ${intName(binding.source)} · Section ${binding.section}${claimed ? ' (already linked)' : ''}`, sourceKey(binding));
+              const option = new Option(`${name} · ${intName(binding.source)}${sectionOf(binding)}${claimed ? ' (already linked)' : ''}`, sourceKey(binding));
               option.disabled = !!claimed;
               sourceSelect.add(option);
             }
             if (saved) {
               const key = sourceKey(saved);
               if (![...sourceSelect.options].some(o => o.value === key))
-                sourceSelect.add(new Option(`Unavailable · ${intName(saved.source)} · Section ${saved.section}`, key));
+                sourceSelect.add(new Option(`Unavailable · ${intName(saved.source)}${sectionOf(saved)}`, key));
               sourceSelect.value = key;
             }
           };
           populateSources(savedSource);
           if (guide) {
             sourceSelect.disabled = true;
-            $('#lc-source-help', form).textContent = savedSource ? 'Catalog only. Choose the import destination below.' : 'Use Edit configuration to link a Plex section.';
+            $('#lc-source-help', form).textContent = savedSource ? 'Catalog only. Choose the import destination below.' : 'Use Edit configuration to link a media server section.';
           }
-          /* The linked section's folders as Plex sees them: each destination names its Plex folder among them. */
+          /* The linked section's folders as Plex sees them: each destination names its server folder among them. */
           const plexLocations = () => sources.find(o => sourceKey(o.binding) === sourceSelect?.value)?.locations || [];
           folderPicker?.setLocations(plexLocations());
           sourceSelect?.addEventListener('change', () => folderPicker?.setLocations(plexLocations()));
@@ -1542,7 +1543,7 @@
             const relinked = (sourceKey(savedSource) || '') !== (sourceSelect?.value || '');
             const destinations = retained ? (prior?.destinations || []) : folderPicker?.value();
             if (retained && relinked && destinations.some(d=>d.plexFolder)) {
-              box.textContent = 'Changing the Plex section would invalidate saved Singularr folder links. Keep the section or clear those links before switching managers.';
+              box.textContent = 'Changing the media server section would invalidate saved Singularr folder links. Keep the section or clear those links before switching managers.';
               save.disabled = false;
               return;
             }
@@ -1557,7 +1558,7 @@
               return;
             }
             if (change && relinked) {
-              box.textContent = 'Keep the same Plex source while switching managers.';
+              box.textContent = 'Keep the same media server section while switching managers.';
               save.disabled = false;
               return;
             }
@@ -1628,7 +1629,7 @@
           const route = '/libraries/' + encodeURIComponent(l.id);
           const response = await MQ.send('GET', route);
           if (!response.ok || response.data.archived) { MQ.toast('This library is unavailable. Reload Settings.', 'bad'); return; }
-          const kept = ['homevideo', 'video'].includes(response.data.definition.kind) ? 'Its files, folders and notes stay in place.' : 'Its media files and Plex sections stay in place.';
+          const kept = ['homevideo', 'video'].includes(response.data.definition.kind) ? 'Its files, folders and notes stay in place.' : 'Its media files and media server sections stay in place.';
           const dialog = MQ.dialog({title: 'Archive ' + response.data.definition.choices.displayName + '?',
             body: html`<p>Remove this library from Settings and the sidebar. ${kept}</p><div role="alert"></div>`,
             foot: html`<button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-confirm-archive>Archive library</button>`});
@@ -1687,15 +1688,15 @@
             ? [['Type', KIND[l.kind] || l.kind], ['Management', 'Catalog only'], ...(l.kind === 'music' ? [['Albums', fmt.num(l.albums)], ['Tracks', fmt.num(l.tracks)]] : [[fmt.cap(HELD[l.kind]), fmt.num(l.have)]]), ['Size', fmt.size(l.size)], ['Last scanned', l.scanned ? ago(l.scanned) : '']]
             : [['Type', KIND[l.kind] || l.kind], ['Manager', setup.media(l) && !l.manager ? setup.owner(l, intName) : l.manager ? html`<a class="mq-link" href="#tab=integrations&open=${encodeURIComponent(l.manager)}">${intName(l.manager)}</a>` : 'None'], ['Quality profile', l.profile ? profName(l.profile) : ''], ['Allowed profiles', (l.profiles || []).map(profName).join(', ')], ['Titles', fmt.num(l.titles)], [fmt.cap(HELD[l.kind] || 'files'), fmt.num(l.kind === 'music' ? l.tracks ?? l.have : l.have)], ['Size', fmt.size(l.size)], ['Last scanned', l.scanned ? ago(l.scanned) : '']];
           const drawer = MQ.drawer({
-            title: l.name, sub: `${KIND[l.kind] || humanize(l.kind)}${l.plexKey ? ` · Section ${l.plexKey}` : ''}`, wide: true, cls: 'st-drawer',
+            title: l.name, sub: `${KIND[l.kind] || humanize(l.kind)}${MQ.sectionNumber(l.plexKey) ? ` · Section ${l.plexKey}` : ''}`, wide: true, cls: 'st-drawer',
             art: html`<span class="st-mono st-mono--lg">${icon(l.kind)}</span>`,
             body: html`${setup.media(l) ? html`<div class="st-folder-actions"><b>${labels.get(l.id)?.detail || setup.owner(l, intName)}</b>
                 ${MQ.librarySwitch.button(l,inventory)}${foldersLink(l)}${guideButton(l)}</div>
               <div class="st-library-checks" data-library-checks aria-live="polite"></div>` : ''}
-              <h4 data-folder-title tabindex="-1">${!l.ownerDefined ? 'Plex folders' : reads ? 'Folders' : l.manager ? 'Saved Singularr folders · Inactive' : 'Destination folders'}</h4>
+              <h4 data-folder-title tabindex="-1">${!l.ownerDefined ? 'Server folders' : reads ? 'Folders' : l.manager ? 'Saved Singularr folders · Inactive' : 'Destination folders'}</h4>
               ${l.ownerDefined && l.manager ? html`<p class="st-fine">${setup.owner(l,intName)} manages imports. Review its root folders in All libraries.</p>` : ''}
-              ${!l.manager && l.wholeSectionScan && l.canConfigure ? html`<p class="st-fine" data-whole-section>At least one destination has no Plex folder. Imports there ask Plex to scan the whole section. Choose Edit configuration to set its Plex folder.</p>` : ''}
-              ${l.ownerDefined && !reads && !l.plexKey && !l.wholeSectionScan ? html`<p class="st-fine">This library has no linked catalog source. For titles already in Plex, open the discovered Plex section.</p>` : ''}
+              ${!l.manager && l.wholeSectionScan && l.canConfigure ? html`<p class="st-fine" data-whole-section>At least one destination has no server folder. Imports there ask the media server to scan the whole section. Choose Edit configuration to set its server folder.</p>` : ''}
+              ${l.ownerDefined && !reads && !l.plexKey && !l.wholeSectionScan ? html`<p class="st-fine">This library has no linked catalog source. For titles already on the server, open the discovered media server section.</p>` : ''}
               ${l.ownerDefined ? (roots.length ? paths(roots) : html`<div class="st-paths">${reads ? 'No folder' : 'No destination assigned'}</div>`) : (l.locations || []).length ? paths(l.locations) : html`<div class="st-paths">No folders reported</div>`}
               ${mount?.paths?.length ? html`<p class="st-fine">Mount <code>${mount.paths[0]}</code> ${sourceOf(mount)}</p>` : ''}
               ${reads && l.scanRefused ? refusedScan() : reads && l.scanError ? html`<div class="st-scan">${MQ.callout('Scan failed', '', 'warn')}<details class="mq-why"><summary>Details</summary><code>${l.scanError}</code></details></div>` : ''}

@@ -119,7 +119,7 @@ def exercise(browser, base, width, theme):
     expect(page.locator('.mq-nav a[href="/settings#tab=libraries&library=tv"]')).to_have_count(1)
     row.locator('[data-folders-library]').press("Enter")
     drawer = page.locator(".mq-drawer")
-    for text in ("Catalog source", "Search", "Download", "Plex confirmation", "Import", "Unknown", "Blocked"):
+    for text in ("Catalog source", "Search", "Download", "Server confirmation", "Import", "Unknown", "Blocked"):
         expect(drawer.locator("[data-library-checks]")).to_contain_text(text)
     drawer.locator("[data-native-library]").press("Enter")
     expect(form).to_be_visible()

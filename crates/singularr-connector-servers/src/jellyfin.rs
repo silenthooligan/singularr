@@ -1,11 +1,13 @@
-//! The Jellyfin and Emby adapter (their HTTP APIs, JSON), read-only, behind [`MediaServer`].
+//! The Jellyfin and Emby adapter (their HTTP APIs, JSON), behind [`MediaServer`], and behind
+//! [`crate::LibraryServer`] for a library Singularr runs itself (`library`: its files, the
+//! read-back of an import, and the one call that is no read, naming a folder that changed).
 //!
 //! Jellyfin and Emby share a lineage and most of an API. What differs is the [`Dialect`]: the
 //! header that carries the key (Jellyfin: `Authorization: MediaBrowser Token="..."`; Emby:
 //! `X-Emby-Token`), where the API is (Emby's under `/emby`), the routes that list the
 //! libraries and the users, and the address of an item in the web app.
 //!
-//! Endpoints used, all GET, with the key in its header and never in an address:
+//! Endpoints read, all GET, with the key in its header and never in an address:
 //! `/System/Info` (the server's name, id and version), the libraries
 //! (`/Library/VirtualFolders`, Emby's `/Library/VirtualFolders/Query`), `/Items` (a library's
 //! movies, shows, music and videos with their provider ids, files and media sources, paged with
@@ -26,13 +28,13 @@
 //! Answers are read leniently: a field of an unexpected shape is no value. An item without an
 //! id is left out.
 
-use crate::{Endpoint, Read};
+use crate::{ActEndpoint, Read};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
 use singularr_sdk::kinds::{
-    Delivery, EngineError, ItemLink, ItemMedia, MediaServer, ServerAccount, ServerAlbum,
-    ServerArtist, ServerIdentity, ServerImage, ServerItem, ServerSection, ServerSession,
-    ServerTrack, ServerVideo, height_word,
+    Delivery, EngineError, EpisodeInventory, ItemLink, ItemMedia, MediaServer, ServerAccount,
+    ServerAlbum, ServerArtist, ServerFile, ServerIdentity, ServerImage, ServerItem, ServerSection,
+    ServerSession, ServerTrack, ServerVideo, height_word,
 };
 use singularr_sdk::{
     async_trait,
@@ -43,6 +45,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
+
+mod library;
+pub use library::{item_number, source_number};
 
 /// Items asked for per page, and the most pages read of one library.
 const PAGE: usize = 500;
@@ -138,9 +143,9 @@ fn web_root(address: &str, dialect: Dialect) -> String {
 }
 
 /// The calls the adapter sends, below the API's root ([`api_root`]): the only GETs the server
-/// is sent, each with any query.
+/// is sent, each with any query, and its one act, `scan`.
 pub fn calls(dialect: Dialect) -> Calls {
-    [
+    let reads = [
         "/System/Info",
         dialect.libraries(),
         dialect.users(),
@@ -149,7 +154,8 @@ pub fn calls(dialect: Dialect) -> Calls {
         "/Sessions",
     ]
     .into_iter()
-    .fold(Calls::default(), |calls, path| calls.get(path))
+    .fold(Calls::default(), |calls, path| calls.get(path));
+    library::scans(reads)
 }
 
 /// The number an account is counted by: 2^52 plus the first 13 hexadecimal digits of the
@@ -558,7 +564,7 @@ pub fn item(v: &Value) -> Option<ServerItem> {
             .map(|(all, left)| (all - left).max(0)),
         thumb: image_of(v, &id),
         rating_key: id,
-        // Not read: a Native library stands for a Plex section only.
+        // Read for a library Singularr runs itself alone (`library::movie`).
         files: None,
     })
 }
@@ -818,13 +824,13 @@ pub struct Jellyfin {
     id: String,
     dialect: Dialect,
     web: String,
-    out: Arc<dyn Endpoint>,
+    out: Arc<dyn ActEndpoint>,
     /// The administrator whose play counts the items carry, once known.
     owner: Mutex<Option<String>>,
 }
 
 impl Jellyfin {
-    pub fn new(id: String, web: &str, dialect: Dialect, out: Arc<dyn Endpoint>) -> Self {
+    pub fn new(id: String, web: &str, dialect: Dialect, out: Arc<dyn ActEndpoint>) -> Self {
         Self {
             id,
             dialect,
@@ -883,7 +889,7 @@ impl Jellyfin {
             .unwrap_or_default()
     }
 
-    /// Every item of these types below a library, page by page.
+    /// Every item of these types below a library.
     async fn all(
         &self,
         what: &'static str,
@@ -891,12 +897,30 @@ impl Jellyfin {
         types: &str,
         fields: &str,
     ) -> Result<Vec<Value>, EngineError> {
-        let user = self.as_owner().await;
         let mut out: Vec<Value> = Vec::new();
-        for page in 0..MAX_PAGES {
-            let start = page * PAGE;
+        self.pages(what, library, types, fields, PAGE, |rows| {
+            out.extend_from_slice(rows);
+        })
+        .await?;
+        Ok(out)
+    }
+
+    /// The items of these types below a library, page by page: whether the server gave every item
+    /// it counted.
+    async fn pages(
+        &self,
+        what: &'static str,
+        library: &str,
+        types: &str,
+        fields: &str,
+        size: usize,
+        mut each: impl FnMut(&[Value]) + Send,
+    ) -> Result<bool, EngineError> {
+        let user = self.as_owner().await;
+        let mut read = 0_usize;
+        for start in (0..PAGE * MAX_PAGES).step_by(size) {
             let path = format!(
-                "/Items?ParentId={}&IncludeItemTypes={types}&Recursive=true&Fields={fields}&StartIndex={start}&Limit={PAGE}&EnableTotalRecordCount=true{user}",
+                "/Items?ParentId={}&IncludeItemTypes={types}&Recursive=true&Fields={fields}&StartIndex={start}&Limit={size}&EnableTotalRecordCount=true{user}",
                 encode_component(library)
             );
             let answer = match self.get(what, &path).await {
@@ -909,13 +933,13 @@ impl Jellyfin {
             };
             let items = records(&answer);
             let total = int(&answer, "TotalRecordCount").unwrap_or(0);
-            let got = items.len();
-            out.extend(items.iter().cloned());
-            if got < PAGE || (total > 0 && out.len() as i64 >= total) {
-                break;
+            read += items.len();
+            each(items);
+            if items.len() < size || (total > 0 && read as i64 >= total) {
+                return Ok(read as i64 >= total);
             }
         }
-        Ok(out)
+        Ok(false)
     }
 }
 
@@ -954,6 +978,28 @@ impl MediaServer for Jellyfin {
             .iter()
             .filter_map(item)
             .collect())
+    }
+
+    async fn library_items(&self, section: &ServerSection) -> Result<Vec<ServerItem>, EngineError> {
+        if section.kind == "show" {
+            self.items(section).await
+        } else {
+            self.movies(&section.key).await
+        }
+    }
+
+    async fn episode_files(
+        &self,
+        section: &ServerSection,
+    ) -> Result<Option<Vec<ServerFile>>, EngineError> {
+        Ok(self.episode_inventory(section).await?.map(|i| i.files))
+    }
+
+    async fn episode_inventory(
+        &self,
+        section: &ServerSection,
+    ) -> Result<Option<EpisodeInventory>, EngineError> {
+        self.episodes_of(&section.key).await.map(Some)
     }
 
     async fn artists(&self, section: &str) -> Result<Vec<ServerArtist>, EngineError> {

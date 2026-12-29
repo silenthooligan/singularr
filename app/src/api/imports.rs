@@ -186,13 +186,14 @@ async fn import_use_current(
     answered(&state, asked, id).await
 }
 
-/// Scan again: a scan of the folder of each file still placed, sent to the library's Plex by the
-/// outbox, and the read-back begun again from it. Offered while the import waits for Plex; it
-/// needs write access to Plex (`scan`), and a key's `acquire` grant narrowed to `plex: scan`.
+/// Scan again: a scan of the folder of each file still placed, sent to the library's media server
+/// by the outbox, and the read-back begun again from it. Offered while the import waits for the
+/// server; it needs write access to the server (`scan`), and a key's `acquire` grant narrowed to
+/// its `scan`.
 #[utoipa::path(post, path = "/api/v1/imports/{id}/scan", tag = "acquire",
     params(("id" = i64, Path, description = "The import's id")),
     responses((status = 200, body = ImportView), (status = 404, body = ProblemDoc),
-        (status = 409, description = "The import does not wait for Plex, Plex is read-only (Needs write access to Plex), or a scan of the folder is open", body = ProblemDoc),
+        (status = 409, description = "The import does not wait for the media server, the server is read-only, or a scan of the folder is open", body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn import_scan(
     State(state): State<AppState>,
@@ -206,19 +207,22 @@ async fn import_scan(
         &state.outbox(),
         id,
         &caller.actor(),
-        |plex| engines.access.allows(plex, crate::engines::plex::SCAN),
-        |plex| caller.allows(Need::act(Area::Acquire, plex, crate::engines::plex::SCAN)),
+        |server| import::server::May {
+            kind: engines.library_server(server).map(|s| s.kind()),
+            allowed: engines.access.allows(server, crate::engines::plex::SCAN),
+            granted: caller.allows(Need::act(Area::Acquire, server, crate::engines::plex::SCAN)),
+        },
     )
     .await?;
     answered(&state, asked, id).await
 }
 
-/// Check again: the next pass reads Plex for the import at once. Offered while the import waits
-/// for Plex; nothing is sent to Plex but its reads.
+/// Check again: the next pass reads the media server for the import at once. Offered while the
+/// import waits for the server; nothing is sent to it but reads.
 #[utoipa::path(post, path = "/api/v1/imports/{id}/check", tag = "acquire",
     params(("id" = i64, Path, description = "The import's id")),
     responses((status = 200, body = ImportView), (status = 404, body = ProblemDoc),
-        (status = 409, description = "The import does not wait for Plex", body = ProblemDoc),
+        (status = 409, description = "The import does not wait for the media server", body = ProblemDoc),
         (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
 async fn import_check(
     State(state): State<AppState>,

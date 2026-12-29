@@ -260,7 +260,7 @@ fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
         .is_some_and(|b| b.kind != defined::section_kind(&d.kind))
     {
         return Err(AppError::bad_request(
-            "Choose a Plex section with the same media type as this library.",
+            "Choose a media server section with the same media type as this library.",
         ));
     }
     if d.destinations.len() > 16 {
@@ -391,7 +391,7 @@ async fn check_plex_folders(
     }
     let Some(binding) = &d.plex_source else {
         return Err(AppError::bad_request(
-            "Choose a Plex section before a destination's Plex folder.",
+            "Choose a media server section before a destination's folder on it.",
         ));
     };
     let locations = defined::section_locations(conn, binding).await?;
@@ -400,7 +400,7 @@ async fn check_plex_folders(
         .any(|f| !locations.iter().any(|l| crate::engines::plex::inside(f, l)))
     {
         return Err(AppError::bad_request(
-            "Choose a Plex folder inside the folders of the library's Plex section.",
+            "Choose a folder inside the folders of the library's media server section.",
         ));
     }
     Ok(())
@@ -465,7 +465,7 @@ impl SourceExpectation {
 }
 
 const SECTION_CHANGED: &str =
-    "The Plex section or its settings changed. Reload the library editor.";
+    "The media server section or its settings changed. Reload the library editor.";
 
 #[utoipa::path(post,path="/api/v1/libraries",tag="catalog",request_body=LibraryDefinition,
  params(("Idempotency-Key"=String,Header,description="Stable key for this creation request"),SourceExpectation),
@@ -501,7 +501,9 @@ pub(super) async fn create_library(
     }
     let inserted = match defined::insert(tx.conn(), &key, &d).await {
         Err(e) if link_collision(&e) => {
-            return Ok(conflict("Another library already uses this Plex section."));
+            return Ok(conflict(
+                "Another library already uses this media server section.",
+            ));
         }
         result => result?,
     };
@@ -515,7 +517,7 @@ pub(super) async fn create_library(
         && !defined::observed(tx.conn(), binding).await?
     {
         return Ok(conflict(
-            "This Plex section has changed or is unavailable. Reload the library editor.",
+            "This media server section has changed or is unavailable. Reload the library editor.",
         ));
     }
     validate(&s, &mut d, &[]).await?;
@@ -605,7 +607,7 @@ pub(super) async fn update_defined_library(
     }
     if u.unlink_plex_source && u.definition.plex_source.is_some() {
         return Err(AppError::bad_request(
-            "Choose either a Plex section or unlink.",
+            "Choose either a media server section or unlink.",
         ));
     }
     if u.definition.plex_source.is_none() && !u.unlink_plex_source {
@@ -642,7 +644,7 @@ pub(super) async fn update_defined_library(
             && !defined::observed(tx.conn(), binding).await?
         {
             return Ok(conflict(
-                "This Plex section has changed or is unavailable. Reload the library editor.",
+                "This media server section has changed or is unavailable. Reload the library editor.",
             ));
         }
     }
@@ -669,7 +671,9 @@ pub(super) async fn update_defined_library(
     .await?;
     let changed = match defined::change(tx.conn(), &id, u.revision, &u.definition).await {
         Err(e) if link_collision(&e) => {
-            return Ok(conflict("Another library already uses this Plex section."));
+            return Ok(conflict(
+                "Another library already uses this media server section.",
+            ));
         }
         result => result?,
     };

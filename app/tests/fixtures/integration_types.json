@@ -137,7 +137,9 @@
       ],
       "selectsConnected": false,
       "type": "jellyfin",
-      "writes": []
+      "writes": [
+        "Scan a library folder"
+      ]
     },
     {
       "available": true,
@@ -181,7 +183,9 @@
       ],
       "selectsConnected": false,
       "type": "emby",
-      "writes": []
+      "writes": [
+        "Scan a library folder"
+      ]
     },
     {
       "available": true,

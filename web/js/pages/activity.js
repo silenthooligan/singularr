@@ -151,8 +151,8 @@
 
   /* ------------------------------------------------------------------ import */
   /* The Singularr import of a download: where it stands, each file to import with its match, its decision and its target
-     name, the files set aside, and the owner's Retry, Cancel import and Use current settings; while it waits for Plex,
-     Scan again (with write access to Plex) and Check again. */
+     name, the files set aside, and the owner's Retry, Cancel import and Use current settings; while it waits for
+     the media server, Scan again (with write access to it) and Check again. */
   const KIND = { video: 'Video', sample: 'Sample', extra: 'Extra', subtitle: 'Subtitle', archive: 'Archive', disc: 'Disc image', executable: 'Executable',
     incomplete: 'Incomplete', other: 'Other', link: 'Link', special: 'Special file' };
   const IMPORT_TONE = { Importing: 'info', Waiting: 'warn', Refused: 'bad', Failed: 'bad', Imported: 'ok', Declined: 'mute', Canceled: 'mute' };
@@ -166,7 +166,7 @@
     if (f.state === 'refused') return ['Refused', 'bad', f.reason];
     if (f.state === 'unmatched') return ['Waiting', 'warn', f.reason || 'Needs a match'];
     if (f.state === 'placed') return ['Placed', 'ok', ''];
-    if (f.state === 'in_server') return ['In Plex', 'ok', ''];
+    if (f.state === 'in_server') return [f.result || MQ.inServer(), 'ok', ''];
     if (f.state === 'placing') return f.reason ? ['Failed', 'bad', f.reason] : ['Placing', 'info', ''];
     if (f.reason) return ['Waiting', f.expected ? 'mute' : 'warn', f.reason];
     if (imp.status === 'Waiting') return ['Waiting', importTone(imp), ''];
@@ -178,7 +178,7 @@
      their SHA-256). */
   const placement = f => html`${path('Source', f.source)}${path('Destination', f.destination)}${f.receipt
     ? path('Receipt', `${fmt.size(f.receipt.bytes)} · SHA-256 ${f.receipt.sha256.slice(0, 16)}${f.placedAt ? ` · ${fmt.datetime(f.placedAt)}` : ''}`) : ''}${f.inServerAt
-    ? path('In Plex', `${f.plexEdition ? `Edition ${f.plexEdition} · ` : ''}${fmt.datetime(f.inServerAt)}`) : ''}`;
+    ? path(f.result || MQ.inServer(), `${f.plexEdition ? `Edition ${f.plexEdition} · ` : ''}${fmt.datetime(f.inServerAt)}`) : ''}`;
   const importLocation = f => {
     if (f.mode && f.destination) return placement(f);
     if (f.state === 'named' && f.destination) return path('Planned destination', f.destination);
@@ -226,12 +226,12 @@
       ${subtitles(imp.subtitles || [])}`;
   };
   const IMPORT_ACT = { match: ['Match files', 'check'], retry: ['Retry', 'refresh', 'Retry requested'], cancel: ['Cancel import', 'x', 'Import canceled'],
-    scan: ['Scan again', 'refresh', 'Scan requested'], check: ['Check again', 'search', 'Checking Plex'] };
+    scan: ['Scan again', 'refresh', 'Scan requested'], check: ['Check again', 'search', 'Checking the media server'] };
   /* Match files leads where the owner has to say what the files are. Retry leads where the import stopped on something the owner can change; in motion, or at a stop that needs nothing of
      the owner, it only asks for a look. */
   const importButtons = imp => MQ.join(['match', 'scan', 'check', 'retry', 'cancel'].filter(a => imp.actions.includes(a) && (a !== 'match' || MQ.caller?.kind === 'owner'))
     .map(a => (a === 'scan'
-      ? MQ.actBtn(IMPORT_ACT.scan[0], { icon: IMPORT_ACT.scan[1], primary: true, needs: 'plex', action: 'scan', data: 'data-import-act="scan"' })
+      ? MQ.actBtn(IMPORT_ACT.scan[0], { icon: IMPORT_ACT.scan[1], primary: true, needs: 'mediaServer', action: 'scan', data: 'data-import-act="scan"' })
       : html`<button type="button" class="mq-btn${a === 'match' || (a === 'retry' && imp.reason && !imp.expected && !imp.actions.includes('match')) ? ' mq-btn--primary' : ''}" data-import-act="${a}">${icon(IMPORT_ACT[a][1], 'mq-icon--sm')}${IMPORT_ACT[a][0]}</button>`)));
   async function reviewUpgrade(q, button, drawer) {
     if (!actionable(q) || MQ.caller?.kind !== 'owner') return;
@@ -530,7 +530,7 @@
   function movieBacklog(host) {
     let generation = 0, timer = null;
     const labels = { unmonitored: 'Monitoring off', missing: 'Missing', unreleased: 'Release pending',
-      inPlex: 'Check Plex files', upgrade: 'Below target', available: 'Available' };
+      inPlex: 'Check server files', upgrade: 'Below target', available: 'Available' };
     function row(r, library) {
       const title = r.name || 'TMDB ' + r.tmdb;
       const href = MQ.to('title', { id: 'movie-' + r.tmdb, library }, { at: 'library' });
@@ -649,7 +649,7 @@
   function seriesBacklog(host) {
     const keys = { q: 'q', library: 'seriesLibrary', page: 'seriesPage', show: 'seriesChoice', season: 'seriesSeason' };
     const states = { unmonitored: 'Monitoring off', missing: 'Missing', unaired: 'Upcoming',
-      unverified: 'Check Plex files', available: 'Available', upgrade: 'Below target' };
+      unverified: 'Check server files', available: 'Available', upgrade: 'Below target' };
     const seasonLabel = n => n === 0 ? 'Specials' : 'Season ' + n;
     let timer, generation = 0, current;
     const reset = { seriesPage: null, seriesChoice: null, seriesSeason: null };

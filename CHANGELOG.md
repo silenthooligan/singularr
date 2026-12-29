@@ -13,6 +13,7 @@ change settings or behavior.
 
 ### New
 
+- Libraries on Jellyfin and Emby: a library Singularr manages can stand for a section of either, and its imports are confirmed there as on Plex
 - Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
 - New releases of the indexers in Prowlarr are read every 10 minutes to once a day and taken as they appear, also on an episode's air date. Choose the indexers under **Integrations → Indexers**.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set

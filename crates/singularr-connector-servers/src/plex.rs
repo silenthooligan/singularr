@@ -1266,6 +1266,8 @@ impl MediaServer for Plex {
             complete_versions: complete && unread.is_empty(),
             files: out,
             readable_shows,
+            // Each show's own record counts its episodes.
+            episode_counts: None,
         }))
     }
 

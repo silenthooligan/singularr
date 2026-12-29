@@ -824,7 +824,7 @@
     if (!t.placedFiles?.length || !matchMedia('(min-width: 901px)').matches) return '';
     return html`<section class="mq-panel mq-placed-files" aria-label="Placed files">
       <h3>On disk · Awaiting server confirmation</h3>
-      <p class="muted">The file is in its library folder. Plex must confirm the same file before Singularr marks it available.</p>
+      <p class="muted">The file is in its library folder. ${MQ.serverName()} must confirm the same file before Singularr marks it available.</p>
       ${t.placedFiles.map(file => {
         const episodes = file.season == null ? '' : (file.episodes || []).map(n => 'S' + String(file.season).padStart(2,'0') + 'E' + String(n).padStart(2,'0')).join(', ');
         const tracks = file.sidecars?.tracks;
@@ -992,7 +992,7 @@
         !Number.isSafeInteger(Number(id.slice(6)))) return null;
     const matches = (MQ.workspace?.libraries || []).filter(l => l.kind === 'movie' && l.id === chosen);
     const lib = matches[0];
-    // The workspace omits management for a discovered Plex section.
+    // The workspace omits management for a discovered media server section.
     const discovered = lib?.plexKey && !lib.ownerDefined && (lib.management == null || lib.management === 'discovery');
     if (matches.length !== 1 || !(lib.management === 'connected' || discovered) ||
         !lib.manager || lib.manager !== t.library?.manager || Number.isSafeInteger(lib.nativeSearchRevision)) return null;

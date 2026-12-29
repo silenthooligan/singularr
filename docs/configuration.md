@@ -40,7 +40,7 @@ A connection defined in the environment or instance file stays under the deploym
 
 ### Browse a Plex library managed by Singularr
 
-After connecting Plex to Singularr, open **Movies** or **Shows**. Titles with a TMDB identity appear after the first full library sync. Use the library filter to select a Plex section. A title held in two sections appears once and lists both locations.
+After connecting Plex to Singularr, open **Movies** or **Shows**. Titles with a TMDB identity appear after the first full library sync. Use the library filter to select a section. The same holds for a Jellyfin or Emby server when no Plex server is connected. A title held in two sections appears once and lists both locations.
 
 A Plex holding records what the server reported. A series may be present while individual episodes still need verification. Viewers can open the episode picker and request a specific episode. Connected installations continue to use their configured managers for monitoring and file information.
 
@@ -63,13 +63,13 @@ Open **Settings → Libraries** to verify the manager of each library. Movies ca
 **Singularr** is the built-in manager. Earlier versions called it Native. Choose **Settings → Libraries → Switch manager** under the current manager, or expand a library in the sidebar and choose **Manage library → Switch manager**. This choice applies to one movie or show library.
 
 1. Back up both setups. Check downloads and imports in both apps. For a linked section, use **Compare** to review available inventory and monitoring differences. Pause competing automation before enabling a second importer.
-2. Choose **Use Singularr** to pick a local quality profile, download category and destination. Confirm the Plex folder mapping. Check **Indexers**, **Download clients** and the placement worker before starting any work.
+2. Choose **Use Singularr** to pick a local quality profile, download category and destination. Confirm the server folder mapping. Check **Indexers**, **Download clients** and the placement worker before starting any work.
 3. For the reverse direction, choose **Use Radarr** for movies or **Use Sonarr** for shows. Connect the service if prompted, then return to the same library. Choose the exact instance and its mapped profile. If no matching profile is available, open **Rules → Quality profiles**, edit the matching profile and find **Target → Manager profiles**. Saved Singularr destinations and download category stay inactive while the external manager handles imports.
 4. Choose **Review switch** and verify the library, manager, profile and destination. Confirm the switch, then check **Managed by**. To reverse it, repeat the steps with the previous manager and profile.
 
 The assignment changes inside Singularr. Files and existing title records stay in place. A search for a title or file from another manager is unavailable in the selected library. Check the destination manager's catalog before relying on it. Switching managers alone leaves rules, monitoring, history, permissions and automation unchanged. Verify monitoring and folder ownership before resuming automation. Keep the previous manager available for recovery.
 
-**Set up Singularr** on an external catalog creates a separate library. If the matching Plex section already appears in Libraries, switch that section instead. A separate library does not transfer the catalog.
+**Set up Singularr** on an external catalog creates a separate library. If the matching media server section already appears in Libraries, switch that section instead. A separate library does not transfer the catalog.
 
 ### Move monitoring to Singularr
 
@@ -223,9 +223,11 @@ Then open **Settings → Integrations → Placement worker** and select **Test**
 - A grab asked for with an API key is placed only while the key's **Acquire** grant includes the placement worker's `place` action. A key that lacks it leaves the import waiting with **Not in the key's grants**. A key's Retry of an import needs that action too, unless the import is already placed, and so does a key's **Use current settings** while the import is Decided or Named.
 - Remote path mapping between the download client, the worker and Singularr is not supported: mount each folder at the same path in every container.
 
-Once each file is placed, Singularr reads the library's Plex section until Plex lists the file under the right title, episode and edition: after 10 seconds, every 30 seconds for 10 minutes, every 5 minutes for 2 hours, then every hour. The import then closes as In Plex and its request is Available. Until then Activity shows why it waits, with **Scan again** and **Check again**. To have Plex look at once, switch the Plex integration's action **Scan a library folder** to write access in **Settings → Integrations → Plex**. Singularr then asks Plex to scan the placed file's folder at the start, after 10 minutes and after an hour.
+Once each file is placed, Singularr reads the library's section on its media server (Plex, Jellyfin or Emby) until the server lists the file under the right title and episode: after 10 seconds, every 30 seconds for 10 minutes, every 5 minutes for 2 hours, then every hour. Plex also has to show the right edition. Jellyfin and Emby name no editions, so there the edition is not compared. The import then closes as In Plex, In Jellyfin or In Emby and its request is Available. Until then Activity shows why it waits, with **Scan again** and **Check again**. To have the server look at once, switch the integration's action **Scan a library folder** to write access in **Settings → Integrations**. Singularr then asks the server to scan the placed file's folder at the start, after 10 minutes and after an hour. Jellyfin and Emby do not know the folder of a library that never held a title: for its first files, all of the server's libraries are scanned.
 
-Plex often sees the library under another path than Singularr does, for example when it runs in its own container. So each destination folder of a movie or show library names its **Plex folder**: the same folder as Plex sees it. In **Settings → Libraries**, open the library, link its Plex section and choose each destination's Plex folder from the section's folders. The list holds the destination's own path when Plex lists it, and that is the default. A scan then asks Plex for the folder below the Plex folder, such as `/data/movies/Film (1999)` for a file Singularr placed in `/library/movies/Film (1999)`. A Plex folder outside the section's folders is refused when you save. A destination without a Plex folder (**Whole section**) has Plex scan the whole section. An API key's **Scan again** needs its **Acquire** grant to include Plex's `scan` action.
+The media server often sees the library under another path than Singularr does, for example when it runs in its own container. So each destination folder of a movie or show library names its **server folder**: the same folder as the media server sees it. In **Settings → Libraries**, open the library, link its media server section and choose each destination's server folder from the section's folders. The list holds the destination's own path when the server lists it, and that is the default. A scan then asks for the folder below the server folder, such as `/data/movies/Film (1999)` for a file Singularr placed in `/library/movies/Film (1999)`. A server folder outside the section's folders is refused when you save. A destination without a server folder (**Whole section**) has the server scan the whole section. An API key's **Scan again** needs its **Acquire** grant to include the server's `scan` action.
+
+A library on Jellyfin or Emby differs in three points. Two versions of a movie that the server shows as one item are read as two files of one title. A server that only plays files another server's library already holds brings in no titles of its own: with Plex connected, link a library to the Jellyfin or Emby section to have it read. Posters and the household's sign-in to Requests come from Plex only.
 
 ### Connect an external download client
 
@@ -491,8 +493,8 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 | Setting | Meaning |
 |---|---|
 | `PLEX_URL`, `PLEX_TOKEN` | the Plex server (id `plex`): libraries, ratings, plays, music, sessions and images. An optional scan can refresh a library after import. |
-| `JELLYFIN_URL`, `JELLYFIN_API_KEY` | a Jellyfin server (id `jellyfin`): libraries, ratings, music, sessions, users and images. The key comes from the server's dashboard. Read only |
-| `EMBY_URL`, `EMBY_API_KEY` | an Emby server (id `emby`), read the same way. Read only. Tested with answers made from Emby's API reference, not with a real server |
+| `JELLYFIN_URL`, `JELLYFIN_API_KEY` | a Jellyfin server (id `jellyfin`): libraries, ratings, music, sessions, users and images. The key comes from the server's dashboard. Its one action, **Scan a library folder**, starts read-only |
+| `EMBY_URL`, `EMBY_API_KEY` | an Emby server (id `emby`), read the same way, with the same action. Tested with answers made from Emby's API reference, not with a real server |
 | `JELLYFIN_WEB_URL`, `EMBY_WEB_URL` | where people open that server in a browser, for the links to its titles, when it is not the address Singularr reads. Default: the server's address |
 | `TDARR_WEB_URL` | Tdarr's own screen, where a processing flow's Open in Tdarr goes, when Singularr reads Tdarr at another address (its server port). Default: Tdarr's address |
 | `RADARR_URL`, `RADARR_API_KEY`, `RADARR_NAME` | Radarr (id `radarr`). With write access: search, grab, import a refused download, remove a download, import a processed file and the Radarr actions below |

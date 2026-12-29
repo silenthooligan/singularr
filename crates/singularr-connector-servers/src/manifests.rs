@@ -93,7 +93,7 @@ pub const JELLYFIN: Manifest = Manifest {
     web_url: true,
     default_address: "http://jellyfin:8096",
     max_instances: Some(1),
-    actions: &[],
+    actions: super::plex::ACTIONS,
     passes: SERVER_PASSES,
     counts: SERVER_COUNTS,
     maturity: Maturity::Stable,

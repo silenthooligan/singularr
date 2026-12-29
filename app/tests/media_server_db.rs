@@ -260,8 +260,9 @@ async fn a_jellyfin_server_stands_in_for_plex_from_its_libraries_to_its_statisti
         policy_event: None,
     };
 
-    // The server pass: its libraries, its three movies and one show with the movie the catalog
-    // holds matched by its ids, its music.
+    // The server pass: its libraries, its three movies and one show, its music. The movie the
+    // catalog holds is matched by its ids. With no Plex and no manager configured the server's
+    // titles are the catalog's own, so the other three join it.
     let ok = server_pass(&sync, &server).await.unwrap();
     assert_eq!(ok.version.as_deref(), Some("12.4.0"));
     assert_eq!(
@@ -270,8 +271,13 @@ async fn a_jellyfin_server_stands_in_for_plex_from_its_libraries_to_its_statisti
             ok.counts["items"].clone(),
             ok.counts["titles_matched"].clone()
         ),
-        (json!(3), json!(4), json!(1))
+        (json!(3), json!(4), json!(4))
     );
+    let known: Vec<i64> = sqlx::query_scalar("SELECT id FROM titles WHERE tmdb_id = 253777")
+        .fetch_all(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(known, vec![title_id]);
     assert_eq!(
         (ok.counts["albums"].clone(), ok.counts["tracks"].clone()),
         (json!(2), json!(1))

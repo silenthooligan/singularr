@@ -34,6 +34,18 @@ pub(super) fn test_allowlist() -> Allowlist {
     allow
         .allow_integration("plex", PLEX, singularr::engines::plex::calls())
         .unwrap();
+    // So do the other two media servers, Emby's API at its own root.
+    use singularr::engines::jellyfin::{Dialect, calls};
+    allow
+        .allow_integration(
+            "jellyfin",
+            "http://10.0.0.40:8096",
+            calls(Dialect::Jellyfin),
+        )
+        .unwrap();
+    allow
+        .allow_integration("emby", "http://10.0.0.41:8096/emby", calls(Dialect::Emby))
+        .unwrap();
     // The processing services, with the calls beyond GET their adapters declare.
     allow
         .allow_integration("hush", HUSH, singularr::engines::hush::calls())

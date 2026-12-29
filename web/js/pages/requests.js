@@ -290,8 +290,8 @@
   }
   function progressCell(r) {
     if (isReceipt(r)) return '';
-    if (r.intentId) return r.status === 'available' ? html`<span>Verified in Plex</span>` : html`<span class="faint">Unverified</span>`;
-    if (r.nativeId) return r.status === 'available' ? html`<span>In Plex</span>` : '';
+    if (r.intentId) return r.status === 'available' ? html`<span>Verified on the server</span>` : html`<span class="faint">Unverified</span>`;
+    if (r.nativeId) return r.status === 'available' ? html`<span>${MQ.inServer()}</span>` : '';
     if (r.status === 'declined') return '';
     const p = episodeProgress(r);
     if (!p) return records.get(r.title.id) === null ? html`<span class="mq-skeleton rq-wait-bar"></span>` : '';

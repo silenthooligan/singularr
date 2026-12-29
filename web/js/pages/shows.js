@@ -133,7 +133,7 @@
           return raw(complete(r) ? card.replace('<span style="--p:', '<span data-tone="ok" style="--p:') : card);
         },
         api: remote ? remote.api : 'GET /api/v1/library/shows',
-        empty: { title: 'No shows', text: lib?.ownerDefined && !lib.plexKey ? 'Choose an available Plex source in Settings → Libraries to browse its titles here.' : '', icon: 'show' },
+        empty: { title: 'No shows', text: lib?.ownerDefined && !lib.plexKey ? 'Choose an available media server section in Settings → Libraries to browse its titles here.' : '', icon: 'show' },
       });
 
       host.addEventListener('click', e => {

@@ -543,7 +543,7 @@ async fn nothing_goes_while_something_is_not_known_or_not_allowed() {
         row["problem"]
             .as_str()
             .unwrap()
-            .contains("Plex does not list"),
+            .contains("the media server does not list"),
         "{row}"
     );
     finish(&fx).await;

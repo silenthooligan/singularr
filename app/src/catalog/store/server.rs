@@ -213,10 +213,11 @@ pub struct ServerInventory {
 }
 
 /// Reconcile the complete listing for one server, inside the inventory transaction.
-/// Connected listings identify existing titles. Native Plex can additionally introduce a
-/// navigable title whose media kind and TMDB identity are known. A Plex row holds its title on
-/// the Native path, and on either path while no manager links the title: a title leaves when the
-/// server no longer lists it, never because the path changed.
+/// Connected listings identify existing titles. A server whose titles are the catalog's own on the
+/// Native path (`native`) can additionally introduce a navigable title whose media kind and TMDB
+/// identity are known, and holds the titles it lists. A Plex row holds its title on either path
+/// while no manager links the title: a title leaves when the server no longer lists it, never
+/// because the path changed.
 pub async fn write_title_server(
     conn: &mut PgConnection,
     server: &str,
@@ -289,7 +290,7 @@ pub(crate) async fn write_title_server_at(
                 .bind(imdb)
                 .bind(r.server_kind)
                 .bind(Json(&r.rating_sources))
-                .bind(native && r.server_kind == "plex")
+                .bind(native)
                 .bind(description.title.trim())
                 .bind(ingest::sort_name(description.title.trim()))
                 .bind(description.year.filter(|y| *y > 0))
@@ -352,7 +353,7 @@ async fn record_coverage(
 ) -> Result<(), sqlx::Error> {
     let observed: std::collections::HashSet<_> = observed.iter().copied().collect();
     let mut sections = std::collections::HashMap::<&str, (i64, Vec<serde_json::Value>)>::new();
-    for r in rows.iter().filter(|r| r.server_kind == "plex") {
+    for r in rows {
         let (total, list) = sections.entry(&r.library_id).or_default();
         *total += 1;
         if observed.contains(r.rating_key.as_str()) || list.len() >= 5000 {

@@ -2,7 +2,7 @@
 //! the files Plex holds"). The server pass reads each part of every movie and episode of such a
 //! section, in the listings it already asks for (the episodes in one more, `type=4`), and keeps
 //! each as a copy of the section's library: engine the server, file id Plex's part id, title id
-//! the movie's or the show's key. The wanted state, the searches, the requests and the title page
+//! the movie's or the show's key (Jellyfin's ids as numbers, `engines::jellyfin::item_number`). The wanted state, the searches, the requests and the title page
 //! read a held file there (`copies` of the section, `acquire::wanted::holding`).
 //!
 //! Plex's listing is the truth: a file it no longer lists leaves at the next pass whose listing
@@ -16,6 +16,7 @@ use super::ingest::{self, Assess, EngineRef, FileFacts, TitleContext};
 use super::model::TitleKind;
 use super::store::{self, CopyWrite};
 use crate::engines::ServerFile;
+use crate::engines::jellyfin::item_number;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sqlx::{PgConnection, PgPool};
@@ -86,23 +87,54 @@ pub async fn native_sources(pool: &PgPool, server: &str) -> Result<Vec<NativeSou
     .await
 }
 
-/// The audio codec in the words the policy and the pages read (`DTS-HD MA`): Plex writes DTS as
-/// `dca` and tells its kinds apart by profile.
+/// The audio codec in the words the policy and the pages read (`DTS-HD MA`, `truehd Atmos`): Plex
+/// writes DTS as `dca`, Jellyfin and Emby as `dts`, and each tells its kinds apart by profile.
 fn audio_name(codec: Option<&str>, profile: Option<&str>) -> Option<String> {
     let codec = codec?.trim();
     let profile = profile.unwrap_or("").trim().to_ascii_lowercase();
     if codec.eq_ignore_ascii_case("dca") || codec.eq_ignore_ascii_case("dts") {
         return Some(
             match profile.as_str() {
-                "ma" => "DTS-HD MA",
-                "hra" => "DTS-HD HRA",
                 p if p.contains(":x") || p == "x" => "DTS-X",
+                p if p == "ma" || p.contains("hd ma") => "DTS-HD MA",
+                p if p == "hra" || p.contains("hd hra") => "DTS-HD HRA",
                 _ => "DTS",
             }
             .to_string(),
         );
     }
-    Some(codec.to_string()).filter(|c| !c.is_empty())
+    if codec.is_empty() {
+        return None;
+    }
+    Some(if profile.contains("atmos") {
+        format!("{codec} Atmos")
+    } else {
+        codec.to_string()
+    })
+}
+
+/// A language as a listing names it, in words: Jellyfin and Emby write three letters (`eng`), Plex
+/// its name. `und` names none.
+fn language_name(language: &str) -> Option<String> {
+    let language = language.trim();
+    if language.is_empty() || language.eq_ignore_ascii_case("und") {
+        return None;
+    }
+    let named = singularr_core::flow::languages::LANGUAGES
+        .iter()
+        .find(|(code, _)| code.eq_ignore_ascii_case(language))
+        .map(|(_, name)| *name);
+    Some(named.unwrap_or(language).to_string())
+}
+
+fn languages(listed: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in listed.iter().filter_map(|l| language_name(l)) {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// What the server read of a file, under the keys of a manager's probe (`policy::media_from_arr`
@@ -138,11 +170,15 @@ pub fn media_info(f: &ServerFile) -> Option<Value> {
     );
     put(
         "audioLanguages",
-        (!f.audio_languages.is_empty()).then(|| Value::from(f.audio_languages.join("/"))),
+        Some(languages(&f.audio_languages))
+            .filter(|l| !l.is_empty())
+            .map(|l| Value::from(l.join("/"))),
     );
     put(
         "subtitles",
-        (!f.subtitle_languages.is_empty()).then(|| Value::from(f.subtitle_languages.join("/"))),
+        Some(languages(&f.subtitle_languages))
+            .filter(|l| !l.is_empty())
+            .map(|l| Value::from(l.join("/"))),
     );
     put(
         "subtitleTracks",
@@ -192,7 +228,7 @@ pub fn file_facts(
         arr_repack: false,
         arr_custom_formats: Vec::new(),
         arr_score: None,
-        languages: f.audio_languages.clone(),
+        languages: languages(&f.audio_languages),
         media_info: media_info(f),
     }
 }
@@ -389,7 +425,7 @@ pub async fn write_server_files(
             };
             let hash = ingest::file_facts_hash(&facts, &ctx);
             let before = held.get(&f.id);
-            let item = f.item_key.parse().unwrap_or(0);
+            let item = item_number(&f.item_key).unwrap_or(0);
             if before.is_some_and(|(t, key, h)| *t == title_id && *key == item && *h == hash) {
                 continue;
             }

@@ -175,7 +175,7 @@ def exercise(action, kind=None, identity=None, state=None):
         def observed():
             rows = owner("/libraries/options")["plexSources"]
             return {row["binding"]["section"] for row in rows} == {"1", "2"}
-        eventually("both discovered Plex sections", observed)
+        eventually("both discovered media server sections", observed)
         for definition in definitions():
             if definition["kind"] == "movie":
                 failure = owner("/libraries", "POST", dict(definition, downloadCategory="unlisted"), 400,
@@ -541,7 +541,7 @@ shutil.copyfile("/tmp/ca.crt", "/config/ca.crt")
                    STATE / ("library-" + kind), source=library)
         phase("verify")
         phase("protocols", "torrent")
-        print("Verified owner choices for both Plex sections and refused a wrong category.", flush=True)
+        print("Verified owner choices for both media server sections and refused a wrong category.", flush=True)
         # Let the server pass start with a linked section. A show that was
         # never indexed would turn a partial season into an empty library.
         docker("restart", "--time", "20", app)

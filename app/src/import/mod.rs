@@ -94,7 +94,7 @@ pub const ACTOR: &str = "imports";
 pub const NO_WORKER: &str = "Needs the library placement worker";
 pub const READ_ONLY: &str = "Read-only";
 pub const ARCHIVED: &str = "Library archived";
-pub const NO_SECTION: &str = "Needs a Plex section";
+pub const NO_SECTION: &str = "Needs a media server library";
 pub const NOT_MAPPED: &str = "Download folder not mapped";
 pub const INCOMPLETE: &str = "Download incomplete";
 pub const CHANGED: &str = "Download changed";
@@ -207,7 +207,7 @@ pub struct ImportDeps {
     pub access: Arc<crate::engines::access::AccessBook>,
     /// The outbox the placements' acts are enqueued in.
     pub outbox: crate::core::outbox::Outbox,
-    /// The media server's part (part 3): the Plex servers the read-back reads and scans. `None`:
+    /// The media server's part (part 3): the servers the read-back reads and scans. `None`:
     /// an import stands at `placed` as part 2 left it.
     pub media: Option<Arc<crate::engines::service::EngineSet>>,
 }
@@ -262,7 +262,7 @@ impl ImportDeps {
         deps
     }
 
-    /// The same, with the media server's part: the engines' Plex servers.
+    /// The same, with the media server's part: the engines' media servers.
     pub fn with_media(mut self, engines: Arc<crate::engines::service::EngineSet>) -> ImportDeps {
         self.media = Some(engines);
         self
@@ -573,7 +573,7 @@ async fn commit(
             "import_moved",
             row,
             actor,
-            json!({"from": "placed", "to": "in_server", "detail": server::IN_PLEX}),
+            json!({"from": "placed", "to": "in_server", "detail": next.closed_why}),
         ));
     }
     let unmatched = next.state == "unmatched" && row.state != "unmatched";
@@ -1749,6 +1749,7 @@ pub async fn views(pool: &PgPool, rows: &[ImportRow]) -> Result<Vec<ImportView>,
                 current: l.and_then(|l| l.current),
                 archived: l.and_then(|l| l.archived).unwrap_or(false),
                 native: l.and_then(|l| l.native).unwrap_or(false),
+                server: l.and_then(|l| l.server.clone()),
             };
             ImportView {
                 subtitles: subtitles.remove(&r.id).unwrap_or_default(),

@@ -45,15 +45,15 @@ const REMOVALS: i64 = 10;
 /// The longest time since the media server's history was last read whole, in days.
 const HISTORY_AGE: i64 = 2;
 
-pub const NOT_LINKED: &str = "No linked Plex library";
+pub const NOT_LINKED: &str = "No linked media server library";
 pub const SYNC_OFF: &str = "Integration sync is off";
 pub const NO_HISTORY: &str = "The play history was not read in the last two days";
 pub const NOT_ALLOWED: &str = "The placement worker may not delete files";
 pub const AIRING: &str = "Episodes still to come";
 pub const MISSING: &str = "Episodes missing";
 pub const UNKNOWN: &str = "Episode list unavailable";
-const OTHER_FILES: &str = "Its folder holds files Plex does not list";
-const NOT_LISTED: &str = "Its files are not where Plex lists them";
+const OTHER_FILES: &str = "Its folder holds files the media server does not list";
+const NOT_LISTED: &str = "Its files are not where the media server lists them";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Passed {

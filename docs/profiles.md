@@ -223,7 +223,7 @@ In a library Singularr manages, open the title and choose **Rename or delete** b
 - If a file changed after the list was read, nothing in its set moves. A change covers up to 40 files at a time, so a long season can take several.
 - A deleted file moves to `.singularr-recovery` and still takes up space. **Restore** brings it back, with its folder and its monitoring. It is removed for good after the days set for **Keep replaced and deleted files**. With **No limit** it stays.
 - A protected title cannot be deleted. Neither can a file with an import under way, or one whose replaced original is still kept.
-- Plex is asked to look at the folder when its scan action is on. Otherwise it notices at its own next scan.
+- The media server is asked to look at the folder when its scan action is on. Otherwise it notices at its own next scan.
 
 **Downloads → Wanted → Deleted files** lists every deletion a library still keeps.
 
@@ -256,7 +256,7 @@ On desktop, open **Downloads → Wanted → Shows**. Pick the Singularr library,
 | --- | --- |
 | Missing | An aired episode has no known file here. After a feed gap, review direct search on the exact episode or search the season's missing episodes. Automatic search can send a release to the external client. |
 | Upcoming or unscheduled | Wait for an air date and refresh. A delay or hiatus leaves your saved choices in place. |
-| Check Plex files | Read the library again. A show listing with incomplete file evidence cannot establish which episodes are missing. |
+| Check server files | Read the library again. A show listing with incomplete file evidence cannot establish which episodes are missing. |
 | Review episode order | Compare the current episode and its original provider identity. Confirm the intended overrides again. A saved override stays on its numbered slot. Automatic episode search holds a conflicting order. |
 | Below target | A file is present. Review the individual release, score and protections. Season catch-up skips held files. |
 | Upgrade held | Review the exact episode in Imports. Replacement needs permission and your confirmation, or a library that [replaces automatically](#replace-files-automatically). Verify the new item in Plex. |

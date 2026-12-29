@@ -5416,7 +5416,7 @@
         "tags": [
           "acquire"
         ],
-        "summary": "Check again: the next pass reads Plex for the import at once. Offered while the import waits\nfor Plex; nothing is sent to Plex but its reads.",
+        "summary": "Check again: the next pass reads the media server for the import at once. Offered while the\nimport waits for the server; nothing is sent to it but reads.",
         "description": "**Grant:** `acquire`, or `acquire` narrowed to `singularr: imports`.",
         "operationId": "import_check",
         "parameters": [
@@ -5469,7 +5469,7 @@
             }
           },
           "409": {
-            "description": "The import does not wait for Plex",
+            "description": "The import does not wait for the media server",
             "content": {
               "application/json": {
                 "schema": {
@@ -5714,7 +5714,7 @@
         "tags": [
           "acquire"
         ],
-        "summary": "Scan again: a scan of the folder of each file still placed, sent to the library's Plex by the\noutbox, and the read-back begun again from it. Offered while the import waits for Plex; it\nneeds write access to Plex (`scan`), and a key's `acquire` grant narrowed to `plex: scan`.",
+        "summary": "Scan again: a scan of the folder of each file still placed, sent to the library's media server\nby the outbox, and the read-back begun again from it. Offered while the import waits for the\nserver; it needs write access to the server (`scan`), and a key's `acquire` grant narrowed to\nits `scan`.",
         "description": "**Grant:** `acquire`, or `acquire` narrowed to the integration's `scan`.",
         "operationId": "import_scan",
         "parameters": [
@@ -5767,7 +5767,7 @@
             }
           },
           "409": {
-            "description": "The import does not wait for Plex, Plex is read-only (Needs write access to Plex), or a scan of the folder is open",
+            "description": "The import does not wait for the media server, the server is read-only, or a scan of the folder is open",
             "content": {
               "application/json": {
                 "schema": {
@@ -35652,7 +35652,7 @@
               "string",
               "null"
             ],
-            "description": "Its placement in words: `Placing`, `Placed`, `In Plex`, or why the installed file was not\nrecorded."
+            "description": "Its placement in words: `Placing`, `Placed`, `In Plex` (or the server's name), or why the\ninstalled file was not recorded."
           },
           "season": {
             "type": [
@@ -35721,6 +35721,13 @@
             "type": "integer",
             "format": "int64",
             "description": "The revision the import goes by: the grab's, or the current one the owner chose."
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The kind of media server the library is on: `plex`, `jellyfin`, `emby`."
           }
         }
       },

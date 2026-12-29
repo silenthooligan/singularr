@@ -265,9 +265,9 @@ def check(browser, base, width, locked):
         summary.press("Enter")
         details = page.locator("details").filter(has=summary)
         expect(details.locator("p").first).to_be_visible()
-        expect(details).to_contain_text("browse the music in Plex")
+        expect(details).to_contain_text("browse the music on the media server")
         expect(details).to_contain_text("download new albums")
-        expect(details).to_contain_text("find subtitles")
+        expect(details).to_contain_text("missing subtitles")
         expect(details).to_contain_text("retention rules")
         expect(details).to_contain_text("clean up downloads")
         expect(details).to_contain_text("write access unchanged")
@@ -432,7 +432,7 @@ def exercise_defined_library(page, base, retry=False):
     form = page.locator("#library-configuration")
     kind = form.get_by_label("Media type")
     kind.select_option("show")
-    source = form.get_by_label("Plex source", exact=True)
+    source = form.get_by_label("Media server section", exact=True)
     if retry:
         expect(source.locator("option")).to_have_count(2)
         source.select_option(label="TV · plex · Section 2")
@@ -441,6 +441,7 @@ def exercise_defined_library(page, base, retry=False):
     if retry:
         expect(source).to_have_value("")
         expect(source.get_by_role("option", name="Archive · plex · Section 3 (already linked)")).to_have_js_property("disabled", True)
+        expect(source.get_by_role("option", name="Matinee · jellyfin", exact=True)).to_have_count(1)
         source.select_option(label="Films · plex · Section 1")
     form.get_by_label("Display name").fill("Fixture collection")
     form.get_by_label("Managed by", exact=True).select_option("catalog")
@@ -496,7 +497,7 @@ def exercise_defined_library(page, base, retry=False):
     dialog = page.get_by_role("dialog", name="Archive Family archive fixture?")
     if not dialog.count():
         dialog = page.locator("[role=dialog]").filter(has=page.locator("[data-confirm-archive]"))
-    expect(dialog).to_contain_text("Its media files and Plex sections stay in place")
+    expect(dialog).to_contain_text("Its media files and media server sections stay in place")
     dialog.get_by_role("button", name="Cancel").click()
     expect(edit).to_be_visible()
     page.get_by_role("button", name="Archive library", exact=True).click()
@@ -548,6 +549,8 @@ def library_creation(browser, base, width):
         sources = [{"name":n, "binding":{"source":"plex","machine":"fixture-1","section":k,"kind":media},
                     "linkedLibrary": "other" if k == "3" else None} for k, n, media in
                    (("1","Films","movie"),("2","TV","show"),("3","Archive","movie"))]
+        # A Jellyfin library is known by a long id, which stays off the page.
+        sources.append({"name":"Matinee", "binding":{"source":"jellyfin","machine":"fixture-2","section":"f137a2dd21bbc1b99aa5c0f6bf02a805","kind":"movie"},"linkedLibrary":None})
         data = {"libraries":{"libraries":section,"canCreate":True},"libraries/options":{"movie":options,"show":options,"plexSources":sources},
             "whoami":{"kind":"owner"},"workspace":{"name":"Test","libraries":section},
             "settings":{"sections":[{"id":"libraries","label":"Libraries","groups":[],"panels":["libraries"]}]}}

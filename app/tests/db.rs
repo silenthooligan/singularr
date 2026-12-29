@@ -146,6 +146,8 @@ mod native_fulfillments_down;
 mod native_grab;
 #[path = "db_cases/native_import.rs"]
 mod native_import;
+#[path = "db_cases/native_jellyfin.rs"]
+mod native_jellyfin;
 #[path = "db_cases/native_monitoring.rs"]
 mod native_monitoring;
 #[path = "db_cases/native_monitoring_down.rs"]

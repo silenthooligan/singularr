@@ -36,10 +36,10 @@ pub const ACTIONS: &[Action] = &[Action {
 pub const TYPE_EPISODE: u32 = 4;
 
 /// A scan of a section that is not this server's.
-pub const NOT_THIS_SECTION: &str = "Section not in this Plex";
+pub const NOT_THIS_SECTION: &str = "Library not on this server";
 /// A scan of a folder no location of the section holds, or one that is not a clean absolute
 /// path.
-pub const OUTSIDE: &str = "Folder outside the Plex library";
+pub const OUTSIDE: &str = "Folder outside the server's library";
 
 /// A placed file as the read-back looks for it: its name and size.
 #[derive(Debug, Clone, Copy)]
@@ -189,8 +189,8 @@ fn shown_in(key: String, item: &Value, file: PlacedFile<'_>, movie: bool) -> Opt
 /// match or one file might have been placed under a different show.
 #[derive(Debug, Clone)]
 pub struct Episodes {
-    shows: HashSet<String>,
-    rows: Vec<Value>,
+    pub(crate) shows: HashSet<String>,
+    pub(crate) rows: Vec<Value>,
 }
 
 impl Plex {
@@ -352,6 +352,49 @@ impl Plex {
             None => format!("/library/sections/{section}/refresh"),
         };
         self.out.scan(&path).await.map_err(NotScanned::Failed)
+    }
+}
+
+#[async_trait]
+impl crate::LibraryServer for Plex {
+    fn label(&self) -> &'static str {
+        "Plex"
+    }
+
+    fn names_editions(&self) -> bool {
+        true
+    }
+
+    async fn movie_shown(
+        &self,
+        section: &str,
+        tmdb: i64,
+        file: PlacedFile<'_>,
+    ) -> Result<Shown, EngineError> {
+        Plex::movie_shown(self, section, tmdb, file).await
+    }
+
+    async fn episodes(
+        &self,
+        section: &str,
+        tmdb: i64,
+        files: &[PlacedFile<'_>],
+    ) -> Result<Episodes, EngineError> {
+        Plex::episodes(self, section, tmdb, files).await
+    }
+
+    async fn episode_shown(
+        &self,
+        listed: &Episodes,
+        season: i32,
+        episode: i32,
+        file: PlacedFile<'_>,
+    ) -> Result<Shown, EngineError> {
+        Plex::episode_shown(self, listed, season, episode, file).await
+    }
+
+    async fn scan(&self, section: &str, folder: Option<&str>) -> Result<(), NotScanned> {
+        Plex::scan(self, section, folder).await
     }
 }
 

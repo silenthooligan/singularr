@@ -97,7 +97,7 @@ const MEMBERS: &str = "WITH mgr AS (
 ), srv AS (
     SELECT title_id,max(seen_at) AS server_at,
         array_agg(DISTINCT edition ORDER BY edition) FILTER (WHERE edition IS NOT NULL) AS editions
-    FROM title_server WHERE server=$3 AND library_id=$4 AND server_kind='plex' GROUP BY title_id
+    FROM title_server WHERE server=$3 AND library_id=$4 GROUP BY title_id
 ), observations AS (
     SELECT t.id,t.title,t.year,t.tmdb_id,t.tvdb_id,t.imdb_id,t.original_language,m.ids,m.manager_at,
         p.server_at,p.editions,false AS conflict

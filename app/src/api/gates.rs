@@ -947,7 +947,7 @@ const AREAS: &[(Area, &str, &str)] = &[
 pub use crate::acquire::acts::{ACQUIRE_ACTIONS, area_of_act};
 
 /// The area of an integration's action: a manager's search, grab, import or removal is
-/// acquire's, and so are a download client's grab and removal, the placement worker's `place` and a Plex
+/// acquire's, and so are a download client's grab and removal, the placement worker's `place` and a media
 /// server's `scan`.
 fn area_of_action(state: &AppState, integration: &str, action: &str) -> Area {
     let client_grab = [crate::acquire::grabs::GRAB, crate::acquire::cleanup::REMOVE]
@@ -956,17 +956,13 @@ fn area_of_action(state: &AppState, integration: &str, action: &str) -> Area {
     // The placement worker's `place`: an import's, Acquire's.
     let placement =
         integration == crate::engines::access::PLACEMENT && action == crate::engines::access::PLACE;
-    // A Plex server's `scan`: an import's Scan again, Acquire's.
-    let plex_scan = action == crate::engines::plex::SCAN
-        && state
-            .engines
-            .plexes
-            .iter()
-            .any(|p| crate::engines::MediaServer::id(p.as_ref()) == integration);
+    // A media server's `scan`: an import's Scan again, Acquire's.
+    let server_scan =
+        action == crate::engines::plex::SCAN && state.engines.library_server(integration).is_some();
     if (state.engines.arr(integration).is_some() && ACQUIRE_ACTIONS.contains(&action))
         || client_grab
         || placement
-        || plex_scan
+        || server_scan
     {
         Area::Acquire
     } else {

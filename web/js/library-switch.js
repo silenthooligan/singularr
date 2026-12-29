@@ -35,7 +35,7 @@
       wide:true, title:(separate ? 'Set up Singularr' : 'Switch manager') + ' · ' + MQ.choiceName(l,inventory.libraries),
       body:html`<div class="lc-choice">
         <div class="lc-from"><span>Managed by</span><strong>${current(l,name)}</strong></div>
-        ${separate ? html`<p>This catalog comes directly from ${type}. Create a separate library or link an available Plex section. Existing titles and monitoring stay in ${type}.</p>` :
+        ${separate ? html`<p>This catalog comes directly from ${type}. Create a separate library or link an available media server section. Existing titles and monitoring stay in ${type}.</p>` :
           html`<p>Choose a manager for this library. Existing files and titles stay with their original service.</p>`}
         <div class="lc-options" data-options role="status">Checking available managers…</div>
         ${!separate ? html`<p class="lc-muted">Other libraries and the workspace default stay the same.</p>` : ''}

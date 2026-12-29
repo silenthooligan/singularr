@@ -86,7 +86,7 @@
 
   function decisions(data, report, samples, sources, l) {
     const n = report.native, library = report.library;
-    if (!n) return html`<p>Singularr route unavailable. Review the library and its Plex section.</p>`;
+    if (!n) return html`<p>Singularr route unavailable. Review the library and its media server section.</p>`;
     const folders = link('Library folders', {tab:'folders', library:l.id});
     const next = sources ? link('Download clients', {tab:'integrations', role:'downloads', library:l.id}) :
       link('Indexers', {tab:'indexers', library:l.id});

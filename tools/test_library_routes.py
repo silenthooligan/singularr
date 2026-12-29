@@ -84,7 +84,7 @@ def exercise(browser, base, width, theme):
     library["import"].update(state="blocked", reason="sectionRequired")
     saved["definition"].pop("plexSource")
     pick.select_option("film")
-    expect(result).to_contain_text("link a Plex section")
+    expect(result).to_contain_text("link a media server section")
     expect(result).not_to_contain_text("Placement permitted")
     expect(result).not_to_contain_text("Check the import history")
     library.update(link="matched", observed=binding)
@@ -126,7 +126,7 @@ def exercise(browser, base, width, theme):
     for bad in (dict(binding, machine="replaced"), {"section":"7"}):
         library["observed"] = bad
         retry.press("Enter")
-        expect(panel.get_by_role("status")).to_contain_text("linked Plex section changed")
+        expect(panel.get_by_role("status")).to_contain_text("linked media server section changed")
         expect(result).not_to_contain_text("Priority")
     library["observed"] = binding
     retry.press("Enter")

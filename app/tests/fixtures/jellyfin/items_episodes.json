@@ -1,0 +1,462 @@
+{
+ "Items": [
+  {
+   "Name": "Earthfall",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "f717d85df782816c2ab75423e32f740b",
+   "DateCreated": "2024-01-15T09:38:16.0000000Z",
+   "Container": "mov,mp4,m4a,3gp,3g2,mj2",
+   "PremiereDate": "2010-06-16T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "f717d85df782816c2ab75423e32f740b",
+     "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E01 - Earthfall.mp4",
+     "Type": "Default",
+     "Container": "mp4",
+     "Size": 180998964,
+     "Name": "Pioneer One - S01E01 - Earthfall",
+     "IsRemote": false,
+     "RunTimeTicks": 18963580000,
+     "VideoType": "VideoFile",
+     "MediaStreams": [
+      {
+       "Codec": "h264",
+       "Language": "und",
+       "DisplayTitle": "480p H264 SDR",
+       "BitRate": 664824,
+       "IsDefault": true,
+       "IsForced": false,
+       "Height": 480,
+       "Width": 854,
+       "Profile": "Main",
+       "Type": "Video",
+       "Index": 0,
+       "IsExternal": false
+      },
+      {
+       "Codec": "aac",
+       "Language": "und",
+       "DisplayTitle": "AAC - Stereo - Default",
+       "BitRate": 91992,
+       "Channels": 2,
+       "IsDefault": true,
+       "IsForced": false,
+       "Profile": "LC",
+       "Type": "Audio",
+       "Index": 1,
+       "IsExternal": false
+      }
+     ],
+     "Bitrate": 763564
+    }
+   ],
+   "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E01 - Earthfall.mp4",
+   "RunTimeTicks": 18963580000,
+   "ProductionYear": 2010,
+   "IndexNumber": 1,
+   "ParentIndexNumber": 1,
+   "IsFolder": false,
+   "Type": "Episode",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 0,
+    "IsFavorite": false,
+    "Played": false,
+    "Key": "f717d85d-f782-816c-2ab7-5423e32f740b",
+    "ItemId": "f717d85df782816c2ab75423e32f740b"
+   },
+   "SeriesName": "Pioneer One",
+   "SeriesId": "9bd5926326d651153928e0d11c6ee7cb",
+   "SeasonId": "c83a32158113f6961530bbc1bcf916a7",
+   "ImageTags": {
+    "Primary": "745a7a9a17c6332bda53814ec489f281"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Video"
+  },
+  {
+   "Name": "The Man From Mars",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "b80159226d16576d4c0613750e27c072",
+   "DateCreated": "2024-01-15T16:38:57.0000000Z",
+   "Container": "mov,mp4,m4a,3gp,3g2,mj2",
+   "PremiereDate": "2010-06-25T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "b80159226d16576d4c0613750e27c072",
+     "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E02 - The Man From Mars.mp4",
+     "Type": "Default",
+     "Container": "mp4",
+     "Size": 224325710,
+     "Name": "Pioneer One - S01E02 - The Man From Mars",
+     "IsRemote": false,
+     "RunTimeTicks": 23218860000,
+     "VideoType": "VideoFile",
+     "MediaStreams": [
+      {
+       "Codec": "h264",
+       "Language": "und",
+       "DisplayTitle": "480p H264 SDR",
+       "BitRate": 677669,
+       "IsDefault": true,
+       "IsForced": false,
+       "Height": 480,
+       "Width": 854,
+       "Profile": "Main",
+       "Type": "Video",
+       "Index": 0,
+       "IsExternal": false
+      },
+      {
+       "Codec": "aac",
+       "Language": "und",
+       "DisplayTitle": "AAC - Stereo - Default",
+       "BitRate": 88477,
+       "Channels": 2,
+       "IsDefault": true,
+       "IsForced": false,
+       "Profile": "LC",
+       "Type": "Audio",
+       "Index": 1,
+       "IsExternal": false
+      }
+     ],
+     "Bitrate": 772908
+    }
+   ],
+   "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E02 - The Man From Mars.mp4",
+   "RunTimeTicks": 23218860000,
+   "ProductionYear": 2010,
+   "IndexNumber": 2,
+   "ParentIndexNumber": 1,
+   "IsFolder": false,
+   "Type": "Episode",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 18,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-29T02:35:51.3331857Z",
+    "Played": true,
+    "Key": "b8015922-6d16-576d-4c06-13750e27c072",
+    "ItemId": "b80159226d16576d4c0613750e27c072"
+   },
+   "SeriesName": "Pioneer One",
+   "SeriesId": "9bd5926326d651153928e0d11c6ee7cb",
+   "SeasonId": "c83a32158113f6961530bbc1bcf916a7",
+   "ImageTags": {
+    "Primary": "a0d3c8ab7b4a2967731287cfa1418f04"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Video"
+  },
+  {
+   "Name": "Alone in the Night",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "173a94d516c79947da16ba9b1b84a4e0",
+   "DateCreated": "2024-01-15T20:56:11.0000000Z",
+   "Container": "mov,mp4,m4a,3gp,3g2,mj2",
+   "PremiereDate": "2011-03-28T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "173a94d516c79947da16ba9b1b84a4e0",
+     "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E03 - Alone in the Night.mp4",
+     "Type": "Default",
+     "Container": "mp4",
+     "Size": 183577173,
+     "Name": "Pioneer One - S01E03 - Alone in the Night",
+     "IsRemote": false,
+     "RunTimeTicks": 19063803170,
+     "VideoType": "VideoFile",
+     "MediaStreams": [
+      {
+       "Codec": "h264",
+       "Language": "und",
+       "DisplayTitle": "480p H264 SDR",
+       "BitRate": 672063,
+       "IsDefault": true,
+       "IsForced": false,
+       "Height": 480,
+       "Width": 854,
+       "Profile": "Main",
+       "Type": "Video",
+       "Index": 0,
+       "IsExternal": false
+      },
+      {
+       "Codec": "aac",
+       "Language": "und",
+       "DisplayTitle": "AAC - Stereo - Default",
+       "BitRate": 91584,
+       "Channels": 2,
+       "IsDefault": true,
+       "IsForced": false,
+       "Profile": "LC",
+       "Type": "Audio",
+       "Index": 1,
+       "IsExternal": false
+      }
+     ],
+     "Bitrate": 770369
+    }
+   ],
+   "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E03 - Alone in the Night.mp4",
+   "RunTimeTicks": 19063803170,
+   "ProductionYear": 2011,
+   "IndexNumber": 3,
+   "ParentIndexNumber": 1,
+   "IsFolder": false,
+   "Type": "Episode",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 34,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-29T02:35:51.8672583Z",
+    "Played": true,
+    "Key": "173a94d5-16c7-9947-da16-ba9b1b84a4e0",
+    "ItemId": "173a94d516c79947da16ba9b1b84a4e0"
+   },
+   "SeriesName": "Pioneer One",
+   "SeriesId": "9bd5926326d651153928e0d11c6ee7cb",
+   "SeasonId": "c83a32158113f6961530bbc1bcf916a7",
+   "ImageTags": {
+    "Primary": "74624ab967910eab41a8d91fe040797c"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Video"
+  },
+  {
+   "Name": "Triangular Diplomacy",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "99b215aae1784e8d3ada93001ebe686f",
+   "DateCreated": "2024-01-15T05:10:36.0000000Z",
+   "Container": "mov,mp4,m4a,3gp,3g2,mj2",
+   "PremiereDate": "2011-04-28T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "99b215aae1784e8d3ada93001ebe686f",
+     "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E04 - Triangular Diplomacy.mp4",
+     "Type": "Default",
+     "Container": "mp4",
+     "Size": 197428939,
+     "Name": "Pioneer One - S01E04 - Triangular Diplomacy",
+     "IsRemote": false,
+     "RunTimeTicks": 20571520000,
+     "VideoType": "VideoFile",
+     "MediaStreams": [
+      {
+       "Codec": "h264",
+       "Language": "und",
+       "DisplayTitle": "480p H264 SDR",
+       "BitRate": 672864,
+       "IsDefault": true,
+       "IsForced": false,
+       "Height": 480,
+       "Width": 854,
+       "Profile": "Main",
+       "Type": "Video",
+       "Index": 0,
+       "IsExternal": false
+      },
+      {
+       "Codec": "aac",
+       "Language": "und",
+       "DisplayTitle": "AAC - Stereo - Default",
+       "BitRate": 88147,
+       "Channels": 2,
+       "IsDefault": true,
+       "IsForced": false,
+       "Profile": "LC",
+       "Type": "Audio",
+       "Index": 1,
+       "IsExternal": false
+      }
+     ],
+     "Bitrate": 767775
+    }
+   ],
+   "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E04 - Triangular Diplomacy.mp4",
+   "RunTimeTicks": 20571520000,
+   "ProductionYear": 2011,
+   "IndexNumber": 4,
+   "ParentIndexNumber": 1,
+   "IsFolder": false,
+   "Type": "Episode",
+   "UserData": {
+    "PlayedPercentage": 21.469181567526366,
+    "PlaybackPositionTicks": 4416536980,
+    "PlayCount": 105,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-29T05:05:39.7193631Z",
+    "Played": true,
+    "Key": "99b215aa-e178-4e8d-3ada-93001ebe686f",
+    "ItemId": "99b215aae1784e8d3ada93001ebe686f"
+   },
+   "SeriesName": "Pioneer One",
+   "SeriesId": "9bd5926326d651153928e0d11c6ee7cb",
+   "SeasonId": "c83a32158113f6961530bbc1bcf916a7",
+   "ImageTags": {
+    "Primary": "9ce442af79c99c03498d06d4fb3264f7"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Video"
+  },
+  {
+   "Name": "Sea Change",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "0a11d3edf0c96febf345553f3cd699dc",
+   "DateCreated": "2024-01-15T19:23:42.0000000Z",
+   "Container": "mov,mp4,m4a,3gp,3g2,mj2",
+   "PremiereDate": "2011-10-05T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "0a11d3edf0c96febf345553f3cd699dc",
+     "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E05 - Sea Change.mp4",
+     "Type": "Default",
+     "Container": "mp4",
+     "Size": 232545800,
+     "Name": "Pioneer One - S01E05 - Sea Change",
+     "IsRemote": false,
+     "RunTimeTicks": 24161239999,
+     "VideoType": "VideoFile",
+     "MediaStreams": [
+      {
+       "Codec": "h264",
+       "Language": "und",
+       "DisplayTitle": "480p H264 SDR",
+       "BitRate": 666109,
+       "IsDefault": true,
+       "IsForced": false,
+       "Height": 480,
+       "Width": 854,
+       "Profile": "Main",
+       "Type": "Video",
+       "Index": 0,
+       "IsExternal": false
+      },
+      {
+       "Codec": "aac",
+       "Language": "und",
+       "DisplayTitle": "AAC - Stereo - Default",
+       "BitRate": 97142,
+       "Channels": 2,
+       "IsDefault": true,
+       "IsForced": false,
+       "Profile": "LC",
+       "Type": "Audio",
+       "Index": 1,
+       "IsExternal": false
+      }
+     ],
+     "Bitrate": 769979
+    }
+   ],
+   "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E05 - Sea Change.mp4",
+   "RunTimeTicks": 24161239999,
+   "ProductionYear": 2011,
+   "IndexNumber": 5,
+   "ParentIndexNumber": 1,
+   "IsFolder": false,
+   "Type": "Episode",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 43,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-29T01:15:19.6914459Z",
+    "Played": true,
+    "Key": "0a11d3ed-f0c9-6feb-f345-553f3cd699dc",
+    "ItemId": "0a11d3edf0c96febf345553f3cd699dc"
+   },
+   "SeriesName": "Pioneer One",
+   "SeriesId": "9bd5926326d651153928e0d11c6ee7cb",
+   "SeasonId": "c83a32158113f6961530bbc1bcf916a7",
+   "ImageTags": {
+    "Primary": "ad77a739f3cff5128f8bf31842fe0f8d"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Video"
+  },
+  {
+   "Name": "War of the World",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "a8f85ca6627e583fdc47846d0376c36f",
+   "DateCreated": "2024-01-15T13:52:23.0000000Z",
+   "Container": "mov,mp4,m4a,3gp,3g2,mj2",
+   "PremiereDate": "2011-12-13T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "a8f85ca6627e583fdc47846d0376c36f",
+     "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E06 - War of the World.mp4",
+     "Type": "Default",
+     "Container": "mp4",
+     "Size": 256475290,
+     "Name": "Pioneer One - S01E06 - War of the World",
+     "IsRemote": false,
+     "RunTimeTicks": 26749374480,
+     "VideoType": "VideoFile",
+     "MediaStreams": [
+      {
+       "Codec": "h264",
+       "Language": "und",
+       "DisplayTitle": "480p H264 SDR",
+       "BitRate": 658841,
+       "IsDefault": true,
+       "IsForced": false,
+       "Height": 480,
+       "Width": 854,
+       "Profile": "Main",
+       "Type": "Video",
+       "Index": 0,
+       "IsExternal": false
+      },
+      {
+       "Codec": "aac",
+       "Language": "und",
+       "DisplayTitle": "AAC - Stereo - Default",
+       "BitRate": 102700,
+       "Channels": 2,
+       "IsDefault": true,
+       "IsForced": false,
+       "Profile": "LC",
+       "Type": "Audio",
+       "Index": 1,
+       "IsExternal": false
+      }
+     ],
+     "Bitrate": 767046
+    }
+   ],
+   "Path": "/media/Shows/Pioneer One (2010)/Season 1/Pioneer One - S01E06 - War of the World.mp4",
+   "RunTimeTicks": 26749374480,
+   "ProductionYear": 2011,
+   "IndexNumber": 6,
+   "ParentIndexNumber": 1,
+   "IsFolder": false,
+   "Type": "Episode",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 16,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-28T19:23:22.7141032Z",
+    "Played": true,
+    "Key": "a8f85ca6-627e-583f-dc47-846d0376c36f",
+    "ItemId": "a8f85ca6627e583fdc47846d0376c36f"
+   },
+   "SeriesName": "Pioneer One",
+   "SeriesId": "9bd5926326d651153928e0d11c6ee7cb",
+   "SeasonId": "c83a32158113f6961530bbc1bcf916a7",
+   "ImageTags": {
+    "Primary": "bc4cc60d1894475ddbaa614dcf765b13"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Video"
+  }
+ ],
+ "TotalRecordCount": 6,
+ "StartIndex": 0
+}

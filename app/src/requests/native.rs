@@ -1046,7 +1046,7 @@ pub async fn part<'e>(
                           AND ((own.cut IS NULL AND EXISTS (
                                    SELECT 1 FROM title_server ts
                                    WHERE ts.server=c.engine AND ts.library_id=c.library_id AND ts.title_id=c.title_id
-                                     AND ts.rating_key=c.engine_title_id::text
+                                     AND ts.item_number=c.engine_title_id
                                      AND CASE WHEN $2='movie' THEN c.engine_file_id=ANY(ts.readable_movie_parts)
                                               ELSE c.engine_file_id=ANY(ts.readable_episode_parts) END))
                                OR (own.approved IS NOT NULL AND own.act_id IS NULL
@@ -1054,7 +1054,7 @@ pub async fn part<'e>(
                                 AND EXISTS (SELECT 1 FROM title_server ts
                                             WHERE ts.server = c.engine AND ts.library_id = c.library_id
                                               AND ts.title_id = c.title_id AND ts.seen_at >= own.approved
-                                              AND ts.rating_key = c.engine_title_id::text
+                                              AND ts.item_number = c.engine_title_id
                                               AND lower(btrim(ts.edition)) = lower(own.cut)
                                               AND c.engine_file_id = ANY(ts.readable_movie_parts))))
                           AND ($4::integer IS NULL

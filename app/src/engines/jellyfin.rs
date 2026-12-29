@@ -1,8 +1,8 @@
 //! Checked transport for the optional media servers.
 use crate::core::config::MediaServerConfig;
-use crate::core::outbound::{Class, OutRequest, OutResponse, Outbound, expect_ok};
+use crate::core::outbound::{Body, Class, OutRequest, OutResponse, Outbound, expect_ok};
 pub use singularr_connector_servers::jellyfin::*;
-use singularr_connector_servers::{Endpoint, Read};
+use singularr_connector_servers::{ActEndpoint, Endpoint, Read, plex::SCAN};
 use singularr_sdk::{async_trait, kinds::EngineError};
 
 pub(super) struct Configured {
@@ -31,22 +31,40 @@ impl Configured {
             out,
         })
     }
+
+    /// The request with the key in its header, once the way out admits it.
+    fn signed(&self, req: OutRequest, class: Class) -> Result<OutRequest, EngineError> {
+        self.out
+            .admit_integration(&req, &self.id, &self.api, Some(class))?;
+        Ok(match self.dialect {
+            Dialect::Jellyfin => req.header(
+                "Authorization",
+                format!("MediaBrowser Token=\"{}\"", self.key),
+            ),
+            Dialect::Emby => req.header("X-Emby-Token", self.key.clone()),
+        })
+    }
+}
+
+#[async_trait]
+impl ActEndpoint for Configured {
+    async fn send(&self, path: &str, body: &serde_json::Value) -> Result<(), EngineError> {
+        let url = format!("{}{path}", self.api);
+        let req = self.signed(
+            OutRequest::post(&url, Body::Json(body.to_string())),
+            Class::Act(SCAN),
+        )?;
+        let res = self.out.send(req).await?;
+        expect_ok(&url, &res)?;
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl Endpoint for Configured {
     async fn read(&self, path: &str, kind: Read) -> Result<OutResponse, EngineError> {
         let url = format!("{}{path}", self.api);
-        let req = OutRequest::get(&url);
-        self.out
-            .admit_integration(&req, &self.id, &self.api, Some(Class::Read))?;
-        let req = match self.dialect {
-            Dialect::Jellyfin => req.header(
-                "Authorization",
-                format!("MediaBrowser Token=\"{}\"", self.key),
-            ),
-            Dialect::Emby => req.header("X-Emby-Token", self.key.clone()),
-        };
+        let req = self.signed(OutRequest::get(&url), Class::Read)?;
         let accept = if matches!(kind, Read::Json) {
             "application/json"
         } else {
@@ -86,8 +104,8 @@ mod tests {
     use super::*;
     use crate::core::config::MediaServerKind;
     use crate::core::outbound::recorded::Recorded;
-    use crate::core::outbound::{Allowlist, Method};
-    use serde_json::Value;
+    use crate::core::outbound::{Access, Allowlist, Method};
+    use serde_json::{Value, json};
     use singularr_sdk::kinds::{Delivery, MediaServer};
     use std::sync::Arc;
 
@@ -686,6 +704,36 @@ mod tests {
                     "{} {path}",
                     dialect.kind()
                 );
+            }
+            // Naming a changed folder passes only while its action is allowed, and only as that.
+            let named = |body: Value| {
+                let url = format!("{root}/Library/Media/Updated");
+                allow
+                    .check_call(Method::Post, &url, &Body::Json(body.to_string()))
+                    .is_ok()
+            };
+            let folder =
+                json!({"Updates": [{"Path": "/media/Films/A Film", "UpdateType": "Created"}]});
+            assert!(!named(folder.clone()));
+            let every = |url: &str, body: Value| {
+                allow
+                    .check_call(Method::Post, url, &Body::Json(body.to_string()))
+                    .is_ok()
+            };
+            let refresh = format!("{root}/Library/Refresh");
+            assert!(!every(&refresh, json!({})));
+            allow.switch(dialect.kind()).unwrap().set(Access::Act);
+            // The scan of every library takes nothing beside it.
+            assert!(every(&refresh, json!({})));
+            assert!(!every(&refresh, json!({"Replace": true})));
+            assert!(!every(&format!("{root}/Items/abc/Refresh"), json!({})));
+            assert!(named(folder));
+            for other in [
+                json!({"Updates": [{"Path": "/media/Films", "UpdateType": "Deleted"}]}),
+                json!({"Updates": [{"Path": "relative", "UpdateType": "Created"}]}),
+                json!({"Updates": [{"Path": "/media/Films", "UpdateType": "Created"}], "All": true}),
+            ] {
+                assert!(!named(other.clone()), "{other}");
             }
             // A stream starts a transcode, a download sends the file, a refresh scans the
             // library: none of them is sent.

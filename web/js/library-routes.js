@@ -41,15 +41,15 @@
     return d.destinations.map((folder, i) => {
       const check = one(native.destinations.filter(r => r.position === i + 1));
       const sample = check?.workspaceMount;
-      const scan = library.link === 'matched' ? 'Whole-section scan' : 'No verified Plex section';
+      const scan = library.link === 'matched' ? 'Whole-section scan' : 'No verified media server section';
       return html`<div class="lr-destination">
         <div><small>Priority ${i + 1} · ${d.kind === 'movie' ? 'Movie' : 'Series'} destination</small>
           ${path(pathOf(folder))}<span>Mount · ${observed(sample)}${!sample?.stale && sample?.availableBytes != null ? ' · ' + fmt.size(sample.availableBytes) + ' free' : ''}</span>
           ${!check ? hint('Destination check unavailable.') : check.storageBlock ? hint(missing[check.storageBlock] || 'Check this folder.') : ''}
           ${check?.overlapsDownloads && check.storageBlock !== 'downloadOverlap' ? hint(missing.downloadOverlap) : ''}
           ${check?.competingLibrary && check.storageBlock !== 'competingLibrary' ? hint(missing.competingLibrary) : ''}</div>
-        <div><small>Plex folder</small>${path(folder.plexFolder, scan)}
-          ${!folder.plexFolder && library.link === 'matched' ? hint('Map a Plex folder to limit the scan.') : ''}
+        <div><small>Server folder</small>${path(folder.plexFolder, scan)}
+          ${!folder.plexFolder && library.link === 'matched' ? hint('Map a server folder to limit the scan.') : ''}
           <span>${library.observed ? 'Section ' + library.observed.section + ' · ' : ''}${library.discovery.state === 'ready' ? 'Section seen' : fmt.cap(library.discovery.state)}</span>
           <small>${library.discovery.next}</small></div></div>`;
     });
@@ -63,8 +63,8 @@
     const step = library.import;
     const reason = {
       destinationRequired:'Choose an import destination in Edit library.',
-      sectionRequired:'Open Library details and link a Plex section in Edit configuration.',
-      sectionMissing:'Check the server listing and verify the Plex section in Library details.',
+      sectionRequired:'Open Library details and link a media server section in Edit configuration.',
+      sectionMissing:'Check the server listing and verify the media server section in Library details.',
       mountChanged:missing.mountChanged,
       downloadRootMissing:'Set the completed downloads mount in the deployment.',
       placementReadOnly:'Ask the owner to review the placement service permissions.',
@@ -92,7 +92,7 @@
       <section><h3>3 · File placement</h3><b>${worker}</b><span>${reason}</span>
         ${granted ? html`<small>Check the import history to confirm delivery.</small>` : ''}
         <a class="mq-link" href="#tab=integrations&role=import">Import services</a></section></div>
-      <section class="lr-targets"><h3>4 · Destination and Plex</h3>
+      <section class="lr-targets"><h3>4 · Destination and media server</h3>
         ${required ? html`<small>Checking ${fmt.size(required)} plus 1 GiB for a new title folder</small>` : ''}
         ${destinations(d, native, library)}</section>
       ${mounts(l, mount, workspace?.path, native.downloadRootConfigured)}`;
@@ -176,11 +176,11 @@
         return stop(response.status === 403 ? 'Library, Settings and Acquire access required.' :
           response.status === 409 || response.ok ? 'Library evidence changed. Recheck folders.' : 'Route unavailable. Recheck folders.');
       }
-      if (!report.native) return stop('Singularr could not identify one route. Check the Plex link in Library details.');
+      if (!report.native) return stop('Singularr could not identify one route. Check the media server section in Library details.');
       const binding = report.library.observed;
       if (report.library.link === 'matched' && (!binding?.source || !binding.machine || !binding.section ||
           binding.kind !== l.kind || MQ.librarySetup.key(binding) !== MQ.librarySetup.key(saved.definition.plexSource))) {
-        return stop('The linked Plex section changed. Recheck folders.');
+        return stop('The linked media server section changed. Recheck folders.');
       }
       const samples = storage?.ok && storage.data?.requiredBytes === size && Array.isArray(storage.data.rows) ? storage.data.rows : null;
       body.innerHTML = String(html`${title}${renderRoute(l, saved.definition, report, samples || [], root, name, size)}`);

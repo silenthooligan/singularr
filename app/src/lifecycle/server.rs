@@ -128,10 +128,17 @@ fn implausible_listing(
     None
 }
 
+/// Whether the titles a server lists are the catalog's own on the Native path. Plex's always are.
+/// Another server's are where no Plex is configured, or once a Native library stands for one of its
+/// sections: a second server that only plays the same files brings in no titles of its own.
+fn holds_titles(kind: &str, plex: bool, sources: bool) -> bool {
+    kind == "plex" || !plex || sources
+}
+
 /// One pass over the server.
 pub async fn server_pass(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<PassOk, String> {
     let result = inventory(deps, server).await;
-    if result.is_err() && server.kind() == "plex" {
+    if result.is_err() {
         // Even a failure before the first section was listed invalidates
         // the previous proof of absence. Never discard a known copy.
         let mut tx = deps.pool.begin().await.map_err(|e| e.to_string())?;
@@ -176,16 +183,21 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
         .iter()
         .map(|s| section_library(server.id(), s, &arr_libraries))
         .collect();
-    let native = server.kind() == "plex"
-        && deps.settings.text("general.managementPath").as_deref() == Some("native");
+    let native_path = deps.settings.text("general.managementPath").as_deref() == Some("native");
     // The sections Native libraries stand for: their files are read on the Native path alone.
-    let sources = if native {
+    let sources = if native_path {
         server_files::native_sources(&deps.pool, server.id())
             .await
             .map_err(|e| e.to_string())?
     } else {
         Vec::new()
     };
+    let native = native_path
+        && holds_titles(
+            server.kind(),
+            deps.engines.plex_server().is_some(),
+            !sources.is_empty(),
+        );
     // Compare approvals with the database clock before requesting any
     // listings. Another section can hold up the write after a movie was read.
     let observed = if native {
@@ -215,7 +227,12 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
                 let mut episode_counts = Vec::new();
                 let mut coherent = true;
                 let mut keys = std::collections::HashSet::new();
-                for item in server.items(s).await.map_err(|e| e.to_string())? {
+                let listed = if source.is_some() {
+                    server.library_items(s).await
+                } else {
+                    server.items(s).await
+                };
+                for item in listed.map_err(|e| e.to_string())? {
                     if item.kind != lib.kind {
                         coherent = false;
                         continue;
@@ -266,6 +283,15 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
                         // A listing of the episodes that fails keeps the section's files.
                         files = match server.episode_inventory(s).await {
                             Ok(Some(listed)) => {
+                                // A server that counts its episodes in this listing tells them
+                                // from the ones it only knows of.
+                                if let Some(counted) = &listed.episode_counts {
+                                    episode_counts = counted
+                                        .iter()
+                                        .filter(|(key, count)| **count > 0 && keys.contains(*key))
+                                        .map(|(key, count)| (key.clone(), *count))
+                                        .collect();
+                                }
                                 episode_counts
                                     .retain(|(key, _)| listed.readable_shows.contains(key));
                                 // Rows with no usable parts are absent from files. Require
@@ -358,12 +384,10 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
         let inventory =
             catalog_store::write_title_server_at(tx.conn(), server.id(), &titles, native, observed)
                 .await?;
-        if server.kind() == "plex" {
-            sqlx::query("DELETE FROM request_inventory_checks WHERE server=$1")
-                .bind(server.id())
-                .execute(tx.conn())
-                .await?;
-        }
+        sqlx::query("DELETE FROM request_inventory_checks WHERE server=$1")
+            .bind(server.id())
+            .execute(tx.conn())
+            .await?;
         let files =
             server_files::write_server_files(tx.conn(), server.id(), held, &deps.assess).await?;
         if let Some(at) = observed {

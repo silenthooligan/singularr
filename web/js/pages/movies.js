@@ -134,7 +134,7 @@
           meta: MQ.join([r.year, hasFile(r) ? MQ.quality(r) : html`<span>${MQ.state(r.state).label}</span>`], dot),
         }),
         api: remote ? remote.api : 'GET /api/v1/library/movies',
-        empty: { title: 'No movies', text: lib?.ownerDefined && !lib.plexKey ? 'Choose an available Plex source in Settings → Libraries to browse its titles here.' : '', icon: 'movie' },
+        empty: { title: 'No movies', text: lib?.ownerDefined && !lib.plexKey ? 'Choose an available media server section in Settings → Libraries to browse its titles here.' : '', icon: 'movie' },
       });
 
       /* Genre, studio and collection links inside a row filter this page instead of opening the row. */

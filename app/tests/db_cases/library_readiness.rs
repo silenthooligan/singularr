@@ -143,14 +143,19 @@ async fn a_section_choice_is_not_a_definition_and_never_grants_authority() {
         assert!(data.get("records").is_none());
     }
     assert_eq!(before, counts().await);
-    // A saved choice survives changes to the server type. Only Plex can bind
-    // a definition, even if another service reuses all four identity fields.
-    sqlx::query("UPDATE engine_state SET kind='emby' WHERE engine='plex'")
-        .execute(pool)
-        .await
-        .unwrap();
+    // A saved choice survives changes to the server type. A section of any media
+    // server binds a definition; one of another service does not, even if it
+    // reuses all four identity fields.
+    for (kind, link) in [("emby", "matched"), ("radarr", "missing")] {
+        sqlx::query("UPDATE engine_state SET kind=$1 WHERE engine='plex'")
+            .bind(kind)
+            .execute(pool)
+            .await
+            .unwrap();
+        let other = get_ok(&app, ROUTE).await;
+        assert_eq!(record(&other, "first")["link"], link, "{kind}");
+    }
     let other = get_ok(&app, ROUTE).await;
-    assert_eq!(record(&other, "first")["link"], "missing");
     assert!(
         other["records"]
             .as_array()
