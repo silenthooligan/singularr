@@ -33,6 +33,8 @@ pub trait Runtime: Clone + Send + Sync + 'static {
     fn metadata(&self) -> &ProviderSet;
     fn policy(&self) -> &PolicyHandle;
     fn native_searches(&self) -> &automatic::Running;
+    /// The owner's rules for the downloads of the grabs.
+    fn download_rules(&self) -> crate::acquire::cleanup::Rules;
     fn outbox(&self) -> Outbox;
 }
 

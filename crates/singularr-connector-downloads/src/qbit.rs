@@ -5,7 +5,8 @@
 //! access is `act`: a release added by its link (`POST /api/v2/torrents/add`, a multipart body
 //! of `urls`, `category` and `tags` alone), and its grab's mark deleted once a read named the
 //! torrent (`POST /api/v2/torrents/deleteTags`, `tags` alone). qBittorrent fetches the link
-//! itself. Every torrent of a grab carries its mark, `singularr-` and 16 hexadecimal digits: the
+//! itself. The act `remove-download` deletes one torrent, by its whole hash, with its files
+//! (`POST /api/v2/torrents/delete`, `hashes` and `deleteFiles` alone). Every torrent of a grab carries its mark, `singularr-` and 16 hexadecimal digits: the
 //! mark alone names the torrent, whatever its hash.
 
 use serde::Deserialize;
@@ -27,6 +28,12 @@ pub const ADD_PATH: &str = "/api/v2/torrents/add";
 /// Where a grab's mark is deleted once a read named its torrent: the tag goes from the torrent
 /// and from qBittorrent's list of tags. Part of the `grab` act.
 pub const DELETE_TAGS_PATH: &str = "/api/v2/torrents/deleteTags";
+/// Where a torrent is deleted, with its files: the `remove-download` act.
+pub const DELETE_PATH: &str = "/api/v2/torrents/delete";
+/// The parts of a deletion.
+pub const DELETE_PARTS: [&str; 2] = ["hashes", "deleteFiles"];
+/// Whether it is connected: `connected`, `firewalled` or `disconnected`.
+pub const TRANSFER_PATH: &str = "/api/v2/transfer/info";
 /// The categories qBittorrent files torrents under.
 pub const CATEGORIES_PATH: &str = "/api/v2/torrents/categories";
 pub const SAVE_PATH: &str = "/api/v2/app/defaultSavePath";
@@ -38,11 +45,25 @@ pub const ADD_PARTS: [&str; 5] = ["urls", "category", "tags", "contentLayout", "
 /// What every mark of a grab begins with.
 pub const MARK_PREFIX: &str = "singularr-";
 
-/// What Singularr can do to qBittorrent beyond reading it: add a release.
-pub const ACTIONS: &[Action] = &[Action {
-    id: "grab",
-    label: "Add a release",
-}];
+/// What Singularr can do to qBittorrent beyond reading it: add a release, and take out one it
+/// added.
+pub const ACTIONS: &[Action] = &[
+    Action {
+        id: "grab",
+        label: "Add a release",
+    },
+    Action {
+        id: REMOVE,
+        label: "Remove a finished or failed download with its files",
+    },
+];
+/// The action that takes a download out of its client.
+pub const REMOVE: &str = "remove-download";
+
+/// A torrent's whole hash, version 1 or 2. `all`, a list or anything else names no one torrent.
+pub fn is_hash(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 /// The calls qBittorrent is sent beyond GET: the sign-in, and the `grab` act in its two forms,
 /// the add and the deletion of its mark.
@@ -53,8 +74,10 @@ pub fn calls() -> Calls {
         .get(CATEGORIES_PATH)
         .get(SAVE_PATH)
         .get(MAIN_DATA)
+        .get(TRANSFER_PATH)
         .act_parts("grab", Method::Post, ADD_PATH, &ADD_PARTS)
         .act_parts("grab", Method::Post, DELETE_TAGS_PATH, &["tags"])
+        .act_parts(REMOVE, Method::Post, DELETE_PATH, &DELETE_PARTS)
 }
 
 /// A grab's mark: `singularr-` and 16 hexadecimal digits in lower case. Only such a tag names a
@@ -83,6 +106,7 @@ pub trait Endpoint: Send + Sync {
     async fn read(&self, path: &str) -> Result<OutResponse, EngineError>;
     async fn add(&self, body: Body, check: &dyn SendCheck) -> Result<OutResponse, EngineError>;
     async fn unmark(&self, mark: &str, check: &dyn SendCheck) -> Result<(), EngineError>;
+    async fn remove(&self, hash: &str, check: &dyn SendCheck) -> Result<(), EngineError>;
 }
 
 pub struct Qbit {
@@ -362,6 +386,43 @@ impl DownloadClient for Qbit {
             .map_err(|e| not_sent(e.to_string()))?;
         self.endpoint.unmark(mark, check).await?;
         Ok(())
+    }
+
+    fn removes(&self) -> bool {
+        true
+    }
+
+    /// The `remove-download` act: one torrent by its whole hash, its files with it. A read first
+    /// signs in. Anything that is no whole hash is never sent: qBittorrent reads `all` as every
+    /// torrent it holds.
+    async fn remove(&self, id: &str, check: &dyn SendCheck) -> Result<(), EngineError> {
+        let not_sent = |message: String| EngineError::NotSent {
+            engine: self.id.clone(),
+            message,
+        };
+        if !is_hash(id) {
+            return Err(not_sent("the download has no torrent hash".to_string()));
+        }
+        self.endpoint
+            .read(TRANSFER_PATH)
+            .await
+            .map_err(|e| not_sent(e.to_string()))?;
+        self.endpoint.remove(id, check).await
+    }
+
+    async fn connected(&self) -> Result<Option<bool>, EngineError> {
+        #[derive(Deserialize)]
+        struct Transfer {
+            connection_status: Option<String>,
+        }
+        let res = self.endpoint.read(TRANSFER_PATH).await?;
+        let said: Transfer =
+            serde_json::from_slice(&res.body).map_err(|e| EngineError::Decode {
+                engine: self.id.clone(),
+                what: "connection",
+                message: e.to_string(),
+            })?;
+        Ok(said.connection_status.map(|s| s != "disconnected"))
     }
 }
 

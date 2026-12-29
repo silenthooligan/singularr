@@ -26,6 +26,8 @@
 //!   progress. A resumed job no longer needs its replacement.
 //! - **Allow again** ([`allow`]) lifts the refusal, journaled. The record stays: no later read
 //!   records the same grab again.
+//! - **Given up.** A torrent without progress for the owner's hours counts as Failed here
+//!   (`super::cleanup`): the same record, refusal and search again, with `stuck_hours`.
 //! - Connected libraries are their managers': nothing here reads a grab of a library that is not
 //!   Native now, nor a download no grab names.
 
@@ -87,12 +89,15 @@ pub struct Failure {
     pub searched_at: Option<DateTime<Utc>>,
     pub allowed_at: Option<DateTime<Utc>>,
     pub allowed_by: Option<String>,
+    /// The hours it went without progress, for one given up on (`super::cleanup`). None: its
+    /// client called it failed.
+    pub stuck_hours: Option<i32>,
 }
 
 const COLUMNS: &str = "id, act_id, open_key, library_id, kind, tmdb_id, title_id, title, season,
     episodes, edition, source, indexer_id, indexer, release_key, info_hash, download_id, release,
     protocol, client, client_name, message, failed_at, search, search_reason, searched_at,
-    allowed_at, allowed_by";
+    allowed_at, allowed_by, stuck_hours";
 
 /// An offer as a search found it, by what names its release.
 pub struct Offered<'a> {
@@ -107,7 +112,10 @@ pub struct Offered<'a> {
 impl Failure {
     /// A refusal names the download client. The display formats the timestamp separately.
     pub fn reason(&self) -> String {
-        format!("Failed in {}", self.client_name)
+        match self.stuck_hours {
+            Some(_) => format!("No progress in {}", self.client_name),
+            None => format!("Failed in {}", self.client_name),
+        }
     }
 
     /// The refusal a search gives its release.
@@ -247,13 +255,16 @@ pub(crate) async fn check_delayed(
     client: &str,
     id: i64,
     downloads: &[ClientDownload],
+    stuck_hours: Option<i32>,
 ) -> Result<RetryCheck, sqlx::Error> {
+    let stuck = super::cleanup::stuck(pool, client, downloads, stuck_hours).await?;
     let mut ids = Vec::with_capacity(downloads.len());
     let mut failed = Vec::with_capacity(downloads.len());
     let mut added = Vec::with_capacity(downloads.len());
     for d in downloads {
-        ids.push(d.download_id.trim().to_ascii_uppercase());
-        failed.push(d.status == DownloadStatus::Failed);
+        let key = d.download_id.trim().to_ascii_uppercase();
+        failed.push(d.status == DownloadStatus::Failed || stuck.contains(&key));
+        ids.push(key);
         added.push(d.added_at);
     }
     // Neither an absent job nor an ambiguous listing proves it still failed.
@@ -345,27 +356,33 @@ async fn client_outage(
 
 /// One read of a download client by the downloads pass, its listing in hand: the failures it
 /// recorded. A grab's download listed as Failed is noted on its first such read and recorded by a
-/// read [`CONFIRM_MINUTES`] after it; one listed in another status is no longer noted.
+/// read [`CONFIRM_MINUTES`] after it; one listed in another status is no longer noted. A torrent
+/// without progress for `stuck_hours` counts as Failed (`super::cleanup`).
 pub async fn observe(
     pool: &PgPool,
     journal: &Journal,
     client: &str,
     downloads: &[ClientDownload],
+    stuck_hours: Option<i32>,
 ) -> Result<usize, sqlx::Error> {
     if downloads.is_empty() {
         return Ok(0);
     }
+    let stuck = super::cleanup::stuck(pool, client, downloads, stuck_hours).await?;
     let mut seen = HashSet::new();
     let (mut ids, mut failed, mut states) = (Vec::new(), Vec::new(), Vec::new());
-    let mut added = Vec::new();
+    let (mut added, mut hours) = (Vec::new(), Vec::new());
     for d in downloads {
         let id = d.download_id.trim().to_ascii_uppercase();
         if id.is_empty() || !seen.insert(id.clone()) {
             continue;
         }
+        let given_up = stuck_hours.filter(|_| stuck.contains(&id));
+        failed.push(d.status == DownloadStatus::Failed || given_up.is_some());
+        states
+            .push(given_up.map_or_else(|| d.state.trim().to_string(), super::cleanup::stuck_words));
+        hours.push(given_up);
         ids.push(id);
-        failed.push(d.status == DownloadStatus::Failed);
-        states.push(d.state.trim().to_string());
         added.push(d.added_at);
     }
     // The listing is still in hand. The stored downloads are from the previous pass.
@@ -409,7 +426,8 @@ pub async fn observe(
          FROM native_grabs g
          JOIN acts a ON a.id = g.act_id
          JOIN defined_libraries l ON l.id = g.library_id
-         JOIN unnest($2::text[], $3::bool[], $4::text[], $8::timestamptz[]) AS d(id, failed, state, added_at)
+         JOIN unnest($2::text[], $3::bool[], $4::text[], $8::timestamptz[], $9::int[])
+              AS d(id, failed, state, added_at, stuck_hours)
            ON d.id = g.download_id
           AND (g.protocol = 'usenet' OR g.download_added_at IS NOT DISTINCT FROM d.added_at)
          WHERE g.client = $1 AND d.failed AND a.state = 'confirmed' AND a.open_key IS NOT NULL
@@ -436,6 +454,7 @@ pub async fn observe(
     .bind(IMPORT_DONE.as_slice())
     .bind(crate::import::model::KEPT.as_slice())
     .bind(&added)
+    .bind(&hours)
     .fetch_one(pool)
     .await?;
     if !pending {
@@ -446,15 +465,15 @@ pub async fn observe(
         "INSERT INTO failed_releases (act_id, open_key, library_id, kind, tmdb_id, title_id, title,
              season, episodes, edition, source, indexer_id, indexer, release_key, info_hash,
              download_id, release, protocol, client, client_name, message,
-             search, search_reason, client_hold)
+             search, search_reason, client_hold, stuck_hours)
          SELECT g.act_id, a.open_key, g.library_id, g.kind, g.tmdb_id, g.title_id, g.title,
              g.season, g.episodes, g.edition, g.source, g.indexer_id, g.indexer, g.release_key,
              coalesce(g.info_hash, CASE WHEN g.protocol = 'torrent'
                  AND g.download_id ~ '^[0-9A-F]{{40}}$' THEN g.download_id END),
              g.download_id, g.release, g.protocol, g.client,
              coalesce(nullif(a.request->>'client_name', ''), g.client), nullif(d.state, ''),
-             CASE WHEN $9 THEN 'waiting' ELSE 'due' END,
-             CASE WHEN $9 THEN $10 END, $9
+             CASE WHEN $10 THEN 'waiting' ELSE 'due' END,
+             CASE WHEN $10 THEN $11 END, $10, d.stuck_hours
          {ELIGIBLE}
          ON CONFLICT (act_id) DO NOTHING
          RETURNING {COLUMNS}"
@@ -467,6 +486,7 @@ pub async fn observe(
     .bind(IMPORT_DONE.as_slice())
     .bind(crate::import::model::KEPT.as_slice())
     .bind(&added)
+    .bind(&hours)
     .bind(hold)
     .bind(CLIENT_TROUBLE)
     .fetch_all(tx.conn())
@@ -513,6 +533,7 @@ fn recorded_event(f: &Failure, client: &str) -> crate::core::journal::NewEvent {
             "client_name": f.client_name,
             "download_id": f.download_id,
             "message": f.message,
+            "stuck_hours": f.stuck_hours,
         }),
     )
 }
@@ -913,6 +934,7 @@ mod tests {
             client: "client".into(),
             client_name: "Client".into(),
             message: None,
+            stuck_hours: None,
             failed_at: Utc::now(),
             search: "due".into(),
             search_reason: None,

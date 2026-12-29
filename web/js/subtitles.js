@@ -186,16 +186,16 @@
         </div>`);
       written($('[data-written]',body),file);
       const finder=$('[data-finder]',body);
-      if(finder)MQ.subtitleFinder(finder,{library:lib.id,copy:file.copy,language:prefs.lang,form:prefs.sdh?'sdh':prefs.forced?'forced':'full'},(act,made)=>came(finder,act,made));
+      if(finder)MQ.subtitleFinder(finder,{library:lib.id,copy:file.copy,language:prefs.lang,form:prefs.sdh?'sdh':prefs.forced?'forced':'full'},(act,maker)=>came(finder,act,maker));
     }
-    /* What the owner asked for, a download or one made from the sound: read until it came, then the page with the new file. */
-    async function came(finder,act,made){
-      const said=$('[data-came]',body);
-      said.textContent=made?'Making the subtitle from the sound. It is listed here when it is done.':'Downloading';
-      const end=await MQ.subtitleTaken(act,()=>finder.isConnected,made);
+    /* What the owner asked for, a download or one made by a service: read until it came, then the page with the new file. */
+    async function came(finder,act,maker){
+      const said=$('[data-came]',body),m=MQ.subtitleMakers[maker];
+      said.textContent=m?`${m.now} the subtitle. It is listed here when it is done.`:'Downloading';
+      const end=await MQ.subtitleTaken(act,()=>finder.isConnected,m);
       if(!end)return;
       if(end.ok)MQ.subtitleWorkspace(root);
-      else said.textContent=(made?'Not made: ':'Not downloaded: ')+end.why;
+      else said.textContent=`Not ${m?m.made:'downloaded'}: `+end.why;
     }
     /* The files Singularr wrote beside this video. The owner can remove each. */
     function written(host,file){
@@ -204,8 +204,8 @@
       host.hidden=!list.length;
       host.innerHTML=String(list.length?html`<h3>Written by Singularr</h3>${list.map(s=>html`<div class="sub-evidence sub-wrote">
         <div><strong>${s.name}</strong><small>${MQ.writtenSubtitle(s)}</small>
-          <small>${s.carried?'Kept from the replaced file':s.source==='whisper'?'Made from the sound with Whisper':(s.source==='opensubtitles'?'From OpenSubtitles.com: ':'From the download: ')+s.origin}${s.score==null?'':' · Score '+s.score}</small>
-          ${s.timing&&s.source!=='whisper'?html`<small>${MQ.subtitleTimed(s.timing,s.timingNote)}</small>`:''}</div>
+          <small>${s.carried?'Kept from the replaced file':s.source==='whisper'?'Made from the sound with Whisper':s.source==='ai'?`Translated from ${s.origin} with AI`:(s.source==='opensubtitles'?'From OpenSubtitles.com: ':'From the download: ')+s.origin}${s.score==null?'':' · Score '+s.score}</small>
+          ${s.timing&&!MQ.subtitleMakers[s.source]?html`<small>${MQ.subtitleTimed(s.timing,s.timingNote)}</small>`:''}</div>
         ${owner()&&s.state==='written'?html`<button type="button" class="mq-btn mq-btn--sm" data-remove="${s.id}" aria-label="Remove ${s.name}">Remove</button>`:''}</div>`)}`:'');
       host.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>remove(list.find(s=>s.id===b.dataset.remove)));
       if(!under(list))return;

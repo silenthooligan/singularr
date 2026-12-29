@@ -6,11 +6,14 @@
 //!   it, it is written as it came.
 //! - **Made** (`make`): a Whisper service writes a video down, stretch by stretch. Each part is kept,
 //!   so a new start goes on where the last one stopped.
+//! - **Translated** (`translate`): the AI service translates another subtitle of the video, some lines
+//!   at a time ([`super::translating`]).
 //!
 //! The act that asked is settled as soon as its work is done.
 use super::Subtitles;
-use super::making::{self, Asked, called};
+use super::making::{self, Asked, Maker, called};
 use super::schedule::{self, VideoRow, Want};
+use super::translating;
 use super::video::{CHANGED, Heard, Videos, speaks};
 use crate::catalog::defined;
 use crate::core::error::AppResult;
@@ -31,7 +34,7 @@ const EVERY: Duration = Duration::from_secs(5);
 /// How long a piece of work is one worker's. After that another may take it up: the last one is gone.
 const LEASE: &str = "45 minutes";
 /// Tries without progress before a piece of work is given up.
-const TRIES: i32 = 4;
+pub(super) const TRIES: i32 = 4;
 /// The wait after a service that did not answer, in minutes, for each try so far.
 const AGAIN: i32 = 10;
 
@@ -45,20 +48,22 @@ const UNCLEAR: &str = "Its spoken language is not clear";
 const NO_ANSWER: &str = "The Whisper service did not answer";
 
 #[derive(sqlx::FromRow)]
-struct Work {
-    act_id: i64,
+pub(super) struct Work {
+    pub act_id: i64,
     task: String,
     library_id: String,
     video_id: i64,
     bytes: i64,
-    language: String,
+    pub language: String,
     scheduled: bool,
     found: Option<Json<FoundSubtitle>>,
-    content: Option<Vec<u8>>,
+    /// The subtitle to be timed, or the text that is translated.
+    pub content: Option<Vec<u8>>,
     translate: bool,
-    spoken: Option<String>,
-    parts: Json<Vec<String>>,
-    tries: i32,
+    /// The language spoken, or the one of the text that is translated.
+    pub spoken: Option<String>,
+    pub parts: Json<Vec<String>>,
+    pub tries: i32,
 }
 
 /// Keep a subtitle that came until it is timed.
@@ -91,13 +96,14 @@ pub async fn time(
 pub(super) async fn make(
     conn: &mut PgConnection,
     act: i64,
+    maker: Maker,
     video: &VideoRow,
     asked: &Asked,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO subtitle_work(act_id,task,library_id,video_id,bytes,language,scheduled,
             translate)
-         VALUES($1,'make',$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+         VALUES($1,$8,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
     )
     .bind(act)
     .bind(&video.library_id)
@@ -106,6 +112,7 @@ pub(super) async fn make(
     .bind(&asked.want.language)
     .bind(asked.scheduled)
     .bind(asked.translate)
+    .bind(maker.task())
     .execute(conn)
     .await?;
     Ok(())
@@ -158,7 +165,7 @@ impl Last {
 }
 
 /// Why a piece of work ended without a subtitle, or stopped for now.
-enum Stop {
+pub(super) enum Stop {
     /// Nothing came of it.
     Failed(String),
     /// It is for another cut: the next best is looked for.
@@ -183,11 +190,12 @@ pub async fn step(s: &impl Runtime, last: &mut Last) -> AppResult<bool> {
     if crate::core::hold::held(pool).await?.is_some() {
         return Ok(false);
     }
-    // A subtitle that is there already goes before one that takes an hour.
+    // A subtitle that is there already goes before one that takes an hour. Those being made take
+    // turns: each is another service's.
     let work: Option<Work> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "UPDATE subtitle_work SET tries=tries+1,next_at=now()+interval '{LEASE}'
          WHERE act_id=(SELECT act_id FROM subtitle_work WHERE done_at IS NULL AND next_at<=now()
-             ORDER BY task='make',created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+             ORDER BY task<>'time',next_at,created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
          RETURNING act_id,task,library_id,video_id,bytes,language,scheduled,found,content,translate,
             spoken,parts,tries"
     )))
@@ -197,7 +205,7 @@ pub async fn step(s: &impl Runtime, last: &mut Last) -> AppResult<bool> {
         return Ok(false);
     };
     let act = work.act_id;
-    let made = work.task == "make";
+    let maker = Maker::of(&work.task);
     let video = {
         let mut conn = pool.acquire().await?;
         schedule::video(&mut conn, work.video_id).await?
@@ -207,10 +215,15 @@ pub async fn step(s: &impl Runtime, last: &mut Last) -> AppResult<bool> {
         Some(v) => subtitles.videos.stands(&v.path, v.bytes).await,
         None => false,
     };
-    let came = match video.filter(|_| there) {
-        None => Err(CHANGED.into()),
-        Some(video) if made => write_down(s, &subtitles, &work, &video, last).await?,
-        Some(video) => timed(&subtitles, &work, &video, last).await.map(Some),
+    let came = match (video.filter(|_| there), maker) {
+        (None, _) => Err(CHANGED.into()),
+        (Some(video), Some(Maker::Whisper)) => {
+            write_down(s, &subtitles, &work, &video, last).await?
+        }
+        (Some(video), Some(Maker::Ai)) => {
+            translating::translate(s, &subtitles, &work, &video).await?
+        }
+        (Some(video), None) => timed(&subtitles, &work, &video, last).await.map(Some),
     };
     match came {
         // One more part is done.
@@ -233,7 +246,9 @@ pub async fn step(s: &impl Runtime, last: &mut Last) -> AppResult<bool> {
             let why = match &stop {
                 Stop::Failed(why) => why.clone(),
                 Stop::Wait(why) => {
-                    schedule::make_later(&mut tx, act).await?;
+                    if let Some(maker) = maker {
+                        schedule::make_later(&mut tx, maker, act).await?;
+                    }
                     why.clone()
                 }
                 Stop::Cut => {
@@ -268,7 +283,7 @@ pub async fn step(s: &impl Runtime, last: &mut Last) -> AppResult<bool> {
             tx.commit().await?;
         }
     }
-    if made {
+    if maker.is_some() {
         settle(s, act).await;
     }
     Ok(true)
@@ -430,7 +445,7 @@ async fn write_down(
     for id in [WHISPER, PLACEMENT] {
         s.engines().access.refresh_actions(s.pool(), id).await?;
     }
-    if let Some(why) = making::blocked(s.engines()) {
+    if let Some(why) = making::blocked(s.engines(), Maker::Whisper) {
         return Ok(Err(why.into()));
     }
     let Some(whisper) = &subtitles.whisper else {
@@ -485,28 +500,13 @@ async fn write_down(
         return Ok(Err(NO_SPEECH.into()));
     }
     Ok(Ok(Some(FoundSubtitle {
-        source: FROM_WHISPER.to_string(),
-        library_id: video.library_id.clone(),
-        kind: video.kind.clone(),
-        tmdb_id: video.tmdb_id,
-        title: video.title.clone(),
-        season: video.season,
-        episodes: video.episodes.clone(),
-        edition: video.edition.clone(),
-        video: video.path.clone(),
-        video_bytes: video.bytes,
-        language: work.language.clone(),
-        forced: false,
-        sdh: false,
         release: WHISPER_NAME.to_string(),
-        file_id: None,
-        score: None,
         content: captions::srt(&lines).into_bytes(),
-        format: "srt".to_string(),
         timing: Some(Timed {
             is: "right".to_string(),
             note: None,
         }),
+        ..FoundSubtitle::made(FROM_WHISPER, video, &work.language)
     })))
 }
 

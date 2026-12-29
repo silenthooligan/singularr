@@ -573,6 +573,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/acquire/subtitles/search"),
     ("post", "/acquire/subtitles/take"),
     ("post", "/acquire/subtitles/make"),
+    ("post", "/acquire/subtitles/translate"),
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
@@ -729,10 +730,11 @@ const AREAS: &[(Area, &str, &str)] = &[
 pub use crate::acquire::acts::{ACQUIRE_ACTIONS, area_of_act};
 
 /// The area of an integration's action: a manager's search, grab, import or removal is
-/// acquire's, and so are a download client's grab, the placement worker's `place` and a Plex
+/// acquire's, and so are a download client's grab and removal, the placement worker's `place` and a Plex
 /// server's `scan`.
 fn area_of_action(state: &AppState, integration: &str, action: &str) -> Area {
-    let client_grab = action == crate::acquire::grabs::GRAB
+    let client_grab = [crate::acquire::grabs::GRAB, crate::acquire::cleanup::REMOVE]
+        .contains(&action)
         && state.config.downloads.iter().any(|c| c.id == integration);
     // The placement worker's `place`: an import's, Acquire's.
     let placement =
@@ -1178,6 +1180,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
             }
             "/acquire/subtitles/take" => {
                 "**Grant:** only the owner may download a subtitle. It needs the action download-subtitles of OpenSubtitles.com and the placement action write-subtitles."
+            }
+            "/acquire/subtitles/translate" => {
+                "**Grant:** only the owner may have a subtitle translated. It needs the action translate-subtitles of the AI service and the placement action write-subtitles."
             }
             "/acquire/subtitles/make" => {
                 "**Grant:** only the owner may have a subtitle made. It needs the action make-subtitles of the Whisper service and the placement action write-subtitles."

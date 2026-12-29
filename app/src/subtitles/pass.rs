@@ -7,17 +7,18 @@
 //! 3. The best offer that passes the library's rules is asked for (`acts::ask`). A trial records it
 //!    and asks for nothing. A weak subtitle found before is searched for again and gives way to one
 //!    that is clearly better.
-//! 4. One that nobody offers is made from the video's sound (`making::ask`), one at a time, where the
-//!    library allows it.
+//! 4. One that nobody offers is made (`making::ask`), one at a time for each service, where the library
+//!    allows it: written down from the video's sound, or translated from another subtitle.
 //!
 //! While the workspace waits after a restore, or sync is off, nothing is searched.
 use super::acts::{self, note};
 use super::find::{Rules, offers, rank, release_of, scored};
-use super::schedule::{self, BETTER, Claimed, NEVER, ON, Schedule, TRANSLATE, VideoRow, Want};
+use super::making::Maker;
+use super::schedule::{self, BETTER, Claimed, ON, Schedule, TRANSLATE, VideoRow, Want};
 use super::{Subtitles, making, video::Known};
 use crate::core::error::AppResult;
 use crate::core::outbound::OutboundError;
-use crate::engines::access::{OPENSUBTITLES, PLACEMENT, WHISPER};
+use crate::engines::access::{AI, OPENSUBTITLES, PLACEMENT, WHISPER};
 use crate::workflows::Runtime;
 use singularr_sdk::subtitles::{SubtitleError, SubtitleProvider};
 use std::time::Duration;
@@ -45,7 +46,7 @@ pub struct Passed {
     /// Subtitles asked for, and those a trial would have.
     pub asked: usize,
     pub trial: usize,
-    /// Subtitles to be made from the sound.
+    /// Subtitles to be made by a service of the owner.
     pub made: usize,
 }
 
@@ -105,20 +106,23 @@ async fn one_library(
         schedule::again(pool, schedule, &video).await?;
     }
     if schedule.mode == ON {
-        for id in [OPENSUBTITLES, PLACEMENT, WHISPER] {
+        for id in [OPENSUBTITLES, PLACEMENT, WHISPER, AI] {
             s.engines().access.refresh_actions(pool, id).await?;
         }
     }
     let searched = searches(s, &subtitles, schedule, out).await?;
-    let made = make(s, schedule, subtitles.provider.is_some(), out).await?;
-    // Without a provider, what keeps the Whisper service from it is the reason.
-    Ok(
-        if subtitles.provider.is_some() || schedule.whisper == NEVER {
-            searched
-        } else {
-            made
-        },
-    )
+    let makers: Vec<Maker> = Maker::ALL.into_iter().filter(|m| m.on(schedule)).collect();
+    let mut made = None;
+    for maker in &makers {
+        let why = make(s, schedule, *maker, subtitles.provider.is_some(), out).await?;
+        made = made.or(why);
+    }
+    // Without a provider, what keeps a service from making them is the reason.
+    Ok(if subtitles.provider.is_some() || makers.is_empty() {
+        searched
+    } else {
+        made
+    })
 }
 
 /// The searches at the provider, or why they ended.
@@ -162,13 +166,14 @@ async fn searches(
 async fn make(
     s: &impl Runtime,
     schedule: &Schedule,
+    maker: Maker,
     searched: bool,
     out: &mut Passed,
 ) -> AppResult<Option<String>> {
-    if schedule.mode != ON || schedule.whisper == NEVER {
+    if schedule.mode != ON {
         return Ok(None);
     }
-    if let Some(why) = making::blocked(s.engines()) {
+    if let Some(why) = making::blocked(s.engines(), maker) {
         return Ok(Some(why.into()));
     }
     let pool = s.pool();
@@ -179,10 +184,20 @@ async fn make(
     if full {
         return Ok(Some(schedule::LIMIT.into()));
     }
-    if let Some((video, want)) = schedule::unmade(pool, schedule, searched).await? {
+    if let Some((video, want)) = schedule::unmade(pool, schedule, maker, searched).await? {
         let translate = schedule.whisper == TRANSLATE;
         let mut tx = s.journal().begin(pool).await?;
-        let act = making::ask(&s.outbox(), &mut tx, &video, &want, translate, true, ACTOR).await?;
+        let act = making::ask(
+            &s.outbox(),
+            &mut tx,
+            maker,
+            &video,
+            &want,
+            translate,
+            true,
+            ACTOR,
+        )
+        .await?;
         tx.commit().await?;
         out.made += usize::from(act.is_some());
     }

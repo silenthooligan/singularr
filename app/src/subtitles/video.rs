@@ -5,7 +5,7 @@ use crate::api::metadata::subtitles::{self as beside, Video as Listed};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use singularr_core::flow::languages::shortest;
-use singularr_platform::media::{Probe, Stream, sound};
+use singularr_platform::media::{Probe, Stream, sound, text};
 use singularr_platform::storage::tree;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -15,6 +15,7 @@ pub const CHANGED: &str = "The video changed or is gone";
 pub const UNREADABLE: &str = "The video could not be read";
 pub const NO_FOLDER: &str = "Its folder could not be read";
 pub const NO_SOUND: &str = "Its sound could not be read";
+pub const NO_TEXT: &str = "Its subtitles could not be read";
 
 /// A subtitle a video has: inside it, or a file beside it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +28,23 @@ pub struct Track {
     pub text: bool,
     /// A file of its own.
     pub file: bool,
+}
+
+/// A subtitle of a video whose text can be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Text {
+    /// `en`, or `pt-BR`.
+    pub language: String,
+    pub sdh: bool,
+    pub at: At,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum At {
+    /// The track with this number in the video.
+    Inside(u32),
+    /// The file at this path.
+    Beside(String),
 }
 
 /// A video as it was read.
@@ -59,6 +77,10 @@ pub trait Videos: Send + Sync {
         from: f64,
         seconds: f64,
     ) -> Result<Vec<u8>, &'static str>;
+    /// The text subtitles with its whole dialogue, inside it and beside it, that name a language.
+    async fn texts(&self, path: &str, bytes: i64) -> Result<Vec<Text>, &'static str>;
+    /// One of them, as SubRip or WebVTT.
+    async fn text(&self, path: &str, bytes: i64, at: &At) -> Result<String, &'static str>;
 }
 
 /// The sound of a video's dialogue.
@@ -171,6 +193,51 @@ impl Videos for Disk {
                 NO_SOUND
             })
     }
+
+    async fn texts(&self, path: &str, bytes: i64) -> Result<Vec<Text>, &'static str> {
+        let file = self.open(path, bytes).await.ok_or(CHANGED)?;
+        let probe = probe(file).await.ok_or(UNREADABLE)?;
+        let (root, below) = self.below(path).ok_or(CHANGED)?;
+        let (at, below) = (root.to_string(), below.to_string());
+        let files = tokio::task::spawn_blocking(move || beside::files(Path::new(&at), &below));
+        let files = files.await.ok().flatten().ok_or(NO_FOLDER)?;
+        let inside = probe.streams.iter().filter_map(|s| {
+            let t = inside(s).filter(|t| t.text && !t.forced)?;
+            Some(Text {
+                language: t.language?,
+                sdh: t.sdh,
+                at: At::Inside(s.index),
+            })
+        });
+        let files = files.into_iter().filter_map(|(file, t)| {
+            (!t.forced && matches!(t.codec.as_str(), "srt" | "vtt")).then_some(())?;
+            Some(Text {
+                language: t.language.as_deref().and_then(tag)?,
+                sdh: t.sdh,
+                at: At::Beside(format!("{root}/{file}")),
+            })
+        });
+        Ok(files.chain(inside).collect())
+    }
+
+    async fn text(&self, path: &str, bytes: i64, at: &At) -> Result<String, &'static str> {
+        let content = match at {
+            At::Inside(index) => {
+                let file = self.open(path, bytes).await.ok_or(CHANGED)?;
+                text::text(file, *index).await.map_err(|e| {
+                    tracing::warn!(error = %e, "a subtitle inside a video was not read");
+                    NO_TEXT
+                })?
+            }
+            At::Beside(file) => {
+                let (root, below) = self.below(file).ok_or(NO_TEXT)?;
+                let content = crate::import::subtitles::read(root, below).await;
+                crate::import::subtitles::utf8(content.map_err(|_| NO_TEXT)?)
+            }
+        };
+        // Another encoding is not guessed at: the wrong one would be translated as it reads.
+        String::from_utf8(content).map_err(|_| NO_TEXT)
+    }
 }
 
 impl Disk {
@@ -221,16 +288,15 @@ pub fn facts(probe: &Probe) -> Known {
         spoken: sound::dialogue(probe)
             .and_then(sound::language)
             .and_then(tag),
-        tracks: probe
-            .streams
-            .iter()
-            .filter(|s| s.codec_type.as_deref() == Some("subtitle"))
-            .filter_map(inside)
-            .collect(),
+        tracks: probe.streams.iter().filter_map(inside).collect(),
     }
 }
 
+/// None: the stream is no subtitle, or a commentary's.
 fn inside(s: &Stream) -> Option<Track> {
+    if s.codec_type.as_deref() != Some("subtitle") {
+        return None;
+    }
     let of = |key: &str| {
         s.tags
             .iter()

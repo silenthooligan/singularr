@@ -10,7 +10,9 @@ use crate::core::config::{Config, Integration, IntegrationType};
 use crate::core::model::Grant;
 use crate::core::outbound::short_reason;
 use crate::core::runtime::ScheduleState;
-use crate::engines::access::{OPENSUBTITLES, OPENSUBTITLES_NAME, WHISPER, WHISPER_NAME};
+use crate::engines::access::{
+    AI, AI_NAME, OPENSUBTITLES, OPENSUBTITLES_NAME, WHISPER, WHISPER_NAME,
+};
 use crate::engines::model::IntegrationView;
 use crate::engines::store::EngineStateRow;
 use chrono::{DateTime, Utc};
@@ -150,6 +152,15 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
             "address",
             "Address",
         ),
+        (
+            AI,
+            AI_NAME,
+            "Subtitles translated by a language model",
+            &["Models"][..],
+            &["Translate subtitles into another language"][..],
+            "address",
+            "Address",
+        ),
     ] {
         out.push(IntegrationKind {
             kind: id.to_string(),
@@ -164,7 +175,7 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
             fields: vec![type_field(
                 field,
                 secret,
-                if id == WHISPER { "url" } else { "secret" },
+                if field == "address" { "url" } else { "secret" },
                 None,
                 "Read from an environment variable",
                 "connection",
@@ -438,15 +449,34 @@ pub fn whisper_panel(
     address: Option<&str>,
     checks: &[Check],
 ) -> IntegrationPanel {
+    let of = (WHISPER, WHISPER_NAME, "SINGULARR_WHISPER_URL");
+    service_panel(of, access, address, checks)
+}
+
+/// The AI service, the same way.
+pub fn ai_panel(
+    access: &crate::engines::access::AccessState,
+    address: Option<&str>,
+    checks: &[Check],
+) -> IntegrationPanel {
+    service_panel((AI, AI_NAME, "SINGULARR_AI_URL"), access, address, checks)
+}
+
+fn service_panel(
+    (id, name, var): (&str, &str, &str),
+    access: &crate::engines::access::AccessState,
+    address: Option<&str>,
+    checks: &[Check],
+) -> IntegrationPanel {
     let actions = access.action_views();
-    let needs = address.is_none().then_some("SINGULARR_WHISPER_URL");
+    let needs = address.is_none().then_some(var);
     IntegrationPanel {
         address: address.map(crate::core::config::redact_url),
         writes: actions.iter().map(|a| a.label.clone()).collect(),
         access: access.access.as_str().to_string(),
         access_source: access.source.to_string(),
         actions,
-        ..provider_panel(WHISPER, WHISPER_NAME, needs.is_none(), needs, "", checks)
+        ..provider_panel(id, name, needs.is_none(), needs, "", checks)
     }
 }
 

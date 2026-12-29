@@ -5,6 +5,7 @@
 //! Scratch files go to the data folder (`scratch_dir`): `/tmp` is a small tmpfs in the compose
 //! files. The sound of a video is in [`sound`].
 pub mod sound;
+pub mod text;
 
 use serde::Deserialize;
 use std::collections::BTreeMap;

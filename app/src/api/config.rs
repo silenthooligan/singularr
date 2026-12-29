@@ -31,7 +31,7 @@ use crate::core::runtime;
 use crate::core::schema::ProblemDoc;
 use crate::core::store as core_store;
 use crate::core::units;
-use crate::engines::access::{AccessBook, AccessState, OPENSUBTITLES, WHISPER};
+use crate::engines::access::{AI, AccessBook, AccessState, OPENSUBTITLES, WHISPER};
 use crate::engines::service::integration_view;
 use crate::engines::store as engine_store;
 use crate::engines::{EngineError, Protocol};
@@ -45,6 +45,7 @@ use chrono::Utc;
 use serde_json::json;
 use singularr_platform::api::administration;
 use singularr_platform::api::integrations::{self, AccessTarget};
+use singularr_sdk::ai::AiError;
 use singularr_sdk::indexers::IndexerInventory;
 use singularr_sdk::manifest::{Kind, Manifest};
 use singularr_sdk::whisper::WhisperError;
@@ -290,6 +291,13 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
             &checks::recent().of(WHISPER),
         ));
     }
+    if state.config.integration(AI).is_none() {
+        out.push(panels::ai_panel(
+            &state.engines.access.of(AI),
+            state.config.ai.as_ref().map(|a| a.url.as_str()),
+            &checks::recent().of(AI),
+        ));
+    }
     for p in state.metadata.list() {
         if matches!(p.id.as_str(), "tmdb" | "tvdb") && state.config.integration(&p.id).is_none() {
             let panel = provider_panel(
@@ -360,7 +368,13 @@ impl integrations::Integrations for AppState {
         let worker = crate::engines::access::placement(&self.config).is_some_and(|w| w.id == id);
         let subtitles = crate::engines::access::subtitles(&self.config).is_some_and(|w| w.id == id);
         let whisper = crate::engines::access::whisper(&self.config).is_some_and(|w| w.id == id);
-        if self.config.integration(id).is_none() && !worker && !subtitles && !whisper {
+        let ai = crate::engines::access::ai(&self.config).is_some_and(|a| a.id == id);
+        if self.config.integration(id).is_none() && !worker && !subtitles && !whisper && !ai {
+            if id == AI {
+                return Err(AppError::bad_request(
+                    "Set the address of the AI service first.",
+                ));
+            }
             if id == WHISPER {
                 return Err(AppError::bad_request(
                     "Set the address of the Whisper service first.",
@@ -685,12 +699,16 @@ async fn integration_detail(
             })
             .collect()
         }
-        // The Whisper service: its address, from its variable.
-        None if id == WHISPER => {
-            let set = state.config.whisper.is_some();
+        // The Whisper and the AI service: the address, from its variable.
+        None if id == WHISPER || id == AI => {
+            let (set, var) = if id == WHISPER {
+                (state.config.whisper.is_some(), "SINGULARR_WHISPER_URL")
+            } else {
+                (state.config.ai.is_some(), "SINGULARR_AI_URL")
+            };
             let mut f = own_field(id, "address", "Address", "url", "connection");
             f.set = Some(set);
-            f.env = Some("SINGULARR_WHISPER_URL".to_string());
+            f.env = Some(var.to_string());
             f.source = if set { "environment" } else { "default" }.to_string();
             f.help = "Read from the environment".to_string();
             vec![f]
@@ -969,6 +987,20 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
                 .map(|()| (None, "Whisper service".to_string()))
                 .map_err(|e| match e {
                     WhisperError::Outbound(e) => crate::engines::EngineError::from(e).to_string(),
+                    e => e.to_string(),
+                })
+        }
+        // The AI service: the model that would be asked. Nothing is asked of it.
+        None if id == AI && state.config.integration(id).is_none() => {
+            let ai = state.engines.subtitles.as_ref();
+            let Some(ai) = ai.and_then(|s| s.ai.as_ref()) else {
+                return Ok(refused("Not configured: SINGULARR_AI_URL is not set"));
+            };
+            ai.check()
+                .await
+                .map(|model| (None, model))
+                .map_err(|e| match e {
+                    AiError::Outbound(e) => crate::engines::EngineError::from(e).to_string(),
                     e => e.to_string(),
                 })
         }

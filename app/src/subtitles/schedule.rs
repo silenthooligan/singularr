@@ -1,4 +1,5 @@
 //! What the owner wants of each library's subtitles, which are missing, and what each search came to.
+use super::making::Maker;
 use super::video::{Known, Track, holds};
 use crate::core::outbox;
 use chrono::{DateTime, Utc};
@@ -7,7 +8,6 @@ use serde_json::Value;
 use singularr_core::flow::languages::terminology;
 use singularr_core::subtitle::LEAST;
 use singularr_sdk::subtitles::{Allowance, DOWNLOAD_SUBTITLES, OPENSUBTITLES};
-use singularr_sdk::whisper::WHISPER;
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use std::collections::HashSet;
@@ -75,6 +75,7 @@ pub struct Schedule {
     pub daily_limit: i32,
     pub timing: bool,
     pub whisper: String,
+    pub ai: bool,
     pub upgrade_days: i32,
     pub revision: i64,
     pub changed_by: String,
@@ -97,6 +98,8 @@ pub struct Settings {
     pub timing: bool,
     /// `off`, `transcribe` or `translate`: whether one nobody offers is made.
     pub whisper: String,
+    /// Whether one nobody offers is translated from another one of the video.
+    pub ai: bool,
     /// Days a weak one is searched for again.
     pub upgrade_days: i32,
 }
@@ -112,6 +115,7 @@ impl Default for Settings {
             daily_limit: DAILY_LIMIT,
             timing: true,
             whisper: NEVER.into(),
+            ai: false,
             upgrade_days: UPGRADE_DAYS,
         }
     }
@@ -197,13 +201,13 @@ pub async fn save(
     let sql = if revision == 0 {
         "INSERT INTO subtitle_schedules
             (library_id,mode,wanted,embedded,least,machine,daily_limit,changed_by,timing,whisper,
-             upgrade_days)
-         SELECT $1,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12 WHERE $2::bigint=0
+             upgrade_days,ai)
+         SELECT $1,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13 WHERE $2::bigint=0
          ON CONFLICT(library_id) DO NOTHING RETURNING *"
     } else {
         "UPDATE subtitle_schedules SET mode=$3,wanted=$4,embedded=$5,least=$6,machine=$7,
-            daily_limit=$8,changed_by=$9,timing=$10,whisper=$11,upgrade_days=$12,changed_at=now(),
-            revision=revision+1,problem=NULL,listed_at=NULL
+            daily_limit=$8,changed_by=$9,timing=$10,whisper=$11,upgrade_days=$12,ai=$13,
+            changed_at=now(),revision=revision+1,problem=NULL,listed_at=NULL
          WHERE library_id=$1 AND revision=$2 RETURNING *"
     };
     let saved: Option<Schedule> = sqlx::query_as(sql)
@@ -219,6 +223,7 @@ pub async fn save(
         .bind(to.timing)
         .bind(&to.whisper)
         .bind(to.upgrade_days)
+        .bind(to.ai)
         .fetch_optional(&mut *conn)
         .await?;
     if let (Some(before), Some(_)) = (before, &saved) {
@@ -241,6 +246,16 @@ pub async fn save(
         if to.whisper == TRANSLATE && before.whisper != TRANSLATE {
             sqlx::query(
                 "UPDATE subtitle_wants w SET make_at=NULL FROM subtitle_videos v
+                 WHERE v.id=w.video_id AND v.library_id=$1",
+            )
+            .bind(library)
+            .execute(&mut *conn)
+            .await?;
+        }
+        // Turned on again, what did not come before is tried once more.
+        if to.ai && !before.ai {
+            sqlx::query(
+                "UPDATE subtitle_wants w SET translate_at=NULL FROM subtitle_videos v
                  WHERE v.id=w.video_id AND v.library_id=$1",
             )
             .bind(library)
@@ -819,37 +834,63 @@ pub async fn settle(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 // What is made --------------------------------------------------------------------------------------
 
-/// The next missing subtitle to be written down from the sound of its video: the whole dialogue,
-/// searched for and not found, of a video spoken in its language, or in any when it may be
-/// translated into English. One at a time: none while another is made. `searched`: a provider is
-/// asked first.
+/// The video is spoken in the wanted language.
+const OWN: &str = "split_part(v.spoken,'-',1)=split_part(w.language,'-',1)";
+/// It has a text to translate: the whole dialogue in another language.
+const TEXT: &str = "EXISTS (SELECT FROM jsonb_array_elements(v.tracks) t
+    WHERE (t->>'text')::boolean AND NOT (t->>'forced')::boolean
+      AND split_part(t->>'language','-',1)<>split_part(w.language,'-',1))";
+
+/// The next missing subtitle for one of the makers: the whole dialogue, searched for and not found.
+/// One at a time: none while it makes another. `searched`: a provider is asked first.
+///
+/// - The Whisper service: of a video spoken in its language, or in any when it may be translated into
+///   English and the AI service has no text for it.
+/// - The AI service: of a video with a text in another language, unless the Whisper service can write
+///   down what is said.
 pub async fn unmade(
     pool: &PgPool,
     schedule: &Schedule,
+    maker: Maker,
     searched: bool,
 ) -> Result<Option<(VideoRow, Want)>, sqlx::Error> {
     let open: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM acts WHERE integration=$1 AND state=ANY($2))
-             OR EXISTS (SELECT FROM subtitle_work WHERE task='make' AND done_at IS NULL)",
+             OR EXISTS (SELECT FROM subtitle_work WHERE task=$3 AND done_at IS NULL)",
     )
-    .bind(WHISPER)
+    .bind(maker.id())
     .bind(outbox::OPEN.as_slice())
+    .bind(maker.task())
     .fetch_one(pool)
     .await?;
     if open {
         return Ok(None);
     }
-    let found: Option<(i64, String, String)> = sqlx::query_as(
+    let (at, fits) = match maker {
+        Maker::Whisper => (
+            "make_at",
+            format!(
+                "(v.spoken IS NULL OR {OWN} OR $3 AND split_part(w.language,'-',1)='en'
+                    AND NOT ($4 AND w.translate_at IS NULL AND {TEXT}))"
+            ),
+        ),
+        Maker::Ai => (
+            "translate_at",
+            format!("$4 AND {TEXT} AND ({OWN} AND w.make_at IS NULL AND ($3 OR $5)) IS NOT TRUE"),
+        ),
+    };
+    let found: Option<(i64, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT v.id,w.language,w.form FROM subtitle_wants w JOIN subtitle_videos v ON v.id=w.video_id
          WHERE v.library_id=$1 AND v.tracks IS NOT NULL AND w.missing AND w.form='full'
-           AND w.act_id IS NULL AND w.searches>=$2 AND (w.make_at IS NULL OR w.make_at<=now())
-           AND (v.spoken IS NULL OR split_part(v.spoken,'-',1)=split_part(w.language,'-',1)
-                OR $3 AND split_part(w.language,'-',1)='en')
-         ORDER BY v.added_at DESC,v.id LIMIT 1",
-    )
+           AND w.act_id IS NULL AND w.searches>=$2 AND (w.{at} IS NULL OR w.{at}<=now())
+           AND $5::boolean IS NOT NULL AND {fits}
+         ORDER BY v.added_at DESC,v.id LIMIT 1"
+    )))
     .bind(&schedule.library_id)
     .bind(if searched { SEARCHES_FIRST } else { 0 })
     .bind(schedule.whisper == TRANSLATE)
+    .bind(schedule.ai)
+    .bind(schedule.whisper == TRANSCRIBE)
     .fetch_optional(pool)
     .await?;
     let Some((id, language, form)) = found else {
@@ -861,17 +902,27 @@ pub async fn unmade(
         .map(|v| (v, Want { language, form })))
 }
 
+/// Until when a maker rests for a want.
+fn rests(maker: Maker) -> &'static str {
+    match maker {
+        Maker::Whisper => "make_at",
+        Maker::Ai => "translate_at",
+    }
+}
+
 /// One is being made for a want: no other one is for a while.
 pub async fn making(
     conn: &mut PgConnection,
+    maker: Maker,
     video: i64,
     want: &Want,
     act: i64,
 ) -> Result<(), sqlx::Error> {
     sent(&mut *conn, video, want, None, act).await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "UPDATE subtitle_wants SET make_at=now()+interval '{MAKE_AGAIN}'
-         WHERE video_id=$1 AND language=$2 AND form=$3"
+        "UPDATE subtitle_wants SET {}=now()+interval '{MAKE_AGAIN}'
+         WHERE video_id=$1 AND language=$2 AND form=$3",
+        rests(maker)
     )))
     .bind(video)
     .bind(&want.language)
@@ -882,11 +933,16 @@ pub async fn making(
 }
 
 /// The service was not there: it may be asked again in a few hours.
-pub async fn make_later(conn: &mut PgConnection, act: i64) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE subtitle_wants SET make_at=now()+interval '6 hours'
+pub async fn make_later(
+    conn: &mut PgConnection,
+    maker: Maker,
+    act: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE subtitle_wants SET {}=now()+interval '6 hours'
          WHERE act_id=$1 OR better_act=$1",
-    )
+        rests(maker)
+    )))
     .bind(act)
     .execute(conn)
     .await?;
@@ -1057,7 +1113,7 @@ pub async fn made(conn: &mut PgConnection, library: &str) -> Result<i64, sqlx::E
         "SELECT (SELECT count(*) FROM subtitle_downloads
                  WHERE library_id=$1 AND scheduled AND asked_at>now()-interval '24 hours')
               + (SELECT count(*) FROM subtitle_work WHERE library_id=$1 AND scheduled
-                 AND task='make' AND created_at>now()-interval '24 hours')",
+                 AND task<>'time' AND created_at>now()-interval '24 hours')",
     )
     .bind(library)
     .fetch_one(conn)

@@ -74,6 +74,9 @@ mod backup;
 mod callers;
 #[path = "db_cases/catalog_and_libraries.rs"]
 mod catalog_and_libraries;
+// The stuck, failed and finished downloads Singularr removes (#671).
+#[path = "db_cases/download_cleanup.rs"]
+mod download_cleanup;
 #[path = "db_cases/episode_workflow.rs"]
 mod episode_workflow;
 
@@ -234,6 +237,7 @@ const MEILI: &str = "http://10.0.0.9:7700";
 const HUSH: &str = "http://10.0.0.60:8787";
 const TDARR: &str = "http://10.0.0.60:8265";
 const WHISPER: &str = "http://whisper.test:9000";
+const AI: &str = "http://ai.test:11434";
 
 fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));

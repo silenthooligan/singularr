@@ -480,11 +480,12 @@ scope the saving of settings.
 
 Start with read access. Review the actions for each instance in **Settings → Integrations**. A setting in the environment or instance file can fix its permissions. Check the active permissions before allowing a viewer's requests to proceed automatically. An approved request can trigger search, download and import without another owner click.
 
-Use a comma-separated list to grant only the actions you need. The broad `act` setting excludes the following ten actions, which require explicit grants.
+Use a comma-separated list to grant only the actions you need. The broad `act` setting excludes the following actions, which require explicit grants.
 
 - Seerr requires `request` to send a request.
 - Radarr requires `manage-folders` to register a root. Changing the destination of one missing movie also needs `edit`. Neither folder action moves files.
 - Radarr import rules require `import-edit` and `edit` to change a movie, `delete-file` to recycle its file, or `mark-failed` to mark a grab failed. Recycling can remove media permanently. Check the manager's recycling settings and your backup first.
+- qBittorrent requires `remove-download` to delete a torrent Singularr added, with its files, by the rules of [Download cleanup](#download-cleanup).
 - The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `rename-files` and `delete-files` let the owner [rename or delete a title's files](profiles.md#rename-or-delete-files) in a library Singularr manages. `write-subtitles` writes [a download's text subtitles](native-subtitles.md#subtitles-from-a-download) beside its video, and [those Singularr finds](native-subtitles.md#find-missing-subtitles), and lets the owner remove them. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
 
 | Setting | Meaning |
@@ -503,7 +504,7 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 | `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, a library's flow, and Singularr's own flows and libraries (write, remove, queue a file, clear a file's record) |
 | `PROWLARR_URL`, `PROWLARR_API_KEY` | Prowlarr indexers, search capabilities, sync profiles and current availability. Open Settings → Integrations → Indexers and select the connection. |
 | `SINGULARR_PLACEMENT_ACCESS`, `SINGULARR_OPENSUBTITLES_ACCESS`, `SINGULARR_WHISPER_ACCESS` | the same for the placement worker, OpenSubtitles.com and Whisper. Unset: read-only until the owner allows an action in Settings, Integrations |
-| `<TYPE>_ACCESS` | with the prefix of the address (`RADARR_ACCESS`, `QBIT_ACCESS`): `read`, `act` (except the ten explicit opt-ins above) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
+| `<TYPE>_ACCESS` | with the prefix of the address (`RADARR_ACCESS`, `QBIT_ACCESS`): `read`, `act` (except the explicit opt-ins above) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
 
 The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `access` take:
 
@@ -513,12 +514,23 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | Plex | `scan` Refresh a library folder after import. |
 | Seerr | `request` Submit a request to Seerr. |
 | qBittorrent, SABnzbd | `grab` Submit a release to the external client. |
+| qBittorrent | `remove-download` Remove a download Singularr added, with its files. Only the owner or the environment can allow it. |
 | Radarr | `edit` Change a movie's profile and folder. `manage-folders` Register an existing root, or with `edit` change the next destination of one missing movie. `import-edit`, `delete-file` and `mark-failed` control the import actions above. |
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
 | OpenSubtitles.com (id `opensubtitles`) | `download-subtitles` Download subtitles within the account's daily allowance. Only the owner or the environment can allow it. |
 | Whisper (id `whisper`) | `make-subtitles` Make subtitles from a video's sound. Only the owner or the environment can allow it. |
 | The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `rename-files`, `delete-files`, `write-subtitles`, `export-recording` and `replace-recording` control replacement, changes to library files, subtitles and recording outputs as described above. |
+
+### Download cleanup
+
+**Settings → Integrations → Download cleanup** removes torrents Singularr added to qBittorrent. Every rule starts off, and qBittorrent needs its `remove-download` permission.
+
+- **Give up on stuck downloads** after a number of hours without progress. The release is refused for its title, another one is searched, and then the torrent is removed. Paused and queued time does not count, nor does time without a network. A gain below half a percent of the size is no progress.
+- **Remove failed downloads** once the search for another release has run.
+- **Remove finished downloads** once the library has its own copy, and the torrent seeded for the days or to the ratio you set or qBittorrent stopped it. A season pack stays until every episode it was added for is done.
+
+A removal deletes the torrent's files from the download folder, never a file in a library. Nothing is removed when most of Singularr's downloads in a client fail at once, when you moved the torrent to another category, or when it was added again. Torrents from other programs are never touched. SABnzbd is not cleaned up yet.
 
 With Seerr connected, **Jobs → Publisher ratings** shows the result of the latest batch.
 Singularr checks up to 12 titles per site every two minutes across movies, shows and Discover.

@@ -663,11 +663,13 @@ pub async fn allowed_now(
     action: &str,
 ) -> Result<bool, sqlx::Error> {
     let grant: Option<String> = sqlx::query_scalar(
-        "SELECT access FROM integration_access WHERE integration = $1 AND action IN ($2, '*')
+        "SELECT access FROM integration_access
+         WHERE integration = $1 AND (action = $2 OR (action = '*' AND NOT $3))
          ORDER BY (action = $2) DESC LIMIT 1",
     )
     .bind(integration)
     .bind(action)
+    .bind(singularr_sdk::http::requires_named_grant(action))
     .fetch_optional(conn)
     .await?;
     Ok(grant.as_deref() == Some("act"))

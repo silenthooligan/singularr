@@ -145,7 +145,7 @@ async fn metered(mut stream: impl AsyncRead + Unpin) -> Vec<f32> {
 }
 
 /// A run that ended well, or why not.
-fn ended(code: Option<i32>, stderr: &[u8]) -> Result<(), MediaError> {
+pub(super) fn ended(code: Option<i32>, stderr: &[u8]) -> Result<(), MediaError> {
     if code == Some(0) {
         return Ok(());
     }

@@ -736,6 +736,8 @@ pub struct Config {
     pub opensubtitles: SubtitleAccount,
     /// A Whisper service the owner runs, which writes down what is spoken in a video.
     pub whisper: Option<WhisperService>,
+    /// A language model the owner brings, which translates subtitles.
+    pub ai: Option<AiService>,
     /// What the environment lets the connections without a type of their own do.
     pub own_access: Vec<OwnAccess>,
     /// The two-letter region for release dates, ratings and where to watch
@@ -797,10 +799,11 @@ pub struct OwnAccess {
     pub grant: Grant,
 }
 
-const OWN_ACCESS: [(&str, &str); 3] = [
+const OWN_ACCESS: [(&str, &str); 4] = [
     ("placement", "SINGULARR_PLACEMENT_ACCESS"),
     ("opensubtitles", "SINGULARR_OPENSUBTITLES_ACCESS"),
     ("whisper", "SINGULARR_WHISPER_ACCESS"),
+    ("ai", "SINGULARR_AI_ACCESS"),
 ];
 
 /// A word that is no `read`, `act` or list of ids gives no more than reading.
@@ -842,18 +845,51 @@ impl std::fmt::Debug for WhisperService {
     }
 }
 
-fn whisper(env: &dyn Env, warnings: &mut Vec<String>) -> Option<WhisperService> {
-    let url = base_url(&set(env, "SINGULARR_WHISPER_URL")?);
+/// The address of a service with OpenAI's paths, without the `/v1` some write at its end.
+fn service_url(
+    env: &dyn Env,
+    var: &str,
+    without: &str,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let url = base_url(&set(env, var)?);
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        warnings.push(
-            "SINGULARR_WHISPER_URL is no http or https address: no subtitle is made".to_string(),
-        );
+        warnings.push(format!("{var} is no http or https address: {without}"));
         return None;
     }
+    Some(url.strip_suffix("/v1").unwrap_or(&url).to_string())
+}
+
+fn whisper(env: &dyn Env, warnings: &mut Vec<String>) -> Option<WhisperService> {
+    let without = "no subtitle is made";
     Some(WhisperService {
-        url: url.strip_suffix("/v1").unwrap_or(&url).to_string(),
+        url: service_url(env, "SINGULARR_WHISPER_URL", without, warnings)?,
         key: set(env, "SINGULARR_WHISPER_API_KEY"),
         model: set(env, "SINGULARR_WHISPER_MODEL").unwrap_or_else(|| WHISPER_MODEL.to_string()),
+    })
+}
+
+/// Where a language model is reached (`SINGULARR_AI_URL`), its key (`SINGULARR_AI_API_KEY`) and its
+/// name (`SINGULARR_AI_MODEL`). None: the service has one, and says its name.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AiService {
+    pub url: String,
+    pub key: Option<String>,
+    pub model: Option<String>,
+}
+
+impl std::fmt::Debug for AiService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "AiService({}, {:?})", redact_url(&self.url), self.model)
+    }
+}
+
+fn ai(env: &dyn Env, warnings: &mut Vec<String>) -> Option<AiService> {
+    let without = "no subtitle is translated";
+    Some(AiService {
+        url: service_url(env, "SINGULARR_AI_URL", without, warnings)?,
+        key: set(env, "SINGULARR_AI_API_KEY"),
+        model: set(env, "SINGULARR_AI_MODEL"),
     })
 }
 
@@ -890,6 +926,8 @@ pub const NOT_FOR_THE_FACE: &[&str] = &[
     "SINGULARR_OPENSUBTITLES_PASSWORD",
     "SINGULARR_WHISPER_URL",
     "SINGULARR_WHISPER_API_KEY",
+    "SINGULARR_AI_URL",
+    "SINGULARR_AI_API_KEY",
     "SINGULARR_SEARCH_KEY",
     "SINGULARR_EDGE_TOKEN",
     "SINGULARR_OWNER_EMAILS",
@@ -1997,6 +2035,7 @@ impl Config {
         };
 
         let whisper = whisper(env, &mut warnings);
+        let ai = ai(env, &mut warnings);
         let own_access = own_access(env, &mut warnings);
 
         Ok(Config {
@@ -2035,6 +2074,7 @@ impl Config {
                 password: set(env, "SINGULARR_OPENSUBTITLES_PASSWORD"),
             },
             whisper,
+            ai,
             own_access,
             watch_region: watch_region(env),
             connection_key: set(env, "SINGULARR_CONNECTION_KEY"),
@@ -2250,6 +2290,13 @@ impl fmt::Display for Config {
             self.whisper
                 .as_ref()
                 .map_or("not set".into(), |w| redact_url(&w.url))
+        )?;
+        writeln!(
+            f,
+            "  SINGULARR_AI_URL               {}",
+            self.ai
+                .as_ref()
+                .map_or("not set".into(), |a| redact_url(&a.url))
         )?;
         writeln!(f, "  SINGULARR_WATCH_REGION         {}", self.watch_region)?;
         writeln!(

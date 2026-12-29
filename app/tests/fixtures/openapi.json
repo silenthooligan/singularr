@@ -1892,6 +1892,85 @@
         }
       }
     },
+    "/api/v1/acquire/subtitles/translate": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Have a subtitle of one video translated by the AI service from another one the video has. Not a\npart of the library's daily limit.",
+        "description": "**Grant:** only the owner may have a subtitle translated. It needs the action translate-subtitles of the AI service and the placement action write-subtitles.",
+        "operationId": "translate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubtitleSearch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "It is being translated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleTaken"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such video in the library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It cannot be translated now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/acquire/subtitles/{id}/remove": {
       "post": {
         "tags": [
@@ -6207,7 +6286,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `rename-files`,\n`delete-files`, `write-subtitles`, `download-subtitles`, `make-subtitles`, `export-recording`\nand `replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
+        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `rename-files`,\n`delete-files`, `write-subtitles`, `download-subtitles`, `make-subtitles`,\n`translate-subtitles`, `remove-download`, `export-recording` and `replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
         "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: access`.",
         "operationId": "integration_patch",
         "parameters": [
@@ -31127,6 +31206,7 @@
           "client",
           "clientName",
           "reason",
+          "stuck",
           "failedAt",
           "search"
         ],
@@ -31191,7 +31271,7 @@
               "string",
               "null"
             ],
-            "description": "The client's own word for the download's state."
+            "description": "The client's own word for the download's state, or how long it went without progress."
           },
           "reason": {
             "type": "string",
@@ -31224,6 +31304,10 @@
             ],
             "format": "int32",
             "description": "A show's season and episode; absent for a movie."
+          },
+          "stuck": {
+            "type": "boolean",
+            "description": "Given up on without progress, not failed in its client."
           }
         }
       },
@@ -38503,11 +38587,16 @@
           "dailyLimit",
           "timing",
           "whisper",
+          "ai",
           "upgradeDays",
           "revision",
           "counts"
         ],
         "properties": {
+          "ai": {
+            "type": "boolean",
+            "description": "Whether the AI service translates one nobody offers from another subtitle of the video."
+          },
           "changedAt": {
             "type": [
               "string",
@@ -55224,6 +55313,7 @@
           "taken",
           "downloads",
           "made",
+          "translated",
           "moved",
           "working"
         ],
@@ -55236,7 +55326,7 @@
           "made": {
             "type": "integer",
             "format": "int64",
-            "description": "Subtitles made from the sound in the last 7 days, and those whose timing was corrected."
+            "description": "Subtitles made from the sound in the last 7 days, those translated from another one, and those\nwhose timing was corrected."
           },
           "missing": {
             "type": "integer",
@@ -55255,6 +55345,10 @@
             "type": "integer",
             "format": "int64",
             "description": "Subtitles found in the last 7 days."
+          },
+          "translated": {
+            "type": "integer",
+            "format": "int64"
           },
           "trial": {
             "type": "integer",
@@ -55455,7 +55549,7 @@
               "string",
               "null"
             ],
-            "description": "One is on its way: `download`; `timing`: it waits for the sound; `making`."
+            "description": "One is on its way: `download`; `timing`: it waits for the sound; `making`; `translating`."
           },
           "outcome": {
             "type": [
@@ -55512,7 +55606,7 @@
               "string",
               "null"
             ],
-            "description": "Where the one taken is from: `opensubtitles`, or `whisper`: made from the sound."
+            "description": "Where the one taken is from: `opensubtitles`; `whisper`: made from the sound; `ai`: translated."
           },
           "timing": {
             "type": [
@@ -55576,9 +55670,13 @@
           "dailyLimit",
           "timing",
           "whisper",
+          "ai",
           "upgradeDays"
         ],
         "properties": {
+          "ai": {
+            "type": "boolean"
+          },
           "dailyLimit": {
             "type": "integer",
             "format": "int32",
@@ -55635,9 +55733,17 @@
           "provider",
           "canDownload",
           "canWrite",
-          "canMake"
+          "canMake",
+          "canTranslate"
         ],
         "properties": {
+          "aiNeeds": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The variable of the AI service's address while it is not set. None: it is there."
+          },
           "canDownload": {
             "type": "boolean",
             "description": "The provider's action download-subtitles is on."
@@ -55645,6 +55751,10 @@
           "canMake": {
             "type": "boolean",
             "description": "Its action make-subtitles is on."
+          },
+          "canTranslate": {
+            "type": "boolean",
+            "description": "Its action translate-subtitles is on."
           },
           "canWrite": {
             "type": "boolean",

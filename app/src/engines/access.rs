@@ -5,6 +5,7 @@
 use crate::core::config::{Config, IntegrationType};
 use crate::core::outbound::{Allowlist, Grant};
 pub use singularr_platform::access::*;
+pub use singularr_sdk::ai::{AI, AI_NAME, TRANSLATE_SUBTITLES};
 pub use singularr_sdk::subtitles::{DOWNLOAD_SUBTITLES, OPENSUBTITLES, OPENSUBTITLES_NAME};
 pub use singularr_sdk::whisper::{MAKE_SUBTITLES, WHISPER, WHISPER_NAME};
 
@@ -129,6 +130,10 @@ const WHISPER_ACTIONS: &[Action] = &[Action {
     id: MAKE_SUBTITLES,
     label: "Make subtitles from a video's sound",
 }];
+const AI_ACTIONS: &[Action] = &[Action {
+    id: TRANSLATE_SUBTITLES,
+    label: "Translate subtitles into another language",
+}];
 
 /// The provider of subtitles, when its key and account are set: searched, and nothing downloaded
 /// until the owner allows it.
@@ -153,14 +158,25 @@ pub fn whisper(config: &Config) -> Option<Listed> {
     })
 }
 
+/// The AI service, when its address is set: nothing is sent to it until the owner allows it.
+pub fn ai(config: &Config) -> Option<Listed> {
+    (config.ai.is_some() && config.integration(AI).is_none()).then(|| Listed {
+        id: AI.to_string(),
+        name: AI_NAME.to_string(),
+        actions: AI_ACTIONS,
+        fixed: fixed(config, AI, AI_ACTIONS),
+    })
+}
+
 /// The integrations of a configuration as the access book takes them: their ids and names, the
 /// actions their types declare and what the configuration fixes; the placement worker, the provider
-/// of subtitles and the Whisper service last.
+/// of subtitles, the Whisper service and the AI service last.
 pub fn integrations(config: &Config) -> Vec<Listed> {
     let mut listed = configured(config);
     listed.extend(placement(config));
     listed.extend(subtitles(config));
     listed.extend(whisper(config));
+    listed.extend(ai(config));
     listed
 }
 
@@ -257,6 +273,8 @@ mod tests {
                 "place,replace-import,format-disk",
             ),
             ("SINGULARR_WHISPER_ACCESS", "make-subtitles"),
+            ("SINGULARR_AI_URL", "http://10.0.0.71:11434/v1"),
+            ("SINGULARR_AI_ACCESS", "translate-subtitles"),
         ]);
         let worker = given.of(PLACEMENT);
         assert_eq!(
@@ -267,6 +285,7 @@ mod tests {
         assert_eq!(worker.of(REPLACE_IMPORT), Access::Act);
         assert_eq!(worker.of(DELETE_FILES), Access::Read);
         assert_eq!(given.of(WHISPER).of(MAKE_SUBTITLES), Access::Act);
+        assert_eq!(given.of(AI).of(TRANSLATE_SUBTITLES), Access::Act);
 
         // `act` leaves out what has to be named, and a word that is neither gives reading only.
         let act = book(&[("SINGULARR_PLACEMENT_ACCESS", "act")]);
@@ -331,9 +350,11 @@ mod tests {
         );
         assert_eq!(ids(IntegrationType::Seerr), ["request"]);
         // The two download clients that add a release.
-        for kind in [IntegrationType::Qbittorrent, IntegrationType::Sabnzbd] {
-            assert_eq!(ids(kind), ["grab"]);
-        }
+        assert_eq!(
+            ids(IntegrationType::Qbittorrent),
+            ["grab", "remove-download"]
+        );
+        assert_eq!(ids(IntegrationType::Sabnzbd), ["grab"]);
         assert_eq!(
             actions_of(IntegrationType::Hush),
             &[Action {

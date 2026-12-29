@@ -924,16 +924,41 @@ impl Handler for DownloadsJob {
                     }
                 };
                 // A grab's download Failed on reads five minutes apart is recorded once: its
-                // release is refused for its title and the title is free (`acquire::failed`).
+                // release is refused for its title and the title is free (`acquire::failed`). One
+                // without progress for the owner's hours counts as Failed (`acquire::cleanup`).
+                let rules = crate::acquire::cleanup::Rules::of(&sync.deps.settings);
+                if let Err(e) = crate::acquire::cleanup::count_idle(
+                    &sync.deps.pool,
+                    &client,
+                    &listing.downloads,
+                )
+                .await
+                {
+                    tracing::warn!(client = %id, error = %e, "the progress of a client's downloads could not be counted");
+                }
                 if let Err(e) = crate::acquire::failed::observe(
                     &sync.deps.pool,
                     &journal,
                     &id,
                     &listing.downloads,
+                    rules.stuck_hours,
                 )
                 .await
                 {
                     tracing::warn!(client = %id, error = %e, "the failed downloads of a client could not be read");
+                }
+                if let Err(e) = crate::acquire::cleanup::pass(
+                    &sync.deps.pool,
+                    &journal,
+                    &outbox,
+                    &sync.deps.engines,
+                    &client,
+                    &listing.downloads,
+                    &rules,
+                )
+                .await
+                {
+                    tracing::warn!(client = %id, error = %e, "the downloads to remove could not be read");
                 }
                 match store_listing(
                     &sync.deps,

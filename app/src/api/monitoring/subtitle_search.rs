@@ -2,12 +2,14 @@
 //! owner's alone: a download spends the provider's allowance and writes into the library.
 use super::*;
 use crate::engines::access::{
-    DOWNLOAD_SUBTITLES, MAKE_SUBTITLES, OPENSUBTITLES, PLACEMENT, WHISPER, WRITE_SUBTITLES,
+    AI, DOWNLOAD_SUBTITLES, MAKE_SUBTITLES, OPENSUBTITLES, PLACEMENT, TRANSLATE_SUBTITLES, WHISPER,
+    WRITE_SUBTITLES,
 };
 use crate::subtitles::acts::{self, note};
 use crate::subtitles::find::{self, Candidate, Rules, Shown};
+use crate::subtitles::making::{self, Maker};
 use crate::subtitles::schedule::{self, Schedule, Settings, VideoRow, Want};
-use crate::subtitles::{making, video::Known, video::speaks};
+use crate::subtitles::{video::Known, video::speaks};
 use sqlx::types::Json as Stored;
 use std::collections::HashSet;
 
@@ -27,6 +29,10 @@ pub(super) struct SubtitleSchedules {
     whisper_needs: Option<String>,
     /// Its action make-subtitles is on.
     can_make: bool,
+    /// The variable of the AI service's address while it is not set. None: it is there.
+    ai_needs: Option<String>,
+    /// Its action translate-subtitles is on.
+    can_translate: bool,
 }
 
 /// OpenSubtitles.com, and what its account may still download.
@@ -70,6 +76,8 @@ struct LibrarySubtitles {
     /// Whether one nobody offers is made from the sound: `off`; `transcribe`: in the language
     /// spoken; `translate`: also into English.
     whisper: String,
+    /// Whether the AI service translates one nobody offers from another subtitle of the video.
+    ai: bool,
     /// Days a weak subtitle is searched for again. 0: never.
     upgrade_days: i32,
     revision: i64,
@@ -96,8 +104,10 @@ struct SubtitleCounts {
     taken: i64,
     /// Subtitles this schedule downloaded or had made in the last 24 hours.
     downloads: i64,
-    /// Subtitles made from the sound in the last 7 days, and those whose timing was corrected.
+    /// Subtitles made from the sound in the last 7 days, those translated from another one, and those
+    /// whose timing was corrected.
     made: i64,
+    translated: i64,
     moved: i64,
     /// Subtitles that wait for their timing or are being made.
     working: i64,
@@ -119,6 +129,7 @@ async fn counts(pool: &PgPool, library: &str) -> Result<SubtitleCounts, sqlx::Er
                FROM subtitle_wants JOIN subtitle_videos ON subtitle_videos.id=video_id
                WHERE library_id=$1) w,
               (SELECT count(*) AS taken,count(*) FILTER (WHERE source='whisper') AS made,
+                count(*) FILTER (WHERE source='ai') AS translated,
                 count(*) FILTER (WHERE timing='moved') AS moved
                FROM library_subtitles WHERE library_id=$1 AND source<>'download' AND NOT carried
                  AND created_at>now()-interval '7 days' AND state<>'left_out') t",
@@ -153,6 +164,7 @@ async fn shown(pool: &PgPool, library: &DefinedLibrary) -> AppResult<LibrarySubt
         daily_limit: default.daily_limit,
         timing: default.timing,
         whisper: default.whisper,
+        ai: default.ai,
         upgrade_days: default.upgrade_days,
         revision: 0,
         changed_at: None,
@@ -169,6 +181,7 @@ async fn shown(pool: &PgPool, library: &DefinedLibrary) -> AppResult<LibrarySubt
         row.daily_limit = s.daily_limit;
         row.timing = s.timing;
         row.whisper = s.whisper;
+        row.ai = s.ai;
         row.upgrade_days = s.upgrade_days;
         row.revision = s.revision;
         row.changed_at = Some(s.changed_at);
@@ -182,17 +195,19 @@ struct May {
     download: bool,
     write: bool,
     make: bool,
+    translate: bool,
 }
 
 async fn may(s: &AppState) -> Result<May, sqlx::Error> {
     let access = &s.engines.access;
-    for id in [OPENSUBTITLES, PLACEMENT, WHISPER] {
+    for id in [OPENSUBTITLES, PLACEMENT, WHISPER, AI] {
         access.refresh_actions(&s.pool, id).await?;
     }
     Ok(May {
         download: access.allows(OPENSUBTITLES, DOWNLOAD_SUBTITLES),
         write: access.allows(PLACEMENT, WRITE_SUBTITLES),
         make: access.allows(WHISPER, MAKE_SUBTITLES),
+        translate: access.allows(AI, TRANSLATE_SUBTITLES),
     })
 }
 
@@ -238,6 +253,12 @@ pub(super) async fn schedules(
                 .is_none()
                 .then(|| "SINGULARR_WHISPER_URL".to_string()),
             can_make: may.make,
+            ai_needs: s
+                .config
+                .ai
+                .is_none()
+                .then(|| "SINGULARR_AI_URL".to_string()),
+            can_translate: may.translate,
         }),
     ))
 }
@@ -261,6 +282,7 @@ pub(super) struct SubtitleScheduleRequest {
     timing: bool,
     /// `off`, `transcribe` or `translate`.
     whisper: String,
+    ai: bool,
     /// 0 to 90.
     upgrade_days: i32,
 }
@@ -291,6 +313,7 @@ pub(super) async fn schedule_put(
         daily_limit: body.daily_limit,
         timing: body.timing,
         whisper: body.whisper,
+        ai: body.ai,
         upgrade_days: body.upgrade_days,
     };
     if let Some(why) = to.refused() {
@@ -321,7 +344,7 @@ pub(super) async fn schedule_put(
     let settings = |s: &Schedule| {
         json!({"mode": s.mode, "wanted": s.wanted.0, "embedded": s.embedded, "least": s.least,
             "machine": s.machine, "daily_limit": s.daily_limit, "timing": s.timing,
-            "whisper": s.whisper, "upgrade_days": s.upgrade_days})
+            "whisper": s.whisper, "ai": s.ai, "upgrade_days": s.upgrade_days})
     };
     tx.append_one(event(
         "subtitle_schedule_changed",
@@ -385,7 +408,7 @@ struct SubtitleResult {
     /// The best one offered.
     #[schema(value_type = Option<Shown>)]
     offer: Option<Stored<Shown>>,
-    /// Where the one taken is from: `opensubtitles`, or `whisper`: made from the sound.
+    /// Where the one taken is from: `opensubtitles`; `whisper`: made from the sound; `ai`: translated.
     source: Option<String>,
     /// Its timing against the sound: `right`, `moved`, `unsure` or `other_cut`, with by how much it
     /// was moved or why it is not settled.
@@ -393,7 +416,7 @@ struct SubtitleResult {
     timing_note: Option<String>,
     /// A better one is still searched for.
     better: bool,
-    /// One is on its way: `download`; `timing`: it waits for the sound; `making`.
+    /// One is on its way: `download`; `timing`: it waits for the sound; `making`; `translating`.
     open: Option<String>,
     /// The parts of the video written down so far, and all of them.
     part: Option<i32>,
@@ -441,6 +464,7 @@ pub(super) async fn results(
                 AND l.state='written' IS TRUE AS better,
             CASE WHEN k.task='time' AND k.done_at IS NULL THEN 'timing'
                  WHEN k.task='make' AND k.done_at IS NULL THEN 'making'
+                 WHEN k.task='translate' AND k.done_at IS NULL THEN 'translating'
                  WHEN w.missing AND w.act_id IS NOT NULL OR w.better_act IS NOT NULL
                  THEN 'download' END AS open,
             CASE WHEN k.done_at IS NULL THEN jsonb_array_length(k.parts) END AS part,
@@ -799,7 +823,7 @@ pub(super) async fn make(
 ) -> AppResult<Response> {
     caller.owner_only("Library subtitles")?;
     may(&s).await?;
-    if let Some(why) = making::blocked(&s.engines) {
+    if let Some(why) = making::blocked(&s.engines, Maker::Whisper) {
         return Ok(conflict_of(
             why,
             "Set the address of the Whisper service. In Settings, open Integrations and allow \
@@ -826,9 +850,75 @@ pub(super) async fn make(
             "A subtitle can be made in the language spoken, or in English.",
         ));
     }
+    asked_for(&s, &caller, Maker::Whisper, &video, &want, english).await
+}
+
+/// Have a subtitle of one video translated by the AI service from another one the video has. Not a
+/// part of the library's daily limit.
+#[utoipa::path(post, path = "/api/v1/acquire/subtitles/translate", tag = "acquire",
+    request_body = SubtitleSearch,
+    responses((status = 202, description = "It is being translated", body = SubtitleTaken),
+        (status = 400, body = ProblemDoc),
+        (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
+        (status = 404, description = "No such video in the library", body = ProblemDoc),
+        (status = 409, description = "It cannot be translated now", body = ProblemDoc)))]
+pub(super) async fn translate(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(body): ApiJson<SubtitleSearch>,
+) -> AppResult<Response> {
+    caller.owner_only("Library subtitles")?;
+    may(&s).await?;
+    if let Some(why) = making::blocked(&s.engines, Maker::Ai) {
+        return Ok(conflict_of(
+            why,
+            "Set the address of the AI service. In Settings, open Integrations and allow \
+             subtitles to be translated and written.",
+        ));
+    }
+    if body.form != schedule::FULL {
+        return Err(AppError::bad_request(
+            "Only a full subtitle can be translated.",
+        ));
+    }
+    let (video, want) = match named(&s, &body).await? {
+        Ok(named) => named,
+        Err(problem) => return Ok(problem),
+    };
+    let text = video.tracks.iter().flat_map(|t| &t.0).any(|t| {
+        let other = |l: &str| speaks(l, &want.language) == Some(false);
+        t.text && !t.forced && t.language.as_deref().is_some_and(other)
+    });
+    if !text {
+        return Ok(conflict_of(
+            "No text to translate",
+            "The video needs a text subtitle in another language. PGS and VobSub are pictures.",
+        ));
+    }
+    asked_for(&s, &caller, Maker::Ai, &video, &want, false).await
+}
+
+async fn asked_for(
+    s: &AppState,
+    caller: &Caller,
+    maker: Maker,
+    video: &VideoRow,
+    want: &Want,
+    english: bool,
+) -> AppResult<Response> {
     let mut tx = s.journal.begin(&s.pool).await?;
     let actor = caller.actor();
-    let act = making::ask(&s.outbox(), &mut tx, &video, &want, english, false, &actor).await?;
+    let act = making::ask(
+        &s.outbox(),
+        &mut tx,
+        maker,
+        video,
+        want,
+        english,
+        false,
+        &actor,
+    )
+    .await?;
     let Some(act) = act else {
         return Ok(conflict_of(
             "On its way",

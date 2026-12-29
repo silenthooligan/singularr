@@ -40,7 +40,8 @@ The owner can let Singularr look for missing subtitles on OpenSubtitles.com and 
 | Machine translations | Left out unless you allow them. |
 | Timing | Whether a found subtitle is compared with the sound of its video and corrected. On by default. |
 | Replace weak ones for | How many days a better one is looked for, 7 by default. 0 keeps the first one. |
-| Make missing ones with Whisper | Off, in the language spoken, or also translated into English. |
+| Make with Whisper | Off, in the language spoken, or also translated into English. |
+| Translate with AI | Off or on: whether a missing one is translated from another text subtitle of the video. |
 
 ### How a subtitle is chosen
 
@@ -75,7 +76,7 @@ The comparison needs no service and no language. It reads the whole soundtrack o
 
 ### Better ones
 
-A subtitle below 90 points, or one made with Whisper, is looked for again for the days you set. It is replaced only by one that is at least 10 points better and passes the same checks. One you chose by hand stays, and so does a file that was edited.
+A subtitle below 90 points, or one made with Whisper or AI, is looked for again for the days you set. It is replaced only by one that is at least 10 points better and passes the same checks. One you chose by hand stays, and so does a file that was edited.
 
 ### What it does
 
@@ -108,6 +109,25 @@ Singularr has no speech recognition of its own. Connect a Whisper service you ru
 - **The sound of your videos goes to the address you set.** With a service in your own network, nothing leaves it.
 
 What Whisper writes can contain mistakes, most often in names, songs and quiet scenes.
+
+## Translate subtitles with AI
+
+Singularr has no language model of its own. Connect an AI service you run, or one you trust, and it translates a subtitle the video already has when nobody offers one in the language you want.
+
+1. Run a service with OpenAI's chat interface. Ollama, LM Studio, llama.cpp, vLLM, LocalAI, LiteLLM and OpenRouter have it.
+2. Set `SINGULARR_AI_URL` to its address and restart Singularr. Add `SINGULARR_AI_API_KEY` when it asks for a key, and `SINGULARR_AI_MODEL` when it has more than one model.
+3. In **Settings → Integrations** open **AI service**, select **Test**, and allow **Translate subtitles**. The placement worker needs **Write subtitles beside a library's videos** as well.
+4. Turn on **Translate with AI** in **Subtitles → Automatic search**, or select **Translate with AI** in a search by hand.
+
+- It is asked after two searches without a match. Without an OpenSubtitles.com account it is asked at once.
+- The source is a text subtitle inside the video or beside it: one in the language spoken first, then an English one, then any other. PGS and VobSub are pictures and cannot be read. A track that holds only signs is left out, and a translation is never translated again.
+- When the video is spoken in the wanted language and Whisper may make subtitles, Whisper goes first. It hears the words themselves.
+- The lines go out in groups of 40 with the few before them. Each line keeps its time. An answer that lacks a line is not used, and fewer lines are asked for. After a restart, only what is missing is asked for again.
+- A model that does not give a usable answer in four tries is left alone for that subtitle for 30 days.
+- A subtitle translated this way counts for the library's daily limit. One translated by hand does not.
+- **The dialogue and the title go to the address you set.** With a service in your own network, nothing leaves it.
+
+How good a translation is depends on the model. Small ones often miss jokes, forms of address and who is speaking.
 
 ## Subtitles from a download
 

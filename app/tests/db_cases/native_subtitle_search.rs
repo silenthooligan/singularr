@@ -1,8 +1,9 @@
 //! Subtitles a Native library's videos are missing (#662): off without settings, a trial that
 //! downloads nothing, on; what is taken, written, refused and counted; one looked for by hand. Their
-//! timing against the sound, those a Whisper service makes, and a weak one replaced (#665). The
-//! provider and the service answer from the test and the placement worker runs as its own process on
-//! the test's folders. Nothing here reaches a real service.
+//! timing against the sound, those a Whisper service makes, and a weak one replaced (#665). Those an
+//! AI service translates from another one of the video (#673). The provider and the services answer
+//! from the test and the placement worker runs as its own process on the test's folders. Nothing here
+//! reaches a real service.
 use super::native_import::{FFMPEG, Fx, OWNER, library, video};
 use super::native_place::{grow, with_worker_and};
 use super::native_replacements::finish;
@@ -17,11 +18,12 @@ const SCHEDULES: &str = "/api/v1/acquire/subtitles/schedules";
 const LOGIN: &str = "api.opensubtitles.com/api/v1/login";
 const DOWNLOAD: &str = "api.opensubtitles.com/api/v1/download";
 const GROUP: &str = "Fixture.Film.1999.1080p.BluRay.x264-GRP";
-const ACCOUNT: [(&str, &str); 4] = [
+const ACCOUNT: [(&str, &str); 5] = [
     ("SINGULARR_OPENSUBTITLES_API_KEY", "the-key"),
     ("SINGULARR_OPENSUBTITLES_USER", "the-user"),
     ("SINGULARR_OPENSUBTITLES_PASSWORD", "the-password"),
     ("SINGULARR_WHISPER_URL", "http://whisper.test:9000/"),
+    ("SINGULARR_AI_URL", "http://ai.test:11434/"),
 ];
 
 /// The Native movie library over its Plex section, the provider signed in, and the switches on.
@@ -157,7 +159,8 @@ async fn plan_of(fx: &Fx, library: &str, mode: &str, languages: &[&str], limit: 
         .collect();
     let body = json!({"revision": row_of(fx, library).await["revision"], "mode": mode,
         "wanted": wanted, "embedded": "any", "least": 72, "machine": false, "dailyLimit": limit,
-        "timing": true, "whisper": "off", "upgradeDays": 7});
+        "timing": true, "whisper": "off", "ai": false,
+        "upgradeDays": 7});
     save(fx, library, body).await
 }
 
@@ -230,7 +233,8 @@ fn asked(fx: &Fx, part: &str) -> usize {
 async fn days_pass(fx: &Fx, days: i32) {
     for sql in [
         "UPDATE subtitle_wants SET next_at=next_at-make_interval(days=>$1),
-            taken_at=taken_at-make_interval(days=>$1),make_at=make_at-make_interval(days=>$1)",
+            taken_at=taken_at-make_interval(days=>$1),make_at=make_at-make_interval(days=>$1),
+            translate_at=translate_at-make_interval(days=>$1)",
         "UPDATE subtitle_work SET next_at=next_at-make_interval(days=>$1),
             created_at=created_at-make_interval(days=>$1)",
         "UPDATE subtitle_videos SET next_at=next_at-make_interval(days=>$1)",
@@ -590,7 +594,8 @@ async fn changed_settings_count_at_once_and_a_restore_holds_the_search() {
 
     // Two tabs: the later one read the settings before the first saved.
     let stale = json!({"revision": 1, "mode": "on", "wanted": [], "embedded": "any", "least": 72,
-        "machine": false, "dailyLimit": 20, "timing": true, "whisper": "off", "upgradeDays": 7});
+        "machine": false, "dailyLimit": 20, "timing": true, "whisper": "off", "ai": false,
+        "upgradeDays": 7});
     let path = format!("{SCHEDULES}/films");
     let (status, answer) = owner(&fx, "PUT", &path, Some(stale.clone())).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
@@ -850,7 +855,8 @@ async fn with_whisper(fx: &Fx, mode: &str) {
     assert_eq!(status, StatusCode::OK, "{detail}");
     let body = json!({"revision": library_row(fx).await["revision"], "mode": "on",
         "wanted": [{"language": "en", "form": "full"}], "embedded": "any", "least": 72,
-        "machine": false, "dailyLimit": 20, "timing": true, "whisper": mode, "upgradeDays": 7});
+        "machine": false, "dailyLimit": 20, "timing": true, "whisper": mode, "ai": false,
+        "upgradeDays": 7});
     save(fx, "films", body).await;
 }
 
@@ -1077,6 +1083,301 @@ async fn the_owner_has_one_made_by_hand() {
     work_all(&fx).await;
     finish(&fx).await;
     assert!(Path::new(&beside(&path)).exists());
+    // Asked for by hand, it counts for no day.
+    assert_eq!(library_row(&fx).await["counts"]["downloads"], 0);
+    fx.db.drop_db().await;
+}
+
+// Translated ---------------------------------------------------------------------------------------
+
+const CHAT: &str = "ai.test:11434/v1/chat/completions";
+const TRANSLATE: &str = "/api/v1/acquire/subtitles/translate";
+
+/// What a model says, as the service of these tests sends it.
+fn says(text: &str) -> String {
+    json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": text}}]})
+        .to_string()
+}
+
+/// Asked for some lines, the first of which is this one, the model answers with so many.
+fn translates(fx: &Fx, first: usize, count: usize) {
+    let lines: serde_json::Map<String, Value> = (0..count)
+        .map(|n| ((n + 1).to_string(), json!(format!("Zeile {}", first + n))))
+        .collect();
+    let asked = format!(r#"\"lines\":{{\"1\":\"Line {first}\""#);
+    let answer = says(&Value::Object(lines).to_string());
+    fx.recorded
+        .answer_body(Method::Post, CHAT, &asked, 200, &answer);
+}
+
+/// The service has one model and may translate.
+async fn with_ai(fx: &Fx) {
+    let models = json!({"object": "list", "data": [{"id": "small", "object": "model"}]});
+    fx.recorded
+        .answer(Method::Get, "/v1/models", 200, &models.to_string());
+    let body = json!({"actions": {"translate-subtitles": "act"}});
+    let (status, detail) = owner(fx, "PATCH", "/api/v1/integrations/ai", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+}
+
+/// The library wants this language, translated when nobody offers it.
+async fn wants_translated(fx: &Fx, language: &str, ai: bool) {
+    let body = json!({"revision": library_row(fx).await["revision"], "mode": "on",
+        "wanted": [{"language": language, "form": "full"}], "embedded": "any", "least": 72,
+        "machine": false, "dailyLimit": 20, "timing": true, "whisper": "off", "ai": ai,
+        "upgradeDays": 7});
+    save(fx, "films", body).await;
+}
+
+async fn translated(fx: &Fx) -> Vec<(String, Option<String>)> {
+    sqlx::query_as("SELECT state,error FROM acts WHERE integration='ai' ORDER BY id")
+        .fetch_all(fx.pool())
+        .await
+        .unwrap()
+}
+
+async fn send_translating(fx: &Fx) {
+    let id: i64 =
+        sqlx::query_scalar("SELECT id FROM acts WHERE integration='ai' AND state='pending'")
+            .fetch_one(fx.pool())
+            .await
+            .unwrap();
+    fx.st.outbox().send(id).await.unwrap();
+}
+
+/// The wait of the open work is over.
+async fn due(fx: &Fx) {
+    sqlx::query("UPDATE subtitle_work SET next_at=now()")
+        .execute(fx.pool())
+        .await
+        .unwrap();
+}
+
+fn german(path: &str) -> String {
+    format!("{}.de.srt", path.strip_suffix(".mkv").unwrap())
+}
+
+/// What nobody offers after two searches is translated from the subtitle beside the video, some lines
+/// at a time. An answer that lacks a line is not used: fewer are asked for. Lines that are done are
+/// not asked for again. A translation is never translated again.
+#[tokio::test]
+async fn what_nobody_offers_is_translated_from_another_subtitle() {
+    let Some((fx, _top, _worker)) = setup("subsearch_ai").await else {
+        return;
+    };
+    let said = speech(300.0);
+    let all = said.len();
+    assert!((61..=100).contains(&all), "{all}");
+    let path = movie(&fx, 501, GROUP).await;
+    std::fs::write(beside(&path), lines(&said, |_| 0.0)).unwrap();
+    offers(&fx, 501, &[]);
+    with_ai(&fx).await;
+    wants_translated(&fx, "de", true).await;
+    let first = pass_once(&fx).await;
+    assert_eq!((first.searched, first.made), (1, 0));
+    days_pass(&fx, 1).await;
+    let second = pass_once(&fx).await;
+    assert_eq!((second.searched, second.made), (1, 1));
+    assert_eq!(pass_once(&fx).await.made, 0);
+    send_translating(&fx).await;
+
+    let mut last = work::Last::default();
+    let parts = all.div_ceil(40);
+    assert!(work::step(&fx.st, &mut last).await.unwrap());
+    let row = &results(&fx, "missing").await[0];
+    assert_eq!(
+        (&row["open"], &row["part"], &row["parts"]),
+        (&json!("translating"), &json!(0), &json!(parts)),
+        "{row}"
+    );
+    assert_eq!(asked(&fx, CHAT), 0);
+    // One line is missing in the first answer.
+    let lacking = says(r#"{"1": "Zeile 0", "3": "Zeile 2"}"#);
+    fx.recorded
+        .answer_once(Method::Post, CHAT, 200, &lacking, &[]);
+    translates(&fx, 0, 20);
+    translates(&fx, 20, 40);
+    translates(&fx, 60, all - 60);
+    assert!(work::step(&fx.st, &mut last).await.unwrap());
+    assert_eq!(asked(&fx, CHAT), 2);
+    let row = &results(&fx, "missing").await[0];
+    let left = (all - 20).div_ceil(40);
+    assert_eq!(
+        (&row["part"], &row["parts"]),
+        (&json!(1), &json!(1 + left)),
+        "{row}"
+    );
+    // The service is gone for a while.
+    fx.recorded.answer_once(Method::Post, CHAT, 500, "", &[]);
+    assert!(work::step(&fx.st, &mut last).await.unwrap());
+    assert!(!work::step(&fx.st, &mut last).await.unwrap());
+    due(&fx).await;
+    work_all(&fx).await;
+    assert_eq!(asked(&fx, CHAT), 5);
+    assert_eq!(translated(&fx).await, [("confirmed".to_string(), None)]);
+    let sent = fx.recorded.calls_sent();
+    let next = sent.iter().filter(|c| c.url.contains(CHAT)).nth(3).unwrap();
+    let singularr_sdk::http::Body::Json(question) = &next.body else {
+        panic!("{:?}", next.body);
+    };
+    let question: Value = serde_json::from_str(question).unwrap();
+    assert_eq!(question["model"], "small");
+    let rules = question["messages"][0]["content"].as_str().unwrap();
+    assert!(rules.contains("from English to German"), "{rules}");
+    let text = question["messages"][1]["content"].as_str().unwrap();
+    let text: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(text["title"], "Film 501");
+    assert_eq!(text["before"][3], json!(["Line 19", "Zeile 19"]), "{text}");
+    assert_eq!(text["lines"]["1"], "Line 20", "{text}");
+
+    finish(&fx).await;
+    let written = std::fs::read_to_string(german(&path)).unwrap();
+    assert_eq!(written, lines(&said, |_| 0.0).replace("Line", "Zeile"));
+    let taken = results(&fx, "taken").await;
+    assert_eq!(taken[0]["source"], "ai", "{taken:?}");
+    assert_eq!(taken[0]["better"], true, "{taken:?}");
+    let counts = &library_row(&fx).await["counts"];
+    assert_eq!(
+        (&counts["translated"], &counts["made"], &counts["downloads"]),
+        (&json!(1), &json!(0), &json!(1)),
+        "{counts}"
+    );
+    let from: String = sqlx::query_scalar("SELECT origin FROM library_subtitles")
+        .fetch_one(fx.pool())
+        .await
+        .unwrap();
+    assert_eq!(from, "English");
+
+    // Only the translation is left: French is not made of it.
+    std::fs::remove_file(beside(&path)).unwrap();
+    days_pass(&fx, 8).await;
+    wants_translated(&fx, "fr", true).await;
+    let mut asked_again = 0;
+    for _ in 0..3 {
+        asked_again += pass_once(&fx).await.made;
+        days_pass(&fx, 3).await;
+    }
+    assert_eq!(asked_again, 1);
+    send_translating(&fx).await;
+    work_all(&fx).await;
+    let why = Some("No text to translate".to_string());
+    assert_eq!(translated(&fx).await[1], ("failed".to_string(), why));
+    assert_eq!(asked(&fx, CHAT), 5);
+    fx.db.drop_db().await;
+}
+
+/// A video whose English text is a track of its own.
+fn titled(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let track = path.with_extension("track.srt");
+    std::fs::write(&track, text).unwrap();
+    let made = std::process::Command::new(FFMPEG)
+        .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i"])
+        .arg("color=size=64x64:rate=5:duration=300")
+        .arg("-i")
+        .arg(&track)
+        .args(["-map", "0:v", "-map", "1:s", "-c:v", "ffv1", "-c:s", "srt"])
+        .args(["-metadata:s:s:0", "language=eng"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::remove_file(track).unwrap();
+}
+
+/// Without a provider the service is asked at once. A model that never answers as asked is given up
+/// after four tries, and tried again only when the setting is turned on anew. The text may be inside
+/// the video.
+#[tokio::test]
+async fn a_model_that_cannot_translate_is_given_up() {
+    let env = [("SINGULARR_AI_URL", "http://ai.test:11434/v1")];
+    let Some((fx, _top, _worker)) = setup_with("subsearch_ai_bad", &env).await else {
+        return;
+    };
+    let text = lines(&speech(300.0), |_| 0.0);
+    let path = movie_of(&fx, 501, GROUP, |p| titled(p, &text)).await;
+    with_ai(&fx).await;
+    wants_translated(&fx, "de", false).await;
+    assert_eq!(pass_once(&fx).await.made, 0);
+    wants_translated(&fx, "de", true).await;
+    assert_eq!(pass_once(&fx).await.made, 1);
+    send_translating(&fx).await;
+    fx.recorded
+        .answer(Method::Post, CHAT, 200, &says("I cannot help with that."));
+    for tries in 1..=4 {
+        work_all(&fx).await;
+        // 40 lines, 20, 10 and 5.
+        assert_eq!(asked(&fx, CHAT), tries * 4);
+        due(&fx).await;
+    }
+    let why = "The AI service's answer could not be used";
+    assert_eq!(
+        translated(&fx).await,
+        [("failed".to_string(), Some(why.to_string()))]
+    );
+    assert!(!Path::new(&german(&path)).exists());
+    days_pass(&fx, 1).await;
+    assert_eq!(pass_once(&fx).await.made, 0);
+    wants_translated(&fx, "de", false).await;
+    wants_translated(&fx, "de", true).await;
+    assert_eq!(pass_once(&fx).await.made, 1);
+    fx.db.drop_db().await;
+}
+
+/// The owner has one translated by hand. Not without a text in another language, not by a key, and
+/// not while the action is off.
+#[tokio::test]
+async fn the_owner_has_one_translated_by_hand() {
+    let Some((fx, _top, _worker)) = setup("subsearch_ai_hand").await else {
+        return;
+    };
+    let said = speech(120.0);
+    assert!(said.len() <= 40);
+    let bare = movie(&fx, 501, "Second.Film.1999.WEB-DL-GRP").await;
+    let path = movie(&fx, 502, GROUP).await;
+    std::fs::write(beside(&path), lines(&said, |_| 0.0)).unwrap();
+    offers(&fx, 501, &[]);
+    offers(&fx, 502, &[]);
+    plan(&fx, "trial", 20).await;
+    pass_once(&fx).await;
+    let copy = |path: String| async {
+        let id: i64 = sqlx::query_scalar("SELECT id FROM copies WHERE relative_path=$1")
+            .bind(path)
+            .fetch_one(fx.pool())
+            .await
+            .unwrap();
+        id.to_string()
+    };
+    let (bare, held) = (copy(bare).await, copy(path.clone()).await);
+    let ask = |copy: &str, language: &str, form: &str| json!({"library": "films", "copy": copy, "language": language, "form": form});
+    let (status, answer) = owner(&fx, "POST", TRANSLATE, Some(ask(&held, "de", "full"))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["title"], "Translating subtitles is off", "{answer}");
+    with_ai(&fx).await;
+    for (body, expected) in [
+        (ask(&held, "de", "forced"), StatusCode::BAD_REQUEST),
+        // It is there already in this language.
+        (ask(&held, "en", "full"), StatusCode::CONFLICT),
+        (ask(&bare, "de", "full"), StatusCode::CONFLICT),
+    ] {
+        let (status, answer) = owner(&fx, "POST", TRANSLATE, Some(body)).await;
+        assert_eq!(status, expected, "{answer}");
+    }
+    let (key, _) = granted(&fx.st, "Everything", vec![Grant::whole(Area::Acquire)]).await;
+    let app = routes::router(fx.st.clone());
+    let headers = [("authorization", key.as_str())];
+    let body = ask(&held, "de", "full").to_string();
+    let (status, _, _) = call(&app, "POST", TRANSLATE, &headers, Some(&body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, answer) = owner(&fx, "POST", TRANSLATE, Some(ask(&held, "de", "full"))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let (status, _) = owner(&fx, "POST", TRANSLATE, Some(ask(&held, "de", "full"))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    translates(&fx, 0, said.len());
+    send_translating(&fx).await;
+    work_all(&fx).await;
+    finish(&fx).await;
+    assert!(Path::new(&german(&path)).exists());
     // Asked for by hand, it counts for no day.
     assert_eq!(library_row(&fx).await["counts"]["downloads"], 0);
     fx.db.drop_db().await;

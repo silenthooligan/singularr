@@ -35,6 +35,7 @@ pub mod profile;
 pub mod release;
 pub mod subtitle;
 pub mod timing;
+pub mod translation;
 pub mod units;
 
 pub use edition::{Edition, EditionList, EditionRead};

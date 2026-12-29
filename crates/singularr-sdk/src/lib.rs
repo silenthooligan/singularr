@@ -19,6 +19,7 @@
 //! The crate holds no HTTP client, no database and no file access. The app sends the calls.
 #![forbid(unsafe_code)]
 
+pub mod ai;
 pub mod error;
 pub mod http;
 pub mod indexers;

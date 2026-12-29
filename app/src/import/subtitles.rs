@@ -26,6 +26,7 @@ use crate::core::outbox::{
 use crate::core::units::counted;
 use crate::engines::access::{AccessBook, PLACEMENT, WRITE_SUBTITLES};
 use crate::processing::sends::{NO_SYNC, SYNC_IS_OFF};
+use crate::subtitles::schedule::VideoRow;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,7 @@ use uuid::Uuid;
 
 /// Where a subtitle came from: its video's download, or the provider.
 const FROM_DOWNLOAD: &str = "download";
+pub use singularr_sdk::ai::AI as FROM_AI;
 pub use singularr_sdk::subtitles::OPENSUBTITLES as FROM_PROVIDER;
 pub use singularr_sdk::whisper::WHISPER as FROM_WHISPER;
 
@@ -356,7 +358,7 @@ async fn found(
 }
 
 /// A file below a root, whole, up to what a subtitle may hold.
-async fn read(root: &str, below: &str) -> std::io::Result<Vec<u8>> {
+pub(crate) async fn read(root: &str, below: &str) -> std::io::Result<Vec<u8>> {
     let (root, below) = (root.to_string(), below.to_string());
     tokio::task::spawn_blocking(move || {
         let file = tree::open(Path::new(&root), &below)?;
@@ -789,7 +791,7 @@ pub(super) async fn moved(
 /// A subtitle found or made for a video, and checked.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoundSubtitle {
-    /// [`FROM_PROVIDER`] or [`FROM_WHISPER`].
+    /// [`FROM_PROVIDER`], [`FROM_WHISPER`] or [`FROM_AI`].
     pub source: String,
     pub library_id: String,
     pub kind: String,
@@ -803,6 +805,7 @@ pub struct FoundSubtitle {
     pub language: String,
     pub forced: bool,
     pub sdh: bool,
+    /// The release it was made for. Of a translation: the language it was made from.
     pub release: String,
     /// What the provider calls it.
     pub file_id: Option<i64>,
@@ -812,6 +815,33 @@ pub struct FoundSubtitle {
     /// `srt`, `vtt`, `ass` or `ssa`.
     pub format: String,
     pub timing: Option<Timed>,
+}
+
+impl FoundSubtitle {
+    /// One that a service of the owner made of a video: its whole dialogue as SubRip, to be filled in.
+    pub fn made(source: &str, video: &VideoRow, language: &str) -> FoundSubtitle {
+        FoundSubtitle {
+            source: source.to_string(),
+            library_id: video.library_id.clone(),
+            kind: video.kind.clone(),
+            tmdb_id: video.tmdb_id,
+            title: video.title.clone(),
+            season: video.season,
+            episodes: video.episodes.clone(),
+            edition: video.edition.clone(),
+            video: video.path.clone(),
+            video_bytes: video.bytes,
+            language: language.to_string(),
+            forced: false,
+            sdh: false,
+            release: String::new(),
+            file_id: None,
+            score: None,
+            content: Vec::new(),
+            format: "srt".to_string(),
+            timing: None,
+        }
+    }
 }
 
 /// What the sound of its video said of a subtitle's timing.

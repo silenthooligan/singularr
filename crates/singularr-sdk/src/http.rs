@@ -316,6 +316,8 @@ pub fn requires_named_grant(action: &str) -> bool {
             | "write-subtitles"
             | "download-subtitles"
             | "make-subtitles"
+            | "translate-subtitles"
+            | "remove-download"
     )
 }
 

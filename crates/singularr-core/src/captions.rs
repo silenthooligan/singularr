@@ -90,8 +90,13 @@ pub fn stretches(levels: &[f32]) -> Vec<(f64, f64)> {
     out
 }
 
-/// The lines of a SubRip text.
+/// The lines of a SubRip text, each on one row.
 pub fn read(text: &str) -> Vec<Caption> {
+    read_rows(text, ' ')
+}
+
+/// The lines of a SubRip or WebVTT text, their rows joined with `between`.
+pub(crate) fn read_rows(text: &str, between: char) -> Vec<Caption> {
     let mut out: Vec<Caption> = Vec::new();
     let mut open = false;
     for line in text.lines().map(str::trim) {
@@ -110,7 +115,7 @@ pub fn read(text: &str) -> Vec<Caption> {
             open = false;
         } else if open && let Some(last) = out.last_mut() {
             if !last.text.is_empty() {
-                last.text.push(' ');
+                last.text.push(between);
             }
             last.text.push_str(line);
         }
@@ -128,7 +133,7 @@ fn bare(text: &str) -> String {
 }
 
 /// A line without words: `[MUSIC]`, `(speaking German)`, `♪`.
-fn wordless(text: &str) -> bool {
+pub(crate) fn wordless(text: &str) -> bool {
     let mut depth = 0_i32;
     let mut words = false;
     for c in text.chars() {
@@ -228,19 +233,26 @@ pub fn readable(heard: &[Caption], levels: &[f32]) -> Vec<Caption> {
         let to = (to + AFTER)
             .max(from + (letters / READ).max(LEAST))
             .min((next - GAP).max(from + 0.3));
-        let parts = pieces(&c.text);
-        let all: usize = parts.iter().map(|p| p.chars().count()).sum();
-        let mut start = from;
-        for part in parts {
-            let share = part.chars().count() as f64 / all.max(1) as f64;
-            let end = start + (to - from) * share;
-            out.push(Caption {
-                from: start,
-                to: end,
-                text: rows(&part),
-            });
-            start = end;
-        }
+        out.extend(split(from, to, &c.text));
+    }
+    out
+}
+
+/// A text as lines of up to two rows, each for its share of the time.
+pub(crate) fn split(from: f64, to: f64, text: &str) -> Vec<Caption> {
+    let parts = pieces(text);
+    let all: usize = parts.iter().map(|p| p.chars().count()).sum();
+    let mut start = from;
+    let mut out = Vec::new();
+    for part in parts {
+        let share = part.chars().count() as f64 / all.max(1) as f64;
+        let end = start + (to - from) * share;
+        out.push(Caption {
+            from: start,
+            to: end,
+            text: rows(&part),
+        });
+        start = end;
     }
     out
 }

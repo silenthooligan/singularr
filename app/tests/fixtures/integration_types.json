@@ -246,7 +246,8 @@
       "selectsConnected": false,
       "type": "qbittorrent",
       "writes": [
-        "Add a release"
+        "Add a release",
+        "Remove a finished or failed download with its files"
       ]
     },
     {
@@ -750,6 +751,31 @@
       "type": "whisper",
       "writes": [
         "Make subtitles from a video's sound"
+      ]
+    },
+    {
+      "available": true,
+      "description": "Subtitles translated by a language model",
+      "fields": [
+        {
+          "help": "Read from an environment variable",
+          "key": "address",
+          "label": "Address",
+          "part": "connection",
+          "placeholder": null,
+          "type": "url"
+        }
+      ],
+      "group": "metadata",
+      "label": "AI service",
+      "max": 1,
+      "reads": [
+        "Models"
+      ],
+      "selectsConnected": false,
+      "type": "ai",
+      "writes": [
+        "Translate subtitles into another language"
       ]
     }
   ]
