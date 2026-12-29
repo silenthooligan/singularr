@@ -66,7 +66,7 @@ struct RetentionCounts {
 async fn shown(pool: &PgPool, library: &DefinedLibrary) -> AppResult<LibraryRetention> {
     let mut conn = pool.acquire().await?;
     let linked: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM defined_plex_sections WHERE id=$1)")
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM linked_server_sections WHERE id=$1)")
             .bind(&library.id)
             .fetch_one(&mut *conn)
             .await?;

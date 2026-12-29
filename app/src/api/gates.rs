@@ -455,6 +455,18 @@ pub const GATES: &[Gate] = &[
         Does::Change("configuration"),
     ),
     gate_of(
+        "get",
+        "/libraries/{id}/title-folders",
+        LIBRARY,
+        Does::Change("configuration"),
+    ),
+    gate_of(
+        "put",
+        "/libraries/{id}/title-folders",
+        LIBRARY,
+        Does::Change("configuration"),
+    ),
+    gate_of(
         "patch",
         "/libraries/{id}/configuration",
         LIBRARY,

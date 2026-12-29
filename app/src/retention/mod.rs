@@ -101,7 +101,7 @@ async fn blind(s: &impl Runtime, library: &Saved) -> AppResult<Option<String>> {
         return Ok(Some(SYNC_OFF.into()));
     }
     let source: Option<String> =
-        sqlx::query_scalar("SELECT source FROM defined_plex_sections WHERE id=$1")
+        sqlx::query_scalar("SELECT source FROM linked_server_sections WHERE id=$1")
             .bind(&library.library_id)
             .fetch_optional(s.pool())
             .await?;

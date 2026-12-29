@@ -122,6 +122,11 @@ impl Names {
 
 // Reading a body ---------------------------------------------------------------------------------
 
+/// Written by Singularr's reading of the libraries it manages.
+fn own(b: &Value) -> bool {
+    text(b, "engine") == Some(crate::core::model::SINGULARR)
+}
+
 fn text<'a>(b: &'a Value, key: &str) -> Option<&'a str> {
     b.get(key)
         .and_then(Value::as_str)
@@ -752,6 +757,10 @@ pub fn summary(e: &Event, names: &Names) -> String {
     };
     match e.kind.as_str() {
         "demand_reported" => "Reported demand for this title".to_string(),
+        // Singularr's own reading of its libraries' folders.
+        "title_added" if own(b) && flag(b, "arrived") => "In the library".to_string(),
+        "title_added" if own(b) => "Found in the library folders".to_string(),
+        "title_removed" if own(b) => "Gone from the library folders".to_string(),
         "title_added" if flag(b, "arrived") => format!("Listed by {}", integration("engine")),
         "title_added" if text(b, "source") == Some("monitoring") => {
             format!("Added when monitored in {}", library())

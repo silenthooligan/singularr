@@ -8520,7 +8520,7 @@
         "tags": [
           "catalog"
         ],
-        "summary": "Apply the short listing a library's last scan refused: its scan runs once with that folder's\nalbums removed or recordings marked missing (their notes kept), as far as the count the owner\nconfirmed. A folder that would lose more is refused again (409, `Scan changed`). Nothing of\nit is kept for later scans.",
+        "summary": "Apply the short listing a library's last scan refused: its scan runs once with that folder's\nalbums removed or recordings marked missing (their notes kept), as far as the count the owner\nconfirmed. A folder that would lose more is refused again (409, `Scan changed`). Nothing of\nit is kept for later scans. A movie or show library's folder is taken as it is from then on,\nand a new reading starts.",
         "description": "**Grant:** `library`, or `library` narrowed to `singularr: configuration`.",
         "operationId": "apply_scan",
         "parameters": [
@@ -8781,6 +8781,121 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/libraries/{id}/title-folders": {
+      "get": {
+        "tags": [
+          "catalog"
+        ],
+        "summary": "The folders of a library whose title Singularr does not know, with why, those whose title\nthe owner chose, and the videos that could not be read.",
+        "description": "**Grant:** `library`, or `library` narrowed to `singularr: configuration`.",
+        "operationId": "title_folders",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TitleFolders"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "catalog"
+        ],
+        "summary": "Say which title a library's folder holds, or that it holds none. The files stay as they are.",
+        "description": "**Grant:** `library`, or `library` narrowed to `singularr: configuration`.",
+        "operationId": "name_title_folder",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NameFolder"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TitleFolder"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -25882,7 +25997,7 @@
           "gone": {
             "type": "integer",
             "format": "int64",
-            "description": "The albums removed or recordings marked missing that the owner confirmed. A folder that\nwould lose more is refused again.",
+            "description": "The albums or files removed, or the recordings marked missing, that the owner confirmed. A\nfolder that would lose more is refused again.",
             "minimum": 0
           }
         },
@@ -39568,6 +39683,22 @@
             ],
             "format": "int64"
           },
+          "unnamed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Folders of a movie or show library Singularr reads whose title it does not know."
+          },
+          "unread": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Videos of such a library that could not be read."
+          },
           "wholeSectionScan": {
             "type": "boolean",
             "description": "An editable Native library has a destination without a Plex scan folder."
@@ -42519,6 +42650,31 @@
             "format": "int64"
           }
         }
+      },
+      "NameFolder": {
+        "type": "object",
+        "description": "The title of a folder. With neither field the folder is matched by its name again.",
+        "required": [
+          "folder"
+        ],
+        "properties": {
+          "folder": {
+            "type": "string"
+          },
+          "ignore": {
+            "type": "boolean",
+            "description": "It holds no title: its files are left out of the library."
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The TMDB id of its movie or show."
+          }
+        },
+        "additionalProperties": false
       },
       "Named": {
         "type": "object",
@@ -53779,7 +53935,7 @@
       },
       "ScanReport": {
         "type": "object",
-        "description": "What one scan of the music libraries, or of the home video and other video libraries, did.",
+        "description": "What one scan of the music libraries, of the home video and other video libraries, or of a\nmovie or show library's folders did.",
         "required": [
           "folder",
           "found",
@@ -53805,17 +53961,17 @@
           },
           "folder": {
             "type": "string",
-            "description": "`music` or `home_movies`."
+            "description": "`music`, `home_movies` or `library_files`."
           },
           "found": {
             "type": "integer",
             "format": "int64",
-            "description": "Albums or recordings in the libraries' folders."
+            "description": "Albums, recordings or files in the libraries' folders."
           },
           "removed": {
             "type": "integer",
             "format": "int64",
-            "description": "Albums deleted from the catalog, or tapes marked missing."
+            "description": "Albums or files deleted from the catalog, or tapes marked missing."
           },
           "took_ms": {
             "type": "integer",
@@ -59672,6 +59828,92 @@
           }
         }
       },
+      "TitleFolder": {
+        "type": "object",
+        "description": "A folder of a library and the title its files belong to.",
+        "required": [
+          "folder",
+          "files",
+          "chosen"
+        ],
+        "properties": {
+          "chosen": {
+            "type": "boolean",
+            "description": "The owner said which title it is, or that it is none."
+          },
+          "files": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The videos in it."
+          },
+          "folder": {
+            "type": "string",
+            "description": "The folder, or a video that lies in none of its own."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it has no title."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          }
+        }
+      },
+      "TitleFolders": {
+        "type": "object",
+        "required": [
+          "folders",
+          "unnamed",
+          "unread",
+          "unreadFiles"
+        ],
+        "properties": {
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TitleFolder"
+            },
+            "description": "Folders without a title first, then those the owner decided on. 500 at most."
+          },
+          "unnamed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Folders without a title."
+          },
+          "unread": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Videos that could not be read."
+          },
+          "unreadFiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnreadFile"
+            },
+            "description": "Those videos, with why. 500 at most."
+          }
+        }
+      },
       "TitleKind": {
         "type": "string",
         "enum": [
@@ -61223,6 +61465,43 @@
           "type": {
             "type": "string",
             "description": "`slack`, `discord`, `email`, `webhook`, `ntfy`, `telegram`, `pushover`, `gotify`."
+          }
+        }
+      },
+      "UnreadFile": {
+        "type": "object",
+        "description": "A video of a library Singularr could not read.",
+        "required": [
+          "path",
+          "problem"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "problem": {
+            "type": "string",
+            "description": "Why."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tmdbId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },

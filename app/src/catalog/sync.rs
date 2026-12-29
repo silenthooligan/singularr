@@ -287,6 +287,7 @@ async fn write_files(
                         file: &file,
                         assessment: &a,
                         facts_hash: &hash,
+                        edition_tag: None,
                         stamp,
                     },
                 )
@@ -319,6 +320,7 @@ async fn write_files(
                         file: &file,
                         assessment: &a,
                         facts_hash: &hash,
+                        edition_tag: None,
                         stamp,
                     },
                 )
@@ -356,6 +358,7 @@ async fn write_files(
                         file: &file,
                         assessment: &a,
                         facts_hash: &hash,
+                        edition_tag: None,
                         stamp,
                     },
                 )

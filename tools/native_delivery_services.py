@@ -104,7 +104,8 @@ def part(file, number):
     width, height = (3840, 2160) if UHD and number == 601 else (192, 108)
     return [{"width":width, "height":height, "Part": [{"id": number, "file": str(file), "size": file.stat().st_size,
                        "key": f"/library/parts/{number}/1/file.mkv", "exists": 1, "accessible": 1,
-                       "Stream": [{"streamType": 3, "index": 1, "external": False, "language": "English", "languageCode": "eng", "codec": "srt"}]}]}]
+                       "Stream": [{"streamType": 1, "index": 0, "codec": "mpeg4", "bitDepth": 8},
+                                  {"streamType": 3, "index": 1, "external": False, "language": "English", "languageCode": "eng", "codec": "srt"}]}]}]
 
 
 def plex(path, query):
@@ -116,17 +117,15 @@ def plex(path, query):
             {"key": "2", "title": "Series", "type": "show", "Location": [{"path": "/library/shows/Series"}]}]}
     series = {"type": "show", "ratingKey": "90", "title": "Fixture series", "year": 2021,
               "Guid": [{"id": "tmdb://42"}, {"id": "tvdb://702"}]}
-    # An existing episode belongs to this season. Expose the two new parts
-    # only after both faces have reported Importing for their own request.
+    # An existing episode belongs to this season. The two new files are listed only at the
+    # end, the movie as another cut: nothing Singularr decides may wait for this listing.
     movies, episodes = [], []
     for file in sorted(LIBRARY.rglob("*.mkv")):
         if file.parent == FILM:
             if (STATE / "list-movie").is_file():
                 movies.append({"type": "movie", "ratingKey": "60", "title": "Fixture Film", "year": 1999,
-                               "editionTitle": "Extended" if (STATE / "match-edition").exists() else "Unrated",
+                               "editionTitle": "Unrated",
                                "Guid": [{"id": "tmdb://603"}], "Media": part(file, 601)})
-            elif path == "/library/sections/1/all":
-                (STATE / "absent-movie").touch()
         elif file == NEIGHBOR or (file.parent == SEASON and " - S01E01 - " in file.name):
             n = 2 if file == NEIGHBOR else 1
             if n == 2 or (STATE / "list-show").is_file():
@@ -134,8 +133,6 @@ def plex(path, query):
                                  "parentIndex": 1, "index": n, "title": f"Episode {n}",
                                  "Guid": [{"id": f"tmdb://{80+n}"}, {"id": f"tvdb://{800+n}"}],
                                  "Media": part(file, 800+n)})
-            elif path == "/library/metadata/90/allLeaves":
-                (STATE / "absent-show").touch()
     series["leafCount"] = len(episodes)
     if path == "/library/sections/1/all":
         rows = movies

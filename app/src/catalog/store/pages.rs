@@ -241,7 +241,8 @@ pub async fn library_rows_for(
              SELECT sum(ts.plays)::bigint AS plays, min(ts.added_at) AS added,
                     array_agg(DISTINCT ts.library_id ORDER BY ts.library_id)
                         FILTER (WHERE ts.native_holding AND ts.library_id IS NOT NULL) AS native_libraries,
-                    (array_agg(sl.name ORDER BY ts.plays DESC, ts.rating_key)
+                    (array_agg(sl.name ORDER BY ts.server = 'singularr' DESC, ts.plays DESC,
+                               ts.rating_key)
                          FILTER (WHERE sl.name IS NOT NULL))[1] AS library,
                     max(CASE WHEN ts.server_kind = 'plex' AND ts.critic_image IN ('rottentomatoes://image.rating.ripe','rottentomatoes://image.rating.rotten','rottentomatoes://image.rating.certified') AND ts.critic_rating BETWEEN 0 AND 10
                              THEN round(ts.critic_rating * 10)::int END) AS critics,
@@ -689,7 +690,7 @@ pub async fn title_server(
     sqlx::query_as::<_, TitleServerRow>(
         "SELECT server, rating_key, library_id, critic_rating, critic_image, audience_rating,
                 audience_image, plays, last_played, edition
-         FROM title_server WHERE title_id = $1
+         FROM title_server WHERE title_id = $1 AND server <> 'singularr'
          ORDER BY server_kind IS DISTINCT FROM 'plex', plays DESC, rating_key",
     )
     .bind(title_id)

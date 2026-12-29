@@ -541,6 +541,12 @@ pub struct LibraryPanel {
     /// applied, and the owner may apply it once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_refused: Option<crate::catalog::folders::ScanRefusal>,
+    /// Folders of a movie or show library Singularr reads whose title it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unnamed: Option<i64>,
+    /// Videos of such a library that could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<i64>,
     /// The folders of the movie scan for files no manager tracks that lie in or over its
     /// folders.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -644,6 +650,8 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
             scanned: last(Some(manager.as_str())),
             scan_error: None,
             scan_refused: None,
+            unnamed: None,
+            unread: None,
             scan_folders: Vec::new(),
             manager: Some(manager),
         }
@@ -691,6 +699,8 @@ pub fn libraries_panel(rows: &[Library], facts: &LibraryFacts<'_>) -> Vec<Librar
                     scanned: last(s.integration.as_deref()),
                     scan_error: None,
                     scan_refused: None,
+                    unnamed: None,
+                    unread: None,
                     scan_folders: Vec::new(),
                     kind,
                 });

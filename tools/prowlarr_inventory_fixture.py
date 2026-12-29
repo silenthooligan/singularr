@@ -26,13 +26,19 @@ class Prowlarr(BaseHTTPRequestHandler):
         elif urlparse(self.path).path == PREFIX + "search":
             query = parse_qs(urlparse(self.path).query)
             source = int(query["indexerIds"][0])
-            assert query["type"] == ["search"] and query["limit"] == ["15"]
-            if source == 2:
-                assert query["categories"] == ["5000"] and query["query"] == ["Northern Road S01E02"]
+            assert query["type"] == ["search"]
+            # The scheduled read of an indexer's newest releases asks without words.
+            newest = "query" not in query
+            assert newest or query["limit"] == ["15"]
+            if newest:
+                assert query["categories"] == ["2000", "5000"]
+                titles = []
+            elif source == 2:
+                assert query["categories"] == ["5000"] and query["query"] == ["northern road S01E02"]
                 titles = ["Northern.Road.S01E02.1080p.WEB-DL", "Northern.Road.S01.1080p.WEB-DL",
                           "Northern.Road.S01E01.1080p.WEB-DL", "Northern.Road.S01E02.720p.WEB-DL"]
             else:
-                assert query["categories"] == ["2000"] and query["query"] == ["North Road 2020"]
+                assert query["categories"] == ["2000"] and query["query"] == ["north road 2020"]
                 titles = [] if source == 7 else [f"North.Road.2020.1080p.BluRay-GROUP{i}" for i in range(18)]
             rows = [{"indexerId": source, "guid": f"private-guid-{i}", "title": title, "tmdbId": 9999 if i==3 else 0,
                      "size": 1000000, "downloadUrl":"private-provider-config", "indexerFlags": ["FreeLeech"]}

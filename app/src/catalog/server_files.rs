@@ -17,6 +17,7 @@ use super::file_releases::{self, Released};
 use super::ingest::{self, Assess, EngineRef, FileFacts, TitleContext};
 use super::model::TitleKind;
 use super::store::{self, CopyWrite};
+use crate::core::model::SINGULARR;
 use crate::engines::ServerFile;
 use crate::engines::jellyfin::item_number;
 use crate::releases::assess::file_name;
@@ -74,9 +75,30 @@ impl NativeSource {
     }
 }
 
-/// The Native libraries, not archived, that stand for a section of the server `server`.
+/// A library Singularr reads itself, in the words of a query over `defined_libraries`.
+const READ_HERE: &str = "EXISTS (SELECT FROM libraries o
+    WHERE o.id = defined_libraries.id AND o.integration = 'singularr')";
+
+/// The sections of this server whose libraries Singularr reads itself: their files are not taken
+/// from the server, and its items bring in no titles.
+pub async fn read_here(
+    conn: impl sqlx::PgExecutor<'_>,
+    server: &str,
+) -> Result<HashSet<String>, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT s.library FROM linked_server_sections s JOIN defined_libraries USING (id)
+         WHERE s.source = $1 AND definition->'choices'->>'mode' = 'native' AND {READ_HERE}"
+    )))
+    .bind(server)
+    .fetch_all(conn)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// The Native libraries, not archived, that stand for a section of the server `server` and whose
+/// files are read there.
 pub async fn native_sources(pool: &PgPool, server: &str) -> Result<Vec<NativeSource>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT definition->'plexSource'->>'machine' AS machine,
                 definition->'plexSource'->>'section' AS section,
                 definition->'plexSource'->>'kind' AS kind,
@@ -84,8 +106,8 @@ pub async fn native_sources(pool: &PgPool, server: &str) -> Result<Vec<NativeSou
                 definition->'choices'->>'profile' AS profile
          FROM defined_libraries
          WHERE NOT archived AND definition->'choices'->>'mode' = 'native'
-           AND definition->'plexSource'->>'source' = $1",
-    )
+           AND definition->'plexSource'->>'source' = $1 AND NOT {READ_HERE}"
+    )))
     .bind(server)
     .fetch_all(pool)
     .await
@@ -117,18 +139,25 @@ fn audio_name(codec: Option<&str>, profile: Option<&str>) -> Option<String> {
     })
 }
 
-/// A language as a listing names it, in words: Jellyfin and Emby write three letters (`eng`), Plex
-/// its name. `und` names none.
+/// A language as a listing names it, in the managers' words: the servers write a code of three
+/// letters (`eng`), a file one of two or three, with a region or without (`pt-br`), and Plex a name
+/// where it has no code. A code that names no language gives none.
 fn language_name(language: &str) -> Option<String> {
+    use singularr_core::flow::languages::{common_name, is_code, terminology};
     let language = language.trim();
-    if language.is_empty() || language.eq_ignore_ascii_case("und") {
-        return None;
+    let lower = language.to_ascii_lowercase();
+    if lower == "pt-br" {
+        return Some("Portuguese (Brazil)".to_string());
     }
-    let named = singularr_core::flow::languages::LANGUAGES
-        .iter()
-        .find(|(code, _)| code.eq_ignore_ascii_case(language))
-        .map(|(_, name)| *name);
-    Some(named.unwrap_or(language).to_string())
+    let code = match lower.split_once('-') {
+        Some((code, _)) if (2..=3).contains(&code.len()) => code,
+        _ => lower.as_str(),
+    };
+    match common_name(terminology(code).unwrap_or(code)) {
+        Some(name) => Some(name.to_string()),
+        None if language.is_empty() || is_code(code) => None,
+        None => Some(language.to_string()),
+    }
 }
 
 fn languages(listed: &[String]) -> Vec<String> {
@@ -139,6 +168,16 @@ fn languages(listed: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Channels a file counts without naming their layout, as a release names them: six are 5.1.
+fn counted(channels: i32) -> Value {
+    match channels {
+        8 => json!(7.1),
+        7 => json!(6.1),
+        6 => json!(5.1),
+        n => json!(n),
+    }
 }
 
 /// What the server read of a file, under the keys of a manager's probe (`policy::media_from_arr`
@@ -170,7 +209,7 @@ pub fn media_info(f: &ServerFile) -> Option<Value> {
         "audioChannels",
         layout
             .map(Value::from)
-            .or_else(|| f.audio_channels.map(Value::from)),
+            .or_else(|| f.audio_channels.map(counted)),
     );
     put(
         "resolution",
@@ -201,7 +240,13 @@ pub fn media_info(f: &ServerFile) -> Option<Value> {
     );
     put(
         "subtitleTracks",
-        f.subtitle_tracks.as_ref().map(|tracks| json!(tracks)),
+        f.subtitle_tracks.as_ref().map(|tracks| {
+            let mut tracks = tracks.clone();
+            for t in &mut tracks {
+                t.language = t.language.as_deref().and_then(language_name);
+            }
+            json!(tracks)
+        }),
     );
     (!m.is_empty()).then_some(Value::Object(m))
 }
@@ -255,10 +300,13 @@ pub fn file_facts(f: &ServerFile, released: Released) -> FileFacts {
 pub async fn write_server_files(
     conn: &mut PgConnection,
     server: &str,
-    sections: Vec<SectionFiles>,
+    mut sections: Vec<SectionFiles>,
     assess: &Arc<dyn Assess>,
 ) -> Result<FilesReport, sqlx::Error> {
     let mut report = FilesReport::default();
+    // A library whose first reading ended while the server was asked is Singularr's to list.
+    let here = read_here(&mut *conn, server).await?;
+    sections.retain(|s| !here.contains(&s.library));
     file_releases::forget(&mut *conn).await?;
     let libraries: Vec<String> = sections.iter().map(|s| s.library.clone()).collect();
     let mut touched: HashSet<i64> = HashSet::new();
@@ -279,37 +327,48 @@ pub async fn write_server_files(
     }
     // A part number can be reused by a different machine or title. Match against
     // the library revision that actually received this import, even after a rebind.
+    let placed = if server == SINGULARR {
+        "SELECT DISTINCT ON (o.library_id, t.id, o.id)
+                o.library_id, t.id, o.id::text, i.kind, i.release, f.relative
+         FROM native_import_files f
+         JOIN native_imports i ON i.id = f.import_id
+         JOIN library_files o ON o.library_id = i.library_id AND o.path = f.destination
+         JOIN titles t ON t.kind = i.kind AND t.tmdb_id = i.tmdb_id
+         WHERE $1 = 'singularr'
+         ORDER BY o.library_id, t.id, o.id, i.id DESC"
+    } else {
+        "SELECT DISTINCT ON (l.id, t.id, f.plex_part)
+                l.id, t.id, f.plex_part, i.kind, i.release, f.relative
+         FROM native_import_files f
+         JOIN native_imports i ON i.id = f.import_id
+         JOIN defined_library_revisions d
+           ON d.library_id = i.library_id AND d.revision = i.library_revision
+         JOIN libraries l ON l.integration = $1
+           AND l.machine_id = d.definition->'plexSource'->>'machine'
+           AND l.section_key = d.definition->'plexSource'->>'section'
+           AND l.kind = d.definition->'plexSource'->>'kind' AND l.kind = i.kind
+         JOIN titles t ON t.kind = i.kind AND t.tmdb_id = i.tmdb_id
+         WHERE f.plex_part IS NOT NULL AND f.plex_item IS DISTINCT FROM 'singularr'
+           AND d.definition->'plexSource'->>'source' = $1
+         ORDER BY l.id, t.id, f.plex_part, i.id DESC"
+    };
     let imported: HashMap<(String, i64, String), Imported> =
-        sqlx::query_as::<_, (String, i64, String, String, String, String)>(
-            "SELECT DISTINCT ON (l.id, t.id, f.plex_part)
-                    l.id, t.id, f.plex_part, i.kind, i.release, f.relative
-             FROM native_import_files f
-             JOIN native_imports i ON i.id = f.import_id
-             JOIN defined_library_revisions d
-               ON d.library_id = i.library_id AND d.revision = i.library_revision
-             JOIN libraries l ON l.integration = $1
-               AND l.machine_id = d.definition->'plexSource'->>'machine'
-               AND l.section_key = d.definition->'plexSource'->>'section'
-               AND l.kind = d.definition->'plexSource'->>'kind' AND l.kind = i.kind
-             JOIN titles t ON t.kind = i.kind AND t.tmdb_id = i.tmdb_id
-             WHERE f.plex_part IS NOT NULL AND d.definition->'plexSource'->>'source' = $1
-             ORDER BY l.id, t.id, f.plex_part, i.id DESC",
-        )
-        .bind(server)
-        .fetch_all(&mut *conn)
-        .await?
-        .into_iter()
-        .map(|(library, title, part, kind, release, relative)| {
-            (
-                (library, title, part),
-                Imported {
-                    kind,
-                    release,
-                    relative,
-                },
-            )
-        })
-        .collect();
+        sqlx::query_as::<_, (String, i64, String, String, String, String)>(placed)
+            .bind(server)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .map(|(library, title, part, kind, release, relative)| {
+                (
+                    (library, title, part),
+                    Imported {
+                        kind,
+                        release,
+                        relative,
+                    },
+                )
+            })
+            .collect();
     // First every section's files Plex no longer lists leave, then the files it lists are
     // written: a file Plex moved from one section to another is the other's at once.
     let mut read: Vec<(SectionFiles, Titles, Held)> = Vec::new();
@@ -337,8 +396,9 @@ pub async fn write_server_files(
         // A file of a title the pass did not match is not kept.
         let mut files = section.files.take().unwrap_or_default();
         files.retain(|f| titles.contains_key(&f.item_key));
-        // A listing that named no file at all removes nothing.
-        if named > 0 {
+        // A server's listing that named no file at all removes nothing. Singularr's own reading
+        // has told an empty folder from one that is not there.
+        if named > 0 || server == SINGULARR {
             let listed: Vec<i64> = files.iter().map(|f| f.id).collect();
             let dropped: Vec<i64> = sqlx::query_scalar(
                 "DELETE FROM copies WHERE engine = $1 AND library_id = $2
@@ -469,13 +529,21 @@ pub async fn write_server_files(
                 tags: tags.get(&title_id).map_or(&[], Vec::as_slice),
                 original_language: language.as_deref(),
             };
-            let hash = ingest::file_facts_hash(&facts, &ctx);
+            // A movie's own title inside the file may name the edition.
+            let tag = f
+                .title_tag
+                .as_deref()
+                .filter(|_| section.kind == TitleKind::Movie);
+            let mut hash = ingest::file_facts_hash(&facts, &ctx);
+            if let Some(tag) = tag {
+                hash = ingest::hash_json(&(hash, tag));
+            }
             let before = held.get(&f.id);
             let item = item_number(&f.item_key).unwrap_or(0);
             if before.is_some_and(|(t, key, h)| *t == title_id && *key == item && *h == hash) {
                 continue;
             }
-            let mut assessment = assess.assess(&facts, &ctx);
+            let mut assessment = assess.assess_with_tag(&facts, &ctx, tag);
             assessment.compared_with_nothing();
             assessed += 1;
             if assessed.is_multiple_of(64) {
@@ -491,6 +559,7 @@ pub async fn write_server_files(
                     file: &facts,
                     assessment: &assessment,
                     facts_hash: &hash,
+                    edition_tag: tag,
                     stamp: &stamp,
                 },
             )
@@ -513,7 +582,7 @@ pub async fn write_server_files(
 }
 
 /// Work the editions of the movies whose files changed out again.
-async fn refresh(
+pub(super) async fn refresh(
     conn: &mut PgConnection,
     assess: &Arc<dyn Assess>,
     titles: &HashSet<i64>,
@@ -538,6 +607,7 @@ pub fn counts(report: &FilesReport) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use singularr_sdk::kinds::SubtitleTrack;
 
     fn file() -> ServerFile {
         ServerFile {
@@ -562,13 +632,52 @@ mod tests {
     }
 
     #[test]
+    fn a_track_names_its_language_in_the_words_of_the_audio() {
+        let track = |language: &str| SubtitleTrack {
+            language: Some(language.into()),
+            codec: Some("srt".into()),
+            external: Some(false),
+            forced: None,
+        };
+        let f = ServerFile {
+            subtitle_tracks: Some(vec![
+                track("ger"),
+                track("und"),
+                track("Klingon"),
+                track("en"),
+                track("en-US"),
+                track("pt-BR"),
+            ]),
+            ..file()
+        };
+        let info = media_info(&f).unwrap();
+        let named: Vec<&Value> = info["subtitleTracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| &t["language"])
+            .collect();
+        assert_eq!(
+            named,
+            [
+                &json!("German"),
+                &Value::Null,
+                &json!("Klingon"),
+                &json!("English"),
+                &json!("English"),
+                &json!("Portuguese (Brazil)")
+            ]
+        );
+    }
+
+    #[test]
     fn a_plex_file_reads_as_a_probe_and_its_edition_as_a_manager_s() {
         let f = file();
         let facts = file_facts(&f, Released::default());
         assert_eq!(
             facts.media_info,
             Some(
-                json!({"videoCodec": "h264", "audioCodec": "DTS-HD MA", "audioChannels": 6,
+                json!({"videoCodec": "h264", "audioCodec": "DTS-HD MA", "audioChannels": 5.1,
                 "resolution": "1920x1080", "container": "mkv", "runTime": "2:01:05",
                 "audioLanguages": "English/Spanish"})
             )
@@ -584,7 +693,7 @@ mod tests {
         let policy = crate::policy::media_from_arr(facts.media_info.as_ref().unwrap()).unwrap();
         assert_eq!(
             policy,
-            singularr_core::MediaInfo::from_arr("h264", "", "DTS-HD MA", Some(6.0), "1920x1080")
+            singularr_core::MediaInfo::from_arr("h264", "", "DTS-HD MA", Some(5.1), "1920x1080")
         );
         for (codec, profile, word) in [
             ("dca", None, "DTS"),
@@ -595,6 +704,15 @@ mod tests {
             assert_eq!(audio_name(Some(codec), profile).as_deref(), Some(word));
         }
         assert_eq!(media_info(&ServerFile::default()), None);
+        // By their codes, in the managers' words, each once. A track without a language says nothing.
+        let mut spoken = file();
+        spoken.audio_languages = ["ger", "gre", "nob", "nor", "und", "zxx", " "]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            file_facts(&spoken, Released::default()).languages,
+            ["German", "Greek", "Norwegian"]
+        );
         // Nothing is said of a range nobody read. Once read, no range is SDR.
         let names = |f: &ServerFile| singularr_core::media::read(&media_info(f).unwrap()).names();
         let mut f = file();

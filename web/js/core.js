@@ -475,7 +475,7 @@
 
   /* ---------------------------------------------------------------------- states */
   const STATES = {
-    inPlex: ['In Plex', 'ok'], unverified: ['Unverified', 'mute', 1],
+    inPlex: ['In the library', 'ok'], unverified: ['Unverified', 'mute', 1],
     available: ['Available', 'ok'], partial: ['Partial', 'ok', 1], requested: ['Requested', 'warn'], pending: ['Pending', 'warn'],
     approved: ['Approved', 'info'], searching: ['Searching', 'info'], downloading: ['Downloading', 'info'], importing: ['Importing', 'info'],
     processing: ['Processing', 'proc'], seeding: ['Seeding', 'mute'], completed: ['Completed', 'mute'], missing: ['Missing', 'mute', 1], unaired: ['Not aired', 'mute'],
@@ -488,10 +488,10 @@
   STATES.unreleased = ['Not released', 'mute'];
   STATES.upgrade = ['Can be upgraded', 'warn'];
   if (MQ.face === 'portal') STATES.processing = ['In progress', 'info'];
-  /* What a media server holds is named after the server, where the workspace has one of them. */
+  /* What a media server holds is named after the server, where the workspace has exactly one. */
   MQ.inServer = () => {
     const names = [...new Set((MQ.workspace?.integrations || []).filter(i => i && MQ.MEDIA_SERVERS.includes(i.type) && i.configured !== false).map(i => i.name))];
-    return names.length > 1 ? 'On server' : `In ${names[0] || 'Plex'}`;
+    return names.length === 1 ? `In ${names[0]}` : 'In the library';
   };
   MQ.state = key => { const s = key === 'inPlex' ? [MQ.inServer(), 'ok'] : STATES[key] || [key ? String(key)[0].toUpperCase() + String(key).slice(1) : '', 'mute']; return { key, label: s[0], tone: s[1], outline: !!s[2] }; };
   /** A dot and a word: the status form for tables and text. */

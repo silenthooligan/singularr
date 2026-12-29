@@ -680,7 +680,12 @@ pub trait LibraryEngine: Send + Sync {
     ) -> Result<Vec<CalendarEntry>, EngineError>;
     /// The newest `limit` records of the manager's history, every kind of event, newest
     /// first.
-    async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError>;
+    async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
+        self.history_page(1, limit).await
+    }
+    /// One page of that history, counted from 1. A page with fewer records than asked for
+    /// is the last.
+    async fn history_page(&self, page: u32, size: u32) -> Result<Vec<HistoryEntry>, EngineError>;
     /// Acknowledgment alone cannot verify a change. Never repeat a
     /// submission to recover a lost response. Use import_edit_confirmed.
     async fn edit_import(
@@ -1396,6 +1401,8 @@ pub struct ServerFile {
     pub audio_layout: Option<String>,
     /// The edition title of the movie it belongs to (`Director's Cut`).
     pub edition: Option<String>,
+    /// The title written inside the file, where Singularr read the file itself.
+    pub title_tag: Option<String>,
     pub added: Option<DateTime<Utc>>,
     /// Where the listing leaves out the file's streams: what [`MediaServer::file_streams`] reads
     /// them by.

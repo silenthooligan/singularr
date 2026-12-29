@@ -15,6 +15,7 @@
 //! catalog and the requests.
 
 mod names;
+pub use names::Called;
 mod streaming;
 use super::MetadataError;
 use super::record::{

@@ -525,7 +525,8 @@ pub async fn title(pool: &PgPool, id: i64) -> Result<Option<TitleRow>, sqlx::Err
                 collection_tmdb_id, original_title, rating, imdb_rating, fanart_url, banner_url,
                 first_aired, next_airing, in_cinemas, digital_release,
                 ARRAY(SELECT DISTINCT library_id FROM title_server WHERE title_id = titles.id
-                      AND library_id IS NOT NULL ORDER BY library_id) AS server_libraries,
+                      AND library_id IS NOT NULL AND server <> 'singularr'
+                      ORDER BY library_id) AS server_libraries,
                 COALESCE((SELECT jsonb_agg(to_jsonb(h) ORDER BY h.library, h.library_id, h.edition)
                     FROM (SELECT DISTINCT l.id AS library_id, l.name AS library, ts.edition
                           FROM title_server ts JOIN libraries l ON l.id = ts.library_id

@@ -31,7 +31,7 @@ class DirectFeed(BaseHTTPRequestHandler):
             # This source advertises TV identifiers but has only title-indexed episode releases.
             body = "<rss><channel/></rss>"
         elif query in ("movie", "tvsearch") and (params.get("tmdbid") or
-                (query=="tvsearch" and params.get("q")==["Northern Road"])):
+                (query=="tvsearch" and params.get("q")==["northern road"])):
 
             movie = query == "movie"
             id_value = params.get("tmdbid",["65002"])[0]

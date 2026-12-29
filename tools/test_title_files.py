@@ -266,8 +266,8 @@ def check(browser, base, width, observe=None):
                                                  edition="Extended", sidecars=media["sidecars"])]
         page.reload()
         pending = page.get_by_role("region", name="Placed files")
-        expect(pending).to_contain_text("Awaiting server confirmation")
-        expect(pending).to_contain_text("The media server must confirm the same file")
+        expect(pending).to_contain_text("Awaiting confirmation")
+        expect(pending).to_contain_text("available once it was read there")
         expect(pending.get_by_role("link", name="Download history · #38")).to_have_attribute(
             "href", "/activity#tab=history&delivery=38")
         expect(pending).to_contain_text("Spanish · ASS · Forced · SDH")

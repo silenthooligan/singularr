@@ -713,6 +713,22 @@ pub fn is_code(code: &str) -> bool {
     LANGUAGES.binary_search_by(|(c, _)| (*c).cmp(code)).is_ok()
 }
 
+/// A language's code in the words Radarr and Sonarr use, and the rules with them: Greek without its
+/// years, one Norwegian and one Chinese. `None` for a code that names no language (`und`, `mul`,
+/// `mis`, `zxx`) and for one nobody knows.
+pub fn common_name(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "und" | "mul" | "mis" | "zxx" => return None,
+        "ell" | "gre" => "Greek",
+        "nob" | "nno" => "Norwegian",
+        "cmn" | "yue" => "Chinese",
+        code => {
+            let at = LANGUAGES.binary_search_by(|(c, _)| (*c).cmp(code)).ok()?;
+            LANGUAGES[at].1
+        }
+    })
+}
+
 /// The shortest tag of a language's code: `en` for `en` and `eng`, `de` for the older `ger`, the code
 /// itself where the language has no two-letter one (`fil`). `None` for anything else.
 pub fn shortest(code: &str) -> Option<String> {
@@ -755,6 +771,28 @@ pub fn shortest(code: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_reads_in_the_words_of_the_managers() {
+        for (code, name) in [
+            ("eng", Some("English")),
+            ("ger", Some("German")),
+            ("deu", Some("German")),
+            ("ell", Some("Greek")),
+            ("nob", Some("Norwegian")),
+            ("nor", Some("Norwegian")),
+            ("yue", Some("Chinese")),
+            ("chi", Some("Chinese")),
+            ("und", None),
+            ("mul", None),
+            ("zxx", None),
+            ("xxx", None),
+            ("Deutsch", None),
+            ("", None),
+        ] {
+            assert_eq!(common_name(code), name, "{code}");
+        }
+    }
 
     #[test]
     fn a_code_reads_as_its_shortest_tag() {

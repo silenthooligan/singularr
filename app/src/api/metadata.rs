@@ -19,13 +19,13 @@ use super::pages::labels;
 use super::processing::{FileMarks, title_processing};
 use super::routes::{ApiPath, ApiQuery};
 use super::state::AppState;
-use crate::catalog::model::{CopyQuery, CopyView, TitleDetail, TitleKind};
+use crate::catalog::model::{CopyQuery, CopyView, NativeHolding, TitleDetail, TitleKind};
 use crate::catalog::service as catalog;
 use crate::catalog::store::{self as catalog_store, LibraryName, TitleServerRow};
 use crate::core::auth::Caller;
 use crate::core::config::{Config, IntegrationType};
 use crate::core::error::{AppError, AppResult};
-use crate::core::model::{Area, Event, EventQuery, Need};
+use crate::core::model::{Area, Event, EventQuery, Need, SINGULARR};
 use crate::core::schema::ProblemDoc;
 use crate::engines::MediaServer;
 use crate::lifecycle::model::Download;
@@ -337,6 +337,14 @@ impl Libraries {
         self.0.iter().find(|l| l.id == id)
     }
 
+    /// The library whose folders Singularr reads that holds the title.
+    fn own(&self, holdings: &[NativeHolding]) -> Option<&LibraryName> {
+        holdings
+            .iter()
+            .filter_map(|h| self.get(&h.library_id))
+            .find(|l| l.integration.as_deref() == Some(SINGULARR))
+    }
+
     /// The server section a manager's title folder is in: a section the manager looks after
     /// whose folders end in the name of the folder that holds the title's folder; else the
     /// one section the manager looks after, when there is one.
@@ -372,11 +380,16 @@ impl Libraries {
         path: Option<&str>,
         server: Option<&TitleServerRow>,
     ) -> (String, String) {
-        let section = self.section_of(manager_library, path).or_else(|| {
-            server
-                .and_then(|s| s.library_id.as_deref())
-                .and_then(|id| self.get(id))
-        });
+        let own = self
+            .get(manager_library)
+            .filter(|l| l.integration.as_deref() == Some(SINGULARR));
+        let section = own
+            .or_else(|| self.section_of(manager_library, path))
+            .or_else(|| {
+                server
+                    .and_then(|s| s.library_id.as_deref())
+                    .and_then(|id| self.get(id))
+            });
         match section.or_else(|| self.get(manager_library)) {
             Some(l) => (l.id.clone(), l.name.clone()),
             None => (manager_library.to_string(), manager_library.to_string()),
@@ -654,9 +667,9 @@ fn library_facts(
     let first_server = server.first();
     let (library_id, library) = match engine {
         Some(e) => libs.place(&e.library, e.path.as_deref(), first_server),
-        None => first_server
-            .and_then(|s| s.library_id.as_deref())
-            .and_then(|id| libs.get(id))
+        None => libs
+            .own(&detail.native_holdings)
+            .or_else(|| libs.get(first_server?.library_id.as_deref()?))
             .map(|l| (l.id.clone(), l.name.clone()))
             .unwrap_or_default(),
     };
@@ -1699,7 +1712,12 @@ mod tests {
         ] {
             file.subtitle_tracks = Some(tracks);
             let media = file_media(media_info(&file).as_ref());
-            assert_eq!(media.subtitle_tracks, file.subtitle_tracks);
+            // Everything stays, the language in words.
+            let mut named = file.subtitle_tracks.clone();
+            for track in named.iter_mut().flatten() {
+                track.language = Some("Spanish".into());
+            }
+            assert_eq!(media.subtitle_tracks, named);
         }
     }
 

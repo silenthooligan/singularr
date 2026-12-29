@@ -1003,7 +1003,7 @@ async fn a_library_edited_since_the_grab_goes_on_under_the_grab_s_until_the_owne
 }
 
 #[tokio::test]
-async fn a_library_without_a_plex_section_holds_the_import() {
+async fn a_library_without_a_media_server_takes_the_import() {
     let Some(fx) = fixture("import_noplex").await else {
         return;
     };
@@ -1013,18 +1013,7 @@ async fn a_library_without_a_plex_section_holds_the_import() {
     download(&fx, "NNNN1", &fx.content(FILM), 1.0).await;
     settle(&fx.deps).await;
     let (row, _) = only(fx.pool()).await;
-    assert_eq!(
-        (
-            row.state.as_str(),
-            row.wait_class.as_deref(),
-            row.wait_reason.as_deref()
-        ),
-        (
-            "found",
-            Some("no_plex_section"),
-            Some("Needs a media server library")
-        )
-    );
+    assert_eq!(row.state, "named", "{:?}", wait_of(&row));
     fx.db.drop_db().await;
 }
 
@@ -2148,12 +2137,12 @@ async fn a_stop_the_owner_can_act_on_needs_attention() {
     library(&fx, "films", "movie", "Films", false).await;
     video(&fx.downloads.join(FILM).join(format!("{FILM}.mkv")));
     grab(&fx, &film("films", "ADAD1"), "confirmed", true).await;
-    download(&fx, "ADAD1", &fx.content(FILM), 1.0).await;
+    download(&fx, "ADAD1", "/elsewhere/Fixture", 1.0).await;
     settle(&fx.deps).await;
     let app = routes::router(fx.st.clone());
     let row = queue_row(&app, "ADAD1").await;
     assert_eq!(
-        row["attention"]["reason"], "Needs a media server library",
+        row["attention"]["reason"], "Download folder not mapped",
         "{row}"
     );
     assert_eq!(row["import"]["expected"], false, "{row}");

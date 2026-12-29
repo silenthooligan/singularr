@@ -6,6 +6,7 @@ use crate::catalog::{
     configuration::Mode,
     defined::{self, DefinedLibrary, LibraryDefinition, LibraryDestination},
     folders::{self as library_folders, LibraryMount, ScanRefusal},
+    reading,
 };
 use crate::core::{
     auth::Caller,
@@ -247,6 +248,14 @@ async fn check_category(s: &AppState, category: &str) -> AppResult<()> {
         }
     }
     Ok(())
+}
+
+/// Have the folders of the movie and show libraries read now: one is new, changed or archived.
+async fn read_folders(pool: &sqlx::PgPool, kind: &str) {
+    if !matches!(kind, "movie" | "show") {
+        return;
+    }
+    reading::ask(pool).await;
 }
 
 fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
@@ -548,6 +557,7 @@ pub(super) async fn create_library(
     ))
     .await?;
     tx.commit().await?;
+    read_folders(&s.pool, &d.kind).await;
     Ok((StatusCode::CREATED, Json(visible_definition(&caller, rec))).into_response())
 }
 
@@ -730,6 +740,7 @@ pub(super) async fn update_defined_library(
         ));
     }
     tx.commit().await?;
+    read_folders(&s.pool, &u.definition.kind).await;
     Ok(Json(visible_definition(&caller, saved)).into_response())
 }
 
@@ -738,15 +749,16 @@ pub(super) async fn update_defined_library(
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ApplyScan {
-    /// The albums removed or recordings marked missing that the owner confirmed. A folder that
-    /// would lose more is refused again.
+    /// The albums or files removed, or the recordings marked missing, that the owner confirmed. A
+    /// folder that would lose more is refused again.
     gone: u64,
 }
 
 /// Apply the short listing a library's last scan refused: its scan runs once with that folder's
 /// albums removed or recordings marked missing (their notes kept), as far as the count the owner
 /// confirmed. A folder that would lose more is refused again (409, `Scan changed`). Nothing of
-/// it is kept for later scans.
+/// it is kept for later scans. A movie or show library's folder is taken as it is from then on,
+/// and a new reading starts.
 #[utoipa::path(post,path="/api/v1/libraries/{id}/apply-scan",tag="catalog",params(("id"=String,Path)),request_body=ApplyScan,responses((status=200,body=ScanReport),(status=404,body=ProblemDoc),(status=409,description="No refused scan to apply, or the folder would lose more than confirmed")))]
 pub(super) async fn apply_scan(
     State(s): State<AppState>,
@@ -754,12 +766,19 @@ pub(super) async fn apply_scan(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<ApplyScan>,
 ) -> AppResult<Response> {
-    let library = library_folders::active(&s.pool, &library_folders::FOLDER_KINDS)
+    let mut kind = library_folders::active(&s.pool, &library_folders::FOLDER_KINDS)
         .await?
         .into_iter()
         .find(|l| l.id == id)
-        .ok_or_else(|| AppError::not_found("Library not found."))?;
-    let music = library.kind == "music";
+        .map(|l| l.kind);
+    if kind.is_none() {
+        kind = reading::libraries(&s.pool)
+            .await?
+            .into_iter()
+            .find(|l| l.id == id)
+            .map(|l| l.kind.as_str().to_string());
+    }
+    let kind = kind.ok_or_else(|| AppError::not_found("Library not found."))?;
     let Some(refused) = refusal_of(&s.pool, &id).await? else {
         return Ok(super::config::conflict_of(
             "Nothing to apply",
@@ -767,8 +786,12 @@ pub(super) async fn apply_scan(
         ));
     };
     if more_than(&refused, body.gone) {
-        return Ok(scan_changed(music, &refused));
+        return Ok(scan_changed(&kind, &refused));
     }
+    if !library_folders::reads_folders(&kind) {
+        return accept_files(&s, &caller, &id, &refused).await;
+    }
+    let music = kind == "music";
     let applied = library_folders::Applied {
         library: &id,
         folder: &refused.folder,
@@ -795,11 +818,45 @@ pub(super) async fn apply_scan(
             if let Some(now) = refusal_of(&s.pool, &id).await?
                 && (now.folder != refused.folder || more_than(&now, body.gone))
             {
-                return Ok(scan_changed(music, &now));
+                return Ok(scan_changed(&kind, &now));
             }
             Err(e)
         }
     }
+}
+
+/// The folder of a movie or show library that lost its files did: it is taken as it is, and read
+/// again right away.
+async fn accept_files(
+    s: &AppState,
+    caller: &Caller,
+    id: &str,
+    refused: &ScanRefusal,
+) -> AppResult<Response> {
+    let mut tx = s.journal.begin(&s.pool).await?;
+    if !reading::owner::accept(tx.conn(), id).await? {
+        return Ok(super::config::conflict_of(
+            "Nothing to apply",
+            "The last scan of this library was applied.",
+        ));
+    }
+    tx.append_one(event(
+        "library_updated",
+        "library",
+        id,
+        &caller.actor(),
+        json!({"folder":refused.folder,"accepted":refused.gone}),
+    ))
+    .await?;
+    tx.commit().await?;
+    reading::ask(&s.pool).await;
+    Ok(Json(ScanReport {
+        folder: "library_files".into(),
+        found: refused.found,
+        removed: refused.gone,
+        ..ScanReport::default()
+    })
+    .into_response())
 }
 
 /// The short listing a library's last scan refused, if it did.
@@ -818,17 +875,20 @@ fn more_than(refused: &ScanRefusal, confirmed: u64) -> bool {
 
 /// The answer to an Apply scan that no longer matches the refusal: what the folder would lose
 /// now. The owner reviews it again.
-fn scan_changed(music: bool, refused: &ScanRefusal) -> Response {
-    let what = if music {
-        format!(
+fn scan_changed(kind: &str, refused: &ScanRefusal) -> Response {
+    let what = match kind {
+        "music" => format!(
             "{} would be removed.",
             units::counted(refused.gone, "album", "albums")
-        )
-    } else {
-        format!(
+        ),
+        "movie" | "show" => format!(
+            "{} would be removed.",
+            units::counted(refused.gone, "file", "files")
+        ),
+        _ => format!(
             "{} would be marked missing.",
             units::counted(refused.gone, "recording", "recordings")
-        )
+        ),
     };
     super::config::conflict_of("Scan changed", &what)
 }
@@ -884,5 +944,6 @@ pub(super) async fn archive_library(
         tx.append(events).await?;
     }
     tx.commit().await?;
+    read_folders(&s.pool, &rec.definition.kind).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

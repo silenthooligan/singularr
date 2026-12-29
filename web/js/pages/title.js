@@ -894,8 +894,8 @@
   function placedFiles(t) {
     if (!t.placedFiles?.length || !matchMedia('(min-width: 901px)').matches) return '';
     return html`<section class="mq-panel mq-placed-files" aria-label="Placed files">
-      <h3>On disk · Awaiting server confirmation</h3>
-      <p class="muted">The file is in its library folder. ${MQ.serverName()} must confirm the same file before Singularr marks it available.</p>
+      <h3>On disk · Awaiting confirmation</h3>
+      <p class="muted">The file is in its library folder. It counts as available once it was read there.</p>
       ${t.placedFiles.map(file => {
         const episodes = file.season == null ? '' : (file.episodes || []).map(n => 'S' + String(file.season).padStart(2,'0') + 'E' + String(n).padStart(2,'0')).join(', ');
         const tracks = file.sidecars?.tracks;

@@ -1323,6 +1323,46 @@ async fn settle_in(
 
 /// Follow complete Plex passes, including ones after an interrupted worker.
 /// The inventory and any transitions commit together. Nothing asks for a new search.
+/// A listing was written: of its `complete` libraries, each with the files it listed, note that what
+/// is not there is not there, and settle the requests that were available. A catalog mismatch
+/// cannot prove absence: the files usable here are compared with the listing's.
+pub async fn inventory_checked(
+    tx: &mut JournalTx,
+    server: &str,
+    complete: &[(String, i64)],
+    at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM request_inventory_checks WHERE server=$1")
+        .bind(server)
+        .execute(tx.conn())
+        .await?;
+    let (libraries, files): (Vec<String>, Vec<i64>) = complete.iter().cloned().unzip();
+    let checked: Vec<String> = sqlx::query_scalar(
+        "INSERT INTO request_inventory_checks(server,library_id,library_revision,observed_at)
+         SELECT p.source,d.id,d.revision,$3
+         FROM defined_plex_sections p JOIN defined_libraries d ON d.id=p.id
+         JOIN unnest($2::text[],$4::bigint[]) AS e(library,expected) ON e.library=p.library
+         WHERE p.source=$1 AND e.expected=(SELECT count(*) FROM request_plex_parts q
+             WHERE q.library=p.id AND q.is_4k IS NOT NULL)
+         ON CONFLICT(library_id) DO UPDATE SET server=excluded.server,
+             library_revision=excluded.library_revision,observed_at=excluded.observed_at
+         RETURNING library_id",
+    )
+    .bind(server)
+    .bind(&libraries)
+    .bind(at)
+    .bind(&files)
+    .fetch_all(tx.conn())
+    .await?;
+    let complete: Vec<String> =
+        sqlx::query_scalar("SELECT library FROM defined_plex_sections WHERE id=ANY($1)")
+            .bind(checked)
+            .fetch_all(tx.conn())
+            .await?;
+    reconcile_availability(tx, server, &complete, at).await?;
+    Ok(())
+}
+
 pub async fn reconcile_availability(
     tx: &mut JournalTx,
     server: &str,

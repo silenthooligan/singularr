@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use futures::StreamExt;
 use singularr_core::airing::{day, ended};
-use singularr_core::flow::languages::{LANGUAGES, terminology};
+use singularr_core::flow::languages::{common_name, terminology};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration as Wait;
@@ -212,11 +212,7 @@ fn language(code: Option<&str>) -> Option<String> {
         "cn" => "zh",
         code => code,
     };
-    let three = terminology(code)?;
-    LANGUAGES
-        .iter()
-        .find(|(c, _)| *c == three)
-        .map(|(_, name)| (*name).to_string())
+    common_name(terminology(code)?).map(String::from)
 }
 
 /// One day of a title.

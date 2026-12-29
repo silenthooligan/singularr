@@ -207,6 +207,7 @@ pub fn files(v: &Value, item_key: &str, season: Option<i32>, episodes: &[i32]) -
                     .and_then(|a| text(a, "ChannelLayout"))
                     .and_then(|words| audio_layout(&words)),
                 edition: None,
+                title_tag: None,
                 added: date(v, "DateCreated"),
                 streams_at: None,
             })

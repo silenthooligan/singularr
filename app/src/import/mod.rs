@@ -54,8 +54,10 @@ use self::model::{FileRow, ImportLibrary, ImportRow, ImportView};
 use self::name::Naming;
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, LibraryDefinition};
+use crate::catalog::ingest::Assess;
 use crate::catalog::model::TitleKind;
 use crate::catalog::own;
+use crate::catalog::reading::ReadingDeps;
 use crate::core::config::Config;
 use crate::core::error::AppError;
 use crate::core::journal::{Journal, NewEvent, event};
@@ -145,7 +147,7 @@ pub fn expected(class: &str) -> bool {
 
 /// The wait classes that mostly clear by themselves: a record a service gives later, a worker or
 /// a media server that comes back. Activity shows them as needing attention; no channel is told.
-const PASSING: [&str; 9] = [
+const PASSING: [&str; 10] = [
     "no_running_time",
     "no_episode_list",
     "placement_check",
@@ -155,6 +157,7 @@ const PASSING: [&str; 9] = [
     "plex_scan_refused",
     "plex_file_unopened",
     "not_in_plex",
+    server::UNREAD,
 ];
 
 /// Whether only the owner can end a wait of this class: the channels are told.
@@ -230,6 +233,9 @@ pub struct ImportDeps {
     /// The media server's part (part 3): the servers the read-back reads and scans. `None`:
     /// an import stands at `placed` as part 2 left it.
     pub media: Option<Arc<crate::engines::service::EngineSet>>,
+    /// Singularr's own reading of the libraries' folders, which ends an import: no media server has
+    /// to list its files. `None`: the media server's listing ends it.
+    pub reading: Option<ReadingDeps>,
 }
 
 impl ImportDeps {
@@ -277,6 +283,7 @@ impl ImportDeps {
             access,
             outbox,
             media: None,
+            reading: None,
         };
         deps.outbox = place::with_upgrade(deps.outbox.clone(), &deps, config.sync.enabled);
         deps
@@ -286,6 +293,26 @@ impl ImportDeps {
     pub fn with_media(mut self, engines: Arc<crate::engines::service::EngineSet>) -> ImportDeps {
         self.media = Some(engines);
         self
+    }
+
+    /// The same, with Singularr's own reading of the libraries' folders.
+    pub fn with_reading(mut self, config: &Config, assess: Arc<dyn Assess>) -> ImportDeps {
+        self.reading = Some(ReadingDeps {
+            pool: self.pool.clone(),
+            journal: self.journal.clone(),
+            assess,
+            metadata: self.metadata.clone(),
+            roots: config.native_storage.clone(),
+        });
+        self
+    }
+
+    /// The reading, its writes fenced as the import's are.
+    fn reader(&self) -> Option<ReadingDeps> {
+        self.reading.clone().map(|r| ReadingDeps {
+            journal: self.journal.clone(),
+            ..r
+        })
     }
 }
 
@@ -511,7 +538,12 @@ async fn commit(
     // reads at 10 s and 30 s); without it, an import at `placed` is looked at seldom.
     let look = next.look.or(match wait {
         Some((class, _)) => next_look(class, waited),
-        None if next.state == "placed" && row.state != "placed" && deps.media.is_some() => Some(0),
+        None if next.state == "placed"
+            && row.state != "placed"
+            && (deps.media.is_some() || deps.reading.is_some()) =>
+        {
+            Some(0)
+        }
         None if next.state == "placed" => Some(15 * 60),
         None => None,
     });
@@ -778,9 +810,6 @@ async fn route_hold(
         return Ok(Err(Wait::of("library_archived", ARCHIVED)));
     };
     drop(conn);
-    if at.definition.plex_source.is_none() {
-        return Ok(Err(Wait::of("no_plex_section", NO_SECTION)));
-    }
     if let Some(l) = listed {
         if let Some(owner) = &l.owner {
             let name = names.get(owner).unwrap_or(owner);

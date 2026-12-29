@@ -418,7 +418,7 @@ impl Context<'_> {
         };
         let mut import = match (base, definition) {
             (Some(b), _) => b,
-            (_, Some(d)) => self.import(d, link, held, setup),
+            (_, Some(d)) => self.import(d, held, setup),
             _ => step(Blocked, "definitionMissing", "definition", setup),
         };
         if !self.caller.allows(Need::read(Area::Acquire)) && mode == Some(Mode::Connected) {
@@ -516,13 +516,7 @@ impl Context<'_> {
         )
     }
 
-    fn import(
-        &self,
-        d: &DefinedLibrary,
-        link: SectionLink,
-        held: bool,
-        setup: &'static str,
-    ) -> ReadinessStep {
+    fn import(&self, d: &DefinedLibrary, held: bool, setup: &'static str) -> ReadinessStep {
         use crate::engines::access::{PLACE, PLACEMENT};
         if !self
             .caller
@@ -543,14 +537,6 @@ impl Context<'_> {
         }
         if d.definition.destinations.is_empty() {
             return step(Blocked, "destinationRequired", "definition", setup);
-        }
-        match link {
-            SectionLink::Unbound | SectionLink::Unverified => {
-                return step(Blocked, "sectionRequired", "definition", setup);
-            }
-            SectionLink::Missing => return step(Stale, "sectionMissing", "section", setup),
-            SectionLink::Ambiguous => return step(Blocked, "ambiguousSection", "section", setup),
-            SectionLink::Matched => {}
         }
         let roots = &self.config.native_storage;
         let mounts = roots.of(&d.definition.kind);
@@ -590,7 +576,15 @@ impl Context<'_> {
             SectionLink::Ambiguous => return step(Blocked, "ambiguousSection", "section", setup),
             SectionLink::Missing => return step(Stale, "sectionMissing", "section", setup),
             SectionLink::Unverified => return step(Unknown, "sectionUnverified", "section", setup),
-            SectionLink::Unbound => return step(Unknown, "noSection", "definition", setup),
+            // Singularr reads the library's folders: a media server only plays from it.
+            SectionLink::Unbound => {
+                return step(
+                    Disabled,
+                    "noSection",
+                    "definition",
+                    "Link a media server to follow playback.",
+                );
+            }
             SectionLink::Matched => {}
         }
         let mut result =

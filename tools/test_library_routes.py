@@ -81,11 +81,10 @@ def exercise(browser, base, width, theme):
     expect(result.get_by_role("link", name="Manage sonarr")).to_have_attribute("href", "#tab=integrations&open=sonarr")
     assert "libraries/tv/routes" not in calls
     library.update(link="unbound", observed=None)
-    library["import"].update(state="blocked", reason="sectionRequired")
+    library["import"].update(state="ready", reason=None)
     saved["definition"].pop("plexSource")
     pick.select_option("film")
-    expect(result).to_contain_text("link a media server section")
-    expect(result).not_to_contain_text("Placement permitted")
+    expect(result).to_contain_text("Import · Ready")
     expect(result).not_to_contain_text("Check the import history")
     library.update(link="matched", observed=binding)
     library["import"].update(reason="mountChanged")

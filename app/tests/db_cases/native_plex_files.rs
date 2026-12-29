@@ -354,13 +354,13 @@ async fn the_streams_of_a_file_are_read_once() {
             .count()
     };
     plex_pass(pool, &server, true).await.unwrap();
-    assert_eq!(held().await, (None, None, Some("6".into()), None));
+    assert_eq!(held().await, (None, None, Some("5.1".into()), None));
     let listing: Value = serde_json::from_str(&fixture("plex_native_movies.json")).unwrap();
     let answer = |layout: &str| {
         let mut film = listing["MediaContainer"]["Metadata"][0].clone();
         film["Media"][0]["Part"][0]["Stream"] = json!([
             {"streamType": 1, "bitDepth": 10, "colorTrc": "smpte2084", "DOVIPresent": true, "DOVIBLCompatID": 1},
-            {"streamType": 2, "codec": "eac3", "channels": 6, "audioChannelLayout": layout, "language": "English"}]);
+            {"streamType": 2, "codec": "eac3", "channels": 6, "audioChannelLayout": layout, "language": "English (UK)", "languageCode": "eng"}]);
         fx.recorded.answer(
             Method::Get,
             &format!("{PLEX}/library/metadata/"),

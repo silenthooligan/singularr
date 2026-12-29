@@ -49,7 +49,11 @@ WITH candidates AS MATERIALIZED (
 INSERT INTO title_server(server,rating_key,title_id,library_id,critic_rating,critic_image,
     audience_rating,audience_image,plays,last_played,edition,added_at,seen_at,server_kind,rating_sources,native_holding)
 SELECT $1,$2,id,$3,$4,$5,$6,$7,$8,$9,$10,$11,coalesce($26::timestamptz,clock_timestamp()),$16,$17,
-    $18 OR ($22 AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=resolved.id))
+    $18 OR ($22 AND NOT EXISTS (SELECT 1 FROM title_engines te WHERE te.title_id=resolved.id)
+            -- Nor while the library this section is linked to holds the title by itself.
+            AND NOT EXISTS (SELECT 1 FROM linked_server_sections s
+                JOIN title_server o ON o.library_id=s.id AND o.server='singularr' AND o.native_holding
+                WHERE s.library=$3 AND o.title_id=resolved.id))
 FROM resolved
 ON CONFLICT (server,rating_key) DO UPDATE SET
     title_id=EXCLUDED.title_id, library_id=EXCLUDED.library_id, seen_at=EXCLUDED.seen_at,

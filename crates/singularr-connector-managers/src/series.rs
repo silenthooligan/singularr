@@ -192,7 +192,7 @@ impl LibraryEngine for Sonarr {
 
     async fn grab_records(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
         self.0
-            .history_records(limit, "&includeEpisode=true&eventType=1")
+            .history_records(1, limit, "&includeEpisode=true&eventType=1")
             .await
     }
 
@@ -244,8 +244,10 @@ impl LibraryEngine for Sonarr {
             .collect())
     }
 
-    async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
-        self.0.history_records(limit, "&includeEpisode=true").await
+    async fn history_page(&self, page: u32, size: u32) -> Result<Vec<HistoryEntry>, EngineError> {
+        self.0
+            .history_records(page, size, "&includeEpisode=true")
+            .await
     }
 
     async fn wanted(&self, cutoff: bool, limit: u32) -> Result<WantedPage, EngineError> {

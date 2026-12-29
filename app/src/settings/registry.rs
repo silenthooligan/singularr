@@ -1056,6 +1056,16 @@ pub static SECTIONS: &[Section] = &[
                 help: "",
                 fields: &[
                     Field::new(
+                        "jobs.libraryScan",
+                        "Movie and show libraries",
+                        Kind::Duration { min: 600 },
+                        "New and changed files in managed libraries",
+                    )
+                    .by_default(Fallback::Int(3600))
+                    .env(&["SINGULARR_LIBRARY_SCAN_SECS"])
+                    .read(|c| secs(c.library_scan))
+                    .restart(),
+                    Field::new(
                         "jobs.musicScan",
                         "Music libraries",
                         Kind::Duration { min: 600 },

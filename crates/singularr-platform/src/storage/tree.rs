@@ -24,6 +24,10 @@ pub struct Entry {
     pub kind: EntryKind,
     /// A file's length as its folder lists it; 0 for anything else.
     pub size: u64,
+    /// When a file was last written to; none for anything else.
+    pub modified: Option<std::time::SystemTime>,
+    /// A file's device and inode, which a new name for it keeps; none for anything else.
+    pub inode: Option<(u64, u64)>,
 }
 
 /// What a walk found at its path.
@@ -150,6 +154,7 @@ mod linux {
     use std::fs::{File, Metadata};
     use std::io::{self, ErrorKind};
     use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
     const DIR: OFlags = OFlags::RDONLY
@@ -309,14 +314,13 @@ mod linux {
                 if kind == EntryKind::Folder {
                     folders.push((name, relative.clone()));
                 }
+                let file = kind == EntryKind::File;
                 self.entries.push(Entry {
                     relative,
                     kind,
-                    size: if kind == EntryKind::File {
-                        meta.len()
-                    } else {
-                        0
-                    },
+                    size: if file { meta.len() } else { 0 },
+                    modified: meta.modified().ok().filter(|_| file),
+                    inode: file.then(|| (meta.dev(), meta.ino())),
                 });
             }
             for (name, relative) in folders {

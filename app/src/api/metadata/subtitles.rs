@@ -362,6 +362,8 @@ mod tests {
             relative: name.into(),
             kind: EntryKind::File,
             size: 12,
+            modified: None,
+            inode: None,
         }
     }
 

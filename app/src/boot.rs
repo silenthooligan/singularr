@@ -975,7 +975,7 @@ async fn owner_generation(
                 processing: processing_deps,
                 // The imports with the sync: they read the grabs' downloads and the libraries.
                 imports: config.sync.enabled.then(|| {
-                    singularr::import::ImportDeps::of(
+                    let imports = singularr::import::ImportDeps::of(
                         &config,
                         pool.clone(),
                         journal.clone(),
@@ -983,7 +983,11 @@ async fn owner_generation(
                         Arc::new(editions.list.clone()),
                         metadata.clone(),
                     )
-                    .with_media(engines.clone())
+                    .with_media(engines.clone());
+                    match &sync {
+                        Some(s) => imports.with_reading(&config, s.jobs().deps.assess.clone()),
+                        None => imports,
+                    }
                 }),
                 plays: plays_deps,
                 locations: location_deps,

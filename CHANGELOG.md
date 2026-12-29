@@ -13,7 +13,7 @@ change settings or behavior.
 
 ### New
 
-- Libraries on Jellyfin and Emby: a library Singularr manages can stand for a section of either, and its imports are confirmed there as on Plex
+- Singularr reads the folders and files of the libraries it manages itself. A media server is optional: Plex, Jellyfin or Emby play the files and say what was watched. Folders without a title and damaged files are listed at the library.
 - Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
 - Jackett connects as an indexer manager with `JACKETT_URL` and `JACKETT_API_KEY`. All of its indexers can be searched, on request and by schedule.
 - A torrent from Prowlarr or Jackett that nobody shares is not taken.
@@ -27,9 +27,9 @@ change settings or behavior.
 - Move a whole library's monitoring from Radarr or Sonarr after one review, with each title's profile and folder. Titles that cannot move are listed with the reason, and everything moved can be restored in one step.
 - **Discover** on Singularr Requests works without Seerr: its lists come from TMDB
 - A title keeps its genres, collection, dates and episode counts without Radarr or Sonarr, and the calendar shows what a library here monitors. TMDB gives them.
-- The picture and sound details of files without a manager come from Plex or Jellyfin
 - A title keeps the tags Radarr or Sonarr gave it when it moves. **Edit tags** on its page changes them, also those that protect its files from replacement.
 - A file keeps the release name, quality and group Radarr or Sonarr recorded after they are disconnected, and with them its score and its protection
+- The history of Radarr and Sonarr stays on **Downloads → History** after they are disconnected
 - A library Singularr manages has its files read while Radarr or Sonarr stay connected beside it
 - New releases of the indexers in Prowlarr or Jackett are read every 10 minutes to once a day and taken as they appear, also on an episode's air date. Choose the indexers under **Integrations → Indexers**.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set

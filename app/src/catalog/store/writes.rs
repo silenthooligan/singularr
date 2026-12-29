@@ -1,5 +1,6 @@
 //! What the sync reads, and the writes, always inside the caller's transaction.
 use super::*;
+use crate::core::model::SINGULARR;
 
 // Reads for the sync -----------------------------------------------------------------------------
 
@@ -379,6 +380,8 @@ pub struct CopyWrite<'a> {
     pub file: &'a FileFacts,
     pub assessment: &'a Assessment,
     pub facts_hash: &'a str,
+    /// The title inside the file, where it was read with the file.
+    pub edition_tag: Option<&'a str>,
     pub stamp: &'a str,
 }
 
@@ -394,10 +397,11 @@ pub async fn insert_copy(conn: &mut PgConnection, w: &CopyWrite<'_>) -> Result<i
                              mq_edition, mq_score, diff_quality, diff_group, diff_edition,
                              diff_score, protections, assessed_with, facts_hash, held,
                              arr_only_formats, mq_only_traits, arr_proper, arr_repack,
-                             edition_key, edition_label, edition_marked, edition_rank, indexer_flags)
+                             edition_key, edition_label, edition_marked, edition_rank, indexer_flags,
+                             edition_tag)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
                  $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35,
-                 $36, $37, $38, $39, $40, $41, $42, $43, $44, $45)
+                 $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46)
          ON CONFLICT (engine, engine_file_id) DO UPDATE SET
              title_id = EXCLUDED.title_id, engine_title_id = EXCLUDED.engine_title_id,
              lane = EXCLUDED.lane, season_number = EXCLUDED.season_number,
@@ -415,7 +419,8 @@ pub async fn insert_copy(conn: &mut PgConnection, w: &CopyWrite<'_>) -> Result<i
              diff_edition = EXCLUDED.diff_edition, diff_score = EXCLUDED.diff_score,
              protections = EXCLUDED.protections, assessed_with = EXCLUDED.assessed_with,
              facts_hash = EXCLUDED.facts_hash, held = EXCLUDED.held,
-             edition_tag = NULL, edition_probe_path = NULL, edition_probe_mtime = NULL,
+             edition_tag = EXCLUDED.edition_tag, edition_probe_path = NULL,
+             edition_probe_mtime = NULL,
              arr_only_formats = EXCLUDED.arr_only_formats,
              mq_only_traits = EXCLUDED.mq_only_traits, arr_proper = EXCLUDED.arr_proper,
              arr_repack = EXCLUDED.arr_repack, edition_key = EXCLUDED.edition_key,
@@ -468,6 +473,7 @@ pub async fn insert_copy(conn: &mut PgConnection, w: &CopyWrite<'_>) -> Result<i
     .bind(a.edition.marked)
     .bind(a.edition_rank)
     .bind(&f.indexer_flags)
+    .bind(w.edition_tag)
     .fetch_one(conn)
     .await
 }
@@ -663,12 +669,13 @@ pub struct Pruned {
 /// Remove what engines outside `keep` reported: their copies, untracked files and title
 /// links, the titles no engine holds any more, the worked-out editions no file holds, and the
 /// libraries of integrations outside `keep` that nothing names. A title a kept Plex server lists
-/// is held by it again and stays ([`hold_through_plex`]).
+/// is held by it again and stays ([`hold_through_plex`]). What Singularr reads itself always stays.
 pub async fn prune_engines(
     conn: &mut PgConnection,
     keep: &[String],
 ) -> Result<Pruned, sqlx::Error> {
     lock_inventory(conn).await?;
+    let keep: &[String] = &[keep, &[SINGULARR.to_string()]].concat();
     let mut removed: Vec<i64> = sqlx::query_scalar(
         "DELETE FROM title_server WHERE native_holding AND NOT (server = ANY($1)) RETURNING title_id",
     )

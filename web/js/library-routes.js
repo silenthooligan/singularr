@@ -41,7 +41,7 @@
     return d.destinations.map((folder, i) => {
       const check = one(native.destinations.filter(r => r.position === i + 1));
       const sample = check?.workspaceMount;
-      const scan = library.link === 'matched' ? 'Whole-section scan' : 'No verified media server section';
+      const scan = library.link === 'matched' ? 'Whole-section scan' : 'No media server linked';
       return html`<div class="lr-destination">
         <div><small>Priority ${i + 1} · ${d.kind === 'movie' ? 'Movie' : 'Series'} destination</small>
           ${path(pathOf(folder))}<span>Mount · ${observed(sample)}${!sample?.stale && sample?.availableBytes != null ? ' · ' + fmt.size(sample.availableBytes) + ' free' : ''}</span>
@@ -63,7 +63,6 @@
     const step = library.import;
     const reason = {
       destinationRequired:'Choose an import destination in Edit library.',
-      sectionRequired:'Open Library details and link a media server section in Edit configuration.',
       sectionMissing:'Check the server listing and verify the media server section in Library details.',
       mountChanged:missing.mountChanged,
       downloadRootMissing:'Set the completed downloads mount in the deployment.',
@@ -176,7 +175,7 @@
         return stop(response.status === 403 ? 'Library, Settings and Acquire access required.' :
           response.status === 409 || response.ok ? 'Library evidence changed. Recheck folders.' : 'Route unavailable. Recheck folders.');
       }
-      if (!report.native) return stop('Singularr could not identify one route. Check the media server section in Library details.');
+      if (!report.native) return stop('No single route found. Review the library in Library details.');
       const binding = report.library.observed;
       if (report.library.link === 'matched' && (!binding?.source || !binding.machine || !binding.section ||
           binding.kind !== l.kind || MQ.librarySetup.key(binding) !== MQ.librarySetup.key(saved.definition.plexSource))) {

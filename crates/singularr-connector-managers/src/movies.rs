@@ -397,7 +397,7 @@ impl LibraryEngine for Radarr {
     }
 
     async fn grab_records(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
-        self.client.history_records(limit, "&eventType=1").await
+        self.client.history_records(1, limit, "&eventType=1").await
     }
 
     async fn queue(&self) -> Result<Vec<QueueItem>, EngineError> {
@@ -435,8 +435,8 @@ impl LibraryEngine for Radarr {
             .collect())
     }
 
-    async fn history(&self, limit: u32) -> Result<Vec<HistoryEntry>, EngineError> {
-        self.client.history_records(limit, "").await
+    async fn history_page(&self, page: u32, size: u32) -> Result<Vec<HistoryEntry>, EngineError> {
+        self.client.history_records(page, size, "").await
     }
 
     async fn edit_import(

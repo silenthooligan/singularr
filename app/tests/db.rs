@@ -102,6 +102,8 @@ mod library_configuration;
 mod library_folders;
 #[path = "db_cases/library_readiness.rs"]
 mod library_readiness;
+#[path = "db_cases/library_reading.rs"]
+mod library_reading;
 #[path = "db_cases/library_routes.rs"]
 mod library_routes;
 #[path = "db_cases/library_types.rs"]
@@ -110,6 +112,8 @@ mod library_types;
 mod manager_acts;
 #[path = "db_cases/manager_connection.rs"]
 mod manager_connection;
+#[path = "db_cases/manager_history.rs"]
+mod manager_history;
 #[path = "db_cases/manager_imports.rs"]
 mod manager_imports;
 #[path = "db_cases/managers.rs"]

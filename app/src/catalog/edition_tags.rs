@@ -194,7 +194,8 @@ async fn refresh_with(
     Ok(())
 }
 
-/// Reuse the folder scan to enrich a bounded batch before anyone opens the title.
+/// Reuse the folder scan to enrich a bounded batch before anyone opens the title. The files of a
+/// library Singularr reads itself have their title from that reading.
 pub async fn warm(
     pool: &PgPool,
     roots: &[String],
@@ -204,7 +205,8 @@ pub async fn warm(
     use std::sync::atomic::Ordering;
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT DISTINCT c.title_id FROM copies c JOIN titles t ON t.id=c.title_id
-         WHERE t.kind='movie' AND c.edition_probe_path IS NULL AND c.title_id>$1
+         WHERE t.kind='movie' AND c.edition_probe_path IS NULL AND c.engine<>'singularr'
+           AND c.title_id>$1
          ORDER BY c.title_id LIMIT 24",
     )
     .bind(cursor.load(Ordering::Relaxed))

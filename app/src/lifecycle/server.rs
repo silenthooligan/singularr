@@ -206,8 +206,12 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
         })
         .map(|(_, lib)| lib.id.clone())
         .collect();
+    // The sections of the libraries Singularr reads itself (`catalog::reading`).
+    let read_here = server_files::read_here(&deps.pool, server.id())
+        .await
+        .map_err(|e| e.to_string())?;
     let own = if native {
-        catalog_store::OwnTitles::All
+        catalog_store::OwnTitles::AllBut(&read_here)
     } else {
         catalog_store::OwnTitles::Sections(&own_sections)
     };
@@ -223,8 +227,8 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
     } else {
         None
     };
-    let mut complete = Vec::new();
-    let mut expected = Vec::new();
+    // The sections listed in full, each with its files.
+    let mut complete: Vec<(String, i64)> = Vec::new();
     let mut held: Vec<SectionFiles> = Vec::new();
     let mut titles: Vec<TitleServerWrite> = Vec::new();
     let mut artists = Vec::new();
@@ -352,8 +356,7 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
                                     .all(|f| f.readable && f.width.is_some() && f.height.is_some())
                         })
                     {
-                        complete.push(lib.id.clone());
-                        expected.push(files.as_ref().map_or(0, Vec::len) as i64);
+                        complete.push((lib.id.clone(), files.as_ref().map_or(0, Vec::len) as i64));
                     }
                     held.push(SectionFiles {
                         library: lib.id.clone(),
@@ -401,66 +404,23 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
         let inventory =
             catalog_store::write_title_server_at(tx.conn(), server.id(), &titles, own, observed)
                 .await?;
-        sqlx::query("DELETE FROM request_inventory_checks WHERE server=$1")
-            .bind(server.id())
-            .execute(tx.conn())
-            .await?;
         let files =
             server_files::write_server_files(tx.conn(), server.id(), held, &deps.assess).await?;
         crate::catalog::streams::keep(tx.conn(), server.id(), listed.as_deref(), &streams).await?;
         if let Some(at) = observed {
-            // A catalog mismatch cannot prove absence either. Compare the actual
-            // usable inventory with the server's complete listing.
-            let checked:Vec<String>=sqlx::query_scalar(
-                "INSERT INTO request_inventory_checks(server,library_id,library_revision,observed_at)
-                 SELECT p.source,d.id,d.revision,$3 FROM defined_plex_sections p JOIN defined_libraries d ON d.id=p.id
-                 JOIN unnest($2::text[],$4::bigint[]) AS e(library,expected) ON e.library=p.library
-                 WHERE p.source=$1 AND e.expected=(SELECT count(*) FROM request_plex_parts q
-                     WHERE q.library=p.id AND q.is_4k IS NOT NULL)
-                 ON CONFLICT(library_id) DO UPDATE SET server=excluded.server,library_revision=excluded.library_revision,
-                     observed_at=excluded.observed_at
-                 RETURNING library_id")
-                .bind(server.id()).bind(&complete).bind(at).bind(&expected).fetch_all(tx.conn()).await?;
-            let complete: Vec<String> =
-                sqlx::query_scalar("SELECT library FROM defined_plex_sections WHERE id=ANY($1)")
-                    .bind(checked)
-                    .fetch_all(tx.conn())
-                    .await?;
-            crate::requests::native::reconcile_availability(&mut tx, server.id(), &complete, at)
+            crate::requests::native::inventory_checked(&mut tx, server.id(), &complete, at).await?;
+        } else {
+            sqlx::query("DELETE FROM request_inventory_checks WHERE server=$1")
+                .bind(server.id())
+                .execute(tx.conn())
                 .await?;
         }
         music_store::replace_server_music(tx.conn(), server.id(), &artists, &albums, &tracks)
             .await?;
         let actor = format!("sync:{}", server.id());
-        // A wanted title the server lists for the first time (`arrived`, Native monitoring) is a
-        // title added that is not new to the catalog: the notifier sends it as a new title.
-        for (kind, arrived, changes) in [
-            ("title_added", false, &inventory.added),
-            ("title_added", true, &inventory.arrived),
-            ("title_updated", false, &inventory.updated),
-            ("title_removed", false, &inventory.removed),
-        ] {
-            for chunk in changes.chunks(300) {
-                let events = chunk
-                    .iter()
-                    .map(|change| {
-                        let mut body = json!({
-                            "title_id": change.id,
-                            "kind": change.kind,
-                            "title": change.title,
-                            "tmdb_id": change.tmdb_id,
-                            "engine": server.id(),
-                            "new_to_catalog": kind == "title_added" && !arrived,
-                            "gone_from_catalog": kind == "title_removed",
-                        });
-                        if arrived {
-                            body["arrived"] = json!(true);
-                        }
-                        crate::core::journal::event(kind, "title", change.id, &actor, body)
-                    })
-                    .collect();
-                tx.append(events).await?;
-            }
+        let none = std::collections::HashSet::new();
+        for some in inventory.events(server.id(), &actor, &none).chunks(300) {
+            tx.append(some.to_vec()).await?;
         }
         tx.commit().await?;
         Ok::<_, sqlx::Error>((gone, inventory.matched, files))

@@ -1561,6 +1561,23 @@ fn a_wanted_title_arrives_and_leaves_in_monitoring_words() {
         ("title.arrived", "Listed by Plex")
     );
     assert!(KINDS.contains(&("title_added", "title.arrived")));
+    // Singularr's own reading of the library's folders names no service.
+    for (kind, arrived, words) in [
+        ("title_added", true, "In the library"),
+        ("title_added", false, "Found in the library folders"),
+        ("title_removed", false, "Gone from the library folders"),
+    ] {
+        let read = ev(
+            kind,
+            "title",
+            "7",
+            "sync:singularr",
+            json!({"title_id": 7, "kind": "show", "title": "Breaking Bad", "tmdb_id": 1396,
+                "engine": "singularr", "new_to_catalog": !arrived, "arrived": arrived,
+                "gone_from_catalog": kind == "title_removed"}),
+        );
+        assert_eq!(journal_event(&read, &names).summary, words);
+    }
     let removed = json!({"title_id": 7, "kind": "show", "title": "Breaking Bad", "tmdb_id": 1396,
         "library": "series", "library_name": "Television", "source": "monitoring",
         "gone_from_catalog": true});

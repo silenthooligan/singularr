@@ -77,10 +77,11 @@
       $('[data-retry-readiness]', host).onclick = () => checks(host, l, name);
       return;
     }
-    const catalog = row.observed ? `${name(row.observed.source)}${MQ.sectionNumber(row.observed.section) ? ` · Section ${row.observed.section}` : ''}` :
+    const own = row.definitionId && row.mode === 'native';
+    const catalog = own ? 'Library folders' : row.observed ? `${name(row.observed.source)}${MQ.sectionNumber(row.observed.section) ? ` · Section ${row.observed.section}` : ''}` :
       ({ unbound: 'No media server section linked', ambiguous: 'More than one matching section', missing: 'Section missing' }[row.link] || 'Section unverified');
     const steps = [['Search', row.search], ['Download · Torrent', row.submission?.torrent],
-      ['Download · Usenet', row.submission?.usenet], ['Import', row.import], ['Server confirmation', row.discovery]];
+      ['Download · Usenet', row.submission?.usenet], ['Import', row.import], ['Media server', row.discovery]];
     host.innerHTML = String(html`<div><b>Catalog source</b><span>${catalog}</span></div>
       ${steps.map(([title, step]) => html`<div><b>${title}</b><span data-state="${step?.state || 'unknown'}">${fmt.cap(step?.state || 'unknown')}</span>
         ${step?.next ? html`<small>${step.next}</small>` : ''}</div>`)}`);

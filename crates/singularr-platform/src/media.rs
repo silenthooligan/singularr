@@ -691,6 +691,52 @@ pub async fn probe_untrusted(file: std::fs::File) -> Result<Probe, MediaError> {
     }
 }
 
+/// Whether what the first frame of the picture carries beside it names `what`, such as the HDR10+
+/// data (`SMPTE2094-40`), which no stream announces. For a file of another's making.
+#[cfg(target_os = "linux")]
+pub async fn first_frame_says(file: &std::fs::File, what: &str) -> Result<bool, MediaError> {
+    let handle = file
+        .try_clone()
+        .map_err(|e| MediaError::Unreadable(e.to_string()))?;
+    // The frame's side data is a section of its own: as a field of `frame` it prints as `{}`.
+    let mut args = words(&[
+        "-hide_banner",
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-select_streams",
+        "v:0",
+        "-read_intervals",
+        "%+#1",
+        "-show_entries",
+        "frame=pts:frame_side_data_list",
+    ]);
+    args.extend(untrusted_args());
+    args.extend(input_args(Path::new("/proc/self/fd/0"))?);
+    let out = run_with_stdin(
+        Path::new(FFPROBE),
+        &args,
+        None,
+        Limits::default(),
+        Stdio::from(handle),
+    )
+    .await?;
+    if out.code != Some(0) {
+        return Err(MediaError::Failed {
+            program: FFPROBE.to_string(),
+            status: status_text(out.code),
+            message: out.last_error_line(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).contains(what))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn first_frame_says(_: &std::fs::File, _: &str) -> Result<bool, MediaError> {
+    Ok(false)
+}
+
 /// The container ffprobe detected, from what it says at the level `debug`: "Format
 /// matroska,webm probed with size=2048 and score=100" names `matroska`.
 fn container_named(said: &str) -> Option<String> {

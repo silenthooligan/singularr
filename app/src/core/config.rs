@@ -781,6 +781,9 @@ pub struct Config {
     pub movie_folders: MovieFoldersConfig,
     /// Explicit import folders in the workspace's own mount namespace.
     pub native_storage: NativeStorageRoots,
+    /// How often the folders of the movie and show libraries Singularr manages are read
+    /// (`SINGULARR_LIBRARY_SCAN_SECS`).
+    pub library_scan: Duration,
     pub tmdb_token: Option<String>,
     pub tvdb_key: Option<String>,
     /// The API key and the account of OpenSubtitles.com. All three, or no subtitle is looked for.
@@ -1870,6 +1873,7 @@ impl Config {
                 .collect(),
             interval: seconds(env, "SINGULARR_MOVIE_SCAN_SECS", 21_600, 600, &mut warnings),
         };
+        let library_scan = seconds(env, "SINGULARR_LIBRARY_SCAN_SECS", 3600, 600, &mut warnings);
 
         let address = |var: &str, file: Option<String>| {
             set(env, var)
@@ -2086,6 +2090,7 @@ impl Config {
                 shows: native_roots(env, "SINGULARR_NATIVE_SHOW_ROOT")?,
                 downloads: native_root(env, "SINGULARR_NATIVE_DOWNLOAD_ROOT")?,
             },
+            library_scan,
             tmdb_token: set(env, "SINGULARR_TMDB_TOKEN"),
             tvdb_key: set(env, "SINGULARR_TVDB_KEY"),
             opensubtitles: SubtitleAccount {

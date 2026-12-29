@@ -461,19 +461,21 @@ impl ArrClient {
         Ok(files)
     }
 
-    /// The newest records of the history, every kind of event. `extra` adds the arr's own
+    /// One page of the history, newest first, every kind of event. `extra` adds the arr's own
     /// switches (`&includeEpisode=true` for Sonarr).
     pub(super) async fn history_records(
         &self,
-        limit: u32,
+        page: u32,
+        size: u32,
         extra: &str,
     ) -> Result<Vec<HistoryEntry>, EngineError> {
         let raw: RawHistoryList = self
             .get(
                 "history",
                 &format!(
-                    "/history?page=1&pageSize={}&sortKey=date&sortDirection=descending{extra}",
-                    limit.clamp(1, PAGES_MAX)
+                    "/history?page={}&pageSize={}&sortKey=date&sortDirection=descending{extra}",
+                    page.max(1),
+                    size.clamp(1, PAGES_MAX)
                 ),
             )
             .await?;

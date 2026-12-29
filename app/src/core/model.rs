@@ -83,16 +83,17 @@ pub struct FolderScan {
     pub counts: serde_json::Value,
 }
 
-/// What one scan of the music libraries, or of the home video and other video libraries, did.
+/// What one scan of the music libraries, of the home video and other video libraries, or of a
+/// movie or show library's folders did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ssr", derive(utoipa::ToSchema))]
 pub struct ScanReport {
-    /// `music` or `home_movies`.
+    /// `music`, `home_movies` or `library_files`.
     pub folder: String,
-    /// Albums or recordings in the libraries' folders.
+    /// Albums, recordings or files in the libraries' folders.
     pub found: i64,
     pub added: i64,
-    /// Albums deleted from the catalog, or tapes marked missing.
+    /// Albums or files deleted from the catalog, or tapes marked missing.
     pub removed: i64,
     /// Items whose files changed, or tapes that were moved or renamed.
     pub changed: i64,

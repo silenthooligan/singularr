@@ -838,7 +838,8 @@ impl Handler for QueueJob {
 
 /// `manager.history`: an arr's grab history, newest first, to the first page that holds a record
 /// the last read that ended well saw ([`history_pass`]), at most `jobs.historyPages` pages. The
-/// marker (`history.loaded`) is written in the transaction that ends the job.
+/// marker (`history.loaded`) is written in the transaction that ends the job. The same run keeps what
+/// is new in the arr's whole history for the History page ([`super::history::keep`]).
 pub struct HistoryJob(pub Arc<SyncJobs>);
 
 #[async_trait]
@@ -856,6 +857,12 @@ impl Handler for HistoryJob {
         let started = Instant::now();
         let pages = sync.deps.config.history_max_pages;
         let passed = history_pass(&sync.deps, &engine, &cx.lease, loaded, pages).await;
+        // The page's history is a copy: what cannot be kept now is read again at the next run.
+        if passed.is_ok()
+            && let Err(e) = super::history::keep(&sync.deps.pool, &cx.lease, &engine).await
+        {
+            tracing::warn!(engine = %id, error = %e, "the manager's history was not kept");
+        }
         let (outcome, last) = match passed {
             Ok((ok, Some(newest))) => (Ok(ok), Last::Loaded(newest)),
             Ok((ok, None)) => (Ok(ok), Last::Nothing),

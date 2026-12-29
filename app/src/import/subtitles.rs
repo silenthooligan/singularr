@@ -10,7 +10,7 @@
 //! - **With the video**: a renamed video's subtitles take its new name and a deleted one's go aside
 //!   with it ([`moved`]). A replaced one's are taken away, and those the new file's download does
 //!   not bring go beside the new file ([`follow`]); the original's return with it.
-mod names;
+pub(crate) mod names;
 
 use self::names::{Named, UNCLEAR, Video, beside, named, video_of};
 use super::model::{FileRow, ImportRow, kept};

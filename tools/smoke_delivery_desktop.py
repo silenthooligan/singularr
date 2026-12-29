@@ -1,5 +1,6 @@
 """Exercise the packaged desktop on the disposable delivery network."""
 import os
+import re
 import sys
 from urllib.parse import urlsplit
 
@@ -54,30 +55,31 @@ def setup(page):
         print("Verified Singularr folder, category and profile for", kind, flush=True)
 
 
-def placed(page, kind):
+def delivered(page, kind, act):
+    """The file on its title's page with its own subtitle file, then its delivery in the history."""
     key = "movie-603" if kind == "movie" else "show-42"
     page.goto(BASE + "/title?id=" + key + "#at=library")
-    panel = page.get_by_role("region", name="Placed files")
-    expect(panel).to_contain_text("Awaiting server confirmation")
-    expect(panel).to_contain_text("Separate subtitles")
-    expect(panel).to_contain_text("Forced")
-    expect(panel).to_contain_text("SDH")
-    expect(panel.get_by_role("button", name="Copy file name")).to_be_visible()
-    link = panel.get_by_role("link", name="Download history")
-    expect(link).to_be_visible()
-    act = link.get_attribute("href").split("delivery=")[-1]
-    assert act.isdigit()
-    link.press("Enter")
+    if kind == "show":
+        season = page.get_by_role("button", name=re.compile("^(Season 1|Part One)"))
+        expect(season).to_be_visible()
+        if season.get_attribute("aria-expanded") == "false":
+            season.press("Enter")
+        held = page.locator('tr[data-e="1"]')
+    else:
+        held = page.locator("[data-copies]")
+    expect(held).to_contain_text("Separate file")
+    expect(held.get_by_role("button", name="Copy file name").first).to_be_visible()
+    expect(page.get_by_role("region", name="Placed files")).to_have_count(0)
+    page.goto(BASE + "/activity#tab=history&delivery=" + act)
     detail = page.locator(f'[data-attempt] [data-delivery="{act}"]')
-    expect(detail.locator("header strong")).to_have_text("Imported")
-    expect(detail).to_contain_text("Availability unconfirmed")
+    expect(detail.locator("header strong")).to_have_text("Available")
+    expect(detail.locator("p")).to_have_text("In the library")
     expect(detail).to_contain_text("Attempt #" + act)
-    expect(detail.locator("p")).not_to_be_empty()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
-    print("Verified placed", kind, "and separate subtitle before Plex confirmation", flush=True)
+    print("Verified", kind, "and its separate subtitle with no listing by the media server", flush=True)
 
 
-def run(action):
+def run(action, *args):
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         page = browser.new_page(viewport=dict(width=1440, height=900), reduced_motion="reduce", service_workers="block")
@@ -95,13 +97,13 @@ def run(action):
         elif action == "setup":
             setup(page)
         else:
-            placed(page, action)
+            delivered(page, action, *args)
         browser.close()
 
 
 if __name__ == "__main__":
     try:
-        run(sys.argv[1])
+        run(*sys.argv[1:])
     except Exception as failure:
         # Keep diagnostics short. Do not emit a full page with owner data.
         print("Desktop", sys.argv[1], type(failure).__name__, str(failure).splitlines()[0][:160], flush=True)

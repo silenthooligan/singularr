@@ -5,6 +5,7 @@
 
 use super::{Records, arr, int, text, year};
 use crate::catalog::model::TitleKind;
+use crate::core::error::AppResult;
 use crate::core::outbound::encode_component;
 use serde_json::Value;
 use singularr_core::decision::{Known, Name, Namesake, bare_title, title_key};
@@ -15,6 +16,8 @@ const NAMES_TTL: i64 = 14;
 const NAMES: usize = 80;
 /// The names whose other titles one search asks for.
 const ASKED: usize = 4;
+/// The titles of a year whose other names are read to find one name.
+const OTHERS: usize = 4;
 
 /// What release names call a country: `The.Office.US`, `Ghosts.UK`.
 fn country(code: &str) -> Vec<&str> {
@@ -165,7 +168,92 @@ fn known(
     }
 }
 
+/// A title that goes by a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Called {
+    pub tmdb: i64,
+    pub title: String,
+    pub year: Option<i32>,
+}
+
+/// The titles of a search whose name or first name has this key: of the year, else of a year
+/// beside it.
+fn called(kind: TitleKind, key: &str, own_year: Option<i32>, answer: &Value) -> Vec<Called> {
+    let all: Vec<Called> = arr(answer, "results")
+        .iter()
+        .filter_map(|v| {
+            let names = names_of(kind, v);
+            if !names.iter().flatten().any(|n| title_key(n) == key) {
+                return None;
+            }
+            let title = names.into_iter().flatten().next()?;
+            Some(Called {
+                tmdb: int(v, "id")?,
+                title,
+                year: year(text(v, date_of(kind)).as_deref()),
+            })
+        })
+        .collect();
+    let Some(own) = own_year else {
+        return all;
+    };
+    let off = |by: i32| -> Vec<Called> {
+        let of = |c: &&Called| c.year.is_some_and(|y| (y - own).abs() == by);
+        all.iter().filter(of).cloned().collect()
+    };
+    Some(off(0))
+        .filter(|same| !same.is_empty())
+        .unwrap_or_else(|| off(1))
+}
+
 impl Records<'_> {
+    /// The titles TMDB has under a name: under its own or its first name, else, with a year, under
+    /// any other name of a title of that year.
+    pub async fn called(
+        &self,
+        kind: TitleKind,
+        name: &str,
+        own_year: Option<i32>,
+    ) -> AppResult<Vec<Called>> {
+        let key = title_key(name);
+        let path = search_path(kind, name);
+        let answer = self.kept(&path, NAMES_TTL).await?.unwrap_or_default();
+        let found = called(kind, &key, own_year, &answer);
+        let Some(own) = own_year.filter(|_| found.is_empty()) else {
+            return Ok(found);
+        };
+        let of = match kind {
+            TitleKind::Movie => "year",
+            TitleKind::Show => "first_air_date_year",
+        };
+        let path = format!("{path}&{of}={own}");
+        let answer = self.kept(&path, NAMES_TTL).await?.unwrap_or_default();
+        let mut found = called(kind, &key, own_year, &answer);
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        for v in arr(&answer, "results").iter().take(OTHERS) {
+            let at = year(text(v, date_of(kind)).as_deref());
+            let (Some(tmdb), Some(title)) =
+                (int(v, "id"), names_of(kind, v).into_iter().flatten().next())
+            else {
+                continue;
+            };
+            if at != own_year {
+                continue;
+            }
+            let names = self.names(kind, tmdb, &title, at).await;
+            if names.is_some_and(|k| k.names.iter().any(|n| title_key(&n.title) == key)) {
+                found.push(Called {
+                    tmdb,
+                    title,
+                    year: at,
+                });
+            }
+        }
+        Ok(found)
+    }
+
     /// What TMDB knows of a title's names. None when it did not answer: names are then compared
     /// with the catalog's title alone.
     pub async fn names(
@@ -255,6 +343,24 @@ mod tests {
         assert_eq!(of("Geister"), Some(None));
         assert_eq!(k.votes, 300);
         assert_eq!(k.names[0].title, "Ghost House");
+    }
+
+    #[test]
+    fn a_name_and_its_year_find_a_title() {
+        let answer = json!({"results": [
+            {"id": 1, "title": "The Orbit", "release_date": "2019-03-01"},
+            {"id": 2, "title": "Orbit", "release_date": "2004-03-01"},
+            {"id": 3, "title": "Another", "original_title": "Orbit", "release_date": "2020-03-01"},
+            {"id": 4, "title": "Orbit Two", "release_date": "2019-03-01"}]});
+        let of = |year| -> Vec<i64> {
+            let found = called(TitleKind::Movie, &title_key("Orbit"), year, &answer);
+            found.iter().map(|c| c.tmdb).collect()
+        };
+        assert_eq!(of(Some(2019)), [1]);
+        assert_eq!(of(Some(2003)), [2]);
+        assert_eq!(of(Some(2021)), [3]);
+        assert_eq!(of(Some(2010)), [0; 0]);
+        assert_eq!(of(None), [1, 2, 3]);
     }
 
     #[test]
