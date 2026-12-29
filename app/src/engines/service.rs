@@ -76,6 +76,8 @@ pub struct EngineSet {
     /// The key the links of releases are sealed with.
     pub sealer: super::feeds::Sealer,
     pub indexers: Vec<Arc<dyn singularr_sdk::indexers::IndexerSource>>,
+    /// Where missing subtitles are looked for, when its key and account are set.
+    pub subtitles: Option<crate::subtitles::Subtitles>,
     pub slots: Vec<EngineSlot>,
     /// What Singularr may do with each integration: read it, or read it and act on it.
     pub access: AccessBook,
@@ -314,6 +316,9 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
             allow.allow_integration(&p.id, url, calls)?;
         }
     }
+    if super::access::subtitles(config).is_some() {
+        allow.allow_subtitles();
+    }
     // Singularr's own search index, when one is configured: not an engine, so it takes writes.
     if let Some((url, _)) = config.search.meilisearch() {
         allow.allow_service("meilisearch", url)?;
@@ -466,6 +471,8 @@ impl EngineSet {
         set.plexes = plexes;
         set.play_history = play_history;
         set.indexers = indexers;
+        set.subtitles = super::access::subtitles(config)
+            .map(|_| crate::subtitles::Subtitles::connect(config, out.clone()));
         set.sealer = super::feeds::Sealer::of(config);
         // The book shares the switches of the allowlist the adapters call through, so what it
         // says is what `core::outbound` enforces.
@@ -490,6 +497,7 @@ impl EngineSet {
             processors: Vec::new(),
             play_history: None,
             indexers: Vec::new(),
+            subtitles: None,
             feeds: Default::default(),
             preflight: Default::default(),
             request_preflight: Default::default(),

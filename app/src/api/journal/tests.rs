@@ -833,6 +833,13 @@ fn every_kind() -> Vec<Event> {
             json!({"library": "series", "library_name": "Television", "before": null, "after": {"mode": "trial", "live_source": "prowlarr", "daily_limit": 50, "repeat_hours": 72, "upgrades": true, "replace_mode": "auto", "replace_limit": 10, "keep_days": 7}}),
         ),
         ev(
+            "subtitle_schedule_changed",
+            "library",
+            "series",
+            "user:owner@example.com",
+            json!({"library": "series", "library_name": "Television", "before": null, "after": {"mode": "on", "wanted": [{"language": "en", "form": "full"}], "embedded": "text", "least": 72, "machine": false, "daily_limit": 20}}),
+        ),
+        ev(
             "original_returned",
             "native_replacement",
             "5",

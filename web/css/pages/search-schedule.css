@@ -41,3 +41,33 @@
     .ss-table td[data-label]::before { content: attr(data-label); display: block; color: var(--text-2); font-size: var(--fs-sm); }
   }
 }
+/* Subtitles: what a library wants, and a search by hand. */
+@layer pages {
+  .sw-form, .sw-list { padding: var(--s4); margin-block-end: var(--s4); }
+  .sw-form .ss-head h2 { font-size: var(--fs-lg); }
+  .sw-wants { display: grid; gap: 10px; }
+  .sw-wants h3 { font-size: var(--fs-md); }
+  .sw-wants ul { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+  .sw-wants li { display: inline-flex; align-items: center; gap: 4px; min-block-size: 32px; padding-inline: 12px 4px; border: 1px solid var(--line-2); border-radius: var(--r); background: var(--raised); }
+  .sw-wants li.muted { padding-inline: 0; border-color: transparent; background: none; }
+  .sw-wants li .mq-btn { inline-size: 24px; block-size: 24px; }
+  .sf-of { margin-block-end: var(--s3); }
+  .sub-work .sub-split:has([data-finder]) { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+  .sf-form { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
+  .sf-form .mq-field { flex: 0 1 15rem; min-inline-size: 0; }
+  .sf-form .mq-select { inline-size: 100%; }
+  .sf-release { font-family: var(--mono); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  [data-sf-found]:not(:empty) { margin-block-start: var(--s4); }
+  [data-sf-found] { display: grid; gap: 10px; }
+  .sw-list .sub-bar { margin-block-end: var(--s3); }
+  .ss-table--subtitles table { max-inline-size: 96rem; }
+  .ss-table--subtitles :is(th, td):nth-child(1) { inline-size: 34%; }
+  .ss-table--subtitles :is(th, td):nth-child(2) { inline-size: 15%; }
+  .ss-table--subtitles :is(th, td):nth-child(4) { inline-size: 15%; }
+  .ss-table--subtitles :is(th, td):nth-child(5) { inline-size: 6rem; }
+  .ss-table--subtitles td strong { display: block; font-weight: 600; }
+  .ss-table--offers :is(th, td):nth-child(1) { inline-size: auto; }
+  .ss-table--offers :is(th, td):nth-child(2) { inline-size: 30%; }
+  .ss-table--offers :is(th, td):nth-child(3) { inline-size: 20%; }
+  .ss-table--offers :is(th, td):nth-child(4) { inline-size: 7.5rem; }
+}

@@ -47,7 +47,7 @@ For a real return plan, account for all work in flight, pause new decisions and 
 | A better copy appears | It waits for your confirmation, or replaces the file when the library [replaces automatically](#replace-files-automatically). Permissions and file protections apply both ways. | Review the same cut or exact episode. Check **Replaced files** and bring an original back if the new one is wrong. |
 | A client response or Plex listing is late | Missing confirmation stays pending. Recovery rechecks recorded work after a restart. | Reconcile the client identity, import receipt, disk and readable Plex part. Avoid a second submission. |
 | A household member requested the title | Approval and fulfillment use the selected scope. A sibling episode cannot prove delivery. | Verify access and the viewer's own receipt. Prior request history is separate. |
-| A language is missing | [Subtitle inventory](native-subtitles.md) checks track evidence and previews sample matches. | Actual acquisition, alignment and placement are outside the preview. Keep any required subtitle workflow available. |
+| A language is missing | [Subtitle inventory](native-subtitles.md) checks track evidence. Singularr can [look for missing ones](native-subtitles.md#find-missing-subtitles) on OpenSubtitles.com. | The timing is not adjusted to the sound. Keep any required subtitle workflow available. |
 
 Download clients and Plex stay external. Processing depends on a separately installed worker when used. None of these checks requires disconnecting a working manager.
 

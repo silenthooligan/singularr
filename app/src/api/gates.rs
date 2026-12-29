@@ -567,6 +567,11 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("post", "/acquire/libraries/{library}/files/changes"),
     ("post", "/acquire/file-changes/{id}/undo"),
     ("post", "/acquire/subtitles/{id}/remove"),
+    ("get", "/acquire/subtitles/schedules"),
+    ("put", "/acquire/subtitles/schedules/{library}"),
+    ("get", "/acquire/subtitles/schedules/{library}/results"),
+    ("post", "/acquire/subtitles/search"),
+    ("post", "/acquire/subtitles/take"),
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
@@ -1166,8 +1171,16 @@ pub fn grant_line(method: &str, path: &str) -> String {
             .into();
     }
     if path.starts_with("/acquire/subtitles") && OWNER_ONLY.contains(&(method, path)) {
-        return "**Grant:** only the owner may remove a subtitle. It needs the placement action write-subtitles."
-            .into();
+        return match path {
+            "/acquire/subtitles/{id}/remove" => {
+                "**Grant:** only the owner may remove a subtitle. It needs the placement action write-subtitles."
+            }
+            "/acquire/subtitles/take" => {
+                "**Grant:** only the owner may download a subtitle. It needs the action download-subtitles of OpenSubtitles.com and the placement action write-subtitles."
+            }
+            _ => "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
+        }
+        .into();
     }
     if path == "/activity/deliveries" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** only the owner may read delivery history.".to_string();

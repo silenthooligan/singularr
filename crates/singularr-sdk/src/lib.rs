@@ -12,6 +12,7 @@
 //!   kind of a title) and an arr's own reading of a name. Features `openapi` and `sqlx` add the
 //!   derives the app needs.
 //! - [`read`]: readers for a service's answers.
+//! - [`subtitles`]: what a provider of subtitles is asked and what it offers.
 //! - `testkit` (feature `testkit`): a transport that answers from a table and keeps every call.
 //!   Tests in every crate use it.
 //!
@@ -26,6 +27,7 @@ pub mod manifest;
 pub mod metadata;
 pub mod model;
 pub mod read;
+pub mod subtitles;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 

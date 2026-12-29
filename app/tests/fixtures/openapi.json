@@ -1421,6 +1421,398 @@
         }
       }
     },
+    "/api/v1/acquire/subtitles/schedules": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Each active Native library's subtitle settings with its counts, and the provider's allowance as\nlast read. Reading it asks the provider nothing.",
+        "description": "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
+        "operationId": "schedules",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleSchedules"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/subtitles/schedules/{library}": {
+      "put": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Save which subtitles a library wants. The next pass, within a minute, goes by it. Turned off, a\ndownload not yet asked for is not made. Journaled as `subtitle_schedule_changed`.",
+        "description": "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
+        "operationId": "schedule_put",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubtitleScheduleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibrarySubtitles"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived or not Native, or the settings changed since they were read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/subtitles/schedules/{library}/results": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "The wanted subtitles of a library's videos: those missing, or by what their last search came to.",
+        "description": "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
+        "operationId": "results",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "show",
+            "in": "query",
+            "description": "`missing` (the default), `trial`, `taken`, `nothing`, `error`, or `unclear`: the videos\nwhose subtitles are not known.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Part of a title or a file name.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleResults"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/subtitles/search": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Look for a subtitle of one video. It downloads nothing and spends nothing of the allowance.",
+        "description": "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
+        "operationId": "search",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubtitleSearch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleOffers"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such video in the library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It cannot be searched for now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The provider did not answer as expected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/subtitles/take": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Download one offered subtitle and write it beside its video. The offer is looked up again first.\nIt spends one download of the provider's account. Not a part of the library's daily limit.",
+        "description": "**Grant:** only the owner may download a subtitle. It needs the action download-subtitles of OpenSubtitles.com and the placement action write-subtitles.",
+        "operationId": "take",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubtitleTake"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "The download is on its way",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleTaken"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such video in the library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It cannot be downloaded now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The provider did not answer as expected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/acquire/subtitles/{id}/remove": {
       "post": {
         "tags": [
@@ -5736,7 +6128,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `rename-files`,\n`delete-files`, `write-subtitles`, `export-recording` and `replace-recording` requires an explicit\nentry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
+        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `rename-files`,\n`delete-files`, `write-subtitles`, `download-subtitles`, `export-recording` and\n`replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
         "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: access`.",
         "operationId": "integration_patch",
         "parameters": [
@@ -37933,6 +38325,7 @@
         "required": [
           "id",
           "name",
+          "source",
           "origin",
           "forced",
           "sdh",
@@ -37963,7 +38356,7 @@
           },
           "origin": {
             "type": "string",
-            "description": "Its name in the download."
+            "description": "Its name in the download, or the release it is for at the provider."
           },
           "reason": {
             "type": [
@@ -37972,12 +38365,114 @@
             ],
             "description": "Why it was left out, or why it still waits."
           },
+          "score": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How well it fits its video, out of 100. None: not known."
+          },
           "sdh": {
             "type": "boolean"
+          },
+          "source": {
+            "type": "string",
+            "description": "`download`: it came with its video; `opensubtitles`: Singularr found it there."
           },
           "state": {
             "type": "string",
             "description": "`waiting`, `written`, `left_out`, `removing`, `removed`, `aside` (deleted with its video)."
+          }
+        }
+      },
+      "LibrarySubtitles": {
+        "type": "object",
+        "description": "One library's settings. Without saved ones it is off, with revision 0.",
+        "required": [
+          "library",
+          "name",
+          "kind",
+          "linked",
+          "mode",
+          "wanted",
+          "embedded",
+          "least",
+          "machine",
+          "dailyLimit",
+          "revision",
+          "counts"
+        ],
+        "properties": {
+          "changedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/SubtitleCounts"
+          },
+          "dailyLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Downloads in any 24 hours."
+          },
+          "embedded": {
+            "type": "string",
+            "description": "The tracks inside a video that count: `any`, `text` or `none`."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "least": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The least score out of 100 that is taken without asking."
+          },
+          "library": {
+            "type": "string"
+          },
+          "linked": {
+            "type": "boolean",
+            "description": "It has a linked Plex library, which lists its videos."
+          },
+          "machine": {
+            "type": "boolean",
+            "description": "Also those a machine translated."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`off`; `trial`: chooses and downloads nothing; `on`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "passedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The last pass, and why it searched nothing."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "wanted": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Want"
+            }
           }
         }
       },
@@ -53374,6 +53869,86 @@
           }
         }
       },
+      "Shown": {
+        "type": "object",
+        "description": "An offer as it is shown and kept.",
+        "required": [
+          "file",
+          "release",
+          "language",
+          "score",
+          "parts",
+          "sdh",
+          "forced",
+          "machine",
+          "trusted",
+          "downloads"
+        ],
+        "properties": {
+          "downloads": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How often it was downloaded."
+          },
+          "file": {
+            "type": "string",
+            "description": "What a download names."
+          },
+          "forced": {
+            "type": "boolean"
+          },
+          "language": {
+            "type": "string"
+          },
+          "machine": {
+            "type": "boolean"
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ShownPart"
+            },
+            "description": "What the score is made of."
+          },
+          "release": {
+            "type": "string",
+            "description": "The releases its uploader says it fits."
+          },
+          "score": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "sdh": {
+            "type": "boolean"
+          },
+          "trusted": {
+            "type": "boolean"
+          },
+          "why": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why Singularr does not take it by itself."
+          }
+        }
+      },
+      "ShownPart": {
+        "type": "object",
+        "required": [
+          "label",
+          "points"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "points": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "Sidecar": {
         "type": "object",
         "description": "Subtitle facts read from the names beside one verified file, without exposing paths.",
@@ -54444,6 +55019,126 @@
           }
         }
       },
+      "SubtitleAccount": {
+        "type": "object",
+        "description": "OpenSubtitles.com, and what its account may still download.",
+        "properties": {
+          "allowed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "holdUntil": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Nothing is asked until then, and why."
+          },
+          "needs": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The first variable not set. None: its key and account are there."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remaining": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Downloads left, and those of a day, as it last said. None: not asked yet."
+          },
+          "resetsAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "SubtitleChoice": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Shown"
+          },
+          {
+            "type": "object",
+            "required": [
+              "takeable"
+            ],
+            "properties": {
+              "takeable": {
+                "type": "boolean",
+                "description": "The owner can download it."
+              }
+            }
+          }
+        ]
+      },
+      "SubtitleCounts": {
+        "type": "object",
+        "required": [
+          "videos",
+          "read",
+          "unclear",
+          "missing",
+          "waiting",
+          "trial",
+          "taken",
+          "downloads"
+        ],
+        "properties": {
+          "downloads": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Downloads this schedule made in the last 24 hours."
+          },
+          "missing": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Subtitles missing now, and those never searched for."
+          },
+          "read": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "taken": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Subtitles found in the last 7 days."
+          },
+          "trial": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What a trial would have downloaded."
+          },
+          "unclear": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "videos": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The library's videos, those read so far, and those whose subtitles are not known."
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "SubtitleInventory": {
         "type": "object",
         "required": [
@@ -54481,6 +55176,321 @@
           }
         }
       },
+      "SubtitleOffers": {
+        "type": "object",
+        "required": [
+          "video",
+          "title",
+          "episodes",
+          "file",
+          "release",
+          "offers"
+        ],
+        "properties": {
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "file": {
+            "type": "string"
+          },
+          "fps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "offers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtitleChoice"
+            },
+            "description": "The best first. Those with a `why` are not taken without asking."
+          },
+          "release": {
+            "type": "string",
+            "description": "The release its score is held against."
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "seconds": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Its length and its frame rate, where they are known."
+          },
+          "title": {
+            "type": "string"
+          },
+          "video": {
+            "type": "string",
+            "description": "The video, which names it to a download."
+          }
+        }
+      },
+      "SubtitleResult": {
+        "type": "object",
+        "description": "One wanted subtitle of a video, and what its last search came to.",
+        "required": [
+          "video",
+          "title",
+          "episodes",
+          "file",
+          "open"
+        ],
+        "properties": {
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "file": {
+            "type": "string"
+          },
+          "form": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`full`, `sdh` or `forced`."
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "None: the video's subtitles are not known, and `reason` says why."
+          },
+          "missing": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "nextAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "offer": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Shown",
+                "description": "The best one offered."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "open": {
+            "type": "boolean",
+            "description": "A download is on its way."
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`taken`; `trial`: would have been downloaded; `nothing`; `error`."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "searchedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "searches": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Searches so far, the last one, and the earliest next one while it is missing."
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "title": {
+            "type": "string"
+          },
+          "video": {
+            "type": "string",
+            "description": "The video, which names it to a search by hand."
+          }
+        }
+      },
+      "SubtitleResults": {
+        "type": "object",
+        "required": [
+          "library",
+          "page",
+          "more",
+          "rows"
+        ],
+        "properties": {
+          "library": {
+            "type": "string"
+          },
+          "more": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubtitleResult"
+            }
+          }
+        }
+      },
+      "SubtitleScheduleRequest": {
+        "type": "object",
+        "required": [
+          "revision",
+          "mode",
+          "wanted",
+          "embedded",
+          "least",
+          "machine",
+          "dailyLimit"
+        ],
+        "properties": {
+          "dailyLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1 to 1000."
+          },
+          "embedded": {
+            "type": "string",
+            "description": "`any`, `text` or `none`."
+          },
+          "least": {
+            "type": "integer",
+            "format": "int32",
+            "description": "0 to 100."
+          },
+          "machine": {
+            "type": "boolean"
+          },
+          "mode": {
+            "type": "string",
+            "description": "`off`, `trial` or `on`."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision the change was made over: 0 while none is saved."
+          },
+          "wanted": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Want"
+            },
+            "description": "Up to 10. Each video should have every one of them."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SubtitleSchedules": {
+        "type": "object",
+        "description": "Which subtitles the Native libraries want.",
+        "required": [
+          "libraries",
+          "provider",
+          "canDownload",
+          "canWrite"
+        ],
+        "properties": {
+          "canDownload": {
+            "type": "boolean",
+            "description": "The provider's action download-subtitles is on."
+          },
+          "canWrite": {
+            "type": "boolean",
+            "description": "The placement worker may write subtitles. Without it nothing is downloaded."
+          },
+          "libraries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibrarySubtitles"
+            }
+          },
+          "provider": {
+            "$ref": "#/components/schemas/SubtitleAccount"
+          }
+        }
+      },
+      "SubtitleSearch": {
+        "type": "object",
+        "required": [
+          "library",
+          "language",
+          "form"
+        ],
+        "properties": {
+          "copy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "form": {
+            "type": "string",
+            "description": "`full`, `sdh` or `forced`."
+          },
+          "language": {
+            "type": "string"
+          },
+          "library": {
+            "type": "string"
+          },
+          "video": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The video, as the results name it, or else its copy, as the library's subtitles name it."
+          }
+        },
+        "additionalProperties": false
+      },
       "SubtitleSection": {
         "type": "object",
         "required": [
@@ -54501,6 +55511,49 @@
           },
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "SubtitleTake": {
+        "type": "object",
+        "required": [
+          "library",
+          "video",
+          "language",
+          "form",
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "The offer's file."
+          },
+          "form": {
+            "type": "string",
+            "description": "`full`, `sdh` or `forced`."
+          },
+          "language": {
+            "type": "string"
+          },
+          "library": {
+            "type": "string"
+          },
+          "video": {
+            "type": "string",
+            "description": "The video, as the search named it."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SubtitleTaken": {
+        "type": "object",
+        "required": [
+          "act"
+        ],
+        "properties": {
+          "act": {
+            "type": "string",
+            "description": "The download's act."
           }
         }
       },
@@ -57923,6 +58976,25 @@
           },
           "rules": {
             "$ref": "#/components/schemas/RequestRuleset"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Want": {
+        "type": "object",
+        "description": "One subtitle the owner wants of every video.",
+        "required": [
+          "language",
+          "form"
+        ],
+        "properties": {
+          "form": {
+            "type": "string",
+            "description": "`full`: the whole dialogue; `sdh`: with captions for the hearing impaired; `forced`: only the\nforeign parts."
+          },
+          "language": {
+            "type": "string",
+            "description": "`en`, or `pt-BR` for a region's."
           }
         },
         "additionalProperties": false

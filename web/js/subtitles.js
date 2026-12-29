@@ -1,13 +1,18 @@
-/* Singularr subtitle inventory, and the subtitles Singularr wrote. Preview settings stay in this desktop tab. */
+/* Singularr subtitle inventory, and the subtitles Singularr wrote. What to highlight stays in this desktop tab. The
+   owner's search for missing ones is subtitle-search.js. */
 (() => {
   'use strict';
   const { html, fmt, $ } = MQ;
-  const codes = ['en','es','fr','de','it','pt','pt-BR','pt-PT','nl','sv','da','no','fi','pl','ru','uk','ja','ko','zh','ar','hi'];
+  const codes = ['ar','bg','bn','bs','ca','cs','da','de','el','en','es','et','eu','fa','fi','fr','gl','he','hi','hr','hu','id','is','it','ja','ka','ko','lt','lv','mk','ml','ms','nl','no',
+    'pl','pt','pt-BR','pt-PT','ro','ru','si','sk','sl','sq','sr','sv','ta','te','th','tr','uk','ur','vi','zh','zh-CN','zh-TW'];
   function language(code) {
     if (!code) return 'Unknown';
     try { return new Intl.DisplayNames(['en'], { type:'language' }).of(code); }
     catch { return fmt.lang(code); }
   }
+  MQ.subtitleLanguageName=language;
+  /** The languages to choose from by name, with `now` among them whatever it is. */
+  MQ.subtitleLanguages=now=>[...new Set([...codes,now].filter(Boolean))].map(c=>[c,language(c)]).sort((a,b)=>a[1].localeCompare(b[1],'en'));
   const kindOf = t => t.external === false ? 'Embedded' : t.disk ? 'Separate file' :
     t.external === true ? 'Server report' : 'Origin unknown';
   const flags = t => [t.forced && 'Forced', t.sdh && 'SDH'].filter(Boolean);
@@ -77,7 +82,7 @@
     const prefs={lang:'en',forced:false,sdh:false};
     try {
       const old=JSON.parse(sessionStorage.getItem(prefKey));
-      if (codes.includes(old?.lang)) Object.assign(prefs,{lang:old.lang,forced:old.forced===true,sdh:old.sdh===true});
+      if (/^[a-z]{2}(-[A-Z]{2})?$/.test(old?.lang)) Object.assign(prefs,{lang:old.lang,forced:old.forced===true,sdh:old.sdh===true});
     } catch {}
     root.innerHTML=String(html`<div class="mq-wrap sub-work">${MQ.head({title:'Subtitles'})}
       <div class="sub-bar"><label>Singularr library <select class="mq-select" data-library>
@@ -88,6 +93,8 @@
     choice.value=lib.id;
     choice.onchange=()=>location.assign(link(choice.value,MQ.hash.get('tab')));
     const policy=()=>html`<span class="mq-tag">${phrase(prefs)}</span>`;
+    const owner=()=>MQ.live && MQ.caller?.kind==='owner';
+    const clear=()=>{body.replaceChildren();return document.createElement('div');};
     let filter='All';
     const facts = f => html`<div class="sub-name"><strong>${f.title}</strong><span>${scope(f)}</span>
       <small title="${f.file}">${f.file}</small></div>`;
@@ -132,10 +139,10 @@
     function preferences(){
       body.innerHTML=String(html`<div class="sub-split">
         <form class="mq-panel mq-stack"><h2>Preferences for ${lib.name}</h2>
-        <label class="mq-field">Language or dialect<select name="lang" class="mq-select">${codes.map(c=>html`<option value="${c}">${language(c)}</option>`)}</select></label>
+        <label class="mq-field">Language or dialect<select name="lang" class="mq-select">${MQ.subtitleLanguages(prefs.lang).map(([c,name])=>html`<option value="${c}">${name}</option>`)}</select></label>
         <label><input name="forced" type="checkbox"> Require forced dialogue</label>
         <label><input name="sdh" type="checkbox"> Require SDH captions for deaf and hard of hearing viewers</label>
-        <p class="muted">Preview only in this desktop tab. No files, provider settings or automation rules change.</p>
+        <p class="muted">Applies to the inventory in this desktop tab only.</p>
         <button class="mq-btn mq-btn--primary">Preview inventory</button></form>
         <div class="mq-panel mq-stack"><h2>Match rules</h2>
         <p>Standard dialogue excludes forced-only tracks. A language accepts its regional dialects. A specific dialect needs the same region. When both flags are checked, one track must meet both.</p>
@@ -155,7 +162,7 @@
     function preview(){
       if (!data.files.length) { body.innerHTML=String(MQ.empty('No files listed','Check the library link or clear the search.','subtitles',html`<a class="mq-link" href="${link(lib.id)}">Inventory</a>`));return; }
       if (!copy) {
-        body.innerHTML=String(html`<h2>Choose a file to review</h2><p class="muted">Preview example matches against one edition or episode. No subtitle providers are contacted.</p>
+        body.innerHTML=String(html`<h2>Choose a file to review</h2><p class="muted">One edition or episode at a time.</p>
           <div class="mq-panel sub-list">${data.files.map(f=>html`<a class="sub-choose" href="${fileLink(f,'preview')}">${facts(f)} ${MQ.icon('right')}</a>`)}</div>
           ${data.more?html`<a class="mq-link" href="${link(lib.id,'preview',{q,page:page+1})}">Next page</a>`:''}`);
         return;
@@ -174,22 +181,31 @@
               ${r.checked?'Checked the video folder.':file.folder?'Could not verify the video or its folder.':'No local root configured.'}
               ${r.unconfirmed?'A reported external track could not be matched on disk.':''}</p>
             <section class="mq-stack" data-written aria-label="Written by Singularr"></section>
-          </div><div class="mq-panel mq-stack" data-comparison>
-            <h2>Provider preview</h2><p>Examples are unavailable. No provider is connected.</p>
-          </div>
+          </div>${owner()?html`<div class="mq-panel mq-stack"><h2>Find subtitles</h2>
+            ${file.folder?html`<div data-finder></div>`:html`<p class="muted">Set a library folder to search for this file.</p>`}<p role="status" data-came></p></div>`:''}
         </div>`);
-      MQ.subtitleComparison?.($('[data-comparison]',body),file,prefs,lib);
       written($('[data-written]',body),file);
+      const finder=$('[data-finder]',body);
+      if(finder)MQ.subtitleFinder(finder,{library:lib.id,copy:file.copy,language:prefs.lang,form:prefs.sdh?'sdh':prefs.forced?'forced':'full'},act=>came(finder,act));
+    }
+    /* A download the owner asked for: read until it came, then the page with the new file. */
+    async function came(finder,act){
+      const said=$('[data-came]',body);
+      said.textContent='Downloading';
+      const end=await MQ.subtitleTaken(act,()=>finder.isConnected);
+      if(!end)return;
+      if(end.ok)MQ.subtitleWorkspace(root);
+      else said.textContent='Not downloaded: '+end.why;
     }
     /* The files Singularr wrote beside this video. The owner can remove each. */
     function written(host,file){
-      const list=file.written||[], owner=MQ.live && MQ.caller?.kind==='owner';
+      const list=file.written||[];
       const under=l=>l.some(s=>['waiting','removing'].includes(s.state));
       host.hidden=!list.length;
       host.innerHTML=String(list.length?html`<h3>Written by Singularr</h3>${list.map(s=>html`<div class="sub-evidence sub-wrote">
         <div><strong>${s.name}</strong><small>${MQ.writtenSubtitle(s)}</small>
-          <small>${s.carried?'Kept from the replaced file':'From the download: '+s.origin}</small></div>
-        ${owner&&s.state==='written'?html`<button type="button" class="mq-btn mq-btn--sm" data-remove="${s.id}" aria-label="Remove ${s.name}">Remove</button>`:''}</div>`)}`:'');
+          <small>${s.carried?'Kept from the replaced file':s.source==='opensubtitles'?'From OpenSubtitles.com: ':'From the download: '}${s.carried?'':s.origin}${s.score==null?'':' · Score '+s.score}</small></div>
+        ${owner()&&s.state==='written'?html`<button type="button" class="mq-btn mq-btn--sm" data-remove="${s.id}" aria-label="Remove ${s.name}">Remove</button>`:''}</div>`)}`:'');
       host.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>remove(list.find(s=>s.id===b.dataset.remove)));
       if(!under(list))return;
       setTimeout(async()=>{
@@ -217,7 +233,7 @@
         MQ.subtitleWorkspace(root);
       };
     }
-    MQ.tabs.mount($('[data-tabs]',root),[{id:'inventory',label:'Inventory'},{id:'preferences',label:'Preferences'},{id:'preview',label:'Provider preview'}],
-      id=>({inventory,preferences,preview})[id]());
+    MQ.tabs.mount($('[data-tabs]',root),[{id:'inventory',label:'Inventory'},...(owner()?[{id:'search',label:'Automatic search'}]:[]),{id:'preferences',label:'Preferences'},{id:'preview',label:'File details'}],
+      id=>({inventory,preferences,preview,search:()=>MQ.subtitleSearch(body.appendChild(clear()),lib.id)})[id]());
   };
 })();

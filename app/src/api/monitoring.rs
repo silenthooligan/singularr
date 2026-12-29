@@ -11,6 +11,7 @@ mod backlog;
 mod files;
 mod schedule;
 mod series;
+mod subtitle_search;
 mod transfer;
 use super::config::conflict_of;
 use super::native_search::title_tags;
@@ -949,6 +950,26 @@ pub fn router() -> Router<AppState> {
             axum::routing::post(files::remove_subtitle),
         )
         .route(
+            "/acquire/subtitles/schedules",
+            get(subtitle_search::schedules),
+        )
+        .route(
+            "/acquire/subtitles/schedules/{library}",
+            axum::routing::put(subtitle_search::schedule_put),
+        )
+        .route(
+            "/acquire/subtitles/schedules/{library}/results",
+            get(subtitle_search::results),
+        )
+        .route(
+            "/acquire/subtitles/search",
+            axum::routing::post(subtitle_search::search),
+        )
+        .route(
+            "/acquire/subtitles/take",
+            axum::routing::post(subtitle_search::take),
+        )
+        .route(
             "/titles/{id}/monitoring",
             get(monitoring_get)
                 .put(monitoring_put)
@@ -972,6 +993,11 @@ pub fn router() -> Router<AppState> {
         files::list,
         files::undo,
         files::remove_subtitle,
+        subtitle_search::schedules,
+        subtitle_search::schedule_put,
+        subtitle_search::results,
+        subtitle_search::search,
+        subtitle_search::take,
         monitoring_get,
         monitoring_put,
         monitoring_delete
@@ -987,6 +1013,13 @@ pub fn router() -> Router<AppState> {
         crate::import::changes::FileChangeAsk,
         files::FileChangesQueued,
         files::FileChanges,
+        subtitle_search::SubtitleSchedules,
+        subtitle_search::SubtitleScheduleRequest,
+        subtitle_search::SubtitleResults,
+        subtitle_search::SubtitleSearch,
+        subtitle_search::SubtitleOffers,
+        subtitle_search::SubtitleTake,
+        subtitle_search::SubtitleTaken,
         SeriesCalendar,
         TitleMonitoring,
         LibraryMonitoring,

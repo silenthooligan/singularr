@@ -63,9 +63,19 @@ pub(super) fn start(top: &Path, libraries: &[&Path], staging: &Path) -> Worker {
 /// A test's fixture with the placement worker configured and running: the movie and show roots
 /// its libraries, the download root its staging root.
 pub(super) async fn with_worker(name: &str) -> Option<(Fx, Folder, Worker)> {
+    with_worker_and(name, &[]).await
+}
+
+/// The same, with more variables set.
+pub(super) async fn with_worker_and(
+    name: &str,
+    extra: &[(&str, &str)],
+) -> Option<(Fx, Folder, Worker)> {
     let top = Folder::new(&format!("{name}-worker"));
     let socket = socket_in(&top.0).display().to_string();
-    let fx = fixture_with(name, &[("SINGULARR_PLACEMENT_SOCKET", socket.as_str())]).await?;
+    let mut env = vec![("SINGULARR_PLACEMENT_SOCKET", socket.as_str())];
+    env.extend_from_slice(extra);
+    let fx = fixture_with(name, &env).await?;
     let worker = start(&top.0, &[&fx.movies, &fx.shows], &fx.downloads);
     Some((fx, top, worker))
 }

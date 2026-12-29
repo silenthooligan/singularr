@@ -139,7 +139,7 @@
             <span class="su-need-links">${incomplete.map(i => html`<a class="mq-chip" data-incomplete-manager="${i.id}" href="${MQ.to('settings', null, {tab:'integrations',service:i.id,open:i.id})}">Manage ${i.name} · ${i.id}</a>`)}</span></div>` : ''}
           <details class="su-helpers">
             <summary>Music, subtitles, retention and cleanup</summary>
-            <p>On either path, you can browse the music in Plex. Use separate tools to download new albums, find subtitles, apply retention rules or clean up downloads automatically.</p>
+            <p>On either path, you can browse the music in Plex. Use separate tools to download new albums, apply retention rules or clean up downloads automatically. The search for missing subtitles is on <b>Subtitles</b>.</p>
             <p>Choosing a path leaves write access unchanged. Check each service in Settings → Integrations.</p>
           </details>
           <div role="alert" data-path-error></div>`);

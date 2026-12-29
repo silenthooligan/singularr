@@ -314,6 +314,7 @@ pub fn requires_named_grant(action: &str) -> bool {
             | "rename-files"
             | "delete-files"
             | "write-subtitles"
+            | "download-subtitles"
     )
 }
 
@@ -1445,6 +1446,38 @@ impl Allowlist {
         list.rules
             .insert(format!("https://{TMDB_IMAGE_HOST}:443"), rule);
         list
+    }
+
+    /// OpenSubtitles.com, for an installation with its key: the search, the account and the sign-in,
+    /// a download once the owner allows it, and the files at an address of their own. One switch
+    /// holds for both hosts of its API.
+    pub fn allow_subtitles(&mut self) {
+        use crate::subtitles as s;
+        let mut api = HostRule::new(s::OPENSUBTITLES, true, s::calls());
+        api.metadata_provider = true;
+        // It takes five a second at most, and one sign-in. What fails waits for the next pass.
+        api.profile.rate = Some(Rate {
+            calls: 1,
+            per: Duration::from_secs(1),
+        });
+        api.profile.retry.attempts = 1;
+        api.profile.in_flight = 1;
+        api.profile.max_body = 4 << 20;
+        for host in [s::OPENSUBTITLES_HOST, s::OPENSUBTITLES_VIP_HOST] {
+            self.rules
+                .insert(format!("https://{host}:443"), api.clone());
+        }
+        let mut files = HostRule::new(
+            s::OPENSUBTITLES_FILES,
+            true,
+            Calls::default().get_exact(s::FILE_PATH, &[], &[]),
+        );
+        files.profile.in_flight = 1;
+        files.profile.max_body = s::SUBTITLE_MAX;
+        self.rules.insert(
+            format!("https://{}:443", s::OPENSUBTITLES_FILES_HOST),
+            files,
+        );
     }
 
     /// The hosts Singularr Requests may reach, and nothing else: TMDB (search and title facts,

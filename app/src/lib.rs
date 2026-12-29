@@ -58,6 +58,11 @@ pub mod requests;
 #[cfg(feature = "ssr")]
 pub mod import;
 
+/// Missing subtitles of the Native libraries: what is wanted, the search at a provider, the choice and
+/// the download.
+#[cfg(feature = "ssr")]
+pub mod subtitles;
+
 pub mod music;
 
 pub mod homemovies;

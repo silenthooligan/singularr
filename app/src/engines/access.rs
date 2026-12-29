@@ -5,6 +5,7 @@
 use crate::core::config::{Config, IntegrationType};
 use crate::core::outbound::{Allowlist, Grant};
 pub use singularr_platform::access::*;
+pub use singularr_sdk::subtitles::{DOWNLOAD_SUBTITLES, OPENSUBTITLES, OPENSUBTITLES_NAME};
 
 /// The actions the adapter of a type declares, as its manifest lists them. None: Singularr can
 /// only read the type.
@@ -91,11 +92,29 @@ pub fn placement(config: &Config) -> Option<Listed> {
     })
 }
 
+/// The provider of subtitles, when its key and account are set: searched, and nothing downloaded
+/// until the owner allows it.
+pub fn subtitles(config: &Config) -> Option<Listed> {
+    (config.opensubtitles.missing().is_none() && config.integration(OPENSUBTITLES).is_none()).then(
+        || Listed {
+            id: OPENSUBTITLES.to_string(),
+            name: OPENSUBTITLES_NAME.to_string(),
+            actions: &[Action {
+                id: DOWNLOAD_SUBTITLES,
+                label: "Download subtitles within the account's daily allowance",
+            }],
+            fixed: None,
+        },
+    )
+}
+
 /// The integrations of a configuration as the access book takes them: their ids and names, the
-/// actions their types declare and what the configuration fixes; the placement worker last.
+/// actions their types declare and what the configuration fixes; the placement worker and the
+/// provider of subtitles last.
 pub fn integrations(config: &Config) -> Vec<Listed> {
     let mut listed = configured(config);
     listed.extend(placement(config));
+    listed.extend(subtitles(config));
     listed
 }
 

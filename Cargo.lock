@@ -3183,6 +3183,7 @@ dependencies = [
  "singularr-connector-prowlarr",
  "singularr-connector-requests",
  "singularr-connector-servers",
+ "singularr-connector-subtitles",
  "singularr-connector-tautulli",
  "singularr-connector-znab",
  "singularr-core",
@@ -3302,6 +3303,16 @@ dependencies = [
  "singularr-sdk",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "singularr-connector-subtitles"
+version = "0.4.4-dev.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "singularr-sdk",
+ "tokio",
 ]
 
 [[package]]

@@ -22,6 +22,7 @@ pub(super) fn outbound_through(transport: Arc<dyn Transport>) -> Outbound {
 /// The allowlist of [`outbound`]: the metadata providers and the engines the tests record.
 pub(super) fn test_allowlist() -> Allowlist {
     let mut allow = Allowlist::with_metadata_providers();
+    allow.allow_subtitles();
     allow.allow_engine("radarr", RADARR, &[]).unwrap();
     allow.allow_engine("radarr-4k", RADARR4K, &[]).unwrap();
     allow.allow_engine("sonarr", SONARR, &[]).unwrap();

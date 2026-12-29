@@ -701,6 +701,31 @@
       "selectsConnected": false,
       "type": "tvdb",
       "writes": []
+    },
+    {
+      "available": true,
+      "description": "Missing subtitles for library videos",
+      "fields": [
+        {
+          "help": "Read from an environment variable",
+          "key": "key",
+          "label": "API key",
+          "part": "connection",
+          "placeholder": null,
+          "type": "secret"
+        }
+      ],
+      "group": "metadata",
+      "label": "OpenSubtitles.com",
+      "max": 1,
+      "reads": [
+        "Subtitles by title, episode and file"
+      ],
+      "selectsConnected": false,
+      "type": "opensubtitles",
+      "writes": [
+        "Download subtitles within the account's daily allowance"
+      ]
     }
   ]
 }

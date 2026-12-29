@@ -18,6 +18,7 @@
 //! - [`guide`]: the files a guide repository publishes for Radarr and Sonarr, read into types.
 //! - [`media`]: what a file is, from the media info a manager reports of it: one name per codec,
 //!   dynamic range and channel layout, and the words a search finds each name by.
+//! - [`subtitle`]: how well an offered subtitle fits a video, and where its last line stands.
 #![forbid(unsafe_code)]
 
 pub mod airing;
@@ -31,6 +32,7 @@ pub mod naming;
 pub mod policy;
 pub mod profile;
 pub mod release;
+pub mod subtitle;
 pub mod units;
 
 pub use edition::{Edition, EditionList, EditionRead};

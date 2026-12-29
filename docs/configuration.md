@@ -485,7 +485,7 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 - Seerr requires `request` to send a request.
 - Radarr requires `manage-folders` to register a root. Changing the destination of one missing movie also needs `edit`. Neither folder action moves files.
 - Radarr import rules require `import-edit` and `edit` to change a movie, `delete-file` to recycle its file, or `mark-failed` to mark a grab failed. Recycling can remove media permanently. Check the manager's recycling settings and your backup first.
-- The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `rename-files` and `delete-files` let the owner [rename or delete a title's files](profiles.md#rename-or-delete-files) in a library Singularr manages. `write-subtitles` writes [a download's text subtitles](native-subtitles.md#subtitles-from-a-download) beside its video, and lets the owner remove them. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
+- The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `rename-files` and `delete-files` let the owner [rename or delete a title's files](profiles.md#rename-or-delete-files) in a library Singularr manages. `write-subtitles` writes [a download's text subtitles](native-subtitles.md#subtitles-from-a-download) beside its video, and [those Singularr finds](native-subtitles.md#find-missing-subtitles), and lets the owner remove them. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
 
 | Setting | Meaning |
 |---|---|
@@ -515,6 +515,7 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | Radarr | `edit` Change a movie's profile and folder. `manage-folders` Register an existing root, or with `edit` change the next destination of one missing movie. `import-edit`, `delete-file` and `mark-failed` control the import actions above. |
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
+| OpenSubtitles.com (id `opensubtitles`) | `download-subtitles` Download subtitles within the account's daily allowance. Only the owner can allow it. |
 | The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `rename-files`, `delete-files`, `write-subtitles`, `export-recording` and `replace-recording` control replacement, changes to library files, subtitles and recording outputs as described above. |
 
 With Seerr connected, **Jobs → Publisher ratings** shows the result of the latest batch.
@@ -631,6 +632,7 @@ License, Copyright (c) 2021 TRaSH.
 |---|---|---|
 | `SINGULARR_TMDB_TOKEN` | unset | a TMDB API read token |
 | `SINGULARR_TVDB_KEY` | unset | a TVDB v4 API key |
+| `SINGULARR_OPENSUBTITLES_API_KEY`, `SINGULARR_OPENSUBTITLES_USER`, `SINGULARR_OPENSUBTITLES_PASSWORD` | unset | an OpenSubtitles.com API key and account, to [find missing subtitles](native-subtitles.md#find-missing-subtitles) |
 | `SINGULARR_WATCH_REGION` | `US` | the region of release dates, certifications and where to watch |
 | `MEILI_MASTER_KEY` | required | Key for the bundled Meilisearch service. Generate at least 16 characters with `openssl rand -hex 32`. |
 | `SINGULARR_PLEX_WEB_URL` | `https://app.plex.tv/desktop` | Plex's web app, for a title's Plex link |

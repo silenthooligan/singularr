@@ -310,6 +310,37 @@ pub static SECTIONS: &[Section] = &[
                 ],
             },
             Group {
+                id: "subtitles",
+                label: "Subtitle provider",
+                help: "",
+                fields: &[
+                    Field::new(
+                        "integrations.opensubtitlesKey",
+                        "OpenSubtitles.com API key",
+                        Kind::Secret,
+                        "",
+                    )
+                    .env(&["SINGULARR_OPENSUBTITLES_API_KEY"])
+                    .restart(),
+                    Field::new(
+                        "integrations.opensubtitlesUser",
+                        "OpenSubtitles.com user name",
+                        Kind::Secret,
+                        "",
+                    )
+                    .env(&["SINGULARR_OPENSUBTITLES_USER"])
+                    .restart(),
+                    Field::new(
+                        "integrations.opensubtitlesPassword",
+                        "OpenSubtitles.com password",
+                        Kind::Secret,
+                        "",
+                    )
+                    .env(&["SINGULARR_OPENSUBTITLES_PASSWORD"])
+                    .restart(),
+                ],
+            },
+            Group {
                 id: "connections",
                 label: "Connections",
                 help: "",

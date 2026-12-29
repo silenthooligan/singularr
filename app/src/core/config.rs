@@ -732,6 +732,8 @@ pub struct Config {
     pub native_storage: NativeStorageRoots,
     pub tmdb_token: Option<String>,
     pub tvdb_key: Option<String>,
+    /// The API key and the account of OpenSubtitles.com. All three, or no subtitle is looked for.
+    pub opensubtitles: SubtitleAccount,
     /// The two-letter region for release dates, ratings and where to watch
     /// (`SINGULARR_WATCH_REGION`, default `US`).
     pub watch_region: String,
@@ -748,6 +750,37 @@ pub struct Config {
     pub sync: SyncConfig,
     /// Names of variables whose value was unusable, with the reason. Printed at startup.
     pub warnings: Vec<String>,
+}
+
+/// What OpenSubtitles.com is called with. Never printed.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SubtitleAccount {
+    pub key: Option<String>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+}
+
+impl SubtitleAccount {
+    /// The first variable that is not set. None: the account is complete.
+    pub fn missing(&self) -> Option<&'static str> {
+        [
+            (&self.key, "SINGULARR_OPENSUBTITLES_API_KEY"),
+            (&self.user, "SINGULARR_OPENSUBTITLES_USER"),
+            (&self.password, "SINGULARR_OPENSUBTITLES_PASSWORD"),
+        ]
+        .into_iter()
+        .find_map(|(value, name)| value.is_none().then_some(name))
+    }
+}
+
+impl std::fmt::Debug for SubtitleAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.missing().is_none() {
+            "SubtitleAccount(set)"
+        } else {
+            "SubtitleAccount(not set)"
+        })
+    }
 }
 
 /// The variables of the full process that Singularr Requests refuses to start with: its
@@ -778,6 +811,9 @@ pub const NOT_FOR_THE_FACE: &[&str] = &[
     "PLEXSEERR_API_KEY",
     "TAUTULLI_API_KEY",
     "SINGULARR_TVDB_KEY",
+    "SINGULARR_OPENSUBTITLES_API_KEY",
+    "SINGULARR_OPENSUBTITLES_USER",
+    "SINGULARR_OPENSUBTITLES_PASSWORD",
     "SINGULARR_SEARCH_KEY",
     "SINGULARR_EDGE_TOKEN",
     "SINGULARR_OWNER_EMAILS",
@@ -1914,6 +1950,11 @@ impl Config {
             },
             tmdb_token: set(env, "SINGULARR_TMDB_TOKEN"),
             tvdb_key: set(env, "SINGULARR_TVDB_KEY"),
+            opensubtitles: SubtitleAccount {
+                key: set(env, "SINGULARR_OPENSUBTITLES_API_KEY"),
+                user: set(env, "SINGULARR_OPENSUBTITLES_USER"),
+                password: set(env, "SINGULARR_OPENSUBTITLES_PASSWORD"),
+            },
             watch_region: watch_region(env),
             connection_key: set(env, "SINGULARR_CONNECTION_KEY"),
             plex_web_url: set(env, "SINGULARR_PLEX_WEB_URL")
@@ -2115,6 +2156,13 @@ impl fmt::Display for Config {
             "  SINGULARR_TVDB_KEY             {}",
             secret(&self.tvdb_key)
         )?;
+        for (name, value) in [
+            ("API_KEY ", &self.opensubtitles.key),
+            ("USER    ", &self.opensubtitles.user),
+            ("PASSWORD", &self.opensubtitles.password),
+        ] {
+            writeln!(f, "  SINGULARR_OPENSUBTITLES_{name} {}", secret(value))?;
+        }
         writeln!(f, "  SINGULARR_WATCH_REGION         {}", self.watch_region)?;
         writeln!(
             f,

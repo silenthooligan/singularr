@@ -39,7 +39,7 @@ pub trait Runtime: Clone + Send + Sync + 'static {
 pub(crate) const SEND_WAIT: Duration = Duration::from_secs(30);
 
 /// Only public reasons belong in a request or a retry record.
-fn reason(error: AppError) -> String {
+pub(crate) fn reason(error: AppError) -> String {
     match error {
         AppError::Db(_) => "Database unavailable".into(),
         AppError::Internal(_) => "Internal error".into(),

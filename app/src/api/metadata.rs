@@ -12,7 +12,7 @@
 
 mod native_history;
 mod subtitle_library;
-mod subtitles;
+pub(crate) mod subtitles;
 pub(super) mod title_art;
 
 use super::pages::labels;

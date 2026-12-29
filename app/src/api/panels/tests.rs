@@ -179,8 +179,8 @@ fn the_types_and_groups_are_data() {
     let kinds = kinds();
     assert_eq!(
         kinds.len(),
-        IntegrationType::ALL.len() + 2,
-        "and the two providers"
+        IntegrationType::ALL.len() + 3,
+        "and the three providers"
     );
     for k in &kinds {
         assert!(groups.contains(&k.group), "{}", k.kind);
@@ -200,6 +200,7 @@ fn the_types_and_groups_are_data() {
                     | "sabnzbd"
                     | "plex"
                     | "seerr"
+                    | "opensubtitles"
             ),
             "{}",
             k.kind
@@ -641,7 +642,7 @@ fn a_new_manifest_is_listed_with_no_other_edit() {
     types.push(&SAMPLE);
     let listed = kinds_in(&types);
     // The metadata providers follow the types.
-    assert_eq!(listed.len(), ALL.len() + 1 + 2);
+    assert_eq!(listed.len(), ALL.len() + 1 + 3);
     let sample = listed.iter().find(|k| k.kind == "sample").unwrap();
     assert_eq!(
         (

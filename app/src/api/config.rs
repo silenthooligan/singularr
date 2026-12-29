@@ -31,7 +31,7 @@ use crate::core::runtime;
 use crate::core::schema::ProblemDoc;
 use crate::core::store as core_store;
 use crate::core::units;
-use crate::engines::access::{AccessBook, AccessState};
+use crate::engines::access::{AccessBook, AccessState, OPENSUBTITLES};
 use crate::engines::service::integration_view;
 use crate::engines::store as engine_store;
 use crate::engines::{EngineError, Protocol};
@@ -275,6 +275,13 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
         }
         out.push(panel);
     }
+    if state.config.integration(OPENSUBTITLES).is_none() {
+        out.push(panels::subtitles_panel(
+            &state.engines.access.of(OPENSUBTITLES),
+            state.config.opensubtitles.missing(),
+            &checks::recent().of(OPENSUBTITLES),
+        ));
+    }
     for p in state.metadata.list() {
         if matches!(p.id.as_str(), "tmdb" | "tvdb") && state.config.integration(&p.id).is_none() {
             let panel = provider_panel(
@@ -343,7 +350,13 @@ impl integrations::Integrations for AppState {
 
     fn access_target(&self, id: &str) -> AppResult<AccessTarget> {
         let worker = crate::engines::access::placement(&self.config).is_some_and(|w| w.id == id);
-        if self.config.integration(id).is_none() && !worker {
+        let subtitles = crate::engines::access::subtitles(&self.config).is_some_and(|w| w.id == id);
+        if self.config.integration(id).is_none() && !worker && !subtitles {
+            if id == OPENSUBTITLES {
+                return Err(AppError::bad_request(
+                    "Set the key and the account of OpenSubtitles.com first.",
+                ));
+            }
             // A metadata provider is listed with the integrations: it is asked for records and
             // nothing else.
             let provider = self
@@ -628,6 +641,36 @@ async fn integration_detail(
             f.help = "Read from the environment".to_string();
             vec![f]
         }
+        // The provider of subtitles: its key and account, each from its variable.
+        None if id == OPENSUBTITLES => {
+            let account = &state.config.opensubtitles;
+            [
+                ("key", "API key", "secret", "API_KEY", &account.key),
+                ("user", "User name", "text", "USER", &account.user),
+                (
+                    "password",
+                    "Password",
+                    "secret",
+                    "PASSWORD",
+                    &account.password,
+                ),
+            ]
+            .into_iter()
+            .map(|(key, label, kind, variable, value)| {
+                let mut f = own_field(id, key, label, kind, "connection");
+                f.set = Some(value.is_some());
+                f.env = Some(format!("SINGULARR_OPENSUBTITLES_{variable}"));
+                f.source = if value.is_some() {
+                    "environment"
+                } else {
+                    "default"
+                }
+                .to_string();
+                f.help = "Read from the environment".to_string();
+                f
+            })
+            .collect()
+        }
         None => {
             // A metadata provider: its key, from its variable.
             let mut f = own_field(
@@ -865,6 +908,29 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
         }
         None if id == "tvdb" => {
             return Ok(refused("Not tested"));
+        }
+        // The provider of subtitles: a new sign-in, which spends no download.
+        None if id == OPENSUBTITLES && state.config.integration(id).is_none() => {
+            let Some(at) = &state.engines.subtitles else {
+                let needs = state
+                    .config
+                    .opensubtitles
+                    .missing()
+                    .unwrap_or("Its account");
+                return Ok(refused(&format!("Not configured: {needs} is not set")));
+            };
+            let mut conn = state.pool.acquire().await?;
+            match at.provider.check().await {
+                Ok(allowance) => {
+                    crate::subtitles::schedule::allowance(&mut conn, &allowance).await?;
+                    let left = units::counted(allowance.remaining, "download", "downloads");
+                    Ok((None, format!("{left} left")))
+                }
+                Err(e) => {
+                    drop(conn);
+                    Err(crate::subtitles::acts::note(&state.pool, &e).await?)
+                }
+            }
         }
         // The placement worker: a ping on its socket, which reads and writes nothing.
         None if crate::engines::access::placement(&state.config).is_some_and(|w| w.id == id) => {

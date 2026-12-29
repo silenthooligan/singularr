@@ -10,6 +10,7 @@ use crate::core::config::{Config, Integration, IntegrationType};
 use crate::core::model::Grant;
 use crate::core::outbound::short_reason;
 use crate::core::runtime::ScheduleState;
+use crate::engines::access::{OPENSUBTITLES, OPENSUBTITLES_NAME};
 use crate::engines::model::IntegrationView;
 use crate::engines::store::EngineStateRow;
 use chrono::{DateTime, Utc};
@@ -107,7 +108,7 @@ pub fn kinds() -> Vec<IntegrationKind> {
 /// These types, each as its manifest states it, then the metadata providers.
 pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
     let mut out: Vec<IntegrationKind> = types.iter().map(|m| kind_of(m)).collect();
-    for (id, label, description, reads, field, secret) in [
+    for (id, label, description, reads, writes, field, secret) in [
         (
             "tmdb",
             "TMDB",
@@ -118,6 +119,7 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
                 "Collections",
                 "Artwork, trailers and where to watch",
             ][..],
+            &[][..],
             "token",
             "Read access token",
         ),
@@ -126,6 +128,16 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
             "TVDB",
             "Episode order and numbering",
             &["Series and seasons"][..],
+            &[][..],
+            "key",
+            "API key",
+        ),
+        (
+            OPENSUBTITLES,
+            OPENSUBTITLES_NAME,
+            "Missing subtitles for library videos",
+            &["Subtitles by title, episode and file"][..],
+            &["Download subtitles within the account's daily allowance"][..],
             "key",
             "API key",
         ),
@@ -138,7 +150,7 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
             max: Some(1),
             available: true,
             reads: reads.iter().map(|r| r.to_string()).collect(),
-            writes: Vec::new(),
+            writes: writes.iter().map(|w: &&str| w.to_string()).collect(),
             selects_connected: false,
             fields: vec![type_field(
                 field,
@@ -385,6 +397,29 @@ pub fn placement_panel(
         access: access.access.as_str().to_string(),
         access_source: access.source.to_string(),
         actions,
+    }
+}
+
+/// The provider of subtitles as an integration: a metadata provider that also has an action.
+pub fn subtitles_panel(
+    access: &crate::engines::access::AccessState,
+    needs: Option<&str>,
+    checks: &[Check],
+) -> IntegrationPanel {
+    let actions = access.action_views();
+    IntegrationPanel {
+        writes: actions.iter().map(|a| a.label.clone()).collect(),
+        access: access.access.as_str().to_string(),
+        access_source: access.source.to_string(),
+        actions,
+        ..provider_panel(
+            OPENSUBTITLES,
+            OPENSUBTITLES_NAME,
+            needs.is_none(),
+            needs,
+            singularr_sdk::subtitles::OPENSUBTITLES_HOST,
+            checks,
+        )
     }
 }
 

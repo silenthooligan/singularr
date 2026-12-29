@@ -42,6 +42,10 @@ use std::sync::Arc;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+/// Where a subtitle came from: its video's download, or the provider.
+const FROM_DOWNLOAD: &str = "download";
+pub use singularr_sdk::subtitles::OPENSUBTITLES as FROM_PROVIDER;
+
 const WAITING: &str = "waiting";
 const WRITTEN: &str = "written";
 const LEFT_OUT: &str = "left_out";
@@ -80,10 +84,13 @@ struct Row {
     language: Option<String>,
     forced: bool,
     sdh: bool,
+    source: String,
     origin: String,
     release: String,
     carried: bool,
     import_id: Option<i64>,
+    file_id: Option<i64>,
+    score: Option<i32>,
     bytes: Option<i64>,
     sha256: Option<String>,
     content: Option<Vec<u8>>,
@@ -95,8 +102,8 @@ struct Row {
 
 const ROW: &str =
     "s.id,s.library_id,s.kind,s.tmdb_id,s.title,s.season,s.episodes,s.edition,s.video,
-    s.video_bytes,s.path,s.language,s.forced,s.sdh,s.origin,s.release,s.carried,s.import_id,s.bytes,
-    s.sha256,s.content,s.replaces,s.state,s.problem,s.created_at";
+    s.video_bytes,s.path,s.language,s.forced,s.sdh,s.source,s.origin,s.release,s.carried,s.import_id,
+    s.file_id,s.score,s.bytes,s.sha256,s.content,s.replaces,s.state,s.problem,s.created_at";
 
 impl Row {
     /// The content it was recorded with.
@@ -257,10 +264,13 @@ async fn found(
                 language: named.language.clone(),
                 forced: named.forced,
                 sdh: named.sdh,
+                source: FROM_DOWNLOAD.to_string(),
                 origin: f.name().to_string(),
                 release: row.release.clone(),
                 carried: false,
                 import_id: Some(row.id),
+                file_id: None,
+                score: None,
                 bytes: None,
                 sha256: None,
                 content: None,
@@ -358,7 +368,7 @@ async fn read(root: &str, below: &str) -> std::io::Result<Vec<u8>> {
 }
 
 /// A subtitle in UTF-16 as UTF-8, which every player reads. Any other one is left as it is.
-fn utf8(content: Vec<u8>) -> Vec<u8> {
+pub(crate) fn utf8(content: Vec<u8>) -> Vec<u8> {
     let units = |of: fn([u8; 2]) -> u16| -> Vec<u16> {
         content[2..]
             .as_chunks::<2>()
@@ -412,10 +422,10 @@ async fn put(
     }
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO library_subtitles(library_id,kind,tmdb_id,title,season,episodes,edition,video,
-            video_bytes,path,language,forced,sdh,source,origin,release,carried,import_id,bytes,sha256,
-            content,replaces,state,problem,settled_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'download',$14,$15,$16,$17,$18,$19,$20,$21,
-            $22,$23,CASE WHEN $22='left_out' THEN now() END) RETURNING id",
+            video_bytes,path,language,forced,sdh,origin,release,carried,import_id,bytes,sha256,
+            content,replaces,state,problem,settled_at,source,file_id,score)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
+            $22,$23,CASE WHEN $22='left_out' THEN now() END,$24,$25,$26) RETURNING id",
     )
     .bind(&row.library_id)
     .bind(&row.kind)
@@ -440,6 +450,9 @@ async fn put(
     .bind(&row.replaces)
     .bind(&row.state)
     .bind(&row.problem)
+    .bind(&row.source)
+    .bind(row.file_id)
+    .bind(row.score)
     .fetch_one(&mut *conn)
     .await?;
     if let Some(old) = before {
@@ -770,6 +783,96 @@ pub(super) async fn moved(
     Ok(())
 }
 
+// From the provider --------------------------------------------------------------------------------
+
+/// A subtitle found for a video, downloaded and checked.
+pub struct FoundSubtitle {
+    pub library_id: String,
+    pub kind: String,
+    pub tmdb_id: i64,
+    pub title: String,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    pub edition: Option<String>,
+    pub video: String,
+    pub video_bytes: i64,
+    pub language: String,
+    pub forced: bool,
+    pub sdh: bool,
+    pub release: String,
+    pub file_id: i64,
+    pub score: Option<i32>,
+    pub content: Vec<u8>,
+    /// `srt`, `vtt`, `ass` or `ssa`.
+    pub format: &'static str,
+}
+
+/// Record a found subtitle for its video, to be written by the next pass. It takes the place of the
+/// one of the same language and use that Singularr put there, whatever its format.
+pub(crate) async fn add_found(
+    conn: &mut PgConnection,
+    library: Option<&DefinedLibrary>,
+    f: FoundSubtitle,
+) -> Result<i64, sqlx::Error> {
+    let named = Named {
+        language: Some(f.language.clone()),
+        forced: f.forced,
+        sdh: f.sdh,
+    };
+    let folder = f.video.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let path = format!("{folder}/{}", beside(&f.video, &named, 1, f.format));
+    let is = Content::of(&f.content);
+    sqlx::query(
+        "UPDATE library_subtitles SET act_id=NULL,problem=NULL,
+            state=CASE WHEN state='written' THEN 'removing' ELSE 'removed' END,
+            content=CASE WHEN replacement IS NULL THEN NULL ELSE content END
+         WHERE video=$1 AND state IN ('waiting','written') AND source=$2 AND path<>$3
+           AND lower(language)=lower($4) AND forced=$5 AND sdh=$6",
+    )
+    .bind(&f.video)
+    .bind(FROM_PROVIDER)
+    .bind(&path)
+    .bind(&f.language)
+    .bind(f.forced)
+    .bind(f.sdh)
+    .execute(&mut *conn)
+    .await?;
+    let new = New {
+        row: Row {
+            id: 0,
+            library_id: f.library_id,
+            kind: f.kind,
+            tmdb_id: f.tmdb_id,
+            title: f.title,
+            season: f.season,
+            episodes: f.episodes,
+            edition: f.edition,
+            video: Some(f.video),
+            video_bytes: Some(f.video_bytes),
+            path: Some(path),
+            language: Some(f.language),
+            forced: f.forced,
+            sdh: f.sdh,
+            source: FROM_PROVIDER.to_string(),
+            origin: f.release.clone(),
+            release: f.release,
+            carried: false,
+            import_id: None,
+            file_id: Some(f.file_id),
+            score: f.score,
+            bytes: i64::try_from(is.bytes).ok(),
+            sha256: Some(is.sha256),
+            content: None,
+            replaces: None,
+            state: WAITING.to_string(),
+            problem: None,
+            created_at: Utc::now(),
+        },
+        content: Some(f.content),
+    };
+    put(conn, library, new).await
+}
+
 // The owner ----------------------------------------------------------------------------------------
 
 /// A subtitle Singularr wrote or left out.
@@ -781,8 +884,12 @@ pub struct LibrarySubtitle {
     pub id: i64,
     /// Its name in the library, else the one it has in the download.
     pub name: String,
-    /// Its name in the download.
+    /// `download`: it came with its video; `opensubtitles`: Singularr found it there.
+    pub source: String,
+    /// Its name in the download, or the release it is for at the provider.
     pub origin: String,
+    /// How well it fits its video, out of 100. None: not known.
+    pub score: Option<i32>,
     /// The language's code. None: its name says none.
     pub language: Option<String>,
     pub forced: bool,
@@ -806,7 +913,7 @@ fn as_text<S: serde::Serializer>(id: &i64, s: S) -> Result<S::Ok, S::Error> {
 }
 
 const SHOWN: &str =
-    "SELECT s.id,regexp_replace(coalesce(s.path,s.origin),'^.*/','') AS name,s.origin,
+    "SELECT s.id,regexp_replace(coalesce(s.path,s.origin),'^.*/','') AS name,s.source,s.origin,s.score,
         s.language,s.forced,s.sdh,s.state,s.carried,s.import_id,s.video,
         CASE WHEN s.problem IS NOT NULL THEN s.problem
              WHEN s.state IN ('waiting','removing') AND a.state='failed' THEN a.error END AS reason
@@ -874,6 +981,21 @@ pub async fn remove(deps: &ImportDeps, id: i64) -> AppResult<()> {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            if let (Some(file), Some(video)) = (row.file_id, &row.video) {
+                let episode = match row.episodes.as_slice() {
+                    [episode] => row.season.map(|season| (season, *episode)),
+                    _ => None,
+                };
+                crate::subtitles::schedule::removed(
+                    &mut tx,
+                    &row.kind,
+                    row.tmdb_id,
+                    episode,
+                    file,
+                    video,
+                )
+                .await?;
+            }
         }
         REMOVING | REMOVED => return Ok(()),
         _ => {

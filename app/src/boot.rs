@@ -411,6 +411,8 @@ struct Generation {
     failed_searches: Option<tokio::task::JoinHandle<()>>,
     /// The searches the libraries' schedules make, with the jobs (#648).
     scheduled: Option<tokio::task::JoinHandle<()>>,
+    /// The searches for the libraries' missing subtitles, with the jobs (#662).
+    subtitles: Option<tokio::task::JoinHandle<()>>,
     jobs: Option<singularr::lifecycle::jobs::Jobs>,
     sync: Option<sync::SyncHandle>,
     lease: Option<singularr::lifecycle::plex_runtime::Lease>,
@@ -451,6 +453,10 @@ impl Generation {
         if let Some(scheduled) = self.scheduled {
             scheduled.abort();
             let _ = scheduled.await;
+        }
+        if let Some(subtitles) = self.subtitles {
+            subtitles.abort();
+            let _ = subtitles.await;
         }
         if let Some(sync) = &self.sync {
             sync.stop();
@@ -1037,6 +1043,10 @@ async fn owner_generation(
     let scheduled = jobs
         .is_some()
         .then(|| singularr::workflows::scheduled::spawn(state.clone()));
+    // And those for their missing subtitles.
+    let subtitles = jobs
+        .is_some()
+        .then(|| singularr::subtitles::pass::spawn(state.clone()));
     let router = front::workspace(state, admission, &metrics, client);
     Ok(Generation {
         router,
@@ -1044,6 +1054,7 @@ async fn owner_generation(
         fulfillment,
         failed_searches,
         scheduled,
+        subtitles,
         jobs,
         sync,
         lease,
@@ -1065,6 +1076,7 @@ mod tests {
             fulfillment: None,
             failed_searches: None,
             scheduled: None,
+            subtitles: None,
             sync: None,
             lease: None,
             fenced: Some(fenced),

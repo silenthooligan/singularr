@@ -274,6 +274,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("title_removed", "title.removed"),
     ("monitoring_changed", "monitoring.changed"),
     ("search_schedule_changed", "search.scheduled"),
+    ("subtitle_schedule_changed", "subtitles.scheduled"),
     ("original_returned", "file.returned"),
     ("original_removed", "file.released"),
     ("library_files_renamed", "file.renamed"),
@@ -783,6 +784,15 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 });
             }
             line
+        }
+        "subtitle_schedule_changed" => {
+            let after = b.get("after").unwrap_or(&Value::Null);
+            let mode = match text(after, "mode") {
+                Some("on") => "on",
+                Some("trial") => "on trial",
+                _ => "off",
+            };
+            format!("Subtitle search {mode} in {}", library())
         }
         "original_returned" => "Original brought back, replacement kept aside".to_string(),
         "original_removed" => match (text(b, "kept"), flag(b, "returned")) {
