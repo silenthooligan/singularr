@@ -487,7 +487,7 @@ pub async fn server_items_titles(
     .await
 }
 
-/// What the server says about a catalog title, the most played item first.
+/// What a server says about a catalog title: Plex first, then the most played item.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct TitleServerRow {
     pub server: String,
@@ -665,6 +665,7 @@ pub async fn collection_members(pool: &PgPool) -> Result<Vec<CollectionMember>, 
     .await
 }
 
+/// What each media server knows of a title: Plex's items first, then the most played.
 pub async fn title_server(
     pool: &PgPool,
     title_id: i64,
@@ -672,7 +673,8 @@ pub async fn title_server(
     sqlx::query_as::<_, TitleServerRow>(
         "SELECT server, rating_key, library_id, critic_rating, critic_image, audience_rating,
                 audience_image, plays, last_played, edition
-         FROM title_server WHERE title_id = $1 ORDER BY plays DESC, rating_key",
+         FROM title_server WHERE title_id = $1
+         ORDER BY server_kind IS DISTINCT FROM 'plex', plays DESC, rating_key",
     )
     .bind(title_id)
     .fetch_all(pool)

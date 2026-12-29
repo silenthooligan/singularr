@@ -491,6 +491,9 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 | Setting | Meaning |
 |---|---|
 | `PLEX_URL`, `PLEX_TOKEN` | the Plex server (id `plex`): libraries, ratings, plays, music, sessions and images. An optional scan can refresh a library after import. |
+| `JELLYFIN_URL`, `JELLYFIN_API_KEY` | a Jellyfin server (id `jellyfin`): libraries, ratings, music, sessions, users and images. The key comes from the server's dashboard. Read only |
+| `EMBY_URL`, `EMBY_API_KEY` | an Emby server (id `emby`), read the same way. Read only. Tested with answers made from Emby's API reference, not with a real server |
+| `JELLYFIN_WEB_URL`, `EMBY_WEB_URL` | where people open that server in a browser, for the links to its titles, when it is not the address Singularr reads. Default: the server's address |
 | `TDARR_WEB_URL` | Tdarr's own screen, where a processing flow's Open in Tdarr goes, when Singularr reads Tdarr at another address (its server port). Default: Tdarr's address |
 | `RADARR_URL`, `RADARR_API_KEY`, `RADARR_NAME` | Radarr (id `radarr`). With write access: search, grab, import a refused download, remove a download, import a processed file and the Radarr actions below |
 | `SONARR_URL`, `SONARR_API_KEY`, `SONARR_NAME` | Sonarr (id `sonarr`), the shared manager actions below. Folder browsing is read-only |
@@ -583,12 +586,12 @@ on that connector's detail page.
 The file contains no secrets: `secret` names the environment variable. Unknown keys and types stop the
 start.
 
-The published image reads one Plex server. Its sections, items, sessions and plays appear
-under that integration's ID. Give each Radarr or Sonarr its own ID to keep separate libraries
-and quality profiles. An upgrade from another media-server setup stops on an unsupported
-connector type, instance ID or connector environment variable. Move those integrations to
-their separate deployment before starting the Plex configuration. Keep a database backup
-when changing integration IDs, as the workspace reconciles its catalog to the configured IDs.
+Singularr reads one Plex, one Jellyfin and one Emby server at the same time. The sections, items,
+sessions and plays of each appear under its integration's ID. A second server of one type is named
+in a warning and not read. The libraries Singularr manages and the sign-in of Singularr Requests use
+Plex. Give each Radarr or Sonarr its own ID to keep separate libraries and quality profiles. Keep a
+database backup when changing integration IDs, as the workspace reconciles its catalog to the
+configured IDs.
 
 ## Cleanup
 
@@ -602,12 +605,13 @@ when changing integration IDs, as the workspace reconciles its catalog to the co
 
 A removal moves the files to the library's recovery folder and stops looking for the title. **Restore** brings both back for as long as the library keeps deleted files, and a restored title is kept from then on. A kept title follows the rules again after **Stop keeping**.
 
-Plays of every connected media server count. A title stays while it is protected or was just played. A watched season also stays while episodes are still to come or missing. Nothing is removed when the play history was not read completely in the last two days, when plays are kept for a shorter time than the rules look back, or when a folder holds files Plex does not list.
+Plays of every connected media server count. Jellyfin and Emby keep no play history Singularr can read, so it knows their plays from the day it first read them: until then plus the days without a play, only watched titles are listed. A title stays while it is protected or was just played. A watched season also stays while episodes are still to come or missing. Nothing is removed when the play history was not read completely in the last two days, when a Jellyfin or Emby server was not read for as long, when plays are kept for a shorter time than the rules look back, or when a folder holds files Plex does not list.
 
 ## Statistics
 
 Statistics counts every play of every media server: each server's sessions, a Plex server's own
-history, and Tautulli's history when one is configured. Each play records the media server, the
+history, and Tautulli's history when one is configured. Jellyfin and Emby plays are recorded while
+Singularr runs, from the day the server is connected. Each play records the media server, the
 player (the app and its version, the platform and its version, the device), the client's address
 with its location, and how the stream was delivered. Owners and keys with the statistics grant can
 read playback statistics. Only owners can see viewer addresses and locations.

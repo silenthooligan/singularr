@@ -145,6 +145,3 @@ ssr = [
 # flows: a reader of those flows' tools and their defaults, which only this repository holds.
 # Its image turns it on. A build without it has no worker flows to compare.
 bridge-parity = ["ssr"]
-
-# An alternative build can register additional adapters behind the same media-server port.
-alternate-media-servers = ["ssr", "singularr-connector-servers/alternate-media-servers"]

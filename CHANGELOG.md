@@ -25,6 +25,7 @@ change settings or behavior.
 - Write the text subtitles of a download beside its video, named by language. They stay with it when it is renamed or replaced.
 - Find missing subtitles on OpenSubtitles.com, by language and minimum score, and download one by hand. Each library starts off. A trial downloads nothing.
 - Subtitles found there are compared with the sound of their video. One that runs early or late is corrected, and one for another cut is not taken.
+- Read a Jellyfin and an Emby server beside Plex: their libraries, what plays now, and their plays in Statistics from the day they are connected. Each needs an address and an API key. Emby was not tried with a real server.
 - Connect a Whisper service of your own to make the subtitles nobody offers. It needs only an address.
 - Connect an AI service of your own, such as Ollama, to translate a subtitle nobody offers from another one the video has
 - The environment can fix what the placement worker, OpenSubtitles.com, Whisper and the AI service may do

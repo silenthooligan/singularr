@@ -7,7 +7,7 @@
 //! create databases on, and say so and pass otherwise. Each test makes a database of its own and
 //! drops it afterwards. The server is recorded answers (`tests/fixtures/jellyfin`), sent through
 //! the real outbound allowlist.
-#![cfg(all(feature = "ssr", feature = "alternate-media-servers"))]
+#![cfg(feature = "ssr")]
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -813,5 +813,111 @@ async fn two_servers_that_hold_one_key_keep_their_music_apart() {
             ("artist-emby_50".to_string(), None),
         ]
     );
+    t.drop_db().await;
+}
+
+/// Plex and Jellyfin side by side: two people who play at once are two plays, each under its own
+/// server, and the statistics count both. A server that does not answer leaves the other's alone.
+#[tokio::test]
+async fn plex_and_jellyfin_play_side_by_side() {
+    let Some(t) = TestDb::new("side_by_side").await else {
+        return;
+    };
+    let env = BTreeMap::from([
+        ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
+        ("SINGULARR_OWNER_EMAILS", "owner@example.com"),
+        ("PLEX_URL", PLEX),
+        ("PLEX_TOKEN", "plex-token"),
+        ("JELLYFIN_URL", JELLYFIN),
+        ("JELLYFIN_API_KEY", KEY),
+    ]);
+    let recorded = Recorded::new();
+    record_jellyfin(&recorded);
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/"),
+        200,
+        &fixture("plex_root.json"),
+    );
+    let on_plex = json!({"MediaContainer": {"size": 1, "Metadata": [{
+        "type": "movie", "title": "Fixture Film", "ratingKey": "100", "sessionKey": "1",
+        "duration": 6_000_000, "viewOffset": 3_000_000, "User": {"id": "7", "title": "friend"},
+        "Player": {"title": "Kitchen", "product": "Plex Web", "state": "playing", "local": true},
+        "Session": {"id": "abc-123", "location": "lan"}}]}});
+    recorded.answer(
+        Method::Get,
+        &format!("{PLEX}/status/sessions"),
+        200,
+        &on_plex.to_string(),
+    );
+    let config = Config::from(&env).unwrap();
+    let out = Outbound::with_transport(allowlist(&config).unwrap(), recorded.clone());
+    let engines = Arc::new(EngineSet::from_config(&config, &out));
+    let journal = Journal::new();
+    let deps = PlaysDeps::new(
+        t.pool.clone(),
+        journal.clone(),
+        engines.clone(),
+        Arc::new(Settings::new(&config, &env, None)),
+    );
+    let app = app_of(&env, &t.pool, &journal, engines.clone(), &out);
+    let mut following: HashMap<String, plays::Following> = HashMap::new();
+    for server in &engines.media_servers {
+        let f = following.entry(server.id().to_string()).or_default();
+        assert_eq!(f.read(&deps, server).await.unwrap(), 1, "{}", server.id());
+    }
+    // Jellyfin keeps no history: since when its plays are known is noted. Plex's own is read whole.
+    let known = plays::followed(&t.pool, "jellyfin").await.unwrap().unwrap();
+    assert_eq!(known.since, known.read);
+    assert_eq!(plays::followed(&t.pool, "plex").await.unwrap(), None);
+
+    let now = owner_get(&app, "/api/v1/server/sessions").await;
+    let playing: Vec<(&str, &str, &str)> = now["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["server"].as_str().unwrap(),
+                s["person"].as_str().unwrap(),
+                s["title"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        playing,
+        [
+            ("plex", "friend", "Fixture Film"),
+            ("jellyfin", "admin", "Caminandes: Llama Drama")
+        ]
+    );
+    let total = async |of: &str| {
+        let path = format!("/api/v1/stats/overview?days=all{of}");
+        owner_get(&app, &path).await["totals"]["plays"].clone()
+    };
+    assert_eq!(total("").await, 2);
+    assert_eq!(total("&server=plex").await, 1);
+    assert_eq!(total("&server=jellyfin").await, 1);
+    let options = owner_get(&app, "/api/v1/stats/options").await;
+    assert_eq!(options["servers"].as_array().unwrap().len(), 2, "{options}");
+
+    // Plex stops answering. Jellyfin's play goes on, and nothing of Plex's is lost.
+    recorded.answer(Method::Get, &format!("{PLEX}/status/sessions"), 503, "");
+    for server in &engines.media_servers {
+        let read = following
+            .get_mut(server.id())
+            .unwrap()
+            .read(&deps, server)
+            .await;
+        assert_eq!(read.is_ok(), server.id() == "jellyfin", "{read:?}");
+    }
+    let now = owner_get(&app, "/api/v1/server/sessions").await;
+    assert_eq!(
+        now["sources"],
+        json!([{"id": "plex", "available": false}, {"id": "jellyfin", "available": true}])
+    );
+    assert_eq!(now["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(total("").await, 2);
+    assert!(recorded.methods_seen().iter().all(|m| *m == Method::Get));
     t.drop_db().await;
 }

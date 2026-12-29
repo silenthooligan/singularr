@@ -234,7 +234,7 @@ pub struct TopTitle {
 pub struct PlayServer {
     /// The integration id.
     pub id: String,
-    /// The connector type recorded when this play was observed.
+    /// `plex`, `jellyfin`, `emby`.
     pub kind: Option<String>,
     pub name: String,
 }
@@ -418,7 +418,7 @@ pub struct PlayDelivery {
     /// The file, and what was sent.
     pub source: Option<Format>,
     pub stream: Option<Format>,
-    /// Why the server transcoded, in its words, where it says.
+    /// Why the server transcoded, in its words, where it says (Jellyfin and Emby do).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
 }

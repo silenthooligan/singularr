@@ -4,7 +4,6 @@
 use super::access::{AccessBook, AccessState};
 use super::arr;
 use super::clients;
-#[cfg(feature = "alternate-media-servers")]
 use super::jellyfin::{self, Dialect};
 use super::model::{EngineStatus, IntegrationView, ShadowParseRequest, ShadowParseResponse};
 use super::plex::{self, Plex};
@@ -209,9 +208,7 @@ impl Drop for SearchHold<'_> {
 fn media_registration(kind: MediaServerKind) -> &'static servers::Registration {
     match kind {
         MediaServerKind::Plex => &servers::PLEX,
-        #[cfg(feature = "alternate-media-servers")]
         MediaServerKind::Jellyfin => &servers::JELLYFIN,
-        #[cfg(feature = "alternate-media-servers")]
         MediaServerKind::Emby => &servers::EMBY,
     }
 }
@@ -227,7 +224,6 @@ impl servers::Endpoints for ConfiguredServer<'_> {
     fn plex(&self) -> Option<Arc<dyn servers::PlexEndpoint>> {
         Some(Arc::new(plex::Configured::new(self.0, self.1.clone())?))
     }
-    #[cfg(feature = "alternate-media-servers")]
     fn alternate(&self, dialect: Dialect) -> Option<Arc<dyn servers::Endpoint>> {
         Some(Arc::new(jellyfin::Configured::new(
             self.0,
@@ -947,9 +943,7 @@ mod tests {
         let settings = config();
         for kind in [
             MediaServerKind::Plex,
-            #[cfg(feature = "alternate-media-servers")]
             MediaServerKind::Jellyfin,
-            #[cfg(feature = "alternate-media-servers")]
             MediaServerKind::Emby,
         ] {
             let base = "http://192.0.2.111:8080/media";
@@ -1594,7 +1588,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "alternate-media-servers")]
     fn jellyfin_and_emby_are_media_servers_read_with_their_declared_gets() {
         let e = BTreeMap::from([
             ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
@@ -2137,13 +2130,9 @@ mod tests {
             ("NZBGET_URL", "http://10.0.1.7:6789"),
             ("PLEX_URL", "http://10.0.1.8:32400"),
             ("PLEX_TOKEN", "a-token"),
-            #[cfg(feature = "alternate-media-servers")]
             ("JELLYFIN_URL", "http://10.0.1.9:8096"),
-            #[cfg(feature = "alternate-media-servers")]
             ("JELLYFIN_API_KEY", "a-key"),
-            #[cfg(feature = "alternate-media-servers")]
             ("EMBY_URL", "http://10.0.1.10:8096"),
-            #[cfg(feature = "alternate-media-servers")]
             ("EMBY_API_KEY", "a-key"),
             ("TAUTULLI_URL", "http://10.0.1.11:8181"),
             ("TAUTULLI_API_KEY", "a-key"),

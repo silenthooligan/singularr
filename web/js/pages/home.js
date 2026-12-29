@@ -252,9 +252,10 @@
 
   /* ---------------------------------------------------------- playing now */
   /* Live: the media servers' sessions. A session carries the name of its title and no catalog id. A row links where it can. */
-  function fromSessions(r) {
+  function fromSessions(r, nameOf) {
+    const several = (r?.sources || []).length > 1;
     return (r?.sessions || []).map((s, i) => ({
-      id: 's-live-' + i, player: s.player || '', progress: s.progress ?? 0, paused: s.state === 'paused',
+      id: 's-live-' + i, player: s.player || '', server: several ? nameOf(s.server) : '', progress: s.progress ?? 0, paused: s.state === 'paused',
       stream: s.decision ? fmt.cap(s.decision) : '', user: s.person ? { name: s.person } : null,
       title: { poster: MQ.sessionPoster(s.poster), year: s.year, title: s.kind === 'episode' ? s.show || s.title : s.title, kind: s.kind === 'episode' ? 'show' : s.kind },
       episode: s.kind === 'episode' && s.season != null ? { season: s.season, number: s.episode, title: s.title } : null,
@@ -263,8 +264,8 @@
   }
   /* A cached Home card may provide a title link. Only the live list decides who is
      watching and what is playing. Avoid inferring a match between lookalike sessions. */
-  function liveRows(reading, cards) {
-    const rows = fromSessions(reading);
+  function liveRows(reading, cards, nameOf) {
+    const rows = fromSessions(reading, nameOf);
     const same = (a, b) => a.title?.title && a.title.title === b.title?.title && a.title.kind === b.title.kind
       && (a.player || '') === (b.player || '') && a.user?.name === b.user?.name
       && a.episode?.season === b.episode?.season && a.episode?.number === b.episode?.number
@@ -278,7 +279,7 @@
     }
     return rows;
   }
-  function playingPanel(list, sampled) {
+  function playingPanel(list, sampled, silent = []) {
     const row = s => {
       const t = s.title || {};
       const href = t.id ? MQ.link(t.id) + (s.episode ? `#tab=episodes&season=${s.episode.season}` : '') : '';
@@ -288,11 +289,12 @@
         <div class="home-play-body">${href ? html`<a class="home-play-title" href="${href}">${name}</a>` : html`<span class="home-play-title">${name}</span>`}
           ${s.episode ? html`<span class="home-play-ep">${epText(s.episode)}</span>` : ''}
           ${MQ.progress(s.progress, s.paused ? 'mute' : transcode ? 'warn' : 'info', s.paused ? 'Paused' : undefined)}
-          <span class="home-play-meta">${MQ.join([personLink(s.user), s.player], dot)}</span>
+          <span class="home-play-meta">${MQ.join([personLink(s.user), s.player, s.server], dot)}</span>
           ${s.stream ? html`<span class="home-play-stream${transcode ? ' tone-warn' : ''}">${s.stream}</span>` : ''}</div></div>`;
     };
     return panel('Playing now', list.length, sampled && list.length ? sampleMark('Sample sessions') : MQ.live && matchMedia('(min-width: 901px)').matches ? headLink(MQ.to('stats'), 'Playback') : '',
-      list.length ? html`<div class="home-play">${list.map(row)}</div>` : html`<div class="mq-panel-body home-quiet">${icon('play')}<span>Nothing playing</span></div>`, 'home-playing');
+      html`${list.length ? html`<div class="home-play">${list.map(row)}</div>` : silent.length ? '' : html`<div class="mq-panel-body home-quiet">${icon('play')}<span>Nothing playing</span></div>`}
+        ${silent.length ? html`<div class="mq-panel-body home-quiet">${icon('warning')}<span>Couldn't read ${silent.join(' or ')}</span></div>` : ''}`, 'home-playing');
   }
 
   /* ------------------------------------------------------------ this week */
@@ -442,7 +444,9 @@
       /* Playing now: the server's sessions when live, the sample's in the demo. */
       const live = !!sessions && Array.isArray(sessions.sessions);
       const cards = Array.isArray(home.nowPlaying) ? home.nowPlaying : [];
-      const playing = live ? liveRows(sessions, cards) : cards;
+      const serverName = id => ws.integrations?.find(i => i.id === id)?.name || fmt.cap(id || '');
+      const playing = live ? liveRows(sessions, cards, serverName) : cards;
+      const silent = live ? (sessions.sources || []).filter(x => !x.available).map(x => serverName(x.id)) : [];
       const statList = (real && Array.isArray(home.stats) ? home.stats : statsFromWorkspace(ws)).map(s => (s.id === 'playing' && live ? { ...s, value: playing.length, detail: '' } : s));
       const plex = MQ.mediaServer(ws.integrations);
       const version = String(ws.server?.version || plex?.version || '').split('-')[0];
@@ -451,7 +455,7 @@
         ${stats(statList, ws)}
         <div class="mq-grid-2 home-cols">
           <div class="mq-stack home-col"><div id="attention"></div><div id="waiting"></div><div id="queue"></div>${storagePanel(ws.storage || (real ? home.storage : null) || [])}</div>
-          <aside class="mq-stack home-col" id="playing">${playingPanel(playing, !live && !(real && MQ.live))}${weekPanel((real ? home.upcoming : null) || cal?.items || null)}${integrationsPanel(ws, roles, d.inventory)}</aside>
+          <aside class="mq-stack home-col" id="playing">${playingPanel(playing, !live && !(real && MQ.live), silent)}${weekPanel((real ? home.upcoming : null) || cal?.items || null)}${integrationsPanel(ws, roles, d.inventory)}</aside>
         </div>
         ${real ? addedRows(home.added) : ''}</div>`);
       attentionPanel($('#attention', root), d, ws);

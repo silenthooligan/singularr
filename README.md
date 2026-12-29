@@ -21,7 +21,7 @@
 <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/contributions-welcome-5B3D92" alt="Contributions welcome"></a>
 </p>
 
-Singularr is a self-hosted media manager for Plex. Manage movies and shows, review requests, compare releases, follow downloads and see what is playing in one desktop workspace.
+Singularr is a self-hosted media manager for Plex that also reads Jellyfin and Emby. Manage movies and shows, review requests, compare releases, follow downloads and see what is playing in one desktop workspace.
 
 ## Who manages my library?
 
@@ -96,7 +96,7 @@ episodes and their availability. Your request history shows the exact episode yo
 
 ## Install
 
-Start with Docker Compose and a Plex server for library and playback data. The owner signs in with an email address and a password, or through a sign-in proxy such as oauth2-proxy, Authelia or Authentik (Sign-in, below). Add an external download client for acquisition. Radarr and Sonarr are optional. Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
+Start with Docker Compose and a Plex server for library and playback data. A Jellyfin and an Emby server can be added beside it: their libraries, what plays now and their plays in Statistics. The owner signs in with an email address and a password, or through a sign-in proxy such as oauth2-proxy, Authelia or Authentik (Sign-in, below). Add an external download client for acquisition. Radarr and Sonarr are optional. Compose starts a dedicated PostgreSQL database and Meilisearch index for this installation.
 
 ```bash
 git clone https://github.com/silenthooligan/singularr.git

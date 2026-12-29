@@ -798,13 +798,9 @@ async fn naming_is_saved_with_a_version_and_previewed_on_the_library_s_files() {
         .iter()
         .filter_map(|preset| preset["id"].as_str())
         .collect();
-    assert!(presets.contains(&"detailed") && presets.contains(&"plex"));
-    #[cfg(not(feature = "alternate-media-servers"))]
-    assert!(
-        presets
-            .iter()
-            .all(|id| !matches!(*id, "jellyfin" | "emby" | "kodi"))
-    );
+    for id in ["detailed", "plex", "jellyfin", "emby", "kodi"] {
+        assert!(presets.contains(&id), "{id}: {presets:?}");
+    }
     let detailed = naming["conventions"][1]["template"]
         .as_str()
         .unwrap()

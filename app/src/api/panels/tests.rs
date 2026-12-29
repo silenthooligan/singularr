@@ -598,13 +598,7 @@ fn the_configuration_s_own_checks() {
 /// `tests/fixtures/integration_types.json`.
 #[test]
 fn the_groups_and_types_of_the_integrations_are_pinned() {
-    let types = kinds();
-    #[cfg(feature = "alternate-media-servers")]
-    let types: Vec<_> = types
-        .into_iter()
-        .filter(|k| !matches!(k.kind.as_str(), "jellyfin" | "emby"))
-        .collect();
-    let now = serde_json::json!({ "groups": groups(), "types": types });
+    let now = serde_json::json!({ "groups": groups(), "types": kinds() });
     let pinned: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/integration_types.json"
     ))

@@ -3,12 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "alternate-media-servers")]
 pub mod jellyfin;
 mod manifests;
 pub mod plex;
 
-#[cfg(feature = "alternate-media-servers")]
 use jellyfin::Dialect;
 use singularr_sdk::{
     async_trait,
@@ -39,17 +37,14 @@ pub trait PlexEndpoint: Endpoint {
 
 pub trait Endpoints {
     fn plex(&self) -> Option<Arc<dyn PlexEndpoint>>;
-    #[cfg(feature = "alternate-media-servers")]
     fn alternate(&self, _dialect: Dialect) -> Option<Arc<dyn Endpoint>> {
-        // Another workspace package can enable this feature independently.
-        // A host must explicitly supply the credentials for these servers.
+        // A host supplies the credentials of these servers explicitly.
         None
     }
 }
 
 pub enum Server {
     Plex(Arc<plex::Plex>),
-    #[cfg(feature = "alternate-media-servers")]
     Alternate(Arc<jellyfin::Jellyfin>),
 }
 
@@ -58,7 +53,6 @@ impl Server {
     pub fn plex(&self) -> Option<Arc<plex::Plex>> {
         match self {
             Self::Plex(p) => Some(p.clone()),
-            #[cfg(feature = "alternate-media-servers")]
             Self::Alternate(_) => None,
         }
     }
@@ -66,7 +60,6 @@ impl Server {
     pub fn reader(&self) -> Arc<dyn MediaServer> {
         match self {
             Self::Plex(p) => p.clone(),
-            #[cfg(feature = "alternate-media-servers")]
             Self::Alternate(j) => j.clone(),
         }
     }
@@ -92,7 +85,6 @@ pub const PLEX: Registration = Registration {
     },
 };
 
-#[cfg(feature = "alternate-media-servers")]
 pub const JELLYFIN: Registration = Registration {
     manifest: &manifests::JELLYFIN,
     root: |base| jellyfin::api_root(base, Dialect::Jellyfin),
@@ -107,7 +99,6 @@ pub const JELLYFIN: Registration = Registration {
     },
 };
 
-#[cfg(feature = "alternate-media-servers")]
 pub const EMBY: Registration = Registration {
     manifest: &manifests::EMBY,
     root: |base| jellyfin::api_root(base, Dialect::Emby),
@@ -122,10 +113,4 @@ pub const EMBY: Registration = Registration {
     },
 };
 
-pub const ALL: &[Registration] = &[
-    PLEX,
-    #[cfg(feature = "alternate-media-servers")]
-    JELLYFIN,
-    #[cfg(feature = "alternate-media-servers")]
-    EMBY,
-];
+pub const ALL: &[Registration] = &[PLEX, JELLYFIN, EMBY];

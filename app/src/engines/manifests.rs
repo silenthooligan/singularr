@@ -12,9 +12,7 @@ use crate::core::config::{Config, ConfigError, Env, IntegrationType, Manifests, 
 use singularr_sdk::manifest::{CountWords, Kind, Manifest};
 
 pub const PLEX: Manifest = *singularr_connector_servers::PLEX.manifest;
-#[cfg(feature = "alternate-media-servers")]
 pub const JELLYFIN: Manifest = *singularr_connector_servers::JELLYFIN.manifest;
-#[cfg(feature = "alternate-media-servers")]
 pub const EMBY: Manifest = *singularr_connector_servers::EMBY.manifest;
 
 pub const RADARR: Manifest = *singularr_connector_managers::RADARR.manifest;
@@ -38,9 +36,7 @@ pub const TAUTULLI: Manifest = *singularr_connector_tautulli::REGISTRATION.manif
 /// Every type, in the order Settings lists them: the order of `IntegrationType::ALL`.
 pub static ALL: &[&Manifest] = &[
     &PLEX,
-    #[cfg(feature = "alternate-media-servers")]
     &JELLYFIN,
-    #[cfg(feature = "alternate-media-servers")]
     &EMBY,
     &RADARR,
     &SONARR,
@@ -152,9 +148,7 @@ impl IntegrationType {
     pub fn manifest(self) -> &'static Manifest {
         match self {
             IntegrationType::Plex => &PLEX,
-            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Jellyfin => &JELLYFIN,
-            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Emby => &EMBY,
             IntegrationType::Radarr => &RADARR,
             IntegrationType::Sonarr => &SONARR,

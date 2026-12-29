@@ -38,10 +38,8 @@ use std::time::Duration;
 pub enum IntegrationType {
     Plex,
     /// A Jellyfin server, read through its HTTP API with an API key.
-    #[cfg(feature = "alternate-media-servers")]
     Jellyfin,
     /// An Emby server, read through its HTTP API with an API key.
-    #[cfg(feature = "alternate-media-servers")]
     Emby,
     Radarr,
     Sonarr,
@@ -62,9 +60,7 @@ pub enum IntegrationType {
 impl IntegrationType {
     pub const ALL: &[IntegrationType] = &[
         IntegrationType::Plex,
-        #[cfg(feature = "alternate-media-servers")]
         IntegrationType::Jellyfin,
-        #[cfg(feature = "alternate-media-servers")]
         IntegrationType::Emby,
         IntegrationType::Radarr,
         IntegrationType::Sonarr,
@@ -85,9 +81,7 @@ impl IntegrationType {
     pub fn as_str(self) -> &'static str {
         match self {
             IntegrationType::Plex => "plex",
-            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Jellyfin => "jellyfin",
-            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Emby => "emby",
             IntegrationType::Radarr => "radarr",
             IntegrationType::Sonarr => "sonarr",
@@ -269,9 +263,7 @@ impl ArrConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaServerKind {
     Plex,
-    #[cfg(feature = "alternate-media-servers")]
     Jellyfin,
-    #[cfg(feature = "alternate-media-servers")]
     Emby,
 }
 
@@ -279,9 +271,7 @@ impl MediaServerKind {
     pub fn as_str(self) -> &'static str {
         match self {
             MediaServerKind::Plex => "plex",
-            #[cfg(feature = "alternate-media-servers")]
             MediaServerKind::Jellyfin => "jellyfin",
-            #[cfg(feature = "alternate-media-servers")]
             MediaServerKind::Emby => "emby",
         }
     }
@@ -290,9 +280,7 @@ impl MediaServerKind {
     pub fn of(kind: IntegrationType) -> Option<MediaServerKind> {
         match kind {
             IntegrationType::Plex => Some(MediaServerKind::Plex),
-            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Jellyfin => Some(MediaServerKind::Jellyfin),
-            #[cfg(feature = "alternate-media-servers")]
             IntegrationType::Emby => Some(MediaServerKind::Emby),
             _ => None,
         }
@@ -1259,16 +1247,6 @@ fn default_secret_var(id: &str, m: &Manifest) -> String {
     )
 }
 
-/// Historical connector identifiers reserved for installations using other media servers.
-#[cfg(not(feature = "alternate-media-servers"))]
-const EXCLUDED_CONNECTORS: &[&str] = &[
-    "jellyfin",
-    "emby",
-    "radarrjelly",
-    "sonarrjelly",
-    "jellyseerr",
-];
-
 /// Read the instance file's text into the workspace names and the integrations it lists.
 fn parse_instance(
     env: &dyn Env,
@@ -1291,12 +1269,6 @@ fn parse_instance(
         }
         if out.iter().any(|i| i.id == id) {
             return Err(bad(format!("integration id `{id}` is listed twice")));
-        }
-        #[cfg(not(feature = "alternate-media-servers"))]
-        if EXCLUDED_CONNECTORS.contains(&id.as_str()) {
-            return Err(bad(format!(
-                "integration `{id}` belongs to another media-server distribution; remove this integration from the Plex configuration"
-            )));
         }
         let kind = IntegrationType::parse(&entry.kind).ok_or_else(|| {
             bad(format!(
@@ -1579,21 +1551,6 @@ impl Config {
     ) -> Result<Config, ConfigError> {
         let mut warnings = Vec::new();
         let bootstrap = Bootstrap::from(env, instance.map(|(path, _)| path), &mut warnings)?;
-
-        #[cfg(not(feature = "alternate-media-servers"))]
-        for prefix in EXCLUDED_CONNECTORS {
-            for suffix in ["URL", "API_KEY", "TOKEN", "WEB_URL", "ACCESS"] {
-                let variable = format!("{}_{suffix}", prefix.to_ascii_uppercase());
-                if set(env, &variable).is_some() {
-                    return Err(ConfigError::Invalid(
-                        "Plex distribution",
-                        format!(
-                            "{variable} configures an unsupported connector; remove it from the Plex configuration"
-                        ),
-                    ));
-                }
-            }
-        }
 
         let (file_workspace, mut integrations) = match instance {
             Some((path, text)) => parse_instance(env, path, text, manifests)?,

@@ -523,20 +523,13 @@ fn presets_json(managers: &[FromManager]) -> Vec<Value> {
             preset
         })
         .collect();
-    out.extend(
-        PRESETS
+    out.extend(PRESETS.iter().map(|p| {
+        let templates: serde_json::Map<String, Value> = NameKind::ALL
             .iter()
-            .filter(|p| {
-                cfg!(feature = "alternate-media-servers") || matches!(p.id, "detailed" | "plex")
-            })
-            .map(|p| {
-                let templates: serde_json::Map<String, Value> = NameKind::ALL
-                    .iter()
-                    .map(|k| (k.key().to_string(), json!(p.template(*k))))
-                    .collect();
-                json!({"id": p.id, "label": p.label, "templates": templates})
-            }),
-    );
+            .map(|k| (k.key().to_string(), json!(p.template(*k))))
+            .collect();
+        json!({"id": p.id, "label": p.label, "templates": templates})
+    }));
     out
 }
 

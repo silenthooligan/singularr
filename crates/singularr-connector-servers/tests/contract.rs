@@ -10,7 +10,6 @@ impl Endpoints for Recorded {
         assert_eq!(self.0, "plex");
         Some(Arc::new(Self(self.0)))
     }
-    #[cfg(feature = "alternate-media-servers")]
     fn alternate(
         &self,
         dialect: singularr_connector_servers::jellyfin::Dialect,
@@ -76,13 +75,9 @@ async fn the_build_registers_only_its_servers_and_their_matching_readers() {
         assert!(server.sections().await.unwrap().is_empty());
         assert_eq!(reg.manifest.actions.len(), usize::from(kind == "plex"));
     }
-    #[cfg(feature = "alternate-media-servers")]
     assert_eq!(ids, ["plex", "jellyfin", "emby"]);
-    #[cfg(not(feature = "alternate-media-servers"))]
-    assert_eq!(ids, ["plex"]);
 }
 
-#[cfg(feature = "alternate-media-servers")]
 #[test]
 fn a_standard_host_cannot_connect_optional_servers() {
     struct Standard;

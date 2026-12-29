@@ -643,8 +643,11 @@
     const links = t.links || {};
     const rt = MQ.ratingDisplay.scores(t).find(r => ['rtCritics', 'rtAudience'].includes(r.source) && r.url);
     const imdb = /^tt[0-9]+$/.test(t.imdb || '') ? t.imdb : '';
+    const onServers = t.library?.servers?.length
+      ? t.library.servers.map(s => [s.name, s.kind === 'plex' ? 'plex' : null, s.url])
+      : [['Plex', 'plex', t.library?.plex?.url]];
     const destinations = [
-      ['Plex', 'plex', t.library?.plex?.url], ['TMDB', 'tmdb', links.tmdb], ['TVDB', 'tvdb', show && links.tvdb],
+      ...onServers, ['TMDB', 'tmdb', links.tmdb], ['TVDB', 'tvdb', show && links.tvdb],
       ['IMDb', 'imdb', links.imdb], ['Rotten Tomatoes', 'rt', rt?.url], ['Trakt', 'trakt', links.trakt],
       ['Simkl', 'simkl', imdb && `https://api.simkl.com/redirect?to=Simkl&imdb=${encodeURIComponent(imdb)}`],
       ['Letterboxd', 'letterboxd', !show && links.letterboxd],
@@ -661,7 +664,7 @@
       ${scores ? html`<div class="mq-asset-ratings media-ratings">${scores}</div>` : ''}
       <dl>${facts.filter(([, v]) => String(v ?? '') !== '').map(([label, value]) => html`<div class="media-fact"><dt>${label}</dt><dd class="media-fact-value">${value}</dd></div>`)}</dl>
       ${streamingPanel(t, links.watch)}
-      ${external.length ? html`<nav class="mq-asset-links" aria-label="External title links">${external.map(([label, logo, url]) => html`<a href="${url}" aria-label="${label}" title="${label}" target="_blank" rel="noopener noreferrer"><img class="mq-service-${logo}" src="${artRoot}${logo}.svg" alt=""></a>`)}</nav>` : ''}
+      ${external.length ? html`<nav class="mq-asset-links" aria-label="External title links">${external.map(([label, logo, url]) => html`<a href="${url}" aria-label="${label}" title="${label}" target="_blank" rel="noopener noreferrer">${logo ? html`<img class="mq-service-${logo}" src="${artRoot}${logo}.svg" alt="">` : html`<span>${label}</span>`}</a>`)}</nav>` : ''}
       </section>
 
       ${readings || homepage ? html`<details class="mq-title-rating-details"><summary>Rating sources</summary>${readings}${homepage ? html`<a class="mq-link" href="${homepage}" target="_blank" rel="noopener noreferrer">Official website</a>` : ''}</details>` : ''}`;

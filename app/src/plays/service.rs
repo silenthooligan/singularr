@@ -78,6 +78,11 @@ pub const IDLE: Duration = Duration::from_secs(60);
 /// How often the readings of a server's sessions confirm which server answers, for a server that
 /// keeps a history ([`confirm_server`]): at the first reading of a start, then once a minute.
 pub const CONFIRM_EVERY: Duration = Duration::from_secs(60);
+/// Since when a server that keeps no history is followed, and when it was last read ([`Followed`]).
+pub const FOLLOWED: &str = "sessions.followed";
+/// How often that is noted, and the days without a reading after which it starts over.
+const NOTE_EVERY: Duration = Duration::from_secs(3600);
+const FOLLOWED_GAP: i64 = 7;
 /// Entries of the media server's history asked for at once, and the most pages one pass reads.
 pub const SERVER_PAGE: u32 = 500;
 pub const SERVER_PAGES_MAX: u32 = 400;
@@ -872,6 +877,38 @@ impl PlaysDeps {
     }
 }
 
+/// What is known of a server that keeps no history: its plays since it was followed, as long as it was
+/// read at least once a week.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Followed {
+    pub since: DateTime<Utc>,
+    pub read: DateTime<Utc>,
+}
+
+/// Since when a server's sessions are followed. `None`: they were never read.
+pub async fn followed(pool: &PgPool, server: &str) -> Result<Option<Followed>, sqlx::Error> {
+    Ok(markers::get(pool, server, FOLLOWED)
+        .await?
+        .and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// Note a reading of a server that keeps no history.
+async fn note_followed(pool: &PgPool, server: &str) -> Result<(), sqlx::Error> {
+    let read = Utc::now();
+    let since = followed(pool, server)
+        .await?
+        .filter(|f| (read - f.read).num_days() < FOLLOWED_GAP)
+        .map_or(read, |f| f.since);
+    let mut conn = pool.acquire().await?;
+    markers::put(
+        &mut conn,
+        server,
+        FOLLOWED,
+        &json!(Followed { since, read }),
+    )
+    .await
+}
+
 /// The housekeeping after a history pass. A failure is logged: the pass stands.
 async fn tidy_after(deps: &PlaysDeps) {
     if let Err(e) = housekeeping(deps).await {
@@ -896,6 +933,8 @@ pub struct Following {
     confirmed: Option<Instant>,
     /// The machine the server's id stood for at the last reading (its marker `plays.machine`).
     machine: Option<Value>,
+    /// When a reading of a server that keeps no history was last noted ([`NOTE_EVERY`]).
+    noted: Option<Instant>,
 }
 
 impl Default for Following {
@@ -907,6 +946,7 @@ impl Default for Following {
             failures: 0,
             confirmed: None,
             machine: None,
+            noted: None,
         }
     }
 }
@@ -965,6 +1005,14 @@ impl Following {
         self.doubt = false;
         let open = written?;
         self.follower = follower;
+        if !server.keeps_history() && self.noted.is_none_or(|t| t.elapsed() >= NOTE_EVERY) {
+            match note_followed(&deps.pool, server.id()).await {
+                Ok(()) => self.noted = Some(Instant::now()),
+                Err(e) => {
+                    tracing::warn!(server = %server.id(), error = %e, "a reading could not be noted");
+                }
+            }
+        }
         Ok(open)
     }
 }

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Singularr API",
-    "description": "Singularr, a media manager for Plex. It reads the configured integrations (the media servers, Radarr, Sonarr, the download clients, Seerr, the processing services), builds one catalog, scores every file with the policy in force, and reports. It acts on an integration only where the owner allows it (`access`): an action at read is sent by nobody. A key reads; what more it may do is its grants, chosen when the owner makes it: areas (`acquire`, `processing`, `library`, `settings`, `stats`, or `all`), each whole or narrowed to listed actions. Each operation's description names its grant. Errors are RFC 9457 problem documents. Lists take `page` and `per_page` (at most 200).",
+    "description": "Singularr, a media manager for a media server (Plex, Jellyfin or Emby). It reads the configured integrations (the media servers, Radarr, Sonarr, the download clients, Seerr, the processing services), builds one catalog, scores every file with the policy in force, and reports. It acts on an integration only where the owner allows it (`access`): an action at read is sent by nobody. A key reads; what more it may do is its grants, chosen when the owner makes it: areas (`acquire`, `processing`, `library`, `settings`, `stats`, or `all`), each whole or narrowed to listed actions. Each operation's description names its grant. Errors are RFC 9457 problem documents. Lists take `page` and `per_page` (at most 200).",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -37713,7 +37713,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/PlexLink",
-                "description": "The item on its media server, when a server pass has matched it."
+                "description": "The item on its media server, when a server pass has matched it: on Plex when Plex has it."
               },
               {
                 "type": "null"
@@ -37735,6 +37735,13 @@
               "type": "string"
             },
             "description": "A movie: the protections that guard one of its files."
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ServerLink"
+            },
+            "description": "The title on every media server that has it, one link each."
           },
           "size": {
             "type": [
@@ -45824,7 +45831,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Why the server transcoded, in its words, where it says."
+            "description": "Why the server transcoded, in its words, where it says (Jellyfin and Emby do)."
           },
           "source": {
             "oneOf": [
@@ -45898,7 +45905,7 @@
               "string",
               "null"
             ],
-            "description": "The connector type recorded when this play was observed."
+            "description": "`plex`, `jellyfin`, `emby`."
           },
           "name": {
             "type": "string"
@@ -54097,6 +54104,32 @@
           "transcode": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "ServerLink": {
+        "type": "object",
+        "description": "A title on one media server: where it opens there.",
+        "required": [
+          "server",
+          "kind",
+          "name",
+          "url"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`plex`, `jellyfin` or `emby`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "server": {
+            "type": "string",
+            "description": "The integration id."
+          },
+          "url": {
+            "type": "string"
           }
         }
       },

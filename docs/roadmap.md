@@ -1,6 +1,6 @@
 # Roadmap
 
-Singularr is built to manage a media library from one application. The public edition targets Plex, its managers and download clients. The engine uses service connectors so other editions can select their own services.
+Singularr is built to manage a media library from one application. It manages libraries for Plex, reads Jellyfin and Emby beside it, and connects to the managers, indexers and download clients a household already runs.
 
 ## Two ways to run a library
 
@@ -73,7 +73,7 @@ The milestone also includes the existing processing, metadata and platform work.
 
 - **[Product launch](https://github.com/silenthooligan/singularr/milestone/2):** every job on the roadmap
   is native: subtitles, retention, download cleanup, collections and gaps. A light theme and documentation at singularr.org. [Documentation](https://github.com/silenthooligan/singularr/issues/49)
-- **[Alternate media server editions](https://github.com/silenthooligan/singularr/milestone/6)** tracks separate distributions.
+- **[Jellyfin and Emby](https://github.com/silenthooligan/singularr/milestone/6)** are read beside Plex. Libraries managed for them, and sign-in to Singularr Requests with their accounts, come later.
 
 ## Principles
 
@@ -94,7 +94,7 @@ a time.
 
 | Job | Available in 0.4.3 | Next checks |
 |---|---|---|
-| Catalog and playback | Plex libraries, movie editions, episode files, sessions and play history | More layouts and media server adapters |
+| Catalog and playback | Plex libraries, movie editions, episode files, sessions and play history. Jellyfin and Emby libraries and sessions | More layouts, managed libraries for Jellyfin and Emby |
 | Quality | Profile editor, format and list weights, release comparison, file score and upgrade decision | Verify more release names against owner expectations |
 | Search and download | Direct indexers, supported external clients and optional managers | More provider and client combinations |
 | Import | Destination mapping, placement checks and recovery for supported movie and episode imports | Large libraries, path mapping and duplicate editions |
@@ -105,7 +105,7 @@ a time.
 
 ## Services
 
-Plex supplies media and playback. TMDB and TVDB can supply metadata. Use an external client such as qBittorrent for downloads. Direct Torznab and Newznab sources can run without Prowlarr. Radarr, Sonarr and Seerr remain optional. Tdarr is required only for Tdarr processing features.
+Plex supplies media and playback, and Jellyfin and Emby can be read beside it. TMDB and TVDB can supply metadata. Use an external client such as qBittorrent for downloads. Direct Torznab and Newznab sources can run without Prowlarr. Radarr, Sonarr and Seerr remain optional. Tdarr is required only for Tdarr processing features.
 
 ## Features to match
 
