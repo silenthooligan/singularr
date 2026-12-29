@@ -10,7 +10,7 @@ use super::video::CHANGED;
 use super::work;
 use crate::catalog::defined;
 use crate::core::journal::JournalTx;
-use crate::core::model::Area;
+use crate::core::model::{Area, Need, SINGULARR};
 use crate::core::outbox::{
     ACCESS, Act, CANCELLED, ConfirmBy, Confirmation, Deliver, Delivered, EnqueueError, Enqueued,
     FAILED, Held, Hold, NewAct, Outbox, Plan, REFUSED, Resend, UNAVAILABLE, reason,
@@ -365,6 +365,10 @@ impl Deliver for Download {
 
     fn area(&self, _act: &Act) -> Area {
         Area::Acquire
+    }
+
+    fn need<'a>(&self, _act: &'a Act) -> Need<'a> {
+        Need::act(Area::Files, SINGULARR, "subtitles")
     }
 
     // What came of it is read from the record: no person's word is needed.

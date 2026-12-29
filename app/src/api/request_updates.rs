@@ -167,10 +167,8 @@ struct IssueQuery {
     (status=200,body=Vec<RequestIssue>),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
 async fn issues(
     State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<IssueQuery>,
 ) -> AppResult<Response> {
-    caller.owner_only("Request issues")?;
     Ok(reply(
         updates::issues(&s.pool, q.after.unwrap_or_default()).await?,
     ))
@@ -191,7 +189,6 @@ async fn resolve(
     ApiPath(id): ApiPath<i64>,
     ApiJson(change): ApiJson<Resolution>,
 ) -> AppResult<Response> {
-    caller.owner_only("Request issues")?;
     if change.confirm
         && updates::resolve(&s.pool, &s.journal, &caller.actor(), id, change.request_id).await?
     {

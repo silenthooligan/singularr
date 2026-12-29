@@ -479,7 +479,12 @@ async fn request_targets_explain_missing_proof_without_using_a_live_service() {
     insert(&t.pool).await;
     let recorded = Recorded::new();
     let state = state_on(&t.pool, Journal::new(), &[], recorded.clone());
-    let (key, _) = granted(&state, "All permissions", vec![Grant::whole(Area::All)]).await;
+    let (key, _) = granted(
+        &state,
+        "Library reader",
+        vec![Grant::whole(Area::Acquire), Grant::whole(Area::Library)],
+    )
+    .await;
     let app = routes::router(state);
     let path = "/api/v1/requests/targets";
     assert_eq!(
@@ -492,7 +497,7 @@ async fn request_targets_explain_missing_proof_without_using_a_live_service() {
         problem["detail"]
             .as_str()
             .unwrap()
-            .contains("request destinations")
+            .contains("no `requests` grant")
     );
     let targets = get_ok(&app, path).await;
     assert_eq!(targets.as_array().unwrap().len(), 1);

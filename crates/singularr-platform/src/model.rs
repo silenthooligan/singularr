@@ -109,16 +109,23 @@ pub enum Area {
     Settings,
     /// Play statistics: who played what, when, where and how.
     Stats,
+    /// The files of the libraries Singularr manages: automatic search, renaming, deleting and restoring,
+    /// subtitles, and what leaves by the owner's rules.
+    Files,
+    /// The viewers' requests: deciding them, their reports and the policies.
+    Requests,
 }
 
 impl Area {
     /// The areas a route needs: every one but `all`.
-    pub const EACH: [Area; 5] = [
+    pub const EACH: [Area; 7] = [
         Area::Acquire,
         Area::Processing,
         Area::Library,
         Area::Settings,
         Area::Stats,
+        Area::Files,
+        Area::Requests,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -129,6 +136,8 @@ impl Area {
             Area::Library => "library",
             Area::Settings => "settings",
             Area::Stats => "stats",
+            Area::Files => "files",
+            Area::Requests => "requests",
         }
     }
 

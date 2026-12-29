@@ -650,7 +650,12 @@ async fn an_original_comes_back_and_is_not_replaced_again() {
 
     let app = routes::router(fx.st.clone());
     let undo = format!("/api/v1/acquire/replacements/{act}/undo");
-    let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::All)]).await;
+    let (token, _) = granted(
+        &fx.st,
+        "operator",
+        vec![Grant::whole(Area::Acquire), Grant::whole(Area::Library)],
+    )
+    .await;
     let key = [("authorization", token.as_str())];
     let (status, _, _) = call(&app, "POST", &undo, &key, None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

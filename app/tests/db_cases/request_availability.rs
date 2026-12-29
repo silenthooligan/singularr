@@ -148,7 +148,7 @@ async fn reports_are_personal_owner_resolved_and_publish_once_even_if_intake_is_
     let (key, _) = super::super::granted(
         &fx.st,
         "Key",
-        vec![super::super::Grant::whole(super::super::Area::All)],
+        vec![super::super::Grant::whole(super::super::Area::Acquire)],
     )
     .await;
     let key = [("authorization", key.as_str())];

@@ -373,11 +373,7 @@ async fn save_policy(
 /// Read the current household approval rules, groups and viewer overrides.
 #[utoipa::path(get, path="/api/v1/requests/policies",tag="requests",responses(
     (status=200,body=ApprovalSettings),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
-async fn approval_settings(
-    State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
-) -> AppResult<Response> {
-    caller.owner_only("Request policies")?;
+async fn approval_settings(State(state): State<AppState>) -> AppResult<Response> {
     Ok(reply(approvals::settings(&state.pool).await?))
 }
 
@@ -390,7 +386,6 @@ async fn save_approval_settings(
     Extension(caller): Extension<Caller>,
     ApiJson(change): ApiJson<ApprovalChange>,
 ) -> AppResult<Response> {
-    caller.owner_only("Request policies")?;
     change.policy.validate().map_err(AppError::bad_request)?;
     match approvals::save(&state.pool, &state.journal, &caller.actor(), change).await? {
         Some(saved) => Ok(reply(saved)),
@@ -407,10 +402,8 @@ async fn save_approval_settings(
     (status=401,body=ProblemDoc),(status=403,body=ProblemDoc),(status=404,body=ProblemDoc)))]
 async fn approval_receipt(
     State(state): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<Response> {
-    caller.owner_only("Request policies")?;
     let decision = approvals::receipt(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found("No policy decision was recorded for this request."))?;
@@ -422,11 +415,7 @@ async fn approval_receipt(
     request_body=RequestSimulation,responses(
         (status=200,body=RequestDecision),(status=400,body=ProblemDoc),
         (status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
-async fn simulate_policy(
-    Extension(caller): Extension<Caller>,
-    ApiJson(draft): ApiJson<RequestSimulation>,
-) -> AppResult<Response> {
-    caller.owner_only("Request policy preview")?;
+async fn simulate_policy(ApiJson(draft): ApiJson<RequestSimulation>) -> AppResult<Response> {
     let decision = draft
         .policy
         .decide(&draft.scenario)

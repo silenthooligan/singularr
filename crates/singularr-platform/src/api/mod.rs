@@ -313,7 +313,7 @@ async fn keys_list(
     Ok(Json(Listing::new(auth::list_keys(&state.pool).await?)))
 }
 
-/// Create an API key with its grants: areas (`acquire`, `processing`, `library`, `settings`,
+/// Create an API key with its grants: areas (`acquire`, `processing`, `library`, `files`, `requests`, `settings`,
 /// `stats`, or `all`), each whole or narrowed to listed actions of its integrations and of
 /// Singularr itself (`GET /api/v1/keys/grants`). The key reads whatever its grants. The secret
 /// is in this answer and nowhere else.

@@ -406,6 +406,12 @@ pub trait Deliver: Send + Sync + 'static {
         Area::Processing
     }
 
+    /// The grant a key's act needs when it goes out: its integration and action in its area. An act a
+    /// route lets a key ask for under a change of the app's own needs that change.
+    fn need<'a>(&self, act: &'a Act) -> Need<'a> {
+        Need::act(self.area(act), &act.integration, &act.action)
+    }
+
     /// Some domain receipts require independent native evidence.
     fn accepts_manual_confirmation(&self, _act: &Act) -> bool {
         true
@@ -905,13 +911,9 @@ impl Outbox {
         }
         // A key's act goes out only while the key may still ask it: it was granted at its route,
         // and is asked again here for every act it set off (a run's hand-off, its hand-back).
-        if let Some(held) = Self::key_hold(
-            &self.pool,
-            &act.actor,
-            Need::act(d.area(&act), &act.integration, &act.action),
-        )
-        .await
-        .map_err(db)?
+        if let Some(held) = Self::key_hold(&self.pool, &act.actor, d.need(&act))
+            .await
+            .map_err(db)?
         {
             return self.refuse(&act, &held.error, &held.class).await;
         }

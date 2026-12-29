@@ -234,10 +234,8 @@ async fn check_list(
     (status=200,body=NativeBacklog),(status=400,body=ProblemDoc),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
 pub(super) async fn backlog(
     State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiQuery(q): ApiQuery<BacklogQuery>,
 ) -> AppResult<impl IntoResponse> {
-    caller.owner_only("Native backlog")?;
     let kind = TitleKind::Movie;
     let libraries = native_libraries(&s.pool, kind).await?;
     let page = q.page.unwrap_or(1);

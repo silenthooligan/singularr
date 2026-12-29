@@ -364,7 +364,6 @@ async fn request_targets(
     State(s): State<AppState>,
     Extension(caller): Extension<Caller>,
 ) -> AppResult<Response> {
-    caller.owner_only("Request targets")?;
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(request_targets::list(&s, &caller).await?),
@@ -375,11 +374,7 @@ async fn request_targets(
 /// Read the owner's four destination settings. A missing library means no saved selection.
 #[utoipa::path(get,path="/api/v1/requests/targets/bindings",tag="requests",responses(
     (status=200,body=[TargetBinding]),(status=401,body=ProblemDoc),(status=403,body=ProblemDoc)))]
-async fn target_bindings(
-    State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
-) -> AppResult<Response> {
-    caller.owner_only("Request targets")?;
+async fn target_bindings(State(s): State<AppState>) -> AppResult<Response> {
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(targets::bindings(&s.pool).await?),
@@ -397,7 +392,6 @@ async fn bind_target(
     Extension(caller): Extension<Caller>,
     ApiJson(change): ApiJson<TargetChange>,
 ) -> AppResult<Response> {
-    caller.owner_only("Request targets")?;
     if !matches!(change.kind.as_str(), "movie" | "show")
         || !change.confirm
         || change.revision < 1

@@ -1185,13 +1185,20 @@ async fn approval_selects_the_first_release_for_this_viewers_movie() {
         format!("/api/v1/requests/intents/{id}/approve?edition=extended&editionLabel=Extended");
     let (status, _, _) = call(&fx.app, "POST", &path, &[("authorization", &reader)], None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, answer) = act(
-        &fx.app,
-        id,
-        "approve?edition=extended&editionLabel=Extended",
-        None,
-    )
-    .await;
+    // A key that settles reports decides nothing. One that decides does what the owner can.
+    let grant = |change: &str| {
+        let singularr = singularr::core::model::SINGULARR;
+        vec![super::Grant::only(
+            super::Area::Requests,
+            &[(singularr, &[change])],
+        )]
+    };
+    let (reports, _) = super::granted(&fx.st, "Reports", grant("reports")).await;
+    let (status, _, _) = call(&fx.app, "POST", &path, &[("authorization", &reports)], None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (decides, _) = super::granted(&fx.st, "Phone", grant("decisions")).await;
+    let (status, _, answer) =
+        call(&fx.app, "POST", &path, &[("authorization", &decides)], None).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["edition"], "Extended", "{answer}");
     reader_sees_status(&fx.app, &reader, id, "approved", "Extended").await;

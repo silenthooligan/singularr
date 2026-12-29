@@ -567,11 +567,11 @@ async fn nothing_goes_while_something_is_not_known_or_not_allowed() {
 /// The rules are the owner's alone, saved over the revision they were read at, and refused when they
 /// name no reason.
 #[tokio::test]
-async fn only_the_owner_sets_the_rules() {
+async fn a_key_needs_the_files_grant_for_the_rules() {
     let Some((fx, _top, _worker)) = setup("retention_owner").await else {
         return;
     };
-    let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::All)]).await;
+    let (token, _) = granted(&fx.st, "operator", vec![Grant::whole(Area::Acquire)]).await;
     let key = [("authorization", token.as_str())];
     let app = routes::router(fx.st.clone());
     let body = json!({"revision": 0, "mode": "on", "scope": "requested", "watchedDays": 3,

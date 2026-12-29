@@ -26,11 +26,9 @@ pub(super) struct FilesQuery {
         (status = 404, description = "No such library, or a title the catalog does not hold", body = ProblemDoc)))]
 pub(super) async fn read(
     State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<FilesQuery>,
 ) -> AppResult<impl IntoResponse> {
-    caller.owner_only("Library files")?;
     let deps = crate::api::imports::deps(&s)?;
     let files = changes::read(&deps, &id, q.kind, q.tmdb, q.season).await?;
     Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(files)))
@@ -60,7 +58,6 @@ pub(super) async fn change(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<FileChangeAsk>,
 ) -> AppResult<Response> {
-    caller.owner_only("Library files")?;
     let deps = crate::api::imports::deps(&s)?;
     let queued = changes::ask(&deps, &id, body, &caller.actor()).await?.len();
     Ok((StatusCode::ACCEPTED, Json(FileChangesQueued { queued })).into_response())
@@ -125,11 +122,9 @@ struct FileChangeRow {
         (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 pub(super) async fn list(
     State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<ChangesQuery>,
 ) -> AppResult<impl IntoResponse> {
-    caller.owner_only("Library files")?;
     let page = q.page.unwrap_or(1);
     if page == 0 || q.kind.is_some() != q.tmdb.is_some() {
         return Err(AppError::bad_request(
@@ -209,7 +204,6 @@ pub(super) async fn undo(
     Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
 ) -> AppResult<StatusCode> {
-    caller.owner_only("Library files")?;
     let deps = crate::api::imports::deps(&s)?;
     changes::restore(&deps, &id, &caller.actor()).await?;
     Ok(StatusCode::ACCEPTED)
@@ -225,10 +219,8 @@ pub(super) async fn undo(
         (status = 404, description = "No such subtitle", body = ProblemDoc)))]
 pub(super) async fn remove_subtitle(
     State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<i64>,
 ) -> AppResult<StatusCode> {
-    caller.owner_only("Library subtitles")?;
     let deps = crate::api::imports::deps(&s)?;
     subtitles::remove(&deps, id).await?;
     Ok(StatusCode::ACCEPTED)

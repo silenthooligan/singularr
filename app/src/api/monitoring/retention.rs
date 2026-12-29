@@ -128,11 +128,7 @@ async fn shown(pool: &PgPool, library: &DefinedLibrary) -> AppResult<LibraryRete
 #[utoipa::path(get, path = "/api/v1/acquire/retention", tag = "acquire",
     responses((status = 200, body = RetentionLibraries), (status = 401, body = ProblemDoc),
         (status = 403, body = ProblemDoc)))]
-pub(super) async fn libraries(
-    State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
-) -> AppResult<impl IntoResponse> {
-    caller.owner_only("Removal rules")?;
+pub(super) async fn libraries(State(s): State<AppState>) -> AppResult<impl IntoResponse> {
     let mut libraries = Vec::new();
     for kind in [TitleKind::Movie, TitleKind::Show] {
         for library in native_libraries(&s.pool, kind).await? {
@@ -184,7 +180,6 @@ pub(super) async fn put(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<RetentionRequest>,
 ) -> AppResult<Response> {
-    caller.owner_only("Removal rules")?;
     let actor = caller.actor();
     let to = Rules {
         mode: body.mode,
@@ -299,11 +294,9 @@ struct RetentionTitle {
         (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc)))]
 pub(super) async fn list(
     State(s): State<AppState>,
-    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<RetentionTitlesQuery>,
 ) -> AppResult<impl IntoResponse> {
-    caller.owner_only("Removal rules")?;
     let page = q.page.unwrap_or(1);
     let show = q.show.as_deref().unwrap_or("leaving");
     if page == 0 || !["leaving", "removed", "kept"].contains(&show) {
@@ -408,7 +401,6 @@ pub(super) async fn keep(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<RetentionScope>,
 ) -> AppResult<StatusCode> {
-    caller.owner_only("Removal rules")?;
     let (actor, of) = (caller.actor(), body.of(&id));
     let mut tx = s.journal.begin(&s.pool).await?;
     if rules::read(tx.conn(), &id).await?.is_none() {
@@ -441,7 +433,6 @@ pub(super) async fn release(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<RetentionScope>,
 ) -> AppResult<StatusCode> {
-    caller.owner_only("Removal rules")?;
     let (actor, of) = (caller.actor(), body.of(&id));
     let mut tx = s.journal.begin(&s.pool).await?;
     if let Some(title) = titles::release(tx.conn(), of).await? {

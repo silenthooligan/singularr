@@ -127,7 +127,10 @@ async fn policies_are_owner_only_versioned_and_independent_of_admission() {
     let (key, _) = super::super::granted(
         &fx.st,
         "Key",
-        vec![super::super::Grant::whole(super::super::Area::All)],
+        vec![
+            super::super::Grant::whole(super::super::Area::Acquire),
+            super::super::Grant::whole(super::super::Area::Library),
+        ],
     )
     .await;
     let key = [("authorization", key.as_str())];
@@ -1100,7 +1103,10 @@ async fn request_targets_render_and_check_the_form_again_before_recording() {
     let (key, _) = super::super::granted(
         &fx.st,
         "Key",
-        vec![super::super::Grant::whole(super::super::Area::All)],
+        vec![
+            super::super::Grant::whole(super::super::Area::Acquire),
+            super::super::Grant::whole(super::super::Area::Library),
+        ],
     )
     .await;
     let key = [("authorization", key.as_str())];

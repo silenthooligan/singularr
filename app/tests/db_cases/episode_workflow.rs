@@ -214,7 +214,12 @@ async fn episode_workflow_outbox_keeps_one_file_and_only_plex_can_mark_it_availa
     record_sonarr_episode(&read);
     let st = services(&t, read.clone(), true, Some("act"));
     let second = services(&t, read.clone(), true, Some("act"));
-    let (key, _) = granted(&st, "Episode check", vec![Grant::whole(Area::All)]).await;
+    let (key, _) = granted(
+        &st,
+        "Episode check",
+        vec![Grant::whole(Area::Acquire), Grant::whole(Area::Library)],
+    )
+    .await;
     let app = routes::router(st.clone());
     let peer = routes::router(second);
     let url = format!("/api/v1/requests/intents/{id}/episode");
