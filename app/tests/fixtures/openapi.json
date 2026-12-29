@@ -6721,6 +6721,121 @@
         }
       }
     },
+    "/api/v1/integrations/{id}/collection": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "The indexers of a manager whose newest releases are collected. Asks nothing of the manager.",
+        "description": "**Grant:** `settings`, whole or narrowed.",
+        "operationId": "integration_collection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedCollection"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Choose the indexers of a manager whose newest releases are collected.",
+        "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: indexers`.",
+        "operationId": "choose_integration_collection",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManagedChoice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedCollection"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/integrations/{id}/indexers": {
       "get": {
         "tags": [
@@ -39762,6 +39877,101 @@
             "type": "integer",
             "format": "int32",
             "description": "The version of the rule that decided."
+          }
+        }
+      },
+      "ManagedChoice": {
+        "type": "object",
+        "required": [
+          "indexers",
+          "known",
+          "intervalMinutes"
+        ],
+        "properties": {
+          "indexers": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The indexers to collect from, by their numbers in the manager."
+          },
+          "intervalMinutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "10 to 1440."
+          },
+          "known": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The ones the choice was made over: another change since is refused."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ManagedCollection": {
+        "type": "object",
+        "description": "The indexers of one manager whose newest releases are collected, and how often.",
+        "required": [
+          "intervalMinutes",
+          "indexers"
+        ],
+        "properties": {
+          "indexers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ManagedSource"
+            }
+          },
+          "intervalMinutes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The least time between two reads of one indexer."
+          }
+        }
+      },
+      "ManagedSource": {
+        "type": "object",
+        "description": "One indexer read through its manager, and how its last read went.",
+        "required": [
+          "indexer",
+          "name",
+          "coverage",
+          "releases"
+        ],
+        "properties": {
+          "coverage": {
+            "type": "string"
+          },
+          "indexer": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its number in the manager."
+          },
+          "lastSuccess": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "nextCheck": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "releases": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Releases kept from it."
           }
         }
       },

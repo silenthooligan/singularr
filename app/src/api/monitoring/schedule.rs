@@ -95,9 +95,9 @@ async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCoun
         "SELECT (SELECT count(DISTINCT tmdb_id) FROM native_monitoring
                  WHERE library_id=$1 AND kind=$2) AS monitored,
             (SELECT count(*) FROM native_search_titles WHERE library_id=$1) AS read,
-            count(*) FILTER (WHERE wanted AND NOT upgrade) AS missing,
+            count(*) FILTER (WHERE wanted AND NOT upgrade AND {out}) AS missing,
             count(*) FILTER (WHERE wanted AND upgrade) AS upgrades,
-            count(*) FILTER (WHERE wanted AND live_at IS NULL) AS waiting,
+            count(*) FILTER (WHERE wanted AND live_at IS NULL AND {out}) AS waiting,
             count(*) FILTER (WHERE wanted AND outcome='trial') AS trial,
             count(*) FILTER (WHERE outcome='taken' AND checked_at>now()-interval '7 days') AS taken,
             (SELECT count(*) FROM native_live_searches
@@ -113,7 +113,8 @@ async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCoun
              WHERE library_id=$1 AND {DELETED}) AS deleted,
             (SELECT coalesce(sum(bytes),0)::bigint FROM native_file_changes
              WHERE library_id=$1 AND {DELETED}) AS deleted_bytes
-         FROM native_search_checks WHERE library_id=$1"
+         FROM native_search_checks WHERE library_id=$1",
+        out = schedule::is_out()
     )))
     .bind(library)
     .bind(kind)
@@ -174,10 +175,11 @@ pub(super) async fn schedules(State(s): State<AppState>) -> AppResult<impl IntoR
         }
     }
     let mut sources = Vec::new();
-    let direct: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT FROM native_indexers WHERE enabled)")
-            .fetch_one(&s.pool)
-            .await?;
+    let direct: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM native_indexers WHERE enabled AND connector IS NULL)",
+    )
+    .fetch_one(&s.pool)
+    .await?;
     if direct {
         sources.push("direct");
     }

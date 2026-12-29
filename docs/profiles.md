@@ -174,14 +174,14 @@ Open **Downloads → Wanted**. **Automatic search** lists each library Singularr
 
 | Setting | What it does |
 | --- | --- |
-| Live source | Asked when no collected release fits. New releases from your feeds are always checked first and use no live search. Requests and failed downloads also use this source once, in every mode. |
+| Live source | Asked when no collected release fits. New releases from your feeds and from the indexers chosen in Prowlarr are always checked first and use no live search. An episode's is taken from the start of its air date. Requests and failed downloads also use this source once, in every mode. |
 | Live searches per day | The limit in any 24 hours, spread over the day. A restart does not reset it. A source that does not answer uses a search. |
 | Hours between repeats | The shortest wait before the live source is asked for the same title again. Titles out for up to three days repeat after 6 hours, and up to two weeks after 24 hours, unless your setting is shorter. |
 | Search for | Missing titles alone, or upgrades too: held movies and episodes below the cutoff quality or the cutoff score of the library's quality profile. A profile with no cutoff looks for its best quality only. A file whose quality is not in the profile counts when its resolution is below every quality in it. Missing titles always go first. Protected titles are never searched for upgrades. |
 
 A search never replaces a file. A better file waits until you confirm it, or the library [replaces it automatically](#replace-files-automatically). A title already in the queue, sent within a day or just imported is skipped. So is a release that was taken before and refused, failed or removed at import. Searches stop while integration sync is off, after a restore until you resume the workspace, and for an archived library. Choosing **Off** also stops a search that is on its way before it sends anything.
 
-Scripts can read `GET /api/v1/acquire/schedules` and `GET /api/v1/acquire/schedules/{library}/results`, and save with `PUT /api/v1/acquire/schedules/{library}` and the revision last read. These need the owner's session. An API key cannot read or change them.
+Scripts can read `GET /api/v1/acquire/schedules` and `GET /api/v1/acquire/schedules/{library}/results`, and save with `PUT /api/v1/acquire/schedules/{library}` and the revision last read. An API key needs the `files` grant for them.
 
 ## Replace files automatically
 
@@ -207,7 +207,7 @@ Every kept file is checked about every 6 hours. One that is missing or damaged s
 
 Setting the library back to **Confirm each one** also stops a replacement that has not reached the placement worker.
 
-Scripts can read `GET /api/v1/acquire/schedules/{library}/replacements` and bring an original back with `POST /api/v1/acquire/replacements/{act}/undo`, with the owner's session.
+Scripts can read `GET /api/v1/acquire/schedules/{library}/replacements` and bring an original back with `POST /api/v1/acquire/replacements/{act}/undo`, with the owner's session or a key with the `files` grant.
 
 ## Rename or delete files
 
@@ -227,7 +227,7 @@ In a library Singularr manages, open the title and choose **Rename or delete** b
 
 **Downloads → Wanted → Deleted files** lists every deletion a library still keeps.
 
-Scripts can read `GET /api/v1/acquire/libraries/{library}/files` and send the files with their `review` to `POST /api/v1/acquire/libraries/{library}/files/changes`, with the owner's session. `POST /api/v1/acquire/file-changes/{id}/undo` takes a change back.
+Scripts can read `GET /api/v1/acquire/libraries/{library}/files` and send the files with their `review` to `POST /api/v1/acquire/libraries/{library}/files/changes`, with the owner's session or a key with the `files` grant. `POST /api/v1/acquire/file-changes/{id}/undo` takes a change back.
 
 ## Import a finished download by hand
 

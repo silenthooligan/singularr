@@ -27,6 +27,7 @@ pub const MANIFEST: Manifest = Manifest {
         "Sync profiles",
         "Indexer availability",
         "Movie and episode release search",
+        "Newest releases of the chosen indexers",
     ],
     env_prefixes: &["PROWLARR"],
     secret: SecretSpec {
@@ -182,6 +183,10 @@ impl IndexerSource for Prowlarr {
 
     async fn search(&self, query: &IndexerQuery) -> Result<IndexerPage, EngineError> {
         search::lookup(self.search.as_ref(), query).await
+    }
+
+    async fn newest(&self, indexer: i64, limit: usize) -> Result<IndexerPage, EngineError> {
+        search::newest(self.search.as_ref(), indexer, limit).await
     }
 
     async fn inventory(&self) -> Result<IndexerInventory, EngineError> {

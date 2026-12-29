@@ -6,7 +6,9 @@
 use super::auto::{Fx, adds, decided, found, grabs, hook, offer, setup};
 use super::*;
 use crate::{Area, Grant, granted};
+use singularr::acquire::inbox;
 use singularr::acquire::schedule::{self, Settings};
+use singularr::engines::feeds::Sources;
 use singularr::workflows::scheduled::{self, Passed};
 
 const TMDB_TV: &str = "https://api.themoviedb.org/3/tv/1396?";
@@ -601,5 +603,268 @@ async fn the_schedule_is_the_owners_and_keeps_its_revision() {
     assert_eq!(events.len(), 2, "{events:?}");
     assert_eq!(events[0]["before"], Value::Null);
     assert_eq!(events[1]["before"]["mode"], "on");
+    fx.t.drop_db().await;
+}
+
+const COLLECTION: &str = "/api/v1/integrations/prowlarr/collection";
+
+/// Choose the indexers of Prowlarr to collect from, as the owner's page does.
+async fn choose(fx: &Fx, indexers: &[i64], known: &[i64], minutes: i32) -> (StatusCode, Value) {
+    let body = json!({"indexers": indexers, "known": known, "intervalMinutes": minutes});
+    let (status, _, answer) =
+        call(&fx.app, "PUT", COLLECTION, &OWNER, Some(&body.to_string())).await;
+    (status, answer)
+}
+
+/// The collection job over the state's own connection to Prowlarr.
+fn collector(fx: &Fx) -> inbox::Collector {
+    inbox::Collector {
+        pool: fx.t.pool.clone(),
+        config: fx.st.config.clone(),
+        sources: Sources::beside(fx.st.engines.indexers.clone()),
+    }
+}
+
+async fn due(pool: &PgPool) {
+    sqlx::query("UPDATE release_collectors SET next_at=now()")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// The reads of an indexer's newest releases Prowlarr was sent.
+fn newest_read(fx: &Fx) -> Vec<String> {
+    let mut urls = fx.recorded.urls_seen();
+    urls.retain(|u| u.contains("/api/v1/search?") && u.contains("query=&"));
+    urls
+}
+
+/// The newest releases of a chosen indexer of Prowlarr come in without a word searched, and the
+/// one a library waits for is taken from them. Only the chosen indexer is read, as often as set.
+#[tokio::test]
+async fn new_releases_come_in_through_prowlarr_without_a_search() {
+    let Some(fx) = setup("prowlarr_newest").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    plan(&fx, "films", "on", "none", 50).await;
+    let none = get_ok(&fx.app, COLLECTION).await;
+    assert_eq!(none, json!({"intervalMinutes": 15, "indexers": []}));
+
+    let (status, chosen) = choose(&fx, &[1], &[], 15).await;
+    assert_eq!(status, StatusCode::OK, "{chosen}");
+    assert_eq!(chosen["indexers"][0]["name"], "Both", "{chosen}");
+    let collector = collector(&fx);
+    assert_eq!(collector.collect().await.unwrap(), 1);
+    let read = newest_read(&fx);
+    assert_eq!(read.len(), 1, "{read:?}");
+    assert!(read[0].contains("indexerIds=1&"), "{read:?}");
+    let after = get_ok(&fx.app, COLLECTION).await;
+    let row = &after["indexers"][0];
+    assert_eq!(row["indexer"], 1, "{after}");
+    assert_eq!(row["releases"], 3, "{after}");
+    assert!(row["lastSuccess"].is_string(), "{after}");
+    let next: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(row["nextCheck"].clone()).unwrap();
+    let minutes = (next - chrono::Utc::now()).num_minutes();
+    assert!((14..=15).contains(&minutes), "{after}");
+    // Not due again yet.
+    assert_eq!(collector.collect().await.unwrap(), 0);
+
+    let running = acts_runtime(&fx.st);
+    let pass = pass_once(&fx).await;
+    running.stop().await;
+    assert_eq!((pass.collected, pass.taken), (1, 1), "{pass:?}");
+    assert_eq!((grabs(pool).await, adds(&fx.recorded)), (1, 1));
+    assert_eq!(asked_live(&fx), newest_read(&fx).len());
+
+    // It is no direct indexer: the list of those, and their searches, leave it out.
+    let direct = get_ok(&fx.app, "/api/v1/indexers").await;
+    assert!(!direct.to_string().contains("Both"), "{direct}");
+    let (sources, errors) = fx
+        .st
+        .engines
+        .feeds
+        .active(pool, &fx.st.config, true)
+        .await
+        .unwrap();
+    assert_eq!((sources.len(), errors.len()), (1, 0));
+    // The address of a release holds Prowlarr's key: it is kept sealed.
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM release_observations WHERE to_jsonb(release_observations)::text LIKE '%apikey%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 0);
+    fx.t.drop_db().await;
+}
+
+/// A choice is made over the one that was read, among the indexers Prowlarr lists. An indexer
+/// left out goes with what was collected from it, and the others keep theirs.
+#[tokio::test]
+async fn the_choice_of_prowlarrs_indexers_is_checked_and_replaced_whole() {
+    let Some(fx) = setup("prowlarr_choice").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    for (indexers, minutes) in [(&[9][..], 15), (&[1][..], 9), (&[1][..], 1441)] {
+        let (status, answer) = choose(&fx, indexers, &[], minutes).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    }
+    let other = COLLECTION.replace("prowlarr", "jackett");
+    let (status, _, answer) = call(&fx.app, "GET", &other, &OWNER, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+
+    assert_eq!(choose(&fx, &[1, 2], &[], 15).await.0, StatusCode::OK);
+    let (status, answer) = choose(&fx, &[3], &[], 15).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(collector(&fx).collect().await.unwrap(), 2);
+    let kept = |answer: &Value| {
+        answer["indexers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["indexer"].as_i64().unwrap(),
+                    i["releases"].as_i64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let both = get_ok(&fx.app, COLLECTION).await;
+    assert_eq!(kept(&both), [(1, 3), (2, 1)]);
+    let (status, one) = choose(&fx, &[2, 3], &[1, 2], 60).await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    assert_eq!(one["intervalMinutes"], 60, "{one}");
+    assert_eq!(kept(&one), [(3, 0), (2, 1)]);
+    let limits: Vec<i32> = sqlx::query_scalar("SELECT daily_limit FROM release_collectors")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    assert_eq!(limits, [28, 28]);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM release_observations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
+    fx.t.drop_db().await;
+}
+
+/// A read that fails says why on the page, waits for its next turn, and leaves the other
+/// sources alone. A tracker that asks for a pause is not asked again during it.
+#[tokio::test]
+async fn a_failed_read_through_prowlarr_says_why_and_waits() {
+    let Some(fx) = setup("prowlarr_failed").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    assert_eq!(choose(&fx, &[1], &[], 15).await.0, StatusCode::OK);
+    let collector = collector(&fx);
+    let coverage = || async {
+        let now = get_ok(&fx.app, COLLECTION).await;
+        now["indexers"][0]["coverage"].as_str().unwrap().to_string()
+    };
+    // The whole address of the read, over the fixture's answer to every search.
+    assert_eq!(collector.collect().await.unwrap(), 1);
+    let at = newest_read(&fx).remove(0);
+    for (status, body, says) in [
+        (200, "[]", "Nothing returned"),
+        (400, "{}", "Off or paused in the indexer manager"),
+        (500, "{}", "Feed unavailable"),
+        (429, "{}", "Allowance or tracker cooldown"),
+    ] {
+        fx.recorded.answer(Method::Get, &at, status, body);
+        due(pool).await;
+        assert_eq!(collector.collect().await.unwrap(), 0, "{says}");
+        assert_eq!(coverage().await, says);
+        assert_eq!(collector.collect().await.unwrap(), 0, "it waits its turn");
+    }
+    let asked = newest_read(&fx).len();
+    due(pool).await;
+    assert_eq!(collector.collect().await.unwrap(), 0);
+    assert_eq!(newest_read(&fx).len(), asked, "asked during the pause");
+
+    // Prowlarr is no longer connected: its indexers wait, and a feed beside them is read.
+    let gone = inbox::Collector {
+        pool: pool.clone(),
+        config: fx.st.config.clone(),
+        sources: Sources::default(),
+    };
+    due(pool).await;
+    assert_eq!(gone.collect().await.unwrap(), 0);
+    assert_eq!(coverage().await, "Indexer manager not connected");
+    fx.t.drop_db().await;
+}
+
+/// A release of an episode is taken from the start of its air date when it comes in by itself.
+/// Nobody is asked for one before that day has ended everywhere, and one dated tomorrow waits.
+#[tokio::test]
+async fn an_episode_is_taken_on_its_air_date_when_its_release_comes_in() {
+    let Some(fx) = setup("scheduled_air_date").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    show_record(&fx);
+    let today = chrono::Utc::now().date_naive();
+    let mut season: Value = serde_json::from_str(&fixture("tmdb_tv_1396_season_1.json")).unwrap();
+    for (i, on) in [
+        today - chrono::Days::new(30),
+        today,
+        today + chrono::Days::new(1),
+    ]
+    .iter()
+    .enumerate()
+    {
+        season["episodes"][i]["id"] = json!(60101 + i);
+        season["episodes"][i]["air_date"] = json!(on.to_string());
+    }
+    fx.recorded.answer(
+        Method::Get,
+        "https://api.themoviedb.org/3/tv/1396/season/1",
+        200,
+        &season.to_string(),
+    );
+    monitor(pool, "series", "show", 1396, true).await;
+    let episode = |n: i32| {
+        offer(
+            &format!("ep-{n}"),
+            &format!("Breaking.Bad.S01E0{n}.1080p.WEB-DL.x265-GRP"),
+            None,
+            Some(auto::SHOW_TVDB),
+        )
+    };
+    plan(&fx, "series", "on", "prowlarr", 50).await;
+    let running = acts_runtime(&fx.st);
+    let first = pass_once(&fx).await;
+    assert_eq!((first.live, first.taken), (1, 1), "{first:?}");
+    // One search of an episode may ask the source in more than one way.
+    let asked = asked_live(&fx);
+    assert!(asked > 0);
+    // The day's spacing over, the live source is still asked for no other.
+    sqlx::query("UPDATE native_live_searches SET asked_at=asked_at-interval '2 hours'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(pass_once(&fx).await.live, 0);
+    assert_eq!(asked_live(&fx), asked);
+    let row = get_ok(&fx.app, SCHEDULES).await;
+    let counts = &row["libraries"][1]["counts"];
+    assert_eq!(counts["waiting"], 0, "{row}");
+
+    found(&fx, vec![episode(2), episode(3)]).await;
+    let second = pass_once(&fx).await;
+    running.stop().await;
+    assert_eq!((second.collected, second.taken), (1, 1), "{second:?}");
+    let taken: Vec<i32> =
+        sqlx::query_scalar("SELECT unnest(episodes) FROM native_grabs ORDER BY act_id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(taken, [1, 2]);
+    assert_eq!(asked_live(&fx), asked);
     fx.t.drop_db().await;
 }

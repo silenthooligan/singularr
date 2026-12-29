@@ -90,6 +90,13 @@ pub const GATES: &[Gate] = &[
         Does::Change("indexers"),
     ),
     gate_of("get", "/release-inbox/changes", ACQUIRE, Does::Read),
+    gate_of("get", "/integrations/{id}/collection", SETTINGS, Does::Read),
+    gate_of(
+        "put",
+        "/integrations/{id}/collection",
+        SETTINGS,
+        Does::Change("indexers"),
+    ),
     gate_of("get", "/indexers", SETTINGS, Does::Read),
     gate_of(
         "post",
@@ -864,7 +871,11 @@ pub const CHANGES: &[(Area, &str, &str)] = &[
     (Area::Library, "home-movies", "Annotate home movies"),
     (Area::Library, "jobs", "Run jobs"),
     (Area::Settings, "settings", "Change settings"),
-    (Area::Settings, "indexers", "Manage direct indexers"),
+    (
+        Area::Settings,
+        "indexers",
+        "Manage indexers and what they collect",
+    ),
     (Area::Settings, "access", "Change integration access"),
     (Area::Settings, "profiles", "Change quality profiles"),
     (Area::Settings, "naming", "Change naming"),

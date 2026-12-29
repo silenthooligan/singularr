@@ -244,6 +244,12 @@ def check(browser, base, width):
                      "shows":True,"episodes":True,"automatic":False,"interactive":False,"unavailableUntil":"2070-01-01T00:00:00Z"}]}
     for i in range(8, 13):
         answers[api_path]["indexers"].append(dict(answers[api_path]["indexers"][0], id=i, name="Archive " + str(i)))
+    collect_path = "integrations/media-indexers/collection"
+    answers[collect_path] = {"intervalMinutes": 15, "indexers": [
+        {"indexer": 5, "name": "Movie source", "coverage": "Overlap observed", "lastSuccess": "2026-12-14T09:00:00Z",
+         "nextCheck": "2026-12-14T09:15:00Z", "releases": 120},
+        {"indexer": 99, "name": "Old source", "coverage": "Off or paused in the indexer manager", "lastSuccess": None,
+         "nextCheck": "2026-12-14T09:15:00Z", "releases": 0}]}
     # Start a fresh page with the new inventory. A same-document navigation
     # can consume the open parameter before a subsequent reload.
     page.goto("about:blank")
@@ -261,6 +267,44 @@ def check(browser, base, width):
     search_indexers.fill("")
     expect(region.get_by_text("Movie source", exact=True)).to_be_visible()
     capture("indexer-inventory")
+    # New releases: the choice of indexers and how often each is read, saved together.
+    bar = region.locator("[data-collection]")
+    save = bar.get_by_role("button", name="Save", exact=True)
+    box = lambda name: region.get_by_role("checkbox", name="New releases from " + name, exact=True)
+    expect(box("Movie source")).to_be_checked()
+    expect(box("TV source")).not_to_be_checked()
+    expect(region.get_by_text("Not in Prowlarr")).to_be_visible()
+    expect(region.get_by_text("Off or paused in the indexer manager")).to_be_visible()
+    expect(bar).to_contain_text("2 indexers, 96 reads a day each")
+    expect(save).to_be_disabled()
+    box("Old source").uncheck()
+    box("TV source").check()
+    bar.get_by_role("combobox").select_option("30")
+    expect(bar).to_contain_text("2 indexers, 48 reads a day each")
+    sent = []
+    def collection(route):
+        if route.request.method == "GET":
+            return route.fallback()
+        sent.append(route.request.post_data_json)
+        answers[collect_path] = {"intervalMinutes": 30, "indexers": [
+            {"indexer": n, "name": name, "coverage": "Awaiting first collection", "lastSuccess": None, "nextCheck": None, "releases": 0}
+            for n, name in ((5, "Movie source"), (7, "TV source"))]}
+        return route.fulfill(json=answers[collect_path])
+    page.route("**/api/v1/" + collect_path, collection)
+    save.click()
+    expect(region.get_by_text("Old source", exact=True)).to_have_count(0)
+    assert sent == [{"indexers": [5, 7], "known": [5, 99], "intervalMinutes": 30}], sent
+    expect(box("TV source")).to_be_checked()
+    expect(save).to_be_disabled()
+    expect(region.get_by_text("Not read yet").first).to_be_visible()
+    bar.get_by_role("button", name="Choose all").click()
+    expect(bar).to_contain_text("7 indexers, 48 reads a day each")
+    expect(box("Archive 9")).to_be_checked()
+    bar.get_by_role("button", name="Choose none").click()
+    expect(bar).to_contain_text("New releases are found by searching only")
+    expect(save).to_be_enabled()
+    assert region.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    capture("indexer-collection")
     answers[api_path]["indexers"] = []
     region.get_by_role("button", name="Refresh indexers").press("Enter")
     expect(region.get_by_text("No indexers configured in Prowlarr.")).to_be_visible()

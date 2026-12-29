@@ -480,6 +480,7 @@ impl EngineSet {
         set.media_servers = media_servers;
         set.plexes = plexes;
         set.play_history = play_history;
+        set.feeds = super::feeds::Sources::beside(indexers.clone());
         set.indexers = indexers;
         set.subtitles = crate::subtitles::Subtitles::connect(config, out);
         set.sealer = super::feeds::Sealer::of(config);

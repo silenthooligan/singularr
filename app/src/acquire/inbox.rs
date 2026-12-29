@@ -92,7 +92,7 @@ pub struct SourceRoute {
     pub collection_gap: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// Validate the endpoint locally. The response excludes endpoint, credential, options,
+/// The sources with an address of their own. Validate the endpoint locally. The response excludes endpoint, credential, options,
 /// account name, item data and upstream error text from the result.
 pub async fn source_routes(
     pool: &PgPool,
@@ -105,7 +105,8 @@ pub async fn source_routes(
                c.mode,c.last_ok,c.gap_at,w.manual_ok,w.background_ok,w.cooldown
         FROM native_indexers n
         LEFT JOIN release_collectors c ON c.source_id=n.id
-        LEFT JOIN windows w ON w.account_key=c.account_key ORDER BY n.id"
+        LEFT JOIN windows w ON w.account_key=c.account_key
+        WHERE n.connector IS NULL ORDER BY n.id"
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(None::<String>)
@@ -333,7 +334,8 @@ pub async fn status(pool: &PgPool) -> AppResult<Vec<Value>> {
             'used',coalesce(w.day_used,0),'lastSuccess',c.last_ok,'nextCheck',greatest(c.next_at,w.cooldown),
             'coverage',coalesce(c.coverage,'Collection off'),'gapSince',c.gap_at)
         FROM native_indexers n LEFT JOIN release_collectors c ON c.source_id=n.id
-        LEFT JOIN windows w ON w.account_key=c.account_key ORDER BY lower(n.name)");
+        LEFT JOIN windows w ON w.account_key=c.account_key
+        WHERE n.connector IS NULL ORDER BY lower(n.name)");
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(None::<String>)
         .fetch_all(pool)
@@ -481,7 +483,17 @@ impl Collector {
         let saved = feeds::one(&self.pool, id).await?;
         let source_name = saved.view().name;
         let links = feeds::Sealer::of(&self.config).key(true);
-        let source = self.sources.get(&self.pool, &self.config, &saved)?;
+        let through = saved.through();
+        let Ok(source) = self.sources.get(&self.pool, &self.config, &saved) else {
+            // Its settings are at fault, not the feed: the others go on.
+            let state = if through {
+                "Indexer manager not connected"
+            } else {
+                "Connection settings unavailable"
+            };
+            sqlx::query("UPDATE release_collectors SET coverage=$2,next_at=now()+make_interval(mins=>interval_minutes) WHERE source_id::text=$1").bind(id).bind(state).execute(&self.pool).await?;
+            return Ok(false);
+        };
         let mode: String = row.get("mode");
         let rss_due: chrono::DateTime<chrono::Utc> = row.get("rss_due");
         let push = mode == "announce"
@@ -505,16 +517,23 @@ impl Collector {
         } else {
             (86400 + budget - 1) / budget
         });
+        // A manager answers for an indexer that failed, too: with nothing.
+        let page = match page {
+            Ok(page) if through && page.offers.is_empty() => Err("Nothing returned"),
+            Ok(page) => Ok(page),
+            Err(singularr_sdk::kinds::EngineError::Outbound(OutboundError::Status {
+                status: 429,
+                ..
+            })) => Err("Allowance or tracker cooldown"),
+            Err(singularr_sdk::kinds::EngineError::Outbound(OutboundError::Status {
+                status: 400,
+                ..
+            })) if through => Err("Off or paused in the indexer manager"),
+            Err(_) => Err("Feed unavailable"),
+        };
         let page = match page {
             Ok(page) => page,
-            Err(e) => {
-                let state = match e {
-                    singularr_sdk::kinds::EngineError::Outbound(OutboundError::Status {
-                        status: 429,
-                        ..
-                    }) => "Allowance or tracker cooldown",
-                    _ => "Feed unavailable",
-                };
+            Err(state) => {
                 sqlx::query("UPDATE release_collectors SET coverage=$2,next_at=CASE WHEN mode='announce' THEN now()+interval '60 seconds' ELSE now()+make_interval(secs=>$3) END,rss_due=CASE WHEN mode='announce' THEN now()+make_interval(secs=>$3) ELSE rss_due END WHERE source_id::text=$1").bind(id).bind(state).bind(cadence as f64).execute(&mut *tx).await?;
                 tx.commit().await?;
                 return Ok(false);
@@ -572,7 +591,7 @@ impl Collector {
             .and_then(|key| page.offers.iter().position(|o| &o.item_key == key));
         let last: Option<chrono::DateTime<chrono::Utc>> = row.get("last_snapshot");
         let next = match (fresh, last) {
-            (Some(n), Some(last)) if !recover => {
+            (Some(n), Some(last)) if !recover && !through => {
                 let elapsed = (chrono::Utc::now() - last).num_seconds().max(1);
                 (elapsed.saturating_mul(25) / i64::try_from(n.max(1)).unwrap_or(50))
                     .clamp(cadence, cadence.saturating_mul(4))

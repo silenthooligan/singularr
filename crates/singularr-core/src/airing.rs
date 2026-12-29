@@ -1,8 +1,9 @@
 //! When a date has passed: once its day has ended everywhere, at 12:00 UTC the day after (UTC-12,
 //! the last time zone). The one rule for whether an episode has aired (GitHub #12): the server's
 //! searches go by it, and so does the episode state the title page reads, so the page offers a
-//! search exactly when a press would search. The time is the caller's: nothing here reads a
-//! clock.
+//! search exactly when a press would search. Releases that came in by themselves count from the
+//! start of the day ([`begins`]): a series that streams in the morning is out the whole day
+//! before its date ends. The time is the caller's: nothing here reads a clock.
 
 use chrono::{DateTime, NaiveDate, Utc};
 
@@ -17,6 +18,12 @@ pub fn ended(day: NaiveDate, now: DateTime<Utc>) -> bool {
     day.succ_opt()
         .and_then(|next| next.and_hms_opt(12, 0, 0))
         .is_some_and(|end| now.naive_utc() >= end)
+}
+
+/// When a day begins, in UTC: from then on a release of an episode dated that day is taken when
+/// one comes in. No indexer is asked for one before the day has [`ended`].
+pub fn begins(day: NaiveDate) -> DateTime<Utc> {
+    day.and_time(chrono::NaiveTime::MIN).and_utc()
 }
 
 /// Whether an episode has aired by `now`, from its air date: the date counts as passed once it
@@ -34,6 +41,13 @@ mod tests {
 
     fn at(text: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(text).unwrap().to_utc()
+    }
+
+    #[test]
+    fn a_day_begins_at_midnight_utc() {
+        let on = day("2026-12-07").unwrap();
+        assert_eq!(begins(on), at("2026-12-07T00:00:00Z"));
+        assert!(!ended(on, begins(on)));
     }
 
     /// A date has aired once it has ended everywhere: at 12:00 UTC the next day, never before.

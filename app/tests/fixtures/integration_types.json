@@ -548,7 +548,8 @@
         "Movie and TV search capabilities",
         "Sync profiles",
         "Indexer availability",
-        "Movie and episode release search"
+        "Movie and episode release search",
+        "Newest releases of the chosen indexers"
       ],
       "selectsConnected": false,
       "type": "prowlarr",
