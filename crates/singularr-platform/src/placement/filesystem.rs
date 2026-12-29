@@ -235,8 +235,8 @@ pub(super) fn lock_named(root: &File, id: uuid::Uuid) -> io::Result<File> {
 /// Make the missing folders above an empty slot, as many as the placement may make. The job's
 /// lock comes first and stays with the placement to its record: a status read or a resend while
 /// the folders are made waits for it. The intent is journaled and the folders' names recorded
-/// before the first is made, each with mode 0750 (and the setgid bit its parent passes on) and the
-/// worker's group. A folder another hand made meanwhile is left as it is. The worker never removes
+/// before the first is made, each as open as its parent (and with the setgid bit that one passes
+/// on) and of the worker's group. A folder another hand made meanwhile is left as it is. The worker never removes
 /// a folder. Answers the root and the locked job once it made a folder, nothing when none was
 /// missing.
 fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(File, File)>> {
@@ -269,8 +269,30 @@ fn make_folders(roots: &WriterRoots, request: &Placement) -> io::Result<Option<(
     Ok(Some((root, job)))
 }
 
-/// Make the named folders, one inside the other below `dir`, each with the library's mode and
-/// group. Answers the innermost.
+/// What a new name in `folder` is opened to beside the worker and the readers of its group: the
+/// others who may look into the folder, and its group's right to write there, where that group is
+/// the worker's. Never more than the folder itself allows.
+fn openness(folder: &File) -> io::Result<u32> {
+    let m = folder.metadata()?;
+    let group = if m.gid() == rustix::process::getegid().as_raw() {
+        0o020
+    } else {
+        0
+    };
+    Ok(m.mode() & (group | 0o005))
+}
+
+/// A new file in `folder` gets the worker's group and the folder's openness: a media server that
+/// reads the rest of the library reads it too.
+pub(super) fn open_as(folder: &File, file: &File) -> io::Result<()> {
+    let mode = 0o640 | (openness(folder)? & 0o024);
+    rustix::fs::fchown(file, None, Some(rustix::process::getegid()))?;
+    rustix::fs::fchmod(file, Mode::from_raw_mode(mode))?;
+    file.sync_all()
+}
+
+/// Make the named folders, one inside the other below `dir`, each as open as the one it is in
+/// and of the worker's group. Answers the innermost.
 pub(super) fn make_all(
     roots: &WriterRoots,
     folder: &Path,
@@ -290,7 +312,8 @@ pub(super) fn make_all(
             // A parent kept with setgid passes the bit on, as a folder made by hand keeps it.
             let inherited = next.metadata()?.mode() & 0o2000;
             rustix::fs::fchown(&next, None, Some(rustix::process::getegid()))?;
-            rustix::fs::fchmod(&next, Mode::from_raw_mode(0o750 | inherited))?;
+            let mode = 0o750 | openness(&dir)? | inherited;
+            rustix::fs::fchmod(&next, Mode::from_raw_mode(mode))?;
             next.sync_all()?;
             dir.sync_all()?;
         }
@@ -1801,11 +1824,9 @@ fn place_locked(
         {
             return Err(Error::other("recovery requires an empty library slot"));
         }
-        // Empty-slot recovery has no original from which to inherit access. The configured
-        // worker group is also the selected library's reader group.
-        rustix::fs::fchown(&ready, None, Some(rustix::process::getegid()))?;
-        rustix::fs::fchmod(&ready, Mode::from_raw_mode(0o640))?;
-        ready.sync_all()?;
+        // An empty slot has no original from which to inherit access: the folder says who reads.
+        // The configured worker group is also the selected library's reader group.
+        open_as(&dest.parent, &ready)?;
     }
     // For a renamed edition, recheck the old name as well. Retain the original on any conflict.
     if request.mode != Destination::CopyToFolder

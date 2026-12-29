@@ -30,6 +30,7 @@ change settings or behavior.
 - Connect a Whisper service of your own to make the subtitles nobody offers. It needs only an address.
 - Connect an AI service of your own, such as Ollama, to translate a subtitle nobody offers from another one the video has
 - The environment can fix what the placement worker, OpenSubtitles.com, Whisper and the AI service may do
+- New files and folders are as open as the folder they go into, so a media server outside the worker's group can read them
 - An import cut short by a restart starts again by itself when the library was not changed yet
 - A weak subtitle is replaced when a clearly better one appears
 - Download cleanup for qBittorrent: give up on stuck torrents and search for another release, and remove failed and finished ones. Each rule starts off.

@@ -18,6 +18,7 @@ fn film() -> (Library, WriterRoots, PathBuf, SubtitleFile) {
     let (area, roots, _) = fixture();
     let folder = roots.libraries[0].join("Films/Film (2019)");
     fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
     let video = folder.join("Film (2019).mkv");
     fs::write(&video, b"a film").unwrap();
     let request = SubtitleFile {
@@ -75,7 +76,7 @@ fn a_subtitle_is_written_replaced_and_taken_away() {
     }
     assert_eq!(
         fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-        0o640
+        0o644
     );
     // Another request with the same content finds it there.
     let again = SubtitleFile {

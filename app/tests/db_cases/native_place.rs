@@ -204,6 +204,11 @@ pub(super) fn entries(dir: &Path) -> Vec<Entry> {
     out
 }
 
+/// The mode of a folder the worker makes below this one, of its own group.
+fn as_open_as(folder: &Path) -> u32 {
+    0o750 | (std::fs::metadata(folder).unwrap().mode() & 0o025)
+}
+
 /// The installed file is the worker's copy with one name, the library's: once its placement is
 /// recorded, the journal keeps no second name of it, so a file deleted from the library frees
 /// its space.
@@ -366,12 +371,12 @@ async fn a_movie_and_one_episode_of_a_season_pack_are_copied_into_empty_slots() 
         );
         installed_by_the_worker(root, receipt);
     }
-    // The movie's title folder, made by the worker: mode 0750, its group.
+    // The movie's title folder, made by the worker: as open as the library's, its group.
     let title = Path::new(&files[0].0).parent().unwrap().to_path_buf();
     assert!(title.starts_with(&fx.movies), "{title:?}");
     assert_eq!(
         std::fs::metadata(&title).unwrap().mode() & 0o777,
-        0o750,
+        as_open_as(&fx.movies),
         "{title:?}"
     );
     assert!(files[1].0.starts_with(&season.display().to_string()));
@@ -1177,13 +1182,13 @@ async fn a_show_s_folder_and_its_season_folder_are_both_made_for_its_first_episo
     let season = installed.parent().unwrap();
     let show = season.parent().unwrap();
     assert_eq!(show.parent(), Some(fx.shows.join("Series").as_path()));
-    // Both made by the worker: mode 0750 and the worker's group, the group of its file.
+    // Both made by the worker: as open as the library's folder, in the group of its file.
     let group = std::fs::metadata(installed).unwrap().gid();
     for folder in [show, season] {
         let made = std::fs::metadata(folder).unwrap();
         assert_eq!(
             (made.mode() & 0o7777, made.gid()),
-            (0o750, group),
+            (as_open_as(&fx.shows), group),
             "{folder:?}"
         );
     }
