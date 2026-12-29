@@ -21,7 +21,7 @@
 #
 # The toolchain is the nightly that rust-toolchain.toml asks for, pinned to one date here so a build
 # does not change with the day it runs (RUSTUP_TOOLCHAIN wins over the file).
-ARG RUST_IMAGE=rust:1-trixie@sha256:6590ddf2e9f6a8a3a6e7d5af0f51f8c2634760e14a744ecbde8ab8023ad5fc0e
+ARG RUST_IMAGE=rust:1-trixie@sha256:6b610a3d7898d4531aee71ec90b7ac072f128c323e5719af8ff8a97fd1fbe663
 ARG RUNTIME_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 ARG RUST_NIGHTLY=nightly-2026-11-21
 ARG FFMPEG=static
