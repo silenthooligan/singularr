@@ -399,6 +399,49 @@ fn unsuccessful_copies_release_partial_files_on_failure_and_worker_restart() {
 }
 
 #[test]
+fn a_copy_cut_short_may_be_sent_again_and_one_that_changed_the_library_may_not() {
+    for mode in [Destination::Replace, Destination::MoveToFolder] {
+        let (area, mut roots, mut job) = fixture();
+        if mode == Destination::MoveToFolder {
+            let folder = area.0.join("exports");
+            fs::create_dir(&folder).unwrap();
+            job.destination = folder.join("Film.mkv");
+            roots.libraries.push(folder);
+        }
+        job.mode = mode;
+        let status = || super::filesystem::receipt(&roots, &job);
+        let root = job.destination.parent().unwrap();
+        let journal = root.join(".singularr-recovery").join(job.id.to_string());
+        let kept = roots.libraries[0]
+            .join(".singularr-recovery")
+            .join(job.id.to_string());
+        fs::create_dir_all(&journal).unwrap();
+        fs::create_dir_all(&kept).unwrap();
+        fs::write(
+            journal.join("intent.json"),
+            serde_json::to_vec(&job).unwrap(),
+        )
+        .unwrap();
+        // The worker's power went while it copied: its start removes the part.
+        fs::write(journal.join("output.tmp"), b"verified pro").unwrap();
+        super::filesystem::recover(&roots).unwrap();
+        assert_eq!(status().unwrap_err().kind(), io::ErrorKind::NotConnected);
+        assert_eq!(fs::read(&job.original).unwrap(), b"original video");
+        // Out of the library, and not yet put back: a person looks.
+        fs::rename(&job.original, kept.join("original")).unwrap();
+        assert_eq!(status().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        fs::rename(kept.join("original"), &job.original).unwrap();
+        // Sent again, it is placed as if nothing had been.
+        let receipt = place(&roots, &job).unwrap();
+        assert_eq!(status().unwrap(), Some(receipt));
+        // Its file is in the library and its record is not written.
+        fs::remove_file(journal.join("placed")).unwrap();
+        fs::remove_file(kept.join("original")).unwrap();
+        assert_eq!(status().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+}
+
+#[test]
 fn missing_file_recovery_can_only_publish_into_a_vacant_name() {
     let (_area, roots, mut job) = fixture();
     job.expected = None;

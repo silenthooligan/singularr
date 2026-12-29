@@ -569,9 +569,9 @@ fn reply_to(request: Request, roots: &WriterRoots, taken: &Taken) -> Reply {
         // A Place is in hand until its reply is worked out, whatever its journal says.
         Request::Status { placement } if taken.has(placement.id) => Reply::Pending,
         // Only a definite answer is one to review: another request's intent, its files released,
-        // a placement that stopped, a file no longer as recorded, a destination under none of the
-        // worker's library roots. Any other error may pass: the status is unread, in the worker's
-        // words, and the next read answers.
+        // a placement that stopped with the library changed, a file no longer as recorded, a
+        // destination under none of the worker's library roots. Any other error may pass: the
+        // status is unread, in the worker's words, and the next read answers.
         Request::Status { placement } => match super::filesystem::receipt(roots, &placement) {
             Ok(Some(receipt)) => Reply::Placed { receipt },
             Ok(None) => Reply::Pending,

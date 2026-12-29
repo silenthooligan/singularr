@@ -82,16 +82,53 @@ pub const PLACEMENT_ACTIONS: &[Action] = &[
     },
 ];
 
+/// What the environment lets a connection without a type of its own do. None: the owner's switches
+/// decide. An action it does not have is left out, and said.
+fn fixed(config: &Config, id: &str, actions: &[Action]) -> Option<Fixed> {
+    let given = config.own_access.iter().find(|a| a.id == id)?;
+    let grant = match &given.grant {
+        Grant::Actions(ids) => {
+            let (known, unknown): (Vec<String>, Vec<String>) = ids
+                .iter()
+                .cloned()
+                .partition(|id| actions.iter().any(|a| a.id == id));
+            if !unknown.is_empty() {
+                tracing::warn!("{} names actions there are none of: {unknown:?}", given.var);
+            }
+            if known.is_empty() {
+                Grant::Read
+            } else {
+                Grant::Actions(known)
+            }
+        }
+        grant => grant.clone(),
+    };
+    Some(Fixed {
+        grant,
+        env: Some(given.var.to_string()),
+        file: None,
+    })
+}
+
 /// The placement worker's entry in the access book, when the configuration names its socket:
-/// read-only until the owner chooses actions in Settings.
+/// read-only until the owner chooses actions in Settings, or the environment names them.
 pub fn placement(config: &Config) -> Option<Listed> {
     (config.placement_socket.is_some() && config.integration(PLACEMENT).is_none()).then(|| Listed {
         id: PLACEMENT.to_string(),
         name: "Placement worker".to_string(),
         actions: PLACEMENT_ACTIONS,
-        fixed: None,
+        fixed: fixed(config, PLACEMENT, PLACEMENT_ACTIONS),
     })
 }
+
+const SUBTITLE_ACTIONS: &[Action] = &[Action {
+    id: DOWNLOAD_SUBTITLES,
+    label: "Download subtitles within the account's daily allowance",
+}];
+const WHISPER_ACTIONS: &[Action] = &[Action {
+    id: MAKE_SUBTITLES,
+    label: "Make subtitles from a video's sound",
+}];
 
 /// The provider of subtitles, when its key and account are set: searched, and nothing downloaded
 /// until the owner allows it.
@@ -100,11 +137,8 @@ pub fn subtitles(config: &Config) -> Option<Listed> {
         || Listed {
             id: OPENSUBTITLES.to_string(),
             name: OPENSUBTITLES_NAME.to_string(),
-            actions: &[Action {
-                id: DOWNLOAD_SUBTITLES,
-                label: "Download subtitles within the account's daily allowance",
-            }],
-            fixed: None,
+            actions: SUBTITLE_ACTIONS,
+            fixed: fixed(config, OPENSUBTITLES, SUBTITLE_ACTIONS),
         },
     )
 }
@@ -114,11 +148,8 @@ pub fn whisper(config: &Config) -> Option<Listed> {
     (config.whisper.is_some() && config.integration(WHISPER).is_none()).then(|| Listed {
         id: WHISPER.to_string(),
         name: WHISPER_NAME.to_string(),
-        actions: &[Action {
-            id: MAKE_SUBTITLES,
-            label: "Make subtitles from a video's sound",
-        }],
-        fixed: None,
+        actions: WHISPER_ACTIONS,
+        fixed: fixed(config, WHISPER, WHISPER_ACTIONS),
     })
 }
 
@@ -204,6 +235,53 @@ mod tests {
         allow
             .check(Method::Post, &format!("{BRIDGE}/stage"))
             .is_ok()
+    }
+
+    #[test]
+    fn the_environment_fixes_what_the_worker_and_whisper_may_do() {
+        let socket = ("SINGULARR_PLACEMENT_SOCKET", "/run/worker.sock");
+        let whisper = ("SINGULARR_WHISPER_URL", "http://10.0.0.72:9001");
+        let book = |extra: &[_]| {
+            let mut all = vec![socket, whisper];
+            all.extend_from_slice(extra);
+            access_book(&config(&all, None), &Allowlist::default())
+        };
+        // Nothing said: read, and the owner's switches decide.
+        let open = book(&[]);
+        assert!(!open.of(PLACEMENT).fixed() && !open.of(WHISPER).fixed());
+        assert_eq!(open.of(PLACEMENT).of(PLACE), Access::Read);
+
+        let given = book(&[
+            (
+                "SINGULARR_PLACEMENT_ACCESS",
+                "place,replace-import,format-disk",
+            ),
+            ("SINGULARR_WHISPER_ACCESS", "make-subtitles"),
+        ]);
+        let worker = given.of(PLACEMENT);
+        assert_eq!(
+            worker.fixed_by().as_deref(),
+            Some("SINGULARR_PLACEMENT_ACCESS in the environment")
+        );
+        assert_eq!(worker.of(PLACE), Access::Act);
+        assert_eq!(worker.of(REPLACE_IMPORT), Access::Act);
+        assert_eq!(worker.of(DELETE_FILES), Access::Read);
+        assert_eq!(given.of(WHISPER).of(MAKE_SUBTITLES), Access::Act);
+
+        // `act` leaves out what has to be named, and a word that is neither gives reading only.
+        let act = book(&[("SINGULARR_PLACEMENT_ACCESS", "act")]);
+        assert_eq!(act.of(PLACEMENT).of(PLACE), Access::Act);
+        assert_eq!(act.of(PLACEMENT).of(DELETE_FILES), Access::Read);
+        let wrong = config(&[socket, ("SINGULARR_PLACEMENT_ACCESS", "all of it")], None);
+        assert!(
+            wrong
+                .warnings
+                .iter()
+                .any(|w| w.contains("SINGULARR_PLACEMENT_ACCESS"))
+        );
+        let wrong = access_book(&wrong, &Allowlist::default());
+        assert!(wrong.of(PLACEMENT).fixed());
+        assert_eq!(wrong.of(PLACEMENT).of(PLACE), Access::Read);
     }
 
     #[test]

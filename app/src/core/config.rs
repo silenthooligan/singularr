@@ -736,6 +736,8 @@ pub struct Config {
     pub opensubtitles: SubtitleAccount,
     /// A Whisper service the owner runs, which writes down what is spoken in a video.
     pub whisper: Option<WhisperService>,
+    /// What the environment lets the connections without a type of their own do.
+    pub own_access: Vec<OwnAccess>,
     /// The two-letter region for release dates, ratings and where to watch
     /// (`SINGULARR_WATCH_REGION`, default `US`).
     pub watch_region: String,
@@ -783,6 +785,37 @@ impl std::fmt::Debug for SubtitleAccount {
             "SubtitleAccount(not set)"
         })
     }
+}
+
+/// What a connection without a type of its own may do, as its variable says
+/// (`SINGULARR_PLACEMENT_ACCESS`): the owner's switches in Settings then only show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnAccess {
+    /// The connection's id: `placement`.
+    pub id: &'static str,
+    pub var: &'static str,
+    pub grant: Grant,
+}
+
+const OWN_ACCESS: [(&str, &str); 3] = [
+    ("placement", "SINGULARR_PLACEMENT_ACCESS"),
+    ("opensubtitles", "SINGULARR_OPENSUBTITLES_ACCESS"),
+    ("whisper", "SINGULARR_WHISPER_ACCESS"),
+];
+
+/// A word that is no `read`, `act` or list of ids gives no more than reading.
+fn own_access(env: &dyn Env, warnings: &mut Vec<String>) -> Vec<OwnAccess> {
+    let given = |(id, var)| {
+        let word = set(env, var)?;
+        let grant = Grant::parse(&word).unwrap_or_else(|| {
+            warnings.push(format!(
+                "{var}={word:?} is neither read nor act nor a list of actions; read-only applies"
+            ));
+            Grant::Read
+        });
+        Some(OwnAccess { id, var, grant })
+    };
+    OWN_ACCESS.into_iter().filter_map(given).collect()
 }
 
 /// Where a Whisper service is reached (`SINGULARR_WHISPER_URL`), and what one with OpenAI's interface
@@ -1964,6 +1997,7 @@ impl Config {
         };
 
         let whisper = whisper(env, &mut warnings);
+        let own_access = own_access(env, &mut warnings);
 
         Ok(Config {
             bootstrap,
@@ -2001,6 +2035,7 @@ impl Config {
                 password: set(env, "SINGULARR_OPENSUBTITLES_PASSWORD"),
             },
             whisper,
+            own_access,
             watch_region: watch_region(env),
             connection_key: set(env, "SINGULARR_CONNECTION_KEY"),
             plex_web_url: set(env, "SINGULARR_PLEX_WEB_URL")

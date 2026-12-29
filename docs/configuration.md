@@ -210,7 +210,7 @@ volumes:
   placement-ipc:
 ```
 
-Then open **Settings → Integrations → Placement worker** and select **Test**. The list asks the worker each time it is read, so the worker shows as down while it does not answer. Its action **Place a download's file in a library** is read-only until you switch it to write access. Only the owner can switch it on; an API key with settings access cannot. Until then each import waits at Named with the reason Read-only.
+Then open **Settings → Integrations → Placement worker** and select **Test**. The list asks the worker each time it is read, so the worker shows as down while it does not answer. Its action **Place a download's file in a library** is read-only until you switch it to write access. Only the owner can switch it on, or `SINGULARR_PLACEMENT_ACCESS=place` in the environment; an API key with settings access cannot. Until then each import waits at Named with the reason Read-only.
 
 - A file goes only into an empty slot. An import whose slot another file holds waits with **Name in use**.
 - Before each placement, the worker checks that it can read the download and write to the library, that the volume has room for the file and that at most the title and season folders are missing. A refusal holds the import with the worker's reason and nothing is written.
@@ -502,7 +502,8 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 | `TAUTULLI_URL`, `TAUTULLI_API_KEY` | Tautulli (id `tautulli`): its play history imports into Statistics |
 | `TDARR_URL`, `TDARR_API_KEY` | Tdarr (id `tdarr`): nodes, workers, libraries, flows and reports. With write access: worker limits, pause, cancel, requeue, scan, a library's flow, and Singularr's own flows and libraries (write, remove, queue a file, clear a file's record) |
 | `PROWLARR_URL`, `PROWLARR_API_KEY` | Prowlarr indexers, search capabilities, sync profiles and current availability. Open Settings → Integrations → Indexers and select the connection. |
-| `<TYPE>_ACCESS` | `read`, `act` (except the eight explicit opt-ins above) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
+| `SINGULARR_PLACEMENT_ACCESS`, `SINGULARR_OPENSUBTITLES_ACCESS`, `SINGULARR_WHISPER_ACCESS` | the same for the placement worker, OpenSubtitles.com and Whisper. Unset: read-only until the owner allows an action in Settings, Integrations |
+| `<TYPE>_ACCESS` | with the prefix of the address (`RADARR_ACCESS`, `QBIT_ACCESS`): `read`, `act` (except the ten explicit opt-ins above) or a comma list of its action ids (`grab,search`), set by the environment. Without it, the switches in Settings, Integrations decide, one per action |
 
 The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `access` take:
 
@@ -515,8 +516,8 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | Radarr | `edit` Change a movie's profile and folder. `manage-folders` Register an existing root, or with `edit` change the next destination of one missing movie. `import-edit`, `delete-file` and `mark-failed` control the import actions above. |
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
-| OpenSubtitles.com (id `opensubtitles`) | `download-subtitles` Download subtitles within the account's daily allowance. Only the owner can allow it. |
-| Whisper (id `whisper`) | `make-subtitles` Make subtitles from a video's sound. Only the owner can allow it. |
+| OpenSubtitles.com (id `opensubtitles`) | `download-subtitles` Download subtitles within the account's daily allowance. Only the owner or the environment can allow it. |
+| Whisper (id `whisper`) | `make-subtitles` Make subtitles from a video's sound. Only the owner or the environment can allow it. |
 | The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `rename-files`, `delete-files`, `write-subtitles`, `export-recording` and `replace-recording` control replacement, changes to library files, subtitles and recording outputs as described above. |
 
 With Seerr connected, **Jobs → Publisher ratings** shows the result of the latest batch.

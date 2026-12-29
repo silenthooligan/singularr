@@ -25,6 +25,8 @@ change settings or behavior.
 - Find missing subtitles on OpenSubtitles.com, by language and minimum score, and download one by hand. Each library starts off. A trial downloads nothing.
 - Subtitles found there are compared with the sound of their video. One that runs early or late is corrected, and one for another cut is not taken.
 - Connect a Whisper service of your own to make the subtitles nobody offers. It needs only an address.
+- The environment can fix what the placement worker, OpenSubtitles.com and Whisper may do
+- An import cut short by a restart starts again by itself when the library was not changed yet
 - A weak subtitle is replaced when a clearly better one appears
 
 ## 0.4.3 (beta)

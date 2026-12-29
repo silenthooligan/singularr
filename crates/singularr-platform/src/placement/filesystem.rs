@@ -1086,10 +1086,35 @@ fn not_as_recorded(e: &Error) -> bool {
     ) || matches!(Errno::from_io_error(e), Some(Errno::LOOP | Errno::NOTDIR))
 }
 
+fn if_there<T>(found: io::Result<T>) -> io::Result<Option<T>> {
+    match found {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+/// Whether a placement that stopped left the library as it was: its original was not taken out, and
+/// its own file has no name there.
+fn untouched(roots: &WriterRoots, job: &File, request: &Placement) -> io::Result<bool> {
+    let backup = if request.mode == Destination::MoveToFolder {
+        if_there(backup_dir(roots, request, false))?
+    } else {
+        Some(job.try_clone()?)
+    };
+    if let Some(backup) = backup
+        && present(&backup, "original".as_ref())?.is_some()
+    {
+        return Ok(false);
+    }
+    // Without its folder no file stands there.
+    let dest = if_there(locate(&roots.libraries, &request.destination))?;
+    dest.map_or(Ok(true), |dest| Ok(!published(job, &dest)?))
+}
+
 /// Read-only reconciliation after an RPC timeout or controller restart. The definite answers are
-/// `NotConnected` (no intent: never taken) and `InvalidData` (another request's intent, its files
-/// released, a placement that stopped, a file no longer as recorded). Any other error is one that
-/// may pass.
+/// `NotConnected` (no intent, or one that stopped before the library changed: it may be sent again)
+/// and `InvalidData` (another request's intent, its files released, a placement that stopped with
+/// the library changed, a file no longer as recorded). Any other error is one that may pass.
 pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Option<Receipt>> {
     #[cfg(test)]
     if UNREADABLE.lock().expect("unreadable").contains(&request.id) {
@@ -1127,6 +1152,10 @@ pub(super) fn receipt(roots: &WriterRoots, request: &Placement) -> io::Result<Op
         // An exclusive lock identifies an active copy. The startup pass resolves an interruption.
         return match flock(&job, FlockOperation::NonBlockingLockShared) {
             Err(Errno::AGAIN) => Ok(None),
+            Ok(()) if untouched(roots, &job, request)? => Err(Error::new(
+                io::ErrorKind::NotConnected,
+                "The placement stopped before the library changed",
+            )),
             Ok(()) => Err(Error::new(
                 io::ErrorKind::InvalidData,
                 "The previous placement stopped. Review the retained files and retry.",
