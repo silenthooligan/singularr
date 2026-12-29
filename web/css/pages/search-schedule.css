@@ -45,6 +45,7 @@
 @layer pages {
   .sw-form, .sw-list { padding: var(--s4); margin-block-end: var(--s4); }
   .sw-form .ss-head h2 { font-size: var(--fs-lg); }
+  .sw-form .ss-fields > :last-child { grid-column: span 2; max-inline-size: 18rem; }
   .sw-wants { display: grid; gap: 10px; }
   .sw-wants h3 { font-size: var(--fs-md); }
   .sw-wants ul { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }

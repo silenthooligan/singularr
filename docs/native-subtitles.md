@@ -36,8 +36,11 @@ The owner can let Singularr look for missing subtitles on OpenSubtitles.com and 
 | Languages | Up to 10. Each is full dialogue, SDH for deaf and hard of hearing viewers, or forced only. |
 | Tracks inside the video | Whether a track in the video counts as its subtitle: every track, text tracks alone, or none. PGS and VobSub are pictures, not text. |
 | Minimum score | The lowest score taken without asking. 72 means the right title from the same source. |
-| Downloads per day | In any 24 hours, for this library. The account has its own limit as well. |
+| Subtitles per day | Downloaded or made in any 24 hours, for this library. The account has its own limit as well. |
 | Machine translations | Left out unless you allow them. |
+| Timing | Whether a found subtitle is compared with the sound of its video and corrected. On by default. |
+| Replace weak ones for | How many days a better one is looked for, 7 by default. 0 keeps the first one. |
+| Make missing ones with Whisper | Off, in the language spoken, or also translated into English. |
 
 ### How a subtitle is chosen
 
@@ -55,7 +58,24 @@ The title or the exact episode must be the one of the file. Each offer then gets
 | Captions as wanted | 2 |
 | Another cut | -20 |
 
-The best one at or above the minimum is taken. Otherwise nothing is, and the list says why. A high score is a good sign for the timing and no proof of it: the timing is not compared with the sound.
+The best one at or above the minimum is taken. Otherwise nothing is, and the list says why. A high score is a good sign for the timing and no proof of it. The sound decides that.
+
+### Timing
+
+Before a found subtitle is written, Singularr compares when its lines appear with when somebody speaks in the video. The list and **File details** show the result:
+
+| Result | What happens |
+| --- | --- |
+| Timing matches the sound | It is written as it is. |
+| Moved, with the seconds | It runs early or late, or was timed for another frame rate. The times are corrected, the words are not touched. |
+| Timed for another cut | Scenes are missing or added, so no single correction fits. It is not written, and the next best is tried. One you chose by hand is written and marked. |
+| Timing not checked | It has fewer than 60 lines, or its lines do not follow the sound clearly. It is written as found. |
+
+The comparison needs no service and no language. It reads the whole soundtrack once, which takes some seconds to a few minutes for a movie, depending on the disk.
+
+### Better ones
+
+A subtitle below 90 points, or one made with Whisper, is looked for again for the days you set. It is replaced only by one that is at least 10 points better and passes the same checks. One you chose by hand stays, and so does a file that was edited.
 
 ### What it does
 
@@ -69,6 +89,25 @@ The best one at or above the minimum is taken. Otherwise nothing is, and the lis
 ### Search by hand
 
 Select **Search** in the list or open **File details**. Every offer is shown with its score, and why it would be left out. You can download one below the minimum. One for another title cannot be chosen. A download by hand uses the account's downloads and is not part of the library's daily limit.
+
+## Make subtitles with Whisper
+
+Singularr has no speech recognition of its own. Connect a Whisper service you run, or one you trust, and it writes down what is said when nobody offers a subtitle. No extra container or script sits between them.
+
+1. Run a service. Either interface works, and Singularr finds out which one it is:
+   - `whisper-asr-webservice`, with `/asr` and `/detect-language`
+   - OpenAI's transcription interface, which speaches, faster-whisper-server and LocalAI also have
+2. Set `SINGULARR_WHISPER_URL` to its address and restart Singularr. Add `SINGULARR_WHISPER_API_KEY` when it asks for a key, and `SINGULARR_WHISPER_MODEL` when its model has another name than `whisper-1`.
+3. In **Settings → Integrations** open **Whisper**, select **Test**, and allow **Make subtitles from a video's sound**. The placement worker needs **Write subtitles beside a library's videos** as well.
+4. Choose what to make in **Subtitles → Automatic search**, or select **Make with Whisper** in a search by hand.
+
+- It is asked after two searches without a match. Without an OpenSubtitles.com account it is asked at once.
+- The sound goes up in parts of about ten minutes, one at a time. The list shows the part. After a restart or a failed answer, only what is missing is asked for again.
+- The language is taken from the sound at three places, not from the track's label alone. A video in another language than the wanted one is left out, unless you allow translations. Whisper translates into English only.
+- A subtitle made this way counts for the library's daily limit. One made by hand does not.
+- **The sound of your videos goes to the address you set.** With a service in your own network, nothing leaves it.
+
+What Whisper writes can contain mistakes, most often in names, songs and quiet scenes.
 
 ## Subtitles from a download
 
@@ -93,12 +132,12 @@ They stay with their video:
 
 ## What changes on disk
 
-Singularr writes a subtitle only while **Write subtitles beside a library's videos** is on: those of a download, and those it finds while a library's search is **On** or that you choose by hand. A trial and the inventory change nothing.
+Singularr writes a subtitle only while **Write subtitles beside a library's videos** is on: those of a download, and those it finds or makes while a library's search is **On**, and those you choose or have made by hand. A trial and the inventory change nothing.
 
 ## What is not covered
 
-- The timing is not adjusted to the sound.
-- A subtitle already written is not replaced when a better one appears.
-- OpenSubtitles.com is the only provider, and speech is not transcribed.
+- OpenSubtitles.com is the only provider.
+- The timing of subtitles that came with a download, or that another tool wrote, is not checked.
+- Forced and SDH subtitles are not made from the sound.
 
 Keep your existing subtitle tool while you need any of these. Two tools that write into the same library can both add a file for the same language.

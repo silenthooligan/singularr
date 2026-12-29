@@ -726,6 +726,31 @@
       "writes": [
         "Download subtitles within the account's daily allowance"
       ]
+    },
+    {
+      "available": true,
+      "description": "Subtitles made from a video's sound",
+      "fields": [
+        {
+          "help": "Read from an environment variable",
+          "key": "address",
+          "label": "Address",
+          "part": "connection",
+          "placeholder": null,
+          "type": "url"
+        }
+      ],
+      "group": "metadata",
+      "label": "Whisper",
+      "max": 1,
+      "reads": [
+        "The language spoken in a video"
+      ],
+      "selectsConnected": false,
+      "type": "whisper",
+      "writes": [
+        "Make subtitles from a video's sound"
+      ]
     }
   ]
 }

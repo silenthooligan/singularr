@@ -41,6 +41,9 @@ pub(super) fn test_allowlist() -> Allowlist {
     allow
         .allow_integration("tdarr", TDARR, singularr::engines::tdarr::calls())
         .unwrap();
+    allow
+        .allow_integration("whisper", WHISPER, singularr_sdk::whisper::calls())
+        .unwrap();
     allow.allow_service("meilisearch", MEILI).unwrap();
     allow
 }

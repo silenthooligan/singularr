@@ -970,6 +970,10 @@ pub fn router() -> Router<AppState> {
             axum::routing::post(subtitle_search::take),
         )
         .route(
+            "/acquire/subtitles/make",
+            axum::routing::post(subtitle_search::make),
+        )
+        .route(
             "/titles/{id}/monitoring",
             get(monitoring_get)
                 .put(monitoring_put)
@@ -998,6 +1002,7 @@ pub fn router() -> Router<AppState> {
         subtitle_search::results,
         subtitle_search::search,
         subtitle_search::take,
+        subtitle_search::make,
         monitoring_get,
         monitoring_put,
         monitoring_delete

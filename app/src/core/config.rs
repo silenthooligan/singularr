@@ -734,6 +734,8 @@ pub struct Config {
     pub tvdb_key: Option<String>,
     /// The API key and the account of OpenSubtitles.com. All three, or no subtitle is looked for.
     pub opensubtitles: SubtitleAccount,
+    /// A Whisper service the owner runs, which writes down what is spoken in a video.
+    pub whisper: Option<WhisperService>,
     /// The two-letter region for release dates, ratings and where to watch
     /// (`SINGULARR_WATCH_REGION`, default `US`).
     pub watch_region: String,
@@ -783,6 +785,45 @@ impl std::fmt::Debug for SubtitleAccount {
     }
 }
 
+/// Where a Whisper service is reached (`SINGULARR_WHISPER_URL`), and what one with OpenAI's interface
+/// may want: a key (`SINGULARR_WHISPER_API_KEY`) and the model (`SINGULARR_WHISPER_MODEL`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct WhisperService {
+    /// Without the `/v1` some write at its end.
+    pub url: String,
+    pub key: Option<String>,
+    pub model: String,
+}
+
+/// The name OpenAI gave its model. Most services with one model of their own take it.
+const WHISPER_MODEL: &str = "whisper-1";
+
+impl std::fmt::Debug for WhisperService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "WhisperService({}, {})",
+            redact_url(&self.url),
+            self.model
+        )
+    }
+}
+
+fn whisper(env: &dyn Env, warnings: &mut Vec<String>) -> Option<WhisperService> {
+    let url = base_url(&set(env, "SINGULARR_WHISPER_URL")?);
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        warnings.push(
+            "SINGULARR_WHISPER_URL is no http or https address: no subtitle is made".to_string(),
+        );
+        return None;
+    }
+    Some(WhisperService {
+        url: url.strip_suffix("/v1").unwrap_or(&url).to_string(),
+        key: set(env, "SINGULARR_WHISPER_API_KEY"),
+        model: set(env, "SINGULARR_WHISPER_MODEL").unwrap_or_else(|| WHISPER_MODEL.to_string()),
+    })
+}
+
 /// The variables of the full process that Singularr Requests refuses to start with: its
 /// database login, the instance file, every integration secret of the environment form, the
 /// edge token and the owner list. It refuses any other variable named like a secret too
@@ -814,6 +855,8 @@ pub const NOT_FOR_THE_FACE: &[&str] = &[
     "SINGULARR_OPENSUBTITLES_API_KEY",
     "SINGULARR_OPENSUBTITLES_USER",
     "SINGULARR_OPENSUBTITLES_PASSWORD",
+    "SINGULARR_WHISPER_URL",
+    "SINGULARR_WHISPER_API_KEY",
     "SINGULARR_SEARCH_KEY",
     "SINGULARR_EDGE_TOKEN",
     "SINGULARR_OWNER_EMAILS",
@@ -1920,6 +1963,8 @@ impl Config {
             processing: seconds(env, "SINGULARR_SYNC_PROCESSING_SECS", 60, 15, &mut warnings),
         };
 
+        let whisper = whisper(env, &mut warnings);
+
         Ok(Config {
             bootstrap,
             policy_path: set(env, "SINGULARR_POLICY")
@@ -1955,6 +2000,7 @@ impl Config {
                 user: set(env, "SINGULARR_OPENSUBTITLES_USER"),
                 password: set(env, "SINGULARR_OPENSUBTITLES_PASSWORD"),
             },
+            whisper,
             watch_region: watch_region(env),
             connection_key: set(env, "SINGULARR_CONNECTION_KEY"),
             plex_web_url: set(env, "SINGULARR_PLEX_WEB_URL")
@@ -2163,6 +2209,13 @@ impl fmt::Display for Config {
         ] {
             writeln!(f, "  SINGULARR_OPENSUBTITLES_{name} {}", secret(value))?;
         }
+        writeln!(
+            f,
+            "  SINGULARR_WHISPER_URL          {}",
+            self.whisper
+                .as_ref()
+                .map_or("not set".into(), |w| redact_url(&w.url))
+        )?;
         writeln!(f, "  SINGULARR_WATCH_REGION         {}", self.watch_region)?;
         writeln!(
             f,

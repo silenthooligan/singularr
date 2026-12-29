@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 pub(super) const OWNER: &[(&str, &str)] = &[("x-auth-request-email", "owner@example.com")];
-const FFMPEG: &str = "/usr/local/bin/ffmpeg";
+pub(super) const FFMPEG: &str = "/usr/local/bin/ffmpeg";
 pub(super) const FILM: &str = "Fixture.Film.1999.1080p.WEB-DL.DDP5.1.H.264-GRP";
 pub(super) const SHOW: &str = "Fixture.Show.S01.1080p.WEB-DL.DDP5.1.H.264-GRP";
 

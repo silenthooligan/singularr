@@ -572,6 +572,7 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("get", "/acquire/subtitles/schedules/{library}/results"),
     ("post", "/acquire/subtitles/search"),
     ("post", "/acquire/subtitles/take"),
+    ("post", "/acquire/subtitles/make"),
     ("get", "/activity/deliveries"),
     ("get", "/home-movies/{id}/facts"),
     ("post", "/home-movies/{id}/process"),
@@ -1177,6 +1178,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
             }
             "/acquire/subtitles/take" => {
                 "**Grant:** only the owner may download a subtitle. It needs the action download-subtitles of OpenSubtitles.com and the placement action write-subtitles."
+            }
+            "/acquire/subtitles/make" => {
+                "**Grant:** only the owner may have a subtitle made. It needs the action make-subtitles of the Whisper service and the placement action write-subtitles."
             }
             _ => "**Grant:** only the owner may look for a library's subtitles, or say which it wants.",
         }

@@ -31,7 +31,7 @@ use crate::core::runtime;
 use crate::core::schema::ProblemDoc;
 use crate::core::store as core_store;
 use crate::core::units;
-use crate::engines::access::{AccessBook, AccessState, OPENSUBTITLES};
+use crate::engines::access::{AccessBook, AccessState, OPENSUBTITLES, WHISPER};
 use crate::engines::service::integration_view;
 use crate::engines::store as engine_store;
 use crate::engines::{EngineError, Protocol};
@@ -47,6 +47,7 @@ use singularr_platform::api::administration;
 use singularr_platform::api::integrations::{self, AccessTarget};
 use singularr_sdk::indexers::IndexerInventory;
 use singularr_sdk::manifest::{Kind, Manifest};
+use singularr_sdk::whisper::WhisperError;
 use utoipa::OpenApi;
 
 type ApiResult<T> = Result<Json<T>, AppError>;
@@ -282,6 +283,13 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
             &checks::recent().of(OPENSUBTITLES),
         ));
     }
+    if state.config.integration(WHISPER).is_none() {
+        out.push(panels::whisper_panel(
+            &state.engines.access.of(WHISPER),
+            state.config.whisper.as_ref().map(|w| w.url.as_str()),
+            &checks::recent().of(WHISPER),
+        ));
+    }
     for p in state.metadata.list() {
         if matches!(p.id.as_str(), "tmdb" | "tvdb") && state.config.integration(&p.id).is_none() {
             let panel = provider_panel(
@@ -351,7 +359,13 @@ impl integrations::Integrations for AppState {
     fn access_target(&self, id: &str) -> AppResult<AccessTarget> {
         let worker = crate::engines::access::placement(&self.config).is_some_and(|w| w.id == id);
         let subtitles = crate::engines::access::subtitles(&self.config).is_some_and(|w| w.id == id);
-        if self.config.integration(id).is_none() && !worker && !subtitles {
+        let whisper = crate::engines::access::whisper(&self.config).is_some_and(|w| w.id == id);
+        if self.config.integration(id).is_none() && !worker && !subtitles && !whisper {
+            if id == WHISPER {
+                return Err(AppError::bad_request(
+                    "Set the address of the Whisper service first.",
+                ));
+            }
             if id == OPENSUBTITLES {
                 return Err(AppError::bad_request(
                     "Set the key and the account of OpenSubtitles.com first.",
@@ -671,6 +685,16 @@ async fn integration_detail(
             })
             .collect()
         }
+        // The Whisper service: its address, from its variable.
+        None if id == WHISPER => {
+            let set = state.config.whisper.is_some();
+            let mut f = own_field(id, "address", "Address", "url", "connection");
+            f.set = Some(set);
+            f.env = Some("SINGULARR_WHISPER_URL".to_string());
+            f.source = if set { "environment" } else { "default" }.to_string();
+            f.help = "Read from the environment".to_string();
+            vec![f]
+        }
         None => {
             // A metadata provider: its key, from its variable.
             let mut f = own_field(
@@ -911,7 +935,8 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
         }
         // The provider of subtitles: a new sign-in, which spends no download.
         None if id == OPENSUBTITLES && state.config.integration(id).is_none() => {
-            let Some(at) = &state.engines.subtitles else {
+            let provider = state.engines.subtitles.as_ref();
+            let Some(provider) = provider.and_then(|s| s.provider.as_ref()) else {
                 let needs = state
                     .config
                     .opensubtitles
@@ -920,7 +945,7 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
                 return Ok(refused(&format!("Not configured: {needs} is not set")));
             };
             let mut conn = state.pool.acquire().await?;
-            match at.provider.check().await {
+            match provider.check().await {
                 Ok(allowance) => {
                     crate::subtitles::schedule::allowance(&mut conn, &allowance).await?;
                     let left = units::counted(allowance.remaining, "download", "downloads");
@@ -931,6 +956,21 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
                     Err(crate::subtitles::acts::note(&state.pool, &e).await?)
                 }
             }
+        }
+        // The Whisper service: what it says it offers. Nothing is written down.
+        None if id == WHISPER && state.config.integration(id).is_none() => {
+            let whisper = state.engines.subtitles.as_ref();
+            let Some(whisper) = whisper.and_then(|s| s.whisper.as_ref()) else {
+                return Ok(refused("Not configured: SINGULARR_WHISPER_URL is not set"));
+            };
+            whisper
+                .check()
+                .await
+                .map(|()| (None, "Whisper service".to_string()))
+                .map_err(|e| match e {
+                    WhisperError::Outbound(e) => crate::engines::EngineError::from(e).to_string(),
+                    e => e.to_string(),
+                })
         }
         // The placement worker: a ping on its socket, which reads and writes nothing.
         None if crate::engines::access::placement(&state.config).is_some_and(|w| w.id == id) => {

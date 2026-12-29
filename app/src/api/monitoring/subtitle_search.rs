@@ -1,11 +1,13 @@
 //! Which subtitles each Native library wants, which are missing, and one looked for by hand. The
 //! owner's alone: a download spends the provider's allowance and writes into the library.
 use super::*;
-use crate::engines::access::{DOWNLOAD_SUBTITLES, OPENSUBTITLES, PLACEMENT, WRITE_SUBTITLES};
+use crate::engines::access::{
+    DOWNLOAD_SUBTITLES, MAKE_SUBTITLES, OPENSUBTITLES, PLACEMENT, WHISPER, WRITE_SUBTITLES,
+};
 use crate::subtitles::acts::{self, note};
 use crate::subtitles::find::{self, Candidate, Rules, Shown};
 use crate::subtitles::schedule::{self, Schedule, Settings, VideoRow, Want};
-use crate::subtitles::{Subtitles, video::Known};
+use crate::subtitles::{making, video::Known, video::speaks};
 use sqlx::types::Json as Stored;
 use std::collections::HashSet;
 
@@ -19,8 +21,12 @@ pub(super) struct SubtitleSchedules {
     provider: SubtitleAccount,
     /// The provider's action download-subtitles is on.
     can_download: bool,
-    /// The placement worker may write subtitles. Without it nothing is downloaded.
+    /// The placement worker may write subtitles. Without it nothing is downloaded or made.
     can_write: bool,
+    /// The variable of the Whisper service's address while it is not set. None: it is there.
+    whisper_needs: Option<String>,
+    /// Its action make-subtitles is on.
+    can_make: bool,
 }
 
 /// OpenSubtitles.com, and what its account may still download.
@@ -57,8 +63,15 @@ struct LibrarySubtitles {
     least: i32,
     /// Also those a machine translated.
     machine: bool,
-    /// Downloads in any 24 hours.
+    /// Subtitles downloaded or made in any 24 hours.
     daily_limit: i32,
+    /// A found subtitle is held against the sound of its video before it is written.
+    timing: bool,
+    /// Whether one nobody offers is made from the sound: `off`; `transcribe`: in the language
+    /// spoken; `translate`: also into English.
+    whisper: String,
+    /// Days a weak subtitle is searched for again. 0: never.
+    upgrade_days: i32,
     revision: i64,
     changed_at: Option<DateTime<Utc>>,
     /// The last pass, and why it searched nothing.
@@ -81,18 +94,22 @@ struct SubtitleCounts {
     trial: i64,
     /// Subtitles found in the last 7 days.
     taken: i64,
-    /// Downloads this schedule made in the last 24 hours.
+    /// Subtitles this schedule downloaded or had made in the last 24 hours.
     downloads: i64,
+    /// Subtitles made from the sound in the last 7 days, and those whose timing was corrected.
+    made: i64,
+    moved: i64,
+    /// Subtitles that wait for their timing or are being made.
+    working: i64,
 }
 
 async fn counts(pool: &PgPool, library: &str) -> Result<SubtitleCounts, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let made = schedule::made(&mut conn, library).await?;
     sqlx::query_as(
-        "SELECT v.*,w.*,
-            (SELECT count(*) FROM library_subtitles WHERE library_id=$1 AND source=$2
-               AND NOT carried AND created_at>now()-interval '7 days'
-               AND state<>'left_out') AS taken,
-            (SELECT count(*) FROM subtitle_downloads WHERE library_id=$1 AND scheduled
-               AND asked_at>now()-interval '24 hours') AS downloads
+        "SELECT v.*,w.*,t.*,
+            $2::bigint AS downloads,
+            (SELECT count(*) FROM subtitle_work WHERE library_id=$1 AND done_at IS NULL) AS working
          FROM (SELECT count(*) AS videos,count(read_at) AS read,
                 count(problem) FILTER (WHERE read_at IS NOT NULL) AS unclear
                FROM subtitle_videos WHERE library_id=$1) v,
@@ -100,11 +117,15 @@ async fn counts(pool: &PgPool, library: &str) -> Result<SubtitleCounts, sqlx::Er
                 count(*) FILTER (WHERE missing AND searched_at IS NULL) AS waiting,
                 count(*) FILTER (WHERE missing AND outcome='trial') AS trial
                FROM subtitle_wants JOIN subtitle_videos ON subtitle_videos.id=video_id
-               WHERE library_id=$1) w",
+               WHERE library_id=$1) w,
+              (SELECT count(*) AS taken,count(*) FILTER (WHERE source='whisper') AS made,
+                count(*) FILTER (WHERE timing='moved') AS moved
+               FROM library_subtitles WHERE library_id=$1 AND source<>'download' AND NOT carried
+                 AND created_at>now()-interval '7 days' AND state<>'left_out') t",
     )
     .bind(library)
-    .bind(OPENSUBTITLES)
-    .fetch_one(pool)
+    .bind(made)
+    .fetch_one(&mut *conn)
     .await
 }
 
@@ -130,6 +151,9 @@ async fn shown(pool: &PgPool, library: &DefinedLibrary) -> AppResult<LibrarySubt
         least: default.least,
         machine: default.machine,
         daily_limit: default.daily_limit,
+        timing: default.timing,
+        whisper: default.whisper,
+        upgrade_days: default.upgrade_days,
         revision: 0,
         changed_at: None,
         passed_at: None,
@@ -143,6 +167,9 @@ async fn shown(pool: &PgPool, library: &DefinedLibrary) -> AppResult<LibrarySubt
         row.least = s.least;
         row.machine = s.machine;
         row.daily_limit = s.daily_limit;
+        row.timing = s.timing;
+        row.whisper = s.whisper;
+        row.upgrade_days = s.upgrade_days;
         row.revision = s.revision;
         row.changed_at = Some(s.changed_at);
         row.passed_at = s.passed_at;
@@ -151,15 +178,22 @@ async fn shown(pool: &PgPool, library: &DefinedLibrary) -> AppResult<LibrarySubt
     Ok(row)
 }
 
-async fn may(s: &AppState) -> Result<(bool, bool), sqlx::Error> {
+struct May {
+    download: bool,
+    write: bool,
+    make: bool,
+}
+
+async fn may(s: &AppState) -> Result<May, sqlx::Error> {
     let access = &s.engines.access;
-    for id in [OPENSUBTITLES, PLACEMENT] {
+    for id in [OPENSUBTITLES, PLACEMENT, WHISPER] {
         access.refresh_actions(&s.pool, id).await?;
     }
-    Ok((
-        access.allows(OPENSUBTITLES, DOWNLOAD_SUBTITLES),
-        access.allows(PLACEMENT, WRITE_SUBTITLES),
-    ))
+    Ok(May {
+        download: access.allows(OPENSUBTITLES, DOWNLOAD_SUBTITLES),
+        write: access.allows(PLACEMENT, WRITE_SUBTITLES),
+        make: access.allows(WHISPER, MAKE_SUBTITLES),
+    })
 }
 
 /// Each active Native library's subtitle settings with its counts, and the provider's allowance as
@@ -183,7 +217,7 @@ pub(super) async fn schedules(
         schedule::provider(&mut conn).await?
     };
     let held = state.held(Utc::now());
-    let (can_download, can_write) = may(&s).await?;
+    let may = may(&s).await?;
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
         Json(SubtitleSchedules {
@@ -196,8 +230,14 @@ pub(super) async fn schedules(
                 hold_until: state.hold_until.filter(|_| held.is_some()),
                 problem: held.map(backlog::label),
             },
-            can_download,
-            can_write,
+            can_download: may.download,
+            can_write: may.write,
+            whisper_needs: s
+                .config
+                .whisper
+                .is_none()
+                .then(|| "SINGULARR_WHISPER_URL".to_string()),
+            can_make: may.make,
         }),
     ))
 }
@@ -218,6 +258,11 @@ pub(super) struct SubtitleScheduleRequest {
     machine: bool,
     /// 1 to 1000.
     daily_limit: i32,
+    timing: bool,
+    /// `off`, `transcribe` or `translate`.
+    whisper: String,
+    /// 0 to 90.
+    upgrade_days: i32,
 }
 
 /// Save which subtitles a library wants. The next pass, within a minute, goes by it. Turned off, a
@@ -244,6 +289,9 @@ pub(super) async fn schedule_put(
         least: body.least,
         machine: body.machine,
         daily_limit: body.daily_limit,
+        timing: body.timing,
+        whisper: body.whisper,
+        upgrade_days: body.upgrade_days,
     };
     if let Some(why) = to.refused() {
         return Err(AppError::bad_request(why));
@@ -272,7 +320,8 @@ pub(super) async fn schedule_put(
     };
     let settings = |s: &Schedule| {
         json!({"mode": s.mode, "wanted": s.wanted.0, "embedded": s.embedded, "least": s.least,
-            "machine": s.machine, "daily_limit": s.daily_limit})
+            "machine": s.machine, "daily_limit": s.daily_limit, "timing": s.timing,
+            "whisper": s.whisper, "upgrade_days": s.upgrade_days})
     };
     tx.append_one(event(
         "subtitle_schedule_changed",
@@ -336,8 +385,19 @@ struct SubtitleResult {
     /// The best one offered.
     #[schema(value_type = Option<Shown>)]
     offer: Option<Stored<Shown>>,
-    /// A download is on its way.
-    open: bool,
+    /// Where the one taken is from: `opensubtitles`, or `whisper`: made from the sound.
+    source: Option<String>,
+    /// Its timing against the sound: `right`, `moved`, `unsure` or `other_cut`, with by how much it
+    /// was moved or why it is not settled.
+    timing: Option<String>,
+    timing_note: Option<String>,
+    /// A better one is still searched for.
+    better: bool,
+    /// One is on its way: `download`; `timing`: it waits for the sound; `making`.
+    open: Option<String>,
+    /// The parts of the video written down so far, and all of them.
+    part: Option<i32>,
+    parts: Option<i32>,
 }
 
 fn as_text<S: serde::Serializer>(id: &i64, s: S) -> Result<S::Ok, S::Error> {
@@ -375,9 +435,20 @@ pub(super) async fn results(
             regexp_replace(v.path,'^.*/','') AS file,w.language,w.form,w.missing,w.searches,
             w.searched_at,CASE WHEN w.missing AND s.mode<>'off' THEN w.next_at END AS next_at,
             w.outcome,coalesce(w.reason,CASE WHEN w.id IS NULL THEN v.problem END) AS reason,
-            w.offer,w.missing IS TRUE AND w.act_id IS NOT NULL AS open
+            w.offer,l.source,l.timing,l.timing_note,
+            w.better_act IS NULL AND NOT w.by_hand AND NOT w.missing AND w.score<$6
+                AND w.taken_at>now()-make_interval(days=>s.upgrade_days)
+                AND l.state='written' IS TRUE AS better,
+            CASE WHEN k.task='time' AND k.done_at IS NULL THEN 'timing'
+                 WHEN k.task='make' AND k.done_at IS NULL THEN 'making'
+                 WHEN w.missing AND w.act_id IS NOT NULL OR w.better_act IS NOT NULL
+                 THEN 'download' END AS open,
+            CASE WHEN k.done_at IS NULL THEN jsonb_array_length(k.parts) END AS part,
+            CASE WHEN k.done_at IS NULL THEN k.total END AS parts
          FROM subtitle_videos v JOIN subtitle_schedules s USING (library_id)
          LEFT JOIN subtitle_wants w ON w.video_id=v.id AND {wants}
+         LEFT JOIN library_subtitles l ON l.id=w.subtitle_id
+         LEFT JOIN subtitle_work k ON k.act_id=coalesce(w.better_act,w.act_id)
          WHERE v.library_id=$1 AND ($2::text IS NOT NULL) AND ({which})
            AND ($3='' OR strpos(lower(v.title),lower($3))>0
                 OR strpos(lower(regexp_replace(v.path,'^.*/','')),lower($3))>0)
@@ -388,6 +459,7 @@ pub(super) async fn results(
     .bind(query)
     .bind(PAGE + 1)
     .bind((i64::from(page) - 1) * PAGE)
+    .bind(schedule::WEAK)
     .fetch_all(&s.pool)
     .await?;
     let more = rows.len() > PAGE as usize;
@@ -467,8 +539,11 @@ struct Asked {
     ranked: Vec<Candidate>,
 }
 
-/// Read the video and ask the provider for everything it has of the wanted subtitle.
-async fn look(s: &AppState, body: &SubtitleSearch) -> AppResult<Result<Asked, Response>> {
+/// The video a request by hand names, and the subtitle it wants, or why neither can be.
+async fn named(
+    s: &AppState,
+    body: &SubtitleSearch,
+) -> AppResult<Result<(VideoRow, Want), Response>> {
     let want = Want {
         language: body.language.clone(),
         form: body.form.clone(),
@@ -483,12 +558,6 @@ async fn look(s: &AppState, body: &SubtitleSearch) -> AppResult<Result<Asked, Re
             .ok()
             .filter(|n| *n > 0)
             .ok_or_else(|| AppError::bad_request("Choose one video."))
-    };
-    let Some(Subtitles { provider, videos }) = s.engines.subtitles.clone() else {
-        return Ok(Err(conflict_of(
-            "Not configured",
-            "Set the key and the account of OpenSubtitles.com first.",
-        )));
     };
     if !s.config.sync.enabled {
         return Ok(Err(conflict_of(
@@ -513,6 +582,22 @@ async fn look(s: &AppState, body: &SubtitleSearch) -> AppResult<Result<Asked, Re
             "A subtitle is for one episode.",
         )));
     }
+    Ok(Ok((video, want)))
+}
+
+/// Read the video and ask the provider for everything it has of the wanted subtitle.
+async fn look(s: &AppState, body: &SubtitleSearch) -> AppResult<Result<Asked, Response>> {
+    let at = s.engines.subtitles.clone();
+    let Some((provider, videos)) = at.and_then(|at| Some((at.provider?, at.videos))) else {
+        return Ok(Err(conflict_of(
+            "Not configured",
+            "Set the key and the account of OpenSubtitles.com first.",
+        )));
+    };
+    let (video, want) = match named(s, body).await? {
+        Ok(named) => named,
+        Err(problem) => return Ok(Err(problem)),
+    };
     let (saved, held) = {
         let mut conn = s.pool.acquire().await?;
         (
@@ -623,7 +708,7 @@ pub(super) struct SubtitleTake {
 
 #[derive(Serialize, ToSchema)]
 pub(super) struct SubtitleTaken {
-    /// The download's act.
+    /// Its act.
     act: String,
 }
 
@@ -686,6 +771,68 @@ pub(super) async fn take(
         return Ok(conflict_of(
             "On its way",
             "A subtitle for this video is being downloaded.",
+        ));
+    };
+    tx.commit().await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SubtitleTaken {
+            act: act.id.to_string(),
+        }),
+    )
+        .into_response())
+}
+
+/// Have a subtitle of one video made from its sound by the Whisper service: in the language spoken,
+/// or in English. Not a part of the library's daily limit.
+#[utoipa::path(post, path = "/api/v1/acquire/subtitles/make", tag = "acquire",
+    request_body = SubtitleSearch,
+    responses((status = 202, description = "It is being made", body = SubtitleTaken),
+        (status = 400, body = ProblemDoc),
+        (status = 401, body = ProblemDoc), (status = 403, body = ProblemDoc),
+        (status = 404, description = "No such video in the library", body = ProblemDoc),
+        (status = 409, description = "It cannot be made now", body = ProblemDoc)))]
+pub(super) async fn make(
+    State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(body): ApiJson<SubtitleSearch>,
+) -> AppResult<Response> {
+    caller.owner_only("Library subtitles")?;
+    may(&s).await?;
+    if let Some(why) = making::blocked(&s.engines) {
+        return Ok(conflict_of(
+            why,
+            "Set the address of the Whisper service. In Settings, open Integrations and allow \
+             subtitles to be made and written.",
+        ));
+    }
+    if body.form != schedule::FULL {
+        return Err(AppError::bad_request(
+            "Only a full subtitle can be made from the sound.",
+        ));
+    }
+    let (video, want) = match named(&s, &body).await? {
+        Ok(named) => named,
+        Err(problem) => return Ok(problem),
+    };
+    let english = speaks(&want.language, "en") == Some(true);
+    let other = video
+        .spoken
+        .as_deref()
+        .is_some_and(|l| speaks(l, &want.language) == Some(false));
+    if other && !english {
+        return Ok(conflict_of(
+            "Another language is spoken",
+            "A subtitle can be made in the language spoken, or in English.",
+        ));
+    }
+    let mut tx = s.journal.begin(&s.pool).await?;
+    let actor = caller.actor();
+    let act = making::ask(&s.outbox(), &mut tx, &video, &want, english, false, &actor).await?;
+    let Some(act) = act else {
+        return Ok(conflict_of(
+            "On its way",
+            "A subtitle for this video is being downloaded or made.",
         ));
     };
     tx.commit().await?;

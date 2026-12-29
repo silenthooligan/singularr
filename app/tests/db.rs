@@ -233,6 +233,7 @@ const PLEX: &str = "http://10.0.0.30:32400";
 const MEILI: &str = "http://10.0.0.9:7700";
 const HUSH: &str = "http://10.0.0.60:8787";
 const TDARR: &str = "http://10.0.0.60:8265";
+const WHISPER: &str = "http://whisper.test:9000";
 
 fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));

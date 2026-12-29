@@ -5,7 +5,7 @@ use crate::api::metadata::subtitles::{self as beside, Video as Listed};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use singularr_core::flow::languages::shortest;
-use singularr_platform::media::{Probe, Stream};
+use singularr_platform::media::{Probe, Stream, sound};
 use singularr_platform::storage::tree;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -14,6 +14,7 @@ use std::path::Path;
 pub const CHANGED: &str = "The video changed or is gone";
 pub const UNREADABLE: &str = "The video could not be read";
 pub const NO_FOLDER: &str = "Its folder could not be read";
+pub const NO_SOUND: &str = "Its sound could not be read";
 
 /// A subtitle a video has: inside it, or a file beside it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +36,8 @@ pub struct Known {
     pub fps: Option<f64>,
     /// OpenSubtitles' hash of the file. None: it is too small for one.
     pub hash: Option<String>,
+    /// The language of its dialogue, as its track names it.
+    pub spoken: Option<String>,
     pub tracks: Vec<Track>,
 }
 
@@ -45,6 +48,27 @@ pub trait Videos: Send + Sync {
     async fn read(&self, path: &str, bytes: i64) -> Result<Known, &'static str>;
     /// Whether it is still there with this size.
     async fn stands(&self, path: &str, bytes: i64) -> bool;
+    /// The sound of its dialogue.
+    async fn heard(&self, path: &str, bytes: i64) -> Result<Heard, &'static str>;
+    /// The speech of a stretch of its dialogue, in seconds: 16 bits, one channel,
+    /// [`SPEECH_RATE`](singularr_platform::media::sound::SPEECH_RATE) samples a second.
+    async fn speech(
+        &self,
+        path: &str,
+        bytes: i64,
+        from: f64,
+        seconds: f64,
+    ) -> Result<Vec<u8>, &'static str>;
+}
+
+/// The sound of a video's dialogue.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Heard {
+    /// How loud its voices are, in decibels: one level for every
+    /// [`STEP`](singularr_core::timing::STEP).
+    pub levels: Vec<f32>,
+    /// The language its track names.
+    pub language: Option<String>,
 }
 
 /// The libraries' folders on this host.
@@ -119,6 +143,45 @@ impl Videos for Disk {
     async fn stands(&self, path: &str, bytes: i64) -> bool {
         self.open(path, bytes).await.is_some()
     }
+
+    async fn heard(&self, path: &str, bytes: i64) -> Result<Heard, &'static str> {
+        let (file, track) = self.dialogue(path, bytes).await?;
+        let levels = sound::loudness(file, &track).await.map_err(|e| {
+            tracing::warn!(error = %e, "the sound of a video was not read");
+            NO_SOUND
+        })?;
+        Ok(Heard {
+            levels,
+            language: sound::language(&track).and_then(tag),
+        })
+    }
+
+    async fn speech(
+        &self,
+        path: &str,
+        bytes: i64,
+        from: f64,
+        seconds: f64,
+    ) -> Result<Vec<u8>, &'static str> {
+        let (file, track) = self.dialogue(path, bytes).await?;
+        sound::speech(file, &track, from, seconds)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, "the speech of a video was not read");
+                NO_SOUND
+            })
+    }
+}
+
+impl Disk {
+    /// A video and the track of its dialogue.
+    async fn dialogue(&self, path: &str, bytes: i64) -> Result<(File, Stream), &'static str> {
+        let file = self.open(path, bytes).await.ok_or(CHANGED)?;
+        let copy = file.try_clone().map_err(|_| UNREADABLE)?;
+        let probe = probe(copy).await.ok_or(UNREADABLE)?;
+        let track = sound::dialogue(&probe).cloned().ok_or(NO_SOUND)?;
+        Ok((file, track))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -155,6 +218,9 @@ pub fn facts(probe: &Probe) -> Known {
         seconds: probe.format.seconds().filter(|s| *s > 0.0),
         fps,
         hash: None,
+        spoken: sound::dialogue(probe)
+            .and_then(sound::language)
+            .and_then(tag),
         tracks: probe
             .streams
             .iter()
@@ -299,6 +365,7 @@ mod tests {
         let known = facts(&probe);
         assert_eq!(known.seconds, Some(7200.5));
         assert!((known.fps.unwrap() - 23.976).abs() < 0.001);
+        assert_eq!(known.spoken.as_deref(), Some("en"));
         let read: Vec<_> = known
             .tracks
             .iter()

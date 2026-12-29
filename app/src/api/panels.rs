@@ -10,7 +10,7 @@ use crate::core::config::{Config, Integration, IntegrationType};
 use crate::core::model::Grant;
 use crate::core::outbound::short_reason;
 use crate::core::runtime::ScheduleState;
-use crate::engines::access::{OPENSUBTITLES, OPENSUBTITLES_NAME};
+use crate::engines::access::{OPENSUBTITLES, OPENSUBTITLES_NAME, WHISPER, WHISPER_NAME};
 use crate::engines::model::IntegrationView;
 use crate::engines::store::EngineStateRow;
 use chrono::{DateTime, Utc};
@@ -141,6 +141,15 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
             "key",
             "API key",
         ),
+        (
+            WHISPER,
+            WHISPER_NAME,
+            "Subtitles made from a video's sound",
+            &["The language spoken in a video"][..],
+            &["Make subtitles from a video's sound"][..],
+            "address",
+            "Address",
+        ),
     ] {
         out.push(IntegrationKind {
             kind: id.to_string(),
@@ -155,7 +164,7 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
             fields: vec![type_field(
                 field,
                 secret,
-                "secret",
+                if id == WHISPER { "url" } else { "secret" },
                 None,
                 "Read from an environment variable",
                 "connection",
@@ -420,6 +429,24 @@ pub fn subtitles_panel(
             singularr_sdk::subtitles::OPENSUBTITLES_HOST,
             checks,
         )
+    }
+}
+
+/// The Whisper service as an integration, by the address it is reached at.
+pub fn whisper_panel(
+    access: &crate::engines::access::AccessState,
+    address: Option<&str>,
+    checks: &[Check],
+) -> IntegrationPanel {
+    let actions = access.action_views();
+    let needs = address.is_none().then_some("SINGULARR_WHISPER_URL");
+    IntegrationPanel {
+        address: address.map(crate::core::config::redact_url),
+        writes: actions.iter().map(|a| a.label.clone()).collect(),
+        access: access.access.as_str().to_string(),
+        access_source: access.source.to_string(),
+        actions,
+        ..provider_panel(WHISPER, WHISPER_NAME, needs.is_none(), needs, "", checks)
     }
 }
 

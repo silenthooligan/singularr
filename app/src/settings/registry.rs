@@ -338,6 +338,31 @@ pub static SECTIONS: &[Section] = &[
                     )
                     .env(&["SINGULARR_OPENSUBTITLES_PASSWORD"])
                     .restart(),
+                    Field::new(
+                        "integrations.whisperAddress",
+                        "Whisper address",
+                        Kind::Url { relative: false },
+                        "",
+                    )
+                    .env(&["SINGULARR_WHISPER_URL"])
+                    .restart(),
+                    Field::new(
+                        "integrations.whisperKey",
+                        "Whisper API key",
+                        Kind::Secret,
+                        "",
+                    )
+                    .env(&["SINGULARR_WHISPER_API_KEY"])
+                    .restart(),
+                    Field::new(
+                        "integrations.whisperModel",
+                        "Whisper model",
+                        Kind::Text,
+                        "",
+                    )
+                    .env(&["SINGULARR_WHISPER_MODEL"])
+                    .by_default(Fallback::Text("whisper-1"))
+                    .restart(),
                 ],
             },
             Group {

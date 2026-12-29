@@ -516,6 +516,7 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
 | OpenSubtitles.com (id `opensubtitles`) | `download-subtitles` Download subtitles within the account's daily allowance. Only the owner can allow it. |
+| Whisper (id `whisper`) | `make-subtitles` Make subtitles from a video's sound. Only the owner can allow it. |
 | The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `rename-files`, `delete-files`, `write-subtitles`, `export-recording` and `replace-recording` control replacement, changes to library files, subtitles and recording outputs as described above. |
 
 With Seerr connected, **Jobs → Publisher ratings** shows the result of the latest batch.
@@ -633,6 +634,9 @@ License, Copyright (c) 2021 TRaSH.
 | `SINGULARR_TMDB_TOKEN` | unset | a TMDB API read token |
 | `SINGULARR_TVDB_KEY` | unset | a TVDB v4 API key |
 | `SINGULARR_OPENSUBTITLES_API_KEY`, `SINGULARR_OPENSUBTITLES_USER`, `SINGULARR_OPENSUBTITLES_PASSWORD` | unset | an OpenSubtitles.com API key and account, to [find missing subtitles](native-subtitles.md#find-missing-subtitles) |
+| `SINGULARR_WHISPER_URL` | unset | the address of your Whisper service, to [make missing subtitles](native-subtitles.md#make-subtitles-with-whisper). The sound of the videos goes there. |
+| `SINGULARR_WHISPER_API_KEY` | unset | its key, if it asks for one |
+| `SINGULARR_WHISPER_MODEL` | `whisper-1` | the model asked for, where a server has OpenAI's interface |
 | `SINGULARR_WATCH_REGION` | `US` | the region of release dates, certifications and where to watch |
 | `MEILI_MASTER_KEY` | required | Key for the bundled Meilisearch service. Generate at least 16 characters with `openssl rand -hex 32`. |
 | `SINGULARR_PLEX_WEB_URL` | `https://app.plex.tv/desktop` | Plex's web app, for a title's Plex link |

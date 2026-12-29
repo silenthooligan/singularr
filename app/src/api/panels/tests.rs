@@ -179,13 +179,18 @@ fn the_types_and_groups_are_data() {
     let kinds = kinds();
     assert_eq!(
         kinds.len(),
-        IntegrationType::ALL.len() + 3,
-        "and the three providers"
+        IntegrationType::ALL.len() + 4,
+        "and the three providers, and Whisper"
     );
     for k in &kinds {
         assert!(groups.contains(&k.group), "{}", k.kind);
-        // Every type has a secret.
-        assert!(k.fields.iter().any(|f| f.kind == "secret"), "{}", k.kind);
+        // Every type has a secret but Whisper: a service at home asks for none.
+        assert_eq!(
+            k.fields.iter().any(|f| f.kind == "secret"),
+            k.kind != "whisper",
+            "{}",
+            k.kind
+        );
         // Only the listed integrations have actions. The request site
         // still requires the owner's explicit request grant.
         assert_eq!(
@@ -201,6 +206,7 @@ fn the_types_and_groups_are_data() {
                     | "plex"
                     | "seerr"
                     | "opensubtitles"
+                    | "whisper"
             ),
             "{}",
             k.kind
@@ -641,8 +647,8 @@ fn a_new_manifest_is_listed_with_no_other_edit() {
     let mut types: Vec<&Manifest> = ALL.to_vec();
     types.push(&SAMPLE);
     let listed = kinds_in(&types);
-    // The metadata providers follow the types.
-    assert_eq!(listed.len(), ALL.len() + 1 + 3);
+    // The providers and Whisper follow the types.
+    assert_eq!(listed.len(), ALL.len() + 1 + 4);
     let sample = listed.iter().find(|k| k.kind == "sample").unwrap();
     assert_eq!(
         (

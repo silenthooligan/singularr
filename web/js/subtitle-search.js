@@ -1,7 +1,9 @@
 /* The subtitles a library wants, and the search for those it lacks. Off, a trial that downloads nothing, or on; which
-   languages; which tracks inside a video count; the minimum score and the downloads per day. Then what is missing
-   and what each search came to, and one video searched by hand: every subtitle offered, with its score and why it was
-   left out, and the owner's choice. The owner's, on Subtitles. Nothing is saved before Save. */
+   languages; which tracks inside a video count; the minimum score and the subtitles per day; whether their timing is
+   checked against the sound, whether a Whisper service makes those nobody offers, and how long a weak one is replaced.
+   Then what is missing and what each search came to, and one video searched by hand: every subtitle offered, with its
+   score and why it was left out, and the owner's choice, or one made from the sound. The owner's, on Subtitles.
+   Nothing is saved before Save. */
 (() => {
   'use strict';
   const { $, $$, html, raw, fmt } = MQ;
@@ -9,10 +11,12 @@
     ['on', 'On', 'Downloads its choices beside the videos']];
   const FORMS = [['full', 'Full dialogue'], ['sdh', 'SDH'], ['forced', 'Forced only']];
   const EMBEDDED = [['any', 'Count them'], ['text', 'Count text tracks'], ['none', 'Ignore them']];
-  const SHOW = [['missing', 'Missing'], ['trial', 'Trial choice'], ['taken', 'Downloaded'], ['nothing', 'No match'],
+  const TIMING = [[true, 'Check and correct'], [false, 'Leave as found']];
+  const WHISPER = [['off', 'Off'], ['transcribe', 'In the language spoken'], ['translate', 'Also translate into English']];
+  const SHOW = [['missing', 'Missing'], ['trial', 'Trial choice'], ['taken', 'Added'], ['nothing', 'No match'],
     ['error', 'Failed'], ['unclear', 'Not read']];
   const OUTCOME = { taken: ['Downloaded', 'ok'], trial: ['Trial choice', 'info'], nothing: ['No match', 'mute'], error: ['Failed', 'bad'] };
-  const LIMITS = { least: [0, 100], dailyLimit: [1, 1000] };
+  const LIMITS = { least: [0, 100], dailyLimit: [1, 1000], upgradeDays: [0, 90] };
   const PROVIDER = 'OpenSubtitles.com';
   const lang = code => MQ.subtitleLanguageName(code);
   const words = w => lang(w.language) + ({ sdh: ' · SDH', forced: ' · Forced only' }[w.form] || '');
@@ -21,19 +25,29 @@
   const languages = now => MQ.subtitleLanguages(now).map(([code, name]) => pick(code, now, name));
   const forms = now => FORMS.map(([id, label]) => pick(id, now, label));
   const part = r => (r.season == null ? r.edition || '' : r.episodes.map(n => fmt.ep(r.season, n)).join(', '));
+  /* What the sound said about a subtitle's timing. */
+  const timed = (is, note) => ({ right: 'Timing matches the sound', moved: note, other_cut: 'Timed for another cut', unsure: `Timing not checked: ${note || 'no match'}` }[is] || '');
+  MQ.subtitleTimed = timed;
   const said = (r, fallback) => r.data?.detail || r.data?.title || fallback;
   const settings = html`<a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations' })}">Open Integrations</a>`;
 
   /* ---------------------------------------------------------------------------------------- by hand */
-  /* of: { library, video or copy, language, form }. done(act) runs once a download was asked for. */
+  /* of: { library, video or copy, language, form, make }. done(act, made) runs once one was asked for: a download, or one
+     made from the sound. make: a Whisper service is there to do that; left out, it is asked. */
   MQ.subtitleFinder = (host, of, done = () => {}) => {
     let asked = 0;
     host.innerHTML = String(html`<form class="sf-form" aria-label="Find subtitles">
         <div class="mq-field"><label for="sf-language">Language</label><select class="mq-select" id="sf-language" name="language">${languages(of.language || 'en')}</select></div>
         <div class="mq-field"><label for="sf-form">Type</label><select class="mq-select" id="sf-form" name="form">${forms(of.form || 'full')}</select></div>
-        <button type="submit" class="mq-btn mq-btn--primary">Search</button></form>
+        <button type="submit" class="mq-btn mq-btn--primary">Search</button>
+        <button type="button" class="mq-btn" data-sf-make hidden>Make with Whisper</button></form>
       <div data-sf-found role="region" aria-label="Subtitles found"></div>`);
-    const form = $('form', host), found = $('[data-sf-found]', host), go = $('[type="submit"]', form);
+    const form = $('form', host), found = $('[data-sf-found]', host), go = $('[type="submit"]', form), making = $('[data-sf-make]', form);
+    let can = of.make;
+    /* Only what is said can be made: not the signs alone, and not a description of the sounds. */
+    const offerMaking = () => { making.hidden = !can || form.elements.form.value !== 'full'; };
+    offerMaking();
+    if (can === undefined) MQ.send('GET', '/acquire/subtitles/schedules').then(r => { can = MQ.subtitleMakes(r.data); offerMaking(); });
     const want = () => ({ language: form.elements.language.value, form: form.elements.form.value });
     let video = null, wanted = null;
 
@@ -72,19 +86,30 @@
       button.textContent = 'Downloading';
       done(r.data.act);
     }
+    async function make() {
+      making.disabled = true;
+      const r = await MQ.send('POST', '/acquire/subtitles/make', { library: of.library, ...(of.video ? { video: of.video } : { copy: of.copy }), ...want() });
+      if (!host.isConnected) return;
+      if (!r.ok) { making.disabled = false; MQ.toast(said(r, "Couldn't make the subtitle"), 'bad'); return; }
+      done(r.data.act, true);
+    }
+    making.addEventListener('click', make);
     form.addEventListener('submit', e => { e.preventDefault(); search(); });
-    form.addEventListener('input', () => { asked++; go.disabled = false; found.replaceChildren(); });
+    form.addEventListener('input', () => { asked++; go.disabled = making.disabled = false; found.replaceChildren(); offerMaking(); });
     found.addEventListener('click', e => { const b = e.target.closest('[data-sf-take]'); if (b) take(b); });
     if (of.now) search();
   };
-  /* How a download ended, read until it does. It is written a moment later, by the placement worker. */
-  MQ.subtitleTaken = async (act, here) => {
-    for (let n = 0; n < 60; n++) {
-      await new Promise(next => setTimeout(next, 2000));
+  /* A Whisper service is set and may make subtitles, and the placement worker may write them. */
+  MQ.subtitleMakes = d => !!d && d.whisperNeeds == null && d.canMake === true && d.canWrite === true;
+  /* How a download ended, read until it does. It is written a moment later, by the placement worker. One made from the
+     sound takes up to about as long as the video: it is read less often, for six hours. */
+  MQ.subtitleTaken = async (act, here, made) => {
+    for (let n = 0; n < (made ? 2160 : 60); n++) {
+      await new Promise(next => setTimeout(next, made && n ? 10_000 : 2000));
       if (!here()) return null;
       const r = await MQ.send('GET', '/acts/' + encodeURIComponent(act));
       if (r.ok && r.data?.state === 'confirmed') return { ok: true };
-      if (r.ok && ['failed', 'cancelled'].includes(r.data?.state)) return { ok: false, why: r.data.error || 'Not downloaded' };
+      if (r.ok && ['failed', 'cancelled'].includes(r.data?.state)) return { ok: false, why: r.data.error || (made ? 'Not made' : 'Not downloaded') };
     }
     return { ok: false, why: 'Still waiting' };
   };
@@ -100,8 +125,9 @@
       const c = l.counts;
       return [l.mode === 'off' && !l.revision ? '' : `${fmt.num(c.read)} of ${fmt.num(c.videos)} videos read`, MQ.plural(c.missing, 'missing', 'missing'),
         c.waiting ? `${fmt.num(c.waiting)} not searched` : '', c.unclear ? `${fmt.num(c.unclear)} not known` : '',
-        c.trial ? MQ.plural(c.trial, 'trial choice') : '', c.taken ? `${fmt.num(c.taken)} found in 7 d` : '',
-        l.mode === 'on' ? `${fmt.num(c.downloads)} of ${fmt.num(l.dailyLimit)} downloads in 24 h` : '',
+        c.trial ? MQ.plural(c.trial, 'trial choice') : '', c.taken ? `${fmt.num(c.taken)} added in 7 d` : '',
+        c.made ? `${fmt.num(c.made)} made with Whisper` : '', c.moved ? `${fmt.num(c.moved)} retimed` : '', c.working ? `${fmt.num(c.working)} in progress` : '',
+        l.mode === 'on' ? `${fmt.num(c.downloads)} of ${fmt.num(l.dailyLimit)} in 24 h` : '',
         l.passedAt ? `Last run ${fmt.rel(l.passedAt)}` : ''].filter(Boolean).join(' · ');
     }
     function account(p) {
@@ -115,8 +141,10 @@
       return html`${!l.linked ? html`<p class="ss-problem" role="status">${MQ.stateDot('failed', 'Not searching')} No linked Plex library
           <a class="mq-link" href="${MQ.to('settings', null, { tab: 'libraries' })}">Library settings</a></p>` : ''}
         ${p.needs ? stop('Not configured', html`${PROVIDER} needs <code>${p.needs}</code>`) : ''}
-        ${!data.canDownload ? stop('Not downloading', `Downloads from ${PROVIDER} are read-only.`, true) : ''}
-        ${!data.canWrite ? stop('Not downloading', 'The placement worker may not write subtitles.', true) : ''}
+        ${!p.needs && !data.canDownload ? stop('Not downloading', `Downloads from ${PROVIDER} are read-only.`, true) : ''}
+        ${l.whisper !== 'off' && data.whisperNeeds ? stop('Not configured', html`Whisper needs <code>${data.whisperNeeds}</code>`) : ''}
+        ${l.whisper !== 'off' && !data.whisperNeeds && !data.canMake ? stop('Not making', 'Whisper may not make subtitles.', true) : ''}
+        ${!data.canWrite ? stop('Not writing', 'The placement worker may not write subtitles.', true) : ''}
         ${p.problem ? stop('Paused', p.problem + (p.holdUntil ? ` · Until ${fmt.datetime(p.holdUntil)}` : '')) : ''}
         ${l.problem && l.mode !== 'off' && ![p.problem].includes(l.problem) ? stop('Not searching', l.problem) : ''}`;
     }
@@ -138,8 +166,11 @@
           <div class="ss-fields">
             ${field('embedded', 'Tracks inside the video', html`<select class="mq-input" id="sw-embedded" name="embedded">${EMBEDDED.map(([v, label]) => pick(v, l.embedded, label))}</select>`, 'PGS and VobSub are pictures')}
             ${field('least', 'Minimum score', html`<input class="mq-input" id="sw-least" name="least" type="number" inputmode="numeric" min="0" max="100" required value="${l.least}">`, 'Out of 100')}
-            ${field('limit', 'Downloads per day', html`<input class="mq-input" id="sw-limit" name="dailyLimit" type="number" inputmode="numeric" min="1" max="1000" required value="${l.dailyLimit}">`, 'In any 24 hours')}
+            ${field('limit', 'Subtitles per day', html`<input class="mq-input" id="sw-limit" name="dailyLimit" type="number" inputmode="numeric" min="1" max="1000" required value="${l.dailyLimit}">`, 'In any 24 hours')}
             ${field('machine', 'Machine translations', html`<select class="mq-input" id="sw-machine" name="machine">${pick(false, l.machine, 'Leave out')}${pick(true, l.machine, 'Allow')}</select>`, 'As marked by the provider')}
+            ${field('timing', 'Timing', html`<select class="mq-input" id="sw-timing" name="timing">${TIMING.map(([v, label]) => pick(v, l.timing, label))}</select>`, "Compared with the video's sound")}
+            ${field('upgrade', 'Replace weak ones for', html`<input class="mq-input" id="sw-upgrade" name="upgradeDays" type="number" inputmode="numeric" min="0" max="90" required value="${l.upgradeDays}">`, 'Days. 0 keeps the first one')}
+            ${field('whisper', 'Make missing ones with Whisper', html`<select class="mq-input" id="sw-whisper" name="whisper">${WHISPER.map(([v, label]) => pick(v, l.whisper, label))}</select>`, 'After two searches without a match')}
           </div>
           <p class="ss-counts">${counts(l)}</p>
           <p class="ss-counts">${account(data.provider)}</p>
@@ -150,7 +181,8 @@
     }
     const draft = form => ({ mode: $('[data-sw-mode][aria-pressed="true"]', form).dataset.swMode, wanted,
       embedded: form.elements.embedded.value, least: Number(form.elements.least.value), machine: form.elements.machine.value === 'true',
-      dailyLimit: Number(form.elements.dailyLimit.value) });
+      dailyLimit: Number(form.elements.dailyLimit.value), timing: form.elements.timing.value === 'true',
+      whisper: form.elements.whisper.value, upgradeDays: Number(form.elements.upgradeDays.value) });
     function changed() {
       const form = $('.sw-form', host), l = row(), to = draft(form);
       $('[type="submit"]', form).disabled = !Object.keys(to).some(k => (k === 'wanted' ? !same(to.wanted, l.wanted) : to[k] !== l[k]));
@@ -162,7 +194,7 @@
         if (!Number.isInteger(to[key]) || to[key] < least || to[key] > most) { form.elements[key].reportValidity(); form.elements[key].focus(); return; }
       }
       if (to.mode !== 'off' && !to.wanted.length) { MQ.toast('Add a language first', 'bad'); $('[data-sw-language]', form).focus(); return; }
-      if (to.mode === 'on' && l.mode !== 'on' && !await MQ.ask('Save these settings?', `Subtitles are downloaded and written beside the videos in ${l.name}, up to ${to.dailyLimit} a day`, 'Save')) return;
+      if (to.mode === 'on' && l.mode !== 'on' && !await MQ.ask('Save these settings?', `Subtitles are ${to.whisper === 'off' ? 'downloaded' : 'downloaded or made'} and written beside the videos in ${l.name}, up to ${to.dailyLimit} a day`, 'Save')) return;
       $('[type="submit"]', form).disabled = true;
       const r = await MQ.send('PUT', '/acquire/subtitles/schedules/' + encodeURIComponent(library), { revision: l.revision, ...to });
       if (!here()) return;
@@ -186,12 +218,16 @@
         <div data-sw-rows></div>`);
     }
     function result(r) {
-      const [label, tone] = r.open ? ['Downloading', 'info'] : OUTCOME[r.outcome] || ['Not searched', 'mute'];
-      const o = r.offer;
+      const making = r.parts ? `Making, part ${Math.min(r.part + 1, r.parts)} of ${r.parts}` : 'Making';
+      const [label, tone] = r.open ? [{ timing: 'Checking the timing', making }[r.open] || 'Downloading', 'info']
+        : r.outcome === 'taken' && r.source === 'whisper' ? ['Made with Whisper', 'ok'] : OUTCOME[r.outcome] || ['Not searched', 'mute'];
+      const o = r.source === 'whisper' ? null : r.offer;
       return html`<tr><td><strong>${r.title}</strong><small>${part(r)}</small><small class="sf-release" title="${r.file}">${r.file}</small></td>
         <td data-label="Subtitle">${r.language ? words(r) : 'Not known'}</td>
         <td><span class="mq-state" data-tone="${r.language ? tone : 'warn'}"><span class="mq-dot"></span>${r.language ? label : 'Not read'}</span>
           ${o && r.outcome !== 'error' ? html`<small class="sf-release">${o.release}</small><small>Score ${o.score}${o.machine ? ' · Translated by a machine' : ''}</small>` : ''}
+          ${r.outcome === 'taken' && r.timing && r.source !== 'whisper' ? html`<small>${timed(r.timing, r.timingNote)}</small>` : ''}
+          ${r.better && !r.open ? html`<small>Looking for a better one</small>` : ''}
           ${r.reason && r.outcome !== 'trial' ? html`<small>${r.reason}</small>` : ''}</td>
         <td>${r.searchedAt ? html`<span title="${fmt.datetime(r.searchedAt)}">${fmt.rel(r.searchedAt)}</span>` : ''}
           ${r.nextAt && !r.open ? html`<small>Next from ${fmt.datetime(r.nextAt)}</small>` : ''}</td>
@@ -226,13 +262,13 @@
       const r = button.row;
       const dialog = MQ.dialog({ title: `Subtitles for ${r.title}`, wide: true,
         body: html`<p class="ss-counts sf-of">${[part(r), r.file].filter(Boolean).join(' · ')}</p><div data-sf></div>` });
-      MQ.subtitleFinder($('[data-sf]', dialog.el), { library, video: r.video, language: button.dataset.language, form: button.dataset.form, now: true }, async act => {
+      MQ.subtitleFinder($('[data-sf]', dialog.el), { library, video: r.video, language: button.dataset.language, form: button.dataset.form, now: true, make: MQ.subtitleMakes(data) }, async (act, made) => {
         dialog.close();
-        MQ.toast('Download requested', 'ok');
+        MQ.toast(made ? 'Making the subtitle. The list shows how far it is' : 'Download requested', 'ok');
         results();
-        const end = await MQ.subtitleTaken(act, here);
+        const end = await MQ.subtitleTaken(act, here, made);
         if (!end) return;
-        MQ.toast(end.ok ? `Subtitle downloaded for ${r.title}` : `${r.title}: ${end.why}`, end.ok ? 'ok' : 'bad');
+        MQ.toast(end.ok ? `Subtitle ${made ? 'made' : 'downloaded'} for ${r.title}` : `${r.title}: ${end.why}`, end.ok ? 'ok' : 'bad');
         results();
       });
     }

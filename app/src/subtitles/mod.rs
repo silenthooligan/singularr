@@ -10,31 +10,60 @@
 //!   choice is recorded and nothing is downloaded.
 //! - **The download** ([`acts`]): an act of its own, counted before it is asked for. What comes is
 //!   checked against the video and written beside it by `import::subtitles`.
+//! - **The timing** ([`work`]): what comes is held against the sound of its video first, and corrected
+//!   or refused (#665).
+//! - **What nobody offers** ([`making`], [`whisper`]): a Whisper service in the house writes it down
+//!   from the sound.
+//! - **A better one**: a weak subtitle is searched for again for some days.
 pub mod acts;
 pub mod find;
+pub mod making;
 pub mod pass;
 pub mod provider;
 pub mod schedule;
 pub mod video;
+pub mod whisper;
+pub mod work;
 
 use singularr_sdk::subtitles::SubtitleProvider;
+use singularr_sdk::whisper::Whisper;
 use std::sync::Arc;
+use tokio::task::JoinHandle;
 
 /// Where missing subtitles are looked for, and the videos they are for.
 #[derive(Clone)]
 pub struct Subtitles {
-    pub provider: Arc<dyn SubtitleProvider>,
+    /// None: its key or account is not set.
+    pub provider: Option<Arc<dyn SubtitleProvider>>,
+    /// Writes down what nobody offers. None: its address is not set.
+    pub whisper: Option<Arc<dyn Whisper>>,
     pub videos: Arc<dyn video::Videos>,
 }
 
 impl Subtitles {
+    /// None: neither a provider nor a Whisper service is set.
     pub fn connect(
         config: &crate::core::config::Config,
-        out: crate::core::outbound::Outbound,
-    ) -> Subtitles {
-        Subtitles {
-            provider: provider::connect(&config.opensubtitles, out),
+        out: &crate::core::outbound::Outbound,
+    ) -> Option<Subtitles> {
+        let provider = crate::engines::access::subtitles(config)
+            .map(|_| provider::connect(&config.opensubtitles, out.clone()));
+        let whisper = config
+            .whisper
+            .as_ref()
+            .filter(|_| crate::engines::access::whisper(config).is_some())
+            .map(|service| whisper::connect(service, out.clone()));
+        (provider.is_some() || whisper.is_some()).then(|| Subtitles {
+            provider,
+            whisper,
             videos: Arc::new(video::Disk::of(config)),
-        }
+        })
     }
+}
+
+/// The searches, and the work on what they bring. Stop both by aborting the handle.
+pub fn spawn(s: impl crate::workflows::Runtime) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::join!(pass::run(s.clone()), work::run(s));
+    })
 }

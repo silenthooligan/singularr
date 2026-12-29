@@ -96,6 +96,7 @@ fn runtime_outbox(
     let acts = crate::import::place::with(acts, pool, engines, sync);
     let acts = crate::import::server::with(acts, pool, engines, sync);
     let acts = crate::subtitles::acts::with(acts, pool, engines, sync);
+    let acts = crate::subtitles::making::with(acts, pool, engines, sync);
     crate::processing::controller_acts::with(acts, pool, journal, engines, sync)
 }
 

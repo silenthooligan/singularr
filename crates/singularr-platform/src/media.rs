@@ -3,7 +3,8 @@
 //! stdin is closed and its environment is empty. Its stdout and stderr are capped. A time limit
 //! ends it with a kill.
 //! Scratch files go to the data folder (`scratch_dir`): `/tmp` is a small tmpfs in the compose
-//! files. Nothing calls the tools yet except the doctor and the tests (platform design, step A2).
+//! files. The sound of a video is in [`sound`].
+pub mod sound;
 
 use serde::Deserialize;
 use std::collections::BTreeMap;

@@ -30,6 +30,7 @@ pub mod read;
 pub mod subtitles;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+pub mod whisper;
 
 /// Types appearing in the public connector ports and their asynchronous implementations.
 pub use async_trait::async_trait;

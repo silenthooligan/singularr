@@ -1421,6 +1421,85 @@
         }
       }
     },
+    "/api/v1/acquire/subtitles/make": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Have a subtitle of one video made from its sound by the Whisper service: in the language spoken,\nor in English. Not a part of the library's daily limit.",
+        "description": "**Grant:** only the owner may have a subtitle made. It needs the action make-subtitles of the Whisper service and the placement action write-subtitles.",
+        "operationId": "make",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubtitleSearch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "It is being made",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubtitleTaken"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such video in the library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It cannot be made now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/acquire/subtitles/schedules": {
       "get": {
         "tags": [
@@ -6128,7 +6207,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `rename-files`,\n`delete-files`, `write-subtitles`, `download-subtitles`, `export-recording` and\n`replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
+        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`, `rename-files`,\n`delete-files`, `write-subtitles`, `download-subtitles`, `make-subtitles`, `export-recording`\nand `replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
         "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: access`.",
         "operationId": "integration_patch",
         "parameters": [
@@ -38378,11 +38457,25 @@
           },
           "source": {
             "type": "string",
-            "description": "`download`: it came with its video; `opensubtitles`: Singularr found it there."
+            "description": "`download`: it came with its video; `opensubtitles`: Singularr found it there; `whisper`:\nmade from the video's sound."
           },
           "state": {
             "type": "string",
             "description": "`waiting`, `written`, `left_out`, `removing`, `removed`, `aside` (deleted with its video)."
+          },
+          "timing": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its timing against the sound of the video: `right`; `moved`: corrected; `unsure`: the sound\ndoes not settle it; `other_cut`: for another cut, and chosen by hand. None: not checked."
+          },
+          "timingNote": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "By how much it was moved, or why it is not settled."
           }
         }
       },
@@ -38400,6 +38493,9 @@
           "least",
           "machine",
           "dailyLimit",
+          "timing",
+          "whisper",
+          "upgradeDays",
           "revision",
           "counts"
         ],
@@ -38417,7 +38513,7 @@
           "dailyLimit": {
             "type": "integer",
             "format": "int32",
-            "description": "Downloads in any 24 hours."
+            "description": "Subtitles downloaded or made in any 24 hours."
           },
           "embedded": {
             "type": "string",
@@ -38468,11 +38564,24 @@
             "type": "integer",
             "format": "int64"
           },
+          "timing": {
+            "type": "boolean",
+            "description": "A found subtitle is held against the sound of its video before it is written."
+          },
+          "upgradeDays": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Days a weak subtitle is searched for again. 0: never."
+          },
           "wanted": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Want"
             }
+          },
+          "whisper": {
+            "type": "string",
+            "description": "Whether one nobody offers is made from the sound: `off`; `transcribe`: in the language\nspoken; `translate`: also into English."
           }
         }
       },
@@ -55097,18 +55206,30 @@
           "waiting",
           "trial",
           "taken",
-          "downloads"
+          "downloads",
+          "made",
+          "moved",
+          "working"
         ],
         "properties": {
           "downloads": {
             "type": "integer",
             "format": "int64",
-            "description": "Downloads this schedule made in the last 24 hours."
+            "description": "Subtitles this schedule downloaded or had made in the last 24 hours."
+          },
+          "made": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Subtitles made from the sound in the last 7 days, and those whose timing was corrected."
           },
           "missing": {
             "type": "integer",
             "format": "int64",
             "description": "Subtitles missing now, and those never searched for."
+          },
+          "moved": {
+            "type": "integer",
+            "format": "int64"
           },
           "read": {
             "type": "integer",
@@ -55136,6 +55257,11 @@
           "waiting": {
             "type": "integer",
             "format": "int64"
+          },
+          "working": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Subtitles that wait for their timing or are being made."
           }
         }
       },
@@ -55247,9 +55373,13 @@
           "title",
           "episodes",
           "file",
-          "open"
+          "better"
         ],
         "properties": {
+          "better": {
+            "type": "boolean",
+            "description": "A better one is still searched for."
+          },
           "edition": {
             "type": [
               "string",
@@ -55305,8 +55435,11 @@
             ]
           },
           "open": {
-            "type": "boolean",
-            "description": "A download is on its way."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One is on its way: `download`; `timing`: it waits for the sound; `making`."
           },
           "outcome": {
             "type": [
@@ -55314,6 +55447,21 @@
               "null"
             ],
             "description": "`taken`; `trial`: would have been downloaded; `nothing`; `error`."
+          },
+          "part": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The parts of the video written down so far, and all of them."
+          },
+          "parts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           },
           "reason": {
             "type": [
@@ -55342,6 +55490,26 @@
               "null"
             ],
             "format": "int32"
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the one taken is from: `opensubtitles`, or `whisper`: made from the sound."
+          },
+          "timing": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its timing against the sound: `right`, `moved`, `unsure` or `other_cut`, with by how much it\nwas moved or why it is not settled."
+          },
+          "timingNote": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "title": {
             "type": "string"
@@ -55389,7 +55557,10 @@
           "embedded",
           "least",
           "machine",
-          "dailyLimit"
+          "dailyLimit",
+          "timing",
+          "whisper",
+          "upgradeDays"
         ],
         "properties": {
           "dailyLimit": {
@@ -55418,12 +55589,24 @@
             "format": "int64",
             "description": "The revision the change was made over: 0 while none is saved."
           },
+          "timing": {
+            "type": "boolean"
+          },
+          "upgradeDays": {
+            "type": "integer",
+            "format": "int32",
+            "description": "0 to 90."
+          },
           "wanted": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/Want"
             },
             "description": "Up to 10. Each video should have every one of them."
+          },
+          "whisper": {
+            "type": "string",
+            "description": "`off`, `transcribe` or `translate`."
           }
         },
         "additionalProperties": false
@@ -55435,16 +55618,21 @@
           "libraries",
           "provider",
           "canDownload",
-          "canWrite"
+          "canWrite",
+          "canMake"
         ],
         "properties": {
           "canDownload": {
             "type": "boolean",
             "description": "The provider's action download-subtitles is on."
           },
+          "canMake": {
+            "type": "boolean",
+            "description": "Its action make-subtitles is on."
+          },
           "canWrite": {
             "type": "boolean",
-            "description": "The placement worker may write subtitles. Without it nothing is downloaded."
+            "description": "The placement worker may write subtitles. Without it nothing is downloaded or made."
           },
           "libraries": {
             "type": "array",
@@ -55454,6 +55642,13 @@
           },
           "provider": {
             "$ref": "#/components/schemas/SubtitleAccount"
+          },
+          "whisperNeeds": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The variable of the Whisper service's address while it is not set. None: it is there."
           }
         }
       },
@@ -55553,7 +55748,7 @@
         "properties": {
           "act": {
             "type": "string",
-            "description": "The download's act."
+            "description": "Its act."
           }
         }
       },

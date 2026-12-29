@@ -5,20 +5,22 @@
 //! 2. The videos with a missing subtitle due are read once more and searched for, a few in a pass,
 //!    while a download may still be made.
 //! 3. The best offer that passes the library's rules is asked for (`acts::ask`). A trial records it
-//!    and asks for nothing.
+//!    and asks for nothing. A weak subtitle found before is searched for again and gives way to one
+//!    that is clearly better.
+//! 4. One that nobody offers is made from the video's sound (`making::ask`), one at a time, where the
+//!    library allows it.
 //!
 //! While the workspace waits after a restore, or sync is off, nothing is searched.
 use super::acts::{self, note};
 use super::find::{Rules, offers, rank, release_of, scored};
-use super::schedule::{self, ON, Schedule, VideoRow, Want};
-use super::{Subtitles, video::Known};
+use super::schedule::{self, BETTER, Claimed, NEVER, ON, Schedule, TRANSLATE, VideoRow, Want};
+use super::{Subtitles, making, video::Known};
 use crate::core::error::AppResult;
 use crate::core::outbound::OutboundError;
-use crate::engines::access::{OPENSUBTITLES, PLACEMENT};
+use crate::engines::access::{OPENSUBTITLES, PLACEMENT, WHISPER};
 use crate::workflows::Runtime;
 use singularr_sdk::subtitles::{SubtitleError, SubtitleProvider};
 use std::time::Duration;
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 /// Who asks, as the journal keeps it.
@@ -43,6 +45,8 @@ pub struct Passed {
     /// Subtitles asked for, and those a trial would have.
     pub asked: usize,
     pub trial: usize,
+    /// Subtitles to be made from the sound.
+    pub made: usize,
 }
 
 /// One pass over every library with settings. A library that fails does not stop the next.
@@ -84,7 +88,7 @@ async fn one_library(
     if !s.config().sync.enabled {
         return Ok(Some(SYNC_OFF.into()));
     }
-    let Some(Subtitles { provider, videos }) = s.engines().subtitles.clone() else {
+    let Some(subtitles) = s.engines().subtitles.clone() else {
         return Ok(Some(acts::NOT_SET.into()));
     };
     schedule::list(pool, &schedule.library_id).await?;
@@ -93,7 +97,7 @@ async fn one_library(
         if Instant::now() >= until {
             break;
         }
-        let read = videos.read(&video.path, video.bytes).await;
+        let read = subtitles.videos.read(&video.path, video.bytes).await;
         schedule::known(pool, Some(schedule), &video, read.as_ref().map_err(|e| *e)).await?;
         out.read += 1;
     }
@@ -101,34 +105,86 @@ async fn one_library(
         schedule::again(pool, schedule, &video).await?;
     }
     if schedule.mode == ON {
-        for id in [OPENSUBTITLES, PLACEMENT] {
+        for id in [OPENSUBTITLES, PLACEMENT, WHISPER] {
             s.engines().access.refresh_actions(pool, id).await?;
         }
-        if let Some(why) = acts::blocked(s.engines()) {
-            return Ok(Some(why.into()));
-        }
     }
-    for video in schedule::due(pool, &schedule.library_id, SEARCHES).await? {
+    let searched = searches(s, &subtitles, schedule, out).await?;
+    let made = make(s, schedule, subtitles.provider.is_some(), out).await?;
+    // Without a provider, what keeps the Whisper service from it is the reason.
+    Ok(
+        if subtitles.provider.is_some() || schedule.whisper == NEVER {
+            searched
+        } else {
+            made
+        },
+    )
+}
+
+/// The searches at the provider, or why they ended.
+async fn searches(
+    s: &impl Runtime,
+    subtitles: &Subtitles,
+    schedule: &Schedule,
+    out: &mut Passed,
+) -> AppResult<Option<String>> {
+    let pool = s.pool();
+    if schedule.mode == ON
+        && let Some(why) = acts::blocked(s.engines())
+    {
+        return Ok(Some(why.into()));
+    }
+    let Some(provider) = &subtitles.provider else {
+        return Ok(Some(acts::NOT_SET.into()));
+    };
+    for video in schedule::due(pool, schedule, SEARCHES).await? {
         if let Some(why) = room(s, schedule).await? {
             return Ok(Some(why));
         }
-        let read = videos.read(&video.path, video.bytes).await;
-        let missing =
-            schedule::known(pool, Some(schedule), &video, read.as_ref().map_err(|e| *e)).await?;
+        let read = subtitles.videos.read(&video.path, video.bytes).await;
+        schedule::known(pool, Some(schedule), &video, read.as_ref().map_err(|e| *e)).await?;
         let Ok(known) = read else {
             continue;
         };
-        if missing.is_empty() {
-            continue;
-        }
-        let wants = schedule::claim(pool, video.id).await?;
+        let wants = schedule::claim(pool, schedule, video.id).await?;
         if wants.is_empty() {
             continue;
         }
         out.searched += 1;
-        if let Some(why) = search(s, &*provider, schedule, &video, &known, wants, out).await? {
+        if let Some(why) = search(s, &**provider, schedule, &video, &known, wants, out).await? {
             return Ok(Some(why));
         }
+    }
+    Ok(None)
+}
+
+/// Have one missing subtitle made that nobody offers, or say why not.
+async fn make(
+    s: &impl Runtime,
+    schedule: &Schedule,
+    searched: bool,
+    out: &mut Passed,
+) -> AppResult<Option<String>> {
+    if schedule.mode != ON || schedule.whisper == NEVER {
+        return Ok(None);
+    }
+    if let Some(why) = making::blocked(s.engines()) {
+        return Ok(Some(why.into()));
+    }
+    let pool = s.pool();
+    let full = {
+        let mut conn = pool.acquire().await?;
+        schedule::day_full(&mut conn, schedule).await?
+    };
+    if full {
+        return Ok(Some(schedule::LIMIT.into()));
+    }
+    if let Some((video, want)) = schedule::unmade(pool, schedule, searched).await? {
+        let translate = schedule.whisper == TRANSLATE;
+        let mut tx = s.journal().begin(pool).await?;
+        let act = making::ask(&s.outbox(), &mut tx, &video, &want, translate, true, ACTOR).await?;
+        tx.commit().await?;
+        out.made += usize::from(act.is_some());
     }
     Ok(None)
 }
@@ -153,15 +209,15 @@ async fn search(
     schedule: &Schedule,
     video: &VideoRow,
     known: &Known,
-    wants: Vec<(i64, Want)>,
+    wants: Vec<Claimed>,
     out: &mut Passed,
 ) -> AppResult<Option<String>> {
     let pool = s.pool();
-    let asked: Vec<&Want> = wants.iter().map(|(_, w)| w).collect();
+    let asked: Vec<&Want> = wants.iter().map(|w| &w.want).collect();
     let found = match offers(provider, video, known, &asked, schedule.machine).await {
         Ok(found) => found,
         Err(e) => {
-            let ids: Vec<i64> = wants.iter().map(|(id, _)| *id).collect();
+            let ids: Vec<i64> = wants.iter().map(|w| w.id).collect();
             schedule::unclaim(pool, &ids).await?;
             let why = note(pool, &e).await?;
             // What concerns this process alone is no word for the owner.
@@ -179,15 +235,20 @@ async fn search(
         )
     };
     let scored = scored(&release, video.edition.as_deref(), known);
-    let rules = Rules {
-        least: schedule.least,
-        machine: schedule.machine,
-    };
-    for (at, (id, want)) in wants.iter().enumerate() {
+    for (at, Claimed { id, want, beat }) in wants.iter().enumerate() {
+        let rules = Rules {
+            least: beat.map_or(schedule.least, |b| schedule.least.max(b + BETTER)),
+            machine: schedule.machine,
+        };
         let ranked = rank(&found, want, &scored, rules, &refused);
         let best = ranked.first();
         let kept = best.map(|c| c.kept());
-        let Some(chosen) = best.filter(|c| c.why.is_none()) else {
+        let chosen = best.filter(|c| c.why.is_none());
+        // The weak one stays as it is until a better one is taken. A trial takes none.
+        if beat.is_some() && (chosen.is_none() || schedule.mode != ON) {
+            continue;
+        }
+        let Some(chosen) = chosen else {
             let why = best
                 .and_then(|c| c.why.clone())
                 .unwrap_or_else(|| "None offered".to_string());
@@ -200,7 +261,7 @@ async fn search(
             continue;
         }
         if let Some(why) = room(s, schedule).await? {
-            let rest: Vec<i64> = wants[at..].iter().map(|(id, _)| *id).collect();
+            let rest: Vec<i64> = wants[at..].iter().map(|w| w.id).collect();
             schedule::unclaim(pool, &rest).await?;
             return Ok(Some(why));
         }
@@ -212,22 +273,21 @@ async fn search(
     Ok(None)
 }
 
-/// The searches: a pass every [`EVERY`]. Stop them by aborting the handle.
-pub fn spawn(s: impl Runtime) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            match pass(&s).await {
-                Ok(p) if p.searched > 0 => tracing::info!(
-                    read = p.read,
-                    searched = p.searched,
-                    asked = p.asked,
-                    trial = p.trial,
-                    "the subtitle searches ran"
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "the subtitle searches did not run"),
-            }
-            tokio::time::sleep(EVERY).await;
+/// The searches: a pass every [`EVERY`], without an end.
+pub async fn run(s: impl Runtime) {
+    loop {
+        match pass(&s).await {
+            Ok(p) if p.searched + p.made > 0 => tracing::info!(
+                read = p.read,
+                searched = p.searched,
+                asked = p.asked,
+                trial = p.trial,
+                made = p.made,
+                "the subtitle searches ran"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "the subtitle searches did not run"),
         }
-    })
+        tokio::time::sleep(EVERY).await;
+    }
 }

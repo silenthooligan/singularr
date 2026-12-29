@@ -315,6 +315,7 @@ pub fn requires_named_grant(action: &str) -> bool {
             | "delete-files"
             | "write-subtitles"
             | "download-subtitles"
+            | "make-subtitles"
     )
 }
 
@@ -927,6 +928,8 @@ pub struct ActCall {
     /// The fields of a multipart body, by name: each once and no other, none of them a file (a
     /// part with a file name or a content type). `None`: the body is no multipart body.
     pub parts: Option<Vec<String>>,
+    /// The part that is a file. With it, `parts` are the fields that may be beside it.
+    pub file: Option<String>,
 }
 
 impl ActCall {
@@ -943,6 +946,16 @@ impl ActCall {
             }
         }
         let parts_hold = match (&self.parts, body) {
+            (Some(names), Body::Multipart(parts)) if self.file.is_some() => {
+                let (files, fields): (Vec<&Part>, Vec<&Part>) =
+                    parts.iter().partition(|p| p.file_name.is_some());
+                matches!(files.as_slice(), [file] if Some(&file.name) == self.file.as_ref())
+                    && fields.iter().enumerate().all(|(n, field)| {
+                        names.contains(&field.name)
+                            && field.content_type.is_none()
+                            && !fields[..n].iter().any(|other| other.name == field.name)
+                    })
+            }
             (None, Body::Multipart(_)) => false,
             (None, _) => true,
             (Some(names), Body::Multipart(parts)) => {
@@ -1090,6 +1103,7 @@ impl Calls {
             body: None,
             query: None,
             parts: None,
+            file: None,
         });
         self
     }
@@ -1105,6 +1119,7 @@ impl Calls {
             body: None,
             query: Some(Vec::new()),
             parts: None,
+            file: None,
         });
         self
     }
@@ -1126,6 +1141,7 @@ impl Calls {
             body: Some(rule),
             query: None,
             parts: None,
+            file: None,
         });
         self
     }
@@ -1151,6 +1167,7 @@ impl Calls {
                     .collect(),
             ),
             parts: None,
+            file: None,
         });
         self
     }
@@ -1177,6 +1194,7 @@ impl Calls {
                     .collect(),
             ),
             parts: None,
+            file: None,
         });
         self
     }
@@ -1199,6 +1217,30 @@ impl Calls {
             body: None,
             query: Some(Vec::new()),
             parts: Some(parts.iter().map(|p| p.to_string()).collect()),
+            file: None,
+        });
+        self
+    }
+
+    /// The act `action` that sends a file: a multipart body with one file, in the part `file`, and
+    /// beside it none but these fields, each once at most.
+    pub fn act_file(
+        mut self,
+        action: &'static str,
+        method: Method,
+        path: &str,
+        file: &str,
+        fields: &[&str],
+    ) -> Calls {
+        self.acts.push(ActCall {
+            record_only: false,
+            action,
+            method,
+            path: path.to_string(),
+            body: None,
+            query: None,
+            parts: Some(fields.iter().map(|p| p.to_string()).collect()),
+            file: Some(file.to_string()),
         });
         self
     }

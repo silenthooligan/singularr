@@ -1043,10 +1043,10 @@ async fn owner_generation(
     let scheduled = jobs
         .is_some()
         .then(|| singularr::workflows::scheduled::spawn(state.clone()));
-    // And those for their missing subtitles.
+    // And those for their missing subtitles, with the work on what they bring.
     let subtitles = jobs
         .is_some()
-        .then(|| singularr::subtitles::pass::spawn(state.clone()));
+        .then(|| singularr::subtitles::spawn(state.clone()));
     let router = front::workspace(state, admission, &metrics, client);
     Ok(Generation {
         router,

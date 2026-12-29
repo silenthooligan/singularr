@@ -2,10 +2,12 @@
 //! handed to `import::subtitles` to be written.
 //!
 //! It is counted before it is asked for (`schedule::count`) and never asked for twice: an answer
-//! that was lost costs the account's download, not a second one.
+//! that was lost costs the account's download, not a second one. What came waits in `subtitle_work`
+//! for its timing where the library wants that.
 use super::find::{Candidate, words};
 use super::schedule::{self, VideoRow, Want};
 use super::video::CHANGED;
+use super::work;
 use crate::catalog::defined;
 use crate::core::journal::JournalTx;
 use crate::core::model::Area;
@@ -17,7 +19,7 @@ use crate::engines::access::{
     DOWNLOAD_SUBTITLES, OPENSUBTITLES, OPENSUBTITLES_NAME, PLACEMENT, WRITE_SUBTITLES,
 };
 use crate::engines::service::EngineSet;
-use crate::import::subtitles::{FoundSubtitle, add_found, utf8};
+use crate::import::subtitles::{FROM_PROVIDER, FoundSubtitle, add_found, utf8};
 use crate::processing::sends::{NO_SYNC, SYNC_IS_OFF};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -62,6 +64,48 @@ struct Asked {
     score: i32,
     want: Want,
     scheduled: bool,
+    /// The offer as it is shown.
+    #[serde(default)]
+    offer: Value,
+}
+
+/// One subtitle of a video on its way at a time, whoever brings it.
+pub(super) fn key(video: &VideoRow, want: &Want) -> String {
+    format!(
+        "subtitle:{}:{}:{}:{}",
+        video.library_id, video.path, want.language, want.form
+    )
+}
+
+pub(super) fn subject(video: &VideoRow) -> Option<(String, String)> {
+    Some((
+        "native_files".to_string(),
+        format!("subtitle-video-{}", video.id),
+    ))
+}
+
+/// What an act for a video's subtitle holds: its video for the surfaces, and what is asked.
+pub(super) fn request(video: &VideoRow, scheduled: bool, asked: Value) -> Value {
+    json!({
+        "library": video.library_id, "kind": video.kind, "tmdb_id": video.tmdb_id,
+        "title": video.title, "season": video.season, "episodes": video.episodes,
+        "files": [video.name()], "scheduled": scheduled, "asked": asked,
+    })
+}
+
+/// The words of such an act: its video and the subtitle.
+pub(super) fn said(act: &Act) -> Map<String, Value> {
+    let mut out: Map<String, Value> = ["kind", "tmdb_id", "title", "library", "files"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_string(), act.request.get(key)?.clone())))
+        .collect();
+    if let Ok(want) = serde_json::from_value::<Want>(act.request["asked"]["want"].clone()) {
+        out.insert(
+            "label".to_string(),
+            json!(format!("{} subtitle", words(&want))),
+        );
+    }
+    out
 }
 
 /// Ask for a chosen subtitle. None: one for the same video and want is on its way.
@@ -85,28 +129,17 @@ pub async fn ask(
         score: chosen.score.total,
         want: want.clone(),
         scheduled,
+        offer: json!(shown),
     };
-    let mut request = json!({
-        "library": video.library_id, "kind": video.kind, "tmdb_id": video.tmdb_id,
-        "title": video.title, "season": video.season, "episodes": video.episodes,
-        "files": [video.name()], "scheduled": scheduled,
-    });
-    request["asked"] = json!(asked);
     let new = NewAct {
         integration: OPENSUBTITLES.into(),
         kind: OPENSUBTITLES.into(),
         action: DOWNLOAD_SUBTITLES.into(),
         key: format!("subtitle:{}", Uuid::new_v4()),
         ask: None,
-        open_key: Some(format!(
-            "subtitle:{}:{}:{}:{}",
-            video.library_id, video.path, want.language, want.form
-        )),
-        request,
-        subject: Some((
-            "native_files".to_string(),
-            format!("subtitle-video-{}", video.id),
-        )),
+        open_key: Some(key(video, want)),
+        request: request(video, scheduled, json!(asked)),
+        subject: subject(video),
         actor: actor.to_string(),
         caused_by: None,
     };
@@ -115,7 +148,7 @@ pub async fn ask(
         Ok(Enqueued::Open(_)) | Err(EnqueueError::Mismatch(_)) => return Ok(None),
         Err(EnqueueError::Db(e)) => return Err(e),
     };
-    schedule::sent(tx.conn(), video.id, want, &json!(shown), act.id).await?;
+    schedule::sent(tx.conn(), video.id, want, Some(&json!(shown)), act.id).await?;
     Ok(Some(act))
 }
 
@@ -186,7 +219,11 @@ pub fn with(acts: Outbox, pool: &PgPool, engines: &Arc<EngineSet>, sync: bool) -
 
 /// Why no subtitle may be downloaded and written now.
 pub fn blocked(engines: &EngineSet) -> Option<&'static str> {
-    if engines.subtitles.is_none() {
+    if engines
+        .subtitles
+        .as_ref()
+        .is_none_or(|s| s.provider.is_none())
+    {
         Some(NOT_SET)
     } else if !engines.access.allows(OPENSUBTITLES, DOWNLOAD_SUBTITLES) {
         Some(READ_ONLY)
@@ -198,12 +235,15 @@ pub fn blocked(engines: &EngineSet) -> Option<&'static str> {
 }
 
 impl Download {
-    /// The subtitle's record, or why there is none.
-    async fn carry_out(&self, act: &Act) -> Result<Result<i64, String>, sqlx::Error> {
+    /// Whether the subtitle came and is recorded, or waits for its timing; else why not.
+    async fn carry_out(&self, act: &Act) -> Result<Result<(), String>, sqlx::Error> {
         let Ok(asked) = serde_json::from_value::<Asked>(act.request["asked"].clone()) else {
             return Ok(Err("The request cannot be read".to_string()));
         };
         let Some(at) = &self.engines.subtitles else {
+            return Ok(Err(NOT_SET.to_string()));
+        };
+        let Some(provider) = &at.provider else {
             return Ok(Err(NOT_SET.to_string()));
         };
         // The owner's switches as they are now, held until the subtitle is recorded.
@@ -231,7 +271,7 @@ impl Download {
         if let Err(why) = counted.await? {
             return Ok(Err(why));
         }
-        let got = match at.provider.download(asked.file).await {
+        let got = match provider.download(asked.file).await {
             Ok(got) => got,
             Err(e) => {
                 // Nothing was given out, unless its answer was lost: then it still counts.
@@ -267,8 +307,8 @@ impl Download {
                 return Ok(Err(why.to_string()));
             }
         };
-        let library = defined::read(&mut tx, &video.library_id).await?;
         let found = FoundSubtitle {
+            source: FROM_PROVIDER.to_string(),
             library_id: video.library_id,
             kind: video.kind,
             tmdb_id: video.tmdb_id,
@@ -282,15 +322,27 @@ impl Download {
             forced,
             sdh: asked.sdh,
             release: asked.release,
-            file_id: asked.file,
+            file_id: Some(asked.file),
             score: Some(asked.score),
             content,
-            format,
+            format: format.to_string(),
+            timing: None,
         };
-        let id = add_found(&mut tx, library.as_ref(), found).await?;
-        schedule::taken(&mut tx, act.id, id).await?;
+        // The few lines of a forced subtitle say nothing about its timing.
+        let timing = !forced
+            && schedule::read(&mut tx, &found.library_id)
+                .await?
+                .is_none_or(|s| s.timing);
+        if timing {
+            let (want, scheduled) = (&asked.want, asked.scheduled);
+            work::time(&mut tx, act.id, video.id, want, scheduled, &found).await?;
+        } else {
+            let library = defined::read(&mut tx, &found.library_id).await?;
+            let id = add_found(&mut tx, library.as_ref(), found).await?;
+            schedule::taken(&mut tx, act.id, id, asked.score, !asked.scheduled).await?;
+        }
         tx.commit().await?;
-        Ok(Ok(id))
+        Ok(Ok(()))
     }
 }
 
@@ -304,14 +356,11 @@ impl Deliver for Download {
         if !self.sync {
             return Some(Held::new(SYNC_IS_OFF, NO_SYNC));
         }
-        if self.engines.subtitles.is_none() {
-            return Some(Held::new(NOT_SET, UNAVAILABLE));
+        match blocked(&self.engines) {
+            Some(NOT_SET) => Some(Held::new(NOT_SET, UNAVAILABLE)),
+            Some(READ_ONLY) => Some(Held::new(READ_ONLY, ACCESS)),
+            _ => None,
         }
-        let allowed = self
-            .engines
-            .access
-            .allows(OPENSUBTITLES, DOWNLOAD_SUBTITLES);
-        (!allowed).then(|| Held::new(READ_ONLY, ACCESS))
     }
 
     fn area(&self, _act: &Act) -> Area {
@@ -325,7 +374,7 @@ impl Deliver for Download {
 
     async fn send(&self, act: &Act) -> Delivered {
         match self.carry_out(act).await {
-            Ok(Ok(id)) => Delivered::Answered(json!({ "subtitle": id })),
+            Ok(Ok(())) => Delivered::Answered(json!({})),
             Ok(Err(why)) => Delivered::No {
                 error: why,
                 class: REFUSED.to_string(),
@@ -339,29 +388,24 @@ impl Deliver for Download {
     }
 
     async fn confirm(&self, act: &Act) -> Result<Confirmation, String> {
-        let id: Option<i64> = sqlx::query_scalar(
-            "SELECT subtitle_id FROM subtitle_downloads WHERE act_id=$1 AND subtitle_id IS NOT NULL",
+        let came: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM subtitle_downloads
+                 WHERE act_id=$1 AND subtitle_id IS NOT NULL)
+             OR EXISTS (SELECT FROM subtitle_work WHERE act_id=$1)",
         )
         .bind(act.id)
-        .fetch_optional(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
-        Ok(id.map_or(Confirmation::Absent, |id| {
-            Confirmation::Done(json!({ "subtitle": id }))
-        }))
+        Ok(if came {
+            Confirmation::Done(json!({}))
+        } else {
+            Confirmation::Absent
+        })
     }
 
     fn words(&self, act: &Act) -> Map<String, Value> {
-        let mut out: Map<String, Value> = ["kind", "tmdb_id", "title", "library", "files"]
-            .into_iter()
-            .filter_map(|key| Some((key.to_string(), act.request.get(key)?.clone())))
-            .collect();
-        if let Ok(want) = serde_json::from_value::<Want>(act.request["asked"]["want"].clone()) {
-            out.insert(
-                "label".to_string(),
-                json!(format!("{} subtitle", words(&want))),
-            );
-        }
+        let mut out = said(act);
         out.insert("name".to_string(), json!(OPENSUBTITLES_NAME));
         out
     }
@@ -373,7 +417,7 @@ impl Deliver for Download {
     async fn changed(&self, tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Error> {
         if [FAILED, CANCELLED].contains(&act.state.as_str()) {
             let why = reason(act.error_class.as_deref(), act.error.as_deref());
-            schedule::not_taken(tx.conn(), act.id, &why).await?;
+            schedule::not_taken(tx.conn(), act.id, &why, false).await?;
         }
         Ok(())
     }

@@ -193,7 +193,7 @@ pub fn score(video: &Video, offer: &Offered<'_>) -> Score {
 }
 
 /// `1:02:03,456`, `02:03.45`: in seconds.
-fn clock(text: &str) -> Option<f64> {
+pub(crate) fn clock(text: &str) -> Option<f64> {
     let mut total = 0.0;
     let mut fields = 0;
     for field in text.trim().split(':') {

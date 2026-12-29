@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 pub mod airing;
+pub mod captions;
 pub mod convention;
 pub mod decision;
 pub mod edition;
@@ -33,6 +34,7 @@ pub mod policy;
 pub mod profile;
 pub mod release;
 pub mod subtitle;
+pub mod timing;
 pub mod units;
 
 pub use edition::{Edition, EditionList, EditionRead};

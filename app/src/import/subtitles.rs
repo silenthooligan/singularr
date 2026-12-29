@@ -45,6 +45,7 @@ use uuid::Uuid;
 /// Where a subtitle came from: its video's download, or the provider.
 const FROM_DOWNLOAD: &str = "download";
 pub use singularr_sdk::subtitles::OPENSUBTITLES as FROM_PROVIDER;
+pub use singularr_sdk::whisper::WHISPER as FROM_WHISPER;
 
 const WAITING: &str = "waiting";
 const WRITTEN: &str = "written";
@@ -785,8 +786,11 @@ pub(super) async fn moved(
 
 // From the provider --------------------------------------------------------------------------------
 
-/// A subtitle found for a video, downloaded and checked.
+/// A subtitle found or made for a video, and checked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoundSubtitle {
+    /// [`FROM_PROVIDER`] or [`FROM_WHISPER`].
+    pub source: String,
     pub library_id: String,
     pub kind: String,
     pub tmdb_id: i64,
@@ -800,15 +804,27 @@ pub struct FoundSubtitle {
     pub forced: bool,
     pub sdh: bool,
     pub release: String,
-    pub file_id: i64,
+    /// What the provider calls it.
+    pub file_id: Option<i64>,
     pub score: Option<i32>,
+    #[serde(skip)]
     pub content: Vec<u8>,
     /// `srt`, `vtt`, `ass` or `ssa`.
-    pub format: &'static str,
+    pub format: String,
+    pub timing: Option<Timed>,
 }
 
-/// Record a found subtitle for its video, to be written by the next pass. It takes the place of the
-/// one of the same language and use that Singularr put there, whatever its format.
+/// What the sound of its video said of a subtitle's timing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Timed {
+    /// `right`, `moved`, `unsure` or `other_cut`.
+    pub is: String,
+    /// By how much it was moved, or why it is not known.
+    pub note: Option<String>,
+}
+
+/// Record a found or made subtitle for its video, to be written by the next pass. It takes the place
+/// of the one of the same language and use that Singularr put there, whatever its format.
 pub(crate) async fn add_found(
     conn: &mut PgConnection,
     library: Option<&DefinedLibrary>,
@@ -820,17 +836,17 @@ pub(crate) async fn add_found(
         sdh: f.sdh,
     };
     let folder = f.video.rsplit_once('/').map_or("", |(folder, _)| folder);
-    let path = format!("{folder}/{}", beside(&f.video, &named, 1, f.format));
+    let path = format!("{folder}/{}", beside(&f.video, &named, 1, &f.format));
     let is = Content::of(&f.content);
     sqlx::query(
         "UPDATE library_subtitles SET act_id=NULL,problem=NULL,
             state=CASE WHEN state='written' THEN 'removing' ELSE 'removed' END,
             content=CASE WHEN replacement IS NULL THEN NULL ELSE content END
-         WHERE video=$1 AND state IN ('waiting','written') AND source=$2 AND path<>$3
+         WHERE video=$1 AND state IN ('waiting','written') AND source<>$2 AND path<>$3
            AND lower(language)=lower($4) AND forced=$5 AND sdh=$6",
     )
     .bind(&f.video)
-    .bind(FROM_PROVIDER)
+    .bind(FROM_DOWNLOAD)
     .bind(&path)
     .bind(&f.language)
     .bind(f.forced)
@@ -853,12 +869,12 @@ pub(crate) async fn add_found(
             language: Some(f.language),
             forced: f.forced,
             sdh: f.sdh,
-            source: FROM_PROVIDER.to_string(),
+            source: f.source,
             origin: f.release.clone(),
             release: f.release,
             carried: false,
             import_id: None,
-            file_id: Some(f.file_id),
+            file_id: f.file_id,
             score: f.score,
             bytes: i64::try_from(is.bytes).ok(),
             sha256: Some(is.sha256),
@@ -870,7 +886,16 @@ pub(crate) async fn add_found(
         },
         content: Some(f.content),
     };
-    put(conn, library, new).await
+    let id = put(&mut *conn, library, new).await?;
+    if let Some(timed) = f.timing {
+        sqlx::query("UPDATE library_subtitles SET timing=$2,timing_note=$3 WHERE id=$1")
+            .bind(id)
+            .bind(timed.is)
+            .bind(timed.note)
+            .execute(conn)
+            .await?;
+    }
+    Ok(id)
 }
 
 // The owner ----------------------------------------------------------------------------------------
@@ -884,12 +909,18 @@ pub struct LibrarySubtitle {
     pub id: i64,
     /// Its name in the library, else the one it has in the download.
     pub name: String,
-    /// `download`: it came with its video; `opensubtitles`: Singularr found it there.
+    /// `download`: it came with its video; `opensubtitles`: Singularr found it there; `whisper`:
+    /// made from the video's sound.
     pub source: String,
     /// Its name in the download, or the release it is for at the provider.
     pub origin: String,
     /// How well it fits its video, out of 100. None: not known.
     pub score: Option<i32>,
+    /// Its timing against the sound of the video: `right`; `moved`: corrected; `unsure`: the sound
+    /// does not settle it; `other_cut`: for another cut, and chosen by hand. None: not checked.
+    pub timing: Option<String>,
+    /// By how much it was moved, or why it is not settled.
+    pub timing_note: Option<String>,
     /// The language's code. None: its name says none.
     pub language: Option<String>,
     pub forced: bool,
@@ -914,7 +945,7 @@ fn as_text<S: serde::Serializer>(id: &i64, s: S) -> Result<S::Ok, S::Error> {
 
 const SHOWN: &str =
     "SELECT s.id,regexp_replace(coalesce(s.path,s.origin),'^.*/','') AS name,s.source,s.origin,s.score,
-        s.language,s.forced,s.sdh,s.state,s.carried,s.import_id,s.video,
+        s.timing,s.timing_note,s.language,s.forced,s.sdh,s.state,s.carried,s.import_id,s.video,
         CASE WHEN s.problem IS NOT NULL THEN s.problem
              WHEN s.state IN ('waiting','removing') AND a.state='failed' THEN a.error END AS reason
     FROM library_subtitles s LEFT JOIN acts a ON a.id=s.act_id";

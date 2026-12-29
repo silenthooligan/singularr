@@ -6,6 +6,7 @@ use crate::core::config::{Config, IntegrationType};
 use crate::core::outbound::{Allowlist, Grant};
 pub use singularr_platform::access::*;
 pub use singularr_sdk::subtitles::{DOWNLOAD_SUBTITLES, OPENSUBTITLES, OPENSUBTITLES_NAME};
+pub use singularr_sdk::whisper::{MAKE_SUBTITLES, WHISPER, WHISPER_NAME};
 
 /// The actions the adapter of a type declares, as its manifest lists them. None: Singularr can
 /// only read the type.
@@ -108,13 +109,27 @@ pub fn subtitles(config: &Config) -> Option<Listed> {
     )
 }
 
+/// The Whisper service, when its address is set: nothing is sent to it until the owner allows it.
+pub fn whisper(config: &Config) -> Option<Listed> {
+    (config.whisper.is_some() && config.integration(WHISPER).is_none()).then(|| Listed {
+        id: WHISPER.to_string(),
+        name: WHISPER_NAME.to_string(),
+        actions: &[Action {
+            id: MAKE_SUBTITLES,
+            label: "Make subtitles from a video's sound",
+        }],
+        fixed: None,
+    })
+}
+
 /// The integrations of a configuration as the access book takes them: their ids and names, the
-/// actions their types declare and what the configuration fixes; the placement worker and the
-/// provider of subtitles last.
+/// actions their types declare and what the configuration fixes; the placement worker, the provider
+/// of subtitles and the Whisper service last.
 pub fn integrations(config: &Config) -> Vec<Listed> {
     let mut listed = configured(config);
     listed.extend(placement(config));
     listed.extend(subtitles(config));
+    listed.extend(whisper(config));
     listed
 }
 

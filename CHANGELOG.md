@@ -21,6 +21,9 @@ change settings or behavior.
 - Rename a title's files to your file rule, or delete them, from its page in a library Singularr manages. Subtitles go with their video, and each change can be taken back.
 - Write the text subtitles of a download beside its video, named by language. They stay with it when it is renamed or replaced.
 - Find missing subtitles on OpenSubtitles.com, by language and minimum score, and download one by hand. Each library starts off. A trial downloads nothing.
+- Subtitles found there are compared with the sound of their video. One that runs early or late is corrected, and one for another cut is not taken.
+- Connect a Whisper service of your own to make the subtitles nobody offers. It needs only an address.
+- A weak subtitle is replaced when a clearly better one appears
 
 ## 0.4.3 (beta)
 
