@@ -2,6 +2,7 @@
 use super::configuration::{Binding, Choices};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, types::Json};
+use std::collections::HashMap;
 use utoipa::ToSchema;
 
 /// The kinds of library the owner adds, in the order Add library offers them: movies, shows,
@@ -139,6 +140,33 @@ pub async fn observed(conn: &mut PgConnection, binding: &Binding) -> Result<bool
     .bind(&binding.kind)
     .fetch_one(conn)
     .await
+}
+
+/// Where a file its media server lists is on this host: the copy `c` of the library `d`. The server
+/// may see a destination's folder under another name, which the destination says. A path below none
+/// of those folders is the same on both.
+pub const HERE: &str = "coalesce((
+    SELECT concat_ws('/',rtrim(x->>'root','/'),nullif(trim(BOTH '/' FROM x->>'relative'),''))
+        ||substr(c.relative_path,length(rtrim(x->>'plexFolder','/'))+1)
+    FROM jsonb_array_elements(d.definition->'destinations') x
+    WHERE starts_with(c.relative_path,rtrim(x->>'plexFolder','/')||'/')
+    ORDER BY length(rtrim(x->>'plexFolder','/')) DESC LIMIT 1),c.relative_path)";
+
+/// The paths on this host ([`HERE`]) of those copies that media servers list for owner-defined
+/// libraries, by copy.
+pub async fn here(pool: &PgPool, copies: &[i64]) -> Result<HashMap<i64, String>, sqlx::Error> {
+    if copies.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let found: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT c.id,{HERE} FROM copies c
+         JOIN defined_plex_sections p ON p.library=c.library_id AND p.source=c.engine
+         JOIN defined_libraries d ON d.id=p.id WHERE c.id=ANY($1)"
+    )))
+    .bind(copies)
+    .fetch_all(pool)
+    .await?;
+    Ok(found.into_iter().collect())
 }
 
 pub async fn read(

@@ -199,7 +199,8 @@ pub async fn remove_choice(conn: &mut PgConnection, c: &Choice<'_>) -> Result<()
 }
 
 /// Remove from library: every choice a library made for a title (its kind and TMDB id), on or
-/// off, of every scope, broadest first. None when it had none.
+/// off, of every scope, broadest first, and the title's own profile and folder in it. None when it
+/// had no choice.
 pub async fn remove_choices(
     conn: &mut PgConnection,
     library: &str,
@@ -213,7 +214,15 @@ pub async fn remove_choices(
     .bind(library)
     .bind(kind)
     .bind(tmdb)
-    .fetch_all(conn)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM native_title_profiles WHERE library_id = $1 AND kind = $2 AND tmdb_id = $3",
+    )
+    .bind(library)
+    .bind(kind)
+    .bind(tmdb)
+    .execute(conn)
     .await?;
     removed.sort_by_key(|c| (c.season.is_some(), c.season, c.episode.is_some(), c.episode));
     Ok(removed)

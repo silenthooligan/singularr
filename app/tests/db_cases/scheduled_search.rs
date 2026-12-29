@@ -1020,3 +1020,62 @@ async fn new_releases_come_in_through_jackett() {
     assert_eq!(none["indexers"], json!([]), "{none}");
     fx.t.drop_db().await;
 }
+
+/// A release the library's profile refuses is taken for a title with a profile of its own, from
+/// what was collected already, and the title follows the library again when it is taken away.
+#[tokio::test]
+async fn a_title_with_its_own_profile_is_searched_by_it() {
+    let Some(fx) = setup("scheduled_own").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let sharp = "Fixture.Film.1999.2160p.WEB-DL.x265-GRP";
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    monitor(pool, "films", "movie", 603, true).await;
+    found(&fx, vec![offer("rel-uhd", sharp, Some(603), None)]).await;
+    plan(&fx, "films", "trial", "none", 50).await;
+    let first = pass_once(&fx).await;
+    assert_eq!((first.titles, first.trial), (1, 0), "{first:?}");
+    assert_eq!(pass_once(&fx).await, Passed::default(), "nothing is due");
+
+    let own = |profile: Value| {
+        let app = fx.app.clone();
+        async move {
+            let body = json!({"library": "films", "profile": profile}).to_string();
+            let path = "/api/v1/titles/movie-603/profile";
+            let (status, _, answer) = call(&app, "PUT", path, &OWNER, Some(&body)).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+    };
+    own(json!("movies-uhd")).await;
+    let second = pass_once(&fx).await;
+    assert_eq!((second.titles, second.trial), (1, 1), "{second:?}");
+    let page = get_ok(&fx.app, &format!("{SCHEDULES}/films/results?outcome=trial")).await;
+    assert_eq!(page["rows"][0]["release"], sharp, "{page}");
+
+    // On, the grab keeps the profile it was taken by, and the interactive list judges by it too.
+    let listed = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1",
+    )
+    .await;
+    assert_eq!(listed["decision"]["action"], "take", "{listed}");
+    plan(&fx, "films", "on", "none", 50).await;
+    let running = acts_runtime(&fx.st);
+    assert_eq!(pass_once(&fx).await.taken, 1);
+    running.stop().await;
+    let profile: Option<String> = sqlx::query_scalar("SELECT profile FROM native_grabs")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(profile.as_deref(), Some("movies-uhd"));
+
+    own(Value::Null).await;
+    let listed = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1",
+    )
+    .await;
+    assert_ne!(listed["decision"]["action"], "take", "{listed}");
+    fx.t.drop_db().await;
+}

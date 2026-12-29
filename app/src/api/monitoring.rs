@@ -9,6 +9,7 @@
 
 mod backlog;
 mod files;
+mod profile;
 mod retention;
 mod schedule;
 mod series;
@@ -22,6 +23,7 @@ use crate::acquire::wanted::{self, ARCHIVED, Chosen, NO_PROFILE, Reading, Wanted
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::model::TitleKind;
+use crate::catalog::own::{self, Own};
 use crate::catalog::store::{self, Choice, Introduced, NewTitle, ServerTitleChange};
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
@@ -103,6 +105,16 @@ pub(super) struct TitleMonitoring {
     /// The title's number in the catalog; null while the catalog does not hold it.
     title_id: Option<i64>,
     libraries: Vec<LibraryMonitoring>,
+    /// The quality profiles a title of its kind can have of its own.
+    profiles: Vec<ProfileChoice>,
+}
+
+/// A quality profile, by id and name.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProfileChoice {
+    id: String,
+    label: String,
 }
 
 /// The choices of one library for a title, and the state of each scope.
@@ -112,8 +124,19 @@ pub(super) struct LibraryMonitoring {
     id: String,
     name: String,
     revision: i64,
-    /// The library's quality profile.
+    /// The quality profile the title is judged by: its own in this library, else the library's.
     profile: Option<String>,
+    /// The library's quality profile.
+    library_profile: Option<String>,
+    /// Whether `profile` is the title's own.
+    own_profile: bool,
+    /// The folder the title's new folder is made in, of its own; null for the library's first with
+    /// room. Only the owner reads folders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    own_folder: Option<String>,
+    /// The library's folders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folders: Option<Vec<String>>,
     /// Why the library's states read as they do: `Library archived`, `Quality profile
     /// unavailable`; or why the choices read without states: `TMDB record unavailable`, `Edition
     /// list unavailable` (a removal's answer).
@@ -250,6 +273,11 @@ fn shape(kind: TitleKind, changes: &[MonitoringChange]) -> Option<Response> {
     None
 }
 
+/// Whether the owner asks, not a key.
+fn owner(caller: &Caller) -> bool {
+    caller.owner_only("A title's folder").is_ok()
+}
+
 /// A library's name: its display name, else its id.
 fn library_name(library: &DefinedLibrary) -> String {
     library
@@ -324,11 +352,45 @@ const NO_RECORD: &str = "TMDB record unavailable";
 const NO_EDITIONS: &str = "Edition list unavailable";
 
 /// What a view reads besides the libraries: the title's record and the edition list, else why
-/// they were not read; and the seasons named, with the records of those already read.
+/// they were not read; the seasons named, with the records of those already read; and whether the
+/// caller is the owner, who reads the folders too.
 struct Reads<'a> {
+    owner: bool,
     read: Result<(&'a TitleRecord, &'a EditionList), &'static str>,
     named: &'a BTreeSet<i32>,
     seasons: &'a mut SeasonRecords,
+}
+
+/// A title's profile and folder in one library as the answer gives them.
+struct Settings {
+    profile: Option<String>,
+    library_profile: Option<String>,
+    own_profile: bool,
+    own_folder: Option<String>,
+    folders: Option<Vec<String>>,
+}
+
+impl Settings {
+    fn of(library: &DefinedLibrary, own: Option<&Own>, owner: bool) -> Settings {
+        let definition = &library.definition;
+        let mine = own.and_then(|o| o.profile.clone());
+        Settings {
+            own_profile: mine.is_some(),
+            profile: mine.or_else(|| definition.choices.profile.clone()),
+            library_profile: definition.choices.profile.clone(),
+            own_folder: own
+                .filter(|_| owner)
+                .and_then(|o| o.folder(&definition.destinations))
+                .map(crate::import::destination_path),
+            folders: owner.then(|| {
+                definition
+                    .destinations
+                    .iter()
+                    .map(crate::import::destination_path)
+                    .collect()
+            }),
+        }
+    }
 }
 
 /// The title's choices and states in each library given, with the episodes of the seasons named.
@@ -340,15 +402,22 @@ async fn view(
     reads: Reads<'_>,
 ) -> AppResult<TitleMonitoring> {
     let Reads {
+        owner,
         read,
         named,
         seasons,
     } = reads;
     let pool = &s.pool;
+    let mut own: BTreeMap<String, Own> = BTreeMap::new();
     let ids = {
         let mut conn = pool.acquire().await?;
+        for library in &libraries {
+            let kept = own::of(&mut conn, &library.id, kind.as_str(), &[tmdb]).await?;
+            own.extend(kept.into_iter().map(|o| (library.id.clone(), o)));
+        }
         store::titles_by_tmdb(&mut conn, kind.as_str(), tmdb).await?
     };
+    let settings = |library: &DefinedLibrary| Settings::of(library, own.get(&library.id), owner);
     let title_id = match ids.as_slice() {
         [id] => Some(*id),
         _ => None,
@@ -357,6 +426,7 @@ async fn view(
         title: format!("{}-{tmdb}", kind.as_str()),
         title_id,
         libraries: Vec::with_capacity(libraries.len()),
+        profiles: profile::choices(s, kind),
     };
     if libraries.is_empty() {
         return Ok(answer);
@@ -371,9 +441,14 @@ async fn view(
                     rows.iter().filter(|r| r.library_id == library.id).collect();
                 let chosen = Chosen::of(own.iter().copied());
                 let title_row = own.iter().find(|r| r.season.is_none());
+                let set = settings(&library);
                 answer.libraries.push(LibraryMonitoring {
                     name: library_name(&library),
-                    profile: library.definition.choices.profile.clone(),
+                    profile: set.profile,
+                    library_profile: set.library_profile,
+                    own_profile: set.own_profile,
+                    own_folder: set.own_folder,
+                    folders: set.folders,
                     reason: Some(if library.archived { ARCHIVED } else { why }.to_string()),
                     monitored: chosen.title == Some(true),
                     in_library: !library.archived && !own.is_empty(),
@@ -401,11 +476,8 @@ async fn view(
             rows.iter().filter(|r| r.library_id == library.id).collect();
         let chosen = Chosen::of(own.iter().copied());
         let title_row = own.iter().find(|r| r.season.is_none());
-        let choices = &library.definition.choices;
-        let lane = choices
-            .profile
-            .as_deref()
-            .and_then(|p| active.policy.lane(p));
+        let set = settings(&library);
+        let lane = set.profile.as_deref().and_then(|p| active.policy.lane(p));
         let reason = if library.archived {
             Some(ARCHIVED)
         } else if lane.is_none() {
@@ -533,7 +605,11 @@ async fn view(
             name: library_name(&library),
             id: library.id,
             revision: library.revision,
-            profile: choices.profile.clone(),
+            profile: set.profile,
+            library_profile: set.library_profile,
+            own_profile: set.own_profile,
+            own_folder: set.own_folder,
+            folders: set.folders,
             reason: reason.map(str::to_string),
             monitored: chosen.title == Some(true),
             in_library: !library.archived && !own.is_empty(),
@@ -561,6 +637,7 @@ async fn view(
         (status = 422, description = "A season the title's record does not list", body = ProblemDoc)))]
 async fn monitoring_get(
     State(s): State<AppState>,
+    Extension(caller): Extension<Caller>,
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<MonitoringQuery>,
 ) -> AppResult<Response> {
@@ -601,6 +678,7 @@ async fn monitoring_get(
     let editions = record.as_ref().map(|_| edition_list(&s)).transpose()?;
     let named: BTreeSet<i32> = q.season.into_iter().collect();
     let reads = Reads {
+        owner: owner(&caller),
         read: record.as_ref().zip(editions.as_ref()).ok_or(NO_RECORD),
         named: &named,
         seasons: &mut SeasonRecords::new(),
@@ -801,6 +879,7 @@ async fn monitoring_put(
     tx.commit().await?;
     let named: BTreeSet<i32> = body.changes.iter().filter_map(|c| c.season).collect();
     let reads = Reads {
+        owner: owner(&caller),
         read: Ok((&record, &editions)),
         named: &named,
         seasons: &mut seasons,
@@ -899,6 +978,7 @@ async fn monitoring_delete(
     }
     tx.commit().await?;
     let reads = Reads {
+        owner: owner(&caller),
         read: match (&record, &editions) {
             (Some(record), Some(editions)) => Ok((record, editions)),
             (None, _) => Err(NO_RECORD),
@@ -993,6 +1073,10 @@ pub fn router() -> Router<AppState> {
             axum::routing::post(retention::release),
         )
         .route(
+            "/titles/{id}/profile",
+            axum::routing::put(profile::title_profile_put),
+        )
+        .route(
             "/titles/{id}/monitoring",
             get(monitoring_get)
                 .put(monitoring_put)
@@ -1028,6 +1112,7 @@ pub fn router() -> Router<AppState> {
         retention::list,
         retention::keep,
         retention::release,
+        profile::title_profile_put,
         monitoring_get,
         monitoring_put,
         monitoring_delete

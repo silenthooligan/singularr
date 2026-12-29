@@ -21,6 +21,7 @@ use crate::acquire::schedule::{self, Check, Missing, NONE, Names, Schedule, TRIA
 use crate::acquire::wanted::{self, Chosen, below_target, holding, show_holding};
 use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::model::TitleKind;
+use crate::catalog::own;
 use crate::catalog::store::show_choices;
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
@@ -194,7 +195,11 @@ async fn read_titles(
         if Instant::now() >= until {
             break;
         }
-        match read_title(s, library, kind, tmdb, upgrades, &editions.list).await {
+        let seen = {
+            let mut conn = s.pool().acquire().await?;
+            own::seen_by(&mut conn, library.clone(), kind.as_str(), tmdb).await?
+        };
+        match read_title(s, &seen, kind, tmdb, upgrades, &editions.list).await {
             Ok((names, missing, next)) => {
                 schedule::read_title(s.pool(), &library.id, tmdb, &names, &missing, next).await?;
                 out.titles += 1;

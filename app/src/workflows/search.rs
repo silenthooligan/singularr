@@ -10,11 +10,7 @@ use crate::{
         native::{self, DecisionView, Judge, ResultsView, Target},
         wanted::holding,
     },
-    catalog::{
-        defined::{self, DefinedLibrary},
-        model::TitleKind,
-        store,
-    },
+    catalog::{defined::DefinedLibrary, model::TitleKind, own, store},
     core::error::{AppError, AppResult},
     policy::ActivePolicy,
 };
@@ -365,7 +361,7 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
     }
     let read = || async {
         let mut c = s.pool().acquire().await?;
-        defined::read(&mut c, &q.library).await
+        own::library(&mut c, &q.library, kind.as_str(), tmdb).await
     };
     let library = read()
         .await?
@@ -402,8 +398,10 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
     )
     .await?;
     let now = read().await?.filter(|l| !l.archived);
-    if now.as_ref().is_none_or(|l| l.revision != q.revision)
-        || policy.hash != s.policy().current().hash
+    if now.as_ref().is_none_or(|l| {
+        l.revision != q.revision
+            || l.definition.choices.profile != library.definition.choices.profile
+    }) || policy.hash != s.policy().current().hash
     {
         return Ok(Discovery::Changed);
     }

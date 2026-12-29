@@ -81,8 +81,6 @@ fn mount(kind: &str, purpose: &str, paths: Vec<String>, source: &str, var: &str)
 
 /// Every mount libraries take folders from, by kind, and the movie scan's folders.
 pub fn mounts(config: &Config) -> Vec<LibraryMount> {
-    let native =
-        |p: &Option<String>| -> Vec<String> { p.iter().map(|p| trimmed(p).to_string()).collect() };
     let folder = |kind: &str, f: &crate::core::config::FolderConfig, var: &str| {
         mount(
             kind,
@@ -100,14 +98,14 @@ pub fn mounts(config: &Config) -> Vec<LibraryMount> {
         mount(
             "movie",
             "library",
-            native(&config.native_storage.movies),
+            config.native_storage.movies.clone(),
             "environment",
             "SINGULARR_NATIVE_MOVIE_ROOT",
         ),
         mount(
             "show",
             "library",
-            native(&config.native_storage.shows),
+            config.native_storage.shows.clone(),
             "environment",
             "SINGULARR_NATIVE_SHOW_ROOT",
         ),

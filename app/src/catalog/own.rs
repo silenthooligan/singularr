@@ -1,0 +1,169 @@
+//! What one title has of its own in a Native library (0144): a quality profile in place of the
+//! library's, and the folder its new title folder is made in. Everything else is the library's.
+use super::defined::{DefinedLibrary, LibraryDestination};
+use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
+
+/// One title's own profile and folder, by its TMDB id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct Own {
+    pub tmdb: i64,
+    pub profile: Option<String>,
+    /// A destination of the library as its definition writes it: the mount and the folder below.
+    pub root: Option<String>,
+    pub relative: Option<String>,
+}
+
+impl Own {
+    /// Nothing of its own: the title follows the library.
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none() && self.root.is_none()
+    }
+
+    /// The title's folder among the library's: none when it has none, or when the library no longer
+    /// takes imports there.
+    pub fn folder<'a>(
+        &self,
+        destinations: &'a [LibraryDestination],
+    ) -> Option<&'a LibraryDestination> {
+        let (root, relative) = (self.root.as_deref()?, self.relative.as_deref()?);
+        destinations
+            .iter()
+            .find(|d| d.root == root && d.relative == relative)
+    }
+}
+
+/// What a library keeps for these titles, by TMDB id; a title that follows the library has none.
+pub async fn of(
+    conn: &mut PgConnection,
+    library: &str,
+    kind: &str,
+    ids: &[i64],
+) -> Result<Vec<Own>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT tmdb_id AS tmdb,profile,folder_root AS root,folder_relative AS relative
+         FROM native_title_profiles WHERE library_id=$1 AND kind=$2 AND tmdb_id=ANY($3)
+         ORDER BY tmdb_id",
+    )
+    .bind(library)
+    .bind(kind)
+    .bind(ids)
+    .fetch_all(conn)
+    .await
+}
+
+/// The library as one title sees it: with the title's own quality profile, where it has one. The
+/// folders stay all of the library's: the title's files are looked for in each.
+pub async fn seen_by(
+    conn: &mut PgConnection,
+    mut library: DefinedLibrary,
+    kind: &str,
+    tmdb: i64,
+) -> Result<DefinedLibrary, sqlx::Error> {
+    let own = of(conn, &library.id, kind, &[tmdb]).await?.pop();
+    if let Some(profile) = own.and_then(|o| o.profile) {
+        library.definition.choices.profile = Some(profile);
+    }
+    Ok(library)
+}
+
+/// A library by its id, as one title sees it ([`seen_by`]).
+pub async fn library(
+    conn: &mut PgConnection,
+    id: &str,
+    kind: &str,
+    tmdb: i64,
+) -> Result<Option<DefinedLibrary>, sqlx::Error> {
+    match super::defined::read(conn, id).await? {
+        Some(library) => seen_by(conn, library, kind, tmdb).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Keep these for their titles, in place of what each had; an empty one takes the title's away.
+/// The titles that changed are read again by the schedule, and what was collected for them so far
+/// is judged once more: a release another profile refused may fit now.
+pub async fn set(
+    conn: &mut PgConnection,
+    library: &str,
+    kind: &str,
+    wanted: &[Own],
+    actor: &str,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let changed: Vec<i64> = sqlx::query_scalar(
+        "WITH w AS (
+             SELECT * FROM jsonb_to_recordset($3) AS w(tmdb bigint,profile text,root text,relative text)
+         ), gone AS (
+             DELETE FROM native_title_profiles p USING w
+             WHERE p.library_id=$1 AND p.kind=$2 AND p.tmdb_id=w.tmdb
+               AND w.profile IS NULL AND w.root IS NULL
+             RETURNING p.tmdb_id
+         ), kept AS (
+             INSERT INTO native_title_profiles AS p
+                    (library_id,kind,tmdb_id,profile,folder_root,folder_relative,set_by)
+             SELECT $1,$2,w.tmdb,w.profile,w.root,w.relative,$4 FROM w
+             WHERE w.profile IS NOT NULL OR w.root IS NOT NULL
+             ON CONFLICT(library_id,kind,tmdb_id) DO UPDATE SET profile=excluded.profile,
+                folder_root=excluded.folder_root,folder_relative=excluded.folder_relative,
+                set_by=excluded.set_by,set_at=now()
+             WHERE (p.profile,p.folder_root,p.folder_relative)
+                IS DISTINCT FROM (excluded.profile,excluded.folder_root,excluded.folder_relative)
+             RETURNING p.tmdb_id
+         )
+         SELECT tmdb_id FROM gone UNION ALL SELECT tmdb_id FROM kept ORDER BY 1",
+    )
+    .bind(library)
+    .bind(kind)
+    .bind(sqlx::types::Json(wanted))
+    .bind(actor)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !changed.is_empty() {
+        sqlx::query(
+            "UPDATE native_search_titles SET next_at=now() WHERE library_id=$1 AND tmdb_id=ANY($2)",
+        )
+        .bind(library)
+        .bind(&changed)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE native_search_checks SET collected_due=true
+             WHERE library_id=$1 AND tmdb_id=ANY($2) AND wanted",
+        )
+        .bind(library)
+        .bind(&changed)
+        .execute(conn)
+        .await?;
+    }
+    Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_counts_while_the_library_has_it() {
+        let destination = |root: &str, relative: &str| LibraryDestination {
+            root: root.into(),
+            relative: relative.into(),
+            plex_folder: None,
+        };
+        let all = [
+            destination("/library/movies", ""),
+            destination("/library/4k", "Films"),
+        ];
+        let own = |root: &str, relative: &str| Own {
+            tmdb: 603,
+            profile: None,
+            root: Some(root.into()),
+            relative: Some(relative.into()),
+        };
+        assert_eq!(own("/library/4k", "Films").folder(&all), Some(&all[1]));
+        assert_eq!(own("/library/movies", "").folder(&all), Some(&all[0]));
+        assert_eq!(own("/library/4k", "").folder(&all), None);
+        assert!(Own::default().folder(&all).is_none());
+        assert!(Own::default().is_empty());
+        assert!(!own("/library/movies", "").is_empty());
+    }
+}

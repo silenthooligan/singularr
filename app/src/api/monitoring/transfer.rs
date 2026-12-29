@@ -20,6 +20,40 @@ pub(super) struct Transfer {
     confirm: Option<String>,
     #[serde(default)]
     importer_paused: bool,
+    /// A review of the titles that can move: each other one is listed under `left` with the
+    /// reason instead of refusing the batch.
+    #[serde(default)]
+    partial: bool,
+    /// What the manager's quality profiles stand for here: its name for one and the id of the
+    /// profile a title of it gets of its own. A name left out follows the library.
+    #[serde(default)]
+    profiles: BTreeMap<String, String>,
+}
+
+/// A title that stays with its manager, and why; or one that moves with something to know.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct Remark {
+    source: i64,
+    title: String,
+    reason: String,
+}
+
+/// Why a title's choices could not be read.
+enum Stop {
+    /// Its own evidence does not add up: this title stays, others can move.
+    Title(String),
+    /// A service did not answer: nothing can be said of any title.
+    Service(AppError),
+}
+
+impl From<AppError> for Stop {
+    fn from(e: AppError) -> Self {
+        Self::Service(e)
+    }
+}
+
+fn stays(reason: impl Into<String>) -> Stop {
+    Stop::Title(reason.into())
 }
 
 #[derive(Debug, Serialize, PartialEq, sqlx::FromRow)]
@@ -31,6 +65,11 @@ struct Item {
     tvdb: Option<i64>,
     unique_match: bool,
     transferred: bool,
+    /// The manager's quality profile, by name.
+    profile: Option<String>,
+    /// Its folder as the manager sees it: read here, never answered.
+    #[serde(skip)]
+    path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, sqlx::FromRow)]
@@ -49,6 +88,9 @@ struct Receipt {
     titles: Vec<i64>,
     before_rows: DbJson<Vec<Watch>>,
     after_rows: DbJson<Vec<Watch>>,
+    /// None of a move made before titles had a profile of their own: its undo leaves them.
+    before_titles: Option<DbJson<Vec<Own>>>,
+    after_titles: Option<DbJson<Vec<Own>>>,
 }
 
 async fn choices(conn: &mut PgConnection, target: &str, ids: &[i64]) -> AppResult<Vec<Watch>> {
@@ -73,14 +115,14 @@ async fn items(
 ) -> AppResult<Vec<Item>> {
     Ok(sqlx::query_as(
         "WITH candidates AS (
-         SELECT e.engine_title_id AS source,t.title,t.tmdb_id AS tmdb,t.tvdb_id AS tvdb,
+         SELECT e.engine_title_id AS source,t.title,t.tmdb_id AS tmdb,t.tvdb_id AS tvdb,e.profile,e.path,
          count(*) OVER (PARTITION BY t.tmdb_id) AS matches
          FROM title_engines e JOIN titles t ON t.id=e.title_id
          WHERE e.engine=$2 AND e.library_id=$3 AND t.kind=$4
        ), counts AS (
          SELECT tmdb_id,count(*) AS found FROM titles WHERE kind=$4 GROUP BY tmdb_id
        )
-       SELECT c.source,c.title,c.tmdb,c.tvdb,
+       SELECT c.source,c.title,c.tmdb,c.tvdb,c.profile,c.path,
           coalesce(c.tmdb>0 AND c.source>0 AND c.matches=1 AND n.found=1,false) AS unique_match,
           EXISTS(SELECT FROM monitoring_transfers r WHERE r.target=$1 AND r.restored_at IS NULL AND r.finalized_at IS NULL
             AND c.tmdb=ANY(r.titles)) AS transferred
@@ -95,6 +137,59 @@ async fn items(
     .bind(ids)
     .fetch_all(conn)
     .await?)
+}
+
+/// A title as the page may show it.
+fn named(item: &Item) -> String {
+    if crate::acquire::explanation::safe(&json!(item.title)) {
+        item.title.clone()
+    } else {
+        "Hidden".into()
+    }
+}
+
+/// What a title brings from its manager: the quality profile the owner matched its manager's with,
+/// where it is not the library's own, and the library folder its folder lies in, where that is not
+/// the first. Every other title follows the library.
+fn brought(target: &DefinedLibrary, item: &Item, profiles: &BTreeMap<String, String>) -> Own {
+    let definition = &target.definition;
+    let profile = item
+        .profile
+        .as_ref()
+        .and_then(|name| profiles.get(name))
+        .filter(|id| Some(*id) != definition.choices.profile.as_ref());
+    let folder = item.path.as_deref().and_then(|path| {
+        definition
+            .destinations
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                let folder = crate::import::destination_path(d);
+                path.strip_prefix(folder.as_str())
+                    .is_some_and(|below| below.starts_with('/'))
+            })
+            .max_by_key(|(_, d)| crate::import::destination_path(d).len())
+            .filter(|(at, _)| *at > 0)
+            .map(|(_, d)| d)
+    });
+    Own {
+        tmdb: item.tmdb.unwrap_or_default(),
+        profile: profile.cloned(),
+        root: folder.map(|d| d.root.clone()),
+        relative: folder.map(|d| d.relative.clone()),
+    }
+}
+
+/// These titles' own settings as a change writes them: one for each title, empty where it has none.
+fn each(ids: &[i64], own: &[Own]) -> Vec<Own> {
+    ids.iter()
+        .map(|id| {
+            own.iter().find(|o| o.tmdb == *id).cloned().unwrap_or(Own {
+                tmdb: *id,
+                ..Own::default()
+            })
+        })
+        .collect()
 }
 
 fn unknown() -> AppError {
@@ -118,183 +213,253 @@ fn root(tmdb: i64, monitored: bool) -> Watch {
     }
 }
 
-async fn movies(engine: &dyn LibraryEngine, selected: &[Item]) -> AppResult<Vec<Watch>> {
+/// Radarr's own switch of each movie: `None` for one it does not list under the same id.
+async fn movies(engine: &dyn LibraryEngine, selected: &[Item]) -> AppResult<Vec<Option<Watch>>> {
     let rows = engine
         .monitoring_movies()
         .await
         .map_err(|_| offline())?
         .ok_or_else(offline)?;
     let mut seen = BTreeSet::new();
-    let mut by_id = BTreeMap::new();
+    let mut by_id: BTreeMap<i64, Vec<(i64, Option<bool>)>> = BTreeMap::new();
     let wanted: BTreeSet<_> = selected.iter().filter_map(|i| i.tmdb).collect();
     for r in rows {
         if !seen.insert(r.id) {
             return Err(unknown());
         }
-        if let Some(tmdb) = r.tmdb_id
-            && wanted.contains(&tmdb)
-            && by_id.insert(tmdb, (r.id, r.monitored)).is_some()
-        {
-            return Err(unknown());
+        if let Some(tmdb) = r.tmdb_id.filter(|id| wanted.contains(id)) {
+            by_id.entry(tmdb).or_default().push((r.id, r.monitored));
         }
     }
-    selected
+    Ok(selected
         .iter()
         .map(|i| {
-            let tmdb = i.tmdb.ok_or_else(unknown)?;
-            let (source, on) = by_id.get(&tmdb).ok_or_else(unknown)?;
-            if *source != i.source {
-                return Err(unknown());
+            let tmdb = i.tmdb?;
+            match by_id.get(&tmdb).map(Vec::as_slice) {
+                Some([(source, Some(on))]) if *source == i.source => Some(root(tmdb, *on)),
+                _ => None,
             }
-            Ok(root(tmdb, on.ok_or_else(unknown)?))
         })
-        .collect()
+        .collect())
 }
 
-// Sonarr's series switch gates the underlying episode flags. A season by
-// itself cannot tell us which individual episodes the owner turned off.
-async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> AppResult<Vec<Watch>> {
-    let tmdb = item.tmdb.ok_or_else(unknown)?;
+/// A season as Sonarr switches it: its own flag (with the series') and each episode's, by number,
+/// with its TVDB id.
+struct Season {
+    on: bool,
+    episodes: BTreeMap<i32, (bool, Option<i64>)>,
+}
+
+impl Season {
+    /// Every episode follows the season.
+    fn whole(&self) -> bool {
+        self.episodes.values().all(|(on, _)| *on == self.on)
+    }
+}
+
+/// What a show's own switches come to here, and what to know about it.
+type SeriesPlan = (Vec<Watch>, Option<String>);
+
+/// Sonarr's series switch gates the underlying episode flags. A season by itself cannot tell which
+/// episodes the owner turned off, so every episode is read. Sonarr counts by TVDB and this catalog
+/// by TMDB: the two have to agree only where a number decides something, a season switched unlike
+/// the show or episodes switched one by one. What follows the show needs no proof.
+async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result<SeriesPlan, Stop> {
+    let tmdb = item
+        .tmdb
+        .ok_or_else(|| stays("No TMDB ID in the catalog"))?;
     let show = engine
         .title_record(item.source)
         .await
         .map_err(|_| offline())?
-        .ok_or_else(offline)?;
+        .ok_or_else(|| stays("No longer in Sonarr"))?;
     if show["id"].as_i64() != Some(item.source)
         || show["tmdbId"].as_i64() != Some(tmdb)
         || item.tvdb.is_none_or(|v| v <= 0)
         || show["tvdbId"].as_i64() != item.tvdb
     {
-        return Err(unknown());
+        return Err(stays("Sonarr has other IDs for this show than the catalog"));
     }
-    let on = show["monitored"].as_bool().ok_or_else(unknown)?;
+    let incomplete = || stays("Sonarr did not list its seasons and episodes in full");
+    let on = show["monitored"].as_bool().ok_or_else(incomplete)?;
     // Unreported future-series behavior must never enable future searches.
     let future = on && show["monitorNewItems"].as_str() == Some("all");
-    let mut plan = vec![root(tmdb, future)];
     let mut seasons = BTreeMap::new();
-    for row in show["seasons"].as_array().ok_or_else(unknown)? {
+    for row in show["seasons"].as_array().ok_or_else(incomplete)? {
         let n = row["seasonNumber"]
             .as_i64()
             .and_then(|v| i32::try_from(v).ok())
             .filter(|&v| v >= 0)
-            .ok_or_else(unknown)?;
-        let flag = row["monitored"].as_bool().ok_or_else(unknown)?;
-        if seasons.insert(n, (on && flag, BTreeMap::new())).is_some() {
-            return Err(unknown());
+            .ok_or_else(incomplete)?;
+        let season = Season {
+            on: on && row["monitored"].as_bool().ok_or_else(incomplete)?,
+            episodes: BTreeMap::new(),
+        };
+        if seasons.insert(n, season).is_some() {
+            return Err(incomplete());
         }
     }
     let episodes = engine
         .monitoring_episodes(item.source)
         .await
         .map_err(|_| offline())?
-        .ok_or_else(offline)?;
+        .ok_or_else(incomplete)?;
     if episodes.is_empty() || seasons.is_empty() {
-        return Err(unknown());
+        return Err(incomplete());
     }
     let mut episode_ids = BTreeSet::new();
     let mut tvdb_ids = BTreeSet::new();
     for e in episodes {
-        let (_, rows) = seasons.get_mut(&e.season_number).ok_or_else(unknown)?;
+        let season = seasons.get_mut(&e.season_number).ok_or_else(incomplete)?;
         if e.series_id != item.source
             || e.id <= 0
             || !episode_ids.insert(e.id)
             || e.episode_number <= 0
             || e.tvdb_id.is_some_and(|v| v <= 0 || !tvdb_ids.insert(v))
-            || rows
+            || season
+                .episodes
                 .insert(e.episode_number, (on && e.monitored, e.tvdb_id))
                 .is_some()
         {
-            return Err(unknown());
+            return Err(incomplete());
         }
     }
-    // A truncated series response could otherwise turn an absent season on
-    // through the root choice and wipe a local exception to that season.
     let details = s
         .metadata
         .tmdb
         .get_json(&format!("/tv/{tmdb}?append_to_response=external_ids"))
         .await
         .map_err(|_| offline())?
-        .ok_or_else(offline)?;
-    if details["id"].as_i64() != Some(tmdb)
-        || details["external_ids"]["tvdb_id"].as_i64() != item.tvdb
-    {
-        return Err(unknown());
+        .ok_or_else(|| stays("Not on TMDB"))?;
+    let unread = || stays("TMDB did not list its seasons in full");
+    if details["id"].as_i64() != Some(tmdb) {
+        return Err(unread());
     }
-    let mut listed = BTreeSet::new();
-    for entry in details["seasons"].as_array().ok_or_else(unknown)? {
+    // TMDB need not name a TVDB series; Sonarr named this one itself. Another one is a conflict.
+    if details["external_ids"]["tvdb_id"]
+        .as_i64()
+        .is_some_and(|id| Some(id) != item.tvdb)
+    {
+        return Err(stays("TMDB links another TVDB series"));
+    }
+    let mut listed: BTreeMap<i32, usize> = BTreeMap::new();
+    for entry in details["seasons"].as_array().ok_or_else(unread)? {
         let n = entry["season_number"]
             .as_i64()
             .and_then(|v| i32::try_from(v).ok())
-            .ok_or_else(unknown)?;
-        let expected = entry["episode_count"]
+            .ok_or_else(unread)?;
+        let count = entry["episode_count"]
             .as_u64()
             .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(unknown)?;
-        // A fresh series listing can already include an episode absent from
-        // both the saved season and the manager's current response.
-        if !listed.insert(n)
-            || seasons
-                .get(&n)
-                .is_none_or(|(_, rows)| rows.len() != expected)
-        {
-            return Err(unknown());
+            .ok_or_else(unread)?;
+        if listed.insert(n, count).is_some() {
+            return Err(unread());
         }
     }
-    if listed.len() != seasons.len() {
-        return Err(unknown());
-    }
-    let mut tmdb_ids = BTreeSet::new();
-    let varied = seasons.values().any(|(enabled, rows)| {
-        *enabled != future || rows.values().any(|(flag, _)| flag != enabled)
-    });
-    let records = s.metadata.records(&s.pool);
-    for (n, (enabled, mut rows)) in seasons {
-        let season = records.checked_season(tmdb, n).await?.record;
-        if season.episodes.len() != rows.len() {
-            return Err(unknown());
-        }
-        plan.push(Watch {
+    let regular = |n: &&i32| **n > 0;
+    let same_seasons = seasons
+        .keys()
+        .filter(regular)
+        .eq(listed.keys().filter(regular));
+    let mut plan = vec![root(tmdb, future)];
+    let mut note = None;
+    let mut used = BTreeSet::new();
+    for (n, season) in seasons {
+        let scope = |on: bool| Watch {
             season: Some(n),
-            ..root(tmdb, enabled)
+            ..root(tmdb, on)
+        };
+        let counted = listed.get(&n).copied();
+        // Specials follow no show: unmonitored until chosen.
+        let follows = season.on == (future && n > 0);
+        if season.whole() {
+            match counted {
+                Some(_) if follows || n == 0 => plan.push(scope(season.on)),
+                Some(count) if same_seasons || count == season.episodes.len() => {
+                    plan.push(scope(season.on));
+                }
+                None if follows => {}
+                _ => {
+                    return Err(stays(format!("Season {n} differs between TVDB and TMDB")));
+                }
+            }
+            continue;
+        }
+        match one_by_one(s, tmdb, n, &season, counted, &mut used).await? {
+            Some(rows) => {
+                plan.push(scope(season.on));
+                plan.extend(rows);
+            }
+            None if n == 0 => {
+                if counted.is_some() {
+                    plan.push(scope(false));
+                }
+                note = Some("Specials stay off: TVDB and TMDB number them differently".to_string());
+            }
+            None => {
+                return Err(stays(format!(
+                    "Episodes of season {n} differ between TVDB and TMDB"
+                )));
+            }
+        }
+    }
+    Ok((plan, note))
+}
+
+/// The episodes of a season switched unlike it. Every episode of the season has to be the same one
+/// in both listings, by number and by TVDB id; `None` when one is not.
+async fn one_by_one(
+    s: &AppState,
+    tmdb: i64,
+    n: i32,
+    season: &Season,
+    counted: Option<usize>,
+    used: &mut BTreeSet<i64>,
+) -> Result<Option<Vec<Watch>>, Stop> {
+    // The season's own record can lag behind a fresh listing of the show.
+    if counted != Some(season.episodes.len()) {
+        return Ok(None);
+    }
+    let record = s
+        .metadata
+        .records(&s.pool)
+        .checked_season(tmdb, n)
+        .await?
+        .record;
+    if record.episodes.len() != season.episodes.len() {
+        return Ok(None);
+    }
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+    for e in record.episodes {
+        let known = season.episodes.get(&e.number);
+        let id = e.tmdb_episode_id.filter(|v| *v > 0 && used.insert(*v));
+        let (Some((on, tvdb)), Some(id), true) = (known, id, seen.insert(e.number)) else {
+            return Ok(None);
+        };
+        let path = format!("/tv/{tmdb}/season/{n}/episode/{}/external_ids", e.number);
+        let result = s
+            .metadata
+            .tmdb
+            .get_json(&path)
+            .await
+            .map_err(|_| offline())?;
+        let same = result.is_some_and(|r| {
+            r["id"].as_i64() == Some(id) && tvdb.is_some() && r["tvdb_id"].as_i64() == *tvdb
         });
-        for e in season.episodes {
-            let (flag, tvdb) = rows.remove(&e.number).ok_or_else(unknown)?;
-            let id = e
-                .tmdb_episode_id
-                .filter(|v| *v > 0 && tmdb_ids.insert(*v))
-                .ok_or_else(unknown)?;
-            // When all scopes have the same setting a permutation is immaterial.
-            // With mixed flags verify every ordinal, including season defaults.
-            if !varied {
-                continue;
-            }
-            let path = format!("/tv/{tmdb}/season/{n}/episode/{}/external_ids", e.number);
-            let result = s
-                .metadata
-                .tmdb
-                .get_json(&path)
-                .await
-                .map_err(|_| offline())?
-                .ok_or_else(offline)?;
-            if result["id"].as_i64() != Some(id)
-                || tvdb.is_none()
-                || result["tvdb_id"].as_i64() != tvdb
-            {
-                return Err(unknown());
-            }
-            if flag == enabled {
-                continue;
-            }
-            plan.push(Watch {
+        if !same {
+            return Ok(None);
+        }
+        if *on != season.on {
+            rows.push(Watch {
                 season: Some(n),
                 episode: Some(e.number),
                 episode_id: Some(id),
-                ..root(tmdb, flag)
+                ..root(tmdb, *on)
             });
         }
     }
-    Ok(plan)
+    Ok(Some(rows))
 }
 
 fn answer(value: Value) -> Response {
@@ -334,6 +499,7 @@ async fn inspect(
     .fetch_all(&mut *conn)
     .await?;
     let mut rows = Vec::new();
+    let mut profiles = Vec::new();
     if let Some(id) = manager {
         let engine = engines.iter().find(|e| e.id == id).ok_or_else(unknown)?;
         rows = items(&mut conn, &target.id, id, &engine.library, kind, &[]).await?;
@@ -342,25 +508,75 @@ async fn inspect(
                 row.title = "Hidden".into();
             }
         }
+        // Each quality profile the manager's titles have, most first, with the one that stands for it.
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for name in rows.iter().filter_map(|r| r.profile.as_deref()) {
+            *counts.entry(name).or_default() += 1;
+        }
+        let active = s.policy.current();
+        profiles = counts
+            .into_iter()
+            .map(|(name, count)| {
+                let lane = active.policy.lane_for_arr(id, name).map(|l| &l.id);
+                json!({"name":name,"count":count,"suggested":lane})
+            })
+            .collect();
+        profiles.sort_by_key(|p| std::cmp::Reverse(p["count"].as_u64()));
     }
+    let kind = if kind == "movie" {
+        TitleKind::Movie
+    } else {
+        TitleKind::Show
+    };
     Ok(answer(
-        json!({"kind":kind,"managers":names,"receipts":receipts,"items":rows}),
+        json!({"kind":kind.as_str(),"managers":names,"receipts":receipts,"items":rows,
+        "profiles":profiles,"choices":super::profile::choices(s, kind),
+        "profile":target.definition.choices.profile}),
     ))
 }
 
-async fn free(conn: &mut PgConnection, target: &DefinedLibrary, manager: &str) -> AppResult<bool> {
-    if crate::api::impact::library_busy(conn, &target.id).await? {
-        return Ok(false);
-    }
-    Ok(sqlx::query_scalar(
-        "SELECT NOT EXISTS(SELECT FROM download_claims WHERE manager=$1 AND source='queue')
-      AND NOT EXISTS(SELECT FROM downloads WHERE absent_since IS NULL AND (owner=$1 OR category=$2))
-      AND NOT EXISTS(SELECT FROM jobs j JOIN job_schedules s ON j.schedule_key=s.key
-          WHERE j.state IN ('queued','running') AND (s.integration=$1 OR s.kind='import.pass'))",
+/// The titles, by TMDB id, that the manager still downloads or imports, or that this library has an
+/// open import of. A finished torrent that only seeds is no work: the manager's queue holds a
+/// download until it was imported.
+async fn busy(
+    conn: &mut PgConnection,
+    target: &DefinedLibrary,
+    manager: &str,
+    ids: &[i64],
+) -> AppResult<BTreeSet<i64>> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT t.tmdb_id FROM titles t
+          WHERE t.kind=$1 AND t.tmdb_id=ANY($2) AND (
+            EXISTS(SELECT FROM title_engines e JOIN download_claims c ON c.manager=e.engine
+                   AND c.source='queue' AND c.engine_title_id=e.engine_title_id
+                   WHERE e.title_id=t.id AND e.engine=$3)
+            OR EXISTS(SELECT FROM downloads d WHERE d.title_id=t.id AND d.owner=$3
+                   AND d.absent_since IS NULL AND d.progress<1)
+            OR EXISTS(SELECT FROM native_imports i WHERE i.library_id=$4 AND i.kind=t.kind
+                   AND i.tmdb_id=t.tmdb_id AND i.state<>ALL($5)))",
     )
+    .bind(&target.definition.kind)
+    .bind(ids)
     .bind(manager)
-    .bind(&target.definition.download_category)
-    .fetch_one(conn)
+    .bind(&target.id)
+    .bind(crate::import::model::CLOSED.as_slice())
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The titles, by TMDB id, that the destination has no file of: once moved, a monitored one of them
+/// is searched as missing. Many of them mean the library reads another folder than the manager's.
+async fn absent(conn: &mut PgConnection, target: &str, ids: &[i64]) -> AppResult<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT w.id FROM unnest($2::bigint[]) AS w(id)
+          WHERE NOT EXISTS (SELECT FROM defined_plex_titles p JOIN titles t ON t.id=p.title_id
+                             WHERE p.id=$1 AND t.tmdb_id=w.id)
+          ORDER BY w.id",
+    )
+    .bind(target)
+    .bind(ids)
+    .fetch_all(conn)
     .await?)
 }
 
@@ -372,7 +588,7 @@ async fn free(conn: &mut PgConnection, target: &DefinedLibrary, manager: &str) -
 pub(super) async fn run(
     State(s): State<AppState>,
     Extension(caller): Extension<Caller>,
-    ApiJson(body): ApiJson<Transfer>,
+    ApiJson(mut body): ApiJson<Transfer>,
 ) -> AppResult<Response> {
     caller.owner_only("Monitoring transfers")?;
     let target = {
@@ -399,6 +615,7 @@ pub(super) async fn run(
     }
     let mut selected = Vec::new();
     let mut proposed = Vec::new();
+    let (mut left, mut notes) = (Vec::new(), Vec::new());
     let mut source_library = String::new();
     if body.restore.is_some() {
         if body.manager.is_some() || !body.titles.is_empty() {
@@ -410,7 +627,25 @@ pub(super) async fn run(
                 "Choose up to 10 series or 500 movies.",
             ));
         }
+        if body.partial && body.confirm.is_some() {
+            return Err(unknown());
+        }
         let manager = body.manager.as_deref().ok_or_else(unknown)?;
+        let lanes = crate::api::library_configuration::native_lanes(
+            &s,
+            if kind == "movie" {
+                TitleKind::Movie
+            } else {
+                TitleKind::Show
+            },
+        );
+        if body
+            .profiles
+            .values()
+            .any(|id| !lanes.iter().any(|(lane, _)| lane == id))
+        {
+            return Err(AppError::bad_request("Choose available quality profiles."));
+        }
         let engine = s
             .engines
             .arrs
@@ -418,8 +653,9 @@ pub(super) async fn run(
             .find(|e| e.engine().id == manager && e.engine().kind.as_str() == kind)
             .ok_or_else(unknown)?;
         source_library.clone_from(&engine.engine().library);
+        let mut conn = s.pool.acquire().await?;
         selected = items(
-            &mut *s.pool.acquire().await?,
+            &mut conn,
             &target.id,
             manager,
             &source_library,
@@ -427,20 +663,86 @@ pub(super) async fn run(
             &body.titles,
         )
         .await?;
-        if selected.len() != body.titles.len()
-            || selected.iter().any(|t| !t.unique_match || t.transferred)
-        {
+        if selected.len() != body.titles.len() {
             return Err(unknown());
         }
-        proposed = if kind == "movie" {
-            movies(engine.as_ref(), &selected).await?
-        } else {
-            let mut result = Vec::new();
-            for item in &selected {
-                result.extend(series(&s, engine.as_ref(), item).await?);
-            }
-            result
+        let mut stay = |item: &Item, reason: String| {
+            left.push(Remark {
+                source: item.source,
+                title: named(item),
+                reason,
+            });
         };
+        if body.partial {
+            let ids: Vec<_> = selected.iter().filter_map(|t| t.tmdb).collect();
+            let busy = busy(&mut conn, &target, manager, &ids).await?;
+            selected.retain(|t| {
+                let reason = if t.transferred {
+                    "Already moved"
+                } else if t.tmdb.is_none_or(|id| id <= 0) {
+                    "No TMDB ID in the catalog"
+                } else if !t.unique_match {
+                    "Another title has the same TMDB ID"
+                } else if t.tmdb.is_some_and(|id| busy.contains(&id)) {
+                    "Still downloading or importing"
+                } else {
+                    return true;
+                };
+                stay(t, reason.into());
+                false
+            });
+        } else if selected.iter().any(|t| !t.unique_match || t.transferred) {
+            return Err(unknown());
+        }
+        drop(conn);
+        let mut readable = Vec::new();
+        if kind == "movie" {
+            let read = if selected.is_empty() {
+                Vec::new()
+            } else {
+                movies(engine.as_ref(), &selected).await?
+            };
+            for (item, choice) in selected.into_iter().zip(read) {
+                match choice {
+                    Some(watch) => {
+                        proposed.push(watch);
+                        readable.push(item);
+                    }
+                    None if body.partial => {
+                        stay(&item, "Not in Radarr under this TMDB ID".into());
+                    }
+                    None => return Err(unknown()),
+                }
+            }
+        } else {
+            for item in selected {
+                match series(&s, engine.as_ref(), &item).await {
+                    Ok((rows, note)) => {
+                        proposed.extend(rows);
+                        if let Some(reason) = note {
+                            notes.push(Remark {
+                                source: item.source,
+                                title: named(&item),
+                                reason,
+                            });
+                        }
+                        readable.push(item);
+                    }
+                    Err(Stop::Title(reason)) if body.partial => stay(&item, reason),
+                    Err(Stop::Title(_)) => return Err(unknown()),
+                    Err(Stop::Service(e)) => return Err(e),
+                }
+            }
+        }
+        selected = readable;
+        // From here on the batch is what can move: a confirmation names exactly these.
+        body.titles = selected.iter().map(|t| t.source).collect();
+        if selected.is_empty() {
+            return Ok(answer(
+                json!({"absent":[],"left":left,"notes":notes,"own":[],"titles":[],"sources":[],
+                "target":target.id,"source":manager,"library":source_library}),
+            ));
+        }
         proposed.sort_by_key(|w| (w.tmdb, w.season, w.episode));
     }
     let mut tx = s.journal.begin(&s.pool).await?;
@@ -454,9 +756,10 @@ pub(super) async fn run(
     if current.archived || current.revision != target.revision {
         return Ok(changed());
     }
-    let (manager, ids, before, after) = if let Some(id) = body.restore {
+    // The titles' own profiles and folders, before and after; no `after` when they stay as they are.
+    let (manager, ids, before, after, own_before, own_after) = if let Some(id) = body.restore {
         let Some(receipt) = sqlx::query_as::<_, Receipt>(
-            "SELECT manager,titles,before_rows,after_rows FROM monitoring_transfers
+            "SELECT manager,titles,before_rows,after_rows,before_titles,after_titles FROM monitoring_transfers
             WHERE target=$1 AND kind=$2 AND id=$3 AND restored_at IS NULL AND finalized_at IS NULL FOR UPDATE",
         )
         .bind(&target.id)
@@ -468,15 +771,23 @@ pub(super) async fn run(
             return Ok(changed());
         };
         let now = choices(tx.conn(), &target.id, &receipt.titles).await?;
-        if !body.finalize && now != receipt.after_rows.0 {
+        let own = own::of(tx.conn(), &target.id, kind, &receipt.titles).await?;
+        if !body.finalize
+            && (now != receipt.after_rows.0
+                || receipt.after_titles.is_some_and(|written| own != written.0))
+        {
             return Ok(changed());
         }
+        let back = receipt
+            .before_titles
+            .filter(|_| !body.finalize)
+            .map(|before| each(&receipt.titles, &before.0));
         let next = if body.finalize {
             now.clone()
         } else {
             receipt.before_rows.0
         };
-        (receipt.manager, receipt.titles, now, next)
+        (receipt.manager, receipt.titles, now, next, own, back)
     } else {
         let manager = body.manager.ok_or_else(unknown)?;
         if selected
@@ -494,12 +805,18 @@ pub(super) async fn run(
         }
         let ids: Vec<_> = selected.iter().filter_map(|t| t.tmdb).collect();
         let now = choices(tx.conn(), &target.id, &ids).await?;
-        (manager, ids, now, proposed)
+        let own = own::of(tx.conn(), &target.id, kind, &ids).await?;
+        let mut bring: Vec<Own> = selected
+            .iter()
+            .map(|item| brought(&target, item, &body.profiles))
+            .collect();
+        bring.sort_by_key(|o| o.tmdb);
+        (manager, ids, now, proposed, own, Some(bring))
     };
-    if !body.finalize && !free(tx.conn(), &target, &manager).await? {
+    if !body.finalize && !busy(tx.conn(), &target, &manager, &ids).await?.is_empty() {
         return Ok(conflict_of(
             "Work still active",
-            "Finish the downloads, imports and active jobs for this library first.",
+            "Finish the downloads and imports of these titles first.",
         ));
     }
     // Even an empty library changes generation after an apply and restore.
@@ -526,14 +843,26 @@ pub(super) async fn run(
             ids,
             selected,
             before,
-            after
+            after,
+            own_before,
+            own_after
         ])
         .to_string(),
     ));
     let Some(confirm) = body.confirm else {
+        let absent = absent(tx.conn(), &target.id, &ids).await?;
         tx.commit().await?;
+        let own: Vec<_> = own_after
+            .iter()
+            .flatten()
+            .filter(|o| !o.is_empty())
+            .map(|o| {
+                json!({"tmdb":o.tmdb,"profile":o.profile,
+                    "folder":o.folder(&target.definition.destinations).map(crate::import::destination_path)})
+            })
+            .collect();
         return Ok(answer(
-            json!({"before":before,"after":after,"revision":revision,"titles":ids,"destination":library_name(&target),"profile":target.definition.choices.profile,"source":manager,"library":source_library,"target":target.id}),
+            json!({"absent":absent,"left":left,"notes":notes,"own":own,"sources":body.titles,"before":before,"after":after,"revision":revision,"titles":ids,"destination":library_name(&target),"profile":target.definition.choices.profile,"source":manager,"library":source_library,"target":target.id}),
         ));
     };
     if revision != confirm || (!body.finalize && !body.importer_paused) {
@@ -567,6 +896,9 @@ pub(super) async fn run(
       SELECT $1,$2,w.tmdb,w.season,w.episode,w.episode_id,w.monitored,$3 FROM jsonb_to_recordset($4)
       AS w(tmdb bigint,season int,episode int,episode_id bigint,monitored boolean)")
       .bind(&target.id).bind(kind).bind(&actor).bind(DbJson(&after)).execute(tx.conn()).await?;
+    if let Some(wanted) = &own_after {
+        own::set(tx.conn(), &target.id, kind, wanted, &actor).await?;
+    }
     let receipt: i64 = if let Some(id) = body.restore {
         sqlx::query("UPDATE monitoring_transfers SET restored_at=now() WHERE id=$1")
             .bind(id)
@@ -575,9 +907,10 @@ pub(super) async fn run(
         id
     } else {
         let written = choices(tx.conn(), &target.id, &ids).await?;
+        let own_written = own::of(tx.conn(), &target.id, kind, &ids).await?;
         sqlx::query_scalar(
-            "INSERT INTO monitoring_transfers(target,kind,manager,titles,before_rows,after_rows)
-        VALUES($1,$2,$3,$4,$5,$6) RETURNING id",
+            "INSERT INTO monitoring_transfers(target,kind,manager,titles,before_rows,after_rows,before_titles,after_titles)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id",
         )
         .bind(&target.id)
         .bind(kind)
@@ -585,6 +918,8 @@ pub(super) async fn run(
         .bind(&ids)
         .bind(DbJson(&before))
         .bind(DbJson(&written))
+        .bind(DbJson(&own_before))
+        .bind(DbJson(&own_written))
         .fetch_one(tx.conn())
         .await?
     };
@@ -594,7 +929,7 @@ pub(super) async fn run(
     }))]).await?;
     // Another process may have recorded a grab while we waited for the
     // journal lock. Refuse the whole transaction, including its receipt.
-    if !free(tx.conn(), &target, &manager).await? {
+    if !busy(tx.conn(), &target, &manager, &ids).await?.is_empty() {
         return Ok(conflict_of(
             "Work started",
             "Finish downloads and imports and review again.",

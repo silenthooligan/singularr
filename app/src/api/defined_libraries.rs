@@ -97,6 +97,9 @@ pub(super) async fn library_editor_options(
 #[into_params(parameter_in=Query)]
 pub(super) struct FolderQuery {
     kind: String,
+    /// Which of the kind's mounts, where it has several. The first one without it.
+    #[serde(default)]
+    root: Option<String>,
     #[serde(default)]
     relative: String,
     #[serde(default)]
@@ -107,6 +110,8 @@ pub(super) struct FolderQuery {
 #[serde(rename_all = "camelCase")]
 pub(super) struct LibraryFolderPage {
     root: Option<String>,
+    /// Every mount a library of this kind takes folders from.
+    roots: Vec<String>,
     /// Where the mount comes from: `environment` or `default`; `unset` when nothing names one.
     source: String,
     /// The variable that names the mount.
@@ -162,13 +167,25 @@ pub(super) async fn library_folders(
         ));
     }
     let mount = mount(&s, &q.kind)?;
-    let root = mount.paths.first();
+    let root = match &q.root {
+        Some(asked) => Some(
+            mount
+                .paths
+                .iter()
+                .find(|p| library_folders::trimmed(p) == library_folders::trimmed(asked))
+                .ok_or_else(|| {
+                    AppError::bad_request("Choose a directory within the library mount.")
+                })?,
+        ),
+        None => mount.paths.first(),
+    };
     let page = match root {
         Some(root) => probe(root, &q.relative, &q.prefix, true).await?,
         None => None,
     };
     let mut answer = LibraryFolderPage {
         root: root.cloned(),
+        roots: mount.paths.clone(),
         source: mount.source.clone(),
         variable: mount.variable.clone(),
         relative: q.relative,
@@ -361,9 +378,9 @@ async fn validate(
     };
     library_configuration::validate(&mut d.choices, &options)?;
     let mount = mount(s, &d.kind)?;
-    let root = mount.paths.first().map(String::as_str);
+    let mount = &mount;
     let checks=d.destinations.iter().filter(|x| !previous.iter().any(|p| same_folder(p, x))).map(|x|async move {
-        if root != Some(library_folders::trimmed(&x.root)) || !probe(&x.root,&x.relative,"",false).await?.is_some_and(|p|p.facts.visible==Some(true)) {
+        if !mount.paths.iter().any(|p| library_folders::trimmed(p) == library_folders::trimmed(&x.root)) || !probe(&x.root,&x.relative,"",false).await?.is_some_and(|p|p.facts.visible==Some(true)) {
             return Err(AppError::bad_request("This destination is unavailable or its mount changed. Choose the folder again."));
         }
         Ok(())

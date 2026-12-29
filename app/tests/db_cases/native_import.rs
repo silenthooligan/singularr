@@ -2131,3 +2131,41 @@ async fn a_stop_the_owner_can_act_on_needs_attention() {
     assert_eq!(summary["imports_attention"], 1, "{summary}");
     fx.db.drop_db().await;
 }
+
+/// A movie with a folder of its own among the library's gets its new folder there; one without
+/// goes to the first with room.
+#[tokio::test]
+async fn a_title_with_its_own_folder_is_named_there() {
+    let Some(fx) = fixture("import_own_folder").await else {
+        return;
+    };
+    let root = fx.movies.display().to_string();
+    std::fs::create_dir_all(fx.movies.join("Films 4K")).unwrap();
+    let mut both = definition(&fx, "films", "movie", "Films", true);
+    both["destinations"] =
+        json!([{"root": root, "relative": "Films"}, {"root": root, "relative": "Films 4K"}]);
+    sqlx::query(
+        "INSERT INTO defined_libraries(id,creation_key,definition) VALUES('films','films',$1)",
+    )
+    .bind(both)
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    video(&fx.downloads.join(FILM).join(format!("{FILM}.mkv")));
+    grab(&fx, &film("films", "OWNF1"), "confirmed", true).await;
+    download(&fx, "OWNF1", &fx.content(FILM), 1.0).await;
+    sqlx::query(
+        "INSERT INTO native_title_profiles(library_id,kind,tmdb_id,folder_root,folder_relative,set_by)
+         VALUES('films','movie',4242,$1,'Films 4K','owner')",
+    )
+    .bind(&root)
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    settle(&fx.deps).await;
+    let (row, files) = only(fx.pool()).await;
+    assert_eq!(row.state, "named", "{files:?}");
+    let at = files.iter().find_map(|f| f.destination.clone()).unwrap();
+    assert!(at.starts_with(&format!("{root}/Films 4K/")), "{at}");
+    fx.db.drop_db().await;
+}

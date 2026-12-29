@@ -18,6 +18,8 @@ pub mod manager_rules;
 #[cfg(feature = "ssr")]
 pub mod movie_imports;
 #[cfg(feature = "ssr")]
+pub mod own;
+#[cfg(feature = "ssr")]
 pub mod scan;
 #[cfg(feature = "ssr")]
 pub mod server_files;

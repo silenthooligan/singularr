@@ -1,6 +1,7 @@
 //! Read separate subtitle files only for a known video in a configured library.
 //! The client supplies neither a path nor a search prefix.
-use crate::metadata::record::{Sidecar, SidecarScan};
+use crate::catalog::defined;
+use crate::metadata::record::{FileMedia, Sidecar, SidecarScan};
 use singularr_platform::storage::tree::{self, Entry, EntryKind};
 use std::collections::HashMap;
 use std::path::Path;
@@ -207,8 +208,8 @@ fn scan(root: &Path, v: &Video, folders: &mut HashMap<String, Listing>) -> Optio
     Some(tracks)
 }
 
-pub(crate) async fn inspect(root: &str, videos: Vec<Video>) -> HashMap<String, SidecarScan> {
-    let root = root.to_owned();
+pub(crate) async fn inspect(roots: &[String], videos: Vec<Video>) -> HashMap<String, SidecarScan> {
+    let roots = roots.to_vec();
     if videos.is_empty() {
         return HashMap::new();
     }
@@ -237,19 +238,43 @@ pub(crate) async fn inspect(root: &str, videos: Vec<Video>) -> HashMap<String, S
                 continue;
             };
             let path = Path::new(&video.path);
-            if !path.starts_with(&root) {
+            let Some(root) = roots.iter().find(|r| path.starts_with(r)) else {
                 continue;
-            }
+            };
             if folders.len() >= 32 {
                 folders.clear();
             }
-            let tracks = scan(Path::new(&root), &video, &mut folders);
+            let tracks = scan(Path::new(root), &video, &mut folders);
             scans.insert(video.path, SidecarScan { tracks });
         }
         scans
     })
     .await
     .unwrap_or_default()
+}
+
+/// Name the subtitle files beside each file: its copy, its path as shown, its size and its facts. One
+/// that a media server lists is looked for where this host has its folder.
+pub(crate) async fn beside(
+    pool: &sqlx::PgPool,
+    roots: &[String],
+    files: Vec<(Option<i64>, Option<String>, i64, &mut FileMedia)>,
+) -> Result<(), sqlx::Error> {
+    let copies: Vec<i64> = files.iter().filter_map(|f| f.0).collect();
+    let here = defined::here(pool, &copies).await?;
+    let files: Vec<(Video, &mut FileMedia)> = files
+        .into_iter()
+        .filter_map(|(copy, shown, size, media)| {
+            let path = copy.and_then(|c| here.get(&c).cloned()).or(shown)?;
+            let print = None;
+            Some((Video { path, size, print }, media))
+        })
+        .collect();
+    let scans = inspect(roots, files.iter().map(|(v, _)| v.clone()).collect()).await;
+    for (video, media) in files {
+        media.sidecars = scans.get(&video.path).cloned();
+    }
+    Ok(())
 }
 
 // A placement receipt is local evidence only. It neither changes the catalog nor
@@ -268,7 +293,7 @@ struct Pending {
 
 pub(crate) async fn placed(
     pool: &sqlx::PgPool,
-    root: &str,
+    roots: &[String],
     tmdb: i64,
     kind: &str,
     can_read_delivery: bool,
@@ -295,10 +320,10 @@ pub(crate) async fn placed(
            AND f.receipt->'output'->>'sha256'=f.placement->'output'->>'sha256'
            AND f.receipt->'output'->>'bytes'=f.size_bytes::text
            AND EXISTS (SELECT FROM jsonb_array_elements(d.definition->'destinations') dst
-               WHERE dst->>'root'=$3 AND starts_with(f.destination, rtrim($3,'/')||'/'||
+               WHERE dst->>'root'=ANY($3) AND starts_with(f.destination, rtrim(dst->>'root','/')||'/'||
                  CASE WHEN coalesce(dst->>'relative','')='' THEN '' ELSE (dst->>'relative')||'/' END))
          ORDER BY f.destination,f.placed_at DESC LIMIT 12")
-        .bind(tmdb).bind(kind).bind(root).bind(can_read_delivery).fetch_all(pool).await?;
+        .bind(tmdb).bind(kind).bind(roots).bind(can_read_delivery).fetch_all(pool).await?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -310,7 +335,7 @@ pub(crate) async fn placed(
             print: Some(row.print.clone()),
         })
         .collect();
-    let mut results = inspect(root, videos).await;
+    let mut results = inspect(roots, videos).await;
     Ok(rows
         .into_iter()
         .filter_map(|r| {
@@ -409,7 +434,7 @@ mod tests {
         let check = |video: Video| {
             let root = root.clone();
             async move {
-                inspect(root.to_str().unwrap(), vec![video.clone()])
+                inspect(&[root.to_str().unwrap().into()], vec![video.clone()])
                     .await
                     .remove(&video.path)
             }
@@ -420,7 +445,7 @@ mod tests {
         };
         for pair in [vec![v.clone(), stale.clone()], vec![stale, v.clone()]] {
             assert!(
-                inspect(root.to_str().unwrap(), pair).await[&v.path]
+                inspect(&[root.to_str().unwrap().into()], pair).await[&v.path]
                     .tracks
                     .is_none()
             );

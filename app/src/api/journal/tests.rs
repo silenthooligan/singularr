@@ -835,6 +835,15 @@ fn every_kind() -> Vec<Event> {
             json!({"title_id": 7, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396, "library": "series", "library_name": "Television", "season": 1, "episode": null, "episodes": [], "before": null, "after": true, "replaced": [{"season": 1, "episode": 3, "monitored": false}]}),
         ),
         ev(
+            "title_profile_changed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"title_id": 7, "title": "Breaking Bad", "kind": "show", "tmdb_id": 1396, "library": "series", "library_name": "Television",
+                   "before": {"profile": null, "label": null, "folder": null},
+                   "after": {"profile": "uhd", "label": "UHD 4K", "folder": "/library/shows-4k"}}),
+        ),
+        ev(
             "search_schedule_changed",
             "library",
             "series",
@@ -1443,6 +1452,45 @@ fn a_monitoring_change_reads_as_the_choice_in_its_library() {
         summary(&added, &names),
         "Added when monitored in Television"
     );
+}
+
+/// A title given a profile of its own names it with its library; one that follows the library again,
+/// or whose folder alone changed, says that.
+#[test]
+fn a_title_s_own_profile_reads_with_its_library() {
+    let names = names();
+    let side = |label: Option<&str>, folder: Option<&str>| json!({"profile": label.map(str::to_lowercase), "label": label, "folder": folder});
+    for (before, after, words) in [
+        (
+            side(None, None),
+            side(Some("UHD 4K"), None),
+            "Profile UHD 4K in Television",
+        ),
+        (
+            side(Some("UHD 4K"), None),
+            side(None, None),
+            "Profile of the library in Television",
+        ),
+        (
+            side(Some("UHD 4K"), None),
+            side(Some("UHD 4K"), Some("/library/shows-4k")),
+            "Folder changed in Television",
+        ),
+    ] {
+        let e = ev(
+            "title_profile_changed",
+            "title",
+            "7",
+            "user:owner@example.com",
+            json!({"title_id": 7, "kind": "show", "tmdb_id": 1396, "title": "Breaking Bad",
+                "library": "series", "library_name": "Television", "before": before, "after": after}),
+        );
+        let j = journal_event(&e, &names);
+        assert_eq!(
+            (j.kind.as_str(), j.summary.as_str()),
+            ("title.profile", words)
+        );
+    }
 }
 
 /// A wanted title the media server lists for the first time reads as arrived, by the server that

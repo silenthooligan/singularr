@@ -273,6 +273,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("title_added", "title.arrived"),
     ("title_removed", "title.removed"),
     ("monitoring_changed", "monitoring.changed"),
+    ("title_profile_changed", "title.profile"),
     ("search_schedule_changed", "search.scheduled"),
     ("subtitle_schedule_changed", "subtitles.scheduled"),
     ("retention_changed", "retention.changed"),
@@ -770,6 +771,16 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ => {}
             }
             line
+        }
+        "title_profile_changed" => {
+            let after = b.get("after").unwrap_or(&Value::Null);
+            let before = b.get("before").unwrap_or(&Value::Null);
+            let profile = match (text(after, "label"), text(before, "label")) {
+                (Some(now), then) if then != Some(now) => format!("Profile {now}"),
+                (None, Some(_)) => "Profile of the library".to_string(),
+                _ => "Folder changed".to_string(),
+            };
+            format!("{profile} in {}", library())
         }
         "search_schedule_changed" => {
             let after = b.get("after").unwrap_or(&Value::Null);

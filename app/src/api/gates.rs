@@ -223,6 +223,13 @@ pub const GATES: &[Gate] = &[
         ACQUIRE,
         Does::Change("monitoring"),
     ),
+    // A title's own quality profile and folder in a Native library: Singularr's own too.
+    gate_of(
+        "put",
+        "/titles/{id}/profile",
+        ACQUIRE,
+        Does::Change("monitoring"),
+    ),
     // The acts of the outbox: of the act's own area, integration and action.
     gate_of("get", "/acts/{id}", ACTS, Does::Read),
     gate_of("post", "/acts/{id}/cancel", ACTS, Does::Act(&[])),

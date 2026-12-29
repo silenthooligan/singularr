@@ -549,6 +549,7 @@
       </div>
       <div class="st-delivery">${stream(decision) || 'Delivery unknown'}<span>${MQ.join([place(r.network), kbps(r.bandwidth) || 'Bandwidth unknown'], ' · ')}</span></div>
       <dl class="st-stream-facts">
+        ${fact('Started', fmt.date(r.startedAt) === fmt.date(MQ.now) ? fmt.time(r.startedAt) : fmt.datetime(r.startedAt))}
         ${fact('Source', formatLine(d.source))}
         ${fact('Output', formatLine(d.stream))}
         ${fact('Delivery', decisions)}

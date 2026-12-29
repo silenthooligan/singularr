@@ -74,6 +74,9 @@ pub struct Session {
     pub offset_ms: Option<i64>,
     #[serde(rename = "durationMs")]
     pub duration_ms: Option<i64>,
+    /// When it was first seen playing. Left out until the history has it.
+    #[serde(rename = "startedAt", skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
     /// Who is watching, by their name on the media server.
     pub person: Option<String>,
     pub player: Option<String>,
@@ -692,6 +695,10 @@ async fn sessions(State(state): State<AppState>, caller: Caller) -> ApiResult<Se
     .await?;
     let show_network =
         viewer_network_owner(&caller) && crate::plays::service::keep_addresses(&state.settings);
+    // What plays is shown without its start when the history cannot be read.
+    let started = crate::plays::store::running(&state.pool)
+        .await
+        .unwrap_or_default();
     let mut sources = Vec::with_capacity(asked.len());
     let mut sessions = Vec::new();
     for (server, result) in state.engines.media_servers.iter().zip(asked) {
@@ -714,6 +721,11 @@ async fn sessions(State(state): State<AppState>, caller: Caller) -> ApiResult<Se
                     year: s.year,
                     offset_ms: s.offset_ms.filter(|v| *v >= 0),
                     duration_ms: s.duration_ms.filter(|v| *v > 0),
+                    started_at: s.session_id.and_then(|session| {
+                        started
+                            .get(&(server.id().to_string(), session, s.rating_key))
+                            .copied()
+                    }),
                     delivery: session_delivery(&s.delivery, &s.decision),
                     bandwidth: s.bandwidth,
                     network: network(s.local, show_network),

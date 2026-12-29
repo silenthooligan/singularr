@@ -514,11 +514,24 @@ pub struct MovieFoldersConfig {
     pub interval: Duration,
 }
 
+/// The mounts the libraries Singularr runs take their folders from, movies and shows each on one or
+/// several, and the folder finished downloads lie in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeStorageRoots {
-    pub movies: Option<String>,
-    pub shows: Option<String>,
+    pub movies: Vec<String>,
+    pub shows: Vec<String>,
     pub downloads: Option<String>,
+}
+
+impl NativeStorageRoots {
+    /// The mounts of a library of this kind.
+    pub fn of(&self, kind: &str) -> &[String] {
+        match kind {
+            "movie" => &self.movies,
+            "show" => &self.shows,
+            _ => &[],
+        }
+    }
 }
 
 /// A local container directory, never a network URL or an authority with credentials.
@@ -542,6 +555,38 @@ fn native_root(env: &dyn Env, key: &'static str) -> Result<Option<String>, Confi
         ));
     }
     Ok(Some(value.trim_end_matches('/').to_owned()))
+}
+
+/// Mounts of one kind of library, separated by commas. None lies in another: a folder has one mount.
+fn native_roots(env: &dyn Env, key: &'static str) -> Result<Vec<String>, ConfigError> {
+    let mut roots: Vec<String> = Vec::new();
+    for value in set(env, key).unwrap_or_default().split(',') {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if !storage_path(value) {
+            return Err(ConfigError::Invalid(
+                key,
+                "use absolute folder paths inside the workspace container, separated by commas"
+                    .into(),
+            ));
+        }
+        let root = value.trim_end_matches('/').to_owned();
+        let within = |inner: &str, outer: &str| {
+            inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        if roots.iter().any(|r| within(r, &root) || within(&root, r)) {
+            return Err(ConfigError::Invalid(
+                key,
+                "name each folder once, and none that lies in another".into(),
+            ));
+        }
+        roots.push(root);
+    }
+    Ok(roots)
 }
 
 /// How often each engine is asked. The engines are shared production services, so the
@@ -2037,8 +2082,8 @@ impl Config {
             videos,
             movie_folders,
             native_storage: NativeStorageRoots {
-                movies: native_root(env, "SINGULARR_NATIVE_MOVIE_ROOT")?,
-                shows: native_root(env, "SINGULARR_NATIVE_SHOW_ROOT")?,
+                movies: native_roots(env, "SINGULARR_NATIVE_MOVIE_ROOT")?,
+                shows: native_roots(env, "SINGULARR_NATIVE_SHOW_ROOT")?,
                 downloads: native_root(env, "SINGULARR_NATIVE_DOWNLOAD_ROOT")?,
             },
             tmdb_token: set(env, "SINGULARR_TMDB_TOKEN"),

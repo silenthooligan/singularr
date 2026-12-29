@@ -13,8 +13,9 @@ use crate::acquire::native::{self, Asked, DecisionView, Results};
 use crate::acquire::schedule::{self, Came, Schedule};
 use crate::acquire::wanted::{aired, holding, search_holding};
 use crate::catalog::{
-    defined::{self, DefinedLibrary},
+    defined::DefinedLibrary,
     model::TitleKind,
+    own,
     store::{MonitoringRow, show_choices},
 };
 use crate::core::auth::Caller;
@@ -1193,7 +1194,7 @@ async fn search_one(
     // quality profile in the policy in force, the files it holds.
     let now = {
         let mut conn = s.pool().acquire().await?;
-        defined::read(&mut conn, &library.id).await?
+        own::library(&mut conn, &library.id, ask.k(), ask.tmdb).await?
     };
     let policy_now = s.policy().current();
     let lane_now = now
@@ -1539,8 +1540,12 @@ pub(super) async fn for_schedule(
     } else {
         TitleKind::Movie
     };
+    let library = {
+        let mut conn = s.pool().acquire().await?;
+        own::seen_by(&mut conn, library.clone(), kind.as_str(), check.tmdb_id).await?
+    };
     let policy = s.policy().current();
-    let lane = match eligibility::profile(library, None, kind, &policy.policy) {
+    let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
         Ok(lane) => lane,
         Err(block) => {
             return Ok(Came {
@@ -1558,7 +1563,7 @@ pub(super) async fn for_schedule(
         cut: None,
         source: source.to_string(),
         profile: lane.label.clone(),
-        library: library.clone(),
+        library,
         starter: starter(caller),
         request: None,
         retry: None,
@@ -1676,6 +1681,13 @@ pub(super) async fn for_request(
         "show" => TitleKind::Show,
         _ => return failed("Unsupported request type"),
     };
+    // Read again later when the database does not answer.
+    let library = {
+        let mut conn = s.pool().acquire().await.ok()?;
+        own::seen_by(&mut conn, library, kind.as_str(), tmdb)
+            .await
+            .ok()?
+    };
     let policy = s.policy().current();
     let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
         Ok(lane) => lane,
@@ -1766,6 +1778,10 @@ pub(super) async fn for_failure(
         TitleKind::Show
     } else {
         TitleKind::Movie
+    };
+    let library = {
+        let mut conn = s.pool().acquire().await?;
+        own::seen_by(&mut conn, library, kind.as_str(), tmdb).await?
     };
     let policy = s.policy().current();
     let lane = match eligibility::profile(&library, None, kind, &policy.policy) {
@@ -2048,7 +2064,7 @@ pub(crate) async fn start(s: &impl Runtime, caller: &Caller, body: Search) -> Ap
     }
     let library = {
         let mut conn = s.pool().acquire().await?;
-        defined::read(&mut conn, &body.library).await?
+        own::library(&mut conn, &body.library, kind.as_str(), tmdb).await?
     }
     .ok_or_else(|| AppError::not_found("This library does not exist."))?;
     let policy = s.policy().current();

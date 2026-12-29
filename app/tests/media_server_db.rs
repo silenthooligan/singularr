@@ -450,6 +450,8 @@ async fn a_jellyfin_server_stands_in_for_plex_from_its_libraries_to_its_statisti
             json!("home")
         )
     );
+    // Not in the history yet: no start is made up.
+    assert!(playing.get("startedAt").is_none(), "{playing}");
     assert_eq!(playing["delivery"]["stream"]["resolution"], "720p");
     assert_eq!(playing["delivery"]["source"]["resolution"], "1080p");
     let stats = owner_get(&app, "/api/v1/stats/overview?days=all").await;
@@ -897,6 +899,16 @@ async fn plex_and_jellyfin_play_side_by_side() {
             ("jellyfin", "admin", "Caminandes: Llama Drama")
         ]
     );
+    // Each says when it started, as the history keeps it.
+    for playing in now["sessions"].as_array().unwrap() {
+        let kept: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT started_at FROM plays WHERE server=$1")
+                .bind(playing["server"].as_str().unwrap())
+                .fetch_one(&t.pool)
+                .await
+                .unwrap();
+        assert_eq!(playing["startedAt"], json!(kept), "{playing}");
+    }
     let total = async |of: &str| {
         let path = format!("/api/v1/stats/overview?days=all{of}");
         owner_get(&app, &path).await["totals"]["plays"].clone()

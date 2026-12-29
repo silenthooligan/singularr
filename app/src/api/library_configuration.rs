@@ -3,6 +3,7 @@ use super::panels::profiles_of;
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
 use crate::catalog::configuration::{self as store, Binding, Choices, Mode, Section};
+use crate::catalog::model::TitleKind;
 use crate::core::auth::Caller;
 use crate::core::config::IntegrationType;
 use crate::core::error::{AppError, AppResult};
@@ -14,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use singularr_core::profile::TitleKind;
+use singularr_core::profile;
 use utoipa::ToSchema;
 
 #[derive(Serialize, ToSchema)]
@@ -76,18 +77,32 @@ pub(super) fn options(state: &AppState, media_kind: &str) -> LibraryManagementOp
     } else {
         TitleKind::Show
     };
-    let kind_of = crate::policy::saved::kind_of(&state.config);
-    let native_profiles = active
-        .policy
-        .lanes
-        .iter()
-        .filter(|l| kind_of(l) == title_kind)
-        .map(|l| l.id.clone())
+    let native_profiles = native_lanes(state, title_kind)
+        .into_iter()
+        .map(|(id, _)| id)
         .collect();
     LibraryManagementOptions {
         managers,
         native_profiles,
     }
+}
+
+/// The quality profiles a Native library of a kind, or a title of it, can have: id and name.
+pub(super) fn native_lanes(state: &AppState, kind: TitleKind) -> Vec<(String, String)> {
+    let kind_of = crate::policy::saved::kind_of(&state.config);
+    let kind = match kind {
+        TitleKind::Movie => profile::TitleKind::Movie,
+        TitleKind::Show => profile::TitleKind::Show,
+    };
+    state
+        .policy
+        .current()
+        .policy
+        .lanes
+        .iter()
+        .filter(|l| kind_of(l) == kind)
+        .map(|l| (l.id.clone(), l.label.clone()))
+        .collect()
 }
 
 /// A catalog library's options: no manager and no profile apply.

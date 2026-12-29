@@ -249,6 +249,18 @@
     const why = monitorTip();
     return html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost mq-monitor-remove" data-mon-remove="${l.id}" aria-describedby="mq-mon-lib-${l.id}"${raw(why ? ` aria-disabled="true" data-tip="${MQ.esc(why)}"` : '')}>${icon('trash', 'mq-icon--sm')}Remove from library</button>`;
   }
+  /** The title's quality profile and folder in a library: its own, or the library's. Shown where there is a choice. */
+  function monitorOwn(l) {
+    const profiles = mon.view.profiles || [], folders = l.folders || [], why = monitorTip();
+    const pick = (what, name, options, value, tip) => html`<label class="mq-monitor-own"${raw(why ? ` data-tip="${MQ.esc(why)}"` : tip ? ` data-tip="${tip}"` : '')}><span>${name}</span>
+      <select class="mq-input" data-mon-${what}="${l.id}" aria-label="${name} in ${l.name}"${raw(why ? ' disabled' : '')}>${options.map(([v, text]) => html`<option value="${v}"${raw(v === value ? ' selected' : '')}>${text}</option>`)}</select></label>`;
+    const label = p => profiles.find(x => x.id === p)?.label || p || 'None';
+    const standard = l.libraryProfile, own = l.ownProfile ? l.profile : '';
+    const others = profiles.filter(p => p.id !== standard || p.id === own).map(p => [p.id, p.label]);
+    if (own && !others.some(([v]) => v === own)) others.push([own, own + ' · Unavailable']);
+    return html`${others.length ? pick('profile', 'Profile', [['', label(standard) + ' · Library'], ...others], own) : ''}${folders.length > 1
+      ? pick('folder', 'Folder', [['', 'First with room'], ...folders.map(f => [f, f])], l.ownFolder || '', 'Where new files of this title go') : ''}`;
+  }
   /** The movie's or the whole show's choice in each Native library, and its state there. */
   function monitorBlock() {
     if (mon.failed) return html`<p class="mq-monitor-failed">Couldn’t load monitoring <button type="button" data-mon-retry>Retry</button></p>`;
@@ -256,7 +268,7 @@
     return libraries.length ? html`<div class="mq-monitoring">${libraries.map(l => html`<div class="mq-monitor">
       <label class="mq-monitor-switch">${monitorSwitch(l.id, {}, l.monitored, `Monitored in ${MQ.choiceName(l, libraries)}`)}<span>Monitored</span></label>
       <span class="mq-monitor-library" id="mq-mon-lib-${l.id}">${MQ.choiceName(l, libraries)}</span>
-      <span class="mq-monitor-state">${monitorState(l)}${l.reason && l.reason !== l.stateReason ? html`<small class="mq-monitor-why">${l.reason}</small>` : ''}</span>${monitorRemoveButton(l)}</div>`)}</div>` : '';
+      <span class="mq-monitor-state">${monitorState(l)}${l.reason && l.reason !== l.stateReason ? html`<small class="mq-monitor-why">${l.reason}</small>` : ''}</span>${monitorOwn(l)}${monitorRemoveButton(l)}</div>`)}</div>` : '';
   }
   /** Monitor: a title the catalog lacks, brought in by a Native library's choice. */
   function monitorButton() {
@@ -337,16 +349,47 @@
     if (input.isConnected) return;
     (mon.root?.querySelector(where) || document.querySelector(where))?.focus({ preventScroll: true });
   }
-  /** Monitor pressed: the title monitored in the one library, or in the one chosen; the page is drawn again. */
+  /** The title's own profile and folder in a library sent: the answer is that library's view now, null when it failed. */
+  async function ownSend(library, own) {
+    const r = await MQ.send('PUT', `/titles/${encodeURIComponent(id)}/profile`, { library, ...own });
+    if (r.ok && Array.isArray(r.data?.libraries)) return r.data;
+    const word = 'Couldn’t change the profile';
+    MQ.toast(r.data?.detail ? html`<span data-tip="${r.data.detail}">${word}</span>` : word, 'bad');
+    return null;
+  }
+  /** A profile or folder chosen for the title in a library; the choice goes back when it was not saved. */
+  async function ownChange(select) {
+    const what = select.hasAttribute('data-mon-profile') ? 'profile' : 'folder';
+    const library = (mon.view?.libraries || []).find(l => l.id === select.getAttribute('data-mon-' + what));
+    if (!library || mon.busy) { monitorPaint(); return; }
+    const own = { profile: library.ownProfile ? library.profile : null, folder: library.ownFolder || null, [what]: select.value || null };
+    mon.busy = true; select.disabled = true;
+    const answer = await ownSend(library.id, own);
+    mon.busy = false;
+    if (answer) monitorTake(answer, {});
+    monitorPaint();
+    mon.root?.querySelector(`[data-mon-${what}="${CSS.escape(library.id)}"]`)?.focus({ preventScroll: true });
+  }
+  /** Monitor pressed: the title monitored in the one library, or in the one chosen, with the quality profile chosen
+      where there are several; the page is drawn again. */
   function monitorTitle(anchor) {
     if (anchor.getAttribute('aria-disabled') === 'true' || mon.busy) return;
     const libraries = mon.view?.libraries || [];
-    const run = async library => {
+    const run = async (library, profile) => {
       mon.busy = true; anchor.setAttribute('aria-busy', 'true');
-      const answer = await monitorSend(library.id, { monitored: true });
+      // The profile first: a search may start as soon as the title is monitored.
+      const ready = !profile || await ownSend(library.id, { profile, folder: library.ownFolder || null });
+      const answer = ready && await monitorSend(library.id, { monitored: true });
       mon.busy = false; anchor.removeAttribute('aria-busy');
       if (answer) location.reload();
     };
+    const profiles = mon.view.profiles || [];
+    if (profiles.length > 1) {
+      const choices = l => [...profiles].sort((a, b) => (b.id === l.libraryProfile) - (a.id === l.libraryProfile))
+        .map(p => ({ name: p.label, detail: p.id === l.libraryProfile ? 'Library profile' : '', run: () => run(l, p.id === l.libraryProfile ? '' : p.id) }));
+      choiceMenu(anchor, 'Monitor in', libraries.flatMap(l => [{ heading: MQ.choiceName(l, libraries) }, ...choices(l)]));
+      return;
+    }
     if (libraries.length === 1) { run(libraries[0]); return; }
     choiceMenu(anchor, 'Monitor in', libraries.map(l => ({ name: MQ.choiceName(l, libraries), run: () => run(l) })));
   }
@@ -1660,7 +1703,8 @@
       fitCast(root);
       const go = sectionBar(root);
       const m = /^(movie|show)-(\d+)$/.exec(id);
-      root.addEventListener('change', e => { const input = e.target.closest('[data-mon]'); if (input) monitorFlip(input); });
+      root.addEventListener('change', e => { const input = e.target.closest('[data-mon]'); if (input) monitorFlip(input);
+        const own = e.target.closest('[data-mon-profile],[data-mon-folder]'); if (own) ownChange(own); });
       root.addEventListener('click', e => {
         const monitor = e.target.closest('[data-monitor]');
         if (monitor) { monitorTitle(monitor); return; }

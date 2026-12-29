@@ -19,6 +19,7 @@ use super::{
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined;
 use crate::catalog::model::TitleKind;
+use crate::catalog::own;
 use crate::core::error::{AppError, AppResult};
 use crate::core::{runtime, units};
 use crate::metadata::MetadataProvider;
@@ -235,6 +236,7 @@ pub async fn start(deps: &ImportDeps, mut ask: ImportAsk, actor: &str) -> AppRes
         ("movie", _) => return Err(AppError::bad_request("A movie has no season.")),
         _ => return Err(AppError::bad_request("Choose a movie or show library.")),
     };
+    let library = own::seen_by(&mut conn, library, kind.as_str(), ask.tmdb_id).await?;
     let policy = deps.policy.current();
     let profile = library
         .definition

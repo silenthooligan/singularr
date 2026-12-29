@@ -201,7 +201,9 @@ pub(super) async fn below(
            CROSS JOIN LATERAL unnest(CASE WHEN t.kind='movie' THEN ARRAY[0] ELSE c.episode_numbers END) AS ep(number)
           WHERE t.kind=$3 AND c.mq_score IS NOT NULL AND c.assessed_with LIKE $4 || ':%'
             AND ($5::text IS NULL OR c.engine=$5)
-            AND (NOT $6 OR (c.library_id=$7 AND c.engine=$8 AND c.lane=$9
+            AND (NOT $6 OR (c.library_id=$7 AND c.engine=$8
+                AND c.lane=coalesce((SELECT p.profile FROM native_title_profiles p
+                      WHERE p.library_id=$10 AND p.kind=t.kind AND p.tmdb_id=t.tmdb_id),$9)
                 AND NOT EXISTS (SELECT FROM titles x WHERE x.kind=t.kind AND x.tmdb_id=t.tmdb_id AND x.id<>t.id)
                 AND (t.kind='movie' OR coalesce((
                   SELECT m.monitored FROM native_monitoring m

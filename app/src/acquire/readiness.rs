@@ -553,13 +553,11 @@ impl Context<'_> {
             SectionLink::Matched => {}
         }
         let roots = &self.config.native_storage;
-        let mount = if d.definition.kind == "movie" {
-            &roots.movies
-        } else {
-            &roots.shows
-        };
+        let mounts = roots.of(&d.definition.kind);
         if d.definition.destinations.iter().any(|dest| {
-            mount.as_deref().map(folders::trimmed) != Some(folders::trimmed(&dest.root))
+            !mounts
+                .iter()
+                .any(|m| folders::trimmed(m) == folders::trimmed(&dest.root))
         }) {
             return step(Stale, "mountChanged", "configuration", setup);
         }

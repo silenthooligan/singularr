@@ -30,7 +30,8 @@ pub struct SectionFiles {
     /// The section's library (`plex-1`).
     pub library: String,
     pub kind: TitleKind,
-    /// The Native library's quality profile: the lane its files are assessed in.
+    /// The Native library's quality profile: the lane its files are assessed in, but for a title
+    /// with a profile of its own.
     pub lane: Option<String>,
     /// The positive episode count Plex reported for each show by its rating key.
     pub episode_counts: Vec<(String, i64)>,
@@ -406,6 +407,19 @@ pub async fn write_server_files(
             library: section.library.clone(),
             kind: section.kind,
         };
+        let own: HashMap<i64, String> = sqlx::query_as::<_, (i64, String)>(
+            "SELECT t.id,p.profile FROM native_title_profiles p
+             JOIN defined_plex_sections s ON s.id=p.library_id
+             JOIN defined_libraries d ON d.id=p.library_id
+              AND d.definition->'choices'->>'mode'='native'
+             JOIN titles t ON t.kind=p.kind AND t.tmdb_id=p.tmdb_id
+             WHERE s.library=$1 AND p.profile IS NOT NULL",
+        )
+        .bind(&section.library)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
         for f in section.files.iter().flatten() {
             let Some((title_id, language)) = titles.get(&f.item_key) else {
                 continue;
@@ -418,9 +432,13 @@ pub async fn write_server_files(
                     None => (None, None),
                 };
             let facts = file_facts(f, scene, original);
+            let lane = own
+                .get(&title_id)
+                .map(String::as_str)
+                .or(section.lane.as_deref());
             let ctx = TitleContext {
                 engine: server,
-                lane: section.lane.as_deref(),
+                lane,
                 tags: &[],
                 original_language: language.as_deref(),
             };
@@ -441,7 +459,7 @@ pub async fn write_server_files(
                     engine: &engine,
                     title_id,
                     engine_title_id: item,
-                    lane: section.lane.as_deref(),
+                    lane,
                     file: &facts,
                     assessment: &assessment,
                     facts_hash: &hash,

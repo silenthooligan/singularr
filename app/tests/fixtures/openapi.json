@@ -7732,6 +7732,15 @@
             }
           },
           {
+            "name": "root",
+            "in": "query",
+            "description": "Which of the kind's mounts, where it has several. The first one without it.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "relative",
             "in": "query",
             "required": false,
@@ -23637,6 +23646,98 @@
         }
       }
     },
+    "/api/v1/titles/{id}/profile": {
+      "put": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Give a title a quality profile, or a folder, of its own in one Native library, or let it follow\nthe library again. Every later search, grab and import of the title there uses it; its files stay\nwhere they are. The same request again writes and journals nothing.",
+        "description": "**Grant:** `acquire`, or `acquire` narrowed to `singularr: monitoring`.",
+        "operationId": "title_profile_put",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "movie or show and TMDB ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TitleProfile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The library's choices and states now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TitleMonitoring"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No such quality profile, or no folder of the library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A key without the change, or one that names a folder",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived, of another kind or not Native",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/titles/{id}/releases": {
       "get": {
         "tags": [
@@ -38215,6 +38316,7 @@
       "LibraryFolderPage": {
         "type": "object",
         "required": [
+          "roots",
           "source",
           "variable",
           "relative",
@@ -38248,6 +38350,13 @@
               "string",
               "null"
             ]
+          },
+          "roots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Every mount a library of this kind takes folders from."
           },
           "source": {
             "type": "string",
@@ -38306,16 +38415,34 @@
           "id",
           "name",
           "revision",
+          "ownProfile",
           "monitored",
           "inLibrary"
         ],
         "properties": {
+          "folders": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The library's folders."
+          },
           "id": {
             "type": "string"
           },
           "inLibrary": {
             "type": "boolean",
             "description": "Whether the library keeps the title: it is not archived and has a choice for the title, on\nor off, of any scope. It keeps it until Remove from library or its archiving."
+          },
+          "libraryProfile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The library's quality profile."
           },
           "monitored": {
             "type": "boolean",
@@ -38324,12 +38451,23 @@
           "name": {
             "type": "string"
           },
+          "ownFolder": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The folder the title's new folder is made in, of its own; null for the library's first with\nroom. Only the owner reads folders."
+          },
+          "ownProfile": {
+            "type": "boolean",
+            "description": "Whether `profile` is the title's own."
+          },
           "profile": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The library's quality profile."
+            "description": "The quality profile the title is judged by: its own in this library, else the library's."
           },
           "reason": {
             "type": [
@@ -47268,6 +47406,22 @@
           }
         }
       },
+      "ProfileChoice": {
+        "type": "object",
+        "description": "A quality profile, by id and name.",
+        "required": [
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
       "ProfileRef": {
         "type": "object",
         "required": [
@@ -54626,6 +54780,14 @@
               "null"
             ]
           },
+          "startedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was first seen playing. Left out until the history has it."
+          },
           "state": {
             "type": [
               "string",
@@ -58403,7 +58565,8 @@
         "description": "A title's monitoring in each Native library of its kind.",
         "required": [
           "title",
-          "libraries"
+          "libraries",
+          "profiles"
         ],
         "properties": {
           "libraries": {
@@ -58411,6 +58574,13 @@
             "items": {
               "$ref": "#/components/schemas/LibraryMonitoring"
             }
+          },
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileChoice"
+            },
+            "description": "The quality profiles a title of its kind can have of its own."
           },
           "title": {
             "type": "string",
@@ -58570,6 +58740,33 @@
             "description": "How many runs it has in all."
           }
         }
+      },
+      "TitleProfile": {
+        "type": "object",
+        "required": [
+          "library"
+        ],
+        "properties": {
+          "folder": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One of the library's folders, as its path, for the title's new folder; null takes the first\nwith room. The owner's choice alone: a key leaves it out and it stays as it is."
+          },
+          "library": {
+            "type": "string",
+            "description": "The Native library's id."
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The title's own quality profile, by its id; null follows the library."
+          }
+        },
+        "additionalProperties": false
       },
       "TitleRecord": {
         "type": "object",
@@ -59503,6 +59700,20 @@
               "string",
               "null"
             ]
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "A review of the titles that can move: each other one is listed under `left` with the\nreason instead of refusing the batch."
+          },
+          "profiles": {
+            "type": "object",
+            "description": "What the manager's quality profiles stand for here: its name for one and the id of the\nprofile a title of it gets of its own. A name left out follows the library.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           },
           "restore": {
             "type": [

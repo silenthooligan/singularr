@@ -1961,3 +1961,132 @@ async fn series_calendar_tracks_delays_specials_overrides_and_conflicting_orders
     assert_eq!(fx.recorded.calls_sent().len(), sent);
     fx.t.drop_db().await;
 }
+
+/// A title's own quality profile and folder in one library: chosen by the owner, or the profile by
+/// a key that may change monitoring; read by every answer; journaled once; gone when it follows the
+/// library again or leaves it.
+#[tokio::test]
+async fn a_title_has_a_profile_and_a_folder_of_its_own() {
+    let Some(fx) = setup("monitoring_own").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    sqlx::query(
+        "UPDATE defined_libraries SET revision=revision+1,
+            definition=jsonb_set(definition,'{destinations}',$1) WHERE id='films'",
+    )
+    .bind(json!([{"root": "/media", "relative": "Films"}, {"root": "/media", "relative": "Films 4K"}]))
+    .execute(pool)
+    .await
+    .unwrap();
+    put_ok(
+        &fx,
+        "movie-603",
+        json!({"library": "films", "changes": [{"monitored": true}]}),
+    )
+    .await;
+    let put = |headers: Vec<(String, String)>, body: Value| {
+        let app = fx.app.clone();
+        async move {
+            let headers: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(n, v)| (n.as_str(), v.as_str()))
+                .collect();
+            let path = "/api/v1/titles/movie-603/profile";
+            let (status, _, answer) =
+                call(&app, "PUT", path, &headers, Some(&body.to_string())).await;
+            (status, answer)
+        }
+    };
+    let owner = || vec![(OWNER[0].0.to_string(), OWNER[0].1.to_string())];
+    let before = view(&fx.app, "movie-603", "").await;
+    let choices: Vec<&str> = before["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(choices, ["movies-hd", "movies-uhd"], "{before}");
+    let row = first(&before);
+    assert_eq!(
+        (&row["profile"], &row["ownProfile"], &row["folders"]),
+        (
+            &json!("movies-hd"),
+            &json!(false),
+            &json!(["/media/Films", "/media/Films 4K"])
+        )
+    );
+
+    let own = json!({"library": "films", "profile": "movies-uhd", "folder": "/media/Films 4K"});
+    for _ in 0..2 {
+        let (status, answer) = put(owner(), own.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let row = first(&answer);
+        assert_eq!(
+            (
+                &row["profile"],
+                &row["libraryProfile"],
+                &row["ownProfile"],
+                &row["ownFolder"]
+            ),
+            (
+                &json!("movies-uhd"),
+                &json!("movies-hd"),
+                &json!(true),
+                &json!("/media/Films 4K")
+            )
+        );
+    }
+    let journal = bodies_of(pool, "title_profile_changed").await;
+    assert_eq!(journal.len(), 1, "{journal:?}");
+    assert_eq!(journal[0]["after"]["label"], "Movies UHD", "{journal:?}");
+
+    for wrong in [
+        json!({"library": "films", "profile": "shows-hd"}),
+        json!({"library": "films", "folder": "/media/Elsewhere"}),
+    ] {
+        let (status, answer) = put(owner(), wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    }
+    let (status, _) = put(owner(), json!({"library": "series", "profile": null})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // A key changes the profile, reads no folder and cannot choose one.
+    let (key, _) = granted(
+        &fx.st,
+        "Monitor",
+        vec![Grant::only(Area::Acquire, &[(SINGULARR, &["monitoring"])])],
+    )
+    .await;
+    let bearer = || vec![("authorization".to_string(), key.clone())];
+    let (status, _) = put(bearer(), own.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, answer) = put(bearer(), json!({"library": "films", "profile": null})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let row = first(&answer);
+    assert_eq!(row["profile"], "movies-hd");
+    assert!(row.get("folders").is_none() && row.get("ownFolder").is_none());
+    let kept: Vec<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT profile,folder_relative FROM native_title_profiles")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, [(None, Some("Films 4K".to_string()))]);
+
+    // Out of the library, it leaves nothing behind.
+    let (status, _, answer) = call(
+        &fx.app,
+        "DELETE",
+        "/api/v1/titles/movie-603/monitoring?library=films",
+        &OWNER,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM native_title_profiles")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+    fx.t.drop_db().await;
+}

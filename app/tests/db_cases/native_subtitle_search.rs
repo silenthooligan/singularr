@@ -346,6 +346,117 @@ async fn a_missing_subtitle_is_downloaded_once_and_written_beside_its_video() {
     fx.db.drop_db().await;
 }
 
+/// The media server sees the library's folder under another name: from now on it lists every file
+/// there. Of the folders the library names, one holds the whole share and one is only spelled alike.
+async fn served_elsewhere(fx: &Fx, library: &str, folder: &Path) {
+    let folder = folder.display().to_string();
+    let (root, below) = folder.rsplit_once('/').unwrap();
+    let served = format!("/data/{library}");
+    let destinations = json!([
+        {"root": "/nowhere", "relative": "", "plexFolder": "/data"},
+        {"root": root, "relative": below, "plexFolder": served},
+        {"root": "/nowhere", "relative": "", "plexFolder": &served[..served.len() - 1]}]);
+    sqlx::query(
+        "UPDATE defined_libraries SET revision=revision+1,
+            definition=jsonb_set(definition,'{destinations}',$2) WHERE id=$1",
+    )
+    .bind(library)
+    .bind(destinations)
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    let moved = sqlx::query(
+        "UPDATE copies SET relative_path=$2||substr(relative_path,length($1)+1)
+         WHERE starts_with(relative_path,$1||'/')",
+    )
+    .bind(&folder)
+    .bind(&served)
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    assert_eq!(moved.rows_affected(), 1);
+}
+
+/// A video is read, looked for and given its subtitle where this host has it, and the pages of its
+/// library, its title and its season name the subtitle files beside it.
+#[tokio::test]
+async fn a_folder_the_server_sees_elsewhere_is_found_here() {
+    let Some((fx, _top, _worker)) = setup("subsearch_folders").await else {
+        return;
+    };
+    let path = movie(&fx, 4242, GROUP).await;
+    served_elsewhere(&fx, "films", &fx.movies.join("Films")).await;
+    offers(&fx, 4242, &[(12, GROUP)]);
+    brings(&fx, 12, &srt("Best"), 9);
+    plan(&fx, "on", 20).await;
+    let passed = pass_once(&fx).await;
+    assert_eq!((passed.read, passed.searched, passed.asked), (1, 1, 1));
+    assert_eq!(deliver(&fx).await, [("confirmed".to_string(), None)]);
+    finish(&fx).await;
+    let written = std::fs::read_to_string(beside(&path)).unwrap();
+    assert_eq!(written, srt("Best"));
+
+    let one = json!([{"language": "en", "codec": "srt", "forced": false, "sdh": false}]);
+    let page = "/api/v1/library/subtitles?library=films";
+    let (status, page) = owner(&fx, "GET", page, None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["files"][0]["folder"]["tracks"], one, "{page}");
+    assert_eq!(page["files"][0]["written"][0]["language"], "en", "{page}");
+    sqlx::raw_sql(
+        "INSERT INTO title_editions(title_id,key,label,wanted,is_default,rank)
+         SELECT title_id,edition_key,edition_label,true,true,edition_rank FROM copies",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    let (status, title) = owner(&fx, "GET", "/api/v1/metadata/titles/movie/4242", None).await;
+    assert_eq!(status, StatusCode::OK, "{title}");
+    let file = &title["library"]["editions"][0]["files"][0];
+    assert_eq!(file["media"]["sidecars"]["tracks"], one, "{title}");
+    let shown = file["filePath"].as_str().unwrap();
+    assert!(shown.starts_with("/data/films/"), "{shown}");
+
+    // One file of two episodes: both name what is beside it.
+    library(&fx, "tv", "show", "TV", true).await;
+    let path = fx.shows.join("TV/Fixture Show/Season 01/S01E02E03.mkv");
+    video(&path);
+    std::fs::write(beside(&path.display().to_string()), srt("Two")).unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO libraries(id,name,kind,integration,section_key,machine_id)
+         VALUES('s2','Series','show','plex','tv','m1');
+         INSERT INTO titles(ext_key,kind,tmdb_id,title,sort_title,year)
+         VALUES('show:4343','show',4343,'Fixture Show','fixture show',2001);",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO copies(title_id,library_id,engine,engine_title_id,engine_file_id,
+            season_number,episode_numbers,relative_path,release_name,name_source,size_bytes,
+            parsed,held)
+         SELECT id,'s2','plex',id,1,1,'{2,3}',$1,'Fixture.Show.S01E02E03-GRP','scene',$2,'{}','{}'
+         FROM titles
+         WHERE tmdb_id=4343",
+    )
+    .bind(path.display().to_string())
+    .bind(i64::try_from(std::fs::metadata(&path).unwrap().len()).unwrap())
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    served_elsewhere(&fx, "tv", &fx.shows.join("TV")).await;
+    let season = "/api/v1/metadata/shows/4343/seasons/1";
+    let (status, season) = owner(&fx, "GET", season, None).await;
+    assert_eq!(status, StatusCode::OK, "{season}");
+    let episodes = season["episodes"].as_array().unwrap().iter();
+    let held: Vec<&Value> = episodes.filter(|e| e["file"].is_object()).collect();
+    assert_eq!(held.len(), 2, "{season}");
+    for episode in held {
+        let tracks = &episode["file"]["media"]["sidecars"]["tracks"];
+        assert_eq!(*tracks, one, "{season}");
+    }
+    fx.db.drop_db().await;
+}
+
 /// The library's day and the provider's allowance hold across passes and a new start.
 #[tokio::test]
 async fn the_days_limit_and_the_allowance_hold_the_search_back() {

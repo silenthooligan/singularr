@@ -1097,16 +1097,11 @@ async fn title_record(
     let catalog_id = catalog_title(pool, kind, tmdb, r.tvdb).await?;
     let (native_lines, named) = native_history::native_history(&state, kind, tmdb).await?;
     if caller.allows(Need::read(Area::Library)) && caller.allows(Need::read(Area::Acquire)) {
-        let roots = &state.config.native_storage;
-        let root = if kind == TitleKind::Movie {
-            roots.movies.as_deref()
-        } else {
-            roots.shows.as_deref()
-        };
-        if let Some(root) = root {
+        let roots = state.config.native_storage.of(kind.as_str());
+        if !roots.is_empty() {
             r.placed_files = subtitles::placed(
                 pool,
-                root,
+                roots,
                 tmdb,
                 kind.as_str(),
                 super::gates::decide(&caller, "get", Some("/activity/deliveries")).is_ok(),
@@ -1152,30 +1147,15 @@ async fn title_record(
             }
         }
         if caller.allows(Need::read(Area::Library)) {
-            let roots = &state.config.native_storage;
-            let root = if kind == TitleKind::Movie {
-                roots.movies.as_deref()
-            } else {
-                roots.shows.as_deref()
-            };
-            if let Some(root) = root
+            let roots = state.config.native_storage.of(kind.as_str());
+            if !roots.is_empty()
                 && let Some(editions) = &mut library.editions
             {
-                let videos = editions
-                    .iter()
-                    .flat_map(|e| &e.files)
-                    .filter_map(|f| {
-                        Some(subtitles::Video {
-                            path: f.file_path.clone()?,
-                            size: f.size,
-                            print: None,
-                        })
-                    })
+                let files = editions.iter_mut().flat_map(|e| &mut e.files);
+                let files = files
+                    .map(|f| (f.copy_id, f.file_path.clone(), f.size, &mut f.media))
                     .collect();
-                let scans = subtitles::inspect(root, videos).await;
-                for f in editions.iter_mut().flat_map(|e| &mut e.files) {
-                    f.media.sidecars = f.file_path.as_ref().and_then(|p| scans.get(p)).cloned();
-                }
+                subtitles::beside(pool, roots, files).await?;
             }
         }
         r.library = Some(library);
@@ -1379,25 +1359,13 @@ async fn season_record(
         s.have = (detail.native_holdings.is_empty() || !detail.engines.is_empty() || have > 0)
             .then_some(have);
     }
-    if let Some(root) = state.config.native_storage.shows.as_deref()
-        && caller.allows(Need::read(Area::Library))
-    {
-        let videos = s
-            .episodes
-            .iter()
-            .filter_map(|e| e.file.as_ref())
-            .filter_map(|f| {
-                Some(subtitles::Video {
-                    path: f.file_path.clone()?,
-                    size: f.size,
-                    print: None,
-                })
-            })
+    let roots = state.config.native_storage.of("show");
+    if !roots.is_empty() && caller.allows(Need::read(Area::Library)) {
+        let files = s.episodes.iter_mut().filter_map(|e| e.file.as_mut());
+        let files = files
+            .map(|f| (f.copy_id, f.file_path.clone(), f.size, &mut f.media))
             .collect();
-        let scans = subtitles::inspect(root, videos).await;
-        for f in s.episodes.iter_mut().filter_map(|e| e.file.as_mut()) {
-            f.media.sidecars = f.file_path.as_ref().and_then(|p| scans.get(p)).cloned();
-        }
+        subtitles::beside(&state.pool, roots, files).await?;
     }
     Ok((
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],

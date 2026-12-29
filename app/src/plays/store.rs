@@ -4,6 +4,7 @@
 use super::model::{Filter, Play, PlayRecord, SortKey};
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder, Row};
+use std::collections::HashMap;
 
 const COLUMNS: &str = "p.id, p.updated_at, p.server, p.rating_key, p.show_key, p.title_id,
         p.kind, p.title, p.show_title, p.season, p.episode, p.year, p.library_key,
@@ -263,6 +264,24 @@ pub async fn open_sessions(
     rows.iter()
         .map(|row| Ok((Play::from_row(row)?.record, row.try_get("seen")?)))
         .collect()
+}
+
+/// When each play that goes on started, by its server, its session and its item. A session that
+/// goes on to the next episode is another play.
+pub type Running = HashMap<(String, String, Option<String>), DateTime<Utc>>;
+
+/// Every followed play that has not ended.
+pub async fn running(pool: &PgPool) -> Result<Running, sqlx::Error> {
+    let rows: Vec<(String, String, Option<String>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT server, session_id, rating_key, started_at FROM plays
+         WHERE session_id IS NOT NULL AND stopped_at IS NULL ORDER BY started_at",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(server, session, item, at)| ((server, session, item), at))
+        .collect())
 }
 
 /// End the open plays of the servers no longer read (none of `read`), each at its last reading:

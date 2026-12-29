@@ -55,6 +55,7 @@ use self::name::Naming;
 use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, LibraryDefinition};
 use crate::catalog::model::TitleKind;
+use crate::catalog::own;
 use crate::core::config::Config;
 use crate::core::error::AppError;
 use crate::core::journal::{Journal, NewEvent, event};
@@ -1346,13 +1347,21 @@ async fn name_step(
         };
         let found = decide::find_folder(&library.destinations, &title, listings).await;
         let conventions = conventions(&deps.pool).await?;
+        // A title with a folder of its own gets its new folder there and nowhere else.
+        let own = {
+            let mut conn = deps.pool.acquire().await?;
+            own::of(&mut conn, &row.library_id, &row.kind, &[row.tmdb_id])
+                .await?
+                .pop()
+        };
+        let chosen = own.as_ref().and_then(|o| o.folder(&library.destinations));
         let ctx = name::Context {
             row,
             title: &title,
             record: &record,
             conventions: &conventions,
             editions: &deps.editions,
-            destinations: &library.destinations,
+            destinations: chosen.map_or(&library.destinations[..], std::slice::from_ref),
             found: &found,
         };
         let mut files = next.files.clone();

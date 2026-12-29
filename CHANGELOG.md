@@ -17,6 +17,9 @@ change settings or behavior.
 - Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
 - Jackett connects as an indexer manager with `JACKETT_URL` and `JACKETT_API_KEY`. All of its indexers can be searched, on request and by schedule.
 - A torrent from Prowlarr or Jackett that nobody shares is not taken.
+- A title can have its own quality profile and folder in a library, and a library takes folders from several mounts. One Plex, Jellyfin or Emby library can hold HD and 4K folders.
+- Move a whole library's monitoring from Radarr or Sonarr after one review, with each title's profile and folder. Titles that cannot move are listed with the reason, and everything moved can be restored in one step.
+- A library Singularr manages has its files read while Radarr or Sonarr stay connected beside it
 - New releases of the indexers in Prowlarr or Jackett are read every 10 minutes to once a day and taken as they appear, also on an episode's air date. Choose the indexers under **Integrations → Indexers**.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set
 - Automatic search for upgrades, and automatic replacement of a movie or episode file with a better one, within a daily limit
@@ -30,6 +33,8 @@ change settings or behavior.
 - Find missing subtitles on OpenSubtitles.com, by language and minimum score, and download one by hand. Each library starts off. A trial downloads nothing.
 - Subtitles found there are compared with the sound of their video. One that runs early or late is corrected, and one for another cut is not taken.
 - Read a Jellyfin and an Emby server beside Plex: their libraries, what plays now, and their plays in Statistics from the day they are connected. Each needs an address and an API key. Emby was not tried with a real server.
+- **Playback** shows when each running stream started
+- Subtitle files are found beside a video whose folder the media server sees under another name
 - Connect a Whisper service of your own to make the subtitles nobody offers. It needs only an address.
 - Connect an AI service of your own, such as Ollama, to translate a subtitle nobody offers from another one the video has
 - The environment can fix what the placement worker, OpenSubtitles.com, Whisper and the AI service may do

@@ -6,7 +6,7 @@ use super::processing::SEND_WAIT;
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
 use crate::acquire::{eligibility, grabs::Grab};
-use crate::catalog::{defined, model::TitleKind};
+use crate::catalog::{model::TitleKind, own};
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use crate::core::http::Problem;
@@ -200,7 +200,7 @@ pub(super) async fn native_grab(
     }
     let library = {
         let mut conn = s.pool.acquire().await?;
-        defined::read(&mut conn, &body.library).await?
+        own::library(&mut conn, &body.library, k, tmdb).await?
     }
     .ok_or_else(|| AppError::not_found("This library does not exist."))?;
     let policy = s.policy.current();

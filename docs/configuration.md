@@ -46,6 +46,8 @@ A Plex holding records what the server reported. A series may be present while i
 
 When Singularr manages your media, each library keeps its own monitoring for a movie, a whole show, a season or an episode. The owner sets it on the title page: **Monitor** for a title outside the catalog, then the **Monitored** switch beside each library, season and episode. A choice for a show covers its regular seasons, and a choice for a season covers its episodes, until a narrower choice replaces it. Specials stay unmonitored until you choose them. Each scope reads one state: Unmonitored, Not released or Not aired, Missing, In Plex or Unverified when Plex holds it and its file has not been read, Can be upgraded, or Available. A change records the choice in the journal and starts no search or download. The owner API exposes `GET` and `PUT` on `/api/v1/titles/{id}/monitoring`, where `{id}` is `movie-<tmdb>` or `show-<tmdb>`. Choose **Unmonitored** on Movies or Shows to list the titles no library monitors.
 
+A title can have its own quality profile in a library. Choose it under **Profile** beside its switch, or together with the library when you press **Monitor**. Searches, upgrades and imports of that title then use it, and every other title keeps the library's. A library with several folders also offers **Folder**: where a new folder for the title is made. An existing title folder stays where it is, and changing either setting moves and downloads nothing. This is how one media server library holds an HD and a 4K folder. The owner API takes both on `PUT /api/v1/titles/{id}/profile`. An API key can change the profile but not the folder.
+
 ### Back up a saved connection
 
 PostgreSQL holds the encrypted Plex credential. By default the owner service keeps its encryption key at `/data/connection.key` in the `data` volume. Back up that key with the database and restore the original key before starting a recovered installation. Configure all owner replicas with the same Plex deployment settings. When owner replicas use separate data volumes, provide the same `SINGULARR_CONNECTION_KEY` to each. The value is a 32-byte key represented by 64 hexadecimal characters. Back up that deployment key when you supply it yourself.
@@ -73,11 +75,20 @@ The assignment changes inside Singularr. Files and existing title records stay i
 
 ### Move monitoring to Singularr
 
-1. Keep the manager connected for read access. Back up first, finish pending work and pause competing importers and automation. Switch one library to Singularr, or create a separate Singularr library for this trial.
-2. Under **Settings → Libraries**, select the Singularr library and choose **Move monitoring**. Pick the source instance and library. Filter by title or TMDB ID. Review up to 500 movies or 10 shows together. A smaller batch makes it easier to isolate incomplete records.
-3. Choose **Review choices**. Check the destination, quality profile and each change. Singularr verifies the current Radarr movie switches or the Sonarr series, seasons and episodes. A disabled series stays off. Future regular seasons turn on only when Sonarr explicitly monitors all new items. For mixed settings each episode needs matching TMDB and TVDB identities. Resolve missing and ambiguous matches before retrying.
-4. Once both queues are clear and competing automation is paused, confirm **Apply monitoring**. Only monitoring in the selected Singularr library changes. Review lists, exclusions, profiles, naming rules, cutoffs, files, requests and history separately. A switch or transfer does not copy those.
-5. Check **Recovery → Review recovery** before editing the batch. Restore returns to the previous Singularr choices, including the absence of a choice. Later edits prevent a restore from overwriting newer decisions. Choose **End recovery** and confirm **Keep current choices** to retire an obsolete batch and allow another transfer. This permanently removes its undo option. Recovery can run without the old manager. It cannot undo downloads or file changes.
+1. Keep the manager connected for read access. Back up first and pause competing importers and automation. Switch one library to Singularr, or create a separate Singularr library for a trial. Link it to its library on the media server and wait for its files to appear under **Libraries**.
+2. Under **Settings → Libraries**, select the Singularr library and choose **Move monitoring**. Pick the source instance and library.
+3. Choose **Review the whole library**. Singularr reads every title from the manager in batches of 500 movies or 10 shows and changes nothing. The review shows how many titles can move, how many of them are monitored, and three lists:
+   - **Without a file here:** monitored titles the new library has no file for. They count as missing once automatic searches are on. If most titles are listed, the library reads another folder than the manager does: correct that first.
+   - **Staying with the manager:** titles that cannot move now, each with the reason. A title that is still downloading or importing stays. A finished torrent that only seeds does not hold anything up.
+   - **Changes to know about:** for example specials that stay off because the two databases number them differently.
+   Under **Quality profiles**, each profile of the manager is matched with one here. Titles whose profile differs from the library's get it as their own, and titles outside the library's first folder keep their folder. A profile left at the library's follows the library.
+4. Once competing automation is paused, confirm **Move**. Each batch is saved on its own. You can stop after a batch, and a lost connection does no harm: what moved stays moved, and the next review takes the rest. A title that changed since the review stays and is counted.
+5. To move only some titles, filter by title or TMDB ID under **Or choose titles** and use **Review choices**, up to 500 movies or 10 shows together.
+6. Only monitoring, profiles and folders of titles in the selected Singularr library change. Review lists, exclusions, custom formats, naming rules, cutoffs, files, requests and history separately. Then turn off automatic searches in the manager before you turn them on in Singularr, so that one of the two downloads and not both.
+
+A disabled series stays off. Future regular seasons turn on only when Sonarr explicitly monitors all new items. Sonarr counts episodes by TVDB and Singularr by TMDB. The numbers have to match only where they decide something: a season switched differently from its show, or episodes switched one by one. Those episodes each need matching TMDB and TVDB identities. A show monitored as a whole moves without them.
+
+**Recovery** lists every saved batch. **Review recovery** returns one batch to the previous Singularr choices, profiles and folders, including the absence of a choice, and **Restore every batch** does so for everything moved from the selected manager. Later edits prevent a restore from overwriting newer decisions. Choose **End recovery** and confirm **Keep current choices** to retire an obsolete batch and allow another transfer. This permanently removes its undo option. Recovery can run without the old manager. It cannot undo downloads or file changes.
 
 ### Browse and change a folder
 
@@ -96,6 +107,8 @@ Both paths include Plex playback statistics. Choose **Integrations → Playback 
 ### Check storage before an import
 
 Open **Settings → Libraries** or **Downloads → Storage** to check folder visibility. For a Singularr-managed library, set the movie and show mounts and the source of completed downloads in `.env`, then choose each library's destination folders under its mount in **Settings → Libraries**. The completed downloads folder shows on each download client. Each value is an absolute path as seen by the Singularr workspace container.
+
+A kind with several folders on different mounts lists them all, separated by commas. For example, `SINGULARR_NATIVE_MOVIE_ROOT=/library/movies,/library/movies-4k` lets one movie library take folders from both. No folder in the list may lie inside another. Mount each one as below and add it to the worker's `roots.json`.
 
 ```dotenv
 SINGULARR_NATIVE_MOVIE_ROOT=/library/movies

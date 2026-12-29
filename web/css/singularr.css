@@ -1236,6 +1236,8 @@
   .mq-monitor-library { color: var(--text-2); }
   .mq-monitor-state { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
   .mq-monitor-why { color: var(--text-2); font-size: var(--fs-sm); }
+  .mq-monitor-own { display: inline-flex; align-items: center; gap: 8px; color: var(--text-2); font-size: var(--fs-sm); }
+  .mq-monitor-own .mq-input { inline-size: auto; max-inline-size: min(60vw, 260px); min-block-size: 32px; padding-block: 3px; }
   .mq-monitor-remove { margin-inline-start: auto; }
   .mq-mon-cell { display: inline-flex; align-items: center; gap: 8px; }
   .mq-mon-held { display: inline-flex; }
