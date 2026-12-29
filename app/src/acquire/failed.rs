@@ -28,11 +28,16 @@
 //!   records the same grab again.
 //! - **Given up.** A torrent without progress for the owner's hours counts as Failed here
 //!   (`super::cleanup`): the same record, refusal and search again, with `stuck_hours`.
+//! - **Refused for what it holds** ([`refused`]): a download whose import found a program, no
+//!   video, an unreadable one, a disc image, an archive or a container its library does not accept.
+//!   The same record, refusal and search again. The client calls the download healthy, so its state
+//!   neither lifts the record nor counts it as trouble of the client.
 //! - Connected libraries are their managers': nothing here reads a grab of a library that is not
 //!   Native now, nor a download no grab names.
 
 use crate::core::journal::{Journal, event};
 use crate::engines::{ClientDownload, DownloadStatus};
+use crate::import::examine::{ARCHIVE, CONTAINER, DISC, EXECUTABLE, NO_VIDEO, UNREADABLE};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use singularr_core::decision::{self, Kind, Reason};
@@ -57,6 +62,14 @@ pub const RECORDED: &str = "download_failed";
 pub const ALLOWED: &str = "failed_release_allowed";
 /// The states of an import that placed its download: placed, in the media server, imported.
 pub(crate) const IMPORT_DONE: [&str; 3] = ["placed", "in_server", "imported"];
+/// Why an import refuses a download that is not the video its release named.
+pub(crate) const FAKE: [&str; 3] = [EXECUTABLE, NO_VIDEO, UNREADABLE];
+/// Why it refuses one that may be, in a form it cannot take. [`CONTAINER`] can name the container
+/// after these words.
+const FORM: [&str; 3] = [DISC, ARCHIVE, CONTAINER];
+/// How long after an import closed its refusal is still recorded: one older than Singularr's record
+/// of them starts no search.
+const REFUSED_DAYS: i32 = 2;
 
 /// One recorded failure.
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -92,12 +105,14 @@ pub struct Failure {
     /// The hours it went without progress, for one given up on (`super::cleanup`). None: its
     /// client called it failed.
     pub stuck_hours: Option<i32>,
+    /// Its import refused it for what it holds, as `message` says.
+    pub refused: bool,
 }
 
 const COLUMNS: &str = "id, act_id, open_key, library_id, kind, tmdb_id, title_id, title, season,
     episodes, edition, source, indexer_id, indexer, release_key, info_hash, download_id, release,
     protocol, client, client_name, message, failed_at, search, search_reason, searched_at,
-    allowed_at, allowed_by, stuck_hours";
+    allowed_at, allowed_by, stuck_hours, refused";
 
 /// An offer as a search found it, by what names its release.
 pub struct Offered<'a> {
@@ -110,11 +125,13 @@ pub struct Offered<'a> {
 }
 
 impl Failure {
-    /// A refusal names the download client. The display formats the timestamp separately.
+    /// A refusal names the download client, or what the download held. The display formats the
+    /// timestamp separately.
     pub fn reason(&self) -> String {
-        match self.stuck_hours {
-            Some(_) => format!("No progress in {}", self.client_name),
-            None => format!("Failed in {}", self.client_name),
+        match (self.refused, self.stuck_hours) {
+            (true, _) => self.message.clone().unwrap_or_else(|| NO_VIDEO.to_string()),
+            (false, Some(_)) => format!("No progress in {}", self.client_name),
+            (false, None) => format!("Failed in {}", self.client_name),
         }
     }
 
@@ -229,6 +246,7 @@ const CLIENT_DECISIONS: &str = "WITH listing AS (
          ), decisions AS (
              SELECT f.id, f.download_id,
                     CASE WHEN f.allowed_at IS NOT NULL THEN 'Allowed again'
+                         WHEN f.refused THEN NULL
                          WHEN NOT d.failed THEN 'Download resumed'
                          WHEN d.id IS NOT NULL AND g.act_id IS NULL THEN 'No longer eligible'
                     END AS stop,
@@ -239,7 +257,7 @@ const CLIENT_DECISIONS: &str = "WITH listing AS (
                AND (own.protocol = 'usenet' OR own.download_added_at IS NOT DISTINCT FROM d.added_at)
              LEFT JOIN eligible g ON g.act_id = f.act_id
              WHERE f.client = $1 AND (f.client_hold OR f.search = 'due')
-               AND (d.id IS NOT NULL OR (s.outage AND f.search = 'due'))
+               AND (d.id IS NOT NULL OR f.refused OR (s.outage AND f.search = 'due'))
          )";
 
 pub(crate) enum RetryCheck {
@@ -271,7 +289,8 @@ pub(crate) async fn check_delayed(
     let row: Option<(Option<String>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{CLIENT_DECISIONS}
          SELECT stop, hold FROM decisions d WHERE d.id = $6
-           AND (SELECT count(*) FROM listing l WHERE l.id = d.download_id) = 1"
+           AND (EXISTS (SELECT FROM failed_releases f WHERE f.id = d.id AND f.refused)
+                OR (SELECT count(*) FROM listing l WHERE l.id = d.download_id) = 1)"
     )))
     .bind(client)
     .bind(ids)
@@ -534,8 +553,79 @@ fn recorded_event(f: &Failure, client: &str) -> crate::core::journal::NewEvent {
             "download_id": f.download_id,
             "message": f.message,
             "stuck_hours": f.stuck_hours,
+            "refused": f.refused,
         }),
     )
+}
+
+/// The downloads of one client their imports refused for what they hold, each recorded once: how
+/// many. An import that placed a file, or whose library decided against the file, is none of them.
+pub async fn refused(pool: &PgPool, journal: &Journal, client: &str) -> Result<usize, sqlx::Error> {
+    const FOUND: &str = "
+         FROM native_imports i
+         JOIN native_grabs g ON g.act_id = i.grab_act_id
+         JOIN acts a ON a.id = g.act_id
+         JOIN defined_libraries l ON l.id = g.library_id
+         CROSS JOIN LATERAL (SELECT EXISTS (
+             SELECT FROM failed_client_outages o WHERE o.client = g.client) AS yes) held
+         WHERE g.client = $1 AND i.state = 'refused'
+           AND i.closed_at > now() - make_interval(days => $2)
+           AND split_part(i.closed_why, ':', 1) = ANY($3)
+           AND g.download_id IS NOT NULL
+           AND a.state = 'confirmed' AND a.open_key IS NOT NULL
+           AND NOT l.archived AND l.definition #>> '{choices,mode}' = 'native'
+           AND NOT EXISTS (SELECT FROM failed_releases f WHERE f.act_id = g.act_id)
+           AND NOT EXISTS (SELECT FROM native_import_files n
+                           WHERE n.import_id = i.id AND n.state = ANY($4))";
+    let reasons: Vec<&str> = FAKE.iter().chain(&FORM).copied().collect();
+    let pending: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 {FOUND})"
+    )))
+    .bind(client)
+    .bind(REFUSED_DAYS)
+    .bind(&reasons)
+    .bind(crate::import::model::KEPT.as_slice())
+    .fetch_one(pool)
+    .await?;
+    if !pending {
+        return Ok(0);
+    }
+    let mut tx = journal.begin(pool).await?;
+    let recorded: Vec<Failure> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO failed_releases (act_id, open_key, library_id, kind, tmdb_id, title_id, title,
+             season, episodes, edition, source, indexer_id, indexer, release_key, info_hash,
+             download_id, release, protocol, client, client_name, message,
+             search, search_reason, client_hold, refused)
+         SELECT g.act_id, a.open_key, g.library_id, g.kind, g.tmdb_id, g.title_id, g.title,
+             g.season, g.episodes, g.edition, g.source, g.indexer_id, g.indexer, g.release_key,
+             coalesce(g.info_hash, CASE WHEN g.protocol = 'torrent'
+                 AND g.download_id ~ '^[0-9A-F]{{40}}$' THEN g.download_id END),
+             g.download_id, g.release, g.protocol, g.client,
+             coalesce(nullif(a.request->>'client_name', ''), g.client), i.closed_why,
+             CASE WHEN held.yes THEN 'waiting' ELSE 'due' END,
+             CASE WHEN held.yes THEN $5 END, held.yes, true
+         {FOUND}
+         ON CONFLICT (act_id) DO NOTHING
+         RETURNING {COLUMNS}"
+    )))
+    .bind(client)
+    .bind(REFUSED_DAYS)
+    .bind(&reasons)
+    .bind(crate::import::model::KEPT.as_slice())
+    .bind(CLIENT_TROUBLE)
+    .fetch_all(tx.conn())
+    .await?;
+    for f in &recorded {
+        tx.append_one(recorded_event(f, client)).await?;
+    }
+    if !recorded.is_empty() {
+        sqlx::query("SELECT pg_notify($1, '')")
+            .bind(CHANNEL)
+            .execute(tx.conn())
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(recorded.len())
 }
 
 /// An offer by its source, its indexer and its key there.
@@ -941,6 +1031,7 @@ mod tests {
             searched_at: None,
             allowed_at: None,
             allowed_by: None,
+            refused: false,
         }
     }
 

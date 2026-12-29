@@ -388,7 +388,7 @@
       : html`<button type="button" class="mq-btn mq-btn--sm" data-allow="${f.id}"${raw(why ? ` aria-disabled="true" data-tip="${MQ.esc(why)}"` : '')}>Allow again</button>`;
     return html`<li class="mq-failrel-row" data-failure="${f.id}">
       <span class="mq-failrel-release mono">${f.release}</span>
-      <span class="mq-failrel-why"><span class="mq-failrel-state"${raw(f.message ? ` data-tip="${MQ.esc(f.message)}"` : '')}>${MQ.stateDot('failed', `${f.stuck ? 'No progress' : 'Failed'} in ${f.clientName}`)}</span>${scope ? html`<small>${scope}</small>` : ''}<time datetime="${f.failedAt}" data-tip="${fmt.datetime(f.failedAt)}">${fmt.rel(f.failedAt)}</time>${search ? html`<small class="mq-failrel-search">${search}</small>` : ''}</span>
+      <span class="mq-failrel-why"><span class="mq-failrel-state"${raw(f.message && !f.refused ? ` data-tip="${MQ.esc(f.message)}"` : '')}>${MQ.stateDot('failed', f.refused ? f.reason : `${f.stuck ? 'No progress' : 'Failed'} in ${f.clientName}`)}</span>${scope ? html`<small>${scope}</small>` : ''}<time datetime="${f.failedAt}" data-tip="${fmt.datetime(f.failedAt)}">${fmt.rel(f.failedAt)}</time>${search ? html`<small class="mq-failrel-search">${search}</small>` : ''}</span>
       <span class="mq-failrel-action">${action}</span></li>`;
   }
   /** The title's failed releases, newest first; nothing when none failed. */

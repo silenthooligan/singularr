@@ -530,7 +530,7 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 **Settings → Integrations → Download cleanup** removes torrents Singularr added to qBittorrent. Every rule starts off, and qBittorrent needs its `remove-download` permission.
 
 - **Give up on stuck downloads** after a number of hours without progress. The release is refused for its title, another one is searched, and then the torrent is removed. Paused and queued time does not count, nor does time without a network. A gain below half a percent of the size is no progress.
-- **Remove failed downloads** once the search for another release has run.
+- **Remove failed downloads** once the search for another release has run. A download that holds a program, no video or one that cannot be played counts as failed. A disc image, an archive or a container the library does not accept stays until it seeded like a finished one.
 - **Remove finished downloads** once the library has its own copy, and the torrent seeded for the days or to the ratio you set or qBittorrent stopped it. A season pack stays until every episode it was added for is done.
 
 A removal deletes the torrent's files from the download folder, never a file in a library. Nothing is removed when most of Singularr's downloads in a client fail at once, when you moved the torrent to another category, or when it was added again. Torrents from other programs are never touched. SABnzbd is not cleaned up yet.

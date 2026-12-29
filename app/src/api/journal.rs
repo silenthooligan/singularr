@@ -1015,14 +1015,14 @@ pub fn summary(e: &Event, names: &Names) -> String {
         // A Native grab's download failed in its client, and its release allowed again.
         "download_failed" => {
             let client = text(b, "client_name").unwrap_or("its download client");
-            let what = match b.get("stuck_hours").and_then(Value::as_i64) {
-                Some(_) => "No progress in",
-                None => "Failed in",
+            let what = match text(b, "message").filter(|_| flag(b, "refused")) {
+                Some(held) => held.to_string(),
+                None if b.get("stuck_hours").and_then(Value::as_i64).is_some() => {
+                    format!("No progress in {client}")
+                }
+                None => format!("Failed in {client}"),
             };
-            labeled(
-                &format!("{what} {client}"),
-                text(b, "release").map(str::to_string),
-            )
+            labeled(&what, text(b, "release").map(str::to_string))
         }
         "failed_release_allowed" => {
             labeled("Allowed again", text(b, "release").map(str::to_string))

@@ -14,9 +14,12 @@
 //!   is in the library, and it seeded for the set days or to the set ratio, or its client stopped
 //!   seeding it. One act each, `remove-download`, at most once a day, with a last look at the client
 //!   before it goes out.
+//! - **Refused for what it held** (`acquire::failed::refused`): one that held no playable video goes
+//!   by the switch of the failed ones, a disc, an archive or another container by the same switch
+//!   once it seeded as a finished one does; never once its import was opened again.
 //! - Off by default, each by its own switch, and by the permission `remove-download`.
 
-use crate::acquire::failed::IMPORT_DONE;
+use crate::acquire::failed::{FAKE, IMPORT_DONE};
 use crate::acquire::grabs::{ActCheck, KIND, failure_words};
 use crate::core::journal::{Journal, JournalTx};
 use crate::core::model::Area;
@@ -247,6 +250,12 @@ async fn due(
                     CASE
                       WHEN f.act_id IS NOT NULL AND (f.allowed_at IS NOT NULL OR f.client_hold
                            OR f.search = 'due') THEN NULL
+                      WHEN f.refused THEN
+                           CASE WHEN $9 AND (f.message = ANY($14) OR d.seeded)
+                                     AND EXISTS (SELECT FROM native_imports i
+                                                 WHERE i.grab_act_id = g.act_id
+                                                   AND i.state = 'refused')
+                                THEN 'refused' END
                       WHEN f.stuck_hours IS NOT NULL THEN
                            CASE WHEN $8 AND d.trying
                                      AND g.idle_seconds >= f.stuck_hours::bigint * 3600
@@ -286,6 +295,7 @@ async fn due(
     .bind(IMPORT_DONE.as_slice())
     .bind(UNSEEN_HOURS)
     .bind(PER_PASS)
+    .bind(FAKE.as_slice())
     .fetch_all(pool)
     .await
 }
@@ -383,6 +393,16 @@ fn listed<'a>(act: &Act, downloads: &'a [ClientDownload]) -> Option<&'a ClientDo
         .find(|d| !id.is_empty() && id_of(d) == id && json!(d.added_at) == act.request["added_at"])
 }
 
+/// Whether the import that refused the download still stands so: one opened again by hand needs it.
+async fn still_refused(pool: &PgPool, act: &Act) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM native_imports WHERE grab_act_id = $1 AND state = 'refused')",
+    )
+    .bind(act.request["grab"].as_i64())
+    .fetch_one(pool)
+    .await
+}
+
 /// Why the download is not to be removed after all, as it is listed now.
 fn changed_since(act: &Act, d: &ClientDownload) -> Option<&'static str> {
     if json!(d.category) != act.request["category"] {
@@ -391,6 +411,8 @@ fn changed_since(act: &Act, d: &ClientDownload) -> Option<&'static str> {
     let stands = match text(act, "why") {
         "failed" => d.status == DownloadStatus::Failed,
         "stuck" => trying(d),
+        // What it holds does not change with its state in the client.
+        "refused" => true,
         "finished" => matches!(
             d.status,
             DownloadStatus::Seeding | DownloadStatus::Completed
@@ -436,6 +458,13 @@ impl Deliver for Removals {
         };
         if let Some(why) = changed_since(act, d) {
             return no(why, REFUSED);
+        }
+        if text(act, "why") == "refused" {
+            match still_refused(&self.pool, act).await {
+                Ok(true) => {}
+                Ok(false) => return no("Its import was opened again", REFUSED),
+                Err(_) => return no("Database unavailable", UNAVAILABLE),
+            }
         }
         let check = ActCheck::new(&self.pool, &self.engines, &act.integration, REMOVE, None);
         let removed = client.remove(&d.id, &check).await;

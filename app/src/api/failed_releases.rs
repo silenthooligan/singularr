@@ -45,12 +45,15 @@ pub(super) struct FailedRelease {
     /// The download client, by integration id and by name.
     client: String,
     client_name: String,
-    /// The client where the release failed. Display the time from `failedAt` using the workspace clock.
+    /// The client where the release failed, or what its import found in it. Display the time from `failedAt` using the workspace clock.
     reason: String,
-    /// The client's own word for the download's state, or how long it went without progress.
+    /// The client's own word for the download's state, how long it went without progress, or what
+    /// its import found in it.
     message: Option<String>,
     /// Given up on without progress, not failed in its client.
     stuck: bool,
+    /// Refused by its import for what it holds: no failure of its client.
+    refused: bool,
     failed_at: DateTime<Utc>,
     /// The search the failure starts: `due`, `started`, `waiting` (a press still searches) or
     /// `skipped`, with why.
@@ -78,6 +81,7 @@ impl FailedRelease {
             client_name: f.client_name,
             message: f.message,
             stuck: f.stuck_hours.is_some(),
+            refused: f.refused,
             failed_at: f.failed_at,
             search: f.search,
             search_reason: f.search_reason,

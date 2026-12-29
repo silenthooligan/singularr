@@ -121,11 +121,12 @@ async fn read(fx: &Fx) -> (usize, usize) {
     let failures = failed::observe(pool, journal, CLIENT, &downloads, rules.stuck_hours)
         .await
         .unwrap();
+    let refused = failed::refused(pool, journal, CLIENT).await.unwrap();
     let outbox = fx.st.outbox();
     let asked = cleanup::pass(pool, journal, &outbox, engines, client, &downloads, &rules)
         .await
         .unwrap();
-    (failures, asked)
+    (failures + refused, asked)
 }
 
 /// `seconds` pass since the last read, and with them the wait before a failure is recorded.
@@ -173,6 +174,25 @@ async fn import(pool: &PgPool, act: i64, state: &str) {
     )
     .bind(act)
     .bind(state)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The import of the grab closed as refused, with why.
+async fn refuses(pool: &PgPool, act: i64, why: &str) {
+    sqlx::query("DELETE FROM native_imports WHERE grab_act_id = $1")
+        .bind(act)
+        .execute(pool)
+        .await
+        .unwrap();
+    import(pool, act, "found").await;
+    sqlx::query(
+        "UPDATE native_imports SET state = 'refused', closed_at = now(), closed_why = $2
+         WHERE grab_act_id = $1",
+    )
+    .bind(act)
+    .bind(why)
     .execute(pool)
     .await
     .unwrap();
@@ -478,6 +498,217 @@ async fn a_finished_download_goes_once_imported_and_seeded() {
     assert_eq!(
         removal(pool).await,
         ("confirmed".into(), None, Some("finished".into()))
+    );
+    fx.t.drop_db().await;
+}
+
+/// A download its import refused for what it holds counts as failed, healthy as its client calls
+/// it: its release is refused, the title is free, and another release is taken for it.
+#[tokio::test]
+async fn a_download_refused_for_what_it_holds_is_a_failed_release() {
+    let Some(fx) = setup("download_cleanup_refused").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let act = grabbed(&fx).await;
+    lists(&fx, &[torrent("stalledUP", 100)]);
+    // The library's own decision against the file is no fault of the download.
+    refuses(pool, act, "Not an upgrade").await;
+    assert_eq!(read(&fx).await, (0, 0));
+    // Beside a file it placed nothing is recorded either.
+    refuses(pool, act, "Executable in download").await;
+    sqlx::query(
+        "INSERT INTO native_import_files (import_id, ordinal, relative, source, kind, state)
+         SELECT id, 0, 'Fixture.Film.mkv', '/downloads/Fixture.Film.mkv', 'video', 'placed'
+         FROM native_imports",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(read(&fx).await, (0, 0));
+    sqlx::query("DELETE FROM native_import_files")
+        .execute(pool)
+        .await
+        .unwrap();
+    // One closed long before Singularr recorded refusals starts no search.
+    sqlx::query("UPDATE native_imports SET closed_at = now() - interval '3 days'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(read(&fx).await, (0, 0));
+    refuses(pool, act, "Container not accepted: avi").await;
+    sqlx::query("UPDATE native_imports SET closed_why = 'Executable in download'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(read(&fx).await, (1, 0));
+    assert_eq!(read(&fx).await, (0, 0), "recorded once");
+    let view = get_ok(&fx.app, "/api/v1/titles/movie-603/failed-releases").await;
+    let failure = &view["failures"][0];
+    assert_eq!(
+        (
+            &failure["act"],
+            &failure["refused"],
+            &failure["stuck"],
+            &failure["reason"],
+            &failure["search"]
+        ),
+        (
+            &json!(act),
+            &json!(true),
+            &json!(false),
+            &json!("Executable in download"),
+            &json!("due")
+        ),
+        "a client that calls it healthy does not settle it: {failure}"
+    );
+    // The search again takes the other release, though the client still lists the first.
+    found(
+        &fx,
+        vec![
+            offer("rel-1", WEB_DL, Some(603), None),
+            offer(
+                "rel-2",
+                "Fixture.Film.1999.1080p.WEB-DL.x265-ABC",
+                Some(603),
+                None,
+            ),
+        ],
+    )
+    .await;
+    let passed = singularr::api::failed_releases::pass(&fx.st).await.unwrap();
+    assert_eq!((passed.started, passed.waiting, passed.skipped), (1, 0, 0));
+    let releases: Vec<String> =
+        sqlx::query_scalar("SELECT release FROM native_grabs ORDER BY act_id")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        releases,
+        [WEB_DL, "Fixture.Film.1999.1080p.WEB-DL.x265-ABC"]
+    );
+    fx.t.drop_db().await;
+}
+
+/// Refused downloads say nothing about their client: its searches are not held for them.
+#[tokio::test]
+async fn refused_downloads_are_no_trouble_of_the_client() {
+    let Some(fx) = setup("download_cleanup_refused_client").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let act = grabbed(&fx).await;
+    lists(&fx, &[torrent("stalledUP", 100)]);
+    // Held while the client is in trouble, for whatever reason its download failed.
+    sqlx::query("INSERT INTO failed_client_outages (client) VALUES ('qbittorrent')")
+        .execute(pool)
+        .await
+        .unwrap();
+    refuses(pool, act, "Unreadable video").await;
+    let recorded = failed::refused(pool, &fx.st.journal, CLIENT).await.unwrap();
+    assert_eq!(recorded, 1);
+    let state = || async {
+        sqlx::query_as::<_, (String, bool)>("SELECT search, client_hold FROM failed_releases")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(state().await, ("waiting".to_string(), true));
+    // A read that lists the download healthy ends the trouble, and the search is due.
+    assert_eq!(read(&fx).await, (0, 0));
+    assert_eq!(state().await, ("due".to_string(), false));
+    // It stays due though the download left the client since.
+    lists(
+        &fx,
+        &[with(
+            torrent("stalledUP", 100),
+            "hash",
+            json!("ab".repeat(20)),
+        )],
+    );
+    assert_eq!(read(&fx).await, (0, 0));
+    assert_eq!(state().await, ("due".to_string(), false));
+    fx.t.drop_db().await;
+}
+
+/// A fake goes with the failed ones, a disc or an archive once it seeded; nothing goes once its
+/// import was opened again.
+#[tokio::test]
+async fn a_refused_download_is_removed_by_the_switch_of_the_failed_ones() {
+    let Some(fx) = setup("download_cleanup_refused_removed").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let act = grabbed(&fx).await;
+    let seeding = |seconds: i64| with(torrent("stalledUP", 100), "seeding_time", json!(seconds));
+    lists(&fx, &[seeding(60)]);
+    refuses(pool, act, "Executable in download").await;
+    permit(&fx).await;
+    assert_eq!(read(&fx).await, (1, 0));
+    searched(pool).await;
+    assert_eq!(read(&fx).await, (0, 0), "off by default");
+    settings(&fx, json!({"removeFailed": true, "seedDays": 3})).await;
+    // A disc image or an archive may be the film: it seeds first.
+    for form in [
+        "Disc image",
+        "Archive in download",
+        "Container not accepted: avi",
+    ] {
+        sqlx::query("UPDATE failed_releases SET message = $1")
+            .bind(form)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(read(&fx).await, (0, 0), "{form}");
+    }
+    sqlx::query("UPDATE failed_releases SET message = 'Executable in download'")
+        .execute(pool)
+        .await
+        .unwrap();
+    // Opened again by hand before the read, and between the read and the removal.
+    sqlx::query("UPDATE native_imports SET state = 'found', closed_at = NULL")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(read(&fx).await, (0, 0));
+    sqlx::query("UPDATE native_imports SET state = 'refused', closed_at = now()")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(read(&fx).await, (0, 1));
+    sqlx::query("UPDATE native_imports SET state = 'found', closed_at = NULL")
+        .execute(pool)
+        .await
+        .unwrap();
+    deliver_acts(&fx.st).await;
+    let (state, error, why) = removal(pool).await;
+    assert_eq!(
+        (state.as_str(), error.as_deref(), why),
+        ("failed", Some("Its import was opened again"), None)
+    );
+    assert_eq!(removals(&fx), 0);
+    // Refused again, a disc that seeded for its days.
+    sqlx::query("DELETE FROM acts WHERE action = 'remove-download'")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE native_imports SET state = 'refused', closed_at = now()")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE failed_releases SET message = 'Disc image'")
+        .execute(pool)
+        .await
+        .unwrap();
+    lists(&fx, &[seeding(3 * DAY)]);
+    assert_eq!(read(&fx).await, (0, 1));
+    // It left the client by the time the removal goes out: nothing is sent.
+    lists(&fx, &[]);
+    deliver_acts(&fx.st).await;
+    assert_eq!(removals(&fx), 0);
+    assert_eq!(
+        removal(pool).await,
+        ("confirmed".into(), None, Some("refused".into()))
     );
     fx.t.drop_db().await;
 }

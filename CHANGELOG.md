@@ -33,6 +33,7 @@ change settings or behavior.
 - New files and folders are as open as the folder they go into, so a media server outside the worker's group can read them
 - An import cut short by a restart starts again by itself when the library was not changed yet
 - A weak subtitle is replaced when a clearly better one appears
+- A download that turns out to hold a program, no playable video, a disc image or an archive is refused for its title, and another release is searched at once.
 - Download cleanup for qBittorrent: give up on stuck torrents and search for another release, and remove failed and finished ones. Each rule starts off.
 - An API key can manage library files and decide requests, with two new grants. Other keys made before do not gain them.
 - **Cleanup** removes movies and seasons that were watched or not played for a while, by rules you set. Each title is listed days before it goes, can be kept, and can be restored afterwards.

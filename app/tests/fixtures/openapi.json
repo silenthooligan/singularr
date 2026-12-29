@@ -31675,6 +31675,7 @@
           "clientName",
           "reason",
           "stuck",
+          "refused",
           "failedAt",
           "search"
         ],
@@ -31739,11 +31740,15 @@
               "string",
               "null"
             ],
-            "description": "The client's own word for the download's state, or how long it went without progress."
+            "description": "The client's own word for the download's state, how long it went without progress, or what\nits import found in it."
           },
           "reason": {
             "type": "string",
-            "description": "The client where the release failed. Display the time from `failedAt` using the workspace clock."
+            "description": "The client where the release failed, or what its import found in it. Display the time from `failedAt` using the workspace clock."
+          },
+          "refused": {
+            "type": "boolean",
+            "description": "Refused by its import for what it holds: no failure of its client."
           },
           "release": {
             "type": "string"
