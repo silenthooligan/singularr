@@ -1044,6 +1044,357 @@
         }
       }
     },
+    "/api/v1/acquire/retention": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Each active Native library's removal rules, with what is on its list.",
+        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "operationId": "libraries",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionLibraries"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/retention/{library}": {
+      "put": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Save a library's removal rules. The next pass, within a minute, lists what they match. Turned on,\nevery title on the list gets its whole notice again. Journaled as `retention_changed`.",
+        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "operationId": "put",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetentionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryRetention"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived or not Native, or the rules changed since they were read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/retention/{library}/keep": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Keep a title: it comes off the list, and the rules leave it alone from then on.",
+        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "operationId": "keep",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetentionScope"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Kept"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No rules for this library, or a title the catalog does not hold",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/retention/{library}/release": {
+      "post": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "Let the rules decide about a kept title again. Asked twice, it changes nothing.",
+        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "operationId": "release",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetentionScope"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No longer kept"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/acquire/retention/{library}/titles": {
+      "get": {
+        "tags": [
+          "acquire"
+        ],
+        "summary": "What is on a library's list with the day it leaves, what was removed, or what is kept.",
+        "description": "**Grant:** the owner's alone. A key never makes, widens or revokes a key.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "library",
+            "in": "path",
+            "description": "The Native library's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "show",
+            "in": "query",
+            "description": "`leaving` (the default), `removed` or `kept`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Part of a title.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetentionTitles"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/acquire/schedules": {
       "get": {
         "tags": [
@@ -38331,6 +38682,108 @@
           }
         }
       },
+      "LibraryRetention": {
+        "type": "object",
+        "description": "One library's rules. Without saved ones it is off, with revision 0.",
+        "required": [
+          "library",
+          "name",
+          "kind",
+          "linked",
+          "mode",
+          "scope",
+          "noticeDays",
+          "dailyLimit",
+          "revision",
+          "counts"
+        ],
+        "properties": {
+          "changedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/RetentionCounts"
+          },
+          "dailyLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Removals in any 24 hours."
+          },
+          "keepDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Days a deleted file is kept for recovery. None: until the owner removes it."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`movie` or `show`."
+          },
+          "library": {
+            "type": "string"
+          },
+          "linked": {
+            "type": "boolean",
+            "description": "It has a linked Plex library, which lists its files and plays."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`off`; `trial`: lists what would leave and removes nothing; `on`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "noticeDays": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The least days on the list before a title goes."
+          },
+          "passedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The last pass, and why it removed nothing."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "scope": {
+            "type": "string",
+            "description": "`requested`: only what viewers asked for and the owner did not; `everything`."
+          },
+          "unplayedDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Days without a play. None: unplayed is no reason."
+          },
+          "watchedDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Days after the last play once every file was watched. None: watched is no reason."
+          }
+        }
+      },
       "LibrarySchedule": {
         "type": "object",
         "description": "One library's schedule. Without a saved one it is off, with revision 0.",
@@ -50318,6 +50771,312 @@
           }
         }
       },
+      "RetentionCounts": {
+        "type": "object",
+        "required": [
+          "leaving",
+          "leavingBytes",
+          "waiting",
+          "today",
+          "removed",
+          "removedBytes",
+          "kept"
+        ],
+        "properties": {
+          "kept": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "leaving": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Titles on the list, their size, and those that wait for a reason of their own."
+          },
+          "leavingBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "removed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Titles removed so far, and their size."
+          },
+          "removedBytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "today": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Removals asked for in the last 24 hours."
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "RetentionLibraries": {
+        "type": "object",
+        "description": "The removal rules of the Native libraries.",
+        "required": [
+          "libraries",
+          "canDelete"
+        ],
+        "properties": {
+          "canDelete": {
+            "type": "boolean",
+            "description": "The placement worker may delete files. Without it nothing is removed."
+          },
+          "libraries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibraryRetention"
+            }
+          }
+        }
+      },
+      "RetentionRequest": {
+        "type": "object",
+        "required": [
+          "revision",
+          "mode",
+          "scope",
+          "noticeDays",
+          "dailyLimit"
+        ],
+        "properties": {
+          "dailyLimit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1 to 100."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`off`, `trial` or `on`."
+          },
+          "noticeDays": {
+            "type": "integer",
+            "format": "int32",
+            "description": "1 to 90."
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision the change was made over: 0 while none is saved."
+          },
+          "scope": {
+            "type": "string",
+            "description": "`requested` or `everything`."
+          },
+          "unplayedDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "30 to 3650, or null."
+          },
+          "watchedDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "0 to 365, or null."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RetentionScope": {
+        "type": "object",
+        "description": "A movie, a season, or a whole show.",
+        "required": [
+          "kind",
+          "tmdb"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/TitleKind",
+            "description": "`movie` or `show`."
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "A show's season. Left out: every season."
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "RetentionTitle": {
+        "type": "object",
+        "description": "A movie, a season, or a whole show that is kept.",
+        "required": [
+          "kind",
+          "tmdb",
+          "title",
+          "state",
+          "askedFor",
+          "changes",
+          "restorable"
+        ],
+        "properties": {
+          "addedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "askedFor": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Who asked for it, by name."
+          },
+          "bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The deletions that removed it, each taken back with its own undo."
+          },
+          "files": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "keptAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was kept, and `restored` when it was brought back, else who kept it."
+          },
+          "keptBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "leavesAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The earliest time it is removed."
+          },
+          "listedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "playedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The last play, by anyone."
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it stays for now."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`watched` or `unplayed`. None for what is kept."
+          },
+          "removedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "restorable": {
+            "type": "boolean",
+            "description": "Its files are still kept and can be restored."
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "None: the movie, or every season of a kept show."
+          },
+          "state": {
+            "type": "string",
+            "description": "`leaving`; `removing`; `removed`; `restored`; `kept`."
+          },
+          "title": {
+            "type": "string"
+          },
+          "tmdb": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "RetentionTitles": {
+        "type": "object",
+        "required": [
+          "library",
+          "page",
+          "more",
+          "rows"
+        ],
+        "properties": {
+          "library": {
+            "type": "string"
+          },
+          "more": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RetentionTitle"
+            }
+          }
+        }
+      },
       "RetentionView": {
         "type": "object",
         "description": "What leaves the library, and when. Until stage 4 a rule only reports.",
@@ -57374,6 +58133,13 @@
             "description": "A lane holds one copy per wanted edition. By default a title wants the editions it\nholds."
           }
         }
+      },
+      "TitleKind": {
+        "type": "string",
+        "enum": [
+          "movie",
+          "show"
+        ]
       },
       "TitleMonitoring": {
         "type": "object",

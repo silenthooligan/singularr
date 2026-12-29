@@ -275,6 +275,10 @@ pub const KINDS: &[(&str, &str)] = &[
     ("monitoring_changed", "monitoring.changed"),
     ("search_schedule_changed", "search.scheduled"),
     ("subtitle_schedule_changed", "subtitles.scheduled"),
+    ("retention_changed", "retention.changed"),
+    ("title_leaving", "retention.leaving"),
+    ("title_kept", "retention.kept"),
+    ("title_released", "retention.released"),
     ("original_returned", "file.returned"),
     ("original_removed", "file.released"),
     ("library_files_renamed", "file.renamed"),
@@ -794,6 +798,30 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 _ => "off",
             };
             format!("Subtitle search {mode} in {}", library())
+        }
+        "retention_changed" => {
+            let mode = match b.get("after").and_then(|a| text(a, "mode")) {
+                Some("on") => "on",
+                Some("trial") => "on trial",
+                _ => "off",
+            };
+            format!("Automatic removal {mode} in {}", library())
+        }
+        "title_leaving" | "title_kept" | "title_released" => {
+            let title = text(b, "title").unwrap_or("A title");
+            let which = match int(b, "season") {
+                Some(0) => format!("{title}, specials"),
+                Some(n) => format!("{title}, season {n}"),
+                None => title.to_string(),
+            };
+            match e.kind.as_str() {
+                "title_leaving" if text(b, "reason") == Some("watched") => {
+                    format!("{which} leaves soon: watched")
+                }
+                "title_leaving" => format!("{which} leaves soon: not played"),
+                "title_kept" => format!("{which} kept"),
+                _ => format!("{which} no longer kept"),
+            }
         }
         "original_returned" => "Original brought back, replacement kept aside".to_string(),
         "original_removed" => match (text(b, "kept"), flag(b, "returned")) {

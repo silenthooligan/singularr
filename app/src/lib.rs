@@ -63,6 +63,11 @@ pub mod import;
 #[cfg(feature = "ssr")]
 pub mod subtitles;
 
+/// Movies and seasons of the Native libraries removed by the owner's rules: watched, or not played for a
+/// long time.
+#[cfg(feature = "ssr")]
+pub mod retention;
+
 pub mod music;
 
 pub mod homemovies;

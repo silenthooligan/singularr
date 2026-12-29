@@ -62,7 +62,7 @@ pub(super) async fn change(
 ) -> AppResult<Response> {
     caller.owner_only("Library files")?;
     let deps = crate::api::imports::deps(&s)?;
-    let queued = changes::ask(&deps, &id, body, &caller.actor()).await?;
+    let queued = changes::ask(&deps, &id, body, &caller.actor()).await?.len();
     Ok((StatusCode::ACCEPTED, Json(FileChangesQueued { queued })).into_response())
 }
 

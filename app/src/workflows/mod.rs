@@ -35,6 +35,10 @@ pub trait Runtime: Clone + Send + Sync + 'static {
     fn native_searches(&self) -> &automatic::Running;
     /// The owner's rules for the downloads of the grabs.
     fn download_rules(&self) -> crate::acquire::cleanup::Rules;
+    /// How many days plays are kept. None: forever.
+    fn plays_kept(&self) -> Option<i64>;
+    /// What a change of a library's files needs.
+    fn files(&self) -> crate::core::error::AppResult<crate::import::ImportDeps>;
     fn outbox(&self) -> Outbox;
 }
 

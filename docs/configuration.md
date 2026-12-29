@@ -590,6 +590,20 @@ connector type, instance ID or connector environment variable. Move those integr
 their separate deployment before starting the Plex configuration. Keep a database backup
 when changing integration IDs, as the workspace reconciles its catalog to the configured IDs.
 
+## Cleanup
+
+**Cleanup** in the sidebar removes movies and whole seasons from a library Singularr manages, by rules you set for that library. Every library starts off. A trial lists titles and removes nothing. The placement worker needs its `delete-files` permission.
+
+- **Titles:** what viewers requested, or everything. With the first choice, a title you requested yourself stays.
+- **Days after watched:** a movie, or a season with every episode played to 90% or marked as watched, by anyone, since it was added. The days count from the last play.
+- **Days without a play:** the days count from the last play of any season of the show, or from when the title was added. Leave either field empty to turn that rule off.
+- **Days of notice:** a title is listed at least this long before it goes. **Keep** takes it off the list for good.
+- **Removals per day:** in any 24 hours.
+
+A removal moves the files to the library's recovery folder and stops looking for the title. **Restore** brings both back for as long as the library keeps deleted files, and a restored title is kept from then on. A kept title follows the rules again after **Stop keeping**.
+
+Plays of every connected media server count. A title stays while it is protected or was just played. A watched season also stays while episodes are still to come or missing. Nothing is removed when the play history was not read completely in the last two days, when plays are kept for a shorter time than the rules look back, or when a folder holds files Plex does not list.
+
 ## Statistics
 
 Statistics counts every play of every media server: each server's sessions, a Plex server's own
@@ -631,8 +645,9 @@ IP geolocation by [DB-IP](https://db-ip.com), licensed under
 | `singularr_kept_stuck` | `library` | kept files past their days that could not be removed |
 | `singularr_kept_checked_seconds` | `library` | the longest time since a kept file was checked. Each is due every 6 hours |
 | `singularr_placement_up` | | 1 while the placement worker answers. Absent without one |
-| `singularr_automatic` | `library`, `work` | 1 where `search`, `upgrades`, `replace` or `subtitles` runs by itself |
+| `singularr_automatic` | `library`, `work` | 1 where `search`, `upgrades`, `replace`, `subtitles` or `retention` runs by itself |
 | `singularr_replacements_day`, `singularr_replacements_day_limit` | `library` | files replaced automatically in the last 24 hours, and the limit |
+| `singularr_titles_leaving`, `singularr_titles_leaving_bytes` | `library` | titles on the Cleanup list, and their size |
 | `singularr_imports`, `singularr_imports_waiting` | `state`, `why` | open imports, and what they wait for |
 | `singularr_subtitle_work` | `task` | subtitles being compared with the sound (`time`) or written by Whisper (`make`) |
 

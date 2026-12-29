@@ -9,6 +9,7 @@
 
 mod backlog;
 mod files;
+mod retention;
 mod schedule;
 mod series;
 mod subtitle_search;
@@ -977,6 +978,20 @@ pub fn router() -> Router<AppState> {
             "/acquire/subtitles/translate",
             axum::routing::post(subtitle_search::translate),
         )
+        .route("/acquire/retention", get(retention::libraries))
+        .route(
+            "/acquire/retention/{library}",
+            axum::routing::put(retention::put),
+        )
+        .route("/acquire/retention/{library}/titles", get(retention::list))
+        .route(
+            "/acquire/retention/{library}/keep",
+            axum::routing::post(retention::keep),
+        )
+        .route(
+            "/acquire/retention/{library}/release",
+            axum::routing::post(retention::release),
+        )
         .route(
             "/titles/{id}/monitoring",
             get(monitoring_get)
@@ -1008,6 +1023,11 @@ pub fn router() -> Router<AppState> {
         subtitle_search::take,
         subtitle_search::make,
         subtitle_search::translate,
+        retention::libraries,
+        retention::put,
+        retention::list,
+        retention::keep,
+        retention::release,
         monitoring_get,
         monitoring_put,
         monitoring_delete
@@ -1030,6 +1050,10 @@ pub fn router() -> Router<AppState> {
         subtitle_search::SubtitleOffers,
         subtitle_search::SubtitleTake,
         subtitle_search::SubtitleTaken,
+        retention::RetentionLibraries,
+        retention::RetentionRequest,
+        retention::RetentionTitles,
+        retention::RetentionScope,
         SeriesCalendar,
         TitleMonitoring,
         LibraryMonitoring,

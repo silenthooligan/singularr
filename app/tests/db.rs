@@ -86,6 +86,10 @@ mod failed_downloads;
 #[path = "db_cases/failed_downloads_down.rs"]
 mod failed_downloads_down;
 
+#[cfg(target_os = "linux")]
+#[path = "db_cases/library_retention.rs"]
+mod library_retention;
+
 #[path = "db_cases/comparison.rs"]
 mod comparison;
 #[path = "db_cases/connected_requests.rs"]

@@ -305,7 +305,7 @@ async fn import_match(
 }
 
 /// The import with the settings as they are, for what the owner asks of a library's file.
-pub(super) fn deps(state: &AppState) -> AppResult<import::ImportDeps> {
+pub(crate) fn deps(state: &AppState) -> AppResult<import::ImportDeps> {
     if !state.config.sync.enabled {
         return Err(AppError::bad_request(
             "Sync is off. The files stay as they are.",

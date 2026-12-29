@@ -7,7 +7,7 @@ change settings or behavior.
 
 ### Your files and data
 
-- Automatic search, the search for subtitles, automatic replacement and the removal of replaced files are off until you turn them on, library by library. Renaming, deleting and writing subtitles each need a new switch of the placement worker.
+- Automatic search, the search for subtitles, automatic replacement, the removal of watched or unplayed titles and the removal of replaced files are off until you turn them on, library by library. Renaming, deleting and writing subtitles each need a new switch of the placement worker.
 - Every replaced or deleted file is kept until you set a number of days. Then it is removed for good once they pass, and can no longer be brought back.
 
 ### New
@@ -30,6 +30,7 @@ change settings or behavior.
 - An import cut short by a restart starts again by itself when the library was not changed yet
 - A weak subtitle is replaced when a clearly better one appears
 - Download cleanup for qBittorrent: give up on stuck torrents and search for another release, and remove failed and finished ones. Each rule starts off.
+- **Cleanup** removes movies and seasons that were watched or not played for a while, by rules you set. Each title is listed days before it goes, can be kept, and can be restored afterwards.
 
 ## 0.4.3 (beta)
 

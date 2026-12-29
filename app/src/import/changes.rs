@@ -904,13 +904,13 @@ fn no_access(delete: bool) -> AppError {
 }
 
 /// Rename or delete the files the owner reviewed. The worker moves each set together; a title's
-/// many files can take several. Answers how many sets were queued.
+/// many files can take several. Answers the changes queued, by id.
 pub async fn ask(
     deps: &ImportDeps,
     library: &str,
     ask: FileChangeAsk,
     actor: &str,
-) -> AppResult<usize> {
+) -> AppResult<Vec<String>> {
     let kind = match ask.kind.as_str() {
         "movie" => TitleKind::Movie,
         "show" => TitleKind::Show,
@@ -983,7 +983,7 @@ pub async fn ask(
     {
         return Err(changed());
     }
-    let queued = sets.len();
+    let mut queued = Vec::with_capacity(sets.len());
     for set in sets {
         let id = set.change.id.to_string();
         let act = NewAct {
@@ -1021,6 +1021,7 @@ pub async fn ask(
         .bind(actor)
         .execute(tx.conn())
         .await?;
+        queued.push(id);
     }
     tx.commit().await?;
     Ok(queued)

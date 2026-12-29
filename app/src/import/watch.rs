@@ -161,6 +161,9 @@ const AUTOMATIC: &str = "singularr_automatic";
 /// Files replaced without asking in the last 24 hours, and how many the owner allows.
 const DAY: &str = "singularr_replacements_day";
 const DAY_LIMIT: &str = "singularr_replacements_day_limit";
+/// Titles on their way out by the owner's rules, and their size.
+const LEAVING: &str = "singularr_titles_leaving";
+const LEAVING_BYTES: &str = "singularr_titles_leaving_bytes";
 /// Open imports by state, and those that wait by why.
 const IMPORTS: &str = "singularr_imports";
 const WAITING: &str = "singularr_imports_waiting";
@@ -188,6 +191,9 @@ struct Library {
     upgrades: bool,
     replace: bool,
     subtitle_search: bool,
+    retention: bool,
+    leaving: i64,
+    leaving_bytes: i64,
     day: i64,
     day_limit: i64,
 }
@@ -214,11 +220,17 @@ pub async fn gauges(pool: &PgPool, socket: Option<&Path>) -> Result<(), sqlx::Er
             coalesce(s.mode='on' AND s.upgrades,false) AS upgrades,
             coalesce(s.replace_mode='auto',false) AS replace,
             coalesce(u.mode='on',false) AS subtitle_search,
+            coalesce(o.mode='on',false) AS retention,
+            coalesce(v.leaving,0) AS leaving,coalesce(v.bytes,0) AS leaving_bytes,
             coalesce(m.day,0) AS day,
             coalesce(s.replace_limit,0)::bigint AS day_limit
          FROM defined_libraries d
          LEFT JOIN native_search_schedules s ON s.library_id=d.id
          LEFT JOIN subtitle_schedules u ON u.library_id=d.id
+         LEFT JOIN library_retention o ON o.library_id=d.id
+         LEFT JOIN (SELECT library_id,count(*) AS leaving,sum(bytes)::bigint AS bytes
+              FROM library_leaving WHERE removing_at IS NULL AND removed_at IS NULL GROUP BY 1) v
+              ON v.library_id=d.id
          LEFT JOIN (SELECT i.library_id,count(*) AS placed FROM native_import_files f
               JOIN native_imports i ON i.id=f.import_id WHERE f.placed_at IS NOT NULL
               GROUP BY 1) p ON p.library_id=d.id
@@ -272,6 +284,8 @@ pub async fn gauges(pool: &PgPool, socket: Option<&Path>) -> Result<(), sqlx::Er
             (KEPT_LOST, l.lost as f64),
             (KEPT_STUCK, l.stuck as f64),
             (KEPT_CHECKED, if l.kept > 0 { l.unchecked } else { 0.0 }),
+            (LEAVING, l.leaving as f64),
+            (LEAVING_BYTES, l.leaving_bytes as f64),
             (DAY, l.day as f64),
             (DAY_LIMIT, l.day_limit as f64),
         ] {
@@ -282,6 +296,7 @@ pub async fn gauges(pool: &PgPool, socket: Option<&Path>) -> Result<(), sqlx::Er
             ("upgrades", l.upgrades),
             ("replace", l.replace),
             ("subtitles", l.subtitle_search),
+            ("retention", l.retention),
         ] {
             set(
                 AUTOMATIC,

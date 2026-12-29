@@ -30,6 +30,7 @@
     'download.added': ['Download added', 'info'], 'download.completed': ['Download completed', 'ok'], 'download.attention': ['Needs attention', 'bad'], 'download.orphaned': ['Download orphaned', 'warn'], 'download.removed': ['Download removed', 'mute'],
     'download.forced': ['Import anyway', 'warn'], 'download.dropped': ['Removed from queue', 'mute'], 'release.searched': ['Search accepted', 'info'], 'release.grabbed': ['Release grabbed', 'info'],
     'title.added': ['Title added', 'info'], 'title.arrived': ['Title arrived', 'info'], 'title.removed': ['Title removed', 'mute'], 'monitoring.changed': ['Monitoring changed', 'info'], 'search.scheduled': ['Automatic search changed', 'info'], 'subtitles.scheduled': ['Subtitle search changed', 'info'],
+    'retention.changed': ['Automatic removal changed', 'info'], 'retention.leaving': ['Leaves soon', 'warn'], 'retention.kept': ['Title kept', 'info'], 'retention.released': ['No longer kept', 'mute'],
     'file.added': ['File imported', 'ok'], 'file.upgraded': ['Upgraded', 'ok'], 'file.replaced': ['File replaced', 'ok'], 'file.changed': ['File changed', 'mute'], 'file.rescored': ['Score changed', 'mute'], 'file.removed': ['File removed', 'mute'],
     'file.found': ['Untracked file found', 'info'], 'file.gone': ['Untracked file gone', 'mute'], 'file.processed': ['Processed', 'proc'], 'file.imported': ['Imported', 'ok'],
     'file.renamed': ['File renamed', 'info'], 'file.deleted': ['File deleted', 'warn'], 'file.restored': ['File restored', 'ok'], 'file.purged': ['Deleted file removed', 'mute'],
