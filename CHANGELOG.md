@@ -31,6 +31,7 @@ change settings or behavior.
 - A title keeps the tags Radarr or Sonarr gave it when it moves. **Edit tags** on its page changes them, also those that protect its files from replacement.
 - A file keeps the release name, quality and group Radarr or Sonarr recorded after they are disconnected, and with them its score and its protection
 - The history of Radarr and Sonarr stays on **Downloads → History** after they are disconnected
+- A title keeps its plays and the day it was added after the media server is disconnected, and a better file does not make it new
 - A library Singularr manages has its files read while Radarr or Sonarr stay connected beside it
 - New releases of the indexers in Prowlarr or Jackett are read every 10 minutes to once a day and taken as they appear, also on an episode's air date. Choose the indexers under **Integrations → Indexers**.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set

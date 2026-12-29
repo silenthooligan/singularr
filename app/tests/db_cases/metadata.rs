@@ -699,6 +699,19 @@ async fn the_metadata_routes_answer_from_tmdb_with_the_library_state() {
         "plays is null, never a number"
     );
     assert!(held["library"].get("plex").is_none());
+    // No media server is read and no play was kept. One that was kept is still shown.
+    assert!(held["plays"].is_null(), "{held}");
+    sqlx::query(
+        "INSERT INTO plays (server, kind, title, title_id, account_name, started_at, stopped_at)
+         SELECT 'plex', 'movie', title, id, 'viewer', now() - interval '3 hours', now()
+         FROM titles WHERE tmdb_id = 333371",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let (_, played) = get("/api/v1/metadata/titles/movie/333371").await;
+    assert_eq!(played["plays"]["count"], 1, "{played}");
+    assert_eq!(played["plays"]["recent"][0]["person"]["name"], "viewer");
     let editions = held["library"]["editions"].as_array().unwrap();
     assert!(!editions.is_empty());
     let file = &editions[0]["files"][0];

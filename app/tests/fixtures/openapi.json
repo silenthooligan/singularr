@@ -60620,7 +60620,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/TitlePlays",
-                "description": "Its plays on the media server: how many, by how many people, the hours, the last, and\nthe newest few (for the owner only). Null when the installation reads no media server\nand no play history; zero when it does and nobody played the title."
+                "description": "Its plays on the media server: how many, by how many people, the hours, the last, and\nthe newest few (for the owner only). Null when the installation reads no media server\nand no play history and kept none; zero when it reads one and nobody played the title."
               },
               {
                 "type": "null"

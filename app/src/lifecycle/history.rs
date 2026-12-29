@@ -171,11 +171,13 @@ struct Row {
     title_id: Option<i64>,
 }
 
-/// The newest `limit` kept records of all managers, newest first.
+/// The newest `limit` kept records of each manager, newest first.
 pub async fn newest(pool: &PgPool, limit: i64) -> Result<Vec<Kept>, sqlx::Error> {
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT h.*, t.id AS title_id
-           FROM (SELECT * FROM manager_history ORDER BY at DESC, record_id DESC LIMIT $1) h
+           FROM (SELECT DISTINCT manager FROM manager_history) m
+           CROSS JOIN LATERAL (SELECT * FROM manager_history WHERE manager = m.manager
+                                ORDER BY at DESC, record_id DESC LIMIT $1) h
            LEFT JOIN LATERAL (SELECT id FROM titles
                                WHERE titles.kind = h.kind AND titles.tmdb_id = h.tmdb_id
                                ORDER BY id LIMIT 1) t ON true

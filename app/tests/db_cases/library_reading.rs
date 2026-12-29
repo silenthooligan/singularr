@@ -537,8 +537,8 @@ async fn a_linked_section_hands_its_files_over_and_keeps_the_plays() {
          VALUES ('plex-films', 'Films', 'movie', 'plex', 'm1', 'films', '{}');
          INSERT INTO titles (kind, title, sort_title, year, tmdb_id, ext_key)
          VALUES ('movie', 'Fixture Film', 'fixture film', 1999, 4242, 'movie:4242');
-         INSERT INTO title_server (server, server_kind, rating_key, library_id, title_id, native_holding, plays)
-         SELECT 'plex', 'plex', '77', 'plex-films', id, true, 3 FROM titles;",
+         INSERT INTO title_server (server, server_kind, rating_key, library_id, title_id, native_holding, plays, added_at)
+         SELECT 'plex', 'plex', '77', 'plex-films', id, true, 3, '2020-02-03 10:00+00' FROM titles;",
     )
     .execute(fx.pool())
     .await
@@ -585,6 +585,24 @@ async fn a_linked_section_hands_its_files_over_and_keeps_the_plays() {
     );
     let told = kinds(fx.pool(), 0).await;
     assert_eq!(told, Vec::<String>::new(), "nothing happened to the files");
+    // The title is as old as the server said, also with a new file once the server is gone.
+    let since = "SELECT to_char(added_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI')
+                 FROM title_server WHERE server = 'singularr'";
+    for _ in 0..2 {
+        let day: String = sqlx::query_scalar(since)
+            .fetch_one(fx.pool())
+            .await
+            .unwrap();
+        assert_eq!(day, "2020-02-03 10:00");
+        sqlx::raw_sql(
+            "UPDATE title_server SET added_at = NULL WHERE server = 'plex';
+             UPDATE library_files SET added_at = now();",
+        )
+        .execute(fx.pool())
+        .await
+        .unwrap();
+        read(&fx).await;
+    }
     // The library goes to a manager: the section lists it again.
     sqlx::query(
         "UPDATE defined_libraries SET revision = revision + 1, definition = jsonb_set(jsonb_set(

@@ -152,6 +152,7 @@ pub async fn publish(
         });
         item.added = item.added.min(added);
     }
+    as_old_as_the_title(tx.conn(), &mut items).await?;
     let numbers = numbers(tx.conn(), items.keys()).await?;
     let mut writes = Vec::with_capacity(items.len());
     for (at, item) in &items {
@@ -402,6 +403,28 @@ fn file(r: &Row, edition: Option<String>, title: Option<&Title>, days: &Days) ->
         facts.clone().onto(&mut out, r.subtitles.clone());
     }
     out
+}
+
+/// An item is as old as its title in the catalog, here or on a media server: a better file does not
+/// make the title new, nor does a server that is gone. Rules for cleanup read the files' own days.
+async fn as_old_as_the_title(
+    conn: &mut PgConnection,
+    items: &mut BTreeMap<(String, String), Item>,
+) -> Result<(), sqlx::Error> {
+    let first: HashMap<i64, DateTime<Utc>> = sqlx::query_as::<_, (i64, DateTime<Utc>)>(
+        "SELECT title_id, min(added_at) FROM title_server
+         WHERE title_id IS NOT NULL AND added_at IS NOT NULL GROUP BY title_id",
+    )
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .collect();
+    for item in items.values_mut() {
+        if let Some(day) = item.title.as_ref().and_then(|t| first.get(&t.id)) {
+            item.added = item.added.min(*day);
+        }
+    }
+    Ok(())
 }
 
 /// The number of every item: the one it has, or a new one.

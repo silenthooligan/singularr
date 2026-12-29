@@ -117,6 +117,37 @@ async fn a_removed_managers_history_is_still_listed() {
     t.drop_db().await;
 }
 
+/// The page reads as many kept records of each manager as it reads of one that answers: a busy one
+/// does not push the other's out.
+#[tokio::test]
+async fn every_removed_manager_has_its_newest_records() {
+    let Some(t) = TestDb::new("history_each").await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO manager_history (manager, record_id, at, kind, event, title, tmdb_id)
+         SELECT 'radarr', n, now() - n * interval '1 minute', 'movie', 'grabbed', 'Fixture Film', 603
+         FROM generate_series(1, 20) n;
+         INSERT INTO manager_history (manager, record_id, at, kind, event, title, tmdb_id, season, episode)
+         SELECT 'sonarr', n, now() - n * interval '1 day', 'show', 'grabbed', 'Fixture Show', 1396, 1, n
+         FROM generate_series(1, 20) n;",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let rows = singularr::lifecycle::history::newest(&t.pool, 5)
+        .await
+        .unwrap();
+    let seen: Vec<(&str, i64)> = rows
+        .iter()
+        .map(|k| (k.manager.as_str(), k.entry.id))
+        .collect();
+    let of = |manager: &'static str| (1..=5).map(move |n| (manager, n));
+    let all: Vec<(&str, i64)> = of("radarr").chain(of("sonarr")).collect();
+    assert_eq!(seen, all);
+    t.drop_db().await;
+}
+
 /// The first read goes through all pages, also after a read that was cut short. A later one asks
 /// for the newest records and stops where it knows them. A manager whose database was made anew
 /// uses its numbers again: both records are kept, the page lists the one it has now.

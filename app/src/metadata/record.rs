@@ -734,7 +734,7 @@ pub struct TitleRecord {
     pub processing: Option<TitleProcessing>,
     /// Its plays on the media server: how many, by how many people, the hours, the last, and
     /// the newest few (for the owner only). Null when the installation reads no media server
-    /// and no play history; zero when it does and nobody played the title.
+    /// and no play history and kept none; zero when it reads one and nobody played the title.
     #[serde(default)]
     pub plays: Option<TitlePlays>,
 }
