@@ -80,7 +80,7 @@ The milestone also includes the existing processing, metadata and platform work.
 - **Built in:** logic over the library. Profiles and naming, requests, statistics, subtitles,
   retention, download cleanup, notifications and processing rules.
 - **Integrated:** engines that run as their own services. Media servers, download clients, the indexer
-  manager (Prowlarr) and the transcoder (Tdarr). Singularr reads their state and configures and drives
+  manager (Prowlarr or Jackett) and the transcoder (Tdarr). Singularr reads their state and configures and drives
   them through their APIs. Daily work does not need their own interfaces.
 - **Access:** every integration starts with read access. A feature that changes a service needs write
   access for that integration (Settings, Integrations). That page lists each kind of change.
@@ -105,7 +105,7 @@ a time.
 
 ## Services
 
-Plex supplies media and playback, and Jellyfin and Emby can be read beside it. TMDB and TVDB can supply metadata. Use an external client such as qBittorrent for downloads. Direct Torznab and Newznab sources can run without Prowlarr. Radarr, Sonarr and Seerr remain optional. Tdarr is required only for Tdarr processing features.
+Plex supplies media and playback, and Jellyfin and Emby can be read beside it. TMDB and TVDB can supply metadata. Use an external client such as qBittorrent for downloads. Direct Torznab and Newznab sources can run without Prowlarr or Jackett. Radarr, Sonarr and Seerr remain optional. Tdarr is required only for Tdarr processing features.
 
 ## Features to match
 

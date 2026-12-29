@@ -590,7 +590,7 @@
               { key: 'access', label: 'Access', m: 'sub', value: i => accessSummary([i]), render: i => accessCell([i]) },
               { key: 'lastSync', label: 'Sync', render: i => html`<div class="mq-cell-two"><span>${ago(i.lastSync)}</span><small data-next-sync="${i.id}"></small></div>` },
               { key: 'address', label: 'Host', value: addressHost, cls: 'c-dim' },
-              { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${desktop ? html`<a class="mq-link" href="${roleHref(id)}&open=${encodeURIComponent(i.id)}" aria-label="Manage ${i.name}">Manage</a>` : ''}${(['prowlarr', 'placement'].includes(i.type) ? ['test'] : ['test', 'sync']).map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(action === 'sync' && !MQ.permits('library', 'singularr', 'jobs') ? ' disabled title="Sync requires permission to run jobs"' : !MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
+              { key: 'actions', label: 'Actions', m: 'sub', sort: false, render: i => html`<div class="mq-row">${desktop ? html`<a class="mq-link" href="${roleHref(id)}&open=${encodeURIComponent(i.id)}" aria-label="Manage ${i.name}">Manage</a>` : ''}${(['prowlarr', 'jackett', 'placement'].includes(i.type) ? ['test'] : ['test', 'sync']).map(action => html`<button type="button" class="mq-btn mq-btn--sm" data-run-check="${action}" data-service="${i.id}" aria-label="${action === 'test' ? 'Test' : 'Sync'} ${i.name}"${raw(action === 'sync' && !MQ.permits('library', 'singularr', 'jobs') ? ' disabled title="Sync requires permission to run jobs"' : !MQ.live || i.configured === false ? ' disabled' : '')}>${action === 'test' ? 'Test' : 'Sync'}</button>`)}</div>` },
             ], onRow: i => openIntegration(i.id), onShow: () => { syncJobs(id); } });
         };
         section.addEventListener('click', e => {
@@ -615,7 +615,7 @@
         renderRole();
       };
       PANELS.integrations.place = 'top';
-      async function showIndexers(host, id) {
+      async function showIndexers(host, id, manager) {
         const list = host.querySelector('[data-indexer-list]');
         const refresh = host.querySelector('button');
         refresh.disabled = true;
@@ -638,10 +638,10 @@
           return [first && a, second && b].filter(Boolean).join(' · ') || 'None';
         };
         if (!inventory.indexers.length) {
-          list.textContent = 'No indexers configured in Prowlarr.';
+          list.textContent = `No indexers configured in ${manager}.`;
           return;
         }
-        /* The indexers whose newest releases are collected: chosen here, saved together. One no longer in Prowlarr
+        /* The indexers whose newest releases are collected: chosen here, saved together. One no longer in the manager
            stays listed until it is left out. */
         const collection = collected.ok && Array.isArray(collected.data?.indexers) ? collected.data : null;
         const reads = new Map((collection?.indexers || []).map(s => [s.indexer, s]));
@@ -652,7 +652,7 @@
           media: pair(row.movies, 'Movies', row.shows, 'TV'),
           episodeDetail: row.shows ? row.episodes === true ? 'Season and episode search' : row.episodes === false ? 'No episode parameters' : 'Episode parameters unknown' : '',
           modes: pair(row.interactive, 'Interactive', row.automatic, 'Automatic'),
-          availability: row.gone ? 'Not in Prowlarr' : !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + new Date(row.unavailableUntil).toLocaleString() : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled',
+          availability: row.gone ? `Not in ${manager}` : !row.enabled ? 'Disabled' : row.unavailableUntil ? 'Paused until ' + new Date(row.unavailableUntil).toLocaleString() : !inventory.statusAvailable ? 'Availability unknown' : !row.profileKnown ? 'Sync profile unknown' : 'Enabled',
         }));
         list.replaceChildren();
         const chosen = new Set(reads.keys());
@@ -690,7 +690,7 @@
             if (!host.isConnected) return;
             if (!reply.ok) { note.textContent = reply.data?.detail || 'Couldn’t save the choice.'; save.disabled = false; return; }
             MQ.toast('New releases saved', 'ok');
-            showIndexers(host, id);
+            showIndexers(host, id, manager);
           });
           table.addEventListener('change', e => {
             const box = e.target.closest('[data-collect]');
@@ -800,7 +800,7 @@
             ${i.error ? html`<div>${MQ.callout(i.state === 'down' ? 'Not responding' : 'Responding with errors', i.detail || '', i.state === 'down' ? 'bad' : 'warn')}<details class="mq-why"><summary>Details</summary><code>${i.error}</code></details></div>` : ''}
             ${desktop ? connectionHelp(i, conn.fields, plexManage, locked) : ''}
             ${plexManage ? html`<a class="mq-btn" href="#tab=general&panel=plex" data-pc-manage>Manage Plex connection</a>` : ''}
-            ${i.type === 'prowlarr' && MQ.live && i.configured ? html`<section class="st-indexers" aria-label="Prowlarr indexers" data-indexers><header><h4>Indexers</h4><button type="button" class="mq-btn mq-btn--ghost">Refresh indexers</button></header><div data-indexer-list aria-live="polite"></div></section>` : ''}
+            ${MQ.INDEXER_MANAGERS[i.type] && MQ.live && i.configured ? html`<section class="st-indexers" aria-label="${MQ.INDEXER_MANAGERS[i.type]} indexers" data-indexers><header><h4>Indexers</h4><button type="button" class="mq-btn mq-btn--ghost">Refresh indexers</button></header><div data-indexer-list aria-live="polite"></div></section>` : ''}
             ${!local('access') && i.actions?.length ? html`<p class="st-fine">Your account cannot change action permissions.</p>` : ''}
             ${accessBlock(i)}
             ${locked && editor.length ? html`<p class="st-fine">Your account can view connection settings. Saving requires settings access.</p>` : ''}
@@ -812,7 +812,7 @@
             </div>`}
             <h4>Recent checks</h4><div data-log></div>
             <h4>Details</h4>${MQ.facts([['Type', i.typeLabel], ['ID', html`<code>${i.id}</code>`], ['Version', i.version], ['Items', countsText(i)], ['Last synced', i.lastSync ? ago(i.lastSync) : ''], ['Last checked', i.lastCheck ? ago(i.lastCheck) : ''], ['Latency', i.latencyMs != null ? html`<span class="st-lat">${spark(i.latency)}<span class="num">${fmt.num(i.latencyMs)} ms</span></span>` : '']], 'st-dfacts')}`,
-          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button>${['prowlarr', 'placement'].includes(i.type) ? '' : html`<button type="button" class="mq-btn" data-sync="${i.id}"${canSync ? checkAvailability : raw(' disabled title="Sync requires permission to run jobs"')}>${icon('refresh', 'mq-icon--sm')}Sync now</button>`}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
+          foot: html`<button type="button" class="mq-btn" data-test="${i.id}"${checkAvailability}>${icon('bolt', 'mq-icon--sm')}Test</button>${['prowlarr', 'jackett', 'placement'].includes(i.type) ? '' : html`<button type="button" class="mq-btn" data-sync="${i.id}"${canSync ? checkAvailability : raw(' disabled title="Sync requires permission to run jobs"')}>${icon('refresh', 'mq-icon--sm')}Sync now</button>`}<span class="mq-spacer"></span><button type="button" class="mq-btn mq-btn--ghost" data-close>Close</button>`,
           onClose,
         });
         dr.el.dataset.integration = id;
@@ -829,7 +829,7 @@
         });
         const indexers = dr.el.querySelector('[data-indexers]');
         if (indexers) {
-          const refresh = () => showIndexers(indexers, i.id);
+          const refresh = () => showIndexers(indexers, i.id, MQ.INDEXER_MANAGERS[i.type]);
           indexers.querySelector('button').addEventListener('click', refresh);
           refresh();
         }

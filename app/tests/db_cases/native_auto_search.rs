@@ -32,6 +32,7 @@ const SAB: &str = "http://192.0.2.66:8080";
 const ADD: &str = "/api/v2/torrents/add";
 const TMDB: &str = "https://api.themoviedb.org/3";
 const PROWLARR: &str = "http://192.0.2.63:9696";
+pub(super) const JACKETT: &str = "http://192.0.2.64:9117";
 const OWNER: [(&str, &str); 1] = [("x-auth-request-email", "owner@example.com")];
 /// The show of the season fixture (`tmdb_tv_1396_season_1.json`: episodes 1 and 2 aired, 3 not).
 pub(super) const SHOW_TVDB: i64 = 81189;
@@ -367,6 +368,9 @@ pub(super) async fn setup_with(name: &str, extra: &[(&str, &str)]) -> Option<Fx>
         .unwrap();
     allow
         .allow_integration("prowlarr", PROWLARR, singularr_connector_prowlarr::calls())
+        .unwrap();
+    allow
+        .allow_integration("jackett", JACKETT, singularr_connector_jackett::calls())
         .unwrap();
     let out = Outbound::with_transport(allow, hooked.clone());
     let key = "34".repeat(32);

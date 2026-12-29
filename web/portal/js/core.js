@@ -1081,6 +1081,11 @@
   const MEDIA_SERVERS = (MQ.MEDIA_SERVERS = ['plex', 'jellyfin', 'emby']);
   /** The first media server among integrations (Plex, Jellyfin or Emby), or undefined. */
   MQ.mediaServer = list => (list || []).find(i => i && MEDIA_SERVERS.includes(i.type));
+  /** The indexer managers, by type: each searches its indexers live. */
+  MQ.INDEXER_MANAGERS = { prowlarr: 'Prowlarr', jackett: 'Jackett' };
+  /** The configured ones, by type, each once. */
+  MQ.indexerManagers = () => Object.keys(MQ.INDEXER_MANAGERS)
+    .filter(type => (MQ.workspace?.integrations || []).some(i => i.type === type && i.configured !== false));
   /** The name of the workspace's media server, for a sentence about it. */
   MQ.serverName = () => MQ.mediaServer(MQ.workspace?.integrations)?.name || 'The media server';
   /** The number of a library on its media server. Plex counts them; the long id of a Jellyfin or Emby library says nothing

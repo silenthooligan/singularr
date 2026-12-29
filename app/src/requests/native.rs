@@ -150,6 +150,7 @@ pub(crate) fn household_message(value: &str) -> bool {
             "sonarr",
             "seerr",
             "prowlarr",
+            "jackett",
             "bazarr",
             "qbittorrent",
             "sabnzbd",

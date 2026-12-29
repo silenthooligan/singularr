@@ -8,8 +8,12 @@
   const { $, $$, html, icon, fmt } = MQ;
   const MODES = [['off', 'Off', 'No automatic searches'], ['trial', 'Trial', 'Records its choices, sends nothing'],
     ['on', 'On', 'Sends its choices to the download client']];
-  const SOURCES = [['none', 'None'], ['direct', 'Direct indexers'], ['prowlarr', 'Prowlarr']];
-  const SOURCE = { collected: 'Collected releases', direct: 'Direct indexers', prowlarr: 'Prowlarr' };
+  const MANAGERS = Object.entries(MQ.INDEXER_MANAGERS);
+  const SOURCES = [['none', 'None'], ['direct', 'Direct indexers'], ...MANAGERS];
+  const SOURCE = { collected: 'Collected releases', direct: 'Direct indexers', ...MQ.INDEXER_MANAGERS };
+  /* What a library can choose: a manager nobody set up is named only while there is none. */
+  const choices = (sources, now) => SOURCES.filter(([v]) => !MQ.INDEXER_MANAGERS[v] || v === now || sources.includes(v)
+    || !MANAGERS.some(([type]) => sources.includes(type)));
   const OUTCOMES = [['taken', 'Sent', 'ok'], ['trial', 'Trial choice', 'info'], ['nothing', 'No match', 'mute'],
     ['held', 'Held', 'warn'], ['notSent', 'Not sent', 'warn'], ['error', 'Failed', 'bad']];
   const OUTCOME = Object.fromEntries(OUTCOMES.map(([id, label, tone]) => [id, { label, tone }]));
@@ -68,7 +72,7 @@
           <small data-ss-says>${MODES.find(m => m[0] === l.mode)[2]}</small></div>
         <div class="ss-fields">
           <div class="mq-field"><label for="${id}-source">Live source</label>
-            <select class="mq-input" id="${id}-source" name="liveSource">${SOURCES.map(([v, label]) =>
+            <select class="mq-input" id="${id}-source" name="liveSource">${choices(data.sources, l.liveSource).map(([v, label]) =>
               html`<option value="${v}"${MQ.raw(v === l.liveSource ? ' selected' : '')}${MQ.raw(v === 'none' || v === l.liveSource || data.sources.includes(v) ? '' : ' disabled')}>${label}${v === 'none' || data.sources.includes(v) ? '' : ' · Not configured'}</option>`)}</select>
             <small>Also for requests and failed downloads</small></div>
           <div class="mq-field"><label for="${id}-limit">Live searches per day</label>

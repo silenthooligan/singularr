@@ -40,7 +40,8 @@ pub(super) fn ineligible(block: Block) -> AppResult<Response> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[into_params(parameter_in=Query)]
 pub(super) struct SearchQuery {
-    /// Collected releases by default. Select direct or prowlarr to spend upstream queries.
+    /// Collected releases by default. Select direct, prowlarr or jackett to spend upstream
+    /// queries.
     source: Option<String>,
     library: String,
     revision: i64,

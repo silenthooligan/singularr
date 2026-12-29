@@ -212,6 +212,25 @@ pub struct ServerInventory {
     pub arrived: Vec<ServerTitleChange>,
 }
 
+/// Which of the titles a server lists are the catalog's own.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OwnTitles<'a> {
+    /// Every one it lists: the Native path.
+    All,
+    /// Those of the sections Native libraries stand for (library ids; none: no title): the
+    /// Connected path, where a manager brings in the titles of every other section.
+    Sections(&'a std::collections::HashSet<String>),
+}
+
+impl OwnTitles<'_> {
+    fn holds(self, library: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Sections(ids) => ids.contains(library),
+        }
+    }
+}
+
 /// Reconcile the complete listing for one server, inside the inventory transaction.
 /// Connected listings identify existing titles. A server whose titles are the catalog's own on the
 /// Native path (`native`) can additionally introduce a navigable title whose media kind and TMDB
@@ -224,7 +243,13 @@ pub async fn write_title_server(
     rows: &[TitleServerWrite],
     native: bool,
 ) -> Result<ServerInventory, sqlx::Error> {
-    write_title_server_at(conn, server, rows, native, None).await
+    let none = std::collections::HashSet::new();
+    let own = if native {
+        OwnTitles::All
+    } else {
+        OwnTitles::Sections(&none)
+    };
+    write_title_server_at(conn, server, rows, own, None).await
 }
 
 /// A collected Native listing is only as fresh as the start of its read.
@@ -232,7 +257,7 @@ pub(crate) async fn write_title_server_at(
     conn: &mut PgConnection,
     server: &str,
     rows: &[TitleServerWrite],
-    native: bool,
+    own: OwnTitles<'_>,
     observed_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<ServerInventory, sqlx::Error> {
     // Include replaced rating keys as well as removed items.
@@ -290,7 +315,7 @@ pub(crate) async fn write_title_server_at(
                 .bind(imdb)
                 .bind(r.server_kind)
                 .bind(Json(&r.rating_sources))
-                .bind(native)
+                .bind(own.holds(&r.library_id))
                 .bind(description.title.trim())
                 .bind(ingest::sort_name(description.title.trim()))
                 .bind(description.year.filter(|y| *y > 0))

@@ -12,6 +12,7 @@
     return !value ? 'Source '+position : rows.some(other=>other!==row && other.name===row.name)
       ? value+' · '+position : value;
   };
+  const named = manager => MQ.INDEXER_MANAGERS[manager.type];
   const address = value => {
     try {
       const url = new URL(value);
@@ -21,7 +22,7 @@
   };
 
   // Only the provider worker can positively identify a direct adapter. A host
-  // mismatch alone cannot rule out Prowlarr behind a proxy or an alias.
+  // mismatch alone cannot rule out an indexer manager behind a proxy or an alias.
   function source(row, accounts, managers) {
     const url = address(row.endpoint);
     const provider = accounts?.find(p => p.endpoint === row.endpoint && p.adapter && p.route);
@@ -30,12 +31,14 @@
       const base=address(m.address);
       if (!base || base.origin!==url.origin) return false;
       const prefix=base.pathname.replace(/\/+$/,'');
+      // Jackett's address of one indexer, Prowlarr's of one or of all.
+      if (m.type==='jackett') return url.pathname.startsWith(prefix+'/api/v2.0/indexers/');
       return prefix ? url.pathname===prefix || url.pathname.startsWith(prefix+'/') : /^\/(?:\d+|all)\/api\/?$/i.test(url.pathname);
     });
     if (provider && row.protocol!=='torznab') return {label:'Wrong protocol', mismatch:true};
     if (manager)
-      return {label:'Via Prowlarr', proxy:true};
-    if (/(^|[./-])prowlarr([./-]|$)/i.test(url.hostname+url.pathname) || /\/(?:\d+|all)\/api\/?$/i.test(url.pathname)) return {label:'Possible proxy'};
+      return {label:'Via '+named(manager), proxy:true};
+    if (/(^|[./-])(prowlarr|jackett)([./-]|$)/i.test(url.hostname+url.pathname) || /\/(?:\d+|all)\/api\/?$/i.test(url.pathname)) return {label:'Possible proxy'};
     if (managers && provider) return {label:'Direct adapter', provider};
     return {label:'Verify source'};
   }
@@ -56,7 +59,7 @@
     const [feeds,catalog,limits,services] = await Promise.all(
       ['/indexers','/indexer-accounts','/release-inbox/sources','/integrations'].map(get));
     const managers = services.ok && Array.isArray(services.data?.integrations)
-      ? services.data.integrations.filter(i=>i.type==='prowlarr') : null;
+      ? services.data.integrations.filter(i=>MQ.INDEXER_MANAGERS[i.type]) : null;
     const rows = list(feeds);
     const accounts = list(catalog);
     return {rows,accounts,managers,limits:list(limits),
@@ -89,7 +92,7 @@
       };
       return {src,stop,probe,mode};
     };
-    function comparison(remote, key, enabled) {
+    function comparison(remote, key, enabled, manager) {
       const id = pairs.get(key);
       const protocol = {torrent:'torznab',usenet:'newznab'}[remote.protocol];
       const choices = state.rows.filter(r=>{
@@ -98,7 +101,7 @@
       });
       const selected=choices.find(r=>r.id===id);
       const result = columns.map(([k,label])=>{
-        const answer = remote[k] === null || remote[k] === undefined ? 'Unknown in Prowlarr'
+        const answer = remote[k] === null || remote[k] === undefined ? 'Unknown in '+named(manager)
           : !remote[k] ? 'Not advertised' : selected ? live(selected).mode(k) : 'Needs a source';
         return html`<span>${label} · ${answer}</span>`;
       });
@@ -128,14 +131,14 @@
             <td>${stop || html`<button class="mq-btn mq-btn--sm" type="button" data-check="${r.id}" aria-label="Check ${title(r,state.rows)}">${probe?'Check again':'Check'}</button>`}
             ${probe?html`<small>${probe.time}</small>`:''}</td></tr>`)}
         </tbody></table>` : html`<p>Use Add indexer to connect your first provider.</p>`}
-        <p>Verify custom endpoints bypass Prowlarr. Advertised modes alone cannot confirm a login or download.</p>
+        <p>Verify custom endpoints bypass Prowlarr and Jackett. Advertised modes alone cannot confirm a login or download.</p>
         ${(state.managers || []).filter(m=>m.configured).map(m=>{
           const inv = inventories.get(m.id);
           const enabled = inv?.filter(r=>r.enabled);
-          return html`<section><div class="mq-row"><h3>${title(m,state.managers)}</h3><button type="button" class="mq-btn mq-btn--sm" data-compare="${m.id}">Compare Prowlarr</button></div>
-            ${inv===null?'Could not read Prowlarr. Check the connection and retry.':!inv?'Read enabled indexers to compare live search modes.':
+          return html`<section><div class="mq-row"><h3>${title(m,state.managers)}</h3><button type="button" class="mq-btn mq-btn--sm" data-compare="${m.id}">Compare ${named(m)}</button></div>
+            ${inv===null?`Could not read ${named(m)}. Check the connection and retry.`:!inv?'Read enabled indexers to compare live search modes.':
               !enabled.length?'No enabled indexers.':html`<p>Compare each provider with a replacement. Check automatic searches and collection separately.</p>
-                ${enabled.map(r=>comparison(r,JSON.stringify([m.id,r.id]),enabled))}`}</section>`;
+                ${enabled.map(r=>comparison(r,JSON.stringify([m.id,r.id]),enabled,m))}`}</section>`;
         })}
       `);
     }
@@ -146,7 +149,7 @@
     async function run(action, id, replacement) {
       if (busy) return;
       busy = true;
-      status.textContent = action==='check' ? 'Checking search modes…' : action==='compare' ? 'Reading Prowlarr…' : 'Reading saved connections…';
+      status.textContent = action==='check' ? 'Checking search modes…' : action==='compare' ? 'Reading the indexer manager…' : 'Reading saved connections…';
       report.inert = true;
       $('[data-reload]',root).disabled = true;
       try {

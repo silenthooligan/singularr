@@ -483,7 +483,7 @@
     const drawer = MQ.drawer({ title: 'Search with Singularr', sub: t.title, wide: true, cls: 'mq-drawer--xl mq-release-drawer' });
     const body = $('.mq-drawer-body', drawer.el);
     body.innerHTML = String(html`<form class="mq-native-search">
-      <div class="mq-native-field"><label for="native-source">Search with</label><select name="source" id="native-source" class="mq-select"><option value="collected">Collected releases</option><option value="direct">Direct indexers · live</option>${(MQ.workspace?.integrations || []).some(i => i.type === 'prowlarr' && i.configured !== false) ? html`<option value="prowlarr">Prowlarr · live</option>` : ''}</select></div>
+      <div class="mq-native-field"><label for="native-source">Search with</label><select name="source" id="native-source" class="mq-select"><option value="collected">Collected releases</option><option value="direct">Direct indexers · live</option>${MQ.indexerManagers().map(type => html`<option value="${type}">${MQ.INDEXER_MANAGERS[type]} · live</option>`)}</select></div>
       <div class="mq-native-field"><label for="native-search-library">Library</label><select id="native-search-library" name="library" class="mq-select">${libraries.length > 1 ? html`<option value="">Choose a library</option>` : ''}${libraries.map(l => html`<option value="${l.id}">${MQ.choiceName(l)}</option>`)}</select></div>
       ${show ? html`<div class="mq-native-field"><label for="native-search-season">Season</label><select id="native-search-season" class="mq-select" name="season">${seasons.map(s => html`<option value="${s.number}">${s.name || (s.number ? 'Season ' + s.number : 'Specials')}</option>`)}</select></div>
       <div class="mq-native-field"><label for="native-search-episode">Episode</label><select id="native-search-episode" name="episode" class="mq-select"></select></div>` : html`<div class="mq-native-field"><label for="native-search-edition">Edition (optional)</label><input id="native-search-edition" class="mq-input" name="edition" maxlength="160" placeholder="Any edition"></div>`}
@@ -614,13 +614,12 @@
   }
 
   /* Automatic search with Singularr: the same search as the list above, the decision's choice sent through the grab. */
-  const SOURCES = { collected: 'Collected releases', direct: 'Direct indexers', prowlarr: 'Prowlarr' };
+  const SOURCES = { collected: 'Collected releases', direct: 'Direct indexers', ...MQ.INDEXER_MANAGERS };
   /** Where a Native search can read its offers: the drawer's own choices. */
   function nativeSources() {
-    const prowlarr = (MQ.workspace?.integrations || []).some(i => i.type === 'prowlarr' && i.configured !== false);
     return [{ id: 'collected', name: SOURCES.collected, detail: 'Releases already collected' },
       { id: 'direct', name: SOURCES.direct, detail: 'Live search of each direct indexer' },
-      ...(prowlarr ? [{ id: 'prowlarr', name: SOURCES.prowlarr, detail: 'Live search through Prowlarr' }] : [])];
+      ...MQ.indexerManagers().map(id => ({ id, name: SOURCES[id], detail: `Live search through ${SOURCES[id]}` }))];
   }
   /** Why no automatic search can send anything, in a control's words; empty when one can. */
   function autoUnavailable() {
@@ -632,7 +631,8 @@
   const GRAB_STATES = { pending: ['Waiting', 'info'], sending: ['Waiting', 'info'], sent: ['Grabbed', 'ok'], confirmed: ['Grabbed', 'ok'],
     unknown: ['Unconfirmed', 'warn'], failed: ['Failed', 'bad'], cancelled: ['Canceled', 'bad'] };
   /* What a run of each source does while it runs. */
-  const SEARCHING = { collected: 'Searching collected releases', direct: 'Searching indexers', prowlarr: 'Searching Prowlarr' };
+  const SEARCHING = { collected: 'Searching collected releases', direct: 'Searching indexers',
+    ...Object.fromEntries(Object.entries(MQ.INDEXER_MANAGERS).map(([type, name]) => [type, `Searching ${name}`])) };
   /* The download a hold names, by its release, and its row in Activity: the queue narrowed to that release, on the
      chip that lists it (a done download is not among the active ones). */
   const DONE_STAGES = ['seeding', 'completed', 'failed'];

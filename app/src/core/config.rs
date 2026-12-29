@@ -6,7 +6,7 @@
 //!
 //! The connections are **integrations**: typed (`plex`, `radarr`, `sonarr`,
 //! the download clients `qbittorrent`, `transmission`, `deluge`, `sabnzbd` and `nzbget`,
-//! `prowlarr`, `tdarr`, `hush`, `seerr`, `tautulli`), any number per type, each with an id, a display name,
+//! `prowlarr`, `jackett`, `tdarr`, `hush`, `seerr`, `tautulli`), any number per type, each with an id, a display name,
 //! an address and a secret. The code names no instance. A simple install lists them in the
 //! environment, one per type (`RADARR_URL` and `RADARR_API_KEY`); a larger one lists them in
 //! the instance file named by `SINGULARR_INSTANCE` (`singularr.toml`), which names each secret's
@@ -49,6 +49,8 @@ pub enum IntegrationType {
     Sabnzbd,
     Nzbget,
     Prowlarr,
+    /// Jackett: an indexer manager as Prowlarr is, for torrents alone.
+    Jackett,
     Tdarr,
     /// The HUSH bridge: it stages files for a worker and imports what the worker made.
     Hush,
@@ -70,6 +72,7 @@ impl IntegrationType {
         IntegrationType::Sabnzbd,
         IntegrationType::Nzbget,
         IntegrationType::Prowlarr,
+        IntegrationType::Jackett,
         IntegrationType::Tdarr,
         IntegrationType::Hush,
         IntegrationType::Seerr,
@@ -91,6 +94,7 @@ impl IntegrationType {
             IntegrationType::Sabnzbd => "sabnzbd",
             IntegrationType::Nzbget => "nzbget",
             IntegrationType::Prowlarr => "prowlarr",
+            IntegrationType::Jackett => "jackett",
             IntegrationType::Tdarr => "tdarr",
             IntegrationType::Hush => "hush",
             IntegrationType::Seerr => "seerr",
@@ -112,6 +116,20 @@ impl IntegrationType {
     /// gives ratings on either path.
     pub fn external_manager(self) -> bool {
         matches!(self, Self::Radarr | Self::Sonarr)
+    }
+
+    /// The indexer managers: services with indexers of their own, all searched through them.
+    pub fn manages_indexers(self) -> bool {
+        matches!(self, Self::Prowlarr | Self::Jackett)
+    }
+
+    /// Whether a search can ask this source live: `direct`, the indexers added here, or the
+    /// type of an indexer manager.
+    pub fn live_source(word: &str) -> bool {
+        word == "direct"
+            || Self::ALL
+                .iter()
+                .any(|k| k.manages_indexers() && k.as_str() == word)
     }
 
     /// The download client of this type, for a type that is one.

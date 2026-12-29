@@ -3176,6 +3176,7 @@ dependencies = [
  "sha2 0.11.3",
  "singularr-api",
  "singularr-connector-downloads",
+ "singularr-connector-jackett",
  "singularr-connector-managers",
  "singularr-connector-metadata",
  "singularr-connector-notifications",
@@ -3221,6 +3222,19 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "singularr-sdk",
+ "tokio",
+]
+
+[[package]]
+name = "singularr-connector-jackett"
+version = "0.4.4-dev.1"
+dependencies = [
+ "hex",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "singularr-sdk",
  "tokio",
 ]

@@ -258,8 +258,8 @@ pub async fn library_rows_for(
              WHERE m.kind = t.kind AND m.tmdb_id = t.tmdb_id
          ) nm ON true
          LEFT JOIN LATERAL (
-             SELECT (SELECT count(*) FROM copies c WHERE c.title_id = t.id) AS copies,
-                    (SELECT COALESCE(sum(c.size_bytes), 0) FROM copies c
+             SELECT (SELECT count(*) FROM counted_copies c WHERE c.title_id = t.id) AS copies,
+                    (SELECT COALESCE(sum(c.size_bytes), 0) FROM counted_copies c
                      WHERE c.title_id = t.id) AS copy_size,
                     (SELECT count(*) FROM untracked_files u WHERE u.title_id = t.id) AS untracked,
                     (SELECT COALESCE(sum(u.size_bytes), 0) FROM untracked_files u
@@ -342,7 +342,7 @@ pub struct CardRow {
 pub(super) const CARD_SELECT: &str = "SELECT t.id, t.kind, t.tmdb_id, t.title, t.year, t.poster_url, t.rating,
         t.status,
         EXISTS (SELECT 1 FROM title_server ts WHERE ts.title_id = t.id AND ts.native_holding) AS native_holding,
-        (SELECT count(*) FROM copies c WHERE c.title_id = t.id) AS copies,
+        (SELECT count(*) FROM counted_copies c WHERE c.title_id = t.id) AS copies,
         (SELECT max(te.episode_count) FROM title_engines te WHERE te.title_id = t.id) AS episodes,
         (SELECT max(te.file_count) FROM title_engines te WHERE te.title_id = t.id) AS have,
         COALESCE((SELECT jsonb_agg(jsonb_build_object(

@@ -15,7 +15,9 @@ change settings or behavior.
 
 - Libraries on Jellyfin and Emby: a library Singularr manages can stand for a section of either, and its imports are confirmed there as on Plex
 - Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
-- New releases of the indexers in Prowlarr are read every 10 minutes to once a day and taken as they appear, also on an episode's air date. Choose the indexers under **Integrations → Indexers**.
+- Jackett connects as an indexer manager with `JACKETT_URL` and `JACKETT_API_KEY`. All of its indexers can be searched, on request and by schedule.
+- A torrent from Prowlarr or Jackett that nobody shares is not taken.
+- New releases of the indexers in Prowlarr or Jackett are read every 10 minutes to once a day and taken as they appear, also on an episode's air date. Choose the indexers under **Integrations → Indexers**.
 - A request or a failed download asks the library's live source when no collected release fits, within a daily limit you set
 - Automatic search for upgrades, and automatic replacement of a movie or episode file with a better one, within a daily limit
 - **Replaced files** lists each original and can bring it back, also after Tdarr or another tool re-encoded or renamed the new file

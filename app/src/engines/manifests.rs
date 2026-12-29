@@ -25,6 +25,7 @@ pub const SABNZBD: Manifest = *singularr_connector_downloads::SABNZBD.manifest;
 pub const NZBGET: Manifest = *singularr_connector_downloads::NZBGET.manifest;
 
 pub const PROWLARR: Manifest = *singularr_connector_prowlarr::REGISTRATION.manifest;
+pub const JACKETT: Manifest = *singularr_connector_jackett::REGISTRATION.manifest;
 
 pub const TDARR: Manifest = *singularr_connector_processing::WORKER.manifest;
 pub const HUSH: Manifest = *singularr_connector_processing::BRIDGE.manifest;
@@ -46,6 +47,7 @@ pub static ALL: &[&Manifest] = &[
     &SABNZBD,
     &NZBGET,
     &PROWLARR,
+    &JACKETT,
     &TDARR,
     &HUSH,
     &SEERR,
@@ -158,6 +160,7 @@ impl IntegrationType {
             IntegrationType::Sabnzbd => &SABNZBD,
             IntegrationType::Nzbget => &NZBGET,
             IntegrationType::Prowlarr => &PROWLARR,
+            IntegrationType::Jackett => &JACKETT,
             IntegrationType::Tdarr => &TDARR,
             IntegrationType::Hush => &HUSH,
             IntegrationType::Seerr => &SEERR,

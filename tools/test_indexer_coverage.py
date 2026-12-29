@@ -14,7 +14,8 @@ def exercise(browser, base, width, theme):
     data = native_installation()
     service = dict(id="prowlarr", name="Prowlarr", type="prowlarr", group="indexers",
                    configured=True, address="https://gateway.example.org:9696/prowlarr", state="ok", actions=[])
-    data["integrations"]["integrations"].append(service)
+    jackett = dict(service, id="jack", name="Jack", type="jackett", address="https://jack.example.org/base/")
+    data["integrations"]["integrations"] += [service, jackett]
     feeds = data["indexers"] = []
     for name, host in [("Provider", "worker.example.org/one/api"),
                        ("Legacy", "gateway.example.org:9696/prowlarr/12/api"),
@@ -22,7 +23,8 @@ def exercise(browser, base, width, theme):
                        ("Limited", "worker.example.org/two/api"),
                        ("Possible", "unknown.example.org/1/api"),
                        ("Wrong", "worker.example.org/three/api"),
-                       ("https://hidden.example.org/private-fixture?apikey=hidden", "custom.example.org/api")]:
+                       ("https://hidden.example.org/private-fixture?apikey=hidden", "custom.example.org/api"),
+                       ("Jacketed", "jack.example.org/base/api/v2.0/indexers/one/results/torznab/")]:
         feeds.append(dict(id=str(len(feeds)+1), name=name, endpoint="https://"+host,
                           protocol="torznab", revision=1, enabled=True, keySet=False,
                           preferences=dict(interactive=True, movies=True, episodes=name != "Manual")))
@@ -64,8 +66,10 @@ def exercise(browser, base, width, theme):
     page.goto(base + "/settings#tab=indexers")
     page.get_by_role("button", name="Review coverage").press("Enter")
     dialog = page.get_by_role("dialog", name="Indexer coverage")
-    expect(dialog).to_contain_text("Direct adapters · 2 of 7")
+    expect(dialog).to_contain_text("Direct adapters · 2 of 8")
     expect(dialog).to_contain_text("Via Prowlarr")
+    expect(dialog).to_contain_text("Via Jackett")
+    expect(dialog.get_by_role("button", name="Compare Jackett")).to_be_visible()
     expect(dialog).to_contain_text("Possible proxy")
     expect(dialog).to_contain_text("Limit reached")
     assert "private-fixture" not in page.inner_text("body")
@@ -102,7 +106,7 @@ def exercise(browser, base, width, theme):
     expect(dialog).to_contain_text("Settings changed")
     expect(dialog.locator("table")).to_have_count(0)
     dialog.get_by_role("button", name="Refresh settings").press("Enter")
-    expect(dialog).to_contain_text("Direct adapters · 2 of 7")
+    expect(dialog).to_contain_text("Direct adapters · 2 of 8")
     data[caps]["connectorId"] = "feed-5"
     check.press("Enter")
     expect(dialog).to_contain_text("Check failed")
@@ -115,7 +119,7 @@ def exercise(browser, base, width, theme):
     data["indexer-accounts"] = {}
     dialog.get_by_role("button", name="Refresh settings").press("Enter")
     expect(dialog).to_contain_text("Connection details unavailable")
-    expect(dialog).to_contain_text("Direct adapters · 0 of 7")
+    expect(dialog).to_contain_text("Direct adapters · 0 of 8")
     data["indexer-accounts"] = catalog
     data["release-inbox/sources"][0]["liveRemaining"] = 0
     dialog.get_by_role("button", name="Done").press("Enter")

@@ -274,14 +274,15 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
     for i in config
         .integrations
         .iter()
-        .filter(|i| i.kind == IntegrationType::Prowlarr && i.configured())
+        .filter(|i| i.kind.manages_indexers() && i.configured())
     {
         if let Some(url) = &i.url {
-            allow.allow_integration(
-                &i.id,
-                url,
-                (singularr_connector_prowlarr::REGISTRATION.calls)(),
-            )?;
+            let calls = if i.kind == IntegrationType::Jackett {
+                singularr_connector_jackett::REGISTRATION.calls
+            } else {
+                singularr_connector_prowlarr::REGISTRATION.calls
+            };
+            allow.allow_integration(&i.id, url, calls())?;
         }
     }
     for site in config.seerr.iter().filter(|s| s.configured()) {
@@ -444,7 +445,7 @@ impl EngineSet {
         for i in config
             .integrations
             .iter()
-            .filter(|i| i.kind == IntegrationType::Prowlarr)
+            .filter(|i| i.kind.manages_indexers())
         {
             let configured = i.configured();
             slots.push(EngineSlot {
@@ -454,11 +455,21 @@ impl EngineSet {
                 configured,
             });
             if let (Some(base), Some(key)) = (&i.url, &i.secret) {
-                let source = singularr_connector_prowlarr::REGISTRATION
-                    .connect(i.id.clone(), |path| {
-                        out.api_key_endpoint(&i.id, base, path, key)
-                    });
-                indexers.push(Arc::new(source));
+                indexers.push(if i.kind == IntegrationType::Jackett {
+                    // Jackett takes its key in the query alone.
+                    let at = base.trim_end_matches('/');
+                    Arc::new(
+                        singularr_connector_jackett::REGISTRATION.connect(i.id.clone(), |path| {
+                            out.feed_endpoint(format!("{at}{path}"), Some(key.clone()))
+                        }),
+                    )
+                } else {
+                    Arc::new(
+                        singularr_connector_prowlarr::REGISTRATION.connect(i.id.clone(), |path| {
+                            out.api_key_endpoint(&i.id, base, path, key)
+                        }),
+                    )
+                });
             }
         }
         let mut set = EngineSet::new(arrs, download_clients, slots)

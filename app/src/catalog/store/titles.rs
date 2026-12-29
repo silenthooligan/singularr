@@ -178,7 +178,7 @@ pub(super) const TITLE_SUMMARY: &str = "SELECT t.id, t.kind, t.title, t.year, t.
         SELECT count(*) AS copies, COALESCE(sum(c.size_bytes), 0)::bigint AS size_bytes,
                COALESCE(bool_or(cardinality(c.protections) > 0), false) AS protected,
                max(c.mq_score) AS best_score, max(c.date_added) AS newest_copy_at
-        FROM copies c WHERE c.title_id = t.id
+        FROM counted_copies c WHERE c.title_id = t.id
      ) s ON true
      LEFT JOIN LATERAL (
         SELECT count(*) > 0 AS held, min(ts.added_at) AS added
@@ -239,7 +239,7 @@ pub async fn kind_totals(
          FROM titles t
          LEFT JOIN LATERAL (
             SELECT count(*) AS copies, COALESCE(sum(c.size_bytes), 0) AS size
-            FROM copies c WHERE c.title_id = t.id
+            FROM counted_copies c WHERE c.title_id = t.id
          ) s ON true
          LEFT JOIN LATERAL (
             SELECT max(te.episode_count) AS episodes, max(te.file_count) AS files

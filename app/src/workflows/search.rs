@@ -1,6 +1,7 @@
 //! Resolve the title, judge the offers and retain the exact evidence used by a grab.
 use super::{Runtime, grab};
 use crate::core::auth::Caller;
+use crate::core::config::IntegrationType;
 use crate::core::model::{Area, Need};
 use crate::{
     acquire::{
@@ -97,11 +98,15 @@ pub(super) struct Found {
     pub results: native::Results,
 }
 
+/// What a search names as its source.
+pub(super) const SOURCES: &str =
+    "Choose collected, direct, prowlarr or jackett as the indexer source.";
+
 /// One Native search: the title and what the library holds, then every offer of the source
 /// judged by the policy in force with the library's quality profile, a release that failed for
 /// the scope refused (`acquire::failed::refuse`). The interactive list and the automatic search
-/// (`native_auto`) both search through it. `source`: `collected`, `direct`
-/// or `prowlarr`; `asked`: which of Prowlarr's indexers, those set for interactive search (the
+/// (`native_auto`) both search through it. `source`: `collected`, `direct` or the type of an
+/// indexer manager; `asked`: which of a manager's indexers, those set for interactive search (the
 /// list) or for automatic search.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn discover(
@@ -146,11 +151,12 @@ pub(super) async fn discover(
                     .active(s.pool(), s.config(), wanted.episode.is_none())
                     .await?
             }
-            // Prowlarr's results keep their links, sealed, for a grab.
-            "prowlarr" => (
+            // What a manager's indexers answer keeps its links, sealed, for a grab.
+            manager if IntegrationType::live_source(manager) => (
                 s.engines()
                     .indexers
                     .iter()
+                    .filter(|i| i.manager() == Some(manager))
                     .map(|i| {
                         crate::acquire::grabs::Linking::wrap(
                             s.pool(),
@@ -162,9 +168,7 @@ pub(super) async fn discover(
                 Vec::new(),
             ),
             _ => {
-                return Err(AppError::bad_request(
-                    "Choose collected, direct or prowlarr as the indexer source.",
-                ));
+                return Err(AppError::bad_request(SOURCES));
             }
         };
         let mut results = if source == "collected" {

@@ -561,6 +561,40 @@
     },
     {
       "available": true,
+      "description": "Movie and episode indexers",
+      "fields": [
+        {
+          "help": "As reached from the server",
+          "key": "address",
+          "label": "Address",
+          "part": "connection",
+          "placeholder": "http://jackett:9117",
+          "type": "url"
+        },
+        {
+          "help": "Read from an environment variable",
+          "key": "apiKey",
+          "label": "API key",
+          "part": "connection",
+          "placeholder": null,
+          "type": "secret"
+        }
+      ],
+      "group": "indexers",
+      "label": "Jackett",
+      "max": null,
+      "reads": [
+        "Configured indexers",
+        "Movie and TV search capabilities",
+        "Movie and episode release search",
+        "Newest releases of the chosen indexers"
+      ],
+      "selectsConnected": false,
+      "type": "jackett",
+      "writes": []
+    },
+    {
+      "available": true,
       "description": "Worker nodes, queues, active workers, libraries and flows",
       "fields": [
         {

@@ -8,9 +8,10 @@
 //! Plex's listing is the truth: a file it no longer lists leaves at the next pass whose listing
 //! answered; a listing that failed, or that listed no file at all, changes nothing. A file a
 //! Native import placed and Plex lists (its read-back recorded Plex's part) is that one copy,
-//! named by the import's release. Only sections a Native library stands for, and only on the
-//! Native path: a Connected installation's files come from its managers, and any file read
-//! before the path changed leaves at its next pass.
+//! named by the import's release. Only sections a Native library stands for, whichever the
+//! workspace default is: the files of every other section come from its manager. A library handed
+//! back to a manager loses the server's files at the next pass. While a manager still lists the
+//! same files, the totals count each once (`counted_copies`).
 
 use super::ingest::{self, Assess, EngineRef, FileFacts, TitleContext};
 use super::model::TitleKind;
@@ -235,8 +236,8 @@ pub fn file_facts(
 
 /// Write the files of the sections Native libraries stand for, inside the pass's transaction.
 /// `sections` holds every such section of the server, read or not: a file of this server in any
-/// other library leaves (on the Connected path that is every file). A section read lists every
-/// file it keeps; a file of a title the pass did not match is not kept.
+/// other library leaves. A section read lists every file it keeps; a file of a title the pass did
+/// not match is not kept.
 pub async fn write_server_files(
     conn: &mut PgConnection,
     server: &str,

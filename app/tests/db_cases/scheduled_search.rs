@@ -3,7 +3,7 @@
 //! what a request asks the live source for. The fixture is the automatic search's: a fake
 //! qBittorrent, a fake Prowlarr and a feed. Nothing here reaches a real service.
 
-use super::auto::{Fx, adds, decided, found, grabs, hook, offer, setup};
+use super::auto::{Fx, JACKETT, adds, decided, found, grabs, hook, offer, setup, setup_with};
 use super::*;
 use crate::{Area, Grant, granted};
 use singularr::acquire::inbox;
@@ -714,7 +714,7 @@ async fn the_choice_of_prowlarrs_indexers_is_checked_and_replaced_whole() {
         let (status, answer) = choose(&fx, indexers, &[], minutes).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
     }
-    let other = COLLECTION.replace("prowlarr", "jackett");
+    let other = COLLECTION.replace("prowlarr", "nothing");
     let (status, _, answer) = call(&fx.app, "GET", &other, &OWNER, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
 
@@ -866,5 +866,157 @@ async fn an_episode_is_taken_on_its_air_date_when_its_release_comes_in() {
             .unwrap();
     assert_eq!(taken, [1, 2]);
     assert_eq!(asked_live(&fx), asked);
+    fx.t.drop_db().await;
+}
+
+/// Jackett beside the fixture's Prowlarr, with two indexers: `Good`, which offers the fixture's
+/// film three times, the best of them shared by nobody, and `Broken`, which fails inside Jackett.
+fn jackett(fx: &Fx) {
+    let indexer = |id: &str, name: &str| {
+        format!(
+            r#"<indexer id="{id}" configured="true"><title>{name}</title><caps><searching>
+               <tv-search available="yes" supportedParams="q,season,ep" />
+               <movie-search available="yes" supportedParams="q" /></searching></caps></indexer>"#
+        )
+    };
+    let listed = format!(
+        "<indexers>{}{}</indexers>",
+        indexer("good", "Good"),
+        indexer("broken", "Broken")
+    );
+    let at = |path: &str| format!("{JACKETT}{path}");
+    let row = |guid: &str, title: &str, seeders: i64| {
+        json!({"TrackerId": "good", "Tracker": "Good", "Guid": format!("https://good.example/{guid}"),
+            "Title": title, "Size": 4_294_967_296_i64, "PublishDate": "2026-12-28T10:00:00+00:00",
+            "Seeders": seeders,
+            "Link": format!("{JACKETT}/dl/good/?jackett_apikey=fixture-key&path={guid}")})
+    };
+    let answer = |id: &str, status: i32, rows: Vec<Value>| {
+        json!({"Results": rows, "Indexers": [{"ID": id, "Name": id, "Status": status,
+            "Results": 0, "Error": null, "ElapsedTime": 5}]})
+        .to_string()
+    };
+    let rows = vec![
+        row("j-bluray", "Fixture.Film.1999.1080p.BluRay.x265-GRP", 0),
+        row("j-webdl", WEB_DL, 8),
+        row("j-hdtv", "Fixture.Film.1999.1080p.HDTV.x265-GRP", 90),
+    ];
+    let results = "/api/v2.0/indexers/all/results";
+    for (path, body) in [
+        (format!("{results}/torznab/api?t=indexers"), listed),
+        (
+            format!("{results}?Tracker%5B%5D=good&"),
+            answer("good", 2, rows),
+        ),
+        (
+            format!("{results}?Tracker%5B%5D=broken&"),
+            answer("broken", 1, Vec::new()),
+        ),
+    ] {
+        fx.recorded.answer(Method::Get, &at(&path), 200, &body);
+    }
+}
+
+/// The searches Jackett was sent.
+fn asked_jackett(fx: &Fx) -> Vec<String> {
+    let mut urls = fx.recorded.urls_seen();
+    urls.retain(|u| u.contains("/indexers/all/results?"));
+    urls
+}
+
+/// A library whose live source is Jackett is searched through each of its indexers and through no
+/// Prowlarr beside it. A torrent nobody shares is not taken, an indexer that failed is no empty
+/// answer, and no answer holds Jackett's key.
+#[tokio::test]
+async fn a_library_searches_the_jackett_it_names() {
+    let env = [("JACKETT_URL", JACKETT), ("JACKETT_API_KEY", "fixture-key")];
+    let Some(fx) = setup_with("jackett_live", &env).await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    jackett(&fx);
+    movie_record(&fx.recorded, 603, "Fixture Film");
+    let schedules = get_ok(&fx.app, SCHEDULES).await;
+    assert_eq!(
+        schedules["sources"],
+        json!(["direct", "prowlarr", "jackett"])
+    );
+    let list = get_ok(
+        &fx.app,
+        "/api/v1/titles/movie-603/native-releases?library=films&revision=1&source=jackett",
+    )
+    .await;
+    let sources: Vec<(&str, &str)> = list["results"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(sources, [("Broken", "Unavailable"), ("Good", "Answered")]);
+    let offers = list["results"]["offers"].as_array().unwrap();
+    let dead = offers
+        .iter()
+        .find(|o| o["name"].as_str().unwrap().contains("BluRay"))
+        .unwrap();
+    assert_eq!(
+        (&dead["seeders"], &dead["accepted"]),
+        (&json!(0), &json!(false))
+    );
+    assert!(!list.to_string().contains("fixture-key"), "{list}");
+    assert!(!list.to_string().contains("good.example"), "{list}");
+    assert!(
+        asked_jackett(&fx)
+            .iter()
+            .all(|u| u.contains("&Category%5B%5D=2000&")
+                && u.contains("query=Fixture%20Film%201999")
+                && u.ends_with("&apikey=fixture-key"))
+    );
+
+    monitor(pool, "films", "movie", 603, true).await;
+    plan(&fx, "films", "on", "jackett", 50).await;
+    let running = acts_runtime(&fx.st);
+    let pass = pass_once(&fx).await;
+    running.stop().await;
+    assert_eq!(pass.taken, 1, "{pass:?}");
+    assert_eq!((asked_live(&fx), adds(&fx.recorded)), (0, 1));
+    let decided = decided(pool).await;
+    let last = &decided.last().unwrap().1;
+    assert_eq!(
+        (&last["source"], &last["release"]),
+        (&json!("jackett"), &json!(WEB_DL))
+    );
+    let events: String =
+        sqlx::query_scalar("SELECT coalesce(string_agg(body::text, ' '), '') FROM events")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!events.contains("jackett_apikey"), "{events}");
+    fx.t.drop_db().await;
+}
+
+/// The newest releases of a chosen indexer of Jackett come in as Prowlarr's do, under the number
+/// made of its word.
+#[tokio::test]
+async fn new_releases_come_in_through_jackett() {
+    let env = [("JACKETT_URL", JACKETT), ("JACKETT_API_KEY", "fixture-key")];
+    let Some(fx) = setup_with("jackett_newest", &env).await else {
+        return;
+    };
+    jackett(&fx);
+    let path = COLLECTION.replace("prowlarr", "jackett");
+    let good = singularr_connector_jackett::number("good");
+    let send = json!({"indexers": [good], "known": [], "intervalMinutes": 15}).to_string();
+    let (status, _, chosen) = call(&fx.app, "PUT", &path, &OWNER, Some(&send)).await;
+    assert_eq!(status, StatusCode::OK, "{chosen}");
+    assert_eq!(chosen["indexers"][0]["indexer"], json!(good), "{chosen}");
+    assert_eq!(collector(&fx).collect().await.unwrap(), 1);
+    let asked = asked_jackett(&fx);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("&query=&"), "{asked:?}");
+    let after = get_ok(&fx.app, &path).await;
+    assert_eq!(after["indexers"][0]["releases"], 3, "{after}");
+    // Prowlarr's choice beside it is its own.
+    let none = get_ok(&fx.app, COLLECTION).await;
+    assert_eq!(none["indexers"], json!([]), "{none}");
     fx.t.drop_db().await;
 }

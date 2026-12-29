@@ -368,7 +368,7 @@ pub async fn counts(pool: &PgPool) -> Result<CatalogCounts, sqlx::Error> {
          FROM (SELECT count(*) AS copies,
                       count(*) FILTER (WHERE cardinality(protections) > 0) AS protected_copies,
                       COALESCE(sum(size_bytes), 0)::bigint AS size_bytes
-               FROM copies) c",
+               FROM counted_copies) c",
     )
     .fetch_one(pool)
     .await

@@ -12,6 +12,7 @@
 //!   number a day; and how long a replaced original is kept.
 use super::failed::Offered;
 use super::native;
+use crate::core::config::IntegrationType;
 use crate::core::outbox;
 use chrono::{DateTime, NaiveDate, Utc};
 use singularr_core::decision::{self, Kind, Reason};
@@ -81,8 +82,8 @@ impl Settings {
     pub fn refused(&self) -> Option<&'static str> {
         if ![OFF, TRIAL, ON].contains(&self.mode.as_str()) {
             Some("Choose off, trial or on.")
-        } else if ![NONE, "direct", "prowlarr"].contains(&self.live_source.as_str()) {
-            Some("Choose none, direct or prowlarr as the live source.")
+        } else if self.live_source != NONE && !IntegrationType::live_source(&self.live_source) {
+            Some("Choose none, direct, prowlarr or jackett as the live source.")
         } else if !(1..=1000).contains(&self.daily_limit) {
             Some("Choose from 1 to 1000 live searches a day.")
         } else if !(6..=2160).contains(&self.repeat_hours) {

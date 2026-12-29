@@ -3,6 +3,7 @@
 //! download client, and replaces files, with nobody at the page.
 use super::*;
 use crate::acquire::schedule::{self, Settings};
+use crate::core::config::IntegrationType;
 use crate::engines::access::{DELETE_FILES, PLACE, PLACEMENT, REPLACE_IMPORT};
 use crate::import::replacements::{self as replaced, GOES_AT, MADE};
 
@@ -13,7 +14,8 @@ const PAGE: i64 = 25;
 #[serde(rename_all = "camelCase")]
 pub(super) struct SearchSchedules {
     libraries: Vec<LibrarySchedule>,
-    /// The live sources set up: `direct` with an enabled indexer of its own, `prowlarr`.
+    /// The live sources set up: `direct` with an enabled indexer of its own, `prowlarr`,
+    /// `jackett`.
     sources: Vec<&'static str>,
     /// Both placement actions, place and replace-import, are on. Without them nothing is replaced,
     /// brought back or removed.
@@ -32,7 +34,8 @@ struct LibrarySchedule {
     kind: String,
     /// `off`; `trial`: decides and sends nothing; `on`.
     mode: String,
-    /// Asked when the collected releases have nothing to take: `none`, `direct` or `prowlarr`.
+    /// Asked when the collected releases have nothing to take: `none`, `direct`,
+    /// `prowlarr` or `jackett`.
     /// Requests and searches after a failed download use it in every mode.
     live_source: String,
     /// Live searches in any 24 hours.
@@ -183,8 +186,11 @@ pub(super) async fn schedules(State(s): State<AppState>) -> AppResult<impl IntoR
     if direct {
         sources.push("direct");
     }
-    if !s.engines.indexers.is_empty() {
-        sources.push("prowlarr");
+    for kind in IntegrationType::ALL {
+        let word = kind.as_str();
+        if s.engines.indexers.iter().any(|i| i.manager() == Some(word)) {
+            sources.push(word);
+        }
     }
     Ok((
         [(header::CACHE_CONTROL, "private, no-store")],
@@ -205,7 +211,7 @@ pub(super) struct ScheduleRequest {
     revision: i64,
     /// `off`, `trial` or `on`.
     mode: String,
-    /// `none`, `direct` or `prowlarr`.
+    /// `none`, `direct`, `prowlarr` or `jackett`.
     live_source: String,
     /// 1 to 1000.
     daily_limit: i32,
@@ -340,7 +346,7 @@ struct ScheduleResult {
     /// Held below its target: the search was for a better file.
     upgrade: bool,
     checked_at: DateTime<Utc>,
-    /// `collected`, `direct` or `prowlarr`.
+    /// `collected`, `direct`, `prowlarr` or `jackett`.
     source: Option<String>,
     /// `taken`; `trial`: would have been taken; `nothing`; `held`: not searched; `notSent`;
     /// `error`.

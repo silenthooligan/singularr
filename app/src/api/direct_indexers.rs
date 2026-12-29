@@ -120,7 +120,7 @@ async fn manager(s: &AppState, id: &str) -> AppResult<IndexerInventory> {
         .ok_or_else(|| AppError::not_found("There is no indexer manager with this ID."))?
         .inventory()
         .await
-        .map_err(|_| AppError::Upstream("Prowlarr did not list its indexers.".into()))
+        .map_err(|_| AppError::Upstream("The indexer manager did not list its indexers.".into()))
 }
 
 /// The indexers of a manager whose newest releases are collected. Asks nothing of the manager.

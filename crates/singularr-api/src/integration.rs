@@ -24,8 +24,8 @@ pub struct ActionView {
 pub struct IntegrationView {
     pub id: String,
     /// `plex`, `radarr`, `sonarr`, a download client's (`qbittorrent`,
-    /// `transmission`, `deluge`, `sabnzbd`, `nzbget`), `prowlarr`, `tdarr`, `hush`, `seerr` or
-    /// `tautulli`.
+    /// `transmission`, `deluge`, `sabnzbd`, `nzbget`), `prowlarr`, `jackett`, `tdarr`, `hush`,
+    /// `seerr` or `tautulli`.
     #[serde(rename = "type")]
     pub kind: String,
     pub name: String,

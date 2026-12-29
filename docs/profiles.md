@@ -168,13 +168,13 @@ API clients can manage sources at `/api/v1/indexers` and test a saved source at 
 Open **Downloads → Wanted**. **Automatic search** lists each library Singularr manages. Every library starts at **Off**.
 
 1. Choose **Trial**. Singularr looks for monitored movies that are out and monitored episodes that have aired, with no file in the library. It makes the full decision and records the release it would take. Nothing goes to a download client.
-2. Pick a **Live source** if one is set up: your direct indexers or Prowlarr. Set **Live searches per day** and **Hours between repeats**, then **Save**.
+2. Pick a **Live source** if one is set up: your direct indexers, Prowlarr or Jackett. Set **Live searches per day** and **Hours between repeats**, then **Save**.
 3. Open **Results** after a day. **Trial choice** shows the release for each title. **No match** and **Held** give the reason.
 4. Choose **On** and **Save** when the choices are right. Later choices go to the library's download client.
 
 | Setting | What it does |
 | --- | --- |
-| Live source | Asked when no collected release fits. New releases from your feeds and from the indexers chosen in Prowlarr are always checked first and use no live search. An episode's is taken from the start of its air date. Requests and failed downloads also use this source once, in every mode. |
+| Live source | Asked when no collected release fits. New releases from your feeds and from the indexers chosen in Prowlarr or Jackett are always checked first and use no live search. An episode's is taken from the start of its air date. Requests and failed downloads also use this source once, in every mode. |
 | Live searches per day | The limit in any 24 hours, spread over the day. A restart does not reset it. A source that does not answer uses a search. |
 | Hours between repeats | The shortest wait before the live source is asked for the same title again. Titles out for up to three days repeat after 6 hours, and up to two weeks after 24 hours, unless your setting is shorter. |
 | Search for | Missing titles alone, or upgrades too: held movies and episodes below the cutoff quality or the cutoff score of the library's quality profile. A profile with no cutoff looks for its best quality only. A file whose quality is not in the profile counts when its resolution is below every quality in it. Missing titles always go first. Protected titles are never searched for upgrades. |

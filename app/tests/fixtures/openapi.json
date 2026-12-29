@@ -23330,7 +23330,7 @@
           {
             "name": "source",
             "in": "query",
-            "description": "Collected releases by default. Select direct or prowlarr to spend upstream queries.",
+            "description": "Collected releases by default. Select direct, prowlarr or jackett to spend upstream\nqueries.",
             "required": false,
             "schema": {
               "type": "string"
@@ -23452,7 +23452,7 @@
         "tags": [
           "acquire"
         ],
-        "summary": "Search a Native movie, one episode, or a season's wanted episodes, and send what the decision\ntakes. Answered at once with the run, which goes on: `GET\n/api/v1/titles/{id}/native-search/{run}` reads it as it goes. The search is the interactive\nlist's (`source` as there, `collected` by default; Prowlarr's indexers set for automatic\nsearch); an episode not aired yet, and a scope a grab holds (open, or its download in its\nclient), are not searched; the decision is made with the library, its quality profile and its\nfiles as they are once the search ends; the release taken goes through the grab's checks and\nits act. A movie or an episode waits for the client's answer as a grab does (30 s at most); the\nepisodes of a season do not wait. One run per caller, source and scope at a time: the same\ncaller's second press joins it. A caller's presses have 10 runs going on at most.",
+        "summary": "Search a Native movie, one episode, or a season's wanted episodes, and send what the decision\ntakes. Answered at once with the run, which goes on: `GET\n/api/v1/titles/{id}/native-search/{run}` reads it as it goes. The search is the interactive\nlist's (`source` as there, `collected` by default; a manager's indexers set for automatic\nsearch); an episode not aired yet, and a scope a grab holds (open, or its download in its\nclient), are not searched; the decision is made with the library, its quality profile and its\nfiles as they are once the search ends; the release taken goes through the grab's checks and\nits act. A movie or an episode waits for the client's answer as a grab does (30 s at most); the\nepisodes of a season do not wait. One run per caller, source and scope at a time: the same\ncaller's second press joins it. A caller's presses have 10 runs going on at most.",
         "description": "**Grant:** `acquire`, or `acquire` narrowed to the integration's `grab`.",
         "operationId": "native_search",
         "parameters": [
@@ -36759,7 +36759,7 @@
           },
           "type": {
             "type": "string",
-            "description": "`plex`, `radarr`, `sonarr`, the download clients `qbittorrent`,\n`transmission`, `deluge`, `sabnzbd` and `nzbget`, `prowlarr`, `tdarr`, `hush`, `seerr`,\n`tautulli`, and the metadata providers `tmdb`, `tvdb`."
+            "description": "`plex`, `radarr`, `sonarr`, the download clients `qbittorrent`,\n`transmission`, `deluge`, `sabnzbd` and `nzbget`, `prowlarr`, `jackett`, `tdarr`, `hush`,\n`seerr`, `tautulli`, and the metadata providers `tmdb`, `tvdb`."
           },
           "version": {
             "type": [
@@ -36935,7 +36935,7 @@
           },
           "type": {
             "type": "string",
-            "description": "`plex`, `radarr`, `sonarr`, a download client's (`qbittorrent`,\n`transmission`, `deluge`, `sabnzbd`, `nzbget`), `prowlarr`, `tdarr`, `hush`, `seerr` or\n`tautulli`."
+            "description": "`plex`, `radarr`, `sonarr`, a download client's (`qbittorrent`,\n`transmission`, `deluge`, `sabnzbd`, `nzbget`), `prowlarr`, `jackett`, `tdarr`, `hush`,\n`seerr` or `tautulli`."
           },
           "version": {
             "type": [
@@ -38970,7 +38970,7 @@
           },
           "liveSource": {
             "type": "string",
-            "description": "Asked when the collected releases have nothing to take: `none`, `direct` or `prowlarr`.\nRequests and searches after a failed download use it in every mode."
+            "description": "Asked when the collected releases have nothing to take: `none`, `direct`,\n`prowlarr` or `jackett`.\nRequests and searches after a failed download use it in every mode."
           },
           "mode": {
             "type": "string",
@@ -41552,7 +41552,7 @@
               "string",
               "null"
             ],
-            "description": "Where the offers come from, as in the interactive list: `collected` (the default), or\n`direct` or `prowlarr`, which spend upstream queries."
+            "description": "Where the offers come from, as in the interactive list: `collected` (the default), or\n`direct`, `prowlarr` or `jackett`, which spend upstream queries."
           }
         },
         "additionalProperties": false
@@ -41633,7 +41633,7 @@
           },
           "source": {
             "type": "string",
-            "description": "Where the offers come from: `collected`, `direct` or `prowlarr`."
+            "description": "Where the offers come from: `collected`, `direct`, `prowlarr` or `jackett`."
           },
           "state": {
             "type": "string",
@@ -52750,7 +52750,7 @@
           },
           "liveSource": {
             "type": "string",
-            "description": "`none`, `direct` or `prowlarr`."
+            "description": "`none`, `direct`, `prowlarr` or `jackett`."
           },
           "mode": {
             "type": "string",
@@ -52864,7 +52864,7 @@
               "string",
               "null"
             ],
-            "description": "`collected`, `direct` or `prowlarr`."
+            "description": "`collected`, `direct`, `prowlarr` or `jackett`."
           },
           "title": {
             "type": [
@@ -53339,7 +53339,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The live sources set up: `direct` with an enabled indexer of its own, `prowlarr`."
+            "description": "The live sources set up: `direct` with an enabled indexer of its own, `prowlarr`,\n`jackett`."
           }
         }
       },

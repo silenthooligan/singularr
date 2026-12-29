@@ -337,15 +337,15 @@ impl integrations::Integrations for AppState {
     }
 
     async fn indexers(&self, id: &str) -> AppResult<IndexerInventory> {
-        if !self
+        let Some(manager) = self
             .config
             .integration(id)
-            .is_some_and(|i| i.kind == IntegrationType::Prowlarr)
-        {
+            .filter(|i| i.kind.manages_indexers())
+        else {
             return Err(AppError::not_found(
                 "There is no indexer connector with this ID.",
             ));
-        }
+        };
         let source = self
             .engines
             .indexers
@@ -357,7 +357,7 @@ impl integrations::Integrations for AppState {
         source
             .inventory()
             .await
-            .map_err(|error| AppError::Upstream(indexer_failure(&error).into()))
+            .map_err(|error| AppError::Upstream(indexer_failure(manager.kind, &error)))
     }
 
     async fn test_integration(&self, id: &str) -> AppResult<IntegrationTest> {
@@ -636,14 +636,18 @@ fn access_field(id: &str, access: &AccessState, may: bool) -> FieldView {
     f
 }
 
-fn indexer_failure(error: &singularr_sdk::kinds::EngineError) -> &'static str {
+fn indexer_failure(kind: IntegrationType, error: &singularr_sdk::kinds::EngineError) -> String {
     use singularr_sdk::{error::OutboundError, kinds::EngineError};
+    let name = kind.label();
     match error {
-        EngineError::Outbound(OutboundError::Status {
+        EngineError::Login { .. }
+        | EngineError::Outbound(OutboundError::Status {
             status: 401 | 403, ..
-        }) => "Prowlarr refused the API key.",
-        EngineError::Decode { .. } => "Prowlarr returned an unreadable indexer inventory.",
-        _ => "The Prowlarr indexer inventory is unavailable.",
+        }) => format!("{name} refused the API key."),
+        EngineError::Decode { .. } => {
+            format!("{name} returned an unreadable indexer inventory.")
+        }
+        _ => format!("The {name} indexer inventory is unavailable."),
     }
 }
 
@@ -908,7 +912,7 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
                                 units::counted(v.indexers.len() as i64, "indexer", "indexers"),
                             )
                         })
-                        .map_err(|e| indexer_failure(&e).to_owned()),
+                        .map_err(|e| indexer_failure(i.kind, &e)),
                     None => Err("Not configured".into()),
                 },
                 Some(Kind::PlayHistory) => match &state.engines.play_history {

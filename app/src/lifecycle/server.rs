@@ -184,23 +184,36 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
         .map(|s| section_library(server.id(), s, &arr_libraries))
         .collect();
     let native_path = deps.settings.text("general.managementPath").as_deref() == Some("native");
-    // The sections Native libraries stand for: their files are read on the Native path alone.
-    let sources = if native_path {
-        server_files::native_sources(&deps.pool, server.id())
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        Vec::new()
-    };
+    // The sections Native libraries stand for: their files are read on either path. A library can
+    // be Singularr's while Radarr and Sonarr stay connected for the others.
+    let sources = server_files::native_sources(&deps.pool, server.id())
+        .await
+        .map_err(|e| e.to_string())?;
     let native = native_path
         && holds_titles(
             server.kind(),
             deps.engines.plex_server().is_some(),
             !sources.is_empty(),
         );
+    // Their titles are the catalog's own on the Connected path too, and theirs alone.
+    let own_sections: std::collections::HashSet<String> = sections
+        .iter()
+        .zip(&libraries)
+        .filter(|(s, lib)| {
+            sources
+                .iter()
+                .any(|n| n.stands_for(identity.machine_id.as_deref(), &s.key, &lib.kind))
+        })
+        .map(|(_, lib)| lib.id.clone())
+        .collect();
+    let own = if native {
+        catalog_store::OwnTitles::All
+    } else {
+        catalog_store::OwnTitles::Sections(&own_sections)
+    };
     // Compare approvals with the database clock before requesting any
     // listings. Another section can hold up the write after a movie was read.
-    let observed = if native {
+    let observed = if native || !own_sections.is_empty() {
         Some(
             sqlx::query_scalar("SELECT clock_timestamp()")
                 .fetch_one(&deps.pool)
@@ -382,7 +395,7 @@ async fn inventory(deps: &SyncDeps, server: &Arc<dyn MediaServer>) -> Result<Pas
         catalog_store::write_server_machine(tx.conn(), server.id(), identity.machine_id.as_deref())
             .await?;
         let inventory =
-            catalog_store::write_title_server_at(tx.conn(), server.id(), &titles, native, observed)
+            catalog_store::write_title_server_at(tx.conn(), server.id(), &titles, own, observed)
                 .await?;
         sqlx::query("DELETE FROM request_inventory_checks WHERE server=$1")
             .bind(server.id())

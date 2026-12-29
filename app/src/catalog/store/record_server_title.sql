@@ -1,7 +1,7 @@
 -- A single unambiguous same-kind match may receive the observation. Different IDs for a
 -- provider disagree even when another provider happens to match. Never pick a row by order.
--- $18: the server's titles are the catalog's own on the Native path, which alone introduces and
--- refreshes titles; its rows hold them. $22: a Plex row. A Plex row holds its title on any path
+-- $18: the title is the catalog's own (any on the Native path, on the Connected one those of a
+-- Native library's section): it is introduced and refreshed, and its row holds it. $22: a Plex row. A Plex row holds its title on any path
 -- while no manager links the title, so a change of path never removes one.
 -- $23 (TMDB), $24 (TVDB), $25 (IMDb): the valid ids of a provider the server listed with two or
 -- more values for this item; that provider's single id ($13, $14 or $15) is then NULL. Any

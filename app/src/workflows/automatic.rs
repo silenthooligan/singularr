@@ -18,6 +18,7 @@ use crate::catalog::{
     store::{MonitoringRow, show_choices},
 };
 use crate::core::auth::Caller;
+use crate::core::config::IntegrationType;
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::event;
 use crate::core::model::{Area, Need};
@@ -309,7 +310,7 @@ pub(crate) struct NativeAutoRun {
     revision: i64,
     /// The library's quality profile, by its name.
     profile: String,
-    /// Where the offers come from: `collected`, `direct` or `prowlarr`.
+    /// Where the offers come from: `collected`, `direct`, `prowlarr` or `jackett`.
     source: String,
     season: Option<i32>,
     edition: Option<String>,
@@ -2042,10 +2043,8 @@ pub(crate) async fn start(s: &impl Runtime, caller: &Caller, body: Search) -> Ap
         return Err(AppError::bad_request("Invalid movie edition."));
     }
     let source = body.source.as_deref().unwrap_or("collected");
-    if !matches!(source, "collected" | "direct" | "prowlarr") {
-        return Err(AppError::bad_request(
-            "Choose collected, direct or prowlarr as the indexer source.",
-        ));
+    if source != "collected" && !IntegrationType::live_source(source) {
+        return Err(AppError::bad_request(super::search::SOURCES));
     }
     let library = {
         let mut conn = s.pool().acquire().await?;
