@@ -743,6 +743,39 @@
       { key: 'actions', label: '', sort: false, always: true, m: 'sub', td: 'c-actions', render: r => (notOut(r) || ownRow(r) ? '' : r.title?.id ? MQ.actBtn('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search', data: `data-wsearch="${r.id}"` }) : MQ.act('Search', { sm: true, icon: 'search', needs: 'manager', kind, action: 'search' })) },
     ].filter(Boolean);
   }
+  /* ----------------------------------------------------------------- compare */
+  /* What a manager would take beside what Singularr took, for the titles that moved here from it. */
+  const RESULT = { same: ['Same release', 'ok'], equal: ['Same worth', 'ok'], better: ['Singularr better', 'ok'], lower: ['Manager better', 'warn'], manager: ['Manager only', 'warn'], singularr: ['Singularr only', 'info'] };
+  const episodesOf = r => {
+    if (r.season == null) return '';
+    const n = r.episodes || [];
+    const run = n.length > 1 && n.every((e, i) => !i || e === n[i - 1] + 1);
+    return n.length === 1 ? fmt.ep(r.season, n[0]) : run ? `${fmt.ep(r.season, n[0])} to E${String(n.at(-1)).padStart(2, '0')}` : `Season ${r.season}, ${MQ.plural(n.length, 'episode')}`;
+  };
+  const resultState = r => { const w = RESULT[r.outcome] || [r.outcome, 'mute']; return html`<span class="mq-state" data-tone="${w[1]}"><span class="mq-dot"></span>${w[0]}</span>`; };
+  const sideCell = (s, none) => (s ? html`<span class="mq-cell-two"><b style="font-weight:550">${MQ.join([fmt.quality(s.quality) || 'Quality unknown', `${fmt.num(s.score)} points`], ' · ')}</b><small title="${s.release}">${s.release}</small></span>` : html`<span class="faint">${none}</span>`);
+  function comparedColumns(kind, name) {
+    return [
+      { key: 'at', label: 'Date', type: 'rel', always: true, width: '90px', cls: 'c-dim', m: 'hide' },
+      { key: 'title', label: kind === 'show' ? 'Show' : 'Movie', always: true, m: 'main', value: r => r.title.title, width: '20%', render: r => MQ.titleCell(r.title, r.library) },
+      kind === 'show' && { key: 'episode', label: 'Episodes', m: 'sub', value: r => (r.season || 0) * 10000 + (r.episodes?.[0] || 0), render: episodesOf },
+      { key: 'outcome', label: 'Result', always: true, m: 'side', value: r => (RESULT[r.outcome] || [r.outcome])[0], render: resultState },
+      { key: 'theirs', label: 'Manager', value: r => r.theirs?.score ?? null, render: r => sideCell(r.theirs, `Nothing from ${name(r.manager)}`), width: '24%' },
+      { key: 'own', label: 'Singularr', value: r => r.own?.score ?? null, render: r => sideCell(r.own, 'Nothing'), width: '24%' },
+      { key: 'why', label: 'Reason', cls: 'hide-lg c-dim', sort: false, value: r => r.why || '' },
+    ].filter(Boolean);
+  }
+  function comparedDrawer(r, name) {
+    const side = (label, s) => html`<h4>${label}</h4>${s ? MQ.kv([['Release', s.release], ['Quality', fmt.quality(s.quality)], ['Points', fmt.num(s.score)], ['Size', s.size ? fmt.size(s.size) : ''], ['Indexer', s.indexer], ['Date', fmt.datetime(s.at)], ['Taken', s.times > 1 ? MQ.plural(s.times, 'time') : '']]) : html`<p class="muted">Nothing taken</p>`}`;
+    MQ.drawer({
+      title: r.title.title, sub: MQ.join([episodesOf(r) || r.title.year, r.library], raw(' · ')), art: MQ.art(r.title.poster, 'w154', r.title.title),
+      head: html`<div class="mq-row" style="margin-top:6px">${resultState(r)}</div>`,
+      body: html`${r.why ? html`<h4>Reason</h4><p>${r.why}</p>` : ''}${side(name(r.manager), r.theirs)}${side('Singularr', r.own)}`,
+      foot: html`<span class="mq-spacer"></span><a class="mq-btn mq-btn--ghost" href="${MQ.link(r.title.id)}">Open title${icon('right', 'mq-icon--sm')}</a>`,
+      onClose: MQ.table.unmark,
+    });
+  }
+
   /* A row of a library Singularr manages: its own schedule searches, not a manager. */
   const ownRow = r => /^[hw]-singularr-/.test(r.id);
   /* A wanted title with a release or air date still ahead: there is nothing to search for yet. */
@@ -946,6 +979,26 @@
           empty: { title: 'Nothing wanted' },
         },
       };
+      const moved = live && MQ.workspace?.counts?.moved;
+      if (moved) {
+        let from = [];
+        const name = id => from.find(m => m.id === id)?.name || 'the manager';
+        /* A manager whose history was not read for an hour may have taken more than is shown. */
+        const late = m => !m.readAt || MQ.now - new Date(m.readAt) > 36e5;
+        SETS.compared = {
+          part: 'compared', rows: [], dflt: 'all', api: 'GET /api/v1/activity/compared',
+          take(answer) {
+            from = answer.managers || [];
+            SETS.compared.head = html`<div class="mq-proc-services">${from.map(m => html`<span>${MQ.stateDot(late(m) ? 'requested' : 'available', m.name)}<span>${MQ.join([MQ.plural(m.titles, 'title'), m.readAt ? `history read ${fmt.rel(m.readAt)}` : 'history not read yet'], ' · ')}</span></span>`)}</div>
+              ${answer.more ? html`<p class="muted" role="status">Newest ${fmt.num(answer.compared.length)} shown</p>` : ''}`;
+          },
+          chips: [['all', 'All', () => true], ...Object.entries(RESULT).map(([k, v]) => [k, v[0], r => r.outcome === k, v[1] === 'warn' ? 'warn' : ''])],
+          columns: k => comparedColumns(k, name), sort: { key: 'at', dir: 'desc' }, pageSize: 50, onRow: r => comparedDrawer(r, name),
+          search: r => `${r.title.title} ${episodesOf(r)} ${r.theirs?.release || ''} ${r.own?.release || ''} ${r.library}`,
+          summary: rows => { const n = rows.reduce((sum, r) => sum + (r.episodes?.length || 1), 0); return [rows.length ? `${fmt.num(n)} compared` : '']; },
+          empty: { title: 'Nothing to compare yet' },
+        };
+      }
       // The owner's desktop lists what these libraries miss above the managers' entries.
       if (nativeDesktop) SETS.wanted.elsewhere = /^w-singularr-/;
       if (proc) {
@@ -1013,7 +1066,7 @@
       }
 
       /* A part of the record: read when its tab is shown or after the shown tab's part, and again on Retry. */
-      const WHAT = { queue: 'the queue', history: 'history', wanted: 'the wanted list' };
+      const WHAT = { queue: 'the queue', history: 'history', wanted: 'the wanted list', compared: 'the comparison' };
       /* After an act on a download, the queue is read again. */
       if (MQ.delivery?.enabled()) {
         const set = SETS.history;
@@ -1082,10 +1135,12 @@
           try {
             let rows;
             try {
-              rows = (await MQ.fetchJson(`/activity/${set.part}`))?.[set.part];
+              const answer = await MQ.fetchJson(`/activity/${set.part}`);
+              rows = answer?.[set.part];
               if (!Array.isArray(rows)) throw Object.assign(new Error('Incomplete answer'), { kind: 'parse', url: `/api/v1/activity/${set.part}` });
               if (set.elsewhere) rows = rows.filter(r => !set.elsewhere.test(r.id));
               if (set.start) set.head = '';
+              set.take?.(answer);
             } catch (error) {
               if (!set.start) throw error;
               rows = [];
@@ -1283,6 +1338,7 @@
         { id: 'queue', label: 'Queue', count: live ? wsc.queue ?? null : data.queue.filter(q => !done(q)).length, tone: (live ? wsc.attention : data.queue.some(q => q.attention)) ? 'bad' : '' },
         { id: 'history', label: matchMedia('(min-width: 901px)').matches ? 'Download history' : 'History' },
         { id: 'wanted', label: 'Wanted', count: live ? null : data.wanted.filter(w => !notOut(w)).length },
+        moved && { id: 'compared', label: 'Compare' },
         MQ.storageCheck.available() && { id: 'storage', label: 'Storage' },
         proc && { id: 'processing', label: 'Processing', count: proc.counts?.open || 0, tone: proc.counts?.stuck ? 'warn' : '' },
       ].filter(Boolean), tab => { if (draw.tab) MQ.hash.set({ state: null }); draw.tab = tab; draw(tab); });

@@ -78,6 +78,110 @@ pub struct Activity {
     pub wanted: Option<Vec<WantedRow>>,
 }
 
+/// The answer of `GET /api/v1/activity/compared`.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Compared {
+    /// The first day compared. A title that moved later is compared from its move.
+    pub since: DateTime<Utc>,
+    /// The connected managers whose titles moved here. None: there is nothing to compare.
+    pub managers: Vec<ComparedManager>,
+    pub counts: ComparedCounts,
+    /// Newest first, at most 500; the episodes one release brings are one row.
+    pub compared: Vec<ComparedRow>,
+    /// There are more rows than these.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ComparedManager {
+    pub id: String,
+    pub name: String,
+    /// How many of its titles are managed here now.
+    pub titles: i64,
+    /// When its history was last read.
+    pub read_at: Option<DateTime<Utc>>,
+}
+
+/// How many movies and episodes ended each way.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, ToSchema)]
+pub struct ComparedCounts {
+    pub same: i64,
+    pub equal: i64,
+    pub better: i64,
+    pub lower: i64,
+    pub manager: i64,
+    pub singularr: i64,
+}
+
+impl ComparedCounts {
+    pub fn add(&mut self, outcome: &str) {
+        match outcome {
+            "same" => self.same += 1,
+            "equal" => self.equal += 1,
+            "better" => self.better += 1,
+            "lower" => self.lower += 1,
+            "manager" => self.manager += 1,
+            _ => self.singularr += 1,
+        }
+    }
+}
+
+/// One movie, or the episodes of a season one release brings.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ComparedRow {
+    pub id: String,
+    /// The newer of both grabs.
+    pub at: DateTime<Utc>,
+    pub kind: String,
+    pub title: TitleCard,
+    pub tmdb_id: i64,
+    /// The manager's id.
+    pub manager: String,
+    pub library_id: String,
+    pub library: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season: Option<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<i32>,
+    /// `same` (one release), `equal` (another of the same worth in the profile), `better` or `lower`
+    /// (what Singularr took, against the manager's), `manager` (the manager's alone) or `singularr`
+    /// (Singularr's alone).
+    pub outcome: String,
+    /// What the manager would take.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theirs: Option<ComparedSide>,
+    /// What Singularr took.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub own: Option<ComparedSide>,
+    /// Why Singularr did not take the manager's release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ComparedSide {
+    pub release: String,
+    pub quality: Option<String>,
+    /// Its points in the title's quality profile here.
+    pub score: i32,
+    /// Of one movie or one episode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexer: Option<String>,
+    pub at: DateTime<Utc>,
+    /// How often this side took a release for it. A manager whose client fetches nothing takes the
+    /// same one again.
+    pub times: usize,
+    /// Singularr's act.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub act: Option<i64>,
+}
+
 /// Status of the latest removal for this specific download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]

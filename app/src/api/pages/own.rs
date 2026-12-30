@@ -60,7 +60,13 @@ struct Want {
 }
 
 /// The card of a title, or a bare one of what is known of a title the catalog does not hold.
-fn card(cards: &Cards, title_id: Option<i64>, kind: &str, tmdb: i64, name: &str) -> TitleCard {
+pub(super) fn card(
+    cards: &Cards,
+    title_id: Option<i64>,
+    kind: &str,
+    tmdb: i64,
+    name: &str,
+) -> TitleCard {
     title_id
         .and_then(|id| cards.card(id))
         .unwrap_or_else(|| TitleCard {

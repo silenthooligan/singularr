@@ -46,6 +46,7 @@ fn sparse() -> Workspace {
             queue: 0,
             requests_pending: 0,
             wanted: None,
+            moved: None,
         },
         server: None,
         portal: None,

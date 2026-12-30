@@ -12,6 +12,7 @@ mod browse;
 mod cache;
 mod calendar;
 pub(in crate::api) mod cards;
+mod compared;
 mod home;
 mod inbox;
 pub(in crate::api) mod labels;
@@ -38,7 +39,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use model::{Activity, Calendar, Home, LibraryTable, RequestsPage, Workspace};
+use model::{Activity, Calendar, Compared, Home, LibraryTable, RequestsPage, Workspace};
 use sha2::{Digest, Sha256};
 use utoipa::OpenApi;
 
@@ -289,6 +290,31 @@ async fn activity_wanted(State(state): State<AppState>) -> ApiResult<Activity> {
     ))
 }
 
+#[derive(serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+struct ComparedQuery {
+    /// How many days back, 1 to 90. Without it: 30.
+    days: Option<i64>,
+}
+
+/// What a manager would take beside what Singularr took, for the titles that moved here from it:
+/// each movie and episode by the newest grab of either side since it moved. A manager that stays
+/// connected with a download client that fetches nothing can so be compared before it goes. Read
+/// from what Singularr keeps; no manager is asked.
+#[utoipa::path(get, path = "/api/v1/activity/compared", tag = "pages", params(ComparedQuery),
+    responses((status = 200, body = Compared), (status = 400, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn activity_compared(
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ComparedQuery>,
+) -> ApiResult<Compared> {
+    let days = query.days.unwrap_or(compared::DAYS);
+    if !(1..=compared::MOST_DAYS).contains(&days) {
+        return Err(AppError::bad_request("Choose 1 to 90 days."));
+    }
+    Ok(Json(compared::compared(&state, days).await?))
+}
+
 /// Every request, newest first: the title, what was asked (the movie or seasons), the target,
 /// who asked, the status in the client's words, the season gate, the downloads; and the people
 /// who ask.
@@ -365,6 +391,7 @@ pub fn router() -> Router<AppState> {
         .route("/activity/queue", get(activity_queue))
         .route("/activity/history", get(activity_history))
         .route("/activity/wanted", get(activity_wanted))
+        .route("/activity/compared", get(activity_compared))
         .route("/requests", get(requests_route))
         .route("/calendar", get(calendar_route))
         .route("/home", get(home_route))
@@ -374,7 +401,7 @@ pub fn router() -> Router<AppState> {
 #[openapi(
     paths(
         workspace_route, library_movies, browse_movies, library_shows, browse_shows, activity_queue, activity_history,
-        activity_wanted, requests_route, calendar_route, home_route
+        activity_wanted, activity_compared, requests_route, calendar_route, home_route
     ),
     tags((name = "pages", description = "What the workspace's pages read, in the shapes of the web client's data"))
 )]
@@ -400,6 +427,7 @@ mod tests {
             "/api/v1/activity/queue",
             "/api/v1/activity/history",
             "/api/v1/activity/wanted",
+            "/api/v1/activity/compared",
             "/api/v1/requests",
             "/api/v1/calendar",
             "/api/v1/home",

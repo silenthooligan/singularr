@@ -2881,6 +2881,57 @@
         }
       }
     },
+    "/api/v1/activity/compared": {
+      "get": {
+        "tags": [
+          "pages"
+        ],
+        "summary": "What a manager would take beside what Singularr took, for the titles that moved here from it:\neach movie and episode by the newest grab of either side since it moved. A manager that stays\nconnected with a download client that fetches nothing can so be compared before it goes. Read\nfrom what Singularr keeps; no manager is asked.",
+        "description": "**Grant:** none. The owner and every key may call it.",
+        "operationId": "activity_compared",
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "description": "How many days back, 1 to 90. Without it: 30.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Compared"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/activity/deliveries": {
       "get": {
         "tags": [
@@ -29075,45 +29126,255 @@
       },
       "Compared": {
         "type": "object",
-        "description": "One setting compared: the flow's value and the worker flow's.",
+        "description": "The answer of `GET /api/v1/activity/compared`.",
         "required": [
-          "key",
-          "same"
+          "since",
+          "managers",
+          "counts",
+          "compared",
+          "more"
         ],
         "properties": {
-          "flow": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The flow's value. `None`: the flow does not set it."
+          "compared": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComparedRow"
+            },
+            "description": "Newest first, at most 500; the episodes one release brings are one row."
           },
-          "key": {
-            "type": "string"
+          "counts": {
+            "$ref": "#/components/schemas/ComparedCounts"
           },
-          "live": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The worker flow's value. `None`: its nodes do not give it."
+          "managers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComparedManager"
+            },
+            "description": "The connected managers whose titles moved here. None: there is nothing to compare."
           },
-          "node": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The worker flow's node it was read from."
+          "more": {
+            "type": "boolean",
+            "description": "There are more rows than these."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The first day compared. A title that moved later is compared from its move."
+          }
+        }
+      },
+      "ComparedCounts": {
+        "type": "object",
+        "description": "How many movies and episodes ended each way.",
+        "required": [
+          "same",
+          "equal",
+          "better",
+          "lower",
+          "manager",
+          "singularr"
+        ],
+        "properties": {
+          "better": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "equal": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "lower": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "manager": {
+            "type": "integer",
+            "format": "int64"
           },
           "same": {
-            "type": "boolean"
+            "type": "integer",
+            "format": "int64"
+          },
+          "singularr": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ComparedManager": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "titles"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "readAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When its history was last read."
+          },
+          "titles": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many of its titles are managed here now."
+          }
+        }
+      },
+      "ComparedRow": {
+        "type": "object",
+        "description": "One movie, or the episodes of a season one release brings.",
+        "required": [
+          "id",
+          "at",
+          "kind",
+          "title",
+          "tmdbId",
+          "manager",
+          "libraryId",
+          "library",
+          "outcome"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The newer of both grabs."
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "library": {
+            "type": "string"
+          },
+          "libraryId": {
+            "type": "string"
+          },
+          "manager": {
+            "type": "string",
+            "description": "The manager's id."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`same` (one release), `equal` (another of the same worth in the profile), `better` or `lower`\n(what Singularr took, against the manager's), `manager` (the manager's alone) or `singularr`\n(Singularr's alone)."
+          },
+          "own": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ComparedSide",
+                "description": "What Singularr took."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "season": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "theirs": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ComparedSide",
+                "description": "What the manager would take."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": {
+            "$ref": "#/components/schemas/TitleCard"
+          },
+          "tmdbId": {
+            "type": "integer",
+            "format": "int64"
           },
           "why": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Why they differ, as the flow says. `None` for a setting that is the same, or a\ndifference the flow does not explain."
+            "description": "Why Singularr did not take the manager's release."
+          }
+        }
+      },
+      "ComparedSide": {
+        "type": "object",
+        "required": [
+          "release",
+          "score",
+          "at",
+          "times"
+        ],
+        "properties": {
+          "act": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Singularr's act."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "indexer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quality": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "release": {
+            "type": "string"
+          },
+          "score": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Its points in the title's quality profile here."
+          },
+          "size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Of one movie or one episode."
+          },
+          "times": {
+            "type": "integer",
+            "description": "How often this side took a release for it. A manager whose client fetches nothing takes the\nsame one again.",
+            "minimum": 0
           }
         }
       },
@@ -63869,6 +64130,14 @@
             "type": "integer",
             "format": "int64",
             "description": "Items that need attention: stuck downloads, downloads no manager owns, integrations\nthat stopped answering, processing runs that are stuck, failed or were refused."
+          },
+          "moved": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Titles that moved here from a manager that is still connected: what it would take can be\ncompared with what Singularr took. Absent when there are none."
           },
           "queue": {
             "type": "integer",

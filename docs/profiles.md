@@ -18,6 +18,28 @@ Expand **Monitoring and files** on a title. A missing explicit choice may inheri
 
 For an identified movie file or single episode with a bound profile, choose **Compare scores**. The manager supplies totals, formats and rejection reasons. Singularr uses the destination's configured profile when available. Without a selected Singularr destination, only a simulation under an explicit manager profile binding is shown. A missing or incomplete Plex snapshot cannot prove a title is absent. An accepted listing keeps up to 5,000 unlinked observations per section outside the catalog. To supply candidates, run an interactive search with the external manager for that file and scope first. The preview reuses up to 20 recent results for 30 minutes, skips unsafe response text and never searches or sends a grab. A restart clears the sample. Review competing queue claims, active schedules, category and destination ownership before changing anything.
 
+### After the titles moved
+
+A manager can stay connected for a while and only show what it would have done:
+
+1. In Radarr or Sonarr, switch off its download client and add **Torrent Blackhole** or **Usenet Blackhole** with an empty folder that no download client watches. Switch on **Save Magnet Files** for torrents. Give the manager's container read-only access to the media folders. It then takes releases, but nothing is downloaded, renamed or deleted.
+2. Switch off its import lists and its notifications. Otherwise it still adds titles and reports downloads that never happened.
+3. Open **Downloads → Compare**. The tab is there once a title has moved and its manager is still connected.
+
+Each movie and episode shows the newest release either side took since the move, with its quality and its points in the title's quality profile. A title the library is given later counts as soon as the manager lists it too.
+
+| Result | What it means |
+| --- | --- |
+| Same release | Both took the same one |
+| Same worth | Another release of the same quality and points |
+| Singularr better, Manager better | One is of a better quality, or has more points |
+| Manager only | Singularr took nothing. **Reason** says what its profile or its last search found |
+| Singularr only | The manager took nothing |
+
+A manager reads its folders on its own schedule, so it can take a release that Singularr has already imported. It also takes the same release again as long as nothing arrives; the drawer says how often. The line above the list says when each manager's history was last read. Scripts can read `GET /api/v1/activity/compared?days=30`.
+
+Remove the manager when the list holds no surprises. Its history stays.
+
 ## Rehearse a return to the previous manager
 
 Under **Compare with Singularr**, select one Plex section and open **Monitoring transfer**. Read the workflow checks for the saved mode. A successful search says nothing about download, import or playback. Missing credentials, unreadable files and delegated steps need separate attention. Counts in this panel describe the current selection on this page. A single matching identifier is only a starting point.

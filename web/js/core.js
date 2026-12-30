@@ -1225,6 +1225,7 @@
       return [sub('Timeline'), sub('Table', { tab: 'table' })];
     };
     const activity = [sub('Queue', { tab: 'queue' }), sub(desktop ? 'Download history' : 'History', { tab: 'history' }), sub('Wanted', { tab: 'wanted' })];
+    if (MQ.workspace?.counts?.moved) activity.push(sub('Compare', { tab: 'compared' }));
     if (desktop && MQ.permits('library')) activity.push(sub('Storage', { tab: 'storage' }));
     const watching = [
       { id: 'calendar', label: 'Calendar', icon: 'calendar', page: 'calendar' },
