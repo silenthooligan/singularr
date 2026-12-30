@@ -65,6 +65,8 @@ struct ScheduleCounts {
     /// Monitored titles, and those read so far.
     monitored: i64,
     read: i64,
+    /// Those that could not be read: nothing of them is searched.
+    unread: i64,
     /// Movies or episodes missing now.
     missing: i64,
     /// Those the live source was never asked for.
@@ -98,6 +100,8 @@ async fn counts(pool: &PgPool, library: &str, kind: &str) -> Result<ScheduleCoun
         "SELECT (SELECT count(DISTINCT tmdb_id) FROM native_monitoring
                  WHERE library_id=$1 AND kind=$2) AS monitored,
             (SELECT count(*) FROM native_search_titles WHERE library_id=$1) AS read,
+            (SELECT count(*) FROM native_search_titles
+             WHERE library_id=$1 AND problem IS NOT NULL) AS unread,
             count(*) FILTER (WHERE wanted AND NOT upgrade AND {out}) AS missing,
             count(*) FILTER (WHERE wanted AND upgrade) AS upgrades,
             count(*) FILTER (WHERE wanted AND live_at IS NULL AND {out} AND {asked}) AS waiting,
@@ -320,7 +324,8 @@ pub(super) async fn schedule_put(
 #[into_params(parameter_in = Query)]
 pub(super) struct ResultsQuery {
     page: Option<u32>,
-    /// One outcome: `taken`, `trial`, `nothing`, `held`, `notSent` or `error`.
+    /// One outcome: `taken`, `trial`, `nothing`, `held`, `notSent` or `error`; or `unread`, the
+    /// titles that could not be read.
     outcome: Option<String>,
 }
 
@@ -352,7 +357,7 @@ struct ScheduleResult {
     /// `collected`, `direct`, `prowlarr` or `jackett`.
     source: Option<String>,
     /// `taken`; `trial`: would have been taken; `nothing`; `held`: not searched; `notSent`;
-    /// `error`.
+    /// `error`; `unread`: the title could not be read, and nothing of it is searched.
     outcome: String,
     reason: Option<String>,
     release: Option<String>,
@@ -364,7 +369,11 @@ struct ScheduleResult {
     live_again: Option<DateTime<Utc>>,
 }
 
-/// The last result of each movie or episode a library's schedule searched, the newest first.
+/// The outcome that asks for the titles that could not be read.
+const UNREAD: &str = "unread";
+
+/// The last result of each movie or episode a library's schedule searched, the newest first, or
+/// the titles that could not be read.
 #[utoipa::path(get, path = "/api/v1/acquire/schedules/{library}/results", tag = "acquire",
     params(("library" = String, Path, description = "The Native library's id"), ResultsQuery),
     responses((status = 200, body = ScheduleResults), (status = 400, body = ProblemDoc),
@@ -375,16 +384,30 @@ pub(super) async fn results(
     ApiQuery(q): ApiQuery<ResultsQuery>,
 ) -> AppResult<impl IntoResponse> {
     let page = q.page.unwrap_or(1);
-    let known = ["taken", "trial", "nothing", "held", "notSent", "error"];
+    let known = [
+        "taken", "trial", "nothing", "held", "notSent", "error", UNREAD,
+    ];
     if page == 0 || q.outcome.as_deref().is_some_and(|o| !known.contains(&o)) {
         return Err(AppError::bad_request("Choose a page and one outcome."));
     }
+    let from = if q.outcome.as_deref() == Some(UNREAD) {
+        // Laid out as a check that has never searched.
+        "(SELECT library_id,tmdb_id,NULL::integer AS season,NULL::integer AS episode,
+                 NULL::text AS edition_label,true AS wanted,false AS upgrade,read_at AS checked_at,
+                 NULL::text AS source,'unread'::text AS outcome,problem AS reason,
+                 NULL::text AS release,NULL::bigint AS act_id,NULL::timestamptz AS live_at,
+                 NULL::timestamptz AS hold_until,NULL::date AS out_on,tmdb_id AS id
+          FROM native_search_titles WHERE problem IS NOT NULL)"
+    } else {
+        "native_search_checks"
+    };
     let mut rows: Vec<ScheduleResult> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT c.tmdb_id AS tmdb,t.title,t.year,c.season,c.episode,c.edition_label AS edition,c.wanted,c.upgrade,
             c.checked_at,c.source,
             c.outcome,c.reason,c.release,c.act_id AS act,c.live_at,
-            CASE WHEN c.wanted AND s.mode<>'off' AND s.live_source<>'none' THEN {} END AS live_again
-         FROM native_search_checks c JOIN native_search_schedules s USING (library_id)
+            CASE WHEN c.wanted AND c.outcome<>'unread' AND s.mode<>'off' AND s.live_source<>'none'
+                 THEN {} END AS live_again
+         FROM {from} c JOIN native_search_schedules s USING (library_id)
          LEFT JOIN LATERAL (
              SELECT min(t.title) AS title,min(t.year) AS year FROM titles t
              WHERE t.tmdb_id=c.tmdb_id

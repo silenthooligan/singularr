@@ -372,6 +372,10 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
             return Err(unread());
         }
     }
+    // An empty record, or another show's under this number: nothing of it would be looked for.
+    if listed.values().all(|count| *count == 0) {
+        return Err(stays("TMDB lists no episodes of this show"));
+    }
     let regular = |n: &&i32| **n > 0;
     let same_seasons = seasons
         .keys()
@@ -379,6 +383,7 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
         .eq(listed.keys().filter(regular));
     let mut plan = vec![root(tmdb, future)];
     let mut note = None;
+    let mut unlisted = Vec::new();
     let mut used = BTreeSet::new();
     for (n, season) in seasons {
         let scope = |on: bool| Watch {
@@ -394,7 +399,11 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
                 Some(count) if same_seasons || count == season.episodes.len() => {
                     plan.push(scope(season.on));
                 }
-                None if follows => {}
+                None if follows => {
+                    if season.on && !season.episodes.is_empty() {
+                        unlisted.push(n.to_string());
+                    }
+                }
                 _ => {
                     return Err(stays(format!("Season {n} differs between TVDB and TMDB")));
                 }
@@ -418,6 +427,10 @@ async fn series(s: &AppState, engine: &dyn LibraryEngine, item: &Item) -> Result
                 )));
             }
         }
+    }
+    if !unlisted.is_empty() {
+        let missing = format!("Not on TMDB yet: season {}", unlisted.join(", "));
+        note = Some(note.map_or(missing.clone(), |n| format!("{n}. {missing}")));
     }
     Ok((plan, note))
 }

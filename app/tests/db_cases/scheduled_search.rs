@@ -350,6 +350,56 @@ async fn only_what_is_missing_is_asked_for() {
     fx.t.drop_db().await;
 }
 
+/// A title TMDB has nothing for counts as not read and is listed with why: nothing of it is
+/// searched, and that is said.
+#[tokio::test]
+async fn a_title_without_data_is_listed_with_why() {
+    let Some(fx) = setup("scheduled_unread").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let mut show: Value = serde_json::from_str(&fixture("tmdb_tv_1396.json")).unwrap();
+    show["seasons"] = json!([]);
+    fx.recorded
+        .answer(Method::Get, TMDB_TV, 200, &show.to_string());
+    monitor(pool, "series", "show", 1396, true).await;
+    plan(&fx, "series", "trial", "none", 50).await;
+    let read = pass_once(&fx).await;
+    assert_eq!((read.titles, read.more), (0, false), "{read:?}");
+    let page = get_ok(&fx.app, SCHEDULES).await;
+    let series = page["libraries"].as_array().unwrap().iter();
+    let series = series.clone().find(|l| l["library"] == "series").unwrap();
+    assert_eq!(
+        (&series["counts"]["read"], &series["counts"]["unread"]),
+        (&json!(1), &json!(1))
+    );
+    let list = format!("{SCHEDULES}/series/results");
+    let unread = get_ok(&fx.app, &format!("{list}?outcome=unread")).await;
+    let rows = unread["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{unread}");
+    assert_eq!(
+        (&rows[0]["tmdb"], &rows[0]["outcome"], &rows[0]["reason"]),
+        (
+            &json!(1396),
+            &json!("unread"),
+            &json!("TMDB lists no episodes of show 1396.")
+        )
+    );
+    // Not a search's result: the whole list leaves it out.
+    assert_eq!(get_ok(&fx.app, &list).await["rows"], json!([]));
+
+    // TMDB has them now.
+    sqlx::raw_sql("DELETE FROM metadata_cache; UPDATE native_search_titles SET next_at=now()")
+        .execute(pool)
+        .await
+        .unwrap();
+    show_record(&fx);
+    assert_eq!(pass_once(&fx).await.titles, 1);
+    let unread = get_ok(&fx.app, &format!("{list}?outcome=unread")).await;
+    assert_eq!(unread["rows"], json!([]));
+    fx.t.drop_db().await;
+}
+
 /// A held movie is searched for only when the schedule covers upgrades, and then only one below its
 /// target: not a finished one, one whose file is unread or a protected title.
 #[tokio::test]

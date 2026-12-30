@@ -384,6 +384,12 @@ async fn read_title(
         return Ok((names, missing, next));
     }
     let record = records.title(kind, tmdb).await?;
+    // Nothing of it could ever be found missing: said, instead of read as complete.
+    if !record.seasons.iter().flatten().any(|s| s.total > 0) {
+        return Err(AppError::not_found(format!(
+            "TMDB lists no episodes of show {tmdb}."
+        )));
+    }
     let held = show_holding(s.pool(), library, title_id, editions, &named.tags).await?;
     for season in record.seasons.iter().flatten() {
         // A season with a file of every episode it lists misses nothing: its episodes are not

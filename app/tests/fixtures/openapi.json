@@ -1606,7 +1606,7 @@
         "tags": [
           "acquire"
         ],
-        "summary": "The last result of each movie or episode a library's schedule searched, the newest first.",
+        "summary": "The last result of each movie or episode a library's schedule searched, the newest first, or\nthe titles that could not be read.",
         "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "results",
         "parameters": [
@@ -1632,7 +1632,7 @@
           {
             "name": "outcome",
             "in": "query",
-            "description": "One outcome: `taken`, `trial`, `nothing`, `held`, `notSent` or `error`.",
+            "description": "One outcome: `taken`, `trial`, `nothing`, `held`, `notSent` or `error`; or `unread`, the\ntitles that could not be read.",
             "required": false,
             "schema": {
               "type": "string"
@@ -54754,6 +54754,7 @@
         "required": [
           "monitored",
           "read",
+          "unread",
           "missing",
           "waiting",
           "trial",
@@ -54824,6 +54825,11 @@
             "type": "integer",
             "format": "int64",
             "description": "What a trial would have taken."
+          },
+          "unread": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Those that could not be read: nothing of them is searched."
           },
           "upgrades": {
             "type": "integer",
@@ -54957,7 +54963,7 @@
           },
           "outcome": {
             "type": "string",
-            "description": "`taken`; `trial`: would have been taken; `nothing`; `held`: not searched; `notSent`;\n`error`."
+            "description": "`taken`; `trial`: would have been taken; `nothing`; `held`: not searched; `notSent`;\n`error`; `unread`: the title could not be read, and nothing of it is searched."
           },
           "reason": {
             "type": [

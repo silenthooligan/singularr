@@ -15,7 +15,7 @@
   const choices = (sources, now) => SOURCES.filter(([v]) => !MQ.INDEXER_MANAGERS[v] || v === now || sources.includes(v)
     || !MANAGERS.some(([type]) => sources.includes(type)));
   const OUTCOMES = [['taken', 'Sent', 'ok'], ['trial', 'Trial choice', 'info'], ['nothing', 'No match', 'mute'],
-    ['held', 'Held', 'warn'], ['notSent', 'Not sent', 'warn'], ['error', 'Failed', 'bad']];
+    ['held', 'Held', 'warn'], ['notSent', 'Not sent', 'warn'], ['error', 'Failed', 'bad'], ['unread', 'No data', 'warn']];
   const OUTCOME = Object.fromEntries(OUTCOMES.map(([id, label, tone]) => [id, { label, tone }]));
   const LIMITS = { dailyLimit: [1, 1000], repeatHours: [6, 2160], replaceLimit: [1, 200] };
   const KEEP = [0, 3, 7, 14, 30, 90];
@@ -41,6 +41,7 @@
         l.upgrades ? `${fmt.num(c.upgrades)} can be upgraded` : '',
         c.trial ? MQ.plural(c.trial, 'trial choice') : '', c.taken ? `${fmt.num(c.taken)} sent in 7 d` : '',
         l.mode !== 'off' && c.read < c.monitored ? `${fmt.num(c.read)} of ${fmt.num(c.monitored)} titles read` : '',
+        l.mode !== 'off' && c.unread ? `${MQ.plural(c.unread, 'title')} without data` : '',
         l.passedAt ? `Last run ${fmt.rel(l.passedAt)}` : ''].filter(Boolean).join(' · ');
     }
     function files(l) {
