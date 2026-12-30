@@ -1442,6 +1442,12 @@ impl HostRule {
     fn provider(spec: &crate::metadata::ProviderSpec) -> Self {
         let mut rule = Self::new(spec.id, true, spec.calls());
         rule.metadata_provider = true;
+        if spec.id == crate::metadata::TMDB.id {
+            rule.profile.rate = Some(Rate {
+                calls: crate::metadata::TMDB_RATE,
+                per: Duration::from_secs(1),
+            });
+        }
         rule
     }
 

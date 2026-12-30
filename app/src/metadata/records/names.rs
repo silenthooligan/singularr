@@ -3,10 +3,11 @@
 //! as another name of `Hummingbird`. Asked in English, whatever the installation's language:
 //! release names are.
 
-use super::{Records, arr, int, text, year};
+use super::{RECORD_TTL, Records, arr, int, text, year};
 use crate::catalog::model::TitleKind;
-use crate::core::error::AppResult;
+use crate::core::error::{AppError, AppResult};
 use crate::core::outbound::encode_component;
+use crate::metadata::record::Dates;
 use serde_json::Value;
 use singularr_core::decision::{Known, Name, Namesake, bare_title, title_key};
 
@@ -282,6 +283,28 @@ impl Records<'_> {
                 n.namesakes = Some(same.into_iter().map(|(of, _)| of).collect());
             }
         }
+    }
+
+    /// [`Records::names`] without who shares them, from one request: enough to find releases by.
+    pub async fn names_alone(
+        &self,
+        kind: TitleKind,
+        tmdb: i64,
+        title: &str,
+        own_year: Option<i32>,
+    ) -> Option<Known> {
+        let body = self.asked(&path_of(kind, tmdb)).await?;
+        Some(known(kind, title, own_year, &body, None))
+    }
+
+    /// When a movie comes out, from the answer its names are read from: one request for both.
+    pub async fn movie_dates(&self, tmdb: i64) -> AppResult<Dates> {
+        let path = path_of(TitleKind::Movie, tmdb);
+        let body = self.kept(&path, RECORD_TTL).await?;
+        let body = body.ok_or_else(|| {
+            AppError::not_found(format!("TMDB has no {} {tmdb}.", TitleKind::Movie.as_str()))
+        })?;
+        Ok(super::movie_dates(&body, &self.region).1)
     }
 
     async fn same_name(

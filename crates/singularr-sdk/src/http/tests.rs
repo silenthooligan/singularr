@@ -753,6 +753,13 @@ fn an_act_passes_only_while_the_access_is_act() {
     for label in ["meilisearch", "tmdb", "tvdb", "nothing"] {
         assert!(with_service.switch(label).is_none(), "{label}");
     }
+    // TMDB is asked below the pace it refuses, by Singularr and by Requests; no other provider
+    // names one.
+    for list in [&with_service, &Allowlist::for_requests_face()] {
+        let rate = list.profile_of("tmdb").rate.unwrap();
+        assert_eq!((rate.calls, rate.per), (35, Duration::from_secs(1)));
+    }
+    assert_eq!(with_service.profile_of("tvdb").rate, None);
     // An integration reached under a path is called below that path, and nowhere else.
     let mut below = Allowlist::default();
     below

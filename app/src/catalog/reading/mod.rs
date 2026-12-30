@@ -28,6 +28,7 @@ use crate::core::runtime::{self, Cx, Done, Failed, Handler, RunNow};
 use crate::core::units;
 use crate::metadata::service::ProviderSet;
 use async_trait::async_trait;
+use futures::StreamExt;
 use serde_json::json;
 use sqlx::PgPool;
 use sqlx::types::Json;
@@ -350,8 +351,8 @@ fn identity(_: &Path) -> Option<String> {
 }
 
 /// The files opened at a time, and those of one batch, which is saved together.
-const AT_ONCE: usize = 4;
-const BATCH: i64 = 64;
+const AT_ONCE: usize = 6;
+const BATCH: i64 = 128;
 
 struct Opened {
     opened: usize,
@@ -372,9 +373,9 @@ async fn open(
         if due.is_empty() || Instant::now() >= until {
             break;
         }
-        let mut read = Vec::with_capacity(due.len());
-        for some in due.chunks(AT_ONCE) {
-            let reads = some.iter().map(|f| async move {
+        let reads: Vec<_> = due
+            .iter()
+            .map(|f| async move {
                 let root = roots.iter().find_map(|(folder, real)| {
                     let below = f.path.strip_prefix(trimmed(folder))?.strip_prefix('/')?;
                     Some((real, below))
@@ -384,9 +385,13 @@ async fn open(
                     None => Err(facts::Unread::Later("Its folder was not read".into())),
                 };
                 (f, got)
-            });
-            read.extend(futures::future::join_all(reads).await);
-        }
+            })
+            .collect();
+        // The next file is opened as soon as one is done: a slow one holds up no other.
+        let read: Vec<_> = futures::stream::iter(reads)
+            .buffer_unordered(AT_ONCE)
+            .collect()
+            .await;
         opened += read.len();
         store::keep(deps, &read).await?;
     }

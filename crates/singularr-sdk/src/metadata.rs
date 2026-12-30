@@ -61,6 +61,9 @@ impl ProviderSpec {
     }
 }
 
+/// The requests a second TMDB is sent at most. It refuses them from about 40.
+pub const TMDB_RATE: u32 = 35;
+
 pub const TMDB: ProviderSpec = ProviderSpec {
     id: "tmdb",
     name: "The Movie Database",
