@@ -118,6 +118,29 @@ fn journal_kinds_map_to_events() {
             None,
         ),
         ("request_status_changed", json!({"to": "approved"}), None),
+        // A request of the portal: new when it stays here, approved out of its own first word.
+        (
+            "request_intent_shadowed",
+            json!({"native": true}),
+            Some("request.created"),
+        ),
+        ("request_intent_shadowed", json!({"native": false}), None),
+        ("request_intent_shadowed", none.clone(), None),
+        (
+            "request_status_changed",
+            json!({"from": "requested", "to": "approved"}),
+            Some("request.approved"),
+        ),
+        (
+            "request_status_changed",
+            json!({"from": "failed", "to": "approved"}),
+            None,
+        ),
+        (
+            "request_status_changed",
+            json!({"from": "requested", "to": "available"}),
+            Some("request.available"),
+        ),
         (
             "request_status_changed",
             json!({"to": "declined"}),

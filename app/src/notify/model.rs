@@ -29,6 +29,9 @@ pub fn event_of(kind: &str, body: &Value) -> Option<&'static str> {
     Some(match kind {
         // What the first read of a site found was there before: it is no new request.
         "request_added" if flag("first_read") != Some(true) => "request.created",
+        // A request of the portal that stays here. One that goes on to Seerr is new once Seerr
+        // has it, so it is told once.
+        "request_intent_shadowed" if flag("native") == Some(true) => "request.created",
         // A request that leaves pending is approved once, whatever word it moves to.
         "request_status_changed" => match (text("from"), text("to")?) {
             (Some(from), to) if crate::requests::rules::is_approval(from, to) => "request.approved",
@@ -224,7 +227,7 @@ pub fn facts(kind: &str, body: &Value) -> Vec<Fact> {
                 out.push(Fact::new("Replaced", q));
             }
         }
-        "request_added" | "request_status_changed" => {
+        "request_added" | "request_intent_shadowed" | "request_status_changed" => {
             if let Some(by) = text(body, "requested_by") {
                 out.push(Fact::new("Requested by", by));
             }

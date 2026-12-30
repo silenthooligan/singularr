@@ -218,6 +218,8 @@ Each version 1 entry identifies the media kind, TMDB number, quality, selection,
 
 A local episode fulfilled through Sonarr also records approval, import and Plex verification. Withdrawal is reserved for the viewer cancellation workflow. A failed recheck of a previously confirmed episode can report unavailable. For Singularr libraries, see **Check for missing files** below.
 
+To hear of requests in Slack, Discord, email or a webhook, subscribe a channel to **Request created**, **Request approved** and the other request events in **Settings → Notifications**. A request that waits for a decision and one that is approved are each reported once, with who asked, the seasons and 4K.
+
 For optional push delivery, subscribe a signed webhook to **Singularr request updates** (`request.updates`). Its version 1 envelope carries the same entries in `journal.updates`. A single decision can create two entries, such as received and declined. A channel subscribed to both the timeline and an overlapping request notification receives one timeline delivery for that journal event. The saved webhook can be replayed independently. Neither notification route starts fulfillment.
 
 ### Diagnose an email
