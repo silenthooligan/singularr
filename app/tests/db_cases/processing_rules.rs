@@ -166,6 +166,7 @@ async fn the_processing_rules_claim_a_file_before_they_send_it() {
             name: "Opus audio".to_string(),
             enabled: true,
             when: "import".to_string(),
+            at_once: None,
             conditions: RuleConditions {
                 file: serde_json::from_value(serde_json::json!({"audio_codec": ["Opus"]})).unwrap(),
                 ..RuleConditions::default()
@@ -426,6 +427,7 @@ async fn a_send_without_a_clear_answer_keeps_its_claim() {
         name: format!("Atmos audio on {when}"),
         enabled: true,
         when: when.to_string(),
+        at_once: None,
         conditions: RuleConditions {
             file: serde_json::from_value(json!({"audio_codec": ["Eac3"], "atmos": true})).unwrap(),
             ..RuleConditions::default()
@@ -795,6 +797,7 @@ async fn import_rules_use_the_committed_version_and_fence_every_cursor_change() 
             name: "Import protection".into(),
             enabled: true,
             when: "import".into(),
+            at_once: None,
             service: "hush".into(),
             flow: "audio".into(),
             conditions: RuleConditions {
@@ -894,6 +897,7 @@ async fn the_rules_never_send_one_file_twice_across_a_restart() {
             name: "Atmos audio".to_string(),
             enabled: true,
             when: "import".to_string(),
+            at_once: None,
             conditions: RuleConditions {
                 file: serde_json::from_value(json!({"audio_codec": ["Eac3"], "atmos": true}))
                     .unwrap(),
@@ -1057,6 +1061,7 @@ async fn claimed_send(
             name: "Opus audio".to_string(),
             enabled: true,
             when: "import".to_string(),
+            at_once: None,
             conditions: RuleConditions {
                 file: serde_json::from_value(json!({"audio_codec": ["Opus"]})).unwrap(),
                 ..RuleConditions::default()
@@ -1458,6 +1463,7 @@ async fn processing_rules_watch_imports_and_send_once() {
             name: name.to_string(),
             enabled,
             when: when.to_string(),
+            at_once: None,
             conditions: RuleConditions {
                 file: serde_json::from_value(file).unwrap(),
                 ..RuleConditions::default()
@@ -1836,6 +1842,7 @@ async fn manual_rule_counts_sends_after_protected_files() {
             name: "Manual check".to_string(),
             enabled: true,
             when: "request".to_string(),
+            at_once: None,
             conditions: Default::default(),
             service: "hush".to_string(),
             flow: "audio".to_string(),
@@ -1901,6 +1908,231 @@ async fn manual_rule_counts_sends_after_protected_files() {
         );
         assert_eq!(receipt, answer);
     }
+    assert_eq!(staged_calls(&recorded), 0);
+    t.drop_db().await;
+}
+
+/// A rule that works through the library (#741): it starts as many files as its limit leaves,
+/// waits while they are open, goes on where it stopped, rests after the last file, and begins
+/// again. Two passes at the same moment never go over the limit. It logs what it starts alone, and
+/// says why it starts nothing.
+#[tokio::test]
+async fn a_library_rule_keeps_to_its_limit_and_goes_on_by_itself() {
+    let Some(t) = TestDb::new("library_rule").await else {
+        return;
+    };
+    use serde_json::json;
+    use singularr::core::outbound::Access;
+    use singularr::processing::rules::{self, RuleBody};
+
+    let journal = Journal::new();
+    let recorded = Recorded::new();
+    let st = state_on(
+        &t.pool,
+        journal.clone(),
+        &[("HUSH_URL", HUSH), ("SINGULARR_SYNC_ENABLED", "true")],
+        recorded.clone(),
+    );
+    ledger_catalog(&t.pool, &journal, &recorded).await;
+    let actor = "user:owner@example.com";
+    let allow = |access| {
+        let (st, pool, journal) = (st.clone(), t.pool.clone(), journal.clone());
+        async move {
+            st.engines
+                .access
+                .set(&pool, &journal, actor, "hush", access)
+                .await
+                .unwrap();
+        }
+    };
+    let seed = |start: i32, end: i32| {
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO copies SELECT (jsonb_populate_record(NULL::copies, to_jsonb(c) ||
+                     jsonb_build_object('id', nextval(pg_get_serial_sequence('copies', 'id')),
+                         'engine_file_id', -n, 'relative_path', 'library-' || n || '.mkv'))).*
+                 FROM (SELECT * FROM copies ORDER BY engine_file_id DESC LIMIT 1) c
+                 CROSS JOIN generate_series($1::int, $2::int) n",
+            )
+            .bind(start)
+            .bind(end)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    seed(1, 5).await;
+    sqlx::query("DELETE FROM copies WHERE engine_file_id > 0")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+
+    let app = routes::router(st.clone());
+    let owner = [("x-auth-request-email", "owner@example.com")];
+    let body = |when: &str, at_once: serde_json::Value| {
+        json!({"name": "Whole library", "enabled": false, "when": when, "atOnce": at_once,
+               "conditions": {"file": {"video_codec": ["H264"]}}, "service": "hush", "flow": "audio"})
+    };
+    let post = |b: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                "POST",
+                "/api/v1/processing/rules",
+                &owner,
+                Some(&b.to_string()),
+            )
+            .await
+        }
+    };
+    for bad in [json!(0), json!(41)] {
+        let (status, _, refused) = post(body("library", bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    }
+    // Five when it says no number, and none for a rule of another moment.
+    let (status, _, made) = post(body("library", json!(null))).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(
+        (&made["atOnce"], &made["library"]["open"]),
+        (&json!(5), &json!(0))
+    );
+    let (status, _, made) = post(body("import", json!(7))).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(
+        (&made["atOnce"], &made["library"]),
+        (&json!(null), &json!(null))
+    );
+
+    let mut conn = t.pool.acquire().await.unwrap();
+    let rule = processing_store::insert_rule(
+        &mut conn,
+        &RuleBody {
+            name: "Library".to_string(),
+            enabled: true,
+            when: rules::ON_LIBRARY.to_string(),
+            at_once: Some(2),
+            conditions: Default::default(),
+            service: "hush".to_string(),
+            flow: "audio".to_string(),
+        },
+        actor,
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let policy = crate::ActivePolicy::builtin().policy;
+    let outbox = st.outbox();
+    let pass = || rules::library_pass(&t.pool, &journal, &st.engines, &policy, true, &outbox, None);
+    let stands = || {
+        let (app, path) = (app.clone(), format!("/api/v1/processing/rules/{}", rule.id));
+        async move { call(&app, "GET", &path, &owner, None).await.2["library"].clone() }
+    };
+    // The oldest file open is done: its send answered long ago, and its run is not listed.
+    let finish = || {
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query(
+                "UPDATE processing_rule_log SET outcome = 'sent', at = now() - interval '2 hours'
+                 WHERE id = (SELECT min(id) FROM processing_rule_log
+                              WHERE rule_id = $1 AND outcome = 'sending')",
+            )
+            .bind(rule.id)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected()
+        }
+    };
+
+    // Read-only: nothing starts, the reason is on the rule, and it is written once.
+    allow(Access::Read).await;
+    let marks = || {
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT value FROM markers WHERE scope = 'processing' AND name = $1",
+            )
+            .bind(rules::library_marker(rule.id))
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(pass().await.unwrap().queued, 0);
+    assert_eq!(stands().await["waits"], "Read-only");
+    let first = marks().await;
+    assert_eq!(pass().await.unwrap().queued, 0);
+    assert_eq!(marks().await, first);
+
+    // Two of five start. While both are open nothing more does.
+    allow(Access::Act).await;
+    let passed = pass().await.unwrap();
+    assert_eq!((passed.rules, passed.queued), (1, 2), "one rule is on");
+    for _ in 0..3 {
+        assert_eq!(pass().await.unwrap().queued, 0);
+    }
+    let at = stands().await;
+    assert_eq!((&at["open"], &at["left"]), (&json!(2), &json!(3)), "{at}");
+    assert_eq!((&at["waits"], &at["ended"]), (&json!(null), &json!(null)));
+    let path = format!("/api/v1/processing/rules/{}/run", rule.id);
+    let (status, _, asked) = call(&app, "POST", &path, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{asked}");
+    assert_eq!((&asked["sent"], &asked["left"]), (&json!(0), &json!(3)));
+
+    // One is done: two passes at the same moment start one file between them.
+    assert_eq!(finish().await, 1);
+    let (a, b) = tokio::join!(pass(), pass());
+    assert_eq!(a.unwrap().queued + b.unwrap().queued, 1);
+    assert_eq!(stands().await["open"], 2);
+    // The rest, one by one, until the round is over.
+    while finish().await == 1 {
+        assert!(pass().await.unwrap().queued <= 1);
+    }
+    let at = stands().await;
+    assert_eq!((&at["open"], &at["left"]), (&json!(0), &json!(0)), "{at}");
+    assert!(at["ended"].is_string(), "{at}");
+
+    // A file that comes later waits for the next round, which starts by itself after a rest.
+    seed(6, 6).await;
+    assert_eq!(pass().await.unwrap().queued, 0);
+    sqlx::query(
+        r#"UPDATE markers SET value = jsonb_set(value, '{ended}', '"2026-01-01T00:00:00Z"')
+           WHERE scope = 'processing' AND name = $1"#,
+    )
+    .bind(rules::library_marker(rule.id))
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(pass().await.unwrap().queued, 1);
+    // Asked for, the round begins at once, within the limit.
+    seed(7, 9).await;
+    let (status, _, asked) = call(&app, "POST", &path, &owner, None).await;
+    assert_eq!(status, StatusCode::OK, "{asked}");
+    assert_eq!(
+        (&asked["sent"], &asked["left"]),
+        (&json!(1), &json!(2)),
+        "{asked}"
+    );
+
+    // Each file went once, and the log holds nothing else.
+    let (rows, files): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(DISTINCT path) FROM processing_rule_log WHERE rule_id = $1",
+    )
+    .bind(rule.id)
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!((rows, files), (7, 7));
+    // Off, it is not read at all.
+    sqlx::query("UPDATE processing_rules SET enabled = false WHERE id = $1")
+        .bind(rule.id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    while finish().await == 1 {}
+    assert_eq!(pass().await.unwrap(), rules::LibraryPassed::default());
     assert_eq!(staged_calls(&recorded), 0);
     t.drop_db().await;
 }

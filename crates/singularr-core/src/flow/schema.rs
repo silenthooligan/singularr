@@ -1083,7 +1083,7 @@ fn output() -> Vec<Field> {
                 ..field("profile", "Quality profile", "text")
             })],
             with: Some(manager()),
-            help: Some("The quality profile and its root folder, once imported"),
+            help: Some("The movie's quality profile and its folder, once imported"),
             ..field("after", "After import", "list")
         },
     ]

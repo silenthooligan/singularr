@@ -77,6 +77,8 @@ pub struct EngineSet {
     pub indexers: Vec<Arc<dyn singularr_sdk::indexers::IndexerSource>>,
     /// Where missing subtitles are looked for and made, when either is set.
     pub subtitles: Option<crate::subtitles::Subtitles>,
+    /// The way out they all take. A service is tried over it before it is saved.
+    pub(crate) out: Option<Outbound>,
     pub slots: Vec<EngineSlot>,
     /// What Singularr may do with each integration: read it, or read it and act on it.
     pub access: AccessBook,
@@ -250,12 +252,24 @@ fn media_server(
     Some(server.reader())
 }
 
+/// The addresses that are taken: those of the allowlist, and of every integration that is listed and
+/// still awaits its key or has no adapter.
+pub(crate) fn reserved(config: &Config) -> Result<Allowlist, OutboundError> {
+    let mut reserved = allowlist(config)?;
+    for i in &config.integrations {
+        if let Some(base) = &i.url {
+            reserved.allow_engine(&i.id, base, &[])?;
+        }
+    }
+    Ok(reserved)
+}
+
 /// The outbound allowlist for a configuration: the metadata providers, plus the origin of
 /// every configured integration Singularr reads, each with the calls beyond GET its adapter
-/// declares. A download client takes the reads its adapter lists and nothing that acts (the
-/// qBittorrent sign-in, Transmission's `torrent-get` and no GET, Deluge's sign-in and listing
-/// and no GET, NZBGet's three reading methods and no GET, SABnzbd's queue and history GETs
-/// alone); a Seerr integration reads and can submit a request; a media server takes the GETs its adapter
+/// declares. A download client takes the reads its adapter lists, the add of a release and, for
+/// a torrent client, the removal of one (Transmission, Deluge and NZBGet take no GET at all: one
+/// path carries every call, told apart by its body); a Seerr integration reads and can submit a
+/// request; a media server takes the GETs its adapter
 /// declares and nothing else; a manager takes GET and its acts (search, grab, import, remove);
 /// a processing service takes what its adapter lists (a worker's record store in its reading
 /// modes, its acts). Every act passes only while that integration's access is `act`.
@@ -326,7 +340,18 @@ pub fn allowlist(config: &Config) -> Result<Allowlist, OutboundError> {
     if let Some(service) = &config.ai
         && super::access::ai(config).is_some()
     {
-        allow.allow_integration(super::access::AI, &service.url, singularr_sdk::ai::calls())?;
+        use singularr_sdk::ai::{CHAT_BELOW, calls, calls_beside};
+        // One server can be both services.
+        let both = config
+            .whisper
+            .as_ref()
+            .is_some_and(|w| w.url == service.url && super::access::whisper(config).is_some());
+        let (at, calls) = if both {
+            (format!("{}{CHAT_BELOW}", service.url), calls_beside())
+        } else {
+            (service.url.clone(), calls())
+        };
+        allow.allow_integration(super::access::AI, &at, calls)?;
     }
     // Singularr's own search index, when one is configured: not an engine, so it takes writes.
     if let Some((url, _)) = config.search.meilisearch() {
@@ -492,6 +517,7 @@ impl EngineSet {
         set.feeds = super::feeds::Sources::beside(indexers.clone());
         set.indexers = indexers;
         set.subtitles = crate::subtitles::Subtitles::connect(config, out);
+        set.out = Some(out.clone());
         set.sealer = super::feeds::Sealer::of(config);
         // The book shares the switches of the allowlist the adapters call through, so what it
         // says is what `core::outbound` enforces.
@@ -517,6 +543,7 @@ impl EngineSet {
             play_history: None,
             indexers: Vec::new(),
             subtitles: None,
+            out: None,
             feeds: Default::default(),
             preflight: Default::default(),
             request_preflight: Default::default(),
@@ -1794,8 +1821,10 @@ mod tests {
                 (Method::Post, "/api/v2/toggle-folder-watch", true),
                 (Method::Post, "/api/v2/cruddb", true),
                 // The processing controller's: its flows and libraries written and removed, a
-                // run's file handed to a library, a file's record removed.
+                // run's file handed to a library, a file's record removed. The nodes copy the
+                // plugins before a flow of the step runner's is written.
                 (Method::Post, "/api/v2/cruddb", true),
+                (Method::Post, "/api/v2/sync-plugins", true),
                 (Method::Post, "/api/v2/cruddb", true),
                 (Method::Post, "/api/v2/cruddb", true),
                 (Method::Post, "/api/v2/cruddb", true),
@@ -1823,6 +1852,7 @@ mod tests {
                 (Method::Post, "/api/v2/list-footprintId-reports", true),
                 (Method::Post, "/api/v2/read-job-file", true),
                 (Method::Post, "/api/v2/search-flow-plugins", true),
+                (Method::Post, "/api/v2/search-flow-plugins", true),
                 (Method::Post, "/api/v2/stats/get-space-saved", true),
                 (Method::Post, "/api/v2/stats/get-worker-verdict-hist", true),
                 (Method::Post, "/api/v2/get-res-stats", true),
@@ -1843,6 +1873,8 @@ mod tests {
             ("Community", "moveToOriginalDirectory", true),
             ("Community", "replaceOriginalFile", false),
             ("Local", "runHealthCheck", false),
+            ("Local", "singularrStep", true),
+            ("Community", "singularrStep", false),
             ("Community", "runCli", false),
         ] {
             let body = Body::Json(
@@ -2037,10 +2069,10 @@ mod tests {
     }
 
     /// Every download client is an engine of its own: a torrent client and a usenet client side
-    /// by side, each listed with the reads its adapter declares, each read on its own. qBittorrent
-    /// and SABnzbd declare one act, `grab`, read-only by default; the others none.
+    /// by side, each listed with the reads its adapter declares, each read on its own. Each
+    /// declares the act `grab`, a torrent client `remove-download` too, read-only by default.
     #[test]
-    fn download_clients_of_every_type_are_engines_with_reads_alone() {
+    fn download_clients_of_every_type_are_engines_read_only_by_default() {
         let e = BTreeMap::from([
             ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
             ("QBIT_URL", "http://10.0.0.62:8080"),
@@ -2071,22 +2103,14 @@ mod tests {
             let r = rule(origin);
             assert_eq!(r.label, label);
             assert!(r.read_only, "{label}");
-            if matches!(label, "qbittorrent" | "sabnzbd") {
-                let mut acts: Vec<&str> = r.acts.iter().map(|a| a.action).collect();
-                acts.dedup();
-                let expected: &[&str] = match label {
-                    "qbittorrent" => &["grab", "remove-download"],
-                    _ => &["grab"],
-                };
-                assert_eq!(acts, expected, "{label}");
-                assert!(allow.switch(label).is_some(), "{label} has its switch");
-            } else {
-                assert!(r.acts.is_empty(), "{label} takes no act");
-                assert!(
-                    allow.switch(label).is_none(),
-                    "{label} has nothing to switch"
-                );
-            }
+            let mut acts: Vec<&str> = r.acts.iter().map(|a| a.action).collect();
+            acts.dedup();
+            let expected: &[&str] = match label {
+                "sabnzbd" | "nzbget" => &["grab"],
+                _ => &["grab", "remove-download"],
+            };
+            assert_eq!(acts, expected, "{label}");
+            assert!(allow.switch(label).is_some(), "{label} has its switch");
         }
         // The qBittorrent adapter signs in, reads torrents, and reads its default storage.
         let q = rule("http://10.0.0.62:8080");
@@ -2128,8 +2152,7 @@ mod tests {
             ]
         );
         assert_eq!(set.slot("sabnzbd").unwrap().kind, "sabnzbd");
-        // `act` in the environment lets SABnzbd's grab through; NZBGet, without an action, stays
-        // read whatever is set.
+        // `act` in the environment lets SABnzbd's grab through; NZBGet, not set, stays read.
         let sab = set.access.of("sabnzbd");
         assert_eq!(
             (sab.access, sab.source, sab.acting.clone()),

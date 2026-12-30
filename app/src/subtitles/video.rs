@@ -252,12 +252,12 @@ impl Disk {
 }
 
 #[cfg(target_os = "linux")]
-async fn probe(file: File) -> Option<Probe> {
+pub(crate) async fn probe(file: File) -> Option<Probe> {
     singularr_platform::media::probe_untrusted(file).await.ok()
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn probe(_: File) -> Option<Probe> {
+pub(crate) async fn probe(_: File) -> Option<Probe> {
     None
 }
 

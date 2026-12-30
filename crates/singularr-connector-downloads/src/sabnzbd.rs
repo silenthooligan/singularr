@@ -19,7 +19,6 @@ use singularr_sdk::kinds::{
     AddRelease, Added, AddedDownload, AddedLookup, ClientDownload, ClientListing, DownloadClient,
     DownloadStatus, EngineError, Protocol,
 };
-use singularr_sdk::manifest::Action;
 use singularr_sdk::read::{number, safe_name, text, unix};
 
 /// The type of the integration.
@@ -30,11 +29,7 @@ pub const API_PATH: &str = "/api";
 /// edge is the oldest job read.
 pub const HISTORY_LIMIT: u32 = 100;
 
-/// What Singularr can do to SABnzbd beyond reading it: add a release.
-pub const ACTIONS: &[Action] = &[Action {
-    id: "grab",
-    label: "Add a release",
-}];
+pub use crate::USENET_ACTIONS as ACTIONS;
 
 /// The category SABnzbd files a job under when it names none of its own.
 pub const DEFAULT_CATEGORY: &str = "*";

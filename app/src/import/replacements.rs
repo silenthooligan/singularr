@@ -14,7 +14,7 @@
 //! - **Processed files** ([`processed`]): a processing run puts its output in the place of the
 //!   library's file by an act of its own (`processing::handback`). Its original is kept, goes and
 //!   comes back like a replaced one's. It has no import, and does not count for the day's limit.
-use super::changes::{Slot, stands};
+use super::changes::{Slot, folder, stands};
 use super::place::{self, call, wire};
 use super::upgrade::{self, UpgradeAsk};
 use super::{ACTOR, ImportDeps, Next, commit, decide, store};
@@ -386,11 +386,15 @@ const NOT_ASKED_BACK: &str = "(r.undo_act_id IS NULL OR r.undone_at IS NOT NULL
 #[derive(sqlx::FromRow)]
 struct Place {
     library_id: String,
+    kind: String,
+    tmdb_id: i64,
     season: Option<i32>,
     episodes: Vec<i32>,
     edition: Option<String>,
     /// The library's file as Singularr last put it there.
     path: String,
+    /// When it did.
+    since: DateTime<Utc>,
     /// A processing run's output took the original's place, not an import's file.
     processed: bool,
 }
@@ -398,8 +402,9 @@ struct Place {
 impl Place {
     async fn read(pool: &PgPool, act: i64) -> Result<Option<Place>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT library_id,season,episodes,edition,
+            "SELECT library_id,kind,tmdb_id,season,episodes,edition,
                 CASE WHEN undone_at IS NULL THEN installed ELSE original END AS path,
+                coalesce(undone_at,replaced_at) AS since,
                 import_id IS NULL AS processed
              FROM native_replacements WHERE act_id=$1",
         )
@@ -408,16 +413,29 @@ impl Place {
         .await
     }
 
+    fn of(&self) -> folder::Of<'_> {
+        folder::Of {
+            library: &self.library_id,
+            kind: &self.kind,
+            tmdb: self.tmdb_id,
+        }
+    }
+
+    /// The file in its place now, wherever the title's folder went since.
     async fn stands(
         &self,
         deps: &ImportDeps,
     ) -> Result<Result<Option<Standing>, String>, sqlx::Error> {
+        let path = {
+            let mut conn = deps.pool.acquire().await?;
+            folder::now_at(&mut conn, self.of(), &self.path, self.since).await?
+        };
         let slot = Slot {
             library: &self.library_id,
             season: self.season,
             episodes: &self.episodes,
             edition: self.edition.as_deref(),
-            path: &self.path,
+            path: &path,
         };
         stands(deps, &slot).await
     }
@@ -583,6 +601,10 @@ pub async fn bring_back(deps: &ImportDeps, act: i64, actor: &str) -> AppResult<(
     if kept.released_at.is_some() {
         return Err(AppError::bad_request("The original was removed."));
     }
+    let moved = folder::in_the_way(tx.conn(), place.of(), &place.path, place.since).await?;
+    if let Some(why) = moved {
+        return Err(AppError::bad_request(why));
+    }
     let tries: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM acts WHERE action=$1 AND request->>'replacement'=$2",
     )
@@ -692,6 +714,7 @@ async fn returned(deps: &ImportDeps) -> Result<(), sqlx::Error> {
         let Some(import) = b.import_id else {
             let video = (b.installed.as_str(), b.original.as_str(), b.original_bytes);
             super::subtitles::taken_on(tx.conn(), &b.library_id, video).await?;
+            crate::processing::handback::give_back(&mut tx, b.act_id).await?;
             let file = (b.act_id, "returned", b.original.as_str());
             look(deps, &mut tx, &b.library_id, &b.title, b.title_id, file).await?;
             tx.append_one(b.event()).await?;

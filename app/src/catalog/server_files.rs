@@ -142,7 +142,7 @@ fn audio_name(codec: Option<&str>, profile: Option<&str>) -> Option<String> {
 /// A language as a listing names it, in the managers' words: the servers write a code of three
 /// letters (`eng`), a file one of two or three, with a region or without (`pt-br`), and Plex a name
 /// where it has no code. A code that names no language gives none.
-fn language_name(language: &str) -> Option<String> {
+pub(crate) fn language_name(language: &str) -> Option<String> {
     use singularr_core::flow::languages::{common_name, is_code, terminology};
     let language = language.trim();
     let lower = language.to_ascii_lowercase();
@@ -231,6 +231,13 @@ pub fn media_info(f: &ServerFile) -> Option<Value> {
         Some(languages(&f.audio_languages))
             .filter(|l| !l.is_empty())
             .map(|l| Value::from(l.join("/"))),
+    );
+    put(
+        "defaultAudioLanguage",
+        f.default_audio_language
+            .as_deref()
+            .and_then(language_name)
+            .map(Value::from),
     );
     put(
         "subtitles",

@@ -181,6 +181,7 @@ fn with_toolkit(roots: &[Root]) -> Installation<'_> {
     Installation {
         toolkit: true,
         runner: StepRunner::WithSpeech,
+        speech: false,
         roots,
         folder_libraries: &[],
     }
@@ -313,6 +314,7 @@ fn a_smart_step_is_refused_where_no_node_runs_the_toolkit() {
     let stock = Installation {
         toolkit: false,
         runner: StepRunner::Unavailable,
+        speech: false,
         roots: &r,
         folder_libraries: &[],
     };
@@ -486,6 +488,7 @@ fn a_verify_step_s_checks_need_no_toolkit() {
     let stock = Installation {
         toolkit: false,
         runner: StepRunner::Unavailable,
+        speech: false,
         roots: &r,
         folder_libraries: &[],
     };
@@ -593,6 +596,7 @@ fn a_flow_that_serves_a_folder_library_cannot_import_through_a_manager() {
     let at = Installation {
         toolkit: true,
         runner: StepRunner::WithSpeech,
+        speech: false,
         roots: &r,
         folder_libraries: &folders,
     };
@@ -971,6 +975,26 @@ fn the_steps_hash_names_the_order_and_kinds_of_the_steps() {
     assert_eq!(to_folder.steps_hash(), in_place.steps_hash());
 }
 
+/// The toolkit's join holds what its steps made and nothing else, so such a file would be silent.
+#[test]
+fn the_toolkit_refuses_a_flow_that_makes_one_part() {
+    let mut flow = example();
+    flow.steps.remove(1);
+    let (template, roots) = (json!({}), roots());
+    let target = Target {
+        form: Form::Toolkit,
+        launcher: "/toolkit/run",
+        template: &template,
+        roots: &roots,
+        catalog: None,
+    };
+    let refused = compile::compile(&flow, &target).err().unwrap().to_string();
+    assert!(
+        refused.contains("a video step and an audio step"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn a_run_joins_video_and_audio_after_the_last_step_that_makes_either() {
     let kinds = |flow: &Flow| {
@@ -1001,10 +1025,11 @@ fn a_run_joins_video_and_audio_after_the_last_step_that_makes_either() {
         reason: "Profile 5".to_string(),
     })));
     assert_eq!(kinds(&checked), "video,audio,subtitles,join,check,result");
-    // Video made and no audio step: nothing to join.
+    // Video made and no audio step: the join takes the sound from the source.
     let mut video_only = flow.clone();
     video_only.steps.remove(1);
-    assert_eq!(kinds(&video_only), "video,subtitles,verify,result");
+    assert_eq!(kinds(&video_only), "video,subtitles,join,verify,result");
+    assert_ne!(video_only.steps_hash(), flow.steps_hash());
     for to in [To::InPlace, To::Folder] {
         let mut placed = flow.clone();
         placed.output.to = to;
@@ -1285,6 +1310,7 @@ fn stock_health_checks_compile_only_the_verified_native_graph() {
         flow.check(&Installation {
             toolkit: false,
             runner: StepRunner::Unavailable,
+            speech: false,
             roots: &roots,
             folder_libraries: &[],
         })
@@ -1973,6 +1999,7 @@ fn without_runner(roots: &[Root]) -> Installation<'_> {
     Installation {
         toolkit: false,
         runner: StepRunner::Unavailable,
+        speech: false,
         roots,
         folder_libraries: &[],
     }
@@ -2491,7 +2518,7 @@ fn asr_is_refused_at_save_where_no_integration_offers_speech_recognition() {
     };
     let e = asr(true).check_save(&without_runner(&r)).unwrap_err();
     assert_eq!(e.spot(), Some(spot(Some(2), None, None, Some("asr"))));
-    assert!(e.to_string().contains("speech recognition"), "{e}");
+    assert!(e.to_string().contains("Whisper"), "{e}");
     // Off, it saves; the toolkit confirms a language by speech of its own.
     assert_eq!(asr(false).check_save(&without_runner(&r)), Ok(()));
     assert_eq!(asr(true).check_save(&with_toolkit(&r)), Ok(()));

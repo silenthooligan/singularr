@@ -314,6 +314,7 @@ pub fn requires_named_grant(action: &str) -> bool {
             | "replace-processed"
             | "rename-files"
             | "delete-files"
+            | "move-folders"
             | "write-subtitles"
             | "download-subtitles"
             | "make-subtitles"
@@ -913,6 +914,36 @@ pub struct ReadCall {
     /// What the body must say for the call to be one that only reads. `None`: the path alone
     /// says so.
     pub body: Option<BodyRule>,
+    /// The file it sends to be read, where the same path is an act with other fields.
+    pub file: Option<ReadFile>,
+}
+
+/// A multipart body that only has a file read: the file, and beside it exactly these fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadFile {
+    /// The part that is the file.
+    pub part: String,
+    /// The fields, each once, with the value it must have. `None`: any value.
+    pub fields: Vec<(String, Option<String>)>,
+}
+
+impl ReadFile {
+    fn holds(&self, body: &Body) -> bool {
+        let Body::Multipart(parts) = body else {
+            return false;
+        };
+        let (files, fields): (Vec<&Part>, Vec<&Part>) =
+            parts.iter().partition(|p| p.file_name.is_some());
+        matches!(files.as_slice(), [file] if file.name == self.part)
+            && fields.len() == self.fields.len()
+            && self.fields.iter().all(|(name, value)| {
+                fields.iter().any(|f| {
+                    f.name == *name
+                        && f.content_type.is_none()
+                        && value.as_ref().is_none_or(|v| f.bytes == v.as_bytes())
+                })
+            })
+    }
 }
 
 /// A call that changes something in the service. It passes only while the access is `act`.
@@ -1072,6 +1103,31 @@ impl Calls {
             method,
             path: path.to_string(),
             body: None,
+            file: None,
+        });
+        self
+    }
+
+    /// A call that sends a file and only has it read: a multipart body with one file, in the part
+    /// `file`, and exactly these fields beside it. It goes before an act at the same path.
+    pub fn read_file(
+        mut self,
+        method: Method,
+        path: &str,
+        file: &str,
+        fields: &[(&str, Option<&str>)],
+    ) -> Calls {
+        self.reads.push(ReadCall {
+            method,
+            path: path.to_string(),
+            body: None,
+            file: Some(ReadFile {
+                part: file.to_string(),
+                fields: fields
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.map(str::to_string)))
+                    .collect(),
+            }),
         });
         self
     }
@@ -1087,6 +1143,7 @@ impl Calls {
             method,
             path: path.to_string(),
             body: Some(rule),
+            file: None,
         });
         self
     }
@@ -1764,6 +1821,14 @@ impl Allowlist {
         if !rule.read_only {
             return Ok((parsed, rule, Class::Own));
         }
+        let read_file = rule.reads.iter().any(|call| {
+            call.method == method
+                && path_is(&call.path, &path)
+                && call.file.as_ref().is_some_and(|sent| sent.holds(body))
+        });
+        if read_file {
+            return Ok((parsed, rule, Class::Read));
+        }
         if let Some(act) = rule
             .acts
             .iter()
@@ -1796,6 +1861,7 @@ impl Allowlist {
         let reads = rule.reads.iter().any(|call| {
             call.method == method
                 && path_is(&call.path, &path)
+                && call.file.is_none()
                 && call.body.as_ref().is_none_or(|said| said.allows(body))
         });
         if reads {

@@ -115,6 +115,11 @@ RUN --mount=type=cache,id=singularr-site-cargo-registry,target=/usr/local/cargo/
     mkdir -p target/release \
     && cargo leptos build --release --frontend-only --cargo-locked \
     && bash tools/leptos_budget.sh target/site/pkg target/release/hash.txt
+# The step runner's rules: Singularr puts them into the plugin a person installs in Tdarr.
+RUN --mount=type=cache,id=singularr-site-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=singularr-site-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    cargo build --profile wasm-release --locked -p singularr-runner --target wasm32-unknown-unknown \
+    && cp target/wasm32-unknown-unknown/wasm-release/singularr_runner.wasm target/step-runner.wasm
 
 FROM toolchain AS check
 RUN rustup component add --toolchain "${RUSTUP_TOOLCHAIN}" rustfmt clippy
@@ -240,6 +245,8 @@ COPY --from=builder --chown=10001:10001 /build/rules /app/rules
 COPY --from=builder --chown=10001:10001 /build/web /app/web
 COPY --from=site --chown=10001:10001 /build/target/release/hash.txt /app/hash.txt
 COPY --from=site --chown=10001:10001 /build/target/site /app/site
+# The step runner's rules, which the plugin for Tdarr is made from.
+COPY --from=site --chown=10001:10001 /build/target/step-runner.wasm /app/step-runner.wasm
 
 # glibc gives each busy thread a malloc arena of up to 64 MiB and keeps what an arena once held;
 # two arenas keep a long-running process from growing one arena at a time.

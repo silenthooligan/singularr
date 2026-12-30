@@ -202,7 +202,10 @@ fn the_types_and_groups_are_data() {
                     | "radarr"
                     | "sonarr"
                     | "qbittorrent"
+                    | "transmission"
+                    | "deluge"
                     | "sabnzbd"
+                    | "nzbget"
                     | "plex"
                     | "jellyfin"
                     | "emby"
@@ -302,8 +305,7 @@ fn provider_health_requires_a_test_and_uses_the_latest_result() {
 }
 
 /// The five download clients are types of one group, each read, any number of each, each with
-/// the sign-in its program takes. qBittorrent and SABnzbd add a release; the others change
-/// nothing.
+/// the sign-in its program takes. Each adds a release, and a torrent client removes one.
 #[test]
 fn the_download_clients_are_types_of_one_group() {
     let kinds = kinds();
@@ -341,12 +343,11 @@ fn the_download_clients_are_types_of_one_group() {
         );
         assert!(k.available && !k.reads.is_empty(), "{id}");
         let writes: &[&str] = match id {
-            "qbittorrent" => &[
+            "sabnzbd" | "nzbget" => &["Add a release"],
+            _ => &[
                 "Add a release",
                 "Remove a finished or failed download with its files",
             ],
-            "sabnzbd" => &["Add a release"],
-            _ => &[],
         };
         assert_eq!(k.writes, writes, "{id}");
         assert_eq!(

@@ -765,6 +765,22 @@ pub(super) async fn moved(
         .execute(&mut *conn)
         .await?;
     }
+    if let Some(folder) = &change.folder {
+        let (from, to) = (folder.from.display(), folder.to.display());
+        let (from, to) = (format!("{from}/"), format!("{to}/"));
+        let (from, to) = if undo { (to, from) } else { (from, to) };
+        // Whatever it holds went along: what was written, and what waits to be.
+        sqlx::query(
+            "UPDATE library_subtitles SET
+                video=$2||substr(video,length($1)+1),
+                path=CASE WHEN starts_with(path,$1) THEN $2||substr(path,length($1)+1) ELSE path END
+             WHERE starts_with(video,$1) AND state IN ('waiting','written','removing','left_out')",
+        )
+        .bind(from)
+        .bind(to)
+        .execute(&mut *conn)
+        .await?;
+    }
     for file in &change.files {
         let from = file.from.display().to_string();
         let Some(to) = &file.to else {

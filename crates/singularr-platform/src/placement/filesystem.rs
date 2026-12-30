@@ -433,6 +433,11 @@ pub(super) fn simulate_remount(job: Option<&Path>) {
     DIFFERENT_JOB.with(|slot| slot.set(identity));
 }
 
+/// Whether two open folders lie on different mounts: Linux renames nothing between them.
+pub(super) fn mount_differs(a: &File, b: &File) -> io::Result<bool> {
+    Ok(different_mount(mount_key(a)?, mount_key(b)?))
+}
+
 /// A job lock can predate the final path walk. Even the same root inode can be
 /// reopened on a new mount. Check the two handles actually used for publication.
 pub(super) fn check_journal_mount(job: &File, parent: &File) -> io::Result<()> {
@@ -469,10 +474,28 @@ pub(super) fn check_mount(
     Ok(())
 }
 
+/// Whether the worker may give a file one more name. Linux refuses it for a file of another
+/// owner that the worker may not both read and write (`fs.protected_hardlinks`).
+fn may_link(parent: &File, name: &OsStr, file: &File) -> io::Result<bool> {
+    use rustix::fs::{Access, accessat};
+    let guarded = std::fs::read_to_string("/proc/sys/fs/protected_hardlinks")
+        .map_or(true, |on| on.trim() != "0");
+    Ok(!guarded
+        || file.metadata()?.uid() == rustix::process::geteuid().as_raw()
+        || accessat(
+            parent,
+            name,
+            Access::READ_OK | Access::WRITE_OK,
+            AtFlags::EACCESS,
+        )
+        .is_ok())
+}
+
 /// The import check, before an import's act: the source a regular file under a staging root,
 /// the destination's nearest folder under a library root, on the root's mount, with no more
 /// missing folders than the placement may make, its slot empty, the worker able to write there,
-/// and room for `bytes`.
+/// and room for `bytes`. A hard link needs no room: the source must be on the same mount, and one
+/// the worker may link.
 /// Each refusal in the words the import shows. It opens, reads and writes nothing else.
 pub(super) fn check_import(
     roots: &WriterRoots,
@@ -480,6 +503,7 @@ pub(super) fn check_import(
     destination: &Path,
     bytes: u64,
     folders: u8,
+    link: bool,
 ) -> io::Result<()> {
     let refused = |words: &str| Error::new(io::ErrorKind::InvalidInput, words.to_string());
     let staged = match locate(&roots.staging, source) {
@@ -489,7 +513,8 @@ pub(super) fn check_import(
         }
         Err(_) => return Err(refused("Download folder not mapped")),
     };
-    regular(&staged.parent, staged.name).map_err(|_| refused("Download not readable"))?;
+    let input =
+        regular(&staged.parent, staged.name).map_err(|_| refused("Download not readable"))?;
     let unavailable = || refused("Library folder unavailable");
     let name = destination
         .file_name()
@@ -515,6 +540,15 @@ pub(super) fn check_import(
         AtFlags::EACCESS,
     )
     .map_err(|_| refused("Library not writable"))?;
+    if link {
+        if different_mount(mount_key(&staged.parent)?, mount_key(&nearest)?) {
+            return Err(refused(super::LINK_MOUNT));
+        }
+        if !may_link(&staged.parent, staged.name, &input)? {
+            return Err(refused(super::LINK_OWNER));
+        }
+        return Ok(());
+    }
     let space = rustix::fs::fstatvfs(&nearest).map_err(|_| unavailable())?;
     if space.f_bavail.saturating_mul(space.f_frsize) < bytes {
         return Err(refused("Not enough space"));
@@ -673,12 +707,8 @@ fn preserve_access(original: &File, ready: &File) -> io::Result<()> {
 /// The first words of a refusal about the placement's source: the download, or a processed file.
 pub(super) const SOURCE_UNREADABLE: &str = "Source unreadable";
 
-fn ensure_staged(
-    job: &File,
-    roots: &WriterRoots,
-    path: &Path,
-    output: &Content,
-) -> io::Result<File> {
+fn ensure_staged(job: &File, roots: &WriterRoots, request: &Placement) -> io::Result<File> {
+    let output = &request.output;
     if let Some(file) = present(job, "ready".as_ref())? {
         if &Content::read(&file)? != output {
             return Err(Error::other("retained output changed"));
@@ -689,13 +719,17 @@ fn ensure_staged(
     // The source's side in the worker's words: a refusal here is about the placement's source
     // (an import's download, a processed file), never the library.
     let unreadable = |e: Error| Error::new(e.kind(), format!("{SOURCE_UNREADABLE}: {e}"));
-    let source = locate(&roots.staging, path).map_err(unreadable)?;
+    let source = locate(&roots.staging, &request.staged).map_err(unreadable)?;
     let input = regular(&source.parent, source.name).map_err(unreadable)?;
     let staged = (|| {
-        // A clone where the filesystem can, a copy otherwise: the staged file is only read.
-        let candidate = create(job, "output.tmp")?;
-        clone_or_copy(&input, &candidate)?;
-        candidate.sync_all()?;
+        if request.link {
+            link_staged(&source, job)?;
+        } else {
+            // A clone where the filesystem can, a copy otherwise: the staged file is only read.
+            let candidate = create(job, "output.tmp")?;
+            clone_or_copy(&input, &candidate)?;
+            candidate.sync_all()?;
+        }
         let checked = regular(job, "output.tmp".as_ref())?;
         if &Content::read(&checked)? != output {
             return Err(Error::other(
@@ -711,6 +745,22 @@ fn ensure_staged(
         job.sync_all()?;
     }
     staged
+}
+
+/// One more name of the staged file, in the journal. Its bytes, owner and mode stay untouched.
+fn link_staged(source: &Location<'_>, job: &File) -> io::Result<()> {
+    linkat(
+        &source.parent,
+        source.name,
+        job,
+        "output.tmp",
+        AtFlags::empty(),
+    )
+    .map_err(|e| match e {
+        Errno::XDEV | Errno::MLINK | Errno::OPNOTSUPP => refused(super::LINK_MOUNT),
+        Errno::PERM | Errno::ACCESS => refused(super::LINK_OWNER),
+        e => e.into(),
+    })
 }
 
 // A download can share the old inode through a hard link or an already-open writable handle.
@@ -834,6 +884,18 @@ fn reclaim_unpublished(
     if snapshot.is_none() && ready.is_none() {
         return Ok(());
     }
+    // A hard link's name in the journal goes while the download has its own: nothing goes with it.
+    if request.link && snapshot.is_none() {
+        let staged = locate(&roots.staging, &request.staged)?;
+        if let Some(file) = &ready
+            && same_file(file, &regular(&staged.parent, staged.name)?)?
+            && !published(job, dest)?
+        {
+            remove_partial(job, "ready")?;
+            job.sync_all()?;
+        }
+        return Ok(());
+    }
     let preparing = present(job, "preparing".as_ref())?.is_some();
     // An older/rolled-back replacement can also be recognized by its approved original back
     // in place and its absent recovery entry. Copies and empty-slot installs have no such proof.
@@ -861,7 +923,7 @@ fn reclaim_unpublished(
         None
     };
     let staged_version = if let Some(file) = &ready {
-        if file.metadata()?.nlink() != 1 {
+        if !request.link && file.metadata()?.nlink() != 1 {
             return Ok(());
         }
         if let Some(current) = present(&dest.parent, dest.name)?
@@ -871,6 +933,10 @@ fn reclaim_unpublished(
         }
         let staged = locate(&roots.staging, &request.staged)?;
         let source = regular(&staged.parent, staged.name)?;
+        // A second name goes only while the download still has the first.
+        if request.link && !same_file(file, &source)? {
+            return Ok(());
+        }
         let version = source.metadata()?;
         if Content::read(&source)? != request.output || Content::read(file)? != request.output {
             return Ok(());
@@ -1062,10 +1128,19 @@ fn drop_recorded_output(job: &File, request: &Placement) {
 
 /// An install into an empty slot whose link failed: its copy has no other name and nothing reads
 /// it (a Place sent again copies anew), so the journal keeps none of it. A copy with another name
-/// stays. The link's error is the answer whatever the removal does.
-fn drop_unlinked(job: &File, ready: &File, request: &Placement) {
+/// stays. A hard link's name in the journal goes while the download still has its own. The link's
+/// error is the answer whatever the removal does.
+fn drop_unlinked(roots: &WriterRoots, job: &File, ready: &File, request: &Placement) {
+    let unused = || -> io::Result<bool> {
+        if !request.link {
+            return Ok(ready.metadata()?.nlink() == 1);
+        }
+        let staged = locate(&roots.staging, &request.staged)?;
+        let dest = locate(&roots.libraries, &request.destination)?;
+        Ok(same_file(ready, &regular(&staged.parent, staged.name)?)? && !published(job, &dest)?)
+    };
     let dropped = (|| -> io::Result<()> {
-        if ready.metadata()?.nlink() == 1 {
+        if unused()? {
             remove_partial(job, "ready")?;
             job.sync_all()?;
         }
@@ -1644,6 +1719,9 @@ fn place_or_resume(
     {
         return Err(Error::other("invalid staging and library destinations"));
     }
+    if request.link && request.mode != Destination::Replace {
+        return Err(Error::other("only an import is placed as a hard link"));
+    }
     // A library file's name, never the journal's: checked before any folder is made.
     if [&request.original, &request.destination]
         .iter()
@@ -1757,7 +1835,7 @@ fn place_locked(
         drop_recorded_output(job, request);
         return Ok(recorded);
     }
-    let ready = ensure_staged(job, roots, &request.staged, &request.output)?;
+    let ready = ensure_staged(job, roots, request)?;
     if let Some(current) = present(&dest.parent, dest.name)? {
         if same_file(&current, &ready)? {
             if finished {
@@ -1792,7 +1870,10 @@ fn place_locked(
                     "library original differs from the approved file",
                 ));
             }
-            preserve_access(&old, &ready)?;
+            // A hard link has the download's owner and mode: a change here would change those.
+            if !request.link {
+                preserve_access(&old, &ready)?;
+            }
             snapshot_original(backup, &old, expected)?;
             begin_library_write(job)?;
             // Refuse unsupported no-replace operations before modifying other directory entries.
@@ -1826,7 +1907,9 @@ fn place_locked(
         }
         // An empty slot has no original from which to inherit access: the folder says who reads.
         // The configured worker group is also the selected library's reader group.
-        open_as(&dest.parent, &ready)?;
+        if !request.link {
+            open_as(&dest.parent, &ready)?;
+        }
     }
     // For a renamed edition, recheck the old name as well. Retain the original on any conflict.
     if request.mode != Destination::CopyToFolder
@@ -1844,7 +1927,7 @@ fn place_locked(
         if request.expected.is_some() && request.mode != Destination::CopyToFolder {
             restore(backup, original)?;
         } else if request.expected.is_none() {
-            drop_unlinked(job, &ready, request);
+            drop_unlinked(roots, job, &ready, request);
         }
         return Err(e.into());
     }

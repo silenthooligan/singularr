@@ -133,7 +133,16 @@ NATIVE_TITLES = [
     {"id": 130, "tmdb": 610, "file": 464, "title": "Captions", "year": 2007,
      "name": "Captions.2007.720p.mkv", "size": "128x96", "template": "remove-image-subtitles"},
 ]
-for _t in NATIVE_TITLES:
+# The step runner's titles: a film whose German dub plays first beside its English original, with a
+# commentary, English lines in full, an unmarked track of the foreign lines alone, and pictures.
+OWN_TITLES = [
+    {"id": 131, "tmdb": 611, "file": 465, "title": "Dubbed", "year": 2008,
+     "name": "Dubbed.2008.720p.mkv", "size": "320x240"},
+    {"id": 132, "tmdb": 612, "file": 466, "title": "Capped", "year": 2009,
+     "name": "Capped.2009.720p.mkv", "size": "320x240"},
+]
+ALL_TITLES = NATIVE_TITLES + OWN_TITLES
+for _t in ALL_TITLES:
     _t["folder"] = f"{LIBRARY}/{_t['title']} ({_t['year']})"
 
 # A Radarr for the native runs' hand-back, standard library only, run in the Tdarr container: it
@@ -261,6 +270,31 @@ def bitmap_subtitle():
     ])
 
 
+def dubbed_film(inside, path, size):
+    """The step runner's film: 6 s of video, the dub, the original, a commentary and three subtitles."""
+    def lines(count):
+        return "".join(f"{n + 1}\n00:00:0{n // 8},{n % 8 * 120:03d} --> 00:00:0{n // 8},{n % 8 * 120 + 100:03d}\nLine {n}\n\n"
+                       for n in range(count))
+
+    inside("python3", "-c", "import sys; open('/tmp/image.sup','wb').write(bytes.fromhex(sys.stdin.read()))",
+           stdin=bitmap_subtitle().hex())
+    inside("sh", "-c", "cat > /tmp/full.srt", stdin=lines(40))
+    # The runner flags a track of foreign lines from five cues on.
+    inside("sh", "-c", "cat > /tmp/foreign.srt", stdin=lines(6))
+    sound = [x for hz in (410, 520, 300) for x in ("-f", "lavfi", "-i", f"sine=frequency={hz}:sample_rate=48000")]
+    inside("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=24", *sound,
+           "-i", "/tmp/full.srt", "-i", "/tmp/foreign.srt", "-i", "/tmp/image.sup",
+           *[x for n in range(7) for x in ("-map", str(n))], "-t", "6",
+           "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "2M", "-c:s", "copy",
+           "-c:a:0", "ac3", "-b:a:0", "448k", "-ac:a:0", "6", "-c:a:1", "flac", "-ac:a:1", "6",
+           "-c:a:2", "aac", "-ac:a:2", "2",
+           "-metadata:s:a:0", "language=ger", "-disposition:a:0", "default",
+           "-metadata:s:a:1", "language=eng", "-disposition:a:1", "0",
+           "-metadata:s:a:2", "language=eng", "-metadata:s:a:2", "title=Commentary", "-disposition:a:2", "0",
+           "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=eng", "-metadata:s:s:2", "language=eng",
+           "-disposition:s:0", "0", "-disposition:s:1", "0", "-disposition:s:2", "0", path)
+
+
 def fixture_library(sql):
     # A start without the fixture manager can prune its unconfigured library.
     # Each catalog fixture supplies its own parent row.
@@ -273,6 +307,9 @@ def native_setup(inside, sql, td):
     from Radarr. The fixture Radarr is started in the Tdarr container, on 127.0.0.1:7878 of the
     network Singularr shares."""
     inside("mkdir", "-p", LIBRARY)
+    for t in OWN_TITLES:
+        inside("mkdir", "-p", t["folder"])
+        dubbed_film(inside, t["folder"] + "/" + t["name"], t["size"])
     for t in NATIVE_TITLES:
         inside("mkdir", "-p", t["folder"])
         rate = "2" if t["size"] == "3840x2160" else "12"
@@ -291,7 +328,7 @@ def native_setup(inside, sql, td):
     fixture_library(sql)
     # The rows as Radarr's sync writes them (a movie's key is movie:tmdb:<id>), so the sync from
     # the fixture Radarr updates these rows and makes no second title of the same movie.
-    for t in NATIVE_TITLES:
+    for t in ALL_TITLES:
         size = int(inside("stat", "-c", "%s", t["folder"] + "/" + t["name"]))
         sql(f"""
             INSERT INTO titles (ext_key,kind,tmdb_id,title,sort_title,year,original_language)
@@ -307,7 +344,7 @@ def native_setup(inside, sql, td):
         """)
     inside("sh", "-c", "cat > /tmp/fixture_radarr.py", stdin=FIXTURE_RADARR)
     inside("sh", "-c", "cat > /tmp/fixture_radarr.json",
-           stdin=json.dumps({"movies": NATIVE_TITLES, "quality": QUALITY}))
+           stdin=json.dumps({"movies": ALL_TITLES, "quality": QUALITY}))
     docker("exec", "-d", td, "sh", "-c",
            "python3 /tmp/fixture_radarr.py /tmp/fixture_radarr.json > /tmp/fixture_radarr.log 2>&1")
     wait("the fixture Radarr", lambda: json.loads(inside(
@@ -453,6 +490,116 @@ done""", check=False), flush=True)
             assert not again["canRun"] and again["plan"]["reason"] == reason, (key, again)
             print(f"PASS stock template {key} skipped its own output", flush=True)
         print(f"PASS stock template {key} placed: {result}", flush=True)
+
+
+def step_plugin(inside):
+    """The step runner's versions in Tdarr's catalog of local plugins."""
+    ask = json.dumps({"data": {"pluginType": "Local", "string": "singularrStep"}})
+    found = json.loads(inside("curl", "-fsS", "-X", "POST", "-H", "content-type: application/json",
+                              "--data-binary", "@-", "http://127.0.0.1:8266/api/v2/search-flow-plugins", stdin=ask))
+    return [p["version"] for p in found[0] if p["pluginName"] == "singularrStep"]
+
+
+def install_runner(inside, td, plugin, place):
+    """The step runner as a person installs it: the file Singularr offers, at the place it names."""
+    assert step_plugin(inside) == [], "the stock image has the plugin"
+    path = "/app/server/Tdarr/Plugins/" + place
+    inside("mkdir", "-p", os.path.dirname(path))
+    inside("tee", path, stdin=plugin)
+    inside("chown", "-R", "10001:10001", "/app/server/Tdarr/Plugins/FlowPlugins/LocalFlowPlugins")
+    try:
+        wait("the step runner without a restart", lambda: step_plugin(inside), 20)
+        print("Tdarr found the step runner without a restart", flush=True)
+    except RuntimeError:
+        docker("restart", td)
+        wait("Tdarr after its restart", lambda: json.loads(inside(
+            "curl", "-fsS", "http://127.0.0.1:8266/api/v2/get-nodes")))
+        print(f"Tdarr found the step runner after a restart: {wait('the step runner', lambda: step_plugin(inside))}",
+              flush=True)
+
+
+def runner_flows(owner, inside, report):
+    """The step runner on stock Tdarr, through Singularr's own runs: what Tdarr's plugins cannot make.
+    A film goes through every kind of step; a second one through a capped encode with its audio kept."""
+    def streams(path):
+        out = json.loads(inside("ffprobe", "-v", "error", "-show_entries",
+                                "stream=codec_name,codec_type,pix_fmt,channels:stream_tags=language,title"
+                                ":stream_disposition=default,forced", "-of", "json", path))["streams"]
+        return [(s["codec_name"], (s.get("tags") or {}).get("language"), s.get("channels") or s.get("pix_fmt"),
+                 s["disposition"]["default"], s["disposition"]["forced"]) for s in out]
+
+    seen = wait("the step runner in Singularr", lambda: owner("processing/flows")["controller"]["stepRunner"]["fits"]
+                and owner("processing/flows")["controller"], 90)
+    assert seen["runner"] and seen["stepRunner"]["installed"] == seen["stepRunner"]["version"], seen
+    verify = {"kind": "verify", "health": "thorough", "video_coverage": 0.9, "tracks_agree": {"share": 0.05}}
+    flows = {
+        "own-every": [
+            {"kind": "check", "when": {"file": {"max_size_gb": 0.000001}}, "then": "skip", "reason": "Tiny"},
+            {"kind": "choose_by_probe", "probe": {"codec": "hevc", "quality": {"cq": 30}}, "threshold_kbps": 90000,
+             "clean": {"codec": "hevc", "quality": {"qp": 30}, "bit_depth": 10},
+             "grainy": {"codec": "hevc", "quality": {"vbr_kbps": 300, "peak_kbps": 500}}},
+            {"kind": "audio", "default": "original", "languages": "original", "codec": "opus",
+             "compat": {"codec": "ac3", "channels": "5.1", "kbps": 448}, "commentary": "drop"},
+            {"kind": "subtitles", "keep_text": ["eng"], "drop_bitmap": True, "flag_forced": True, "retry_without": True},
+            {"kind": "container", "format": "mkv"}, verify],
+        "own-capped": [
+            {"kind": "video", "codec": "hevc", "quality": {"cq": 28}, "cap": {"of_source": 0.7}},
+            {"kind": "audio", "codec": "copy", "commentary": "drop",
+             "compat": {"codec": "aac", "channels": "2.0", "kbps": 128}},
+            {**verify, "health": "quick"}],
+    }
+    want = {
+        "own-every": [("hevc", None, "yuv420p10le", None, 0), ("opus", "eng", 6, 1, 0), ("ac3", "eng", 6, 0, 0),
+                      ("subrip", "eng", None, 0, 0), ("subrip", "eng", None, 0, 1)],
+        "own-capped": [("hevc", None, "yuv420p", None, 0), ("ac3", "ger", 6, 1, 0), ("aac", "ger", 2, 0, 0),
+                       ("flac", "eng", 6, 0, 0), ("subrip", "eng", None, 0, 0), ("subrip", "eng", None, 0, 0),
+                       ("hdmv_pgs_subtitle", "eng", None, 0, 0)],
+    }
+    for (key, steps), t in zip(flows.items(), OWN_TITLES):
+        print(f"Checking the step runner's flow {key}", flush=True)
+        at = "processing/flows/" + key
+        saved = owner(at, {"key": key, "name": "Runner " + key, "steps": steps, "output": {"to": "in_place"}}, "PUT")
+        assert saved["draft"] is False, saved
+        card = owner(at + "/tdarr")
+        assert card["apply"]["enabled"], card.get("writtenError") or card["apply"]
+        nodes = [n for n in card["written"]["flow"]["flowPlugins"] if n["pluginName"] == "singularrStep"]
+        assert [n["inputsDB"] for n in nodes] == [{"step": str(i)} for i in range(len(nodes))], nodes
+        owner(at + "/apply", {"hash": card["apply"]["hash"]}, "POST")
+        wait(f"{key} applied", lambda: owner(at + "/tdarr")["state"] == "available", seconds=120)
+        path = t["folder"] + "/" + t["name"]
+        print("before", streams(path), flush=True)
+        ask = {"service": "tdarr", "flow": key, "title": f"movie-{t['tmdb']}", "file": t["name"]}
+        plan = owner("processing/plans", ask, "POST")
+        assert plan["canRun"], (key, plan.get("why"), plan.get("plan"))
+
+        def ran(state, **more):
+            started, states = owner("processing/runs", {**ask, **more}, "POST")["run"], []
+            try:
+                return run_detail(owner, started, state, seconds=300, seen=states)
+            except (AssertionError, RuntimeError):
+                report(started, key, states)
+                raise
+
+        if key == "own-every":
+            # A trial first: encoded beside the queue file, compared, and the library's file untouched.
+            assert plan["canTrial"], plan
+            before = streams(path)
+            tried = ran("checked", trial=True)
+            assert tried["comparison"]["verified"] is True, tried["comparison"]
+            assert tried["canRemoveFiles"] and streams(path) == before, tried
+            left = owner(f"processing/runs/{tried['run']['id']}/remove-files", None, "POST")
+            print(f"PASS stock Tdarr 3.10.00 trial of {key}: verified, compared, files removed; "
+                  f"{json.dumps(left)[:160]}", flush=True)
+        detail = ran("placed")
+        done = [(x["kind"], x["state"]) for x in detail["steps"]]
+        # Placement is Singularr's own last step.
+        assert all(state == "done" for _, state in done), done
+        assert "step runner" in json.dumps(detail["steps"][0]["evidence"]), detail["steps"][0]
+        got = streams(path)
+        print(f"after {got}; steps {[k for k, _ in done]}", flush=True)
+        # Which video track is marked default is the file's own affair.
+        assert [(a, b, c, None if a == "hevc" else d, e) for a, b, c, d, e in got] == want[key], (got, want[key])
+        print(f"PASS stock Tdarr 3.10.00 ran {key} in the step runner and placed it", flush=True)
 
 
 def check(image):
@@ -798,10 +945,17 @@ assert result.returncode != 0, "fixture was still decodable"
         assert live["document"]["folder"] == "/stock/pinned-queue/health-pinned", live
         print("PASS stock Tdarr pinned controller and library template", flush=True)
         stage[0] = "the native runs' setup"
+        # The step runner goes into Tdarr as a person puts it there: downloaded from Singularr.
+        place = owner("processing/flows")["controller"]["stepRunner"]
+        assert place["installed"] is None and not place["fits"], place
+        plugin = inside("curl", "-fsS", "--max-time", "30", "-H", "x-auth-request-email: owner@example.com",
+                        "-H", "x-edge-token: " + edge, "http://127.0.0.1:3000/api/v1/processing/step-runner")
+        print(f"The step runner {place['version']}: {len(plugin)} characters for {place['path']}", flush=True)
         # The native runs hand back to a manager and are placed by the placement worker: the
         # fixture Radarr, the worker with the library and the queue as its roots, and Singularr
         # again with both (its database and settings stay).
         docker("rm", "-f", app)
+        install_runner(inside, td, plugin, place["path"])
         native_setup(inside, sql, td)
         inside("mkdir", "-p", "/stock/placement")
         inside("sh", "-c", "cat > /stock/placement/roots.json",
@@ -826,6 +980,8 @@ assert result.returncode != 0, "fixture was still decodable"
                   "-e", "RADARR_ACCESS=import-file")
         stage[0] = "the native runs"
         native_flows(owner, inside, report_run)
+        stage[0] = "the step runner's runs"
+        runner_flows(owner, inside, report_run)
     except BaseException as err:
         failed(err)
         raise

@@ -597,7 +597,11 @@ async fn the_api_asks_for_a_caller_and_answers_in_problems() {
     // The configured integrations, then the metadata providers.
     let listed = listed["integrations"].as_array().unwrap().clone();
     assert_eq!(
-        listed.iter().filter(|i| i["group"] != "metadata").count(),
+        listed
+            .iter()
+            .filter(|i| !["metadata", "subtitles", "speech", "ai"]
+                .contains(&i["group"].as_str().unwrap()))
+            .count(),
         4
     );
     assert_eq!(listed[0]["type"], "radarr");

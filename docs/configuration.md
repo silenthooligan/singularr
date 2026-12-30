@@ -116,6 +116,8 @@ SINGULARR_NATIVE_SHOW_ROOT=/library/shows
 SINGULARR_NATIVE_DOWNLOAD_ROOT=/downloads/complete
 ```
 
+A download client in a container of its own can name the same folder by another path, `/data/complete` for example. Leave it as it is. The first finished download shows Singularr where the client's folder lies, by its name and size, and the pair then stands on the client in **Settings → Integrations**. The files must be in the completed downloads folder or in a folder directly below it.
+
 Mount those folders into the `singularr` service. For example, place the following in `compose.storage.yml` alongside the standard `docker-compose.yml`. Replace the three source paths with existing host directories. Singularr only reads them: the [placement worker](#place-a-native-import) is the one process that writes in a library managed by Singularr, so mount all three read-only. Give the container user (UID 10001 in the standard image) read access to those host folders.
 
 ```yaml
@@ -230,11 +232,30 @@ Then open **Settings → Integrations → Placement worker** and select **Test**
 - Keep the destination on the same mount as its library root. If a folder inside the library is mounted separately, add that mount as a separate library root. The worker checks mount IDs when Linux provides them, including for bind mounts. Without mount IDs it checks device numbers only, so a bind mount on the same device can pass this check and fail when the worker links the file.
 - If the worker reports **Placement mount changed**, verify the library and its recovery folder point to the intended mount. Restore that mount before restarting the worker. A pending job stays in its journal while the mounts disagree. Restart can recognize a published copy or resume recovery after displacement. For an unpublished file the controller can retry automatically. After three refusals, review the cause before selecting Retry. Keep the source and journal intact.
 - The placement is sent once. After a restart of either process, Singularr asks the worker for the same placement's receipt, and the worker answers with the file it placed: one file and one receipt, whichever process stopped.
-- The placed file has one name. The worker keeps a small record of each placement in `.singularr-recovery` inside the library, but no second name or copy of the file, so deleting the file from the library frees its space.
+- The placed file has one name. The worker keeps a small record of each placement in `.singularr-recovery` inside the library, but no second name or copy of the file, so deleting the file from the library frees its space. A hard link is the exception: its space is free once the download client has deleted its file too.
 - A download that changed after it was examined is examined again and placed as it is. Each file stands for itself: a file already placed keeps its place and its receipt, and only the files that changed are examined again. When the download is then removed, the import fails with **Download removed** and its timeline says which files were placed and which were not; the placed files stay in the library.
 - A placed file that reads back otherwise stays where it is, and the import fails with **Placed file differs** once no other file of it is being placed. The files placed beside it keep their receipts.
 - A grab asked for with an API key is placed only while the key's **Acquire** grant includes the placement worker's `place` action. A key that lacks it leaves the import waiting with **Not in the key's grants**. A key's Retry of an import needs that action too, unless the import is already placed, and so does a key's **Use current settings** while the import is Decided or Named.
-- Remote path mapping between the download client, the worker and Singularr is not supported: mount each folder at the same path in every container.
+- Mount the downloads and the library at the same paths in Singularr and in the worker. The download client may use other paths.
+
+#### Copy or hard link
+
+**Settings → Libraries → Imported files** says how a download gets into the library.
+
+- **Copy** is the default. On ZFS, Btrfs and XFS the worker shares the data blocks where the file system can, so the copy takes no space until one of the two changes. On other file systems a torrent that is still shared takes its space twice.
+- **Hard link** gives the download's file a second name in the library, on every Linux file system, and takes no more space. The torrent goes on sharing the same file.
+
+A hard link has two conditions. If one is not met, the import waits and says so. Singularr never copies instead.
+
+- The downloads and the library are one mount in the worker. Two mounts of the same disk count as two, so mount their common parent once. The worker then needs write access to that parent. For example, mount `/srv/media` at `/media` and list the folders in `roots.json`:
+
+  ```json
+  {"libraries": ["/media/movies", "/media/shows"], "staging": ["/media/downloads"]}
+  ```
+
+- The worker owns the downloaded files, or may read and write them. The simplest way is to run it as the user of the download client.
+
+Both names are one file. The library's file keeps the owner and permissions the download client gave it, so Plex and the other readers need access to those. Whatever changes the file under one name changes it under the other. Do not let another program edit the library's files in place while the torrent is shared. Singularr always puts a new file in place of the old one, so its own processing and upgrades leave the torrent as it was.
 
 Once each file is placed, Singularr reads it in the library's folder: what is in it, which title it is and the subtitle files beside it. The import then closes as **In the library** and its request is Available. No media server is needed for that. When the library is linked to one (Plex, Jellyfin or Emby), Singularr asks it to scan the new file's folder, once the integration's action **Scan a library folder** has write access in **Settings → Integrations**. Jellyfin and Emby do not know the folder of a library that never held a title: for its first files, all of the server's libraries are scanned.
 
@@ -258,8 +279,8 @@ Open **Download clients** in the sidebar. Select a client in the installation gu
 
 | What you want | Where to do it | How to check it |
 | --- | --- | --- |
-| Send a torrent or Usenet download | Run qBittorrent or SABnzbd separately and enable its web interface. Use an address reachable from Singularr. | Open the service under **Settings → Integrations** and run **Test**. |
-| Read an existing queue | Choose the matching client. Transmission, Deluge and NZBGet support queue monitoring. | Confirm the service reports the expected queue. |
+| Send a torrent or Usenet download | Run qBittorrent, Transmission or Deluge for torrents, SABnzbd or NZBGet for Usenet, and enable its web interface. Use an address reachable from Singularr. | Open the service under **Settings → Integrations** and run **Test**. |
+| Read an existing queue | Choose the matching client and leave its actions off: Singularr shows the queue and sends nothing. | Confirm the service reports the expected queue. |
 | Configure a client on the server | Use **Copy configuration** for the example entry. Set the real address, uncomment the user line if needed and keep the credential in the workspace environment. Recreate the workspace with its usual Compose files. | Confirm the service appears with the expected ID. Test checks the connection. Send access is a separate choice. |
 | Verify a Singularr library | Under **Who handles downloads?**, select the library. Check the protocol, category and completed folder. Review the import destination and placement worker. | Confirm that one importer owns the destination. Try a single approved release in an isolated library. |
 | Keep Radarr or Sonarr | Set up the download client in that manager. A direct Singularr connection can show the queue. | Check **Managed by** before enabling automation. |
@@ -425,6 +446,12 @@ cache = "/media/transcode-cache"
 
 To exercise both modes against the built image, run `python3 tools/test_stock_tdarr.py singularr:local` from the repository on a Linux Docker host. The check creates a temporary catalog, node and synthetic files. It verifies both passing modes, a hard decoding failure, the job reports and the original file digests, a native conversion and a flow of two variants, then removes its containers and volumes.
 
+## See everything that runs by itself
+
+**Automations** in the desktop menu lists what Singularr does without being asked: the automatic searches, import lists, subtitles, processing rules, cleanup and what becomes of downloads. Each row shows its state, when it works, what it does and what it did lately. **Needs attention** shows what is turned on and cannot work, with the reason. A row opens its page. Only the owner sees Automations.
+
+A processing rule can be turned on and off there. A rule set to **On request** shows the call another tool sends to start it, such as a home automation or a script. The API guide has the details.
+
 ## Convert with Tdarr's own plugins
 
 Without a toolkit launcher, Singularr writes a flow of Tdarr's Community plugins when every step can be made with them. The flow is no draft, and Apply writes it like any other.
@@ -437,7 +464,7 @@ Without a toolkit launcher, Singularr writes a flow of Tdarr's Community plugins
 | Container | Write MKV or MP4. |
 | Verify | Tdarr's health check, quick or thorough, on the output. |
 
-A setting outside the table keeps the step runner, and the flow stays a draft until a launcher is configured: a bitrate cap, a constant QP or a variable bitrate, Dolby Vision kept or with its RPU dropped, an encoder preset of another codec, 10 bits with H.264, a scale for files of 1080p and below (Tdarr's resolution plugin scales a smaller picture up), Opus, audio by language, commentary dropped, speech recognition, subtitles kept by language, a probe choice and a quality search. A file with Dolby Vision stops a run that encodes its video, unless the step keeps or drops Dolby Vision in the step runner. A run takes no settings chosen for it: change the flow and apply it. The flow editor shows each step as Tdarr's, Singularr's or as needing the step runner; the join of a native flow is Tdarr's.
+A setting outside the table needs the [step runner](#add-the-step-runner-to-tdarr), and the flow stays a draft until Tdarr has it: a bitrate cap, a constant QP or a variable bitrate, Dolby Vision kept or with its RPU dropped, an encoder preset of another codec, 10 bits with H.264, a scale for files of 1080p and below (Tdarr's resolution plugin scales a smaller picture up), Opus, audio by language, commentary dropped, a language confirmed by speech, subtitles kept by language, a probe choice and a quality search. A file with Dolby Vision stops a run that encodes its video, unless the step keeps or drops Dolby Vision in the step runner. A run takes no settings chosen for it: change the flow and apply it. The flow editor shows each step as Tdarr's, Singularr's or as needing the step runner; the join of a native flow is Tdarr's.
 
 Apply reads Tdarr's plugin catalog first. Each plugin node takes the newest version this Tdarr runs, and the apply records the Tdarr version and every plugin version. A plugin Tdarr does not offer stops the apply with **Needs the Tdarr plugin** and its name. Each input Singularr writes is held to what the plugin declares at that version, its name, its type and its choices: an input a newer plugin renamed or dropped stops the apply, naming the plugin and the input. The settings are part of what Apply wrote: a flow saved with another setting since needs Apply before it runs again.
 
@@ -446,6 +473,46 @@ Video settings that differ by height, kind or condition make variants: one Tdarr
 Each run's queue file is named `<name>.source`; a TS, AVI or MPG source keeps its own name, so Tdarr reads its container and gives it timestamps. The graph ends by moving the output beside it, as `<name>.mkv` or `<name>.mp4`, so the output never replaces the queue file. Once Tdarr is done with the file, Singularr writes the run's `result.json` from that output, and the hand-back takes it from there. A retry removes the result and the output of the attempt before it.
 
 A flow saved before these checks can hold a value a save now refuses, such as a preset typed by hand. Plans and Apply refuse it, naming the flow's setting: edit the flow and save it again.
+
+### A smaller file under another quality profile
+
+A movie scaled down to 1080p stays below the cutoff of its 4K profile, and the automatic search would download it in 4K again. In the flow's **Output**, add a quality profile under **After import**. The movie takes that profile with its new file, by the profile's name in Radarr or in Singularr. A plan stops when no such profile exists.
+
+In a library Singularr manages, the change is in **History**. When the profile has a folder of its own there, the movie moves to it, where the placement worker may [move folders](profiles.md#move-a-title-to-another-folder). When you bring the original back, the movie gets the profile it had, unless you chose another one since. Undo the move first. Episodes leave their show's profile as it is.
+
+## Add the step runner to Tdarr
+
+The step runner is one Tdarr plugin that comes with Singularr. It makes the steps Tdarr's own plugins cannot: a video encode with a bitrate cap or by probe, Dolby Vision kept or dropped, Opus, tracks chosen by language, a second track for players that cannot decode the first, commentary dropped, and forced subtitles flagged. It uses the `ffmpeg`, `ffprobe` and `mkvmerge` of the Tdarr node, which Tdarr's own image has. It needs no other container.
+
+1. In **Processing → Flows**, open **More → Step runner** and choose **Download**.
+2. Save the file as `index.js` at the path the dialog shows, below the `Plugins` folder of the Tdarr server. In Tdarr's image that is `/app/server/Tdarr/Plugins/FlowPlugins/LocalFlowPlugins/User/singularrStep/1.0.0/index.js`. Tdarr's user must be able to read it.
+3. The dialog says **Installed** once Singularr has read Tdarr again. Tdarr finds the file without a restart; if it does not, restart the Tdarr server.
+4. Open the flow's **Tdarr** tab and choose **Apply**. Singularr then has every Tdarr node copy the plugin from the server. A node that was off copies it when it starts.
+
+| Topic | What the step runner does |
+|---|---|
+| Encoder | With hardware `auto` it encodes one frame with NVENC, and uses the CPU when that fails. Quick Sync and VA-API are not used. |
+| Output | Matroska. A flow that writes MP4 uses Tdarr's own plugins. |
+| Files | It reads the original and writes only in the folder of the run. Singularr places the result. |
+| Not made | A quality search. A flow with one needs a launcher in the flows folder. |
+
+To see what a flow makes of a file before it touches the library, choose **Start trial** in **Send to processing**. Singularr encodes and verifies a separate copy, and shows it beside the source and the file in the library now. The copy stays in its run folder, with the parts it was made of, until you choose **Remove files** on the trial. The measurements stay. Only the owner can start a trial, for a flow made with Tdarr's own plugins or with the step runner.
+
+### Confirm a language by its speech
+
+A dub is sometimes tagged as the original language, and the original then gets dropped. With **Language by speech** in the flow's **Audio** step, Singularr listens before it hands the file to Tdarr.
+
+1. Connect a [Whisper service](connected-services.md) in **Settings → Integrations**. The integration needs no permission for this: it names a language and writes nothing.
+2. Turn on **Language by speech** in the flow and choose **Apply**. Without a connected service the flow stays a draft.
+
+- Three samples of 30 seconds are taken from a track. Singularr listens to as few tracks as the choice needs, and to none when their tags leave no choice.
+- What is heard goes before the tag. Where nothing is heard, or the service does not answer, the tag decides and the run goes on.
+- The run's **Audio** step shows each track's tag beside what was heard.
+- The samples go to the address you set, and nowhere else.
+
+A flow Tdarr's own plugins can make keeps using them. The step runner has a version of its own. The dialog says **Update from** when a flow needs a newer one; download it again and apply the flow.
+
+On a node whose programs are not Tdarr's own, set `SINGULARR_FFMPEG`, `SINGULARR_FFPROBE` or `SINGULARR_MKVMERGE` to their paths in the node's environment. `SINGULARR_ENCODER` set to `nvenc` or `software` skips the trial encode.
 
 ## Sign-in
 
@@ -510,8 +577,8 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 - Seerr requires `request` to send a request.
 - Radarr requires `manage-folders` to register a root. Changing the destination of one missing movie also needs `edit`. Neither folder action moves files.
 - Radarr import rules require `import-edit` and `edit` to change a movie, `delete-file` to recycle its file, or `mark-failed` to mark a grab failed. Recycling can remove media permanently. Check the manager's recycling settings and your backup first.
-- qBittorrent requires `remove-download` to delete a torrent Singularr added, with its files, by the rules of [Download cleanup](#download-cleanup).
-- The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `rename-files` and `delete-files` let the owner [rename or delete a title's files](profiles.md#rename-or-delete-files) in a library Singularr manages. `write-subtitles` writes [a download's text subtitles](native-subtitles.md#subtitles-from-a-download) beside its video, and [those Singularr finds](native-subtitles.md#find-missing-subtitles), and lets the owner remove them. `replace-processed` with `place` puts a file Tdarr processed in the place of the original in a library Singularr manages, and keeps the original. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
+- qBittorrent, Transmission and Deluge require `remove-download` to delete a torrent Singularr added, with its files, by the rules of [Download cleanup](#download-cleanup).
+- The placement worker requires `replace-import` and `place` for an owner-confirmed replacement of the same movie cut or exact episode. It retains the original. `rename-files` and `delete-files` let the owner [rename or delete a title's files](profiles.md#rename-or-delete-files) in a library Singularr manages. `move-folders` [moves a title to another folder](profiles.md#move-a-title-to-another-folder) of its library, for the owner or after a flow. `write-subtitles` writes [a download's text subtitles](native-subtitles.md#subtitles-from-a-download) beside its video, and [those Singularr finds](native-subtitles.md#find-missing-subtitles), and lets the owner remove them. `replace-processed` with `place` puts a file Tdarr processed in the place of the original in a library Singularr manages, and keeps the original. `export-recording` and `replace-recording` cover recording outputs and in-place replacement respectively.
 
 | Setting | Meaning |
 |---|---|
@@ -523,8 +590,8 @@ Use a comma-separated list to grant only the actions you need. The broad `act` s
 | `RADARR_URL`, `RADARR_API_KEY`, `RADARR_NAME` | Radarr (id `radarr`). With write access: search, grab, import a refused download, remove a download, import a processed file and the Radarr actions below |
 | `SONARR_URL`, `SONARR_API_KEY`, `SONARR_NAME` | Sonarr (id `sonarr`), the shared manager actions below. Folder browsing is read-only |
 | `QBIT_URL`, `QBIT_USER`, `QBIT_PASS` | qBittorrent (id `qbittorrent`). Without a user and password Singularr does not sign in |
-| `TRANSMISSION_URL`, `TRANSMISSION_USER`, `TRANSMISSION_PASS` | Transmission (id `transmission`): its torrents through its RPC. The user and password are needed only when its RPC asks for them |
-| `DELUGE_URL`, `DELUGE_PASS` | Deluge (id `deluge`): its torrents through its Web UI, signed in with the web password. The Web UI must be connected to its daemon. The category is the Label plugin's label |
+| `TRANSMISSION_URL`, `TRANSMISSION_USER`, `TRANSMISSION_PASS` | Transmission (id `transmission`): its torrents through its RPC. The user and password are needed only when its RPC asks for them. A download's category becomes its first label, which needs Transmission 3 or later |
+| `DELUGE_URL`, `DELUGE_PASS` | Deluge (id `deluge`): its torrents through its Web UI, signed in with the web password. The Web UI must be connected to its daemon. The category is the Label plugin's label, in lower case. A download with a category needs that plugin |
 | `SABNZBD_URL`, `SABNZBD_API_KEY` | SABnzbd (id `sabnzbd`): its queue and the jobs of its history that finished in the last 7 days, at most 100 |
 | `NZBGET_URL`, `NZBGET_USER`, `NZBGET_PASS` | NZBGet (id `nzbget`): its queue, the jobs of its history that finished in the last 7 days (at most 100) and its download rate |
 | `SEERR_URL`, `SEERR_API_KEY` | Seerr (id `seerr`) supplies requests, accounts, discovery lists and publisher ratings. Without it the lists on Singularr Requests come from TMDB |
@@ -542,24 +609,24 @@ The actions of each type, by the ids `<TYPE>_ACCESS` and the instance file's `ac
 | Radarr, Sonarr | `search` Search for releases, `grab` Grab a release, `import` Import a refused download, `remove` Remove a download, `import-file` Import a processed file |
 | Plex | `scan` Refresh a library folder after import. |
 | Seerr | `request` Submit a request to Seerr. |
-| qBittorrent, SABnzbd | `grab` Submit a release to the external client. |
-| qBittorrent | `remove-download` Remove a download Singularr added, with its files. Only the owner or the environment can allow it. |
+| qBittorrent, Transmission, Deluge, SABnzbd, NZBGet | `grab` Submit a release to the external client. |
+| qBittorrent, Transmission, Deluge | `remove-download` Remove a download Singularr added, with its files. Only the owner or the environment can allow it. |
 | Radarr | `edit` Change a movie's profile and folder. `manage-folders` Register an existing root, or with `edit` change the next destination of one missing movie. `import-edit`, `delete-file` and `mark-failed` control the import actions above. |
 | Tdarr | `limits` Change worker limits, `pause` Pause and resume nodes, `cancel` Cancel a worker's file, `requeue` Requeue a file, `scan` Scan a library, `watch` Switch folder watching, `flow` Assign a flow to a library, `flow-write` Write Singularr's flows, `library-write` Write Singularr's libraries, `flow-remove` Remove Singularr's flows, `library-remove` Remove Singularr's libraries, `enqueue` Queue files in Singularr's libraries, `record-remove` Clear file records in Singularr's libraries |
 | The processing bridge (type `hush`) | `send` Send a file to a flow |
 | OpenSubtitles.com (id `opensubtitles`) | `download-subtitles` Download subtitles within the account's daily allowance. Only the owner or the environment can allow it. |
 | Whisper (id `whisper`) | `make-subtitles` Make subtitles from a video's sound. Only the owner or the environment can allow it. |
-| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `replace-processed`, `rename-files`, `delete-files`, `write-subtitles`, `export-recording` and `replace-recording` control replacement, processed files, changes to library files, subtitles and recording outputs as described above. |
+| The placement worker (id `placement`, listed when `SINGULARR_PLACEMENT_SOCKET` is set) | `place` Place an imported file. `replace-import`, `replace-processed`, `rename-files`, `delete-files`, `move-folders`, `write-subtitles`, `export-recording` and `replace-recording` control replacement, processed files, changes to library files, subtitles and recording outputs as described above. |
 
 ### Download cleanup
 
-**Settings → Integrations → Download cleanup** removes torrents Singularr added to qBittorrent. Every rule starts off, and qBittorrent needs its `remove-download` permission.
+**Settings → Integrations → Download cleanup** removes torrents Singularr added to qBittorrent, Transmission or Deluge. Every rule starts off, and the client needs its `remove-download` permission.
 
-- **Give up on stuck downloads** after a number of hours without progress. The release is refused for its title, another one is searched, and then the torrent is removed. Paused and queued time does not count, nor does time without a network. A gain below half a percent of the size is no progress.
+- **Give up on stuck downloads** after a number of hours without progress. The release is refused for its title, another one is searched, and then the torrent is removed. Paused and queued time does not count, nor does time in which qBittorrent has no network. Transmission and Deluge do not tell. A gain below half a percent of the size is no progress.
 - **Remove failed downloads** once the search for another release has run. A download that holds a program, no video or one that cannot be played counts as failed. A disc image, an archive or a container the library does not accept stays until it seeded like a finished one.
-- **Remove finished downloads** once the library has its own copy, and the torrent seeded for the days or to the ratio you set or qBittorrent stopped it. A season pack stays until every episode it was added for is done.
+- **Remove finished downloads** once the library has its own copy, and the torrent seeded for the days or to the ratio you set or the client stopped it. A season pack stays until every episode it was added for is done.
 
-A removal deletes the torrent's files from the download folder, never a file in a library. Nothing is removed when most of Singularr's downloads in a client fail at once, when you moved the torrent to another category, or when it was added again. Torrents from other programs are never touched. SABnzbd is not cleaned up yet.
+A removal deletes the torrent's files from the download folder, never a file in a library. Nothing is removed when most of Singularr's downloads in a client fail at once, when you moved the torrent to another category, or when it was added again. Torrents from other programs are never touched. SABnzbd and NZBGet are not cleaned up yet.
 
 With Seerr connected, **Jobs → Publisher ratings** shows the result of the latest batch.
 Singularr checks up to 12 titles per site every two minutes across movies, shows and Discover.
@@ -711,8 +778,8 @@ License, Copyright (c) 2021 TRaSH.
 |---|---|---|
 | `SINGULARR_TMDB_TOKEN` | unset | a TMDB API read token |
 | `SINGULARR_TVDB_KEY` | unset | a TVDB v4 API key |
-| `SINGULARR_OPENSUBTITLES_API_KEY`, `SINGULARR_OPENSUBTITLES_USER`, `SINGULARR_OPENSUBTITLES_PASSWORD` | unset | an OpenSubtitles.com API key and account, to [find missing subtitles](native-subtitles.md#find-missing-subtitles) |
-| `SINGULARR_WHISPER_URL` | unset | the address of your Whisper service, to [make missing subtitles](native-subtitles.md#make-subtitles-with-whisper). The sound of the videos goes there. |
+| `SINGULARR_OPENSUBTITLES_USER`, `SINGULARR_OPENSUBTITLES_PASSWORD`, `SINGULARR_OPENSUBTITLES_API_KEY` | unset | an OpenSubtitles.com account, to [find missing subtitles](native-subtitles.md#find-missing-subtitles), and an API key of your own if you want one. It can be [connected on the page](connected-services.md) instead, as can a Whisper and an AI service. |
+| `SINGULARR_WHISPER_URL` | unset | the address of your Whisper service, to [make missing subtitles](native-subtitles.md#make-subtitles-with-whisper) and to [confirm a track's language](#confirm-a-language-by-its-speech). The sound of the videos goes there. |
 | `SINGULARR_WHISPER_API_KEY` | unset | its key, if it asks for one |
 | `SINGULARR_WHISPER_MODEL` | `whisper-1` | the model asked for, where a server has OpenAI's interface |
 | `SINGULARR_WATCH_REGION` | `US` | the region of release dates, certifications and where to watch |

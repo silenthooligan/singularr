@@ -2873,7 +2873,7 @@
      "type": "text"
     }
    ],
-   "help": "The quality profile and its root folder, once imported",
+   "help": "The movie's quality profile and its folder, once imported",
    "key": "after",
    "label": "After import",
    "type": "list",

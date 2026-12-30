@@ -3,6 +3,7 @@
 use crate::core::config::DownloadClientConfig;
 use crate::core::outbound::Class;
 use crate::core::outbound::{OutRequest, Outbound, SendCheck, encode_component, expect_ok};
+use crate::engines::clients::own_words;
 use async_trait::async_trait;
 use serde_json::Value;
 pub use singularr_connector_downloads::sabnzbd::*;
@@ -17,19 +18,6 @@ pub(super) struct Configured {
 }
 fn add_answer(res: &crate::core::outbound::OutResponse, secrets: &[&str]) -> Added {
     parse_add(res, |said| own_words(said, secrets))
-}
-/// A service's words fit to keep: one line of 160 characters at most, with no address, no key
-/// and no link in it. `Refused` when nothing fit is left.
-fn own_words(said: &str, secrets: &[&str]) -> String {
-    let mut line = said.to_string();
-    for secret in secrets.iter().filter(|s| !s.is_empty()) {
-        line = line.replace(secret, "");
-    }
-    let has_address = line.contains("://") || line.to_ascii_lowercase().contains("magnet:");
-    match crate::core::outbox::said(&line) {
-        Some(words) if !has_address && !words.to_ascii_lowercase().contains("apikey") => words,
-        _ => "Refused".to_string(),
-    }
 }
 
 impl Configured {
@@ -503,6 +491,7 @@ mod tests {
             name: "Some.Release.2020.1080p".to_string(),
             category: Some("movies".to_string()),
             tags: vec!["singularr".to_string()],
+            mark: "singularr-0123456789abcdef".to_string(),
             info_hash: None,
         };
         struct Go;

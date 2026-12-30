@@ -5,6 +5,7 @@ use singularr_sdk::async_trait;
 use singularr_sdk::http::{Body, OutResponse, SendCheck};
 use singularr_sdk::kinds::{AddRelease, Added, EngineError};
 use std::sync::Arc;
+use std::time::Duration;
 
 struct Recorded;
 
@@ -68,6 +69,19 @@ impl transmission::Endpoint for Recorded {
             .to_string()
             .into_bytes())
     }
+    async fn act(
+        &self,
+        _action: &'static str,
+        _method: &str,
+        _arguments: Value,
+        _limit: Option<Duration>,
+        _check: &dyn SendCheck,
+    ) -> Result<Vec<u8>, EngineError> {
+        panic!("unexpected act")
+    }
+    fn words(&self, _said: &str, _link: &str) -> String {
+        panic!("unexpected words")
+    }
 }
 
 #[async_trait]
@@ -82,6 +96,19 @@ impl deluge::Endpoint for Recorded {
             _ => panic!("unexpected method"),
         })
     }
+    async fn act(
+        &self,
+        _action: &'static str,
+        _method: &str,
+        _params: Value,
+        _limit: Option<Duration>,
+        _check: &dyn SendCheck,
+    ) -> Result<Result<Value, String>, EngineError> {
+        panic!("unexpected act")
+    }
+    fn words(&self, _said: &str, _link: &str) -> String {
+        panic!("unexpected words")
+    }
 }
 
 #[async_trait]
@@ -92,6 +119,18 @@ impl nzbget::Endpoint for Recorded {
             "status" => json!({"result":{"FreeDiskSpaceHi":0,"FreeDiskSpaceLo":0}}),
             _ => panic!("unexpected method"),
         })
+    }
+    async fn act(
+        &self,
+        _action: &'static str,
+        _method: &str,
+        _params: Value,
+        _check: &dyn SendCheck,
+    ) -> Result<Value, EngineError> {
+        panic!("unexpected act")
+    }
+    fn words(&self, _said: &str, _link: &str) -> String {
+        panic!("unexpected words")
     }
 }
 
@@ -118,7 +157,7 @@ impl sabnzbd::Endpoint for Recorded {
 }
 
 #[tokio::test]
-async fn each_manifest_constructs_the_matching_reader_and_only_two_declare_acts() {
+async fn each_manifest_constructs_the_matching_client_and_declares_its_acts() {
     let mut ids = Vec::new();
     for reg in ALL {
         let kind = reg.manifest.type_id;
@@ -127,11 +166,10 @@ async fn each_manifest_constructs_the_matching_reader_and_only_two_declare_acts(
         assert_eq!(client.id(), "configured");
         assert_eq!(client.kind(), kind);
         let actions: &[&str] = match kind {
-            "qbittorrent" => &["grab", "remove-download"],
-            "sabnzbd" => &["grab"],
-            _ => &[],
+            "sabnzbd" | "nzbget" => &["grab"],
+            _ => &["grab", "remove-download"],
         };
-        assert_eq!(client.adds(), !actions.is_empty());
+        assert!(client.adds(), "{kind}");
         let declared: Vec<&str> = reg.manifest.actions.iter().map(|a| a.id).collect();
         assert_eq!(declared, actions);
         let calls = (reg.calls)();

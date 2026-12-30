@@ -1,8 +1,10 @@
 //! The session at OpenSubtitles.com: its key and account, the sign-in, and what a refusal means. The
 //! protocol is the connector's (`singularr_connector_subtitles`).
 //!
-//! - The key goes with every call to the API, the account only with a sign-in. A file is read at its
-//!   own address with neither.
+//! - A key goes with every call to the API: the owner's, else the one that names this program. The
+//!   account goes only with a sign-in, and what may be downloaded is the account's. A file is read at
+//!   its own address with neither.
+//! - An owner's key without an account serves too, within what the provider allows that key.
 //! - One sign-in serves until the provider no longer takes it. One that was refused is not tried
 //!   again until the owner tests the connection or the process starts again: ten in a minute and
 //!   the provider shuts the account out.
@@ -21,7 +23,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const REFUSED_ACCOUNT: &str = "OpenSubtitles.com refused the account";
-const REFUSED_KEY: &str = "OpenSubtitles.com refused the API key";
+pub(crate) const REFUSED_KEY: &str = "OpenSubtitles.com refused the API key";
 /// The provider wants the program and its version named this way.
 const AGENT: &str = concat!("Singularr v", env!("CARGO_PKG_VERSION"));
 /// The longest pause taken from an answer: a day, when its allowance starts again.
@@ -80,13 +82,8 @@ impl Session {
         };
         // The key is added once the call is known to go to the provider.
         self.out.admit_provider_as(&req, OPENSUBTITLES, class)?;
-        let key = self
-            .account
-            .key
-            .as_deref()
-            .ok_or(SubtitleError::NotSet("SINGULARR_OPENSUBTITLES_API_KEY"))?;
         let mut req = req
-            .header("Api-Key", key)
+            .header("Api-Key", self.account.key())
             .header("User-Agent", AGENT)
             .header("Accept", "application/json");
         if let Some(body) = body {
@@ -131,8 +128,20 @@ impl Session {
         ))
     }
 
-    /// A call with the account. A token the provider no longer takes is renewed once.
+    /// A call with the key alone.
+    async fn keyed(&self, path: &str, body: Option<Value>) -> Result<OutResponse, SubtitleError> {
+        let req = self.request(OPENSUBTITLES_HOST, path, body)?;
+        let url = req.url.clone();
+        let res = self.out.send(req).await?;
+        self.answer(&url, res)
+    }
+
+    /// A call with the account, where there is one. A token the provider no longer takes is renewed
+    /// once.
     async fn signed(&self, path: &str, body: Option<Value>) -> Result<OutResponse, SubtitleError> {
+        if !self.account.signs_in() {
+            return self.keyed(path, body).await;
+        }
         let mut signed = self.signed.lock().await;
         for renewed in [false, true] {
             if let Some(why) = signed.refused {
@@ -192,18 +201,20 @@ impl Session {
 
 #[async_trait]
 impl Endpoint for Session {
+    fn signs_in(&self) -> bool {
+        self.account.signs_in()
+    }
+
     async fn renew(&self) {
         *self.signed.lock().await = Signed::default();
     }
 
     async fn get(&self, path: &str, signed: bool) -> Result<OutResponse, SubtitleError> {
         if signed {
-            return self.signed(path, None).await;
+            self.signed(path, None).await
+        } else {
+            self.keyed(path, None).await
         }
-        let req = self.request(OPENSUBTITLES_HOST, path, None)?;
-        let url = req.url.clone();
-        let res = self.out.send(req).await?;
-        self.answer(&url, res)
     }
 
     async fn download(&self, body: Value) -> Result<OutResponse, SubtitleError> {

@@ -363,6 +363,7 @@ mod tests {
             ])),
             flows: Vec::new(),
             documents: SetupDocuments::default(),
+            step_runner: None,
         };
         assert_eq!(nested.libraries.len(), 2);
         assert_eq!(nested.library_of("/queue/movies/a.mkv").unwrap().id, "b");
@@ -371,7 +372,11 @@ mod tests {
 
         // Two questions were sent, both with POST and both in the mode that reads all; the key
         // travels in a header.
-        let sent = recorded.calls_sent();
+        let sent: Vec<_> = recorded
+            .calls_sent()
+            .into_iter()
+            .filter(|c| c.url.ends_with(RECORDS_PATH))
+            .collect();
         assert_eq!(sent.len(), 2);
         for (call, collection) in sent.iter().zip([LIBRARIES, FLOWS]) {
             assert_eq!(call.method, Method::Post);
@@ -1179,7 +1184,14 @@ mod tests {
         }
         assert!(recorded.seen.lock().unwrap().is_empty(), "nothing was sent");
         // The worker's acts are listed, and its access is `read` until the owner allows more.
-        assert_eq!(calls().acts.len(), ACTIONS.len());
+        // Every action has one call; writing a flow has a second one, which copies the plugins.
+        let acts = calls().acts;
+        assert_eq!(acts.len(), ACTIONS.len() + 1);
+        for action in ACTIONS {
+            let calls = acts.iter().filter(|a| a.action == action.id).count();
+            let expected = if action.id == "flow-write" { 2 } else { 1 };
+            assert_eq!(calls, expected, "{}", action.id);
+        }
         let switch = out
             .allowlist()
             .switch("tdarr")
@@ -1241,6 +1253,7 @@ mod tests {
             WorkerAct::RecordRemove {
                 path: queued.into(),
             },
+            WorkerAct::PluginSync,
         ];
         let not_allowed = |r: &Result<Acted, EngineError>| {
             matches!(
@@ -1312,6 +1325,7 @@ mod tests {
                     records,
                     json!({"data": {"collection": FILES, "mode": "removeOne", "docID": queued}})
                 ),
+                (SYNC_PATH.to_string(), json!({"data": {}})),
             ]
         );
 
@@ -1322,6 +1336,8 @@ mod tests {
             OutRequest::post(format!("{BASE}{path}"), Body::Json(body.to_string()))
         };
         for (path, body) in [
+            // The nodes' plugins with anything beside.
+            (SYNC_PATH, json!({"data": {"nodeID": "n"}})),
             // A write under an id that is not Singularr's, or of a document whose own id is not.
             (
                 RECORDS_PATH,

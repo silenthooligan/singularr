@@ -82,7 +82,7 @@ impl Service {
         let only = || async {
             match self.models().await?.as_slice() {
                 [one] => Ok(one.id.clone()),
-                all => Err(AiError::Model(all.len())),
+                all => Err(AiError::Model(all.iter().map(|m| m.id.clone()).collect())),
             }
         };
         self.model.get_or_try_init(only).await.cloned()

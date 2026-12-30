@@ -157,6 +157,7 @@ fn without_runner(roots: &[Root]) -> Installation<'_> {
     Installation {
         toolkit: false,
         runner: singularr_core::flow::StepRunner::Unavailable,
+        speech: false,
         roots,
         folder_libraries: &[],
     }
@@ -586,6 +587,7 @@ fn variants_are_counted_at_save_named_by_their_settings_and_planned() {
     let toolkit = Installation {
         toolkit: true,
         runner: singularr_core::flow::StepRunner::WithSpeech,
+        speech: false,
         roots: &r,
         folder_libraries: &[],
     };

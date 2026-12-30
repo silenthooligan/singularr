@@ -5,9 +5,12 @@
 //! server to look (`import::replacements`).
 use super::*;
 use crate::catalog::defined;
+use crate::catalog::own::{self, Own, Told};
 use crate::core::model::{Area, Need};
 use crate::engines::access::{PLACE, PLACEMENT, REPLACE_PROCESSED};
+use crate::import::changes::folder;
 use crate::processing::protections;
+use singularr_core::Lane;
 use singularr_platform::placement::{Content, Destination, Placement};
 
 /// The type a plan names such a library by, where a manager's stands otherwise.
@@ -35,6 +38,45 @@ pub struct LibraryFile {
     pub season: Option<i32>,
     pub episodes: Vec<i32>,
     pub edition: Option<String>,
+    /// The quality profile the movie takes with the output ([`Follow`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Follow>,
+}
+
+/// What the flow's `after` asks for in a library Singularr manages, found before the run starts:
+/// the profile, and the library's folder that goes with it for the title's later imports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Follow {
+    /// The profile's id, and the name people see.
+    pub profile: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<(String, String)>,
+}
+
+/// The profile of these a flow names: by its name, its id, or the name of the manager's profile it
+/// stands for, so a flow written for Radarr's profiles still fits once the library is Singularr's.
+pub(crate) fn named_profile<'a>(lanes: &[&'a Lane], asked: &str) -> Option<&'a Lane> {
+    let same = |have: &str| have.trim().eq_ignore_ascii_case(asked.trim());
+    let of_manager = |l: &Lane| {
+        l.arr_profiles
+            .iter()
+            .any(|p| same(p.split_once(':').map_or(p.as_str(), |(_, name)| name)))
+    };
+    let first = |is: &dyn Fn(&Lane) -> bool| lanes.iter().copied().find(|l| is(l));
+    first(&|l| same(&l.label))
+        .or_else(|| first(&|l| same(&l.id)))
+        .or_else(|| first(&of_manager))
+}
+
+/// The library's folder at this path, as its definition writes it.
+pub(crate) fn folder_at(library: &defined::DefinedLibrary, path: &str) -> Option<(String, String)> {
+    let path = path.trim_end_matches('/');
+    let destinations = &library.definition.destinations;
+    destinations
+        .iter()
+        .find(|d| crate::import::destination_path(d) == path)
+        .map(|d| (d.root.clone(), d.relative.clone()))
 }
 
 impl LibraryFile {
@@ -132,6 +174,133 @@ pub(crate) async fn library_refused(
     Ok(why)
 }
 
+/// The movie takes the profile the flow asked for, in the transaction that records its new file:
+/// no search judges the one by the other's rules. A library that left meanwhile has no profile to
+/// set. The title's folder goes to the profile's folder after it, where the placement worker may
+/// move it. Answers what the run's page shows, with what the title had before.
+pub(super) async fn follow(
+    tx: &mut JournalTx,
+    run: &Run,
+    file: &LibraryFile,
+) -> Result<Option<Value>, sqlx::Error> {
+    let Some(next) = &file.after else {
+        return Ok(None);
+    };
+    let Some(library) = defined::read(tx.conn(), &file.library).await? else {
+        return Ok(None);
+    };
+    let before = held(tx.conn(), file).await?;
+    let mut after = Own {
+        profile: Some(next.profile.clone()),
+        ..before.clone()
+    };
+    if let Some((root, relative)) = &next.folder {
+        after.root = Some(root.clone());
+        after.relative = Some(relative.clone());
+    }
+    let reason = format!(
+        "Processed by {}",
+        run.flow_name.as_deref().unwrap_or("a flow")
+    );
+    change(tx, run, file, &library, (&before, &after), &reason).await?;
+    if let (Some(to), Some(source)) = (&next.folder, run.source_path.as_deref()) {
+        let of = (file.title_kind.as_str(), file.tmdb, file.title.as_str());
+        let actor = run.requested_by.as_deref().unwrap_or("sync");
+        folder::wish(tx.conn(), &library, of, source, to, actor).await?;
+    }
+    Ok(Some(
+        json!({"profile": next.label, "done": true, "state": CONFIRMED,
+        "before": before, "after": after}),
+    ))
+}
+
+/// The original is back in its place: so is the profile the movie had with it, unless somebody
+/// gave it another one since.
+pub(crate) async fn give_back(tx: &mut JournalTx, act: i64) -> Result<(), sqlx::Error> {
+    let run: Option<String> = sqlx::query_scalar("SELECT request->>'run' FROM acts WHERE id=$1")
+        .bind(act)
+        .fetch_optional(tx.conn())
+        .await?
+        .flatten();
+    let Some(id) = run else { return Ok(()) };
+    let (Some(run), Some(p)) = (
+        store::run_for_update(tx.conn(), &id).await?,
+        store::papers_in(tx.conn(), &id).await?,
+    ) else {
+        return Ok(());
+    };
+    let hb = Handback::of(p.handback.as_ref());
+    let Some(mut done) = hb.after.clone().filter(|_| hb.writer_act == Some(act)) else {
+        return Ok(());
+    };
+    let own = |v: &Value| serde_json::from_value::<Own>(v.clone()).ok();
+    let (Some(file), Some(before), Some(after)) = (
+        LibraryFile::of(&p.plan.as_ref().map(frame_of).unwrap_or(Value::Null)),
+        own(&done["before"]),
+        own(&done["after"]),
+    ) else {
+        return Ok(());
+    };
+    let Some(library) = defined::read(tx.conn(), &file.library).await? else {
+        return Ok(());
+    };
+    if held(tx.conn(), &file).await? != after {
+        return Ok(());
+    }
+    let reason = "The original file is back";
+    change(tx, &run, &file, &library, (&after, &before), reason).await?;
+    done["state"] = json!("returned");
+    done["done"] = json!(false);
+    let hb = Handback {
+        after: Some(done),
+        ..hb
+    };
+    store::set_handback(tx.conn(), &id, &hb.value()).await
+}
+
+/// What the title has of its own in the file's library now.
+async fn held(conn: &mut PgConnection, file: &LibraryFile) -> Result<Own, sqlx::Error> {
+    let own = own::of(conn, &file.library, &file.title_kind, &[file.tmdb]).await?;
+    Ok(own.into_iter().next().unwrap_or(Own {
+        tmdb: file.tmdb,
+        ..Own::default()
+    }))
+}
+
+async fn change(
+    tx: &mut JournalTx,
+    run: &Run,
+    file: &LibraryFile,
+    library: &defined::DefinedLibrary,
+    (before, after): (&Own, &Own),
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    let actor = run.requested_by.as_deref().unwrap_or("sync");
+    let wanted = std::slice::from_ref(after);
+    let changed = own::set(tx.conn(), &file.library, &file.title_kind, wanted, actor).await?;
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let named = file.after.as_ref();
+    let label = |id: &str| {
+        named
+            .filter(|n| n.profile == id)
+            .map_or_else(|| id.to_string(), |n| n.label.clone())
+    };
+    let told = Told {
+        kind: &file.title_kind,
+        title_id: run.title_id,
+        title: &file.title,
+        library,
+        before,
+        after,
+        actor,
+        reason: Some(reason),
+    };
+    tx.append_one(told.event(label)).await?;
+    Ok(())
+}
+
 /// The original's name with the output's own extension.
 fn target(original: &Path, output: &Path) -> Option<PathBuf> {
     let ext = output.extension()?.to_str()?.to_ascii_lowercase();
@@ -197,6 +366,7 @@ pub(super) async fn place(
         expected: Some(expected),
         output,
         folders: 0,
+        link: false,
     };
     let act = NewAct {
         integration: PLACEMENT.into(),
@@ -344,6 +514,27 @@ mod tests {
         );
         assert_eq!(to(&format!("{film}.mkv"), "/queue/work/out.txt"), None);
         assert_eq!(to(&format!("{film}.mkv"), "/queue/work/out"), None);
+    }
+
+    #[test]
+    fn a_profile_is_found_by_its_name_before_its_id() {
+        let mut lanes = crate::policy::ActivePolicy::builtin().policy.lanes;
+        lanes.retain(|l| l.id.starts_with("movies"));
+        let found = |lanes: &[Lane], asked: &str| {
+            let lanes: Vec<&Lane> = lanes.iter().collect();
+            named_profile(&lanes, asked).map(|l| l.id.clone())
+        };
+        for asked in ["movies hd ", "MOVIES-HD", "hd-1080P"] {
+            assert_eq!(
+                found(&lanes, asked).as_deref(),
+                Some("movies-hd"),
+                "{asked}"
+            );
+        }
+        assert_eq!(found(&lanes, "UHD-4K").as_deref(), Some("movies-uhd"));
+        assert_eq!(found(&lanes, "SD"), None);
+        lanes[1].label = "movies-hd".into();
+        assert_eq!(found(&lanes, "movies-hd").as_deref(), Some("movies-uhd"));
     }
 
     #[test]

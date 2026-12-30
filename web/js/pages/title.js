@@ -1042,7 +1042,7 @@
   const previewButton = hasFiles => MQ.live && hasFiles ? html`<button type="button" class="mq-btn mq-btn--sm" data-rename-preview>Preview names</button>` : '';
   /* Renamed or deleted from here in the libraries Singularr manages: a title they hold, or held. */
   const filesButton = t => (MQ.live && MQ.caller?.kind === 'owner' && monitors(t)
-    ? html`<button type="button" class="mq-btn mq-btn--sm" data-title-files>Rename or delete</button>` : '');
+    ? html`<button type="button" class="mq-btn mq-btn--sm" data-title-files>Rename, move or delete</button>` : '');
 
   /* The server checks neighbors across the title before we filter, so selecting
      a single file cannot hide a conflict. Keep one row per physical copy. */

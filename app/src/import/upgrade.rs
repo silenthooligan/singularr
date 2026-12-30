@@ -358,6 +358,7 @@ pub async fn review(
     }
     let root = named.root.clone();
     let download = deps.downloads.clone().ok_or_else(changed)?;
+    let link = store::links_files(&deps.pool, &row.library_id).await?;
     let intent = tokio::task::spawn_blocking(move || {
         let old = &confirm.original;
         let expected = content(&root, &old.path, &old.version, &old.print, old.size)?;
@@ -380,6 +381,7 @@ pub async fn review(
             expected: Some(expected),
             output,
             folders: 0,
+            link,
         })
     })
     .await

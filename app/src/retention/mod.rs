@@ -319,6 +319,8 @@ async fn remove(deps: &ImportDeps, library: &Saved, of: &Leaving) -> Result<Vec<
                 review: f.review,
             })
             .collect(),
+        folder: None,
+        to: None,
         stop_looking: true,
     };
     changes::ask(deps, &library.library_id, ask, ACTOR)

@@ -480,11 +480,12 @@ async fn store_listing(
     deps: &SyncDeps,
     journal: &Journal,
     client: &str,
-    listing: ClientListing,
+    mut listing: ClientListing,
     observed_at: DateTime<Utc>,
     settled: bool,
     unnamed: bool,
 ) -> Result<DownloadsReport, sqlx::Error> {
+    super::client_folders::translate(&deps.pool, client, &mut listing.downloads).await?;
     let managers: Vec<String> = deps
         .engines
         .arrs

@@ -319,18 +319,22 @@ impl Grab {
         serde_json::from_value(act.request.clone()).ok()
     }
 
-    /// What names its download in its client: a torrent its mark alone; a usenet job the id
-    /// SABnzbd gave it, else its exact name and category among the jobs added since the send
-    /// that no other grab names (`taken`).
+    /// What names its download in its client: a torrent its mark, else the id its client
+    /// answered or the hash its release names; a usenet job its mark or the id its client gave
+    /// it, else its exact name and category among the jobs added since the send that no other
+    /// grab names (`taken`).
     fn lookup(&self, act: &Act, taken: Vec<String>) -> AddedLookup {
+        let id = answered(act);
         if self.release.protocol == "torrent" {
             return AddedLookup {
                 mark: Some(self.mark.clone()),
+                id,
+                hash: self.release.info_hash.clone(),
                 ..AddedLookup::default()
             };
         }
-        let id = answered(act);
         AddedLookup {
+            mark: Some(self.mark.clone()),
             name: id.is_none().then(|| self.release.name.clone()),
             id,
             category: self.category.clone(),
@@ -359,8 +363,8 @@ pub fn label(g: &Grab) -> String {
 }
 
 /// The download client a release of this protocol goes to: the first one configured that adds
-/// releases. `Err` with why none: `None` when no client of the protocol is configured, else the
-/// name of one that cannot add.
+/// releases and whose access allows it, else the first that adds. `Err` with why none: `None`
+/// when no client of the protocol is configured, else the name of one that cannot add.
 pub fn client_for<'a>(
     engines: &'a EngineSet,
     protocol: &str,
@@ -370,7 +374,11 @@ pub fn client_for<'a>(
         .iter()
         .filter(|c| c.protocol().as_str() == protocol)
         .collect();
-    if let Some(adds) = of_protocol.iter().copied().find(|c| c.adds()) {
+    let adding = || of_protocol.iter().copied().filter(|c| c.adds());
+    if let Some(adds) = adding()
+        .find(|c| engines.access.allows(c.id(), GRAB))
+        .or_else(|| adding().next())
+    {
         return Ok(adds);
     }
     Err(of_protocol.first().map(|c| c.id().to_string()))
@@ -491,6 +499,16 @@ impl ActCheck {
 #[async_trait]
 impl SendCheck for ActCheck {
     async fn allows(&self) -> bool {
+        // An act of more than one call is judged before each: the last call's lock goes first,
+        // so an owner's change between two calls neither waits on it nor stops the next.
+        let last = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(tx) = last {
+            let _ = tx.rollback().await;
+        }
         match self.judge().await {
             Ok(held) => {
                 *self.held.lock().unwrap_or_else(PoisonError::into_inner) = held;
@@ -574,6 +592,7 @@ impl Deliver for ClientGrabs {
             name: g.release.name.clone(),
             category: g.category.clone(),
             tags: g.tags.clone(),
+            mark: g.mark.clone(),
             info_hash: g.release.info_hash.clone(),
         };
         // Right before the add goes out, the access and the asker's grant are read again; the

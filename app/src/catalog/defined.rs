@@ -51,6 +51,22 @@ pub struct LibraryDefinition {
         skip_serializing_if = "Option::is_none"
     )]
     pub download_category: Option<String>,
+    /// How an import's file arrives: `copy`, a file of its own, or `hardlink`, one more name of the
+    /// download's file. A hard link needs downloads and library under one mount and is refused
+    /// elsewhere. Absent: a copy.
+    #[serde(
+        default,
+        rename = "importMode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub import_mode: Option<ImportMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportMode {
+    Copy,
+    Hardlink,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, ToSchema)]
@@ -60,6 +76,18 @@ pub struct DefinedLibrary {
     pub archived: bool,
     #[sqlx(json)]
     pub definition: LibraryDefinition,
+}
+
+impl DefinedLibrary {
+    /// The name people see: the owner's, else the id.
+    pub fn name(&self) -> String {
+        self.definition
+            .choices
+            .display_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| self.id.clone())
+    }
 }
 
 #[derive(Debug, sqlx::FromRow)]

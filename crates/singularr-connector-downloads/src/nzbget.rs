@@ -1,12 +1,18 @@
-//! The NZBGet adapter (its JSON-RPC), read-only, behind [`DownloadClient`].
+//! The NZBGet adapter (its JSON-RPC) behind [`DownloadClient`].
 //!
-//! Three calls, each a `POST /jsonrpc` with a method in its body: `listgroups` (the queue),
+//! Three calls read, each a `POST /jsonrpc` with a method in its body: `listgroups` (the queue),
 //! `history` (what left the queue: completed, failed, deleted) and `status` (the download
 //! rate: a job's speed and time left come from it). A user name and password, when set, go as
 //! HTTP basic authentication.
 //!
+//! The act `grab` adds a release by its web address (`append`): NZBGet answers at once and
+//! fetches the link itself. The grab's mark goes with the job as its `drone` parameter, so the
+//! mark is the job's download id, whatever the answer. NZBGet's own look for duplicates is off
+//! for the job (`force`): the release was chosen already.
+//!
 //! NZBGet takes every method on that one path. It takes them as a GET of `/jsonrpc/<method>`
-//! too. Its host takes the three reads alone and no GET at all ([`calls`]).
+//! too. Its host takes the three reads and the add in its one form, and no GET at all
+//! ([`calls`]).
 //!
 //! A manager that grabs a release with NZBGet gives the job a `drone` parameter and names the
 //! download by it. A job's download id is its `drone`. A job added by hand has none: its
@@ -14,60 +20,113 @@
 //!
 //! The history is read over the window of [`HISTORY_DAYS`](crate::HISTORY_DAYS)
 //! days. A job still fetching its NZB from a link is left out. It holds no download yet. Its
-//! name is the link.
+//! name is the link. One whose link gave no NZB is a failed download when it has a `drone`.
 
-use crate::history_window;
+use crate::{GRAB, MARK_PREFIX, history_window, is_mark};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use singularr_sdk::async_trait;
-use singularr_sdk::http::{BodyRule, Calls, Method};
+use singularr_sdk::http::{BodyRule, Calls, Method, SendCheck};
 use singularr_sdk::kinds::{
-    ClientDownload, ClientListing, DownloadClient, DownloadStatus, EngineError, Protocol,
+    AddRelease, Added, AddedDownload, AddedLookup, ClientDownload, ClientListing, DownloadClient,
+    DownloadStatus, EngineError, Protocol,
 };
-use singularr_sdk::manifest::Action;
 use singularr_sdk::read::{safe_name, text, unix};
 
 /// The type of the integration.
 pub const KIND: &str = "nzbget";
 /// Where the JSON-RPC answers, below the address.
 pub const RPC_PATH: &str = "/jsonrpc";
-/// The methods sent. Each only reads.
+/// The methods that only read.
 pub const METHODS: &[&str] = &["listgroups", "history", "status"];
+/// The method of the `grab` act.
+pub const APPEND: &str = "append";
 /// History jobs kept each pass, newest first. When the window holds more, its edge is the
 /// oldest job kept.
 pub const HISTORY_LIMIT: usize = 100;
 
-/// What Singularr can do to NZBGet beyond reading it: nothing.
-pub const ACTIONS: &[Action] = &[];
+pub use crate::USENET_ACTIONS as ACTIONS;
 
 /// The parameter a manager names its downloads by.
 const DRONE: &str = "drone";
 
-/// The calls NZBGet is sent: its JSON-RPC with one of the three reading methods, and no GET.
-/// Appending, editing the queue, pausing, saving the configuration or shutting down through
-/// the same path is refused. So is a method named in a GET's path.
+/// The calls NZBGet is sent: its JSON-RPC with one of the three reading methods, the add of a
+/// web address that carries a grab's mark, and no GET. Any other append, editing the queue,
+/// pausing, saving the configuration or shutting down through the same path is refused. So is a
+/// method named in a GET's path.
 ///
 /// NZBGet finds the method by searching the body's text for the first `"method"`. A body
 /// passes with `method`, `params` and `id` alone, its parameters plain values, `"method"`
 /// written once, and no escape: the method NZBGet finds is then the one the rule read.
 pub fn calls() -> Calls {
-    Calls::default()
-        .read_with(
-            Method::Post,
-            RPC_PATH,
-            BodyRule::new()
-                .one_of("/method", METHODS)
-                .only("", &["method", "params", "id"])
-                .scalars("/params", 2)
-                .written_once("\"method\"")
-                .plain(),
-        )
+    let of = |methods: &[&str], params: usize| {
+        BodyRule::new()
+            .one_of("/method", methods)
+            .only("", &["method", "params", "id"])
+            .scalars("/params", params)
+            .written_once("\"method\"")
+            .plain()
+    };
+    ["http://", "https://"]
+        .into_iter()
+        .fold(Calls::default(), |calls, scheme| {
+            calls.act_with(
+                GRAB,
+                Method::Post,
+                RPC_PATH,
+                of(&[APPEND], 11)
+                    .starts_with("/params/1", scheme)
+                    .equals("/params/8", json!(FORCE))
+                    .equals("/params/9", json!(DRONE))
+                    .starts_with("/params/10", MARK_PREFIX),
+            )
+        })
+        .read_with(Method::Post, RPC_PATH, of(METHODS, 2))
         .no_get()
+}
+
+/// How NZBGet judges a job it may hold already: not at all.
+const FORCE: &str = "force";
+
+/// A release's name as its job's: no quotation mark, no backslash and no control character,
+/// which NZBGet's reader would need an escape for.
+fn job_name(name: &str) -> String {
+    let plain: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || c == '"' || c == '\\' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    format!("{}.nzb", plain.trim())
+}
+
+/// The job of either list that carries a grab's mark, whatever became of it.
+pub fn find_added(jobs: &[&Value], mark: &str) -> Option<AddedDownload> {
+    jobs.iter()
+        .find(|v| drone(v).is_some_and(|d| d.eq_ignore_ascii_case(mark)))
+        .map(|v| AddedDownload {
+            download_id: mark.to_ascii_uppercase(),
+            state: text(v.get("Status")).unwrap_or_default(),
+        })
 }
 
 #[async_trait]
 pub trait Endpoint: Send + Sync {
     async fn request(&self, method: &str, params: Value) -> Result<Value, EngineError>;
+    /// One call of the act `action`, sent once `check` allows it.
+    async fn act(
+        &self,
+        action: &'static str,
+        method: &str,
+        params: Value,
+        check: &dyn SendCheck,
+    ) -> Result<Value, EngineError>;
+    /// NZBGet's words fit to keep: no password and nothing of `link`.
+    fn words(&self, said: &str, link: &str) -> String;
 }
 
 pub struct Nzbget {
@@ -96,16 +155,19 @@ pub fn size(v: &Value, name: &str) -> i64 {
     i64::try_from((half("Hi") << 32) | half("Lo")).unwrap_or(i64::MAX)
 }
 
+/// A job's `drone` parameter.
+fn drone(v: &Value) -> Option<String> {
+    v["Parameters"].as_array().and_then(|params| {
+        params
+            .iter()
+            .find(|p| p["Name"].as_str() == Some(DRONE))
+            .and_then(|p| text(p.get("Value")))
+    })
+}
+
 /// The download id of a job: its `drone` parameter, else its `NZBID`, upper case.
 fn download_id(v: &Value, nzb_id: &str) -> String {
-    v["Parameters"]
-        .as_array()
-        .and_then(|params| {
-            params
-                .iter()
-                .find(|p| p["Name"].as_str() == Some(DRONE))
-                .and_then(|p| text(p.get("Value")))
-        })
+    drone(v)
         .unwrap_or_else(|| nzb_id.to_string())
         .to_ascii_uppercase()
 }
@@ -201,23 +263,29 @@ pub fn queue_job(v: &Value, rate: Option<i64>) -> Option<ClientDownload> {
 }
 
 /// One job of the history. A job deleted by hand is gone for good, as the managers read it,
-/// and is left out.
+/// and is left out. So is a link that never became a job, unless whoever added it named it.
 pub fn history_job(v: &Value) -> Option<ClientDownload> {
     let word = text(v.get("Status")).unwrap_or_default();
-    if word == "DELETED/MANUAL"
-        || v.get("Kind")
-            .and_then(Value::as_str)
-            .is_some_and(|k| k != "NZB")
-    {
+    let status = history_status(&word);
+    let a_job = match v.get("Kind").and_then(Value::as_str) {
+        None | Some("NZB") => true,
+        Some("URL") => status == DownloadStatus::Failed && drone(v).is_some(),
+        Some(_) => false,
+    };
+    if word == "DELETED/MANUAL" || !a_job {
         return None;
     }
-    let status = history_status(&word);
     let mut d = job(v, status, word)?;
     // A job in the history is past its download, completed or failed. What arrived of a
     // failed one is `downloaded_bytes`.
     d.progress = 1.0;
     d.downloaded_bytes = Some(size(v, "DownloadedSize").min(d.size_bytes));
     d.completed_at = unix(v.get("HistoryTime").and_then(Value::as_i64));
+    // The folder a finished job ends in is its own.
+    d.content_path = d
+        .save_path
+        .clone()
+        .filter(|_| status == DownloadStatus::Completed);
     Some(d)
 }
 
@@ -315,6 +383,81 @@ impl DownloadClient for Nzbget {
             available_bytes,
             ..Default::default()
         })
+    }
+
+    fn adds(&self) -> bool {
+        true
+    }
+
+    /// The `grab` act: the release's web address with its name, its category and its mark. The
+    /// answer is the job's number.
+    async fn add(&self, release: &AddRelease, check: &dyn SendCheck) -> Result<Added, EngineError> {
+        let not_sent = |message: &str| EngineError::NotSent {
+            engine: self.id.clone(),
+            message: message.to_string(),
+        };
+        let link = crate::link_of(&release.url, false)
+            .ok_or_else(|| not_sent("the link is no web address"))?;
+        if !is_mark(&release.mark) {
+            return Err(not_sent("the release has no mark"));
+        }
+        let category = release.category.as_deref().unwrap_or_default().trim();
+        if category.contains(['"', '\\']) || category.chars().any(char::is_control) {
+            return Err(not_sent("the category holds a character it cannot take"));
+        }
+        let params = json!([
+            job_name(&release.name),
+            link,
+            category,
+            0,
+            false,
+            false,
+            "",
+            0,
+            FORCE,
+            DRONE,
+            release.mark,
+        ]);
+        let answer = self.endpoint.act(GRAB, APPEND, params, check).await?;
+        if let Some(error) = answer.get("error").filter(|e| !e.is_null()) {
+            let said = error.get("message").and_then(Value::as_str);
+            return Ok(Added::Refused(
+                self.endpoint.words(said.unwrap_or_default(), &link),
+            ));
+        }
+        Ok(match answer.get("result").and_then(Value::as_i64) {
+            Some(1..) => Added::Taken {
+                id: Some(release.mark.clone()),
+            },
+            Some(_) => Added::Refused("Not added".to_string()),
+            None => Added::Unclear,
+        })
+    }
+
+    /// The jobs these grabs became, each by its mark, a job still fetching its link included. One
+    /// read of the queue and the history for them all.
+    async fn added(
+        &self,
+        lookups: &[AddedLookup],
+    ) -> Result<Vec<Option<AddedDownload>>, EngineError> {
+        let marks: Vec<Option<&str>> = lookups
+            .iter()
+            .map(|l| l.mark.as_deref().filter(|m| is_mark(m)))
+            .collect();
+        if marks.iter().all(Option::is_none) {
+            return Ok(vec![None; lookups.len()]);
+        }
+        let groups = self.call("listgroups", json!([0])).await?;
+        let history = self.call("history", json!([false])).await?;
+        let jobs: Vec<&Value> = [&groups, &history]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .collect();
+        Ok(marks
+            .into_iter()
+            .map(|mark| find_added(&jobs, mark?))
+            .collect())
     }
 
     async fn downloads(&self) -> Result<Vec<ClientDownload>, EngineError> {

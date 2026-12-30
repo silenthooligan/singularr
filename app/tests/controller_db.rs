@@ -132,6 +132,8 @@ struct FakeTdarr {
     merge_lists: AtomicBool,
     /// While set, every call but a GET fails as a connection would.
     down: AtomicBool,
+    /// The version of the step runner a person installed.
+    step_runner: Mutex<Option<String>>,
 }
 
 /// A value merged into another as a store that sets each leaf: an object member by member, a
@@ -238,12 +240,26 @@ impl Transport for FakeTdarr {
                     serde_json::from_str(include_str!("fixtures/stock_tdarr_plugins.json"))
                         .unwrap();
                 let name = data["string"].as_str().unwrap_or_default();
+                if name == "singularrStep" {
+                    let held: Vec<Value> = self
+                        .step_runner
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|v| {
+                            json!({"pluginName": name, "sourceRepo": "Local", "version": v,
+                                   "requiresVersion": "2.11.01", "inputs": []})
+                        })
+                        .collect();
+                    return ok(json!([held, "Local"]).to_string());
+                }
                 if name == "runHealthCheck" && self.missing_health.load(Ordering::SeqCst) {
                     ok(json!([[], "Community"]).to_string())
                 } else {
                     ok(plugins[name].to_string())
                 }
             }
+            "/api/v2/sync-plugins" => ok(r#""OK""#.to_string()),
             "/api/v2/cruddb" => {
                 let collection = data["collection"].as_str().unwrap_or_default().to_string();
                 let id = data["docID"].as_str().unwrap_or_default().to_string();
@@ -1966,6 +1982,67 @@ async fn a_flow_with_a_runner_step_saves_as_a_draft_that_apply_refuses() {
         "{refused}"
     );
     assert!(fake.writes().is_empty());
+    // A step runner of another first number reads another run file: named, and not written for.
+    let worker = st.engines.processor("tdarr").unwrap().clone();
+    let install = async |version: &str| {
+        *fake.step_runner.lock().unwrap() = Some(version.to_string());
+        worker.read_setup().await.unwrap();
+    };
+    install("2.0.0").await;
+    let (_, list) = call(&app, "GET", "/api/v1/processing/flows", None).await;
+    assert_eq!(list["controller"]["runner"], false, "{list}");
+    assert_eq!(list["controller"]["stepRunner"]["installed"], "2.0.0");
+    let (_, card) = call(&app, "GET", &format!("{at}/tdarr"), None).await;
+    assert_eq!(
+        card["apply"]["reason"], "Tdarr has the step runner 2.0.0, and the flow needs 1.0.0",
+        "{card}"
+    );
+    // The one this build offers: no draft, and Apply writes each step as its node.
+    install("1.0.0").await;
+    let (_, list) = call(&app, "GET", "/api/v1/processing/flows", None).await;
+    assert_eq!(list["controller"]["runner"], true, "{list}");
+    assert_eq!(list["flows"][0]["draft"], false, "{list}");
+    let (status, applied) = {
+        let runtime = acts_runtime(&st);
+        let answer = call(&app, "POST", &format!("{at}/apply"), Some(json!({}))).await;
+        runtime.stop().await;
+        answer
+    };
+    assert!(status.is_success(), "{applied}");
+    // The nodes copied the plugins before the flow that needs one was written.
+    let sent: Vec<String> = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, body)| path.ends_with("sync-plugins") || body["data"]["mode"] == "insert")
+        .map(|(path, _)| path.clone())
+        .collect();
+    assert_eq!(
+        sent.iter().position(|p| p.ends_with("sync-plugins")),
+        Some(0),
+        "{sent:?}"
+    );
+    assert!(sent.len() > 1, "{sent:?}");
+    let written = fake.doc(FLOWS, "singularr-convert-hevc").expect("the flow");
+    let own: Vec<&Value> = written["flowPlugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["pluginName"] == "singularrStep")
+        .collect();
+    assert!(own.len() > 2, "{written}");
+    for (i, node) in own.iter().enumerate() {
+        assert_eq!(node["sourceRepo"], "Local");
+        assert_eq!(node["version"], "1.0.0");
+        assert_eq!(node["inputsDB"], json!({"step": i.to_string()}));
+    }
+    // It is gone from Tdarr: the flow is a draft again.
+    *fake.step_runner.lock().unwrap() = None;
+    worker.read_setup().await.unwrap();
+    let (_, one) = call(&app, "GET", at, None).await;
+    assert_eq!(one["draft"], true, "{one}");
+    let before = fake.writes().len();
     // Language by speech is refused at its field.
     flow["steps"][1]["asr"] = json!(true);
     let (status, refused) = call(&app, "PUT", at, Some(flow.clone())).await;
@@ -1991,7 +2068,7 @@ async fn a_flow_with_a_runner_step_saves_as_a_draft_that_apply_refuses() {
     let (status, saved) = call(&app, "PUT", at, Some(flow)).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["draft"], false, "{saved}");
-    assert!(fake.writes().is_empty());
+    assert_eq!(fake.writes().len(), before);
     std::fs::remove_dir_all(dir).unwrap();
     t.drop_db().await;
 }

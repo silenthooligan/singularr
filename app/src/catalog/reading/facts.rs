@@ -7,7 +7,7 @@ use singularr_sdk::kinds::{ServerFile, SubtitleTrack, audio_layout};
 use std::path::Path;
 
 /// The version of this reader: a file an older one read is read again.
-pub const READER: i32 = 1;
+pub const READER: i32 = 2;
 
 /// A file's facts, in the words a media server's listing has them in ([`ServerFile`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -23,6 +23,8 @@ pub struct Facts {
     pub audio_channels: Option<i32>,
     pub audio_layout: Option<String>,
     pub audio_languages: Vec<String>,
+    /// The language of the audio track that plays by default: the one flagged so, else the first.
+    pub default_audio_language: Option<String>,
     pub subtitles: Vec<SubtitleTrack>,
     /// kbit/s.
     pub bitrate: Option<i64>,
@@ -125,6 +127,7 @@ pub fn of(probe: &Probe, plus: bool) -> Option<Facts> {
             .and_then(|a| a.channel_layout.as_deref())
             .and_then(audio_layout),
         audio_languages,
+        default_audio_language: audio.and_then(language),
         subtitles: of_kind("subtitle")
             .map(|s| SubtitleTrack {
                 language: language(s),
@@ -232,6 +235,7 @@ impl Facts {
         f.audio_channels = self.audio_channels;
         f.audio_layout = self.audio_layout;
         f.audio_languages = self.audio_languages;
+        f.default_audio_language = self.default_audio_language;
         f.bitrate = self.bitrate;
         f.duration_ms = self.duration_ms;
         f.frame_rate = self.frame_rate;
@@ -315,6 +319,7 @@ mod tests {
         assert_eq!(info["audioCodec"], "truehd Atmos");
         assert_eq!(info["audioChannels"], 7.1);
         assert_eq!(info["audioLanguages"], "German/English");
+        assert_eq!(info["defaultAudioLanguage"], "English");
         assert_eq!(info["subtitles"], "English/German");
         assert_eq!(info["videoDynamicRangeType"], "HDR10");
         let tracks = info["subtitleTracks"].as_array().unwrap();

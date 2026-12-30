@@ -1,7 +1,10 @@
 //! What one title has of its own in a Native library (0144): a quality profile in place of the
 //! library's, and the folder its new title folder is made in. Everything else is the library's.
 use super::defined::{DefinedLibrary, LibraryDestination};
+use crate::core::journal::{NewEvent, event};
+use crate::import::destination_path;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::PgConnection;
 
 /// One title's own profile and folder, by its TMDB id.
@@ -30,6 +33,54 @@ impl Own {
         destinations
             .iter()
             .find(|d| d.root == root && d.relative == relative)
+    }
+}
+
+/// A title's change of profile or folder, as the history tells it.
+pub struct Told<'a> {
+    pub kind: &'a str,
+    pub title_id: Option<i64>,
+    pub title: &'a str,
+    pub library: &'a DefinedLibrary,
+    pub before: &'a Own,
+    pub after: &'a Own,
+    pub actor: &'a str,
+    /// Why it changed, when no person chose it.
+    pub reason: Option<&'a str>,
+}
+
+impl Told<'_> {
+    /// The entry, with each profile by the name `label` finds for its id.
+    pub fn event(&self, label: impl Fn(&str) -> String) -> NewEvent {
+        let side = |o: &Own| {
+            json!({
+                "profile": o.profile,
+                "label": o.profile.as_deref().map(&label),
+                "folder": o.folder(&self.library.definition.destinations).map(destination_path),
+            })
+        };
+        let tmdb = self.after.tmdb;
+        let mut body = json!({
+            "title_id": self.title_id,
+            "kind": self.kind,
+            "tmdb_id": tmdb,
+            "title": self.title,
+            "library": self.library.id,
+            "library_name": self.library.name(),
+            "before": side(self.before),
+            "after": side(self.after),
+        });
+        if let Some(reason) = self.reason {
+            body["reason"] = json!(reason);
+        }
+        event(
+            "title_profile_changed",
+            "title",
+            self.title_id
+                .map_or_else(|| format!("{}-{tmdb}", self.kind), |id| id.to_string()),
+            self.actor,
+            body,
+        )
     }
 }
 

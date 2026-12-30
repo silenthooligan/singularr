@@ -211,11 +211,14 @@
   }
   /** Where it runs, in words: a step of the step runner on an installation without it needs it. */
   const runsWords = (runs, all) => (runs === 'runner' && all?.controller?.runner === false ? [NEEDS_RUNNER, 'warn'] : [RUNS[runs] || '', 'mute']);
+  /** Whether a step, or one of its overrides, confirms a language by speech. */
+  const hears = v => !!v && typeof v === 'object' && (v.asr === true || Object.values(v).some(hears));
   /** The steps a run goes through, as the compiler adds them: join after the last step that makes video,
-      audio or subtitles when video and audio are made apart, then Result, then Place when the node places
-      the output (Flow::run_steps). Each: {kind, label, own (the flow's step index) or added}. Without the
-      step runner, a flow whose own steps all run on Tdarr or in Singularr is Tdarr's own plugins' (the native
-      form, Flow::native): one command makes video and audio, so its join runs on Tdarr. */
+      audio or subtitles, when video and audio are made apart or the step runner makes a part, then Result,
+      then Place when the node places the output (Flow::run_steps). Each: {kind, label, own (the flow's step
+      index) or added}. Without a toolkit launcher, a flow whose own steps all run on Tdarr or in Singularr is
+      Tdarr's own plugins' (the native form, Flow::native): one command makes video and audio, so its join
+      runs on Tdarr. */
   function runSteps(flow, all) {
     const own = (flow.steps || []).map((s, i) => ({ kind: s.kind, label: stepForm(s.kind)?.label || fmt.cap(s.kind), index: i, runs: runsOf(s) }));
     const makes = s => stepForm(s.kind)?.makes;
@@ -224,9 +227,10 @@
     const video = own.some(s => s.kind === 'video' || s.kind === 'choose_by_probe');
     const audio = own.some(s => s.kind === 'audio');
     const out = [...own];
-    const native = all?.controller?.runner === false && flow.output?.to !== 'check_only' && own.every(s => s.runs !== 'runner');
+    const stock = flow.output?.to !== 'check_only' && own.every(s => s.runs !== 'runner');
+    const native = stock && !!all?.controller && !all.controller.launcher;
     const join = native ? { ...added('join'), runs: 'tdarr' } : added('join');
-    if (video && audio) { let last = -1; out.forEach((s, i) => { if (!s.added && makes(s)) last = i; }); out.splice(last + 1, 0, join); }
+    if ((video && audio) || (!stock && own.some(makes))) { let last = -1; out.forEach((s, i) => { if (!s.added && makes(s)) last = i; }); out.splice(last + 1, 0, join); }
     if (flow.output?.to !== 'check_only') out.push(added('result'));
     if (['in_place', 'folder'].includes(flow.output?.to)) out.push(added('place'));
     return out;
@@ -372,6 +376,7 @@
             ? { label: 'Edit in Singularr', icon: 'edit', disabled: !MQ.live || !owner, tip: !MQ.live ? 'Not available' : 'Owner only', onClick: () => editInSingularr(src, () => list(view, ctx)) }
             : { label: 'Import', icon: 'upload', disabled: !MQ.live || !owner, tip: !MQ.live ? 'Not available' : 'Owner only', onClick: () => importFile(ctx) },
           { label: 'Export', icon: 'download', disabled: !rows.length, onClick: () => exportAll(rows) },
+          ...(all.controller?.stepRunner ? [{ label: 'Step runner', icon: 'settings', onClick: () => stepRunner(all.controller) }] : []),
         ], { align: 'end' });
       }
     };
@@ -398,6 +403,21 @@
       dlg.close(); MQ.toast('Imported', 'ok');
       const k = r.data?.saved?.[0]?.key; MQ.hash.set({ flow: k || null, part: null, item: null });
     });
+  }
+
+  /* The step runner: the plugin a person puts into Tdarr once. Its state there, the file, its place. */
+  const runnerWords = r => (r.fits ? [`Installed, ${r.installed}`, 'ok'] : r.installed ? [`Update from ${r.installed}`, 'warn'] : ['Not installed', 'mute']);
+  function stepRunner(controller) {
+    const r = controller.stepRunner; const [words, tone] = runnerWords(r);
+    MQ.dialog({ title: 'Step runner', body: html`<div class="fl-runner">
+        <p>Tdarr runs these steps with it: ${(FORM?.steps || []).filter(s => s.kind !== 'quality_search' && (s.runs === 'runner' || (s.moves || []).some(m => m.runs === 'runner'))).map(s => s.label).join(', ') || 'Video, Audio, Subtitles'}</p>
+        <p class="fl-runner-state" data-tone="${tone}">${words}</p>
+        ${controller.launcher ? html`<p class="fl-hint">The flows folder names a launcher, which runs them now</p>` : ''}
+        ${r.fits ? '' : html`<ol><li>Download the plugin, ${r.version}</li>
+          <li>Save it in the Plugins folder of Tdarr as<code class="mono">${r.path}</code></li>
+          <li>Apply the flow</li></ol>`}</div>`,
+      foot: html`<button type="button" class="mq-btn" data-copy="${r.path}" data-copied="Path">${icon('copy', 'mq-icon--sm')}Copy path</button><span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Close</button>
+        <a class="mq-btn mq-btn--primary" ${MQ.live ? raw('href="/api/v1/processing/step-runner" download="index.js"') : off('Not available')}>${icon('download', 'mq-icon--sm')}Download</a>` });
   }
 
   /* Every flow's file, one link each. */
@@ -739,8 +759,10 @@
     if (!step || !sf) { host.innerHTML = String(MQ.empty('No step', '', 'info')); return; }
     const spot = problem?.spot?.step === i + 1 ? problem.spot : null;
     const [whereWords, whereTone] = runsWords(runsOf(step), st.all);
+    const unheard = hears(step) && st.all?.controller?.speech === false
+      ? MQ.callout('Not connected', html`Language by speech needs a Whisper service. ${MQ.caller?.kind === 'owner' ? html`<a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations', configure: 'whisper' })}">Connect</a>` : ''}`, 'warn') : '';
     host.innerHTML = String(html`<div class="mq-panel"><div class="mq-panel-head"><h3><span class="fl-num">${i + 1}</span>${sf.label}</h3><span class="mq-spacer"></span><span class="mq-state fl-where" data-tone="${whereTone}" data-tip="Where it runs"><span class="mq-dot"></span>${whereWords}</span></div>
-      <div class="mq-panel-body fl-body">${spot ? callout : ''}${sf.groups.map((g, gi) => html`<div class="fl-group" data-group="${gi}"></div>`)}</div></div>`);
+      <div class="mq-panel-body fl-body">${spot ? callout : ''}${unheard}${sf.groups.map((g, gi) => html`<div class="fl-group" data-group="${gi}"></div>`)}</div></div>`);
     sf.groups.forEach((g, gi) => {
       const obj = g.at ? (step[g.at] ||= {}) : step;
       const cols = shownColumns(step, g, st.added);

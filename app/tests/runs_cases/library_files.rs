@@ -13,6 +13,11 @@ const REPLACE: &str = "Allow replacing processed files under the placement worke
 /// The movie of [`ruled`], held by a library Singularr manages and no manager. Its media server
 /// sees the folder under another name.
 async fn owned(name: &str) -> Option<Ruled> {
+    owned_with(name, "").await
+}
+
+/// [`owned`], with these lines at the end of the flow's output.
+async fn owned_with(name: &str, output: &str) -> Option<Ruled> {
     let r = ruled(name).await?;
     // The picture `encode_av1_for_run` checks for.
     assert!(make_movie_with_picture(
@@ -59,7 +64,8 @@ async fn owned(name: &str) -> Option<Ruled> {
         .replace("convert-hevc", "convert-av1")
         .replace("HEVC", "AV1")
         .replace("H265", "Av1")
-        .replace("hevc", "av1");
+        .replace("hevc", "av1")
+        + output;
     std::fs::write(r.place.at("flows/convert-av1.toml"), steps).unwrap();
     flows::record_pinned(
         pool,
@@ -276,6 +282,248 @@ async fn a_processed_file_takes_its_place_in_the_library_and_the_original_comes_
     assert_eq!(std::fs::read(r.place.source()).unwrap(), original);
     let rows = read(&r, list).await["rows"].clone();
     assert_eq!(rows[0]["state"], json!("returned"), "{rows}");
+    r.done().await;
+}
+
+/// Scaled down, a movie of a 4K profile would be below its cutoff, and the search would fetch 4K
+/// again: it takes the profile the flow names, with the file, and gives it back with the original.
+#[tokio::test]
+async fn a_processed_movie_takes_the_profile_its_flow_names_and_returns_it_with_the_original() {
+    let after = "after = [{ profile = \"uhd-4k\" }]\n";
+    let Some(r) = owned_with("library_profile", after).await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    // The folder the controller file gives this profile is one of the library's.
+    let controller = r.place.at("flows/_controller.toml");
+    let mut text = std::fs::read_to_string(&controller).unwrap();
+    text.push_str(&format!(
+        "\n[profile_roots]\n\"Movies UHD\" = \"{}/\"\n",
+        r.place.at("media/movies")
+    ));
+    std::fs::write(&controller, text).unwrap();
+    allow(&r, Access::Act).await;
+    let (_, plan) = call(&r.app, "POST", "/api/v1/processing/plans", Some(ask())).await;
+    assert_eq!(plan["canRun"], json!(true), "{plan}");
+    assert_eq!(
+        plan["title"]["manager"]["after"],
+        json!({"profile": "movies-uhd", "label": "Movies UHD",
+            "folder": [r.place.at("media/movies"), ""]}),
+        "{plan}"
+    );
+    let own = async || -> Option<(Option<String>, Option<String>)> {
+        sqlx::query_as("SELECT profile, folder_root FROM native_title_profiles WHERE tmdb_id=603")
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+    };
+    let changes = async || -> Vec<Value> {
+        sqlx::query_scalar("SELECT body FROM events WHERE kind='title_profile_changed' ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    };
+    let imports = imports_of(&r.st);
+    let placed = async || {
+        let (id, _) = encoded(&r).await;
+        assert_eq!(own().await, None, "nothing changes before the file does");
+        pass(&r).await;
+        let act = store::one(pool, &id).await.unwrap().unwrap().act_id;
+        settled(&r, act.expect("an act places the output")).await;
+        let set = Some((Some("movies-uhd".into()), Some(r.place.at("media/movies"))));
+        assert_eq!(own().await, set);
+        pass(&r).await;
+        wait_for(pool, &id, "placed").await;
+        import::pass(&imports).await.unwrap();
+        import::pass(&imports).await.unwrap();
+        (id, act.unwrap())
+    };
+    let undone = async |act: i64| {
+        let undo = format!("/api/v1/acquire/replacements/{act}/undo");
+        let (status, answer) = call(&r.app, "POST", &undo, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        let back: i64 =
+            sqlx::query_scalar("SELECT undo_act_id FROM native_replacements WHERE act_id=$1")
+                .bind(act)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        settled(&r, back).await;
+        import::pass(&imports).await.unwrap();
+    };
+
+    let (id, act) = placed().await;
+    let told = changes().await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        (
+            &told[0]["before"]["label"],
+            &told[0]["after"]["label"],
+            &told[0]["reason"]
+        ),
+        (
+            &Value::Null,
+            &json!("Movies UHD"),
+            &json!("Processed by Convert to AV1")
+        ),
+        "{told:?}"
+    );
+    let view = read(&r, &format!("/api/v1/processing/runs/{id}")).await;
+    let shown = &view["controller"]["handback"]["after"];
+    assert_eq!(
+        (&shown["profile"], &shown["done"]),
+        (&json!("Movies UHD"), &json!(true)),
+        "{view}"
+    );
+    undone(act).await;
+    assert_eq!(own().await, None);
+    let told = changes().await;
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[1]["reason"], json!("The original file is back"));
+
+    // A profile somebody chose since stays, whatever happens to the file.
+    let (_, act) = placed().await;
+    sqlx::query("UPDATE native_title_profiles SET profile='movies-hd' WHERE tmdb_id=603")
+        .execute(pool)
+        .await
+        .unwrap();
+    undone(act).await;
+    assert_eq!(own().await.unwrap().0.as_deref(), Some("movies-hd"));
+    r.done().await;
+}
+
+/// The movie's folder follows its profile into the folder that goes with it, where the worker may
+/// move it, and goes back before the original does. Without that permission nothing waits for it.
+#[tokio::test]
+async fn a_processed_movies_folder_follows_its_profile_and_returns_before_the_original() {
+    let after = "after = [{ profile = \"uhd-4k\" }]\n";
+    let Some(r) = owned_with("library_folder", after).await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    let uhd = r.place.at("media/movies/UHD");
+    std::fs::create_dir_all(&uhd).unwrap();
+    sqlx::query(
+        "UPDATE defined_libraries SET revision=revision+1,
+            definition=jsonb_set(definition,'{destinations,1}',$1) WHERE id='films'",
+    )
+    .bind(
+        json!({"root": r.place.at("media/movies"), "relative": "UHD",
+        "plexFolder": "/data/films/UHD"}),
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let controller = r.place.at("flows/_controller.toml");
+    let mut text = std::fs::read_to_string(&controller).unwrap();
+    text.push_str(&format!("\n[profile_roots]\n\"Movies UHD\" = \"{uhd}\"\n"));
+    std::fs::write(&controller, text).unwrap();
+    let original = std::fs::read(r.place.source()).unwrap();
+    let source = PathBuf::from(r.place.source());
+    let (folder, name) = (source.parent().unwrap(), source.file_name().unwrap());
+    let there = Path::new(&uhd).join(folder.file_name().unwrap());
+    let imports = imports_of(&r.st);
+    // The movie processed: the act that placed it, and the bytes it has now.
+    let placed = async || -> (i64, Vec<u8>) {
+        let (id, bytes) = encoded(&r).await;
+        pass(&r).await;
+        let act = store::one(pool, &id).await.unwrap().unwrap().act_id;
+        settled(&r, act.expect("an act places the output")).await;
+        pass(&r).await;
+        wait_for(pool, &id, "placed").await;
+        import::pass(&imports).await.unwrap();
+        import::pass(&imports).await.unwrap();
+        (act.unwrap(), bytes)
+    };
+    let move_act = async || -> Vec<(String, Option<i64>, Option<i64>)> {
+        sqlx::query_as("SELECT id,act_id,undo_act_id FROM native_file_changes")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    };
+    let undone = async |act: i64| {
+        let undo = format!("/api/v1/acquire/replacements/{act}/undo");
+        let (status, answer) = call(&r.app, "POST", &undo, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        let back: i64 =
+            sqlx::query_scalar("SELECT undo_act_id FROM native_replacements WHERE act_id=$1")
+                .bind(act)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        settled(&r, back).await;
+        import::pass(&imports).await.unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+    };
+
+    allow(&r, Access::Act).await;
+    let (act, bytes) = placed().await;
+    assert!(
+        move_act().await.is_empty(),
+        "nothing waits for the permission"
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), bytes);
+    undone(act).await;
+
+    r.st.engines
+        .access
+        .set_actions(
+            pool,
+            &r.st.journal,
+            ACTOR,
+            "placement",
+            &[("move-folders".to_string(), Access::Act)],
+        )
+        .await
+        .unwrap();
+    let (act, bytes) = placed().await;
+    let asked = move_act().await;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    settled(&r, asked[0].1.expect("its act is queued")).await;
+    import::pass(&imports).await.unwrap();
+    assert!(!folder.exists());
+    assert_eq!(std::fs::read(there.join(name)).unwrap(), bytes);
+
+    // The original cannot return into a folder that is gone: the folder goes back first.
+    let undo = format!("/api/v1/acquire/replacements/{act}/undo");
+    let (status, answer) = call(&r.app, "POST", &undo, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(
+        answer["detail"],
+        "The title's folder moved since. Move it back first."
+    );
+    let undo = format!("/api/v1/acquire/file-changes/{}/undo", asked[0].0);
+    let (status, answer) = call(&r.app, "POST", &undo, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let back = move_act().await[0].2.expect("its way back is queued");
+    settled(&r, back).await;
+    import::pass(&imports).await.unwrap();
+    assert_eq!(std::fs::read(&source).unwrap(), bytes);
+    undone(act).await;
+    let own: i64 = sqlx::query_scalar("SELECT count(*) FROM native_title_profiles")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(own, 0, "the profile went back with the original");
+    assert_eq!(move_act().await.len(), 1);
+    r.done().await;
+}
+
+#[tokio::test]
+async fn a_flow_that_names_no_profile_here_starts_nothing() {
+    let after = "after = [{ profile = \"HD-480p\" }]\n";
+    let Some(r) = owned_with("library_no_profile", after).await else {
+        return;
+    };
+    allow(&r, Access::Act).await;
+    let (_, plan) = call(&r.app, "POST", "/api/v1/processing/plans", Some(ask())).await;
+    assert_eq!(
+        (&plan["canRun"], &plan["why"]),
+        (&json!(false), &json!("No quality profile HD-480p")),
+        "{plan}"
+    );
+    let (status, refused) = call(&r.app, "POST", "/api/v1/processing/runs", Some(ask())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     r.done().await;
 }
 

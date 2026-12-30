@@ -38,7 +38,8 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use singularr_core::release;
 use singularr_platform::placement::{
-    Content, Destination, FOLDERS, JOURNAL_MISMATCH, MOUNT_MISMATCH, Placement,
+    Content, Destination, FOLDERS, JOURNAL_MISMATCH, LINK_MOUNT, LINK_OWNER, MOUNT_MISMATCH,
+    Placement,
 };
 use singularr_platform::storage::tree;
 use sqlx::PgPool;
@@ -92,7 +93,7 @@ pub(super) mod wire {
     pub fn ping(_: &Path) -> Result<()> {
         none()
     }
-    pub fn check_import(_: &Path, _: PathBuf, _: PathBuf, _: u64, _: u8) -> Result<()> {
+    pub fn check_import(_: &Path, _: PathBuf, _: PathBuf, _: u64, _: u8, _: bool) -> Result<()> {
         none()
     }
     pub fn submit(_: &Path, _: &Placement) -> Result<Receipt> {
@@ -175,6 +176,10 @@ fn words(refusal: &str) -> &'static str {
         JOURNAL_MISMATCH
     } else if refusal == MOUNT_MISMATCH {
         MOUNT_MISMATCH
+    } else if refusal == LINK_MOUNT {
+        LINK_MOUNT
+    } else if refusal == LINK_OWNER {
+        LINK_OWNER
     } else if text.starts_with("source unreadable") {
         UNREADABLE
     } else if says(&[
@@ -334,6 +339,7 @@ pub(super) async fn named(
             reason: held.error,
         }));
     }
+    let link = super::store::links_files(&deps.pool, &row.library_id).await?;
     // Every file to place is checked and read first: the import moves once each one is.
     let files = next.files.clone();
     let mut planned = Vec::new();
@@ -358,7 +364,7 @@ pub(super) async fn named(
         let bytes = u64::try_from(f.size_bytes.unwrap_or(0)).unwrap_or(0);
         let (source, target) = (PathBuf::from(&f.source), PathBuf::from(&destination));
         let checked = call(deps.socket.as_deref(), move |s| {
-            wire::check_import(s, source, target, bytes, folders)
+            wire::check_import(s, source, target, bytes, folders, link)
         })
         .await;
         match checked {
@@ -384,6 +390,7 @@ pub(super) async fn named(
             expected: None,
             output: content,
             folders,
+            link,
         };
         planned.push((f.ordinal, intent, open_key, made));
     }
@@ -391,8 +398,9 @@ pub(super) async fn named(
         return Ok(next);
     }
     let detail = format!(
-        "{} to place",
-        crate::core::units::counted(planned.len() as i64, "file", "files")
+        "{} to {}",
+        crate::core::units::counted(planned.len() as i64, "file", "files"),
+        if link { "link" } else { "place" }
     );
     for (ordinal, intent, open_key, made) in planned {
         let Some(file) = next.files.iter_mut().find(|f| f.ordinal == ordinal) else {
@@ -1049,6 +1057,8 @@ mod tests {
             ("the installed file changed", DIFFERS),
             ("Library folder unavailable", name::UNAVAILABLE),
             (MOUNT_MISMATCH, MOUNT_MISMATCH),
+            (LINK_MOUNT, LINK_MOUNT),
+            (LINK_OWNER, LINK_OWNER),
             (JOURNAL_MISMATCH, JOURNAL_MISMATCH),
             ("Not a directory (os error 20)", name::UNAVAILABLE),
             (

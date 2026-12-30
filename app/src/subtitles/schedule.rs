@@ -1085,6 +1085,24 @@ pub async fn allowance(conn: &mut PgConnection, a: &Allowance) -> Result<(), sql
     Ok(())
 }
 
+/// Forget what was known of the provider: another account, or none, is connected now.
+pub async fn forget_provider(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM subtitle_provider WHERE id=$1")
+        .bind(OPENSUBTITLES)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The provider answered and named no allowance: what held it back is over.
+pub async fn answered(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE subtitle_provider SET hold_until=NULL,problem=NULL WHERE id=$1")
+        .bind(OPENSUBTITLES)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Ask the provider nothing for so many seconds, and why.
 pub async fn hold(conn: &mut PgConnection, seconds: i64, why: &str) -> Result<(), sqlx::Error> {
     sqlx::query(

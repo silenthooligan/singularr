@@ -27,6 +27,7 @@ pub mod runs;
 pub mod sends;
 pub mod service;
 pub mod setup;
+pub mod speech;
 pub mod store;
 pub mod triggers;
 pub mod worker_acts;

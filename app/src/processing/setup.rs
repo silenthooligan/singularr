@@ -1525,7 +1525,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            flows::written(&health, Some(&unread), None)
+            flows::written(&health, Some(&unread), None, false)
                 .err()
                 .as_deref(),
             Some("_controller.toml in the flows folder could not be read")
@@ -1555,7 +1555,9 @@ mod tests {
         let gone = flows::setup(Some(path), &settings, false).await;
         assert!(ids(&gone).is_empty(), "{:?}", gone.controller);
         assert_eq!(
-            flows::written(&health, Some(&gone), None).err().as_deref(),
+            flows::written(&health, Some(&gone), None, false)
+                .err()
+                .as_deref(),
             Some("The flows folder could not be read")
         );
         assert_eq!(settings.source_of(ROOTS), Some("file"));

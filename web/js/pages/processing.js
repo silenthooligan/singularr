@@ -27,6 +27,8 @@
     { key: 'sdr', label: 'SDR', flag: true },
     { key: 'audio_codec', label: 'Audio codec', options: [['TrueHd', 'TrueHD'], ['DtsX', 'DTS:X'], ['DtsHdMa', 'DTS-HD MA'], ['Dts', 'DTS'], ['Eac3', 'EAC3'], ['Ac3', 'AC3'], ['Aac', 'AAC'], ['Opus', 'Opus'], ['Flac', 'FLAC']] },
     { key: 'atmos', label: 'Atmos', flag: true },
+    { key: 'dubFirst', label: 'Dub plays first', flag: true, top: true, not: 'No dub plays first' },
+    { key: 'imageSubtitles', label: 'Image subtitles', flag: true, top: true, not: 'No image subtitles' },
     { key: 'group', label: 'Release group', words: true },
     { key: 'title_tag', label: 'Tag', words: true },
     { key: 'libraries', label: 'Library', top: true, libraries: true },
@@ -46,7 +48,7 @@
     return next;
   };
   const chipText = (f, v, ws) => {
-    if (f.flag) return v ? f.label : `Not ${f.label.toLowerCase()}`;
+    if (f.flag) return v ? f.label : f.not || `Not ${f.label.toLowerCase()}`;
     if (f.key === 'minDemand') return `${v}+ demand ${v === 1 ? 'report' : 'reports'} in 7 days`;
     if (f.number) return `${f.label}: ${v}`;
     if (f.libraries) return `${f.label}: ${v.map(id => (ws.libraries || []).find(l => l.id === id)?.name || id).join(', ')}`;
@@ -381,6 +383,21 @@
           <button type="button" class="mq-btn mq-btn--sm" data-log="${run.id}">View rule log</button>
         </section>`;
       }
+      /* When a rule runs. A library rule keeps a number of files open and goes on by itself. */
+      const WHEN = { import: 'On import', request: 'On request', library: 'Through the library' };
+      const AT_ONCE = { least: 1, most: 40, first: 5 };
+      const atOnceValid = n => Number.isInteger(n) && n >= AT_ONCE.least && n <= AT_ONCE.most;
+      const progress = r => {
+        const at = r.library;
+        if (r.when !== 'library' || !at) return '';
+        const held = Object.entries(at.held || {});
+        const line = !r.enabled ? `${fmt.num(r.atOnce)} at the same time` : MQ.join([
+          `${fmt.num(at.open)} of ${fmt.num(r.atOnce)} open`,
+          at.waits ? `Waiting: ${at.waits}` : at.left ? `about ${fmt.num(at.left)} left` : at.ended ? `Library checked ${fmt.rel(at.ended)}` : '',
+        ], ' · ');
+        return html`<span class="pr-meta" data-library>${line}</span>
+          ${r.enabled && held.length ? html`<details class="pr-meta"><summary>${MQ.plural(held.reduce((n, [, k]) => n + k, 0), 'file')} not started</summary><ul>${held.map(([why, n]) => html`<li>${why}: ${fmt.num(n)}</li>`)}</ul></details>` : ''}`;
+      };
       async function rules() {
         const [list, own] = MQ.live ? await Promise.all([MQ.api('/processing/rules'), MQ.api('/processing/flows')]) : [null, null];
         ownFlows = own?.flows || [];
@@ -391,7 +408,8 @@
         const denied = ' aria-disabled="true" data-tip="Needs Processing rules access"';
         const grant = r => r.canRun ?? may((ws.integrations || []).find(i => i.id === r.service), 'send');
         const card = r => html`<article class="pr-card" data-rule="${r.id}"><header><b>${r.name}</b>${r.enabled ? MQ.badge('available', 'On') : html`<span class="mq-badge" data-tone="mute">Off</span>`}</header><div>
-          <span class="pr-meta">${MQ.join([r.when === 'request' ? 'On request' : 'On import', `${r.serviceName}, ${r.flowLabel}`, `version ${r.version}`], ' · ')}</span>
+          <span class="pr-meta">${MQ.join([WHEN[r.when] || r.when, `${r.serviceName}, ${r.flowLabel}`, `version ${r.version}`], ' · ')}</span>
+          ${progress(r)}
           <div class="pr-chips">${conditionChips(r.conditions, ws).map(([f, v]) => html`<span class="pr-chip">${chipText(f, v, ws)}</span>`)}${preserved(r.conditions)}</div>
           <span class="pr-meta">${MQ.join(Object.entries(r.counts || {}).filter(([, n]) => n).map(([k, n]) => `${fmt.num(n)} ${(OUTCOME[outcomeOf(r, k)] || [k])[0].toLowerCase()}`), ' · ') || 'No matches'}</span>
           <div class="mq-row"><button type="button" class="mq-btn mq-btn--sm" data-edit="${r.id}"${raw(editRules ? '' : denied)}>Edit</button><button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-log="${r.id}">View log</button>${r.when === 'request' && r.enabled ? html`<button type="button" class="mq-btn mq-btn--sm mq-btn--ghost" data-run="${r.id}"${raw(grant(r) ? '' : ` aria-disabled="true" data-tip="${r.service === OWN ? 'Run access is required for this rule' : 'Send access is required for this rule'}"`)}>${lastRuleRun?.id === r.id && lastRuleRun.left ? 'Run next batch' : 'Run now'}</button>` : ''}</div></div></article>`;
@@ -429,7 +447,7 @@
       /* A rule's log in a drawer: what it sent and would have sent, next to what the service did. */
       async function log(rule, before = '') {
         const d = MQ.drawer({ title: rule.name, label: rule.name, wide: true,
-          sub: rule.when === 'request' ? 'On request' : 'On import',
+          sub: WHEN[rule.when] || rule.when,
           body: html`<div role="status">Loading log…</div>` });
         const body = $('.mq-drawer-body', d.el);
         const query = before ? `?before=${encodeURIComponent(before)}` : '';
@@ -496,7 +514,7 @@
       /* The editor: name, when, flow, conditions as chips with the live match count beside them. */
       function editor(rule) {
         const svc0 = rule?.service || (ownFlows.length ? OWN : services[0]?.id) || '';
-        let draft = { name: rule?.name || '', enabled: !!rule?.enabled, when: rule?.when || 'import', service: svc0, flow: rule?.flow || targetFlows(svc0)[0]?.id || '', conditions: rule?.conditions ? JSON.parse(JSON.stringify(rule.conditions)) : { file: {} } };
+        let draft = { name: rule?.name || '', enabled: !!rule?.enabled, when: rule?.when || 'import', atOnce: rule?.atOnce ?? AT_ONCE.first, service: svc0, flow: rule?.flow || targetFlows(svc0)[0]?.id || '', conditions: rule?.conditions ? JSON.parse(JSON.stringify(rule.conditions)) : { file: {} } };
         let editing = null;
         const dlg = MQ.dialog({ title: rule ? 'Edit rule' : 'Add rule', wide: true, body: html`<div class="pr-editor" id="pr-ed"></div>`,
           foot: html`${rule ? html`<button type="button" class="mq-btn mq-btn--danger" data-delete>Delete rule</button>` : ''}<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--primary" data-save>Save</button>` });
@@ -507,7 +525,7 @@
           const flow = targetFlows(draft.service).find(f => f.id === draft.flow);
           const target = $('#pr-effect', host);
           const action = draft.service === OWN ? 'queue' : 'send';
-          const next = draft.when === 'request' ? 'Save, then Run now' : 'Save for new imports';
+          const next = draft.when === 'request' ? 'Save, then Run now' : draft.when === 'library' ? 'Save to start' : 'Save for new imports';
           target.textContent = flow ? [(draft.enabled ? fmt.cap(action) : 'Would ' + action) + ' eligible files', flow.label || flow.id,
             draft.enabled ? next : 'Off · Turn on to run'].join(' · ') : 'Select a flow';
         };
@@ -518,10 +536,13 @@
           if (!slot) return;
           effect();
           const demand = $('[data-field="minDemand"] input', host);
+          const most = $('[data-at-once]', host);
+          const crowded = !!most && !atOnceValid(most.valueAsNumber);
+          if (most) most.setAttribute('aria-invalid', String(crowded));
           const invalid = !!demand && !demand.validity.valid;
           // Keep the previous condition until a valid edit or an explicit removal.
           for (const button of dlg.el.querySelectorAll('[data-save], [data-done], [data-addc], [data-open], [data-drop]')) {
-            button.disabled = invalid && button.dataset.drop !== 'minDemand';
+            button.disabled = (invalid && button.dataset.drop !== 'minDemand') || (crowded && button.hasAttribute('data-save'));
           }
           if (demand) demand.setAttribute('aria-invalid', String(invalid));
           if (invalid) {
@@ -552,7 +573,7 @@
         };
         const fieldEditor = f => {
           const v = get(draft.conditions, f);
-          if (f.flag) return html`<div class="pr-options"><button type="button" class="mq-chip" data-flagv="true" aria-pressed="${v === true}">${f.label}</button><button type="button" class="mq-chip" data-flagv="false" aria-pressed="${v === false}">Not ${f.label.toLowerCase()}</button></div>`;
+          if (f.flag) return html`<div class="pr-options"><button type="button" class="mq-chip" data-flagv="true" aria-pressed="${v === true}">${f.label}</button><button type="button" class="mq-chip" data-flagv="false" aria-pressed="${v === false}">${f.not || `Not ${f.label.toLowerCase()}`}</button></div>`;
           if (f.key === 'minDemand') return html`<input class="mq-input" type="number" min="1" max="4294967295" step="1" required data-num value="${v ?? ''}" aria-label="${f.label}" aria-describedby="pr-demand-help">
             <small id="pr-demand-help">Reports per title in the last 7 days</small>
             <button type="button" class="mq-btn mq-btn--sm" data-drop="minDemand">Remove demand condition</button>`;
@@ -567,7 +588,9 @@
           const targets = [...(ownFlows.length ? [{ id: OWN, name: 'Singularr' }] : []), ...services];
           host.innerHTML = String(html`
             <label>Name<input class="mq-input" data-name value="${draft.name}" maxlength="120"></label>
-            <label>Runs<select class="mq-select" data-when><option value="import"${raw(draft.when === 'import' ? ' selected' : '')}>On import</option><option value="request"${raw(draft.when === 'request' ? ' selected' : '')}>On request</option></select></label>
+            <label>Runs<select class="mq-select" data-when><option value="import"${raw(draft.when === 'import' ? ' selected' : '')}>On import</option><option value="request"${raw(draft.when === 'request' ? ' selected' : '')}>On request</option><option value="library"${raw(draft.when === 'library' ? ' selected' : '')}>Through the library</option></select></label>
+            ${draft.when === 'library' ? html`<div><label>At the same time<input class="mq-input" type="number" min="${AT_ONCE.least}" max="${AT_ONCE.most}" step="1" required data-at-once value="${draft.atOnce ?? ''}" aria-describedby="pr-at-once-help"></label>
+              <small id="pr-at-once-help">1 to 40 files. The next one starts when one is done.</small></div>` : ''}
             <label>Flow<select class="mq-select" data-flow>${targets.map(s => html`<optgroup label="${s.name}">${targetFlows(s.id).map(f => html`<option value="${s.id}|${f.id}"${raw(s.id === draft.service && f.id === draft.flow ? ' selected' : '')}>${f.label || f.id}</option>`)}</optgroup>`)}</select></label>
             <label class="mq-row"><input type="checkbox" class="mq-switch" data-on${raw(draft.enabled ? ' checked' : '')}><span>On</span></label>
             <div><b>Conditions</b><div class="pr-chips">${chips.map(([f, v]) => html`<span class="pr-chip"><button type="button" class="mq-link" data-open="${f.key}">${chipText(f, v, ws)}</button><button type="button" data-drop="${f.key}" aria-label="Remove condition">${icon('x', 'mq-icon--sm')}</button></span>`)}${preserved(draft.conditions)}
@@ -579,6 +602,11 @@
         };
         dlg.el.addEventListener('input', e => {
           if (e.target.matches('[data-name]')) draft.name = e.target.value;
+          if (e.target.matches('[data-at-once]')) {
+            const n = e.target.valueAsNumber;
+            if (atOnceValid(n)) draft.atOnce = n;
+            count();
+          }
           const f = editing; if (!f) return;
           if (e.target.matches('[data-num]')) {
             const n = e.target.valueAsNumber;
@@ -590,7 +618,12 @@
           if (e.target.matches('[data-words]')) { draft.conditions = put(draft.conditions, f, e.target.value.split(',').map(s => s.trim()).filter(Boolean)); count(); }
         });
         dlg.el.addEventListener('change', e => {
-          if (e.target.matches('[data-when]')) draft.when = e.target.value;
+          if (e.target.matches('[data-when]')) {
+            draft.when = e.target.value;
+            paint();
+            $('[data-when]', host).focus();
+            return;
+          }
           if (e.target.matches('[data-on]')) draft.enabled = e.target.checked;
           if (e.target.matches('[data-flow]')) { const [s, f] = e.target.value.split('|'); draft.service = s; draft.flow = f; }
           effect();
@@ -607,7 +640,7 @@
           else if (t.dataset.flagv && editing) { draft.conditions = put(draft.conditions, editing, t.dataset.flagv === 'true'); paint(); }
           else if (t.hasAttribute('data-done')) { editing = null; paint(); }
           else if (t.hasAttribute('data-save')) {
-            const r = await MQ.send(rule ? 'PUT' : 'POST', rule ? `/processing/rules/${rule.id}` : '/processing/rules', draft);
+            const r = await MQ.send(rule ? 'PUT' : 'POST', rule ? `/processing/rules/${rule.id}` : '/processing/rules', { ...draft, atOnce: draft.when === 'library' ? draft.atOnce : undefined });
             if (r.ok) { dlg.close(); MQ.toast('Saved', 'ok'); rules(); } else failed(r, "Couldn't save rule");
           } else if (t.hasAttribute('data-delete')) {
             const ask = MQ.dialog({ title: 'Delete this rule?', body: html`<p>Its log stays.</p>`, foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button><button type="button" class="mq-btn mq-btn--danger" data-yes>Delete rule</button>` });

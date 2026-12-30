@@ -1,0 +1,19 @@
+/* The connection of a service the installation brings, in its dialog and on its page. */
+@layer pages {
+  .se, .se-part { display: grid; gap: 16px; overflow-wrap: anywhere; }
+  .se p, .se-part p { margin: 0; line-height: 1.55; }
+  .se-adds, .se-env { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+  .se-adds li { display: flex; align-items: flex-start; gap: 8px; }
+  .se-adds .mq-icon { flex: none; margin-block-start: 3px; color: var(--ok); }
+  .se-fits { color: var(--text-2); }
+  .se-fits b { color: var(--text); font-weight: 550; }
+  .se-fields { display: grid; gap: 16px; }
+  .se-fields .mq-input { inline-size: 100%; }
+  .se-clear { display: flex; align-items: center; gap: 8px; min-block-size: 32px; }
+  .se-why { color: var(--bad); font-size: var(--fs-sm); }
+  .se-why:empty, .se-says:empty, .se-fields:empty { display: none; }
+  .se-says[data-bad] { color: var(--bad); }
+  .se-part { margin-block-end: 20px; }
+  .se-part .mq-btn { justify-self: start; }
+  .se-idle { padding: 10px 14px; border-inline-start: 3px solid var(--warn); background: var(--sunk); }
+}

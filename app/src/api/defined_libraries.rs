@@ -4,7 +4,7 @@ use super::routes::{ApiJson, ApiPath, ApiQuery};
 use super::state::AppState;
 use crate::catalog::{
     configuration::Mode,
-    defined::{self, DefinedLibrary, LibraryDefinition, LibraryDestination},
+    defined::{self, DefinedLibrary, ImportMode, LibraryDefinition, LibraryDestination},
     folders::{self as library_folders, LibraryMount, ScanRefusal},
     reading,
 };
@@ -267,6 +267,8 @@ fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
     }
     d.choices.display_name = Some(name.to_owned());
     d.download_category = category_of(d.download_category.take())?;
+    // A copy is what a library without the choice does: one word for one fact.
+    d.import_mode = d.import_mode.filter(|m| *m == ImportMode::Hardlink);
     if !defined::KINDS.contains(&d.kind.as_str()) || d.choices.mode == Mode::Discovery {
         return Err(AppError::bad_request(
             "Choose a library type and its management mode.",
@@ -280,6 +282,7 @@ fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
             ));
         }
         d.download_category = None;
+        d.import_mode = None;
     }
     if d.plex_source
         .as_ref()
@@ -601,8 +604,10 @@ pub(super) async fn update_defined_library(
     ApiQuery(expected): ApiQuery<SourceExpectation>,
     ApiJson(mut u): ApiJson<UpdateLibraryDefinition>,
 ) -> AppResult<Response> {
-    // Omitted, the download category is kept for older clients. Empty, it is cleared.
+    // Omitted, the download category is kept for older clients. Empty, it is cleared. So is the
+    // import mode, with `copy` for none.
     let keep_category = u.definition.download_category.is_none();
+    let keep_import = u.definition.import_mode.is_none();
     normalize(&mut u.definition)?;
     // A new category is checked before the journal is held.
     if let Some(category) = u.definition.download_category.clone() {
@@ -658,6 +663,9 @@ pub(super) async fn update_defined_library(
         u.definition
             .download_category
             .clone_from(&current.definition.download_category);
+    }
+    if keep_import {
+        u.definition.import_mode = current.definition.import_mode;
     }
     if current.definition.plex_source != u.definition.plex_source
         || expected.source_library.is_some()

@@ -1581,7 +1581,7 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
     );
 
     // Nothing but GET reached a service or a manager, but for the questions the worker takes
-    // with POST: its record store, in a mode that reads, and its queue table.
+    // with POST: its record store, in a mode that reads, its queue table, and its plugin list.
     let mut questions = 0;
     for call in recorded.calls_sent() {
         if call.method == Method::Get {
@@ -1593,6 +1593,9 @@ async fn processing_runs_are_read_kept_linked_and_shown() {
         let body: serde_json::Value = serde_json::from_str(text).unwrap();
         if call.url == format!("{TDARR}/api/v2/client/status-tables") {
             assert_eq!(body["data"]["opts"], json!({"table": "table1"}), "{body}");
+            continue;
+        }
+        if call.url == format!("{TDARR}/api/v2/search-flow-plugins") {
             continue;
         }
         assert_eq!(

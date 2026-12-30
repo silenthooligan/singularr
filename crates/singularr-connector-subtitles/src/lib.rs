@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use singularr_sdk::http::OutResponse;
 use singularr_sdk::model::TitleKind;
 use singularr_sdk::subtitles::{
-    ACCOUNT_PATH, Allowance, Downloaded, OPENSUBTITLES_FILES_HOST, OfferTitle, SEARCH_PATH,
-    SubtitleError, SubtitleFile, SubtitleOffer, SubtitleProvider, SubtitleQuery,
+    ACCOUNT_PATH, Allowance, Downloaded, FORMATS_PATH, OPENSUBTITLES_FILES_HOST, OfferTitle,
+    SEARCH_PATH, SubtitleError, SubtitleFile, SubtitleOffer, SubtitleProvider, SubtitleQuery,
 };
 use singularr_sdk::{DateTime, Utc, async_trait};
 use std::sync::Arc;
@@ -21,6 +21,8 @@ const PAGES: u32 = 3;
 pub trait Endpoint: Send + Sync {
     /// Sign in again at the next call, also after a sign-in that was refused: the owner asks.
     async fn renew(&self);
+    /// Whether it has an account. Without one only a key is known.
+    fn signs_in(&self) -> bool;
     /// A read at the provider, with the account when `signed`.
     async fn get(&self, path: &str, signed: bool) -> Result<OutResponse, SubtitleError>;
     /// Ask for a file's address, with the account. Spends one download.
@@ -264,23 +266,27 @@ impl SubtitleProvider for OpenSubtitles {
         Ok(out)
     }
 
-    async fn check(&self) -> Result<Allowance, SubtitleError> {
+    async fn check(&self) -> Result<Option<Allowance>, SubtitleError> {
         self.0.renew().await;
         self.allowance().await
     }
 
-    async fn allowance(&self) -> Result<Allowance, SubtitleError> {
+    async fn allowance(&self) -> Result<Option<Allowance>, SubtitleError> {
+        if !self.0.signs_in() {
+            self.0.get(FORMATS_PATH, false).await?;
+            return Ok(None);
+        }
         let account: Account = decode(&self.0.get(ACCOUNT_PATH, true).await?)?;
         let d = account.data;
         let remaining = d
             .remaining_downloads
             .or_else(|| Some(d.allowed_downloads? - d.downloads_count?))
             .ok_or_else(|| SubtitleError::Decode("the account names no allowance".to_string()))?;
-        Ok(Allowance {
+        Ok(Some(Allowance {
             remaining: remaining.max(0),
             allowed: d.allowed_downloads,
             resets_at: None,
-        })
+        }))
     }
 
     async fn download(&self, file: i64) -> Result<Downloaded, SubtitleError> {

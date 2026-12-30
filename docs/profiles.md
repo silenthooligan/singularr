@@ -211,7 +211,7 @@ Scripts can read `GET /api/v1/acquire/schedules/{library}/replacements` and brin
 
 ## Rename or delete files
 
-In a library Singularr manages, open the title and choose **Rename or delete** beside **Files**. The placement worker makes the change. Switch on its **Rename a library's files** or **Delete a library's files** in **Settings → Integrations** first. Both are off until you do.
+In a library Singularr manages, open the title and choose **Rename, move or delete** beside **Files**. The placement worker makes the change. Switch on its **Rename a library's files** or **Delete a library's files** in **Settings → Integrations** first. Both are off until you do.
 
 1. Choose **Rename** or **Delete**. For a show, choose the season.
 2. Check the list and select the files. **Rename** starts with every file whose name differs from your saved file rule. **Delete** starts with none.
@@ -228,6 +228,17 @@ In a library Singularr manages, open the title and choose **Rename or delete** b
 **Downloads → Wanted → Deleted files** lists every deletion a library still keeps.
 
 Scripts can read `GET /api/v1/acquire/libraries/{library}/files` and send the files with their `review` to `POST /api/v1/acquire/libraries/{library}/files/changes`, with the owner's session or a key with the `files` grant. `POST /api/v1/acquire/file-changes/{id}/undo` takes a change back.
+
+### Move a title to another folder
+
+A library with several folders, such as one for HD and one for 4K, can move a title from one to the other. Switch on **Move a title's folder to another folder of its library** under the placement worker first. Then choose **Move** in the same window, and the folder it goes to.
+
+- The title's whole folder moves in one step, with everything in it. If a folder of the same name is already there, nothing moves.
+- **Undo move** takes it back. A file replaced or deleted before the move returns only once the folder is back.
+- An open import of the title, or a file of it in processing, holds the move until it is done.
+- Both folders must lie under one mount of the placement worker. Two mounts count as two disks, even when they are folders of the same one. Mount their common parent once.
+- A flow that [gives a movie another quality profile](configuration.md#a-smaller-file-under-another-quality-profile) moves its folder too, when that profile has a folder of its own.
+- Scripts send `action` as `move`, with the `folder` and one of the `folders` the files' list gives as `to`.
 
 ## Import a finished download by hand
 

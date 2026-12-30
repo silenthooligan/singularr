@@ -66,6 +66,7 @@ use crate::core::outbox::{ACT_CONFIRMED, ACT_FAILED};
 use crate::core::runtime::{self, Cx, Done, Failed, Handler};
 use crate::core::units;
 use crate::engines::access::PLACEMENT;
+use crate::lifecycle::client_folders;
 use crate::metadata::MetadataProvider;
 use crate::metadata::service::ProviderSet;
 use crate::policy::PolicyHandle;
@@ -738,6 +739,31 @@ async fn fulfill(
     Ok((events, gone))
 }
 
+/// The download of an import that is still to be examined, as its client lists it. When nothing
+/// lies where the client's path says, the client may name its folders by paths of its own: the
+/// download is looked for in the completed downloads folder, and found, it is listed there.
+async fn listed_here(
+    deps: &ImportDeps,
+    row: &ImportRow,
+) -> Result<Option<store::Listed>, sqlx::Error> {
+    let listed = store::listed(&deps.pool, row).await?;
+    if let Some(l) = listed.as_ref().filter(|l| l.same && l.state != "moving")
+        && let Some((root, path)) = deps.downloads.as_deref().zip(l.content_path.as_deref())
+        && client_folders::find(
+            &deps.pool,
+            root,
+            &row.client,
+            path,
+            l.size_bytes,
+            row.protocol == "torrent",
+        )
+        .await?
+    {
+        return store::listed(&deps.pool, row).await;
+    }
+    Ok(listed)
+}
+
 /// Where a download's content lies below the download root: the root, and the path below it.
 fn mapped(deps: &ImportDeps, content: Option<&str>) -> Option<(String, String)> {
     mapped_content(deps.downloads.as_deref(), content)
@@ -873,7 +899,11 @@ async fn plan(
         "placed" => return server::placed(deps, row, next).await,
         _ => {}
     }
-    let listed = store::listed(&deps.pool, row).await?;
+    let listed = if row.state == "found" {
+        listed_here(deps, row).await?
+    } else {
+        store::listed(&deps.pool, row).await?
+    };
     // Until it is examined, the grab's download is read where its client lists it now.
     if row.state == "found"
         && let Some(l) = listed.as_ref().filter(|l| l.same)

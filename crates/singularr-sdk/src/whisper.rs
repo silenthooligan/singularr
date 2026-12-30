@@ -34,12 +34,23 @@ pub const OPEN_MODELS_PATH: &str = "/v1/models";
 /// What is sent beside the sound in OpenAI's interface.
 const FIELDS: [&str; 3] = ["model", "response_format", "language"];
 
-/// What the service is asked.
+/// The answer that says which language it heard. With it and no language given, the service is only
+/// asked to name one.
+pub const NAMED_ANSWER: &str = "verbose_json";
+
+/// What the service is asked. Naming a language only reads: it goes out without the act that has a
+/// subtitle written down.
 pub fn calls() -> Calls {
     Calls::default()
         .get(ABOUT_PATH)
         .get(OPEN_MODELS_PATH)
         .read(Method::Post, LANGUAGE_PATH)
+        .read_file(
+            Method::Post,
+            OPEN_WRITE_PATH,
+            "file",
+            &[("model", None), ("response_format", Some(NAMED_ANSWER))],
+        )
         .act_file(MAKE_SUBTITLES, Method::Post, WRITE_PATH, "audio_file", &[])
         .act_file(
             MAKE_SUBTITLES,
@@ -119,7 +130,35 @@ mod tests {
             sent(&allow, OPEN_WRITE_PATH, whole()),
             Err(OutboundError::NotAllowed { .. })
         ));
+        // To name a language it may: nothing is written down with it.
+        let answer = |form: &str| Part {
+            bytes: form.as_bytes().to_vec(),
+            ..part("response_format", None)
+        };
+        let naming = |form: &str| vec![sound(), part("model", None), answer(form)];
+        let read = |parts: Vec<Part>| sent(&allow, OPEN_WRITE_PATH, parts);
+        assert_eq!(read(naming(NAMED_ANSWER)), Ok(Class::Read));
+        assert_eq!(
+            sent(
+                &allow,
+                LANGUAGE_PATH,
+                vec![part("audio_file", Some("speech.raw"))]
+            ),
+            Ok(Class::Read)
+        );
+        let mut told = naming(NAMED_ANSWER);
+        told.push(part("language", None));
+        for written in [naming("srt"), told] {
+            assert!(matches!(
+                read(written),
+                Err(OutboundError::NotAllowed { .. })
+            ));
+        }
         allow.switch(WHISPER).unwrap().set_actions([MAKE_SUBTITLES]);
+        assert_eq!(
+            sent(&allow, OPEN_WRITE_PATH, naming(NAMED_ANSWER)),
+            Ok(Class::Read)
+        );
         assert_eq!(
             sent(&allow, OPEN_WRITE_PATH, whole()),
             Ok(Class::Act(MAKE_SUBTITLES))

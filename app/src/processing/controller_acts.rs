@@ -1059,6 +1059,18 @@ impl Deliver for ControllerActs {
                 Ok(()) => Delivered::Answered(json!({"sent":true,"insert":insert})),
             };
         }
+        // A node copies the plugins the server holds once an hour. A flow with a step of the step
+        // runner needs that one there now; without an answer the hour does it.
+        if let WorkerAct::FlowWrite { document, .. } = &call
+            && document["flowPlugins"]
+                .as_array()
+                .is_some_and(|nodes| nodes.iter().any(singularr_core::flow::compile::is_step))
+        {
+            match processor.act(&WorkerAct::PluginSync).await {
+                Ok(Acted::Done) => {}
+                other => tracing::warn!(?other, "the nodes were not asked to copy the plugins"),
+            }
+        }
         if let Err(stop) = self.call(processor, &call).await {
             return stop;
         }
@@ -1335,7 +1347,8 @@ impl Deliver for ControllerActs {
 }
 
 /// The live graph still holds the checks the plan expects, and places nothing. A graph of the
-/// toolkit form holds each verify node, a `runCli` that is on. A graph of the native form (no
+/// toolkit form holds each verify node, a `runCli` that is on; one of the step runner's form its
+/// own plugin, on, at the step the node is named for. A graph of the native form (no
 /// `runCli` at all) runs no toolkit verify; `expected_verify` is empty for it, and a stock health
 /// check its plan asks for is [`native_health`]'s.
 fn guarded_graph(flow: &Value, expected_verify: &[String]) -> bool {
@@ -1352,10 +1365,18 @@ fn guarded_graph(flow: &Value, expected_verify: &[String]) -> bool {
                 nodes.iter().any(|n| {
                     n["id"].as_str() == Some(id.as_str())
                         && n["fpEnabled"] == true
-                        && n["pluginName"] == "runCli"
+                        && (n["pluginName"] == "runCli" || step_node(n, id))
                 })
             })
     })
+}
+
+/// The node `id` of the step runner's form: its plugin, set to the step the id names.
+fn step_node(node: &Value, id: &str) -> bool {
+    singularr_core::flow::compile::is_step(node)
+        && node["inputsDB"]["step"].as_str().is_some_and(|step| {
+            id.strip_prefix("step-").and_then(|r| r.split('-').next()) == Some(step)
+        })
 }
 
 /// An expected node of the native form: a Community plugin of this name, on.
@@ -1391,6 +1412,14 @@ mod tests {
         assert!(!super::guarded_graph(&live, &planned));
         live["flowPlugins"] = serde_json::json!([]);
         assert!(!super::guarded_graph(&live, &planned));
+        // The step runner's node is the check's only at its own step, from its own folder.
+        let node = |step: &str, repo: &str| {
+            serde_json::json!({"flowPlugins":[{"id":"step-3-verify","pluginName":"singularrStep",
+                "sourceRepo":repo,"fpEnabled":true,"inputsDB":{"step":step}}]})
+        };
+        assert!(super::guarded_graph(&node("3", "Local"), &planned));
+        assert!(!super::guarded_graph(&node("2", "Local"), &planned));
+        assert!(!super::guarded_graph(&node("3", "Community"), &planned));
     }
 
     use super::*;

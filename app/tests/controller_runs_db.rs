@@ -50,6 +50,10 @@ use tower::ServiceExt;
 #[cfg(target_os = "linux")]
 #[path = "runs_cases/library_files.rs"]
 mod library_files;
+#[path = "runs_cases/runner_trials.rs"]
+mod runner_trials;
+#[path = "runs_cases/speech.rs"]
+mod speech;
 
 struct TestDb {
     pool: PgPool,
@@ -138,6 +142,8 @@ struct FakeTdarr {
     reports: Mutex<Value>,
     /// Tdarr answers a scan request but writes the file's record later, as the test says.
     late: Mutex<bool>,
+    /// The version of the step runner Tdarr has.
+    step_runner: Mutex<Option<String>>,
     arr: FakeArr,
     other_arr: FakeArr,
 }
@@ -474,8 +480,16 @@ impl Transport for FakeTdarr {
                     serde_json::from_str(include_str!("fixtures/stock_tdarr_plugins.json"))
                         .unwrap();
                 let name = data["string"].as_str().unwrap_or_default();
+                if name == "singularrStep"
+                    && let Some(version) = &*self.step_runner.lock().unwrap()
+                {
+                    let held = json!({"pluginName": name, "sourceRepo": "Local", "version": version,
+                                      "requiresVersion": "2.11.01", "inputs": []});
+                    return ok(json!([[held], "Local"]).to_string());
+                }
                 ok(plugins[name].to_string())
             }
+            "/api/v2/sync-plugins" => ok(r#""OK""#.to_string()),
             "/api/v2/cruddb" => {
                 let collection = data["collection"].as_str().unwrap_or_default().to_string();
                 let id = data["docID"].as_str().unwrap_or_default().to_string();
@@ -2092,6 +2106,7 @@ async fn a_rule_on_a_singularr_flow_shadows_then_queues_one_run_of_its_class() {
         name: name.to_string(),
         enabled,
         when: rules::ON_IMPORT.to_string(),
+        at_once: None,
         conditions: RuleConditions {
             file: serde_json::from_value(json!({"video_codec": ["H264"]})).unwrap(),
             ..RuleConditions::default()
@@ -4337,6 +4352,73 @@ async fn a_rule_on_a_singularr_flow_asks_a_key_for_runs_and_the_hand_back_s_gran
     let run = store::one(&r.t.pool, &run.unwrap()).await.unwrap().unwrap();
     assert_eq!(run.requested_by.as_deref(), Some(ACTOR));
     assert_eq!(r.claims().await, vec![r.place.source()]);
+    r.done().await;
+}
+
+/// A library rule on one of Singularr's flows (#741): one run at a time is queued with a limit of
+/// one, the next when it closed, and nothing before the controller is there.
+#[tokio::test]
+async fn a_library_rule_queues_the_next_run_when_one_is_done() {
+    use singularr::processing::rules;
+    use singularr::processing::triggers::Starter;
+    let Some(r) = ruled("library_flow").await else {
+        return;
+    };
+    let pool = &r.t.pool;
+    r.second_copy().await;
+    let mut body = rule_body("Whole library", true, rules::ON_LIBRARY, &[]);
+    body["atOnce"] = json!(1);
+    let (status, made) = call(&r.app, "POST", "/api/v1/processing/rules", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let rule = made["id"].as_i64().unwrap();
+    let starter = singularr::api::processing_runs::RuleStarter(r.st.clone());
+    let policy = ActivePolicy::builtin().policy;
+    let outbox = r.st.outbox();
+    let pass = |starter| {
+        rules::library_pass(
+            pool,
+            &r.st.journal,
+            &r.st.engines,
+            &policy,
+            true,
+            &outbox,
+            starter,
+        )
+    };
+    let ready = Some(&starter as &dyn Starter);
+    assert_eq!(pass(None).await.unwrap().queued, 0);
+    let (_, shown) = call(&r.app, "GET", "/api/v1/processing/rules", None).await;
+    assert_eq!(
+        shown["rules"][0]["library"]["waits"], "Not started",
+        "{shown}"
+    );
+
+    assert_eq!(pass(ready).await.unwrap().queued, 1);
+    assert_eq!(pass(ready).await.unwrap().queued, 0);
+    let (first, outcome, _, run) = r.newest(rule).await;
+    assert_eq!((outcome.as_str(), r.rule_runs().await), ("queued", 1));
+    let run = store::one(pool, &run.unwrap()).await.unwrap().unwrap();
+    assert_eq!(
+        run.requested_by.as_deref(),
+        Some(format!("rule:{rule}").as_str())
+    );
+
+    sqlx::query("UPDATE processing_runs SET state = 'imported', finished_at = now() WHERE id = $1")
+        .bind(&run.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(pass(ready).await.unwrap().queued, 1);
+    let (second, ..) = r.newest(rule).await;
+    assert_ne!(first, second);
+    assert_eq!(r.rule_runs().await, 2);
+    let (_, shown) = call(&r.app, "GET", "/api/v1/processing/rules", None).await;
+    let at = &shown["rules"][0]["library"];
+    assert_eq!(
+        (&at["open"], &at["left"], &at["waits"]),
+        (&json!(1), &json!(0), &json!(null)),
+        "{at}"
+    );
     r.done().await;
 }
 
@@ -7835,7 +7917,8 @@ async fn an_output_named_before_a_cut_is_found_by_the_next_pass() {
 
 /// The movie in the catalog with Radarr holding it, the flows written and recorded (Convert to
 /// HEVC, and `extra` beside it), Tdarr's access, and `flow` applied through the outbox: what a
-/// start needs. The acts runtime stops once the apply settled; later acts go by hand.
+/// start needs. The acts runtime stops once the apply settled; later acts go by hand. With a
+/// controller file of its own (`extra`), which names no launcher, Tdarr has the step runner.
 async fn applied(
     t: &TestDb,
     place: &Place,
@@ -7869,6 +7952,11 @@ async fn applied(
     flows::record_pinned(&t.pool, &journal, &flows::read_folder(&place.at("flows")))
         .await
         .unwrap();
+    if extra.is_some_and(|(file, _)| file == "_controller.toml") {
+        *fake.step_runner.lock().unwrap() = Some("1.0.0".to_string());
+        let worker = st.engines.processor("tdarr").unwrap();
+        worker.read_setup().await.unwrap();
+    }
     let app = routes::router(st.clone());
     st.engines
         .access
@@ -8486,20 +8574,32 @@ async fn removing_the_launcher_holds_a_toolkit_apply_even_if_the_flow_can_run_na
     let folder = flows::setup(Some(&dir), &st.settings, true).await;
     assert!(folder.flows[0].1.native());
     assert!(
-        triggers::ready(&t.pool, flows::Origin::File, Some(&folder), key)
-            .await
-            .unwrap()
-            .is_ok()
+        triggers::ready(
+            &t.pool,
+            flows::Origin::File,
+            Some(&folder),
+            &st.engines,
+            key
+        )
+        .await
+        .unwrap()
+        .is_ok()
     );
     let path = place.top.join("flows/_controller.toml");
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, text.replace("launcher = \"/toolkit/run\"", "")).unwrap();
     let folder = flows::setup(Some(&dir), &st.settings, true).await;
     assert_eq!(
-        triggers::ready(&t.pool, flows::Origin::File, Some(&folder), key)
-            .await
-            .unwrap()
-            .unwrap_err(),
+        triggers::ready(
+            &t.pool,
+            flows::Origin::File,
+            Some(&folder),
+            &st.engines,
+            key
+        )
+        .await
+        .unwrap()
+        .unwrap_err(),
         triggers::NEEDS_APPLY
     );
     let mut ask = json!({"title":"movie-603","file":NAME,"flow":key,"service":"tdarr"});

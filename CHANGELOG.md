@@ -7,13 +7,26 @@ change settings or behavior.
 
 ### Your files and data
 
-- Automatic search, the search for subtitles, automatic replacement, the removal of watched or unplayed titles and the removal of replaced files are off until you turn them on, library by library. Renaming, deleting, replacing with a processed file and writing subtitles each need a new switch of the placement worker.
+- Automatic search, the search for subtitles, automatic replacement, the removal of watched or unplayed titles and the removal of replaced files are off until you turn them on, library by library. Renaming, deleting, moving, replacing with a processed file and writing subtitles each need a new switch of the placement worker.
 - Every replaced or deleted file is kept until you set a number of days. Then it is removed for good once they pass, and can no longer be brought back.
 - An API key with every area can now also change library files and decide requests. Make it a narrower key if it should not.
+- `act` access to Transmission, Deluge or NZBGet now lets Singularr send downloads, and remove those it added to Transmission or Deluge. Set `read` to prevent that.
 
 ### New
 
 - Singularr reads the folders and files of the libraries it manages itself. A media server is optional: Plex, Jellyfin or Emby play the files and say what was watched. Folders without a title and damaged files are listed at the library.
+- A processing rule can work **Through the library**: it takes the files already there, a few at a time, and starts the next one when one is done. A title that gets a tag later is found too.
+- A processing rule can ask for files where a dub plays first although the original language is there, and for files with image subtitles
+- **Start trial** also works for flows the step runner makes: a separate copy is encoded, verified and shown beside the file in the library, which stays as it is.
+- **Language by speech** in a flow listens to a file's audio tracks with your Whisper service, so a dub tagged as the original does not replace it. The run shows each track's tag beside what was heard.
+- **Services to connect**: OpenSubtitles.com, a Whisper service and an AI service each have a place under **Settings → Integrations** that says what they add. The owner connects them on the page, tried before they are saved and without a restart. OpenSubtitles.com needs only a user name and password; an API key of your own is optional.
+- A title moves to another folder of its library from its page, with everything in it, and back. After a flow gives a movie a profile with a folder of its own, the movie moves there by itself.
+- **Automations** lists everything Singularr does by itself on one page: what is on, on trial or off, what it did lately and what needs attention. A rule on request shows the call that starts it from another tool.
+- **Step runner**: one plugin for Tdarr, downloaded from **Processing → Flows**, makes the steps Tdarr's own plugins cannot, such as a bitrate cap, a choice by probe, Opus, and tracks by language. It needs no other container.
+- Singularr sends downloads to Transmission, Deluge and NZBGet, as it does to qBittorrent and SABnzbd. Download cleanup works with Transmission and Deluge too.
+- A library can take its imports as hard links instead of copies. A torrent that is still shared then takes its space once on every file system.
+- A download client may name its folders by other paths than Singularr. The first finished download shows where they are, with nothing to set up.
+- Finished downloads of Transmission, Deluge and NZBGet can be imported by hand
 - Automatic search for missing movies and episodes in libraries Singularr manages, on **Downloads → Wanted**. Each library starts off. A trial records its choices and sends nothing.
 - Jackett connects as an indexer manager with `JACKETT_URL` and `JACKETT_API_KEY`. All of its indexers can be searched, on request and by schedule.
 - A torrent from Prowlarr or Jackett that nobody shares is not taken.
@@ -38,6 +51,7 @@ change settings or behavior.
 - Automatic search for upgrades, and automatic replacement of a movie or episode file with a better one, within a daily limit
 - **Replaced files** lists each original and can bring it back, also after Tdarr or another tool re-encoded or renamed the new file
 - Tdarr can process the files of a library Singularr manages, by hand or on each import. The result replaces the file, and the original can be brought back. It needs a new switch of the placement worker.
+- A flow can give a movie another quality profile once its file is processed, such as a 1080p profile after scaling down from 4K, in libraries Singularr manages too. It returns with the original file.
 - The media server is read again within minutes after Singularr changed its files, not only once an hour
 - Kept originals and deleted files are checked every few hours. One that can no longer be restored is shown at once.
 - `/metrics` counts every change to your library files, what is kept for recovery, and changes that failed or still wait
@@ -63,6 +77,7 @@ change settings or behavior.
 
 ### Fixed
 
+- A menu near the edge of the window opens inside it
 - A show's monitoring can be moved from Sonarr. Every show was refused before.
 - One show that Sonarr gives no complete answer for no longer stops the review of the others. It is listed with the reason.
 

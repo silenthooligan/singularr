@@ -30,6 +30,7 @@ use crate::core::journal::{Journal, event};
 use crate::engines::WorkerSetup;
 #[cfg(feature = "bridge-parity")]
 use crate::engines::hush_flows;
+use crate::engines::service::EngineSet;
 use crate::settings::Settings;
 use serde_json::{Value, json};
 use singularr_core::flow::compile::{self, Compiled, Controller, Form, Root, Target};
@@ -271,7 +272,9 @@ fn read_folder_in(
             return c.folder.clone();
         }
     }
-    let at = installation(out.controller.as_ref());
+    // The checks at save do not ask for the step runner or a speech service: a flow that needs one is
+    // a draft.
+    let at = installation(out.controller.as_ref(), false, true);
     for name in names {
         if name.starts_with('_') || !name.ends_with(".toml") {
             continue;
@@ -633,25 +636,55 @@ pub async fn record_pinned(
     Ok(recorded)
 }
 
-/// What the installation offers a flow at save: the controller's launcher and queue roots, with
-/// the folders each root holds already. The workspace supplies the selected
-/// folder library ids from the current catalog when checking a handoff.
-pub fn installation(controller: Option<&Controller>) -> Installation<'_> {
+/// The step runner of the Tdarr worker `service`, as its setup was last read: the installed
+/// version, `Some(None)` when it has none. `None`: no such worker, or its setup was not read yet.
+pub fn runner_installed(engines: &EngineSet, service: &str) -> Option<Option<String>> {
+    let worker = engines.processors.iter().find(|p| p.id() == service)?;
+    worker.setup().map(|s| s.step_runner.clone())
+}
+
+/// Whether that worker runs the steps of this build's flows ([`singularr_runner::fits`]).
+pub fn runner_fits(engines: &EngineSet, service: &str) -> Option<bool> {
+    runner_installed(engines, service).map(|v| v.as_deref().is_some_and(singularr_runner::fits))
+}
+
+/// Whether a language can be confirmed by speech before a run is handed over: a Whisper service is
+/// connected ([`super::speech`]).
+pub fn speech(engines: &EngineSet) -> bool {
+    engines
+        .subtitles
+        .as_ref()
+        .is_some_and(|s| s.whisper.is_some())
+}
+
+/// What the installation offers a flow: the controller's launcher and queue roots, with the
+/// folders each root holds already, whether Tdarr has the step runner (`runner`), and whether a
+/// speech service is connected (`speech`). A launcher the controller file names goes before the step
+/// runner. The workspace supplies the selected folder library ids from the current catalog when
+/// checking a handoff.
+pub fn installation(
+    controller: Option<&Controller>,
+    runner: bool,
+    speech: bool,
+) -> Installation<'_> {
     let roots: &[Root] = match controller {
         Some(c) => &c.roots,
         None => &[],
     };
     let toolkit = controller.is_some_and(|c| c.launcher.is_some());
     // The existing toolkit contract includes its own speech recognition. Keep that
-    // compatibility decision here. A separate step runner must report its own capabilities.
+    // compatibility decision here. The step runner has none: Singularr listens for it.
     let runner = if toolkit {
         StepRunner::WithSpeech
+    } else if runner {
+        StepRunner::Steps
     } else {
         StepRunner::Unavailable
     };
     Installation {
         toolkit,
         runner,
+        speech,
         roots,
         folder_libraries: &[],
     }
@@ -667,17 +700,31 @@ pub fn native_on(flow: &Flow, folder: Option<&Folder>) -> bool {
         && flow.native()
 }
 
+/// The flow compiles to the step runner's form on this folder: its controller names no launcher,
+/// and a step of it is none Tdarr's own plugins make. Its Apply reads which step runner Tdarr has
+/// first.
+pub fn runner_on(flow: &Flow, folder: Option<&Folder>) -> bool {
+    folder
+        .and_then(|f| f.controller.as_ref())
+        .is_some_and(|c| c.launcher.is_none())
+        && flow.output.to != singularr_core::flow::To::CheckOnly
+        && !flow.native()
+}
+
 /// What the compiler writes for the flow, with the folder's controller and template; why not
 /// when it cannot. A stored flow is held to the checks of its fields first, so nothing it holds
 /// that a save would refuse reaches a plugin input: the refusal names the flow's setting. A
 /// draft (a step that needs the step runner, where no node runs it) is never written: "Needs the
-/// step runner". The native form takes Tdarr's plugin catalog, as read ([`native_on`]). Nothing
-/// is written while the flows folder or its controller file does not read: Apply then neither
+/// step runner". The native form and the step runner's take Tdarr's plugin catalog, as read
+/// ([`native_on`], [`runner_on`]): a step runner of another version than this build writes for is
+/// refused, naming the version to install. `speech`: a speech service is connected ([`speech`]).
+/// Nothing is written while the flows folder or its controller file does not read: Apply then neither
 /// writes nor removes a library.
 pub fn written(
     flow: &Flow,
     folder: Option<&Folder>,
     catalog: Option<&Catalog>,
+    speech: bool,
 ) -> Result<Compiled, String> {
     let folder = folder.ok_or("No flows folder")?;
     if let Some(why) = folder.pins.why_unread() {
@@ -685,14 +732,24 @@ pub fn written(
     }
     let controller = folder.controller.as_ref().ok_or("No controller file")?;
     check_stored(flow).map_err(|e| e.to_string())?;
-    if let Some(draft) = flow.draft(&installation(Some(controller))) {
+    let installed = catalog.and_then(|c| c.plugins.get(compile::STEP_PLUGIN));
+    if let Some(old) = installed.filter(|v| !singularr_runner::fits(v))
+        && runner_on(flow, Some(folder))
+    {
+        return Err(format!(
+            "Tdarr has the step runner {old}, and the flow needs {}",
+            singularr_runner::VERSION
+        ));
+    }
+    if let Some(draft) = flow.draft(&installation(Some(controller), installed.is_some(), speech)) {
         return Err(draft.to_string());
     }
     let stock = flow.output.to == singularr_core::flow::To::CheckOnly;
     let native = native_on(flow, Some(folder));
+    let runner = runner_on(flow, Some(folder));
     let launcher = match controller.launcher.as_deref() {
         Some(path) => path,
-        None if stock || native => "",
+        None if stock || native || runner => "",
         None => return Err("No toolkit launcher. Stock Tdarr supports one Verify step with the Check only destination.".into()),
     };
     let template = folder.template.as_ref().ok_or("No library template")?;
@@ -701,6 +758,8 @@ pub fn written(
             Form::StockHealth
         } else if native {
             Form::Native
+        } else if runner {
+            Form::Runner
         } else {
             Form::Toolkit
         },

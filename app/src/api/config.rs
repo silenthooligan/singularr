@@ -22,7 +22,7 @@ use crate::catalog::folders;
 use crate::catalog::store as catalog_store;
 use crate::core::auth::{self, Caller};
 use crate::core::checks::{self, Check};
-use crate::core::config::{Integration, IntegrationType};
+use crate::core::config::{Config, Integration, IntegrationType};
 use crate::core::db;
 use crate::core::error::{AppError, AppResult};
 use crate::core::model::{Area, EventQuery, Need, Paging};
@@ -277,26 +277,12 @@ async fn integration_panels(state: &AppState) -> AppResult<Vec<IntegrationPanel>
         }
         out.push(panel);
     }
-    if state.config.integration(OPENSUBTITLES).is_none() {
-        out.push(panels::subtitles_panel(
-            &state.engines.access.of(OPENSUBTITLES),
-            state.config.opensubtitles.missing(),
-            &checks::recent().of(OPENSUBTITLES),
-        ));
-    }
-    if state.config.integration(WHISPER).is_none() {
-        out.push(panels::whisper_panel(
-            &state.engines.access.of(WHISPER),
-            state.config.whisper.as_ref().map(|w| w.url.as_str()),
-            &checks::recent().of(WHISPER),
-        ));
-    }
-    if state.config.integration(AI).is_none() {
-        out.push(panels::ai_panel(
-            &state.engines.access.of(AI),
-            state.config.ai.as_ref().map(|a| a.url.as_str()),
-            &checks::recent().of(AI),
-        ));
+    for id in [OPENSUBTITLES, WHISPER, AI] {
+        if state.config.integration(id).is_none() {
+            let access = state.engines.access.of(id);
+            let checks = checks::recent().of(id);
+            out.push(panels::service_panel(&state.config, id, &access, &checks));
+        }
     }
     for p in state.metadata.list() {
         if matches!(p.id.as_str(), "tmdb" | "tvdb") && state.config.integration(&p.id).is_none() {
@@ -371,19 +357,13 @@ impl integrations::Integrations for AppState {
         let ai = crate::engines::access::ai(&self.config).is_some_and(|a| a.id == id);
         if self.config.integration(id).is_none() && !worker && !subtitles && !whisper && !ai {
             if id == AI {
-                return Err(AppError::bad_request(
-                    "Set the address of the AI service first.",
-                ));
+                return Err(AppError::bad_request("Connect the AI service first."));
             }
             if id == WHISPER {
-                return Err(AppError::bad_request(
-                    "Set the address of the Whisper service first.",
-                ));
+                return Err(AppError::bad_request("Connect the Whisper service first."));
             }
             if id == OPENSUBTITLES {
-                return Err(AppError::bad_request(
-                    "Set the key and the account of OpenSubtitles.com first.",
-                ));
+                return Err(AppError::bad_request("Connect OpenSubtitles.com first."));
             }
             // A metadata provider is listed with the integrations: it is asked for records and
             // nothing else.
@@ -651,6 +631,79 @@ fn indexer_failure(kind: IntegrationType, error: &singularr_sdk::kinds::EngineEr
     }
 }
 
+/// What a service the owner brings is connected with. Its secrets are only said to be set.
+fn service_fields(config: &Config, id: &str) -> Vec<FieldView> {
+    let pinned = crate::engines::service_connection::pinned(config, id);
+    let account = &config.opensubtitles;
+    let (whisper, ai) = (config.whisper.as_ref(), config.ai.as_ref());
+    let parts = match id {
+        OPENSUBTITLES => vec![
+            (
+                "user",
+                "User name",
+                "OPENSUBTITLES_USER",
+                account.user.is_some(),
+            ),
+            (
+                "password",
+                "Password",
+                "OPENSUBTITLES_PASSWORD",
+                account.password.is_some(),
+            ),
+            (
+                "key",
+                "API key",
+                "OPENSUBTITLES_API_KEY",
+                account.key.is_some(),
+            ),
+        ],
+        WHISPER => vec![
+            ("address", "Address", "WHISPER_URL", whisper.is_some()),
+            (
+                "key",
+                "API key",
+                "WHISPER_API_KEY",
+                whisper.is_some_and(|w| w.key.is_some()),
+            ),
+        ],
+        _ => vec![
+            ("address", "Address", "AI_URL", ai.is_some()),
+            (
+                "key",
+                "API key",
+                "AI_API_KEY",
+                ai.is_some_and(|a| a.key.is_some()),
+            ),
+        ],
+    };
+    parts
+        .into_iter()
+        .map(|(key, label, variable, set)| {
+            let kind = match key {
+                "address" => "url",
+                "user" => "text",
+                _ => "secret",
+            };
+            let mut f = own_field(id, key, label, kind, "connection");
+            f.set = Some(set);
+            f.env = pinned.then(|| format!("SINGULARR_{variable}"));
+            f.source = match (set, pinned) {
+                (false, _) => "default",
+                (true, true) => "environment",
+                (true, false) => "saved",
+            }
+            .to_string();
+            f.help = if pinned {
+                "Read from the environment"
+            } else {
+                ""
+            }
+            .to_string();
+            f
+        })
+        .collect()
+}
+
 /// One integration's record: what `GET /api/v1/integrations/{id}` answers.
 async fn integration_detail(
     state: &AppState,
@@ -663,7 +716,41 @@ async fn integration_detail(
         .find(|p| p.id == id)
         .ok_or_else(|| AppError::not_found(format!("There is no integration `{id}`.")))?;
     let settings = match state.config.integration(id) {
-        Some(i) => integration_fields(state, caller, i),
+        Some(i) => {
+            let mut fields = integration_fields(state, caller, i);
+            // Where a client names its folders by other paths than the workspace: what its
+            // finished downloads showed.
+            if i.kind.manifest().group == singularr_sdk::manifest::Group::Downloads
+                && caller.allows(Need::read(Area::Settings))
+            {
+                let known = crate::lifecycle::client_folders::of(&state.pool, id).await?;
+                if !known.is_empty() {
+                    let mut f = own_field(
+                        id,
+                        "clientFolders",
+                        "Folders in the client",
+                        "text",
+                        "connection",
+                    );
+                    let pairs: Vec<String> = known
+                        .iter()
+                        .map(|k| {
+                            let named = if k.named.is_empty() { "/" } else { &k.named };
+                            format!("{named} is {} here", k.folder)
+                        })
+                        .collect();
+                    f.value = Some(json!(pairs.join(", ")));
+                    f.source = "found".to_string();
+                    f.help = "Found with a finished download".to_string();
+                    let at = fields
+                        .iter()
+                        .position(|f| f.key.ends_with(".downloadsFolder"))
+                        .map_or(fields.len(), |n| n + 1);
+                    fields.insert(at, f);
+                }
+            }
+            fields
+        }
         // The placement worker: its socket, from its variable.
         None if id == crate::engines::access::PLACEMENT => {
             let mut f = own_field(id, "socket", "Socket", "text", "connection");
@@ -673,50 +760,9 @@ async fn integration_detail(
             f.help = "Read from the environment".to_string();
             vec![f]
         }
-        // The provider of subtitles: its key and account, each from its variable.
-        None if id == OPENSUBTITLES => {
-            let account = &state.config.opensubtitles;
-            [
-                ("key", "API key", "secret", "API_KEY", &account.key),
-                ("user", "User name", "text", "USER", &account.user),
-                (
-                    "password",
-                    "Password",
-                    "secret",
-                    "PASSWORD",
-                    &account.password,
-                ),
-            ]
-            .into_iter()
-            .map(|(key, label, kind, variable, value)| {
-                let mut f = own_field(id, key, label, kind, "connection");
-                f.set = Some(value.is_some());
-                f.env = Some(format!("SINGULARR_OPENSUBTITLES_{variable}"));
-                f.source = if value.is_some() {
-                    "environment"
-                } else {
-                    "default"
-                }
-                .to_string();
-                f.help = "Read from the environment".to_string();
-                f
-            })
-            .collect()
-        }
-        // The Whisper and the AI service: the address, from its variable.
-        None if id == WHISPER || id == AI => {
-            let (set, var) = if id == WHISPER {
-                (state.config.whisper.is_some(), "SINGULARR_WHISPER_URL")
-            } else {
-                (state.config.ai.is_some(), "SINGULARR_AI_URL")
-            };
-            let mut f = own_field(id, "address", "Address", "url", "connection");
-            f.set = Some(set);
-            f.env = Some(var.to_string());
-            f.source = if set { "environment" } else { "default" }.to_string();
-            f.help = "Read from the environment".to_string();
-            vec![f]
-        }
+        // The services connected on the page, or named by the environment: each part, by its
+        // variable where it has one there.
+        None if matches!(id, OPENSUBTITLES | WHISPER | AI) => service_fields(&state.config, id),
         None => {
             // A metadata provider: its key, from its variable.
             let mut f = own_field(
@@ -959,16 +1005,15 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
         None if id == OPENSUBTITLES && state.config.integration(id).is_none() => {
             let provider = state.engines.subtitles.as_ref();
             let Some(provider) = provider.and_then(|s| s.provider.as_ref()) else {
-                let needs = state
-                    .config
-                    .opensubtitles
-                    .missing()
-                    .unwrap_or("Its account");
-                return Ok(refused(&format!("Not configured: {needs} is not set")));
+                return Ok(refused("Not connected"));
             };
             let mut conn = state.pool.acquire().await?;
             match provider.check().await {
-                Ok(allowance) => {
+                Ok(None) => {
+                    crate::subtitles::schedule::answered(&mut conn).await?;
+                    Ok((None, "The API key is accepted".to_string()))
+                }
+                Ok(Some(allowance)) => {
                     crate::subtitles::schedule::allowance(&mut conn, &allowance).await?;
                     let left = units::counted(allowance.remaining, "download", "downloads");
                     Ok((None, format!("{left} left")))
@@ -983,7 +1028,7 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
         None if id == WHISPER && state.config.integration(id).is_none() => {
             let whisper = state.engines.subtitles.as_ref();
             let Some(whisper) = whisper.and_then(|s| s.whisper.as_ref()) else {
-                return Ok(refused("Not configured: SINGULARR_WHISPER_URL is not set"));
+                return Ok(refused("Not connected"));
             };
             whisper
                 .check()
@@ -998,7 +1043,7 @@ async fn probe_integration(state: &AppState, id: &str) -> AppResult<IntegrationT
         None if id == AI && state.config.integration(id).is_none() => {
             let ai = state.engines.subtitles.as_ref();
             let Some(ai) = ai.and_then(|s| s.ai.as_ref()) else {
-                return Ok(refused("Not configured: SINGULARR_AI_URL is not set"));
+                return Ok(refused("Not connected"));
             };
             ai.check()
                 .await
@@ -1455,7 +1500,10 @@ async fn system_report(state: &AppState, include_backup: bool) -> AppResult<Syst
     let asked_ones: Vec<&IntegrationPanel> = integrations
         .iter()
         .filter(|p| {
-            p.configured && p.group != "metadata" && p.group != "processing" && !p.reads.is_empty()
+            p.configured
+                && !["metadata", "processing", "subtitles", "speech", "ai"]
+                    .contains(&p.group.as_str())
+                && !p.reads.is_empty()
         })
         .collect();
     let not_ok: Vec<String> = asked_ones

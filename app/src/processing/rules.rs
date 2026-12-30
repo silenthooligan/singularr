@@ -26,6 +26,7 @@ use super::runs::{self, Started};
 use super::sends::{self, RuleSend};
 use super::store;
 use super::triggers::{self, NOT_STARTED, Prepared, QUEUED_BEFORE, Ready, Starter};
+use crate::catalog::server_files::language_name;
 use crate::catalog::store::{self as catalog_store, RuleFileRow, TitleRef};
 use crate::core::journal::{Journal, JournalTx};
 use crate::core::outbound::Access;
@@ -52,9 +53,16 @@ pub const EVENTS_AT_ONCE: i64 = 500;
 pub const REQUEST_MAX: usize = 50;
 /// At most two batches of candidates to plan and log, even when every file is protected.
 pub const REQUEST_DECISIONS: usize = REQUEST_MAX * 2;
-/// The words of a rule's two moments.
+/// The words of a rule's moments.
 pub const ON_IMPORT: &str = "import";
 pub const ON_REQUEST: &str = "request";
+/// The third moment: the rule works through the files the libraries hold, a few at a time.
+pub const ON_LIBRARY: &str = "library";
+/// The files of a library rule open at the same time, unless it says another number.
+pub const AT_ONCE: u32 = 5;
+pub const AT_ONCE_MAX: u32 = 40;
+/// How long a library rule rests after its last file before it begins again at the first.
+pub const ROUND_REST: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 
 /// What a file must be for a rule. Every part that is set must hold.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -75,6 +83,15 @@ pub struct RuleConditions {
     /// is not known matches neither.
     pub min_bitrate: Option<f64>,
     pub max_bitrate: Option<f64>,
+    /// `true`: the audio track that plays by default is not in the title's original language, and
+    /// a track in that language is in the file. `false`: it is not so. A file whose tracks are not
+    /// known matches neither.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dub_first: Option<bool>,
+    /// `true`: the file holds subtitles made of images (PGS, VobSub, DVB). `false`: it holds none.
+    /// A file whose tracks are not known matches neither.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_subtitles: Option<bool>,
     /// Minimum accepted reports for this title during the preceding 168 hours.
     #[serde(
         skip_serializing_if = "Option::is_none",
@@ -109,6 +126,8 @@ impl RuleConditions {
             && self.traits.is_empty()
             && self.min_bitrate.is_none()
             && self.max_bitrate.is_none()
+            && self.dub_first.is_none()
+            && self.image_subtitles.is_none()
             && self.min_demand.is_none()
             && self.file == Condition::default()
     }
@@ -120,8 +139,12 @@ impl RuleConditions {
 pub struct RuleBody {
     pub name: String,
     pub enabled: bool,
-    /// `import` (every imported file) or `request` (the files that match when asked).
+    /// `import` (every imported file), `request` (the files that match when asked) or `library`
+    /// (the files the libraries hold, `atOnce` at a time).
     pub when: String,
+    /// With `library`: the most files of the rule open at the same time, 1 to 40. 5 when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_once: Option<u32>,
     pub conditions: RuleConditions,
     /// The processing service, by integration id, and the id of one of its flows.
     pub service: String,
@@ -135,6 +158,7 @@ pub struct RuleRow {
     pub name: String,
     pub enabled: bool,
     pub run_on: String,
+    pub at_once: Option<i32>,
     #[sqlx(json)]
     pub conditions: RuleConditions,
     pub service: String,
@@ -152,6 +176,7 @@ impl RuleRow {
             name: self.name.clone(),
             enabled: self.enabled,
             when: self.run_on.clone(),
+            at_once: self.at_once.and_then(|n| u32::try_from(n).ok()),
             conditions: self.conditions.clone(),
             service: self.service.clone(),
             flow: self.flow.clone(),
@@ -225,6 +250,40 @@ pub struct RuleFile {
     pub tags: Vec<String>,
     /// Its running time, when the manager's probe says.
     pub seconds: Option<i64>,
+    /// A dub plays by default while the original language is there, when its tracks are known.
+    pub dub_first: Option<bool>,
+    /// It holds subtitles made of images, when its tracks are known.
+    pub image_subtitles: Option<bool>,
+}
+
+/// Whether a dub plays by default while a track in the title's original language is in the file.
+/// `None` when the default track or the original language is not known.
+fn dub_first(media: Option<&Value>, original: Option<&str>) -> Option<bool> {
+    let media = media?;
+    let default = language_name(media.get("defaultAudioLanguage")?.as_str()?)?;
+    let original = language_name(original?)?;
+    let there = media
+        .get("audioLanguages")
+        .and_then(Value::as_str)
+        .is_some_and(|all| {
+            all.split('/')
+                .filter_map(language_name)
+                .any(|l| l == original)
+        });
+    Some(default != original && there)
+}
+
+/// Whether subtitles made of images are inside the file. `None` when its tracks are not known. A
+/// subtitle file beside the video is not inside it.
+fn image_subtitles(media: Option<&Value>) -> Option<bool> {
+    const IMAGES: [&str; 5] = ["pgs", "vobsub", "dvb_subtitle", "dvbsub", "xsub"];
+    let tracks = media?.get("subtitleTracks")?.as_array()?;
+    Some(tracks.iter().any(|t| {
+        t["external"] != true
+            && t["codec"]
+                .as_str()
+                .is_some_and(|c| IMAGES.contains(&c.to_ascii_lowercase().as_str()))
+    }))
 }
 
 /// A running time as the managers write it: `1:43:34`, `43:34`.
@@ -255,7 +314,10 @@ impl RuleFile {
             .and_then(|m| m.get("runTime"))
             .and_then(|t| t.as_str())
             .and_then(seconds);
+        let dub_first = dub_first(row.media_info.as_ref(), row.original_language.as_deref());
         RuleFile {
+            dub_first,
+            image_subtitles: image_subtitles(row.media_info.as_ref()),
             demand: row.demand,
             copy: row.id,
             path: row.full_path(),
@@ -313,6 +375,32 @@ pub fn matches(c: &RuleConditions, f: &RuleFile, policy: &Policy) -> Option<Stri
             return None;
         }
         why.push(format!("{mbps:.1} Mbit/s"));
+    }
+    if let Some(asked) = c.dub_first {
+        if f.dub_first? != asked {
+            return None;
+        }
+        why.push(
+            if asked {
+                "dub plays first"
+            } else {
+                "no dub plays first"
+            }
+            .to_string(),
+        );
+    }
+    if let Some(asked) = c.image_subtitles {
+        if f.image_subtitles? != asked {
+            return None;
+        }
+        why.push(
+            if asked {
+                "image subtitles"
+            } else {
+                "no image subtitles"
+            }
+            .to_string(),
+        );
     }
     let said = c.file.matches(&f.held, &f.ctx)?;
     if said != "always" || why.is_empty() {
@@ -1193,6 +1281,43 @@ struct ManualProgress {
     through: i64,
     matched: usize,
     remaining: usize,
+    /// A library rule's own: when its round reached the last file, what it left out in this
+    /// round by reason, and why it starts nothing now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waits: Option<String>,
+}
+
+/// Where a library rule stands: its last pass, read for its page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LibraryRound {
+    /// Matches still to check in this round.
+    pub left: usize,
+    /// When the round reached the last file. `None` while it goes on.
+    pub ended: Option<DateTime<Utc>>,
+    /// Files that could not start in this round, by reason.
+    pub held: BTreeMap<String, usize>,
+    /// Why the rule starts nothing now.
+    pub waits: Option<String>,
+}
+
+/// The marker a library rule keeps its place in.
+pub fn library_marker(rule: i64) -> String {
+    format!("library-rule-{rule}")
+}
+
+/// The round a marker's value tells of, for the version of the rule in force.
+pub fn library_round(value: &Value, version: i32) -> Option<LibraryRound> {
+    let p: ManualProgress = serde_json::from_value(value.clone()).ok()?;
+    (p.version == version).then_some(LibraryRound {
+        left: p.remaining,
+        ended: p.ended,
+        held: p.held,
+        waits: p.waits,
+    })
 }
 
 struct ManualBatch {
@@ -1202,13 +1327,14 @@ struct ManualBatch {
     remaining: usize,
 }
 
-/// Count a new sweep once. Later batches resume at the saved copy, recheck current facts,
+/// Count a new sweep once, and take at most `most` files of it. Later batches resume at the saved copy, recheck current facts,
 /// and stop as soon as one more unclaimed match proves that another batch exists.
 async fn manual_batch(
     pool: &PgPool,
     rule: &RuleRow,
     policy: &Policy,
     resume: Option<&ManualProgress>,
+    most: usize,
 ) -> Result<ManualBatch, sqlx::Error> {
     use futures::TryStreamExt;
     let through = match resume {
@@ -1253,7 +1379,7 @@ async fn manual_batch(
             if file.path.as_ref().is_some_and(|p| claimed.contains(p)) {
                 continue;
             }
-            if batch.files.len() < REQUEST_DECISIONS {
+            if batch.files.len() < most {
                 batch.files.push((file, why));
             } else if let Some(progress) = resume {
                 batch.remaining = progress.remaining.saturating_sub(batch.files.len()).max(1);
@@ -1435,25 +1561,184 @@ pub async fn request_run_with(
     actor: &str,
     starter: Option<&dyn Starter>,
 ) -> Result<RequestRun, RequestRunError> {
-    let marker = format!("manual-rule-{}", rule.id);
+    run_with(
+        pool,
+        journal,
+        engines,
+        policy,
+        rule,
+        sync,
+        outbox,
+        Some(actor),
+        starter,
+    )
+    .await
+}
+
+/// Why a library rule can start nothing at all now, before any file is read: its flow or its
+/// service is not ready, or Singularr may not act on it. `None`: it can.
+async fn library_waits(
+    engines: &EngineSet,
+    rule: &RuleRow,
+    sync: bool,
+    starter: Option<&dyn Starter>,
+) -> Option<String> {
+    let access = if triggers::names_a_flow(rule) {
+        let Some(starter) = starter else {
+            return Some(NOT_STARTED.to_string());
+        };
+        match starter.ready(&rule.flow).await {
+            Ok(ready) => engines
+                .access
+                .of(&ready.worker)
+                .of(super::controller_acts::ENQUEUE),
+            Err(why) => return Some(why),
+        }
+    } else if engines.processor(&rule.service).is_none() {
+        return Some("Service not configured".to_string());
+    } else {
+        engines.access.of(&rule.service).of("send")
+    };
+    if access != Access::Act {
+        return Some("Read-only".to_string());
+    }
+    (!sync).then(|| "Integration sync is off".to_string())
+}
+
+/// What one pass over the library rules did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LibraryPassed {
+    /// Library rules that are on.
+    pub rules: usize,
+    /// Files queued or sent.
+    pub queued: usize,
+}
+
+/// One pass over the library rules that are on: each starts as many files as it has room for. A
+/// rule changed while its files were read starts nothing, and the next pass reads it again. One
+/// rule that fails does not keep the others from their turn.
+pub async fn library_pass(
+    pool: &PgPool,
+    journal: &Journal,
+    engines: &EngineSet,
+    policy: &Policy,
+    sync: bool,
+    outbox: &Outbox,
+    starter: Option<&dyn Starter>,
+) -> Result<LibraryPassed, String> {
+    let rules = store::library_rules(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut passed = LibraryPassed {
+        rules: rules.len(),
+        ..LibraryPassed::default()
+    };
+    let mut failed = None;
+    for rule in &rules {
+        match run_with(
+            pool, journal, engines, policy, rule, sync, outbox, None, starter,
+        )
+        .await
+        {
+            Ok(ran) => passed.queued += ran.sent,
+            Err(RequestRunError::Changed) => {}
+            Err(e) => {
+                tracing::warn!(rule = rule.id, error = %e, "a library rule's pass failed");
+                failed = Some(e.to_string());
+            }
+        }
+    }
+    match failed {
+        Some(why) => Err(why),
+        None => Ok(passed),
+    }
+}
+
+/// The files a library rule may start now: what its limit leaves beside the ones still open.
+async fn room(conn: &mut sqlx::PgConnection, rule: &RuleRow) -> Result<usize, sqlx::Error> {
+    let most = i64::from(rule.at_once.unwrap_or(AT_ONCE as i32));
+    let open = store::open_of_rule(conn, rule.id).await?;
+    Ok(usize::try_from(most - open).unwrap_or(0))
+}
+
+/// One batch of a rule over the files the libraries hold. A rule on request takes up to
+/// [`REQUEST_MAX`] and logs each decision. A library rule takes what its limit leaves, begins
+/// again [`ROUND_REST`] after its last file (at once when somebody asks), logs what it starts, and
+/// counts the files it could not start in its marker.
+#[allow(clippy::too_many_arguments)]
+async fn run_with(
+    pool: &PgPool,
+    journal: &Journal,
+    engines: &EngineSet,
+    policy: &Policy,
+    rule: &RuleRow,
+    sync: bool,
+    outbox: &Outbox,
+    actor: Option<&str>,
+    starter: Option<&dyn Starter>,
+) -> Result<RequestRun, RequestRunError> {
+    let library = rule.run_on == ON_LIBRARY;
+    let marker = if library {
+        library_marker(rule.id)
+    } else {
+        format!("manual-rule-{}", rule.id)
+    };
     let previous = crate::core::markers::get(pool, "processing", &marker).await?;
     let progress: Option<ManualProgress> = previous
         .as_ref()
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let resume = progress
-        .as_ref()
-        .filter(|p| p.version == rule.version && p.after_copy > 0);
-    let batch = manual_batch(pool, rule, policy, resume).await?;
+    let current = progress.as_ref().filter(|p| p.version == rule.version);
+    let resume = current.filter(|p| p.after_copy > 0);
+    let mut most = REQUEST_DECISIONS;
+    if library {
+        if let Some(why) = library_waits(engines, rule, sync, starter).await {
+            if current.and_then(|p| p.waits.as_ref()) != Some(&why) {
+                let mut next = after(progress.as_ref(), rule);
+                if let Some(p) = current {
+                    next.after_copy = p.after_copy;
+                    next.through = p.through;
+                    next.matched = p.matched;
+                    next.remaining = p.remaining;
+                    next.held = p.held.clone();
+                }
+                next.waits = Some(why);
+                let mut tx = journal.begin(pool).await?;
+                if store::advance_manual_batch(
+                    tx.conn(),
+                    &marker,
+                    previous.as_ref(),
+                    &serde_json::json!(&next),
+                )
+                .await?
+                {
+                    tx.commit().await?;
+                }
+            }
+            return Ok(RequestRun::default());
+        }
+        let resting = actor.is_none()
+            && current
+                .and_then(|p| p.ended)
+                .is_some_and(|at| Utc::now() - at < ROUND_REST);
+        let free = {
+            let mut conn = pool.acquire().await?;
+            room(&mut conn, rule).await?
+        };
+        if resting || free == 0 {
+            return Ok(RequestRun {
+                left: resume.map_or(0, |p| p.remaining),
+                ..RequestRun::default()
+            });
+        }
+        // Some of them may be protected or unreadable: look at more than there is room for.
+        most = (free * 2).clamp(10, REQUEST_DECISIONS);
+    }
+    let batch = manual_batch(pool, rule, policy, resume, most).await?;
     // Reserve this generation as complete. If the scan or claim limit leaves work,
     // save the last actual decision under the same marker lock before commit.
-    let mut next = ManualProgress {
-        version: rule.version,
-        generation: progress.as_ref().map_or(1, |p| p.generation + 1),
-        after_copy: 0,
-        through: batch.through,
-        matched: batch.matched,
-        remaining: 0,
-    };
+    let mut next = after(progress.as_ref(), rule);
+    next.through = batch.through;
+    next.matched = batch.matched;
 
     let candidates: Vec<(&RuleRow, &RuleFile)> =
         batch.files.iter().map(|(f, _)| (rule, f)).collect();
@@ -1472,6 +1757,16 @@ pub async fn request_run_with(
     {
         return Err(RequestRunError::Changed);
     }
+    // The rule's row is locked: no other pass of it can start a file between this count and the
+    // commit.
+    let claims = if library {
+        room(tx.conn(), rule).await?
+    } else {
+        REQUEST_MAX
+    };
+    if claims == 0 {
+        return Ok(RequestRun::default());
+    }
     let taken = batch
         .files
         .iter()
@@ -1484,11 +1779,11 @@ pub async fn request_run_with(
         engines,
         sync,
         outbox,
-        Some(actor),
+        actor,
         &flows,
         taken,
         &mut HashSet::new(),
-        Some(REQUEST_MAX),
+        Some(claims),
     )
     .await
     .map_err(RequestRunError::Queue)?;
@@ -1510,23 +1805,51 @@ pub async fn request_run_with(
     if result.left > 0 {
         next.after_copy = batch.files[result.logged - 1].0.copy;
         next.remaining = result.left;
+    }
+    if library {
+        next.held = resume.map(|p| p.held.clone()).unwrap_or_default();
+        for (why, n) in &result.held {
+            *next.held.entry(why.clone()).or_default() += n;
+        }
+        next.ended = (result.left == 0).then(Utc::now);
+    }
+    if library || result.left > 0 {
         crate::core::markers::put(tx.conn(), "processing", &marker, &serde_json::json!(next))
             .await?;
     }
-    store::insert_log(tx.conn(), &entries).await?;
-    tx.append_one(crate::core::journal::event(
-        "processing_rule_ran",
-        "rule",
-        rule.id,
-        actor,
-        serde_json::json!({
-            "version": rule.version, "matched": result.matched, "logged": result.logged,
-            "sent": result.sent, "left": result.left, "skipped": result.skipped, "held": result.held
-        }),
-    ))
-    .await?;
+    if !library {
+        store::insert_log(tx.conn(), &entries).await?;
+    }
+    if !library || result.sent > 0 || actor.is_some() {
+        tx.append_one(crate::core::journal::event(
+            "processing_rule_ran",
+            "rule",
+            rule.id,
+            &triggers::acting(rule, actor),
+            serde_json::json!({
+                "version": rule.version, "matched": result.matched, "logged": result.logged,
+                "sent": result.sent, "left": result.left, "skipped": result.skipped, "held": result.held
+            }),
+        ))
+        .await?;
+    }
     tx.commit().await?;
     Ok(result)
+}
+
+/// The progress after `previous`, with nothing done in it.
+fn after(previous: Option<&ManualProgress>, rule: &RuleRow) -> ManualProgress {
+    ManualProgress {
+        version: rule.version,
+        generation: previous.map_or(1, |p| p.generation + 1),
+        after_copy: 0,
+        through: 0,
+        matched: 0,
+        remaining: 0,
+        ended: None,
+        held: BTreeMap::new(),
+        waits: None,
+    }
 }
 
 #[cfg(test)]
@@ -1697,12 +2020,78 @@ mod tests {
     }
 
     #[test]
+    fn a_condition_on_tracks_asks_only_what_is_known() {
+        use serde_json::json;
+        let policy = crate::policy::ActivePolicy::builtin().policy;
+        let of = |media: Value, original: Option<&str>| {
+            let mut f = file(H264, 1, "movies", &[], None);
+            f.dub_first = dub_first(Some(&media), original);
+            f.image_subtitles = image_subtitles(Some(&media));
+            f
+        };
+        let dub = |asked| RuleConditions {
+            dub_first: Some(asked),
+            ..RuleConditions::default()
+        };
+        let images = |asked| RuleConditions {
+            image_subtitles: Some(asked),
+            ..RuleConditions::default()
+        };
+        let says = |c: &RuleConditions, f: &RuleFile| matches(c, f, &policy);
+        // German plays first, English is there: a dub of an English title, not of a German one.
+        let two = json!({"audioLanguages": "German/English", "defaultAudioLanguage": "German"});
+        let english = of(two.clone(), Some("en"));
+        assert_eq!(
+            says(&dub(true), &english).as_deref(),
+            Some("dub plays first")
+        );
+        assert_eq!(says(&dub(false), &english), None);
+        let german = of(two.clone(), Some("German"));
+        assert_eq!(says(&dub(true), &german), None);
+        assert!(says(&dub(false), &german).is_some());
+        // The original is not in the file: no flow can bring it back.
+        let alone = json!({"audioLanguages": "German", "defaultAudioLanguage": "German"});
+        assert_eq!(says(&dub(true), &of(alone, Some("English"))), None);
+        // One Norwegian and one Chinese, as the managers name them.
+        let nb = json!({"audioLanguages": "nob/eng", "defaultAudioLanguage": "nob"});
+        assert_eq!(says(&dub(true), &of(nb, Some("no"))), None);
+        // Not known: neither way.
+        for f in [
+            of(json!({"audioLanguages": "German/English"}), Some("English")),
+            of(two, None),
+            file(H264, 1, "movies", &[], None),
+        ] {
+            assert_eq!((says(&dub(true), &f), says(&dub(false), &f)), (None, None));
+        }
+        let tracks = |t: Value| of(json!({"subtitleTracks": t}), None);
+        let pgs = tracks(json!([{"codec": "srt"}, {"codec": "pgs", "external": false}]));
+        assert_eq!(
+            says(&images(true), &pgs).as_deref(),
+            Some("image subtitles")
+        );
+        assert_eq!(says(&images(false), &pgs), None);
+        for none in [json!([]), json!([{"codec": "vobsub", "external": true}])] {
+            let f = tracks(none);
+            assert_eq!(says(&images(true), &f), None);
+            assert!(says(&images(false), &f).is_some());
+        }
+        let unknown = file(H264, 1, "movies", &[], None);
+        assert_eq!(says(&images(false), &unknown), None);
+        // Old rules read and write as they did.
+        let old: RuleConditions = serde_json::from_value(json!({"file": {}})).unwrap();
+        assert!(old.is_empty() && !dub(false).is_empty() && !images(false).is_empty());
+        let written = serde_json::to_value(old).unwrap();
+        assert!(written.get("dubFirst").is_none() && written.get("imageSubtitles").is_none());
+    }
+
+    #[test]
     fn an_on_rule_sends_only_what_it_may() {
         let rule = |enabled: bool| RuleRow {
             id: 1,
             name: "Convert".to_string(),
             enabled,
             run_on: ON_IMPORT.to_string(),
+            at_once: None,
             conditions: RuleConditions::default(),
             service: "bridge".to_string(),
             flow: "hevc".to_string(),

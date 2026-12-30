@@ -2,22 +2,33 @@ use crate::core::config::forbidden_plex_ip;
 use crate::core::config::{Config, IntegrationType};
 use crate::core::outbound::{Allowlist, Outbound, OutboundError};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use singularr_sdk::subtitles::OPENSUBTITLES;
 use std::io;
 use std::net::SocketAddr;
 
-/// Give the saved Plex connection its own resolver and direct HTTP client. Deployment
+/// Give each connection saved on the page its own resolver and direct HTTP client. Deployment
 /// settings and the other integrations retain the transport chosen by the operator.
 pub fn outbound(config: &Config, allow: Allowlist) -> Result<Outbound, OutboundError> {
-    let timeout = config.bootstrap.http_timeout;
-    let out = Outbound::new(allow, timeout)?;
-    match config
+    direct(Outbound::new(allow, config.bootstrap.http_timeout)?, config)
+}
+
+/// The same over a way out that is there.
+pub(crate) fn direct(mut out: Outbound, config: &Config) -> Result<Outbound, OutboundError> {
+    let plex = config
         .integrations
         .iter()
-        .find(|i| i.kind == IntegrationType::Plex && i.source == "saved")
-    {
-        Some(i) => out.with_direct_resolver(&i.id, timeout, SavedEndpointDns),
-        None => Ok(out),
+        .filter(|i| i.kind == IntegrationType::Plex && i.source == "saved")
+        .map(|i| i.id.as_str());
+    // OpenSubtitles.com is at the address the program names, never at one that is typed in.
+    let services = config
+        .saved_services
+        .iter()
+        .copied()
+        .filter(|id| *id != OPENSUBTITLES);
+    for id in plex.chain(services) {
+        out = out.with_direct_resolver(id, config.bootstrap.http_timeout, SavedEndpointDns)?;
     }
+    Ok(out)
 }
 
 pub(crate) struct SavedEndpointDns;

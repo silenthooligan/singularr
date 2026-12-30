@@ -293,13 +293,7 @@ fn owner(caller: &Caller) -> bool {
 
 /// A library's name: its display name, else its id.
 fn library_name(library: &DefinedLibrary) -> String {
-    library
-        .definition
-        .choices
-        .display_name
-        .clone()
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| library.id.clone())
+    library.name()
 }
 
 /// The edition list a title's files are read by. A change reads it before anything is written,

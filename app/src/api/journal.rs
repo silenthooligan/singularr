@@ -332,6 +332,7 @@ pub const KINDS: &[(&str, &str)] = &[
     ("engine_up", "integration.up"),
     ("integration_access_changed", "integration.access"),
     ("integrations_pruned", "integration.pruned"),
+    ("service_connection_changed", "integration.connection"),
     ("processing_sent", "processing.sent"),
     ("act_requested", "act.queued"),
     ("act_sent", "act.sent"),
@@ -580,7 +581,7 @@ fn subject(e: &Event, names: &Names) -> JournalSubject {
             e.subject_id.clone(),
             text(b, "name").unwrap_or("A download").to_string(),
         ),
-        "engine" => make(
+        "engine" | "integration" => make(
             "integration",
             e.subject_id.clone(),
             names.integration(&e.subject_id),
@@ -920,6 +921,12 @@ pub fn summary(e: &Event, names: &Names) -> String {
             let which =
                 name("name").unwrap_or_else(|| units::counted(count as i64, "file", "files"));
             match e.kind.as_str() {
+                "library_files_renamed" if text(b, "action") == Some("move") => {
+                    format!("Folder moved to {}", name("to").unwrap_or_default())
+                }
+                "library_files_restored" if text(b, "action") == Some("move") => {
+                    format!("Folder back at {which}")
+                }
                 "library_files_renamed" => match name("to") {
                     Some(to) => format!("Renamed to {to}"),
                     None => format!("Renamed {which}"),
@@ -1136,6 +1143,14 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 Some(label) => format!("{label}: access changed to {to}"),
                 None => format!("Access changed to {to}"),
             }
+        }
+        "service_connection_changed" => {
+            let word = if flag(b, "connected") {
+                "Connected"
+            } else {
+                "Disconnected"
+            };
+            word.to_string()
         }
         "processing_protection_set" => "Protected from processing".to_string(),
         "processing_protection_cleared" => "Processing protection removed".to_string(),

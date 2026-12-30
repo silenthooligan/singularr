@@ -809,5 +809,6 @@ fn setup() -> Arc<WorkerSetup> {
             steps: vec!["Input".to_string(), "Encode".to_string()],
         }],
         documents: Default::default(),
+        step_runner: None,
     })
 }

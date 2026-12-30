@@ -146,6 +146,7 @@ pub(super) async fn place(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<
         expected: Some(expected),
         output,
         folders: 0,
+        link: false,
     };
     let name = writer
         .destination

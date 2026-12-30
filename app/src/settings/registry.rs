@@ -487,7 +487,7 @@ pub static SECTIONS: &[Section] = &[
             Group {
                 id: "downloads",
                 label: "Download cleanup",
-                help: "Only for torrents added here. Needs the Remove permission of qBittorrent",
+                help: "Only for torrents added here. Needs the client's Remove permission",
                 fields: &[
                     Field::new(
                         cleanup::STUCK,

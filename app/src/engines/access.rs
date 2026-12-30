@@ -29,7 +29,9 @@ pub const UNDO_REPLACEMENT: &str = "undo-replacement";
 pub const RENAME_FILES: &str = "rename-files";
 /// Delete a title's files from a library, after an owner's review.
 pub const DELETE_FILES: &str = "delete-files";
-/// Take a rename or a deletion back. Not a switch of its own: it needs the one of what it undoes.
+/// Move a title's folder to another folder of its library, for the owner or after a flow.
+pub const MOVE_FOLDERS: &str = "move-folders";
+/// Take one of these back. Not a switch of its own: it needs the one of what it undoes.
 pub const UNDO_FILES: &str = "undo-files";
 /// Write text subtitles beside the videos of a library, and take away those Singularr wrote.
 pub const WRITE_SUBTITLES: &str = "write-subtitles";
@@ -46,6 +48,7 @@ pub fn replaces(action: &str) -> bool {
             | UNDO_REPLACEMENT
             | RENAME_FILES
             | DELETE_FILES
+            | MOVE_FOLDERS
             | UNDO_FILES
             | WRITE_SUBTITLES
             | REPLACE_PROCESSED
@@ -73,6 +76,10 @@ pub const PLACEMENT_ACTIONS: &[Action] = &[
     Action {
         id: DELETE_FILES,
         label: "Delete a library's files and keep them for recovery",
+    },
+    Action {
+        id: MOVE_FOLDERS,
+        label: "Move a title's folder to another folder of its library",
     },
     Action {
         id: WRITE_SUBTITLES,
@@ -157,7 +164,8 @@ pub fn subtitles(config: &Config) -> Option<Listed> {
     )
 }
 
-/// The Whisper service, when its address is set: nothing is sent to it until the owner allows it.
+/// The Whisper service, when its address is set: it writes nothing down until the owner allows it. A
+/// flow that confirms a language by speech has it named without that.
 pub fn whisper(config: &Config) -> Option<Listed> {
     (config.whisper.is_some() && config.integration(WHISPER).is_none()).then(|| Listed {
         id: WHISPER.to_string(),
@@ -325,7 +333,10 @@ mod tests {
                         | IntegrationType::Radarr
                         | IntegrationType::Sonarr
                         | IntegrationType::Qbittorrent
+                        | IntegrationType::Transmission
+                        | IntegrationType::Deluge
                         | IntegrationType::Sabnzbd
+                        | IntegrationType::Nzbget
                         | IntegrationType::Seerr
                         | IntegrationType::Plex
                         | IntegrationType::Jellyfin

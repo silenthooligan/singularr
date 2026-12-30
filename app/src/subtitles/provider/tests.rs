@@ -11,6 +11,19 @@ const LINK: &str = "https://www.opensubtitles.com/download/AB12/subfile/film.srt
 const LEFT: &str = r#"{"data":{"allowed_downloads":20,"remaining_downloads":19}}"#;
 
 fn at(recorded: &Arc<Recorded>, may_download: bool) -> Arc<dyn SubtitleProvider> {
+    let account = SubtitleAccount {
+        key: Some("the-key".into()),
+        user: Some("the-user".into()),
+        password: Some("the-password".into()),
+    };
+    with(&account, recorded, may_download)
+}
+
+fn with(
+    account: &SubtitleAccount,
+    recorded: &Arc<Recorded>,
+    may_download: bool,
+) -> Arc<dyn SubtitleProvider> {
     let mut allow = Allowlist::default();
     allow.allow_subtitles();
     if may_download {
@@ -19,12 +32,7 @@ fn at(recorded: &Arc<Recorded>, may_download: bool) -> Arc<dyn SubtitleProvider>
             .unwrap()
             .set_actions([DOWNLOAD_SUBTITLES]);
     }
-    let account = SubtitleAccount {
-        key: Some("the-key".into()),
-        user: Some("the-user".into()),
-        password: Some("the-password".into()),
-    };
-    connect(&account, Outbound::with_transport(allow, recorded.clone()))
+    connect(account, Outbound::with_transport(allow, recorded.clone()))
 }
 
 fn token(name: &str, host: &str) -> String {
@@ -130,7 +138,7 @@ async fn a_token_that_ran_out_is_renewed_once() {
     site.answer_once(Method::Get, USER, 401, "", &[]);
     site.answer_once(Method::Get, USER, 200, LEFT, &[]);
     let provider = at(&site, true);
-    assert_eq!(provider.allowance().await.unwrap().remaining, 19);
+    assert_eq!(provider.allowance().await.unwrap().unwrap().remaining, 19);
     assert_eq!(site.calls_sent().len(), 4);
     // One the provider never takes ends after the second.
     site.answer(Method::Get, USER, 401, "");
@@ -139,6 +147,67 @@ async fn a_token_that_ran_out_is_renewed_once() {
         Err(SubtitleError::Refused(_))
     ));
     assert_eq!(site.calls_sent().len(), 7);
+}
+
+/// Bazarr's way: the account signs in, and the program's key goes along.
+#[tokio::test]
+async fn an_account_signs_in_without_a_key_of_its_own() {
+    let site = Recorded::new();
+    site.answer(Method::Post, LOGIN, 200, &token("t1", OPENSUBTITLES_HOST));
+    site.answer(Method::Get, USER, 200, LEFT);
+    let account = SubtitleAccount {
+        key: None,
+        user: Some("the-user".into()),
+        password: Some("the-password".into()),
+    };
+    assert_eq!(account.missing(), None);
+    let left = with(&account, &site, false).check().await.unwrap().unwrap();
+    assert_eq!((left.remaining, left.allowed), (19, Some(20)));
+    let sent = site.calls_sent();
+    assert_eq!(header(&sent[0], "Api-Key"), Some(account.key()));
+    assert_eq!(header(&sent[1], "Authorization"), Some("Bearer t1"));
+}
+
+#[tokio::test]
+async fn an_own_key_serves_without_an_account() {
+    let site = Recorded::new();
+    site.answer(Method::Get, "/api/v1/infos/formats", 200, r#"{"data":{}}"#);
+    let link = json!({"link": LINK, "file_name": "film.srt", "remaining": 4}).to_string();
+    site.answer(Method::Post, DOWNLOAD, 200, &link);
+    site.answer(Method::Get, "www.opensubtitles.com/download/", 200, "text");
+    let account = SubtitleAccount {
+        key: Some("the-key".into()),
+        ..SubtitleAccount::default()
+    };
+    assert_eq!(account.missing(), None);
+    let provider = with(&account, &site, true);
+    assert_eq!(provider.check().await, Ok(None));
+    assert_eq!(provider.download(42).await.unwrap().allowance.remaining, 4);
+    assert!(
+        site.calls_sent()
+            .iter()
+            .all(|r| header(r, "Authorization").is_none() && !r.url.contains("/login"))
+    );
+}
+
+#[test]
+fn an_account_needs_its_user_and_its_password() {
+    let of = |key: bool, user: bool, password: bool| {
+        SubtitleAccount {
+            key: key.then(|| "k".to_string()),
+            user: user.then(|| "u".to_string()),
+            password: password.then(|| "p".to_string()),
+        }
+        .missing()
+    };
+    let (user, password) = (
+        Some("SINGULARR_OPENSUBTITLES_USER"),
+        Some("SINGULARR_OPENSUBTITLES_PASSWORD"),
+    );
+    assert_eq!(of(false, false, false), user);
+    assert_eq!(of(true, false, true), user);
+    assert_eq!(of(false, true, false), password);
+    assert_eq!(of(true, true, false), password);
 }
 
 #[tokio::test]

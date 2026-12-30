@@ -64,6 +64,7 @@ use std::time::Duration;
 mod library;
 mod recording;
 pub(crate) use library::{FOLDER as LIBRARY_FOLDER, NEED as LIBRARY_NEED, not_allowed};
+pub(crate) use library::{Follow, folder_at, give_back, named_profile};
 pub(crate) use library::{LIBRARY, LibraryFile, is_processed, library_refused};
 pub(crate) use recording::{is_recording, recording_action, recording_allowed};
 
@@ -1198,8 +1199,9 @@ async fn hand_back(deps: &RunsDeps, run: &Run) -> Result<bool, String> {
     to_manager(deps, run, &mut p).await
 }
 
-/// A trial can only verify the native output beside its own queue file. Never resolve
-/// a manager path, rename the output, or reuse the outcome of a previous attempt.
+/// A trial can only verify the output of its own run folder: beside the queue file when Tdarr's
+/// plugins made it, in `work` when the step runner did. Never resolve a manager path, rename the
+/// output, or reuse the outcome of a previous attempt.
 async fn trial_evidence(
     deps: &RunsDeps,
     run: &Run,
@@ -1208,9 +1210,12 @@ async fn trial_evidence(
     let p = papers(&deps.pool, &run.id)
         .await?
         .ok_or("Missing trial plan")?;
-    if !p.plan.native
-        || p.frame["native"] != true
-        || p.result["form"] != "native"
+    let made = if p.plan.native {
+        p.frame["native"] == true && p.result["form"] == "native"
+    } else {
+        p.plan.runner
+    };
+    if !made
         || p.result["ok"] != true
         || !p.result["placed"].is_null()
         || p.run_json["trial"] != true
@@ -1218,7 +1223,7 @@ async fn trial_evidence(
         || p.plan.output.to == To::CheckOnly
         || runs::placement_plan_issue(&p.plan).is_some()
     {
-        return Err("Incomplete native trial evidence".into());
+        return Err("Incomplete trial evidence".into());
     }
     let roots = deps.roots().await;
     let root = roots
@@ -1233,15 +1238,24 @@ async fn trial_evidence(
             .as_deref()
             .ok_or("Missing trial queue file")?,
     );
-    let container = runs::native_container(&json!(p.plan));
-    let expected = runs::native_output(input, &container).ok_or("Unknown trial container")?;
+    let folder = run
+        .run_folder
+        .as_deref()
+        .map(Path::new)
+        .ok_or("Missing trial folder")?;
     let path = p.result["output"]["path"]
         .as_str()
         .ok_or("Missing trial output")?;
     let (file, size) =
         output_at(run, path).ok_or("Trial output is missing or outside its folder")?;
-    if file != expected
-        || file.parent() != run.run_folder.as_deref().map(Path::new)
+    let in_its_place = if p.plan.native {
+        let container = runs::native_container(&json!(p.plan));
+        let expected = runs::native_output(input, &container).ok_or("Unknown trial container")?;
+        file == expected && file.parent() == Some(folder)
+    } else {
+        file.parent() == Some(folder.join("work").as_path())
+    };
+    if !in_its_place
         || run.output_path.as_deref() != Some(path)
         || run.output_size != Some(size)
         || p.result["output"]["size"].as_i64() != Some(size)
@@ -1494,15 +1508,37 @@ fn file_version(path: &Path) -> std::io::Result<Value> {
 }
 
 async fn open_trial(deps: &RunsDeps, run: &Run, path: &Path) -> Result<std::fs::File, Unverified> {
-    let name = path
-        .file_name()
+    let output = run
+        .run_folder
+        .as_deref()
+        .and_then(|folder| path.strip_prefix(folder).ok())
         .ok_or("Missing trial file name")?
         .to_owned();
     runs::native_job(&deps.roots().await, run, move |dir, _| {
-        singularr_platform::queue_directory::trial_output(dir, &name)
+        singularr_platform::queue_directory::trial_output(dir, &output)
     })
     .await
     .map_err(Unverified::from)
+}
+
+/// The result of a trial the step runner made, with its output's identity as Tdarr left it: the
+/// verification and the comparison hold the file to it. A result that names no file of the trial's
+/// own is a failed one.
+pub(super) async fn trial_result(deps: &RunsDeps, run: &Run, mut result: Value) -> Value {
+    if result["ok"] != true || result["not_needed"] == true {
+        return result;
+    }
+    let version = async {
+        let (path, _) = output_at(run, result["output"]["path"].as_str()?)?;
+        let file = open_trial(deps, run, &path).await.ok()?;
+        trial_version(&file.metadata().ok()?).ok()
+    }
+    .await;
+    match version {
+        Some(version) => result["output"]["version"] = version,
+        None => result = json!({"ok": false, "reason": "Cannot identify the trial output"}),
+    }
+    result
 }
 
 pub(super) fn trial_version(m: &std::fs::Metadata) -> std::io::Result<Value> {
@@ -1718,7 +1754,9 @@ async fn verify_media(
     let evidence = store::steps_of(&deps.pool, &run.id).await.map_err(db)?;
     if verifications.is_empty()
         || verifications.iter().any(|v| {
-            let given_nothing = !run.trial && flow_run::node_given_nothing(&p.run_json, v.index);
+            // Tdarr's plugins end a native trial with a record for every step.
+            let given_nothing =
+                !(run.trial && p.plan.native) && flow_run::node_given_nothing(&p.run_json, v.index);
             !evidence
                 .iter()
                 .any(|e| e.index == v.index as i32 && node_passed(e, given_nothing))
@@ -2373,6 +2411,7 @@ async fn to_manager(deps: &RunsDeps, run: &Run, p: &mut Papers) -> Result<bool, 
         expected,
         output: output_content,
         folders: 0,
+        link: false,
     };
     let root = &root.path;
     let act = NewAct {
@@ -3986,6 +4025,12 @@ pub async fn act_settled(tx: &mut JournalTx, act: &Act) -> Result<(), sqlx::Erro
                 hb.placed = Some(
                     json!({"path":receipt["path"],"size":receipt["output"]["bytes"],"by":"placement-worker","name":act.request["name"]}),
                 );
+                let frame = p.plan.as_ref().map(frame_of).unwrap_or(Value::Null);
+                if is_processed(act)
+                    && let Some(file) = LibraryFile::of(&frame)
+                {
+                    hb.after = library::follow(tx, &run, &file).await?;
+                }
                 store::set_handback(tx.conn(), id, &hb.value()).await?;
                 return close_in(tx, &run, PLACED, &hb, plan.as_ref()).await;
             }

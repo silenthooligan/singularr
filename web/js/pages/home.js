@@ -350,9 +350,9 @@
     for (const r of roles.filter(x => SHOWN.has(x.id))) {
       const href = MQ.to('settings', null, { tab: 'integrations', role: r.id });
       for (const i of inventory.services.filter(i => i.primary === r.id)) {
-        if (i.state === 'off' && r.id === 'metadata') continue;
+        if (i.state === 'off' && MQ.stack.OPTIONAL.includes(r.id)) continue;
         /* A configured client that takes no grab asks for attention here as in Needs attention, with the role's
-           line (Grabs need qBittorrent or SABnzbd). */
+           line (Grabs need, then the types that take one). */
         const gap = r.state === 'gap' && i.configured !== false;
         const state = gap ? 'warn' : i.state;
         rows.push({ service: true, name: i.name || i.type, sub: gap ? r.line || r.word : asks(state) ? i.detail || 'Unverified' : state === 'off' && r.required ? 'Not configured' : state === 'configured' ? 'Configured' : i.role || ONE[r.id] || r.label, state, href: serviceLink(i, r.id) });
@@ -388,11 +388,11 @@
     const rank = r => (['ok', 'feeds', 'configured'].includes(r.state) ? 1 : r.state === 'off' ? 2 : 0);
     const order = [...rows].sort((a, b) => rank(a) - rank(b));
     const foot = bad ? `${fmt.num(ok)} healthy, ${fmt.num(bad)} ${bad === 1 ? 'needs' : 'need'} attention` : inventory?.unknown.length ? 'Incomplete status' : off ? `${fmt.num(ok)} healthy, ${fmt.num(off)} off` : rows.some(r => r.state === 'configured') ? `${fmt.num(ok)} healthy, ${fmt.num(rows.filter(r => r.state === 'configured').length)} configured` : 'All healthy';
-    // Keep optional metadata out of the attention list while accounting for every service in Settings.
+    // Keep optional services out of the attention list while accounting for every service in Settings.
     const desktop = inventory && matchMedia('(min-width: 901px)').matches;
-    const omitted = desktop ? inventory.services.filter(i => i.primary === 'metadata' && i.state === 'off') : [];
+    const omitted = desktop ? inventory.services.filter(i => MQ.stack.OPTIONAL.includes(i.primary) && i.state === 'off') : [];
     const count = desktop ? inventory.services.length : roles ? rows.filter(r => r.service).length : rows.length;
-    const optional = omitted.length ? html`<div class="mq-panel-body"><a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations', role: 'metadata' })}">${MQ.plural(omitted.length, 'optional metadata provider')} off</a></div>` : '';
+    const optional = omitted.length ? html`<div class="mq-panel-body"><a class="mq-link" href="${MQ.to('settings', null, { tab: 'integrations', view: 'roles' })}">${MQ.plural(omitted.length, 'optional service')} off</a></div>` : '';
     const dot = r => (r.state === 'feeds' ? html`<span></span>` : html`<span data-tip="${MQ.state(r.state).label}">${MQ.stateDot(r.state, ' ')}</span>`);
     return panel('Integrations', count, headLink(settings, 'Settings'), rows.length ? html`<div class="home-int-list">${order.map(r => html`<a class="home-int-row${asks(r.state) ? ' home-int-row--warn' : ''}" href="${r.href}" data-tip="${r.sub || ''}"><b>${r.name}</b><span class="home-int-role">${r.sub}</span>${dot(r)}</a>`)}</div>
       ${optional}<div class="mq-panel-foot">${foot}</div>`

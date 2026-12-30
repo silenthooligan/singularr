@@ -6,7 +6,7 @@
 use crate::catalog::model::Library;
 use crate::catalog::store::LibraryHoldings;
 use crate::core::checks::Check;
-use crate::core::config::{Config, Integration, IntegrationType};
+use crate::core::config::{Config, Integration, IntegrationType, redact_url};
 use crate::core::model::Grant;
 use crate::core::outbound::short_reason;
 use crate::core::runtime::ScheduleState;
@@ -110,6 +110,12 @@ pub fn kinds() -> Vec<IntegrationKind> {
 /// These types, each as its manifest states it, then the metadata providers.
 pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
     let mut out: Vec<IntegrationKind> = types.iter().map(|m| kind_of(m)).collect();
+    let groups = |id: &str| match id {
+        OPENSUBTITLES => Group::Subtitles,
+        WHISPER => Group::Speech,
+        AI => Group::Ai,
+        _ => Group::Metadata,
+    };
     for (id, label, description, reads, writes, field, secret) in [
         (
             "tmdb",
@@ -165,7 +171,7 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
         out.push(IntegrationKind {
             kind: id.to_string(),
             label: label.to_string(),
-            group: "metadata".to_string(),
+            group: groups(id).id().to_string(),
             description: description.to_string(),
             max: Some(1),
             available: true,
@@ -177,7 +183,11 @@ pub fn kinds_in(types: &[&Manifest]) -> Vec<IntegrationKind> {
                 secret,
                 if field == "address" { "url" } else { "secret" },
                 None,
-                "Read from an environment variable",
+                if groups(id) == Group::Metadata {
+                    "Read from an environment variable"
+                } else {
+                    ""
+                },
                 "connection",
             )],
         });
@@ -348,7 +358,9 @@ pub fn provider_panel(
     IntegrationPanel {
         id: id.to_string(),
         kind: id.to_string(),
-        group: "metadata".to_string(),
+        group: kind
+            .as_ref()
+            .map_or(Group::Metadata.id().to_string(), |k| k.group.clone()),
         name: name.to_string(),
         role: kind
             .as_ref()
@@ -420,64 +432,56 @@ pub fn placement_panel(
     }
 }
 
-/// The provider of subtitles as an integration: a metadata provider that also has an action.
-pub fn subtitles_panel(
+/// A service the owner brings, as an integration: OpenSubtitles.com, the Whisper service or the AI
+/// service. It is a provider that also has an action, and it can be connected on the page unless the
+/// environment names it.
+pub fn service_panel(
+    config: &Config,
+    id: &str,
     access: &crate::engines::access::AccessState,
-    needs: Option<&str>,
     checks: &[Check],
 ) -> IntegrationPanel {
-    let actions = access.action_views();
-    IntegrationPanel {
-        writes: actions.iter().map(|a| a.label.clone()).collect(),
-        access: access.access.as_str().to_string(),
-        access_source: access.source.to_string(),
-        actions,
-        ..provider_panel(
-            OPENSUBTITLES,
+    let (name, address) = match id {
+        OPENSUBTITLES => (
             OPENSUBTITLES_NAME,
-            needs.is_none(),
-            needs,
-            singularr_sdk::subtitles::OPENSUBTITLES_HOST,
-            checks,
-        )
-    }
-}
-
-/// The Whisper service as an integration, by the address it is reached at.
-pub fn whisper_panel(
-    access: &crate::engines::access::AccessState,
-    address: Option<&str>,
-    checks: &[Check],
-) -> IntegrationPanel {
-    let of = (WHISPER, WHISPER_NAME, "SINGULARR_WHISPER_URL");
-    service_panel(of, access, address, checks)
-}
-
-/// The AI service, the same way.
-pub fn ai_panel(
-    access: &crate::engines::access::AccessState,
-    address: Option<&str>,
-    checks: &[Check],
-) -> IntegrationPanel {
-    service_panel((AI, AI_NAME, "SINGULARR_AI_URL"), access, address, checks)
-}
-
-fn service_panel(
-    (id, name, var): (&str, &str, &str),
-    access: &crate::engines::access::AccessState,
-    address: Option<&str>,
-    checks: &[Check],
-) -> IntegrationPanel {
+            (config.opensubtitles.missing().is_none())
+                .then(|| format!("https://{}", singularr_sdk::subtitles::OPENSUBTITLES_HOST)),
+        ),
+        WHISPER => (
+            WHISPER_NAME,
+            config.whisper.as_ref().map(|w| redact_url(&w.url)),
+        ),
+        _ => (AI_NAME, config.ai.as_ref().map(|a| redact_url(&a.url))),
+    };
+    let connected = address.is_some();
+    let pinned = crate::engines::service_connection::pinned(config, id);
     let actions = access.action_views();
-    let needs = address.is_none().then_some(var);
-    IntegrationPanel {
-        address: address.map(crate::core::config::redact_url),
+    let mut panel = IntegrationPanel {
         writes: actions.iter().map(|a| a.label.clone()).collect(),
         access: access.access.as_str().to_string(),
         access_source: access.source.to_string(),
         actions,
-        ..provider_panel(id, name, needs.is_none(), needs, "", checks)
+        ..provider_panel(id, name, connected, None, "", checks)
+    };
+    panel.address = address;
+    panel.editable = !pinned;
+    if pinned {
+        panel.source = "environment".to_string();
+        panel.env = config
+            .opensubtitles
+            .missing()
+            .filter(|_| id == OPENSUBTITLES)
+            .map(str::to_string);
+        if let Some(var) = &panel.env {
+            panel.detail = format!("Not configured: {var} is not set");
+        }
+    } else if connected {
+        panel.source = "saved".to_string();
+    } else {
+        panel.source = "default".to_string();
+        panel.detail = "Not connected".to_string();
     }
+    panel
 }
 
 // Libraries --------------------------------------------------------------------------------------

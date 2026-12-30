@@ -651,8 +651,8 @@
         "tags": [
           "acquire"
         ],
-        "summary": "Take a rename or a deletion back: the files return to their names, and what the library stopped\nlooking for is looked for again. The placement worker checks every file first and moves all of\nthem or none. Asked again while it is on its way, it changes nothing.",
-        "description": "**Grant:** `files`, or `files` narrowed to `singularr: files`. The placement worker needs `rename-files` or `delete-files`.",
+        "summary": "Take a rename, a deletion or a move back: the files return to their names and their folder, and\nwhat the library stopped looking for is looked for again. The placement worker checks every file\nfirst and moves all of them or none. Asked again while it is on its way, it changes nothing.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: files`. The placement worker needs `rename-files`, `delete-files` or `move-folders`.",
         "operationId": "undo",
         "parameters": [
           {
@@ -811,7 +811,7 @@
         "tags": [
           "acquire"
         ],
-        "summary": "The files renamed and deleted in a library, the newest first.",
+        "summary": "The files renamed and deleted in a library and the folders moved, the newest first.",
         "description": "**Grant:** `files`, whole or narrowed.",
         "operationId": "list",
         "parameters": [
@@ -905,8 +905,8 @@
         "tags": [
           "acquire"
         ],
-        "summary": "Rename or delete the reviewed files. Each is read again first: one that is not as reviewed\nstops all of them. A renamed file keeps its folder. A deleted one goes to the library's\nrecovery folder for the days the library keeps replaced files, and can be restored until then.\nSubtitles and other files that carry a video's name go with it.",
-        "description": "**Grant:** `files`, or `files` narrowed to `singularr: files`. The placement worker needs `rename-files` or `delete-files`.",
+        "summary": "Rename or delete the reviewed files, or move the title's folder. Each file is read again first:\none that is not as reviewed stops all of them. A renamed file keeps its folder. A deleted one\ngoes to the library's recovery folder for the days the library keeps replaced files, and can be\nrestored until then. Subtitles and other files that carry a video's name go with it. A move\ntakes the whole folder to another folder of the library.",
+        "description": "**Grant:** `files`, or `files` narrowed to `singularr: files`. The placement worker needs `rename-files`, `delete-files` or `move-folders`.",
         "operationId": "change",
         "parameters": [
           {
@@ -7132,7 +7132,7 @@
         "tags": [
           "system"
         ],
-        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`,\n`replace-processed`, `rename-files`, `delete-files`, `write-subtitles`, `download-subtitles`, `make-subtitles`,\n`translate-subtitles`, `remove-download`, `export-recording` and `replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
+        "summary": "Choose the actions Singularr may take on this integration.\nOnly an owner may enable `place` or the actions reserved for requests, imports and recordings.\nEach of `request`, `import-edit`, `delete-file`, `mark-failed`, `replace-import`,\n`replace-processed`, `rename-files`, `delete-files`, `move-folders`, `write-subtitles`, `download-subtitles`, `make-subtitles`,\n`translate-subtitles`, `remove-download`, `export-recording` and `replace-recording` requires an explicit entry in `actions`.\nA blanket `act` leaves them unchanged. A blanket `read` revokes every action.\nChanges take effect immediately and each creates an `integration_access_changed` event.\nUnknown actions return 400. Fixed configuration returns 409 with its source.",
         "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: access`.",
         "operationId": "integration_patch",
         "parameters": [
@@ -14434,7 +14434,7 @@
         "tags": [
           "processing"
         ],
-        "summary": "Check up to 100 unclaimed matches now. Queue at most 50 files and log each decision. For a rule that is on, while Singularr may act on its\nservice, and for a key whose `processing` grant covers the service's `send`; for a rule on one\nof Singularr's flows, its `runs` and the worker's `enqueue`.",
+        "summary": "Check up to 100 unclaimed matches now. Queue at most 50 files and log each decision. For a rule that is on, while Singularr may act on its\nservice, and for a key whose `processing` grant covers the service's `send`; for a rule on one\nof Singularr's flows, its `runs` and the worker's `enqueue`. A `library` rule starts at most\nwhat its `atOnce` leaves, and logs only what it starts.",
         "description": "**Grant:** `processing`, or `processing` narrowed to the integration's `send`. The `send` action is for a bridge. For a controller flow, a narrowed grant must include `singularr: runs` and the worker's `enqueue`. A file can also require manager actions for hand-back.",
         "operationId": "rules_run",
         "parameters": [
@@ -14610,7 +14610,7 @@
           "processing"
         ],
         "summary": "Send one file of a title to a flow. The title and file name must identify a single\nlibrary file. Ambiguous matches return 400.",
-        "description": "A bridge with write access sends an outbox act once per Idempotency-Key or request hash\nin a five minute window. A controller start checks for an open run on the source and\nreturns the queued run and plan. It does not use the bridge idempotency key.\nAn owner can request a trial with an explicit worker and `\"trial\": true`. An eligible\nnative conversion keeps the trial output in the run folder. The library stays unchanged.\n\n**Grant:** `processing`, or `processing` narrowed to the integration's `send`. A run of the processing controller's worker: `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may start a trial.",
+        "description": "A bridge with write access sends an outbox act once per Idempotency-Key or request hash\nin a five minute window. A controller start checks for an open run on the source and\nreturns the queued run and plan. It does not use the bridge idempotency key.\nAn owner can request a trial with an explicit worker and `\"trial\": true`. An eligible\nconversion keeps the trial output in the run folder. The library stays unchanged.\n\n**Grant:** `processing`, or `processing` narrowed to the integration's `send`. A run of the processing controller's worker: `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may start a trial.",
         "operationId": "processing_send",
         "parameters": [
           {
@@ -14877,6 +14877,76 @@
         }
       }
     },
+    "/api/v1/processing/runs/{id}/remove-files": {
+      "post": {
+        "tags": [
+          "processing"
+        ],
+        "summary": "Remove the files of a closed trial: its run folder with the output, and the worker's record of\nthe queued file. The run stays, with what was measured. The library's file is never touched.",
+        "description": "**Grant:** `processing`, or `processing` narrowed to `singularr: runs`. Only the owner may change a trial or recording run.",
+        "operationId": "processing_remove_files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The run's id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ControllerRunView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not the owner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No trial, still running, or removed before",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/processing/runs/{id}/reports/{report}": {
       "get": {
         "tags": [
@@ -15014,6 +15084,47 @@
           },
           "409": {
             "description": "The run did not fail, or its file has an open run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/processing/step-runner": {
+      "get": {
+        "tags": [
+          "processing"
+        ],
+        "summary": "The step runner as one file: the plugin a person puts into Tdarr's own plugins folder, at\n`stepRunner.path` of the flows' answer.",
+        "description": "**Grant:** none. The owner and every key may call it.",
+        "operationId": "step_runner",
+        "responses": {
+          "200": {
+            "description": "The plugin (JavaScript)",
+            "content": {
+              "text/javascript": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "This build carries no step runner",
             "content": {
               "application/json": {
                 "schema": {
@@ -20166,6 +20277,267 @@
           },
           "503": {
             "description": "The media server is changing"
+          }
+        }
+      }
+    },
+    "/api/v1/service-connections/{id}": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "One service, as it is connected",
+        "description": "**Grant:** the owner alone can connect a service or disconnect it.",
+        "operationId": "read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "`opensubtitles`, `whisper` or `ai`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceConnection"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Connect a service, or change how it is connected. It is tried first",
+        "description": "**Grant:** the owner alone can connect a service or disconnect it.",
+        "operationId": "save",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "`opensubtitles`, `whisper` or `ai`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveService"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceConnection"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It changed since it was read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceConnection"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "A field is wrong, or the service does not take it. Nothing is saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsRefused"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "It is saved and not in use yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Disconnect a service. Its key and password are removed",
+        "description": "**Grant:** the owner alone can connect a service or disconnect it.",
+        "operationId": "disconnect",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "`opensubtitles`, `whisper` or `ai`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DisconnectService"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceConnection"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "It changed since it was read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceConnection"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "It is saved and not in use yet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -27828,7 +28200,7 @@
       },
       "ChangedFile": {
         "type": "object",
-        "description": "A file as a change records it.",
+        "description": "A file as a change records it. Of a move: the title's folder, by its full path.",
         "required": [
           "name",
           "size",
@@ -29163,11 +29535,16 @@
           "run",
           "steps",
           "canRetry",
+          "canRemoveFiles",
           "canCancel"
         ],
         "properties": {
           "canCancel": {
             "type": "boolean"
+          },
+          "canRemoveFiles": {
+            "type": "boolean",
+            "description": "A closed trial whose files are still kept."
           },
           "canRetry": {
             "type": "boolean",
@@ -29380,6 +29757,8 @@
         "description": "What the installation tells the controller.",
         "required": [
           "runner",
+          "stepRunner",
+          "speech",
           "roots",
           "template"
         ],
@@ -29400,6 +29779,14 @@
           "runner": {
             "type": "boolean",
             "description": "A node can run steps that require the step runner. Speech support is separate."
+          },
+          "speech": {
+            "type": "boolean",
+            "description": "The language of a track can be confirmed by its speech: a Whisper service is connected, or\nthe toolkit on the node has its own."
+          },
+          "stepRunner": {
+            "$ref": "#/components/schemas/StepRunnerView",
+            "description": "The step runner this build offers and the one Tdarr has."
           },
           "template": {
             "type": "boolean",
@@ -31178,6 +31565,19 @@
         "additionalProperties": false
       },
       "DisconnectConnection": {
+        "type": "object",
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "DisconnectService": {
         "type": "object",
         "required": [
           "revision"
@@ -33100,20 +33500,26 @@
         "required": [
           "kind",
           "tmdb",
-          "action",
-          "files"
+          "action"
         ],
         "properties": {
           "action": {
             "type": "string",
-            "description": "`rename` or `delete`."
+            "description": "`rename`, `delete`, or `move` for the title's folder with everything in it."
           },
           "files": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ReviewedFile"
             },
-            "description": "1 to 500 files of the review."
+            "description": "1 to 500 files of the review. None for a move."
+          },
+          "folder": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Of a move: the title's folder as the review gave it, and one of the review's `folders`."
           },
           "kind": {
             "type": "string",
@@ -33134,13 +33540,19 @@
           "tmdb": {
             "type": "integer",
             "format": "int64"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "additionalProperties": false
       },
       "FileChangeRow": {
         "type": "object",
-        "description": "One set of files renamed or deleted together, and what became of it.",
+        "description": "One set of files renamed or deleted together, or a folder moved, and what became of it.",
         "required": [
           "id",
           "action",
@@ -33156,7 +33568,7 @@
         "properties": {
           "action": {
             "type": "string",
-            "description": "`rename` or `delete`."
+            "description": "`rename`, `delete` or `move`."
           },
           "askedAt": {
             "type": "string",
@@ -36806,6 +37218,13 @@
           }
         }
       },
+      "ImportMode": {
+        "type": "string",
+        "enum": [
+          "copy",
+          "hardlink"
+        ]
+      },
       "ImportReceipt": {
         "type": "object",
         "description": "The placement worker's receipt of an installed file.",
@@ -38744,6 +39163,17 @@
             ],
             "description": "The category the download client files this library's grabs under. Absent: the client's\ndefault."
           },
+          "importMode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImportMode",
+                "description": "How an import's file arrives: `copy`, a file of its own, or `hardlink`, one more name of the\ndownload's file. A hard link needs downloads and library under one mount and is refused\nelsewhere. Absent: a copy."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "kind": {
             "type": "string",
             "description": "`movie`, `show`, `music`, `homevideo` or `video`."
@@ -39218,14 +39648,20 @@
           "tmdb",
           "title",
           "seasons",
+          "folders",
           "files",
           "others",
           "canRename",
-          "canDelete"
+          "canDelete",
+          "canMove"
         ],
         "properties": {
           "canDelete": {
             "type": "boolean"
+          },
+          "canMove": {
+            "type": "boolean",
+            "description": "It may move the title's folder."
           },
           "canRename": {
             "type": "boolean",
@@ -39243,6 +39679,20 @@
               "null"
             ],
             "description": "The title's folder. None: the library has none."
+          },
+          "folderKept": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the folder cannot be moved now."
+          },
+          "folders": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The library's other folders, where the title's folder can go with everything in it."
           },
           "keepDays": {
             "type": [
@@ -40591,6 +41041,53 @@
             "propertyNames": {
               "type": "string"
             }
+          }
+        }
+      },
+      "LibraryView": {
+        "type": "object",
+        "description": "Where a rule that works through the libraries stands.",
+        "required": [
+          "open",
+          "left",
+          "held"
+        ],
+        "properties": {
+          "ended": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the round reached the last file. Null while it goes on."
+          },
+          "held": {
+            "type": "object",
+            "description": "Files that could not start in this round, counted by reason.",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "left": {
+            "type": "integer",
+            "description": "Matches still to check in this round. Eligibility is unknown.",
+            "minimum": 0
+          },
+          "open": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Files of the rule open now."
+          },
+          "waits": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the rule starts nothing now."
           }
         }
       },
@@ -47463,7 +47960,7 @@
           },
           "canTrial": {
             "type": "boolean",
-            "description": "This caller can choose a retained native trial for this plan."
+            "description": "This caller can choose a retained trial for this plan."
           },
           "enqueue": {
             "type": "boolean",
@@ -53092,6 +53589,15 @@
           "flow"
         ],
         "properties": {
+          "atOnce": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "With `library`: the most files of the rule open at the same time, 1 to 40. 5 when left out.",
+            "minimum": 0
+          },
           "conditions": {
             "$ref": "#/components/schemas/RuleConditions"
           },
@@ -53110,7 +53616,7 @@
           },
           "when": {
             "type": "string",
-            "description": "`import` (every imported file) or `request` (the files that match when asked)."
+            "description": "`import` (every imported file), `request` (the files that match when asked) or `library`\n(the files the libraries hold, `atOnce` at a time)."
           }
         },
         "additionalProperties": false
@@ -53119,9 +53625,25 @@
         "type": "object",
         "description": "What a file must be for a rule. Every part that is set must hold.",
         "properties": {
+          "dubFirst": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true`: the audio track that plays by default is not in the title's original language, and\na track in that language is in the file. `false`: it is not so. A file whose tracks are not\nknown matches neither.",
+            "default": null
+          },
           "file": {
             "type": "object",
             "description": "What the file is, in the policy's condition language, as the policy writes it:\n`video_codec`, `resolution`, `source`, `hdr`, `sdr`, `audio_codec`, `atmos`,\n`channels`, `group`, `collective`, `title_tag`, `min_size_gb`, `max_size_gb`, `any`,\n`not`, and the rest of that language."
+          },
+          "imageSubtitles": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true`: the file holds subtitles made of images (PGS, VobSub, DVB). `false`: it holds none.\nA file whose tracks are not known matches neither.",
+            "default": null
           },
           "libraries": {
             "type": "array",
@@ -53244,6 +53766,15 @@
           "counts"
         ],
         "properties": {
+          "atOnce": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most files of a `library` rule open at the same time.",
+            "minimum": 0
+          },
           "canRun": {
             "type": "boolean",
             "description": "Whether this caller can run the enabled rule with the integration's current send access."
@@ -53283,6 +53814,17 @@
             "format": "date-time",
             "description": "When it last matched a file."
           },
+          "library": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LibraryView",
+                "description": "Where a `library` rule stands. Null for every other rule."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -53306,7 +53848,7 @@
           },
           "when": {
             "type": "string",
-            "description": "`import` or `request`."
+            "description": "`import`, `request` or `library`."
           }
         }
       },
@@ -54079,6 +54621,57 @@
               "null"
             ],
             "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SaveService": {
+        "type": "object",
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A Whisper or an AI service: the address the server reaches it at."
+          },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An API key. Omit it to keep the one saved for this address, and leave it empty to remove it.",
+            "writeOnly": true
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A Whisper or an AI service: the model to ask for."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "OpenSubtitles.com: the password of the account. Omit it to keep the one saved for this user.",
+            "writeOnly": true
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision the change is made over: 0 while nothing was ever saved."
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "OpenSubtitles.com: the user name of the account. Omit it to use only a key of its own."
           }
         },
         "additionalProperties": false
@@ -55698,7 +56291,7 @@
           },
           "trial": {
             "type": "boolean",
-            "description": "Owner action. Retain a manual native conversion without handing it back."
+            "description": "Owner action. Retain a manual conversion without handing it back."
           }
         },
         "additionalProperties": false
@@ -55943,6 +56536,72 @@
           "needs": {
             "type": "string",
             "description": "What it needs."
+          }
+        }
+      },
+      "ServiceConnection": {
+        "type": "object",
+        "description": "How a service is connected. It holds no key and no password.",
+        "required": [
+          "id",
+          "source",
+          "keySet",
+          "passwordSet",
+          "connected",
+          "editable",
+          "unreadable",
+          "revision"
+        ],
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where a Whisper or an AI service is. Credentials in an address of the environment are\nwithheld."
+          },
+          "connected": {
+            "type": "boolean",
+            "description": "It has what it needs to be called. A test says whether it answers."
+          },
+          "editable": {
+            "type": "boolean",
+            "description": "False: the environment names it."
+          },
+          "id": {
+            "type": "string",
+            "description": "`opensubtitles`, `whisper` or `ai`."
+          },
+          "keySet": {
+            "type": "boolean"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "passwordSet": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision a change is made over: 0 while nothing was ever saved."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ConnectionSource"
+          },
+          "unreadable": {
+            "type": "boolean",
+            "description": "What is saved no longer opens with this installation's key."
+          },
+          "user": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The user name saved for OpenSubtitles.com."
           }
         }
       },
@@ -57587,6 +58246,36 @@
           },
           "stage": {
             "type": "string"
+          }
+        }
+      },
+      "StepRunnerView": {
+        "type": "object",
+        "description": "The step runner: a plugin of Singularr's own that a person installs in Tdarr once.",
+        "required": [
+          "version",
+          "fits",
+          "path"
+        ],
+        "properties": {
+          "fits": {
+            "type": "boolean",
+            "description": "Flows of this build run on the installed version."
+          },
+          "installed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The version Tdarr has, as last read. `None`: it has none, or was not read yet."
+          },
+          "path": {
+            "type": "string",
+            "description": "Where the file goes, below the folder Tdarr keeps its plugins in."
+          },
+          "version": {
+            "type": "string",
+            "description": "The version this build offers."
           }
         }
       },

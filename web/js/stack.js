@@ -32,14 +32,22 @@
       adds: 'IMDb and Rotten Tomatoes scores, nothing written' },
     { id: 'processing', note: 'Files processed after import', groups: ['processing'],
       adds: 'A worker rewrites files after import' },
-    { id: 'metadata', note: 'Titles, artwork, ratings, episode order and subtitles', groups: ['metadata'] },
+    { id: 'subtitles', note: 'Subtitles that videos are missing', groups: ['subtitles'],
+      adds: 'Finds and downloads missing subtitles' },
+    { id: 'speech', note: 'A Whisper service listens to the sound of a video', groups: ['speech'],
+      adds: 'Makes subtitles nobody offers and names unknown audio tracks' },
+    { id: 'ai', note: 'A language model, at home or online', groups: ['ai'],
+      adds: 'Translates a subtitle a video already has' },
+    { id: 'metadata', note: 'Titles, artwork, ratings and episode order', groups: ['metadata'] },
   ].map(r => ({ ...r, label: MQ.roleLabels[r.id] }));
   /* What each path requires from outside, and what Singularr fills itself on it. Import is Singularr's own on Native
      only where the server imports (nativeImport). */
   const REQUIRED = { native: ['server', 'downloads', 'indexers'], connected: ['server', 'catalog', 'search', 'import'] };
   const BUILT_IN = { native: ['catalog', 'search', 'import', 'requests', 'playback', 'ratings'], connected: ['requests', 'playback', 'ratings'] };
   /* The role an integration of a group is listed under once (Home, the add dialog's order). */
-  const PRIMARY = { server: 'server', downloads: 'downloads', indexers: 'indexers', managers: 'catalog', requests: 'requests', playback: 'playback', processing: 'processing', metadata: 'metadata' };
+  const PRIMARY = { server: 'server', downloads: 'downloads', indexers: 'indexers', managers: 'catalog', requests: 'requests', playback: 'playback', processing: 'processing', subtitles: 'subtitles', speech: 'speech', ai: 'ai', metadata: 'metadata' };
+  /* What an installation works without: Home counts these apart while they are off. */
+  const OPTIONAL = ['metadata', 'subtitles', 'speech', 'ai'];
   /* Earlier addresses of a role: the managers' group was a role of its own. */
   const ALIAS = { managers: 'catalog' };
   /* A role's status in words, where it is not an integration's own (Healthy, Degraded, Offline). A role filled by
@@ -59,7 +67,7 @@
   /** Each instance has its own status. A required capability with no configured instance is a role gap. */
   function stateOf(_role, i) {
     if (!configured(i)) return 'off';
-    if (i.group === 'metadata' && i.state === 'ok' && !i.lastCheck) return 'configured';
+    if (OPTIONAL.includes(i.group) && i.state === 'ok' && !i.lastCheck) return 'configured';
     return ['ok', 'down', 'warn'].includes(i.state) ? i.state : 'unverified';
   }
 
@@ -217,5 +225,5 @@
   const valid = d => Array.isArray(d?.integrations) && d.integrations.every(i => typeof i?.id === 'string' && i.id)
     && Array.isArray(d.groups) && d.groups.every(g => g?.id);
 
-  MQ.stack = { valid, ROLES, PRIMARY, NEEDS_MANAGER, build, facts, inventory, lacking, pathOf, status, stateOf, listWords, managersOf, managerLinks, places, confirmPath, role: id => ROLES.find(r => r.id === (ALIAS[id] || id)) };
+  MQ.stack = { valid, ROLES, PRIMARY, OPTIONAL, NEEDS_MANAGER, build, facts, inventory, lacking, pathOf, status, stateOf, listWords, managersOf, managerLinks, places, confirmPath, role: id => ROLES.find(r => r.id === (ALIAS[id] || id)) };
 })();

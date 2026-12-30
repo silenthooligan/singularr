@@ -630,6 +630,40 @@ async fn a_download_client_shows_its_completed_downloads_folder() {
     assert_eq!(status, StatusCode::OK, "{detail}");
     let withheld = field(&detail);
     assert!(withheld["withheld"] == true && withheld["value"].is_null());
+    // What a finished download showed of the client's own paths is told to the owner alone.
+    let folders = |detail: &Value| {
+        detail["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == "integrations.qbittorrent.clientFolders")
+            .cloned()
+    };
+    assert!(folders(&detail).is_none());
+    sqlx::query(
+        "INSERT INTO client_folders (client, named, folder)
+         VALUES ('qbittorrent', '/data/complete', '/downloads/complete')",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let shown = folders(&get_ok(&app, "/api/v1/integrations/qbittorrent").await).unwrap();
+    assert_eq!(
+        (&shown["value"], &shown["editable"]),
+        (
+            &json!("/data/complete is /downloads/complete here"),
+            &json!(false)
+        )
+    );
+    let (_, _, detail) = call(
+        &app,
+        "GET",
+        "/api/v1/integrations/qbittorrent",
+        &[("authorization", reader.as_str())],
+        None,
+    )
+    .await;
+    assert!(folders(&detail).is_none(), "{detail}");
 
     // N3. Unset, nothing names the folder: no value and no default, with the variable to set.
     let app = routes::router(state_with(

@@ -24,7 +24,8 @@ use crate::engines::access::read_only_words;
 use crate::processing::controller_acts::ENQUEUE;
 use crate::processing::model::{Run, file_name};
 use crate::processing::rules::{
-    self, ON_IMPORT, ON_REQUEST, REQUEST_MAX, RuleBody, RuleConditions, RuleRow,
+    self, AT_ONCE, AT_ONCE_MAX, ON_IMPORT, ON_LIBRARY, ON_REQUEST, REQUEST_MAX, RuleBody,
+    RuleConditions, RuleRow,
 };
 use crate::processing::triggers::{self, SINGULARR};
 use crate::processing::{flows, protections, store};
@@ -80,6 +81,22 @@ impl OutcomeCounts {
     }
 }
 
+/// Where a rule that works through the libraries stands.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryView {
+    /// Files of the rule open now.
+    pub open: i64,
+    /// Matches still to check in this round. Eligibility is unknown.
+    pub left: usize,
+    /// When the round reached the last file. Null while it goes on.
+    pub ended: Option<DateTime<Utc>>,
+    /// Files that could not start in this round, counted by reason.
+    pub held: BTreeMap<String, usize>,
+    /// Why the rule starts nothing now.
+    pub waits: Option<String>,
+}
+
 /// A rule, with its service's and flow's names and what its log holds.
 #[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -89,8 +106,12 @@ pub struct RuleView {
     pub can_run: bool,
     pub name: String,
     pub enabled: bool,
-    /// `import` or `request`.
+    /// `import`, `request` or `library`.
     pub when: String,
+    /// The most files of a `library` rule open at the same time.
+    pub at_once: Option<u32>,
+    /// Where a `library` rule stands. Null for every other rule.
+    pub library: Option<LibraryView>,
     pub conditions: RuleConditions,
     /// The service's integration id, and its name.
     pub service: String,
@@ -317,12 +338,48 @@ fn names(state: &AppState, rule: &RuleRow, info: &FlowInfo) -> (String, String) 
     (service, flow)
 }
 
+/// Where the rules that work through the libraries stand, by rule.
+async fn library_views(state: &AppState, all: &[RuleRow]) -> AppResult<HashMap<i64, LibraryView>> {
+    let mut out = HashMap::new();
+    let working: Vec<&RuleRow> = all.iter().filter(|r| r.run_on == ON_LIBRARY).collect();
+    if working.is_empty() {
+        return Ok(out);
+    }
+    let ids: Vec<i64> = working.iter().map(|r| r.id).collect();
+    let open: HashMap<i64, i64> = store::open_of_rules(&state.pool, &ids)
+        .await?
+        .into_iter()
+        .collect();
+    for rule in working {
+        let round =
+            crate::core::markers::get(&state.pool, "processing", &rules::library_marker(rule.id))
+                .await?
+                .and_then(|m| rules::library_round(&m, rule.version))
+                .unwrap_or_default();
+        let open = open.get(&rule.id).copied().unwrap_or(0);
+        let full = rule.at_once.is_some_and(|most| open >= i64::from(most));
+        out.insert(
+            rule.id,
+            LibraryView {
+                open,
+                left: round.left,
+                ended: round.ended,
+                held: round.held,
+                // What it waited for is over once its files are open.
+                waits: round.waits.filter(|_| !full),
+            },
+        );
+    }
+    Ok(out)
+}
+
 fn view(
     state: &AppState,
     caller: &Caller,
     rule: &RuleRow,
     counts: &[store::LogCount],
     info: &FlowInfo,
+    libraries: &HashMap<i64, LibraryView>,
 ) -> RuleView {
     let (service_name, flow_label) = names(state, rule, info);
     let mut c = OutcomeCounts::default();
@@ -344,6 +401,8 @@ fn view(
         name: rule.name.clone(),
         enabled: rule.enabled,
         when: rule.run_on.clone(),
+        at_once: rule.at_once.and_then(|n| u32::try_from(n).ok()),
+        library: libraries.get(&rule.id).cloned(),
         conditions: rule.conditions.clone(),
         service: rule.service.clone(),
         service_name,
@@ -367,12 +426,23 @@ fn checked(state: &AppState, mut body: RuleBody, info: &FlowInfo) -> AppResult<R
     if body.name.is_empty() || body.name.chars().count() > 120 {
         return Err(AppError::bad_request("`name` is 1 to 120 characters."));
     }
-    if body.when != ON_IMPORT && body.when != ON_REQUEST {
+    if ![ON_IMPORT, ON_REQUEST, ON_LIBRARY].contains(&body.when.as_str()) {
         return Err(AppError::bad_request(format!(
-            "`when` is import or request, not `{}`.",
+            "`when` is import, request or library, not `{}`.",
             body.when
         )));
     }
+    body.at_once = if body.when == ON_LIBRARY {
+        let most = body.at_once.unwrap_or(AT_ONCE);
+        if !(1..=AT_ONCE_MAX).contains(&most) {
+            return Err(AppError::bad_request(format!(
+                "`atOnce` is a whole number from 1 to {AT_ONCE_MAX}."
+            )));
+        }
+        Some(most)
+    } else {
+        None
+    };
     if body.service == SINGULARR {
         // One of Singularr's flows, by its key: one in force.
         if !info.contains_key(&body.flow) {
@@ -490,10 +560,11 @@ async fn rules_list(
     let counts = store::log_counts(&state.pool).await?;
     let rules = store::rules(&state.pool).await?;
     let info = flow_info(&state).await?;
+    let libraries = library_views(&state, &rules).await?;
     Ok(Json(RuleList {
         rules: rules
             .iter()
-            .map(|r| view(&state, &caller, r, &counts, &info))
+            .map(|r| view(&state, &caller, r, &counts, &info, &libraries))
             .collect(),
     }))
 }
@@ -513,8 +584,9 @@ async fn rules_one(
     let counts = store::log_counts(&state.pool).await?;
     let versions = store::rule_versions(&state.pool, id).await?;
     let info = flow_info(&state).await?;
+    let libraries = library_views(&state, std::slice::from_ref(&rule)).await?;
     Ok(Json(RuleDetail {
-        rule: view(&state, &caller, &rule, &counts, &info),
+        rule: view(&state, &caller, &rule, &counts, &info, &libraries),
         versions: versions
             .into_iter()
             .map(|v| VersionView {
@@ -553,9 +625,10 @@ async fn rules_add(
         json!({"created": true}),
     )
     .await?;
+    let libraries = library_views(&state, std::slice::from_ref(&rule)).await?;
     Ok((
         StatusCode::CREATED,
-        Json(view(&state, &caller, &rule, &[], &info)),
+        Json(view(&state, &caller, &rule, &[], &info, &libraries)),
     )
         .into_response())
 }
@@ -591,7 +664,10 @@ async fn rules_save(
     )
     .await?;
     let counts = store::log_counts(&state.pool).await?;
-    Ok(Json(view(&state, &caller, &rule, &counts, &info)))
+    let libraries = library_views(&state, std::slice::from_ref(&rule)).await?;
+    Ok(Json(view(
+        &state, &caller, &rule, &counts, &info, &libraries,
+    )))
 }
 
 /// Remove a rule: it is never evaluated again; its log and versions stay.
@@ -759,7 +835,8 @@ async fn rules_log(
 
 /// Check up to 100 unclaimed matches now. Queue at most 50 files and log each decision. For a rule that is on, while Singularr may act on its
 /// service, and for a key whose `processing` grant covers the service's `send`; for a rule on one
-/// of Singularr's flows, its `runs` and the worker's `enqueue`.
+/// of Singularr's flows, its `runs` and the worker's `enqueue`. A `library` rule starts at most
+/// what its `atOnce` leaves, and logs only what it starts.
 #[utoipa::path(post, path = "/api/v1/processing/rules/{id}/run", tag = "processing",
     params(("id" = i64, Path, description = "The rule's id")),
     responses((status = 200, body = RunAnswer),

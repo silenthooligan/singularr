@@ -23,9 +23,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// The request and each file's inode, before the first move.
-const CHANGE: &str = "change.json";
+pub(super) const CHANGE: &str = "change.json";
 /// Every file is at its new place.
-const CHANGED: &str = "changed";
+pub(super) const CHANGED: &str = "changed";
 
 pub(super) const FILE_CHANGED: &str = "A file changed since the review";
 pub(super) const NAME_TAKEN: &str = "Name in use";
@@ -35,10 +35,19 @@ const NOT_BEGUN: &str = "The worker has no record of this change";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Record {
-    change: FileChange,
-    /// By file, in the request's order.
-    inodes: Vec<u64>,
+pub(super) struct Record {
+    pub(super) change: FileChange,
+    /// By file, in the request's order. A title's folder has the one.
+    pub(super) inodes: Vec<u64>,
+}
+
+/// The inode of a record's file, or of its folder at 0.
+pub(super) fn file_of(record: &Record, i: usize) -> u64 {
+    record.inodes.get(i).copied().unwrap_or_default()
+}
+
+pub(super) fn not_begun() -> Error {
+    Error::new(ErrorKind::NotConnected, NOT_BEGUN)
 }
 
 /// A file's folder, its name there and where it goes: another name there, or the job's folder.
@@ -86,8 +95,16 @@ fn entry(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
 
 /// A set the worker takes: some files of one library root, each named once and going to a name of
 /// its own in the same folder.
-fn valid(request: &FileChange) -> io::Result<()> {
+fn valid(roots: &WriterRoots, request: &FileChange) -> io::Result<()> {
     let bad = || refused("Not a change of library files");
+    if let Some(folder) = &request.folder {
+        let alone = request.files.is_empty() && request.folders == 0 && request.fits();
+        return if alone && super::folders::valid(roots, folder) {
+            Ok(())
+        } else {
+            Err(bad())
+        };
+    }
     let (mut from, mut to) = (HashSet::new(), HashSet::new());
     if request.files.is_empty()
         || request.files.len() > CHANGE_FILES
@@ -113,8 +130,14 @@ fn valid(request: &FileChange) -> io::Result<()> {
     Ok(())
 }
 
-/// The library root all files of the set lie under.
+/// The library root all files of the set lie under, or the title's folder before its move.
 fn root_of(roots: &WriterRoots, request: &FileChange) -> io::Result<File> {
+    if let Some(folder) = &request.folder {
+        let above = folder.from.parent().ok_or_else(|| refused(NOT_BEGUN))?;
+        return chosen(&roots.libraries, above)
+            .map(|(root, _)| root)
+            .map_err(|_| refused(super::filesystem::OUTSIDE));
+    }
     let mut root: Option<File> = None;
     for file in &request.files {
         let folder = file.from.parent().ok_or_else(|| refused(NOT_BEGUN))?;
@@ -172,7 +195,7 @@ fn spots<'a>(
 }
 
 /// The job's folder and what it recorded, locked. `None`: this change was never begun.
-fn recorded(root: &File, request: &FileChange) -> io::Result<Option<(File, Record)>> {
+pub(super) fn recorded(root: &File, request: &FileChange) -> io::Result<Option<(File, Record)>> {
     let known = child(root, RECOVERY.as_ref())
         .and_then(|journal| child(&journal, request.id.to_string().as_ref()));
     match known {
@@ -184,7 +207,12 @@ fn recorded(root: &File, request: &FileChange) -> io::Result<Option<(File, Recor
     let Some(record) = read(&job)? else {
         return Ok(None);
     };
-    if record.change != *request || record.inodes.len() != request.files.len() {
+    let known = if request.folder.is_some() {
+        1
+    } else {
+        request.files.len()
+    };
+    if record.change != *request || record.inodes.len() != known {
         return Err(refused("The change's ID already names another one"));
     }
     Ok(Some((job, record)))
@@ -199,7 +227,7 @@ fn read(job: &File) -> io::Result<Option<Record>> {
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
-fn has(job: &File, marker: &str) -> io::Result<bool> {
+pub(super) fn has(job: &File, marker: &str) -> io::Result<bool> {
     Ok(present(job, marker.as_ref())?.is_some())
 }
 
@@ -207,8 +235,11 @@ fn has(job: &File, marker: &str) -> io::Result<bool> {
 /// and answers `NotConnected` without one. A definite no is `InvalidData`, with every file where it
 /// was.
 pub(super) fn change(roots: &WriterRoots, request: &FileChange, begin: bool) -> io::Result<()> {
-    valid(request)?;
+    valid(roots, request)?;
     let root = root_of(roots, request)?;
+    if let Some(folder) = &request.folder {
+        return super::folders::change(roots, &root, request, folder, begin);
+    }
     let (job, record) = match recorded(&root, request)? {
         Some((job, record)) => {
             if has(&job, UNDOING)? || has(&job, UNDONE)? {
@@ -219,7 +250,7 @@ pub(super) fn change(roots: &WriterRoots, request: &FileChange, begin: bool) -> 
             }
             (job, record)
         }
-        None if !begin => return Err(Error::new(ErrorKind::NotConnected, NOT_BEGUN)),
+        None if !begin => return Err(not_begun()),
         None => {
             // Everything is read before anything is written: a set refused here leaves no trace.
             let found = spots(roots, request, &[], false)?;
@@ -268,7 +299,7 @@ pub(super) fn as_reviewed(dir: &File, name: &OsStr, bytes: u64, print: &str) -> 
     Ok(file.metadata()?.ino())
 }
 
-fn free(dir: &File, name: &OsStr) -> io::Result<()> {
+pub(super) fn free(dir: &File, name: &OsStr) -> io::Result<()> {
     match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => Ok(()),
         Ok(_) => Err(refused(NAME_TAKEN)),
@@ -276,7 +307,7 @@ fn free(dir: &File, name: &OsStr) -> io::Result<()> {
     }
 }
 
-fn step(from: (&File, &OsStr), to: (&File, &OsStr)) -> io::Result<()> {
+pub(super) fn step(from: (&File, &OsStr), to: (&File, &OsStr)) -> io::Result<()> {
     renameat_with(from.0, from.1, to.0, to.1, RenameFlags::NOREPLACE).map_err(|e| match e {
         Errno::EXIST => refused(NAME_TAKEN),
         Errno::NOENT => refused(FILE_CHANGED),
@@ -333,7 +364,7 @@ fn back(job: &File, files: &[Spot<'_>]) -> io::Result<()> {
 }
 
 /// A change that moved nothing leaves no job behind.
-fn forget(root: &File, job: &File, request: &FileChange) -> io::Result<()> {
+pub(super) fn forget(root: &File, job: &File, request: &FileChange) -> io::Result<()> {
     remove_partial(job, CHANGE)?;
     job.sync_all()?;
     let journal = child(root, RECOVERY.as_ref())?;
@@ -371,10 +402,13 @@ fn prune(roots: &WriterRoots, request: &FileChange) {
 /// was moved, and into free names. `begin` false only finishes one already begun, and answers
 /// `NotConnected` without one.
 pub(super) fn undo(roots: &WriterRoots, request: &FileChange, begin: bool) -> io::Result<()> {
-    valid(request)?;
+    valid(roots, request)?;
     let root = root_of(roots, request)?;
+    if let Some(folder) = &request.folder {
+        return super::folders::undo(roots, &root, request, folder, begin);
+    }
     let Some((job, record)) = recorded(&root, request)? else {
-        return Err(Error::new(ErrorKind::NotConnected, NOT_BEGUN));
+        return Err(not_begun());
     };
     if has(&job, UNDONE)? {
         return Ok(());
@@ -426,10 +460,13 @@ pub(super) fn undo(roots: &WriterRoots, request: &FileChange, begin: bool) -> io
 /// Remove for good the files a finished change set aside. A removal cut short is finished by the
 /// next one. Answers the bytes this call removed.
 pub(super) fn purge(roots: &WriterRoots, request: &FileChange) -> io::Result<u64> {
-    valid(request)?;
+    valid(roots, request)?;
+    if request.folder.is_some() {
+        return Err(refused("A moved folder keeps nothing aside"));
+    }
     let root = root_of(roots, request)?;
     let Some((job, record)) = recorded(&root, request)? else {
-        return Err(Error::new(ErrorKind::NotConnected, NOT_BEGUN));
+        return Err(not_begun());
     };
     if has(&job, UNDONE)? {
         return Err(refused("The files are back in the library"));
@@ -460,10 +497,10 @@ pub(super) fn purge(roots: &WriterRoots, request: &FileChange) -> io::Result<u64
 /// Whether the files a finished change set aside are still there and still the same. Nothing is
 /// written.
 pub(super) fn intact(roots: &WriterRoots, request: &FileChange) -> io::Result<()> {
-    valid(request)?;
+    valid(roots, request)?;
     let root = root_of(roots, request)?;
     let Some((job, _)) = recorded(&root, request)? else {
-        return Err(Error::new(ErrorKind::NotConnected, NOT_BEGUN));
+        return Err(not_begun());
     };
     if has(&job, RELEASED)? {
         return Err(refused(REMOVED));
@@ -497,7 +534,11 @@ pub(super) fn recover(roots: &WriterRoots, root: &File, job: &File) -> io::Resul
     let Some(record) = read(job)? else {
         return Ok(false);
     };
-    valid(&record.change)?;
+    valid(roots, &record.change)?;
+    if let Some(folder) = &record.change.folder {
+        super::folders::recover(roots, root, job, &record, folder)?;
+        return Ok(true);
+    }
     if has(job, UNDONE)? {
         return Ok(true);
     }
@@ -523,7 +564,7 @@ pub(super) fn stop_next_after(i: usize) {
 }
 
 #[cfg(test)]
-fn stop_after(i: usize) -> io::Result<()> {
+pub(super) fn stop_after(i: usize) -> io::Result<()> {
     if STOP.with(std::cell::Cell::get) == Some(i) {
         STOP.with(|s| s.set(None));
         return Err(Error::new(ErrorKind::Interrupted, "stopped"));

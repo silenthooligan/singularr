@@ -54,14 +54,11 @@ pub(super) async fn title_profile_put(
         ));
     }
     let lanes = native_lanes(&s, kind);
-    let label = |id: &Option<String>| {
-        let id = id.as_ref()?;
-        Some(
-            lanes
-                .iter()
-                .find(|(lane, _)| lane == id)
-                .map_or(id.clone(), |(_, label)| label.clone()),
-        )
+    let label = |id: &str| {
+        lanes
+            .iter()
+            .find(|(lane, _)| lane == id)
+            .map_or_else(|| id.to_string(), |(_, label)| label.clone())
     };
     if let Some(profile) = &body.profile
         && !lanes.iter().any(|(id, _)| id == profile)
@@ -134,29 +131,19 @@ pub(super) async fn title_profile_put(
             ),
             (None, None) => format!("TMDB {tmdb}"),
         };
-        let side = |o: &Own| {
-            json!({
-                "profile": o.profile,
-                "label": label(&o.profile),
-                "folder": o.folder(&library.definition.destinations).map(destination_path),
-            })
-        };
-        tx.append_one(event(
-            "title_profile_changed",
-            "title",
-            title_id.map_or_else(|| format!("{}-{tmdb}", kind.as_str()), |id| id.to_string()),
-            &actor,
-            json!({
-                "title_id": title_id,
-                "kind": kind.as_str(),
-                "tmdb_id": tmdb,
-                "title": title,
-                "library": library.id,
-                "library_name": library_name(&library),
-                "before": side(&before),
-                "after": side(&after),
-            }),
-        ))
+        tx.append_one(
+            own::Told {
+                kind: kind.as_str(),
+                title_id,
+                title: &title,
+                library: &library,
+                before: &before,
+                after: &after,
+                actor: &actor,
+                reason: None,
+            }
+            .event(label),
+        )
         .await?;
     }
     tx.commit().await?;

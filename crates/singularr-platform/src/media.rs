@@ -7,7 +7,7 @@
 pub mod sound;
 pub mod text;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
@@ -261,14 +261,14 @@ fn first_or(out: &Output, first: &str) -> String {
 
 /// What ffprobe reads of a file: its container and every stream
 /// (`ffprobe -print_format json -show_format -show_streams`).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Probe {
     pub format: Format,
     #[serde(default)]
     pub streams: Vec<Stream>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Format {
     /// Comma-separated short names: `matroska,webm`, `mov,mp4,m4a,3gp,3g2,mj2`.
     pub format_name: String,
@@ -293,7 +293,7 @@ impl Format {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stream {
     pub index: u32,
     /// `video`, `audio`, `subtitle`, `data` or `attachment`.

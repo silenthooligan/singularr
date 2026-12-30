@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 
 const OTHER: &str = "/api/v1/libraries/films/title-folders";
 
-fn reader(fx: &Fx) -> ReadingDeps {
+pub(super) fn reader(fx: &Fx) -> ReadingDeps {
     ReadingDeps {
         pool: fx.st.pool.clone(),
         journal: fx.st.journal.clone(),

@@ -1,5 +1,5 @@
-//! The files of a title in a Native library: what is on disk, a rename or a deletion the owner
-//! confirms, what became of each, and the removal of a subtitle Singularr wrote. The owner's alone.
+//! The files of a title in a Native library: what is on disk, a rename, a deletion or a move the
+//! owner confirms, what became of each, and the removal of a subtitle Singularr wrote. The owner's alone.
 use super::*;
 use crate::import::changes::{self, ChangedFile, FileChangeAsk, GOES_AT, LibraryFiles};
 use crate::import::subtitles;
@@ -41,10 +41,11 @@ pub(super) struct FileChangesQueued {
     queued: usize,
 }
 
-/// Rename or delete the reviewed files. Each is read again first: one that is not as reviewed
-/// stops all of them. A renamed file keeps its folder. A deleted one goes to the library's
-/// recovery folder for the days the library keeps replaced files, and can be restored until then.
-/// Subtitles and other files that carry a video's name go with it.
+/// Rename or delete the reviewed files, or move the title's folder. Each file is read again first:
+/// one that is not as reviewed stops all of them. A renamed file keeps its folder. A deleted one
+/// goes to the library's recovery folder for the days the library keeps replaced files, and can be
+/// restored until then. Subtitles and other files that carry a video's name go with it. A move
+/// takes the whole folder to another folder of the library.
 #[utoipa::path(post, path = "/api/v1/acquire/libraries/{library}/files/changes", tag = "acquire",
     params(("library" = String, Path, description = "The Native library's id")),
     request_body = FileChangeAsk,
@@ -84,12 +85,12 @@ pub(super) struct FileChanges {
     rows: Vec<FileChangeRow>,
 }
 
-/// One set of files renamed or deleted together, and what became of it.
+/// One set of files renamed or deleted together, or a folder moved, and what became of it.
 #[derive(Serialize, ToSchema, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]
 struct FileChangeRow {
     id: String,
-    /// `rename` or `delete`.
+    /// `rename`, `delete` or `move`.
     action: String,
     kind: String,
     tmdb: i64,
@@ -115,7 +116,7 @@ struct FileChangeRow {
     problem: Option<String>,
 }
 
-/// The files renamed and deleted in a library, the newest first.
+/// The files renamed and deleted in a library and the folders moved, the newest first.
 #[utoipa::path(get, path = "/api/v1/acquire/libraries/{library}/files/changes", tag = "acquire",
     params(("library" = String, Path, description = "The Native library's id"), ChangesQuery),
     responses((status = 200, body = FileChanges), (status = 400, body = ProblemDoc),
@@ -171,6 +172,10 @@ pub(super) async fn list(
     for row in &mut rows {
         row.title = backlog::label(std::mem::take(&mut row.title));
         row.problem = row.problem.take().map(backlog::label);
+        // A move names two folders of the library, which the owner chose. No other name is a path.
+        if row.action == "move" {
+            continue;
+        }
         for file in &mut row.files {
             file.name = backlog::label(std::mem::take(&mut file.name));
             file.to = file.to.take().map(backlog::label);
@@ -190,9 +195,9 @@ pub(super) async fn list(
     ))
 }
 
-/// Take a rename or a deletion back: the files return to their names, and what the library stopped
-/// looking for is looked for again. The placement worker checks every file first and moves all of
-/// them or none. Asked again while it is on its way, it changes nothing.
+/// Take a rename, a deletion or a move back: the files return to their names and their folder, and
+/// what the library stopped looking for is looked for again. The placement worker checks every file
+/// first and moves all of them or none. Asked again while it is on its way, it changes nothing.
 #[utoipa::path(post, path = "/api/v1/acquire/file-changes/{id}/undo", tag = "acquire",
     params(("id" = String, Path, description = "The change's id")),
     responses((status = 202, description = "On its way to the placement worker"),

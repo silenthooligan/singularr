@@ -2696,3 +2696,45 @@ async fn replacement_honors_unread_protecting_tags_even_if_the_catalog_arrives_l
     assert_eq!(std::fs::read(&original).unwrap(), old);
     fx.db.drop_db().await;
 }
+
+#[tokio::test]
+async fn a_library_that_links_shares_the_download_s_file_and_copies_none() {
+    let Some((fx, _top, _worker)) = with_worker("place_link").await else {
+        return;
+    };
+    switch_on(&fx).await;
+    feature_download(&fx, "films", "PAPA1").await;
+    // The owner's choice after the grab: how a file arrives is read when it is placed.
+    sqlx::query(
+        "UPDATE defined_libraries SET definition=definition||'{\"importMode\":\"hardlink\"}',
+             revision=revision+1 WHERE id='films'",
+    )
+    .execute(fx.pool())
+    .await
+    .unwrap();
+    let source = fx.downloads.join(FILM).join(format!("{FILM}.mkv"));
+    let before = entry(&source, String::from("film"));
+    settle(&fx.deps).await;
+    let intent = intent_of(&fx).await;
+    assert!(intent.link);
+    deliver(&fx).await;
+    settle(&fx.deps).await;
+    let files = placed(&fx).await;
+    assert_eq!(files.len(), 1, "{files:?}");
+    let installed = entry(Path::new(&files[0].0), String::from("film"));
+    let after = entry(&source, String::from("film"));
+    assert_eq!(installed, after, "one file with two names");
+    assert_eq!((before.5, after.5), (1, 2));
+    // Its bytes, mode, owner, inode and time are the download's.
+    assert_eq!(
+        (&after.1, after.2, after.3, after.4, after.6, after.7),
+        (&before.1, before.2, before.3, before.4, before.6, before.7)
+    );
+    // The client removes its download: the import stays placed, and the file readable.
+    std::fs::remove_dir_all(fx.downloads.join(FILM)).unwrap();
+    look_now(&fx).await;
+    settle(&fx.deps).await;
+    assert_eq!(placed(&fx).await.len(), 1);
+    assert_eq!(std::fs::read(&files[0].0).unwrap(), before.1);
+    fx.db.drop_db().await;
+}

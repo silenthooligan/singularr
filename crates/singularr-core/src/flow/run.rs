@@ -218,6 +218,10 @@ pub struct Plan {
     /// sets it: the caller that read the apply does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native: bool,
+    /// The flow as applied is of the step runner's form ([`super::compile::Form::Runner`]). As
+    /// with `native`, the caller that read the apply sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runner: bool,
 }
 
 impl Plan {
@@ -252,6 +256,7 @@ pub fn check_stored(flow: &Flow) -> Result<(), PlanError> {
     let at = Installation {
         toolkit: true,
         runner: super::StepRunner::WithSpeech,
+        speech: false,
         roots: &[],
         folder_libraries: &[],
     };
@@ -619,6 +624,7 @@ pub fn plan(flow: &Flow, facts: &Facts, chosen: &Chosen) -> Result<Plan, PlanErr
     Ok(Plan {
         variant,
         native: false,
+        runner: false,
         fits: applies.as_ref().is_none_or(|a| a.holds.is_some()),
         applies,
         outcome,

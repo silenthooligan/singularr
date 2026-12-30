@@ -18,15 +18,7 @@ pub fn with_saved_plex(config: &Config, server: &MediaServerConfig) -> Result<Co
     if crate::core::config::plex_base_url(url).is_none() {
         return Err("This address cannot be used for Plex.".into());
     }
-    let mut reserved = crate::engines::service::allowlist(config).map_err(|e| e.to_string())?;
-    // A listed connection may still await its key or have no adapter yet.
-    for i in &config.integrations {
-        if let Some(base) = &i.url {
-            reserved
-                .allow_engine(&i.id, base, &[])
-                .map_err(|e| e.to_string())?;
-        }
-    }
+    let reserved = crate::engines::service::reserved(config).map_err(|e| e.to_string())?;
     if reserved.overlaps(url) {
         return Err("The Plex address overlaps another configured service.".into());
     }

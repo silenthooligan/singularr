@@ -3,6 +3,7 @@
 use crate::core::config::{Config, Integration, integration_warnings};
 use crate::core::error::{AppError, AppResult};
 use crate::engines::feeds::Sealer;
+use singularr_platform::credentials::CredentialKey;
 use sqlx::{PgConnection, PgPool};
 
 #[derive(sqlx::FromRow)]
@@ -41,6 +42,23 @@ impl Saved {
                 )
             })
     }
+}
+
+/// The installation's key, for a credential about to be saved. What is saved already has to open with
+/// it: a key lost after a restore must not silently split the installation.
+pub(crate) async fn installation_key(
+    db: &mut PgConnection,
+    sealer: &Sealer,
+) -> AppResult<CredentialKey> {
+    let key = sealer.key(false);
+    let (opened, total) = crate::backup::open_sealed(db, key.as_ref()).await?;
+    if opened != total {
+        return Err(AppError::Internal(
+            "Restore the original installation key before saving.".into(),
+        ));
+    }
+    key.or_else(|| sealer.key(total == 0))
+        .ok_or_else(|| AppError::Internal("The installation key is unavailable.".into()))
 }
 
 pub(crate) async fn read(db: &mut PgConnection, id: &str) -> AppResult<Option<Saved>> {
