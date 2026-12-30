@@ -134,7 +134,8 @@
 
     function counts(l) {
       const c = l.counts;
-      return [l.mode === 'off' && !l.revision ? '' : `${fmt.num(c.read)} of ${fmt.num(c.videos)} videos read`, MQ.plural(c.missing, 'missing', 'missing'),
+      const read = c.videos ? `${fmt.num(c.read)} of ${fmt.num(c.videos)} videos read` : 'No video files yet';
+      return [l.mode === 'off' && !l.revision ? '' : read, MQ.plural(c.missing, 'missing', 'missing'),
         c.waiting ? `${fmt.num(c.waiting)} not searched` : '', c.unclear ? `${fmt.num(c.unclear)} not known` : '',
         c.trial ? MQ.plural(c.trial, 'trial choice') : '', c.taken ? `${fmt.num(c.taken)} added in 7 d` : '',
         c.made ? `${fmt.num(c.made)} made with Whisper` : '', c.translated ? `${fmt.num(c.translated)} translated with AI` : '', c.moved ? `${fmt.num(c.moved)} retimed` : '', c.working ? `${fmt.num(c.working)} in progress` : '',

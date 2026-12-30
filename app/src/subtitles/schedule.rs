@@ -351,13 +351,15 @@ const LIST: &str = "INSERT INTO subtitle_videos
        IS DISTINCT FROM (excluded.kind,excluded.tmdb_id,excluded.title,excluded.season,
            excluded.episodes,excluded.edition)";
 
-/// Bring a library's videos up to date with its media server's list, every ten minutes: new ones
-/// come in, changed ones start over, gone ones go.
+/// Bring a library's videos up to date with its files, every ten minutes, and at each pass while
+/// none is listed: new ones come in, changed ones start over, gone ones go.
 pub async fn list(pool: &PgPool, library: &str) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     let due: Option<String> = sqlx::query_scalar(
         "UPDATE subtitle_schedules SET listed_at=now() WHERE library_id=$1
-           AND (listed_at IS NULL OR listed_at<now()-make_interval(mins=>$2)) RETURNING library_id",
+           AND (listed_at IS NULL OR listed_at<now()-make_interval(mins=>$2)
+                OR NOT EXISTS (SELECT FROM subtitle_videos v WHERE v.library_id=$1))
+         RETURNING library_id",
     )
     .bind(library)
     .bind(LIST_AGAIN)

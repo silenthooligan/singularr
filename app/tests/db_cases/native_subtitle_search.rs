@@ -296,6 +296,24 @@ async fn a_trial_shows_its_choice_and_downloads_nothing() {
     fx.db.drop_db().await;
 }
 
+/// Settings saved before the library's folders were read: its first videos are searched for at the
+/// next pass. After that a new one waits for the next listing.
+#[tokio::test]
+async fn a_library_without_videos_is_listed_at_each_pass() {
+    let Some((fx, _top, _worker)) = setup("subsearch_first").await else {
+        return;
+    };
+    offers(&fx, 501, &[(12, GROUP)]);
+    plan(&fx, "trial", 20).await;
+    assert_eq!(pass_once(&fx).await.read, 0);
+    movie(&fx, 501, GROUP).await;
+    let first = pass_once(&fx).await;
+    assert_eq!((first.read, first.trial), (1, 1));
+    movie(&fx, 502, "Second.Film.1999.WEB-DL-GRP").await;
+    assert_eq!(pass_once(&fx).await.read, 0);
+    fx.db.drop_db().await;
+}
+
 /// The chosen subtitle is downloaded once, written beside its video and counted. Taken away by the
 /// owner, the next best one takes its place.
 #[tokio::test]
