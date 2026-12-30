@@ -146,7 +146,11 @@ pub struct Grab {
     pub library: LibraryRef,
     pub title: TitleRef,
     pub season: Option<i32>,
+    /// The episodes it brings: the one searched for, and others of its season.
     pub episodes: Vec<i32>,
+    /// The one searched for. None: the only one of `episodes`, or a movie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<i32>,
     /// A movie's edition, as asked.
     pub edition: Option<String>,
     /// Its cut, as the scope names it ([`cut_of`]).
@@ -219,6 +223,51 @@ pub fn open_key_of(
     format!("grab:{library}:{kind}-{tmdb}:{scope}")
 }
 
+/// A part of a title in a library, as what is about it is found: a movie's cut, or a show's
+/// episodes. A grab of several episodes, and its failure, is about each of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub library: String,
+    /// `movie` or `show`.
+    pub kind: String,
+    pub tmdb: i64,
+    pub season: Option<i32>,
+    pub episodes: Vec<i32>,
+    /// A movie's cut ([`cut_of`]).
+    pub cut: Option<String>,
+}
+
+impl Part {
+    pub fn of(
+        library: &str,
+        kind: &str,
+        tmdb: i64,
+        episode: Option<(i32, i32)>,
+        cut: Option<&str>,
+    ) -> Part {
+        Part {
+            library: library.to_string(),
+            kind: kind.to_string(),
+            tmdb,
+            season: episode.map(|(season, _)| season),
+            episodes: episode.map(|(_, n)| n).into_iter().collect(),
+            cut: cut.map(str::to_string),
+        }
+    }
+
+    /// The open key of a grab of exactly this part.
+    pub fn open_key(&self) -> String {
+        open_key_of(
+            &self.library,
+            &self.kind,
+            self.tmdb,
+            self.season,
+            &self.episodes,
+            self.cut.as_deref(),
+        )
+    }
+}
+
 /// A fresh mark: `singularr-` and 16 hexadecimal digits.
 pub fn new_mark() -> String {
     let id = uuid::Uuid::new_v4().simple().to_string();
@@ -256,16 +305,21 @@ impl Grab {
         tags
     }
 
+    /// What the grab is about.
+    pub fn part(&self) -> Part {
+        Part {
+            library: self.library.id.clone(),
+            kind: self.title.kind.clone(),
+            tmdb: self.title.tmdb_id,
+            season: self.season,
+            episodes: self.episodes.clone(),
+            cut: self.cut.clone(),
+        }
+    }
+
     /// What holds while the grab is open ([`open_key_of`]).
     pub fn open_key(&self) -> String {
-        open_key_of(
-            &self.library.id,
-            &self.title.kind,
-            self.title.tmdb_id,
-            self.season,
-            &self.episodes,
-            self.cut.as_deref(),
-        )
+        self.part().open_key()
     }
 
     /// The ask's identity: the library and its revision, the title and episodes, the cut, and
@@ -951,6 +1005,7 @@ mod tests {
 
     fn grab(kind: &str, hash: Option<&str>) -> Grab {
         Grab {
+            asked: None,
             library: LibraryRef {
                 id: "lib-1".into(),
                 revision: 3,

@@ -884,6 +884,55 @@ pub async fn resting(
     })
 }
 
+/// The episodes of a season that a grab of the last day or an open import is bringing.
+pub async fn coming(
+    pool: &PgPool,
+    library: &str,
+    tmdb: i64,
+    season: i32,
+) -> Result<BTreeSet<i32>, sqlx::Error> {
+    let numbers: Vec<i32> = sqlx::query_scalar(
+        "SELECT unnest(i.episodes) FROM native_imports i
+         WHERE i.library_id=$1 AND i.kind='show' AND i.tmdb_id=$2 AND i.season=$3
+           AND i.state NOT IN ('imported','not_needed','refused','failed','cancelled')
+         UNION SELECT unnest(g.episodes) FROM native_grabs g JOIN acts a ON a.id=g.act_id
+         WHERE g.library_id=$1 AND g.kind='show' AND g.tmdb_id=$2 AND g.season=$3
+           AND a.created_at>now()-interval '24 hours' AND a.state<>ALL($4)
+           AND NOT EXISTS (SELECT FROM failed_releases f WHERE f.act_id=g.act_id)
+           AND NOT EXISTS (SELECT FROM native_imports i
+                           WHERE i.grab_act_id=g.act_id AND i.closed_at IS NOT NULL)",
+    )
+    .bind(library)
+    .bind(tmdb)
+    .bind(season)
+    .bind([outbox::FAILED, outbox::CANCELLED])
+    .fetch_all(pool)
+    .await?;
+    Ok(numbers.into_iter().collect())
+}
+
+/// Take the turn of an episode's whole season at the live source: others of it are wanted there
+/// too, and the season itself was not asked for within the time between two searches. False: the
+/// source is asked for the episode alone. When the others were asked for says nothing here, as
+/// their turns come minutes apart.
+pub async fn ask_season(pool: &PgPool, check: i64, repeat_hours: i32) -> Result<bool, sqlx::Error> {
+    let same = "c.library_id=m.library_id AND c.tmdb_id=m.tmdb_id AND c.season=m.season";
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE native_search_checks m SET season_at=now() WHERE m.id=$1
+           AND EXISTS (SELECT FROM native_search_checks c WHERE {same} AND c.id<>m.id
+                          AND c.wanted AND {ASKED_FOR} AND {})
+           AND NOT EXISTS (SELECT FROM native_search_checks c WHERE {same}
+                              AND c.season_at>=now()-make_interval(hours=>$2))",
+        is_out()
+    )))
+    .bind(check)
+    .bind(repeat_hours)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 pub const BROUGHT_BACK: &str = "Original brought back";
 
 /// Whether the last replacement of a scope was taken back: the owner prefers the file it had, and
@@ -947,8 +996,9 @@ pub const TAKEN_BEFORE: &str = "taken_before";
 pub const ANOTHER_EDITION: &str = "another_edition";
 
 /// What a schedule passes over, though the search accepts it: a release already taken for the
-/// scope whose import was refused, failed, not needed or canceled, or whose file was taken back
-/// (nobody is at the page to see it come round again); and for an upgrade, any release taken
+/// scope whose import was refused, failed, not needed or canceled, whose file was taken back
+/// (nobody is at the page to see it come round again), or that did not bring the episode; and for
+/// an upgrade, any release taken
 /// before, the held file's own included (its name can promise more than the file has), and one of
 /// another cut, which would be added beside the file and not replace it.
 pub async fn pass_over(
@@ -972,6 +1022,9 @@ pub async fn pass_over(
            AND ($4::integer IS NULL OR (g.season=$4 AND $5=ANY(g.episodes)))
            AND a.state<>ALL($6)
            AND ($7 OR i.id IS NULL OR i.state IN ('not_needed','refused','failed','cancelled')
+                OR (i.state='imported' AND $5 IS NOT NULL AND NOT EXISTS (
+                        SELECT FROM native_import_files f WHERE f.import_id=i.id
+                          AND f.state IN ('placed','in_server') AND $5=ANY(f.episodes)))
                 OR EXISTS (SELECT FROM native_replacements r
                            WHERE r.import_id=i.id AND r.undone_at IS NOT NULL))",
     )

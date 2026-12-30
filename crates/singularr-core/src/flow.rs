@@ -984,6 +984,10 @@ pub struct Audio {
     pub never_above_source: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commentary: Option<Tracks>,
+    /// The tracks in other languages beside the original one, where the audio is copied. A track
+    /// whose language is not named stays, and so does every track of a file without the original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dubs: Option<Tracks>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lossless: Option<Tracks>,
     /// The language of a track is confirmed by speech.
@@ -1624,6 +1628,7 @@ impl Step {
                     || a.pass_target.is_some()
                     || a.never_above_source.is_some()
                     || a.commentary.is_some()
+                    || a.dubs.is_some()
                     || a.lossless.is_some()
                     || a.asr.is_some()
             }
@@ -2952,6 +2957,13 @@ fn check_step(step: &Step, n: usize) -> Result<(), FlowError> {
             // Copied audio may add one compatibility track (Ensure audio stream on Tdarr).
             if codec == AudioCodec::Copy && !a.bitrates.is_empty() {
                 return Err(at("codec", "audio that is copied takes no bitrates."));
+            }
+            // The languages kept say it all: an encode keeps the original's alone without them.
+            if a.dubs.is_some() && (codec != AudioCodec::Copy || a.languages.is_some()) {
+                return Err(at(
+                    "dubs",
+                    "`dubs` goes with copied audio that names no `languages`.",
+                ));
             }
             if a.bitrates.len() > MOST_ITEMS {
                 return Err(at(

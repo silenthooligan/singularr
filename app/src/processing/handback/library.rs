@@ -194,7 +194,12 @@ pub(super) async fn follow(
         profile: Some(next.profile.clone()),
         ..before.clone()
     };
-    if let Some((root, relative)) = &next.folder {
+    // Where the library keeps folders for its profiles, the title follows its profile there and
+    // gets no folder of its own; one it has stays its own.
+    let destinations = &library.definition.destinations;
+    let by_profile = own::by_profile(destinations);
+    let stays = by_profile && before.folder(destinations).is_some();
+    if let Some((root, relative)) = next.folder.as_ref().filter(|_| !by_profile) {
         after.root = Some(root.clone());
         after.relative = Some(relative.clone());
     }
@@ -203,7 +208,8 @@ pub(super) async fn follow(
         run.flow_name.as_deref().unwrap_or("a flow")
     );
     change(tx, run, file, &library, (&before, &after), &reason).await?;
-    if let (Some(to), Some(source)) = (&next.folder, run.source_path.as_deref()) {
+    let to = next.folder.as_ref().filter(|_| !stays);
+    if let (Some(to), Some(source)) = (to, run.source_path.as_deref()) {
         let of = (file.title_kind.as_str(), file.tmdb, file.title.as_str());
         let actor = run.requested_by.as_deref().unwrap_or("sync");
         folder::wish(tx.conn(), &library, of, source, to, actor).await?;

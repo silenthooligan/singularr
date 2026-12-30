@@ -1398,6 +1398,14 @@ pub struct ServerFile {
     pub frame_rate: Option<String>,
     /// The languages of the audio and subtitle streams, where the listing gives them.
     pub audio_languages: Vec<String>,
+    /// The languages of the sound tracks that are no commentary or description, where Singularr read
+    /// the file itself.
+    pub main_audio_languages: Option<Vec<String>>,
+    /// The codec of each audio track with its profile, commentary and the like aside; none: not read.
+    pub main_audio: Option<Vec<(String, Option<String>)>>,
+    /// A language may have a forced track that is not marked as one, where Singularr read the file
+    /// itself.
+    pub unmarked_forced: Option<bool>,
     /// The language of the audio track that plays by default, where Singularr read the file itself or
     /// the listing says it.
     pub default_audio_language: Option<String>,

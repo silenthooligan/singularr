@@ -74,6 +74,7 @@ fn adapter(listed: &str, results: &Value) -> (Jackett, Asked) {
 
 fn query(indexer: i64, movie: bool, limit: usize) -> IndexerQuery {
     IndexerQuery {
+        season: false,
         indexer,
         text: "Fixture Film 1999".into(),
         title: "Fixture Film".into(),

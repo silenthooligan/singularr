@@ -23,6 +23,7 @@ use crate::catalog::configuration::Mode;
 use crate::catalog::defined::{self, DefinedLibrary};
 use crate::catalog::file_releases;
 use crate::catalog::model::TitleKind;
+use crate::catalog::own;
 use crate::catalog::store::{self as catalog, Choice};
 use crate::core::error::{AppError, AppResult};
 use crate::core::journal::event;
@@ -490,6 +491,7 @@ async fn look(
         .or_else(|| known.imdb_id.clone());
     let title = Title {
         wanted: Wanted {
+            season: None,
             title: known.title.clone(),
             year: known.year,
             tmdb: Some(tmdb),

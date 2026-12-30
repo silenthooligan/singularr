@@ -119,6 +119,7 @@ pub(super) async fn compare(
     .fetch_all(&mut *conn)
     .await?;
     let wanted = Wanted {
+        season: None,
         title: title.title.clone(),
         year: title.year,
         tmdb: title.tmdb_id,

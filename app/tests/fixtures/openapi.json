@@ -24735,7 +24735,7 @@
         "tags": [
           "acquire"
         ],
-        "summary": "Give a title a quality profile, or a folder, of its own in one Native library, or let it follow\nthe library again. Every later search, grab and import of the title there uses it; its files stay\nwhere they are. The same request again writes and journals nothing.",
+        "summary": "Give a title a quality profile, or a folder, of its own in one Native library, or let it follow\nthe library again. Every later search, grab and import of the title there uses it. Its files stay\nwhere they are, unless the library keeps a folder for that profile. The same request again writes and journals nothing.",
         "description": "**Grant:** `acquire`, or `acquire` narrowed to `singularr: monitoring`.",
         "operationId": "title_profile_put",
         "parameters": [
@@ -27059,6 +27059,14 @@
           "connector": {
             "type": "string",
             "description": "The offer as the search names it: its source's id, its indexer, its identifier there."
+          },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "The episodes taken from it. Empty for a movie."
           },
           "indexer": {
             "type": "integer",
@@ -33195,6 +33203,14 @@
             ],
             "format": "int32"
           },
+          "episodes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "The episodes, when it was a release of several."
+          },
           "failedAt": {
             "type": "string",
             "format": "date-time"
@@ -39206,6 +39222,13 @@
             ],
             "description": "The folder as the library's Plex section sees it: one of the section's locations or a\nfolder below one, chosen in the library editor. A scan of a file placed here asks Plex for\nthe folder below it. Absent: Plex is asked to scan the whole section."
           },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The quality profile whose titles live in this folder, by its id. Absent: the folder takes\nany title that has no folder kept for its profile."
+          },
           "relative": {
             "type": "string",
             "description": "Directory below that root. Empty selects the mount itself."
@@ -43898,6 +43921,7 @@
           "revision",
           "profile",
           "policyHash",
+          "wholeSeason",
           "current",
           "decision",
           "explanation",
@@ -43933,7 +43957,8 @@
               "integer",
               "null"
             ],
-            "format": "int32"
+            "format": "int32",
+            "description": "The episode the offers were judged for. In a season's list, the one a grab names."
           },
           "explanation": {
             "$ref": "#/components/schemas/Explanation"
@@ -43967,6 +43992,10 @@
           },
           "title": {
             "type": "string"
+          },
+          "wholeSeason": {
+            "type": "boolean",
+            "description": "The list is of the season's releases, whatever episodes they bring."
           }
         }
       },
@@ -44327,6 +44356,7 @@
           "matchedBy",
           "episodes",
           "fullSeason",
+          "takes",
           "accepted",
           "reasons",
           "parts",
@@ -44461,6 +44491,14 @@
           },
           "source": {
             "type": "string"
+          },
+          "takes": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32"
+            },
+            "description": "The episodes a grab of it brings into the library; empty for a movie."
           }
         }
       },
@@ -53625,12 +53663,28 @@
         "type": "object",
         "description": "What a file must be for a rule. Every part that is set must hold.",
         "properties": {
+          "anyAudio": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The codec of one of its audio tracks, commentary aside, is one of these. Of a file whose tracks\nare not known, the track that plays by default. Empty: no such condition.",
+            "default": []
+          },
           "dubFirst": {
             "type": [
               "boolean",
               "null"
             ],
             "description": "`true`: the audio track that plays by default is not in the title's original language, and\na track in that language is in the file. `false`: it is not so. A file whose tracks are not\nknown matches neither.",
+            "default": null
+          },
+          "extraDubs": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true`: the title's original language plays by default, and a track in another language is\nthere beside it, commentary aside. `false`: it is not so. A file whose tracks are not known\nmatches neither.",
             "default": null
           },
           "file": {
@@ -53683,6 +53737,14 @@
             },
             "description": "The policy's traits it carries, by id (a named list of release groups, say): one of\nthem. Empty: no such condition.",
             "default": []
+          },
+          "unmarkedForced": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true`: a language's text subtitles may have a forced track that is not marked as one: one\nnamed so, or one with clearly fewer lines than another. `false`: none may. Known of the files\nSingularr reads itself; any other matches neither.",
+            "default": null
           }
         },
         "additionalProperties": false

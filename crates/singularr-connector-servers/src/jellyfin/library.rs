@@ -190,6 +190,9 @@ pub fn files(v: &Value, item_key: &str, season: Option<i32>, episodes: &[i32]) -
                 duration_ms: ticks_ms(s, "RunTimeTicks").or_else(|| ticks_ms(v, "RunTimeTicks")),
                 frame_rate: None,
                 audio_languages: languages(s, "Audio"),
+                main_audio_languages: None,
+                main_audio: None,
+                unmarked_forced: None,
                 default_audio_language: audio.and_then(|a| text(a, "Language")),
                 subtitle_languages: languages(s, "Subtitle"),
                 subtitle_tracks: (!list(s, "MediaStreams").is_empty()).then(|| {

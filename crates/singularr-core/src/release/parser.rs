@@ -1152,6 +1152,22 @@ fn prepare(raw: &str) -> (String, Vec<(usize, usize)>) {
     (work, editions)
 }
 
+/// The last season of a release that names several, its first at token `i`: `S01-S04`, `S01-04`,
+/// `S01 S02 S03`, `Season 1-5 S01-S05`. None: one season.
+fn last_season(c: &Ctx, i: usize, first: Option<u16>) -> Option<u16> {
+    let first = first?;
+    let next = c.lower(i + 1);
+    let range = (c.gap(i) == "-" && next.len() <= 2)
+        .then(|| next.parse().ok())
+        .flatten();
+    (i + 1..c.toks.len())
+        .take_while(|&j| !strong(c, j))
+        .filter_map(|j| SXX.captures(c.lower(j))?[1].parse().ok())
+        .chain(range)
+        .filter(|n| *n > first)
+        .max()
+}
+
 /// An episode, season or air-date marker at one token.
 struct Marker {
     at: usize,
@@ -1255,6 +1271,7 @@ fn marker_at(c: &Ctx, o: &mut Out, i: usize, first: usize) -> Option<Marker> {
     }
     if let Some(m) = SXX.captures(l) {
         o.p.season = m[1].parse().ok();
+        o.p.last_season = last_season(c, i, o.p.season);
         o.note(c, "season", i, 1, &m[1]);
         return Some(Marker {
             at: i,
@@ -1264,7 +1281,7 @@ fn marker_at(c: &Ctx, o: &mut Out, i: usize, first: usize) -> Option<Marker> {
     }
     // "Season 2". A year after it means it was a title ("Open Season 2 (2008)").
     let n = c.next(i);
-    if l == "season"
+    if matches!(l, "season" | "seasons")
         && !n.is_empty()
         && n.len() <= 2
         && n.chars().all(|ch| ch.is_ascii_digit())
@@ -1273,6 +1290,7 @@ fn marker_at(c: &Ctx, o: &mut Out, i: usize, first: usize) -> Option<Marker> {
             .any(|j| YEAR.is_match(c.lower(j)))
     {
         o.p.season = n.parse().ok();
+        o.p.last_season = last_season(c, i + 1, o.p.season);
         o.note(c, "season", i, 2, n);
         return Some(Marker {
             at: i,

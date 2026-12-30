@@ -38,8 +38,9 @@ use crate::policy::held_context;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use singularr_core::policy::{Condition, EvalContext, Policy};
-use singularr_core::release::ParsedRelease;
+use singularr_core::flow::words as flow_words;
+use singularr_core::policy::{Condition, EvalContext, MediaInfo, Policy};
+use singularr_core::release::{AudioCodec, ParsedRelease};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -88,6 +89,21 @@ pub struct RuleConditions {
     /// known matches neither.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dub_first: Option<bool>,
+    /// `true`: the title's original language plays by default, and a track in another language is
+    /// there beside it, commentary aside. `false`: it is not so. A file whose tracks are not known
+    /// matches neither.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_dubs: Option<bool>,
+    /// The codec of one of its audio tracks, commentary aside, is one of these. Of a file whose tracks
+    /// are not known, the track that plays by default. Empty: no such condition.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schema(value_type = Vec<String>)]
+    pub any_audio: Vec<AudioCodec>,
+    /// `true`: a language's text subtitles may have a forced track that is not marked as one: one
+    /// named so, or one with clearly fewer lines than another. `false`: none may. Known of the files
+    /// Singularr reads itself; any other matches neither.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmarked_forced: Option<bool>,
     /// `true`: the file holds subtitles made of images (PGS, VobSub, DVB). `false`: it holds none.
     /// A file whose tracks are not known matches neither.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,6 +143,9 @@ impl RuleConditions {
             && self.min_bitrate.is_none()
             && self.max_bitrate.is_none()
             && self.dub_first.is_none()
+            && self.extra_dubs.is_none()
+            && self.any_audio.is_empty()
+            && self.unmarked_forced.is_none()
             && self.image_subtitles.is_none()
             && self.min_demand.is_none()
             && self.file == Condition::default()
@@ -252,6 +271,13 @@ pub struct RuleFile {
     pub seconds: Option<i64>,
     /// A dub plays by default while the original language is there, when its tracks are known.
     pub dub_first: Option<bool>,
+    /// The original plays by default with a dub beside it, when its tracks are known.
+    pub extra_dubs: Option<bool>,
+    /// The codecs of its audio tracks, commentary aside; of the one that plays by default when no
+    /// other is known.
+    pub audio: Vec<AudioCodec>,
+    /// It may have a forced track that is not marked, when Singularr read it.
+    pub unmarked_forced: Option<bool>,
     /// It holds subtitles made of images, when its tracks are known.
     pub image_subtitles: Option<bool>,
 }
@@ -271,6 +297,35 @@ fn dub_first(media: Option<&Value>, original: Option<&str>) -> Option<bool> {
                 .any(|l| l == original)
         });
     Some(default != original && there)
+}
+
+/// Whether the title's original language plays by default while a track in another one is in the file.
+/// `None` when the default track or the original language is not known.
+fn extra_dubs(media: Option<&Value>, original: Option<&str>) -> Option<bool> {
+    let media = media?;
+    let default = language_name(media.get("defaultAudioLanguage")?.as_str()?)?;
+    let original = language_name(original?)?;
+    let tracks = media
+        .get("mainAudioLanguages")
+        .or_else(|| media.get("audioLanguages"))?
+        .as_str()?;
+    let dub = tracks
+        .split('/')
+        .filter_map(language_name)
+        .any(|l| l != original);
+    Some(default == original && dub)
+}
+
+/// The codecs of the audio tracks that are no commentary, as far as they are known.
+fn audio(media: Option<&Value>) -> Vec<AudioCodec> {
+    let Some(media) = media else {
+        return Vec::new();
+    };
+    let tracks = match media.get("mainAudio").and_then(Value::as_array) {
+        Some(all) => all.iter().filter_map(Value::as_str).collect(),
+        None => Vec::from_iter(media.get("audioCodec").and_then(Value::as_str)),
+    };
+    tracks.into_iter().filter_map(MediaInfo::audio).collect()
 }
 
 /// Whether subtitles made of images are inside the file. `None` when its tracks are not known. A
@@ -314,9 +369,13 @@ impl RuleFile {
             .and_then(|m| m.get("runTime"))
             .and_then(|t| t.as_str())
             .and_then(seconds);
-        let dub_first = dub_first(row.media_info.as_ref(), row.original_language.as_deref());
+        let (media, original) = (row.media_info.as_ref(), row.original_language.as_deref());
+        let (dub_first, extra_dubs) = (dub_first(media, original), extra_dubs(media, original));
         RuleFile {
             dub_first,
+            extra_dubs,
+            audio: audio(media),
+            unmarked_forced: media.and_then(|m| m.get("unmarkedForced")?.as_bool()),
             image_subtitles: image_subtitles(row.media_info.as_ref()),
             demand: row.demand,
             copy: row.id,
@@ -376,31 +435,38 @@ pub fn matches(c: &RuleConditions, f: &RuleFile, policy: &Policy) -> Option<Stri
         }
         why.push(format!("{mbps:.1} Mbit/s"));
     }
-    if let Some(asked) = c.dub_first {
-        if f.dub_first? != asked {
+    for (asked, there, yes, no) in [
+        (
+            c.dub_first,
+            f.dub_first,
+            "dub plays first",
+            "no dub plays first",
+        ),
+        (c.extra_dubs, f.extra_dubs, "extra dubs", "no extra dubs"),
+        (
+            c.unmarked_forced,
+            f.unmarked_forced,
+            "unmarked forced subtitles",
+            "no unmarked forced subtitles",
+        ),
+        (
+            c.image_subtitles,
+            f.image_subtitles,
+            "image subtitles",
+            "no image subtitles",
+        ),
+    ] {
+        let Some(asked) = asked else {
+            continue;
+        };
+        if there? != asked {
             return None;
         }
-        why.push(
-            if asked {
-                "dub plays first"
-            } else {
-                "no dub plays first"
-            }
-            .to_string(),
-        );
+        why.push(if asked { yes } else { no }.to_string());
     }
-    if let Some(asked) = c.image_subtitles {
-        if f.image_subtitles? != asked {
-            return None;
-        }
-        why.push(
-            if asked {
-                "image subtitles"
-            } else {
-                "no image subtitles"
-            }
-            .to_string(),
-        );
+    if !c.any_audio.is_empty() {
+        let found = f.audio.iter().find(|a| c.any_audio.contains(a))?;
+        why.push(format!("{} audio", flow_words::audio_codec(*found)));
     }
     let said = c.file.matches(&f.held, &f.ctx)?;
     if said != "always" || why.is_empty() {
@@ -2026,6 +2092,9 @@ mod tests {
         let of = |media: Value, original: Option<&str>| {
             let mut f = file(H264, 1, "movies", &[], None);
             f.dub_first = dub_first(Some(&media), original);
+            f.extra_dubs = extra_dubs(Some(&media), original);
+            f.audio = audio(Some(&media));
+            f.unmarked_forced = media["unmarkedForced"].as_bool();
             f.image_subtitles = image_subtitles(Some(&media));
             f
         };
@@ -2035,6 +2104,14 @@ mod tests {
         };
         let images = |asked| RuleConditions {
             image_subtitles: Some(asked),
+            ..RuleConditions::default()
+        };
+        let extra = |asked| RuleConditions {
+            extra_dubs: Some(asked),
+            ..RuleConditions::default()
+        };
+        let forced = |asked| RuleConditions {
+            unmarked_forced: Some(asked),
             ..RuleConditions::default()
         };
         let says = |c: &RuleConditions, f: &RuleFile| matches(c, f, &policy);
@@ -2063,6 +2140,46 @@ mod tests {
         ] {
             assert_eq!((says(&dub(true), &f), says(&dub(false), &f)), (None, None));
         }
+        // The original plays first: another language beside it is an extra dub, a commentary in one
+        // is none.
+        let first = |main: &str| {
+            let media = json!({"audioLanguages": "English/German", "mainAudioLanguages": main,
+                               "defaultAudioLanguage": "English"});
+            of(media, Some("en"))
+        };
+        assert_eq!(
+            says(&extra(true), &first("English/German")).as_deref(),
+            Some("extra dubs")
+        );
+        assert_eq!(says(&extra(true), &first("English")), None);
+        assert!(says(&extra(false), &first("English")).is_some());
+        let listed = json!({"audioLanguages": "English/und/German", "defaultAudioLanguage": "eng"});
+        assert!(says(&extra(true), &of(listed.clone(), Some("English"))).is_some());
+        assert!(says(&extra(true), &german).is_some());
+        assert_eq!(says(&extra(true), &english), None);
+        assert_eq!(says(&extra(false), &of(listed, None)), None);
+        // One of the tracks is asked for, whichever plays first.
+        let lossless = RuleConditions {
+            any_audio: vec![AudioCodec::TrueHd, AudioCodec::DtsHdMa],
+            ..RuleConditions::default()
+        };
+        assert!(!lossless.is_empty());
+        let sound = |media: Value| says(&lossless, &of(media, None));
+        let both = json!({"audioCodec": "eac3", "mainAudio": ["eac3", "truehd Atmos"]});
+        assert_eq!(sound(both).as_deref(), Some("TrueHD audio"));
+        assert_eq!(
+            sound(json!({"audioCodec": "eac3", "mainAudio": ["eac3"]})),
+            None
+        );
+        assert!(sound(json!({"audioCodec": "DTS-HD MA"})).is_some());
+        assert_eq!(sound(json!({})), None);
+        let marked = |unmarked: Value| of(json!({"unmarkedForced": unmarked}), None);
+        assert_eq!(
+            says(&forced(true), &marked(json!(true))).as_deref(),
+            Some("unmarked forced subtitles")
+        );
+        assert_eq!(says(&forced(true), &marked(json!(false))), None);
+        assert_eq!(says(&forced(false), &marked(Value::Null)), None);
         let tracks = |t: Value| of(json!({"subtitleTracks": t}), None);
         let pgs = tracks(json!([{"codec": "srt"}, {"codec": "pgs", "external": false}]));
         assert_eq!(
@@ -2079,9 +2196,17 @@ mod tests {
         assert_eq!(says(&images(false), &unknown), None);
         // Old rules read and write as they did.
         let old: RuleConditions = serde_json::from_value(json!({"file": {}})).unwrap();
-        assert!(old.is_empty() && !dub(false).is_empty() && !images(false).is_empty());
-        let written = serde_json::to_value(old).unwrap();
-        assert!(written.get("dubFirst").is_none() && written.get("imageSubtitles").is_none());
+        assert!(old.is_empty());
+        for (key, asked) in [
+            ("dubFirst", dub(false)),
+            ("extraDubs", extra(false)),
+            ("unmarkedForced", forced(false)),
+            ("imageSubtitles", images(false)),
+        ] {
+            assert!(!asked.is_empty(), "{key}");
+            assert_eq!(serde_json::to_value(&asked).unwrap()[key], false);
+            assert!(serde_json::to_value(&old).unwrap().get(key).is_none());
+        }
     }
 
     #[test]

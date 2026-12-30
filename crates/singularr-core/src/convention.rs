@@ -575,11 +575,19 @@ impl Facts {
             "Group" => self.group.clone(),
             "Season" => num(self.season),
             "Episode" => num(self.episode),
-            "Episode Title" => self.episode_title.clone(),
-            "Episode Clean Title" => self.episode_title.as_deref().map(clean_title),
+            "Episode Title" => self.known_episode_title().map(str::to_string),
+            "Episode Clean Title" => self.known_episode_title().map(clean_title),
             _ => None,
         }
         .filter(|v| !v.trim().is_empty())
+    }
+
+    /// The episode's title. Metadata sources write a placeholder until a new episode has one: a
+    /// name made then goes without a title, and the rename review offers it once it is known.
+    fn known_episode_title(&self) -> Option<&str> {
+        self.episode_title
+            .as_deref()
+            .filter(|t| !["TBA", "TBD"].contains(&t.trim()))
     }
 }
 
@@ -1144,6 +1152,16 @@ mod tests {
             render(PRESETS[1].template(NameKind::EpisodeFile), &ep),
             "Show - The Return (2022) - S01E03 - Who+What!"
         );
+        for unknown in ["TBA", " TBD "] {
+            let untitled = Facts {
+                episode_title: Some(unknown.to_string()),
+                ..ep.clone()
+            };
+            assert_eq!(
+                render(PRESETS[1].template(NameKind::EpisodeFile), &untitled),
+                "Show - The Return (2022) - S01E03"
+            );
+        }
         assert_eq!(
             render(PRESETS[0].template(NameKind::SeasonFolder), &ep),
             "Season 01"

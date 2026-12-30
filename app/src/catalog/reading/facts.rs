@@ -2,12 +2,16 @@
 use crate::core::media::{self, MediaError, Probe, Stream};
 use crate::import::examine;
 use serde::{Deserialize, Serialize};
+use singularr_core::tracks::{self, Text};
 use singularr_platform::storage::tree;
 use singularr_sdk::kinds::{ServerFile, SubtitleTrack, audio_layout};
 use std::path::Path;
 
 /// The version of this reader: a file an older one read is read again.
-pub const READER: i32 = 2;
+pub const READER: i32 = 3;
+
+/// Subtitles of text a step can read for a forced track, as ffprobe names them.
+const READABLE: [&str; 5] = ["subrip", "srt", "mov_text", "webvtt", "text"];
 
 /// A file's facts, in the words a media server's listing has them in ([`ServerFile`]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -23,6 +27,11 @@ pub struct Facts {
     pub audio_channels: Option<i32>,
     pub audio_layout: Option<String>,
     pub audio_languages: Vec<String>,
+    /// The languages of the tracks that are no commentary or description.
+    pub main_audio_languages: Option<Vec<String>>,
+    pub main_audio: Option<Vec<(String, Option<String>)>>,
+    /// A language may have a forced track that is not marked as one.
+    pub unmarked_forced: Option<bool>,
     /// The language of the audio track that plays by default: the one flagged so, else the first.
     pub default_audio_language: Option<String>,
     pub subtitles: Vec<SubtitleTrack>,
@@ -100,12 +109,47 @@ pub fn of(probe: &Probe, plus: bool) -> Option<Facts> {
     let audio = of_kind("audio")
         .find(|s| flag(s, "default"))
         .or_else(|| of_kind("audio").next());
-    let mut audio_languages: Vec<String> = Vec::new();
-    for language in of_kind("audio").filter_map(language) {
+    let (mut audio_languages, mut main_audio_languages) = (Vec::new(), Vec::new());
+    for s in of_kind("audio") {
+        let Some(language) = language(s) else {
+            continue;
+        };
+        if !aside(s) && !main_audio_languages.contains(&language) {
+            main_audio_languages.push(language.clone());
+        }
         if !audio_languages.contains(&language) {
             audio_languages.push(language);
         }
     }
+    let mut main_audio = Vec::new();
+    for s in of_kind("audio").filter(|s| !aside(s)) {
+        if let Some(codec) = &s.codec_name {
+            let one = (codec.clone(), s.profile.clone());
+            if !main_audio.contains(&one) {
+                main_audio.push(one);
+            }
+        }
+    }
+    let spoken: Vec<String> = of_kind("subtitle")
+        .map(|s| language(s).unwrap_or_default())
+        .collect();
+    let texts: Vec<Text<'_>> = of_kind("subtitle")
+        .zip(&spoken)
+        .filter(|(s, _)| {
+            s.codec_name
+                .as_deref()
+                .is_some_and(|c| READABLE.contains(&c))
+        })
+        .map(|(s, language)| Text {
+            language,
+            name: named(s, "title"),
+            forced: flag(s, "forced"),
+            hearing: flag(s, "hearing_impaired"),
+            cues: ["NUMBER_OF_FRAMES", "NUMBER_OF_FRAMES-eng"]
+                .iter()
+                .find_map(|key| named(s, key).trim().parse().ok()),
+        })
+        .collect();
     let seconds = probe
         .format
         .seconds()
@@ -127,6 +171,9 @@ pub fn of(probe: &Probe, plus: bool) -> Option<Facts> {
             .and_then(|a| a.channel_layout.as_deref())
             .and_then(audio_layout),
         audio_languages,
+        main_audio_languages: Some(main_audio_languages),
+        main_audio: Some(main_audio),
+        unmarked_forced: Some(tracks::unmarked_forced(&texts)),
         default_audio_language: audio.and_then(language),
         subtitles: of_kind("subtitle")
             .map(|s| SubtitleTrack {
@@ -156,6 +203,24 @@ pub fn of(probe: &Probe, plus: bool) -> Option<Facts> {
 
 fn flag(s: &Stream, name: &str) -> bool {
     s.disposition.get(name) == Some(&1)
+}
+
+/// What a tag of a stream says, whatever case its key is in. Empty: nothing.
+fn named<'s>(s: &'s Stream, key: &str) -> &'s str {
+    s.tags
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map_or("", |(_, v)| v.as_str())
+}
+
+/// Sound beside the film's own: a commentary or a description.
+fn aside(s: &Stream) -> bool {
+    tracks::ASIDE_FLAGS.iter().any(|f| flag(s, f))
+        || tracks::aside(&format!(
+            "{} {}",
+            named(s, "title"),
+            named(s, "handler_name")
+        ))
 }
 
 /// A stream's language as the file writes it: a code of two or three letters, or one with a region.
@@ -235,6 +300,9 @@ impl Facts {
         f.audio_channels = self.audio_channels;
         f.audio_layout = self.audio_layout;
         f.audio_languages = self.audio_languages;
+        f.main_audio_languages = self.main_audio_languages;
+        f.main_audio = self.main_audio;
+        f.unmarked_forced = self.unmarked_forced;
         f.default_audio_language = self.default_audio_language;
         f.bitrate = self.bitrate;
         f.duration_ms = self.duration_ms;
@@ -327,6 +395,51 @@ mod tests {
         assert_eq!(tracks[0]["forced"], true);
         assert_eq!(tracks[1]["codec"], "pgs");
         assert_eq!(tracks[2]["language"], "German");
+    }
+
+    #[test]
+    fn a_commentary_is_no_dub_and_a_small_track_may_be_a_forced_one() {
+        let read = |streams: serde_json::Value| {
+            let mut all = vec![video(json!({}))];
+            all.extend(streams.as_array().unwrap().iter().cloned());
+            of(
+                &serde_json::from_value(
+                    json!({"format": {"format_name": "matroska"}, "streams": all}),
+                )
+                .unwrap(),
+                false,
+            )
+            .unwrap()
+        };
+        let sound = |language: &str, title: &str| {
+            json!({"index": 1, "codec_type": "audio", "codec_name": "aac",
+                   "tags": {"language": language, "title": title}})
+        };
+        let facts = read(json!([
+            sound("eng", ""),
+            sound("fre", "VFF"),
+            sound("ger", "Kommentar (Director)")
+        ]));
+        assert_eq!(facts.audio_languages, ["eng", "fre", "ger"]);
+        assert_eq!(facts.main_audio_languages.unwrap(), ["eng", "fre"]);
+        assert_eq!(facts.unmarked_forced, Some(false));
+        let text = |codec: &str, cues: &str| {
+            json!({"index": 2, "codec_type": "subtitle", "codec_name": codec,
+                   "tags": {"language": "eng", "NUMBER_OF_FRAMES-eng": cues}})
+        };
+        let small = read(json!([text("subrip", "900"), text("subrip", "31")]));
+        assert_eq!(small.unmarked_forced, Some(true));
+        // Pictures are not read for it.
+        let images = read(json!([
+            text("subrip", "900"),
+            text("hdmv_pgs_subtitle", "31")
+        ]));
+        assert_eq!(images.unmarked_forced, Some(false));
+        let mut f = ServerFile::default();
+        small.onto(&mut f, Vec::new());
+        let info = crate::catalog::server_files::media_info(&f).unwrap();
+        assert_eq!(info["unmarkedForced"], true);
+        assert_eq!(info["mainAudioLanguages"], "");
     }
 
     #[test]

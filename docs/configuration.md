@@ -227,6 +227,8 @@ volumes:
 
 Then open **Settings → Integrations → Placement worker** and select **Test**. The list asks the worker each time it is read, so the worker shows as down while it does not answer. Its action **Place a download's file in a library** is read-only until you switch it to write access. Only the owner can switch it on, or `SINGULARR_PLACEMENT_ACCESS=place` in the environment; an API key with settings access cannot. Until then each import waits at Named with the reason Read-only.
 
+- A movie file with less than 70% of the movie's running time is refused. The release is blocked for that movie, another one is looked for, and the notice gives both times. Movies under an hour are not checked.
+- An episode whose title is still **TBA** gets a name without one. The rename review offers the title once it is known.
 - A file goes only into an empty slot. An import whose slot another file holds waits with **Name in use**.
 - Before each placement, the worker checks that it can read the download and write to the library, that the volume has room for the file and that at most the title and season folders are missing. A refusal holds the import with the worker's reason and nothing is written.
 - Keep the destination on the same mount as its library root. If a folder inside the library is mounted separately, add that mount as a separate library root. The worker checks mount IDs when Linux provides them, including for bind mounts. Without mount IDs it checks device numbers only, so a bind mount on the same device can pass this check and fail when the worker links the file.
@@ -497,6 +499,24 @@ The step runner is one Tdarr plugin that comes with Singularr. It makes the step
 | Not made | A quality search. A flow with one needs a launcher in the flows folder. |
 
 To see what a flow makes of a file before it touches the library, choose **Start trial** in **Send to processing**. Singularr encodes and verifies a separate copy, and shows it beside the source and the file in the library now. The copy stays in its run folder, with the parts it was made of, until you choose **Remove files** on the trial. The measurements stay. Only the owner can start a trial, for a flow made with Tdarr's own plugins or with the step runner.
+
+### Drop dubs and keep the original
+
+In a flow that copies the sound, set **Dubs** to **Drop** in the **Audio** step. The original language and the commentary stay, tracks in other languages go. A file whose original language is not known, or not among its tracks, keeps them all.
+
+A flow that finds nothing to change leaves the file alone. The run closes as **Not needed**.
+
+### Choose files with rules
+
+**Processing → Rules** sends files to a flow: on import, or when you run the rule over a library. A rule can ask for the resolution, size, codec, HDR format, release group, profile and these:
+
+| Condition | What it finds |
+|---|---|
+| Any audio track | A codec on any track but commentary, not only on the default one |
+| Extra dubs | A track in another language beside the original |
+| Unmarked forced subtitles | A forced subtitle by its name or its few lines, without the forced flag |
+
+Several rules can fit one import. They are tried in the order they were made, and the first that fits takes the file.
 
 ### Confirm a language by its speech
 

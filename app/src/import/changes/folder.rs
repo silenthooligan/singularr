@@ -1,6 +1,6 @@
 //! A title's folder moved to another folder of its library (#755), with everything in it: by the
-//! owner from the title's files, or after a flow gave the title a profile with a folder of its
-//! own. One act of the placement worker, recorded, finished and taken back like any other change
+//! owner from the title's files, or because its quality profile has a folder of its own: after a
+//! flow or a person gave the title that profile, or an import. One act of the placement worker, recorded, finished and taken back like any other change
 //! of a title's files.
 use super::*;
 use crate::catalog::defined::LibraryDestination;
@@ -250,10 +250,63 @@ async fn queue(
     Ok(())
 }
 
-// After a flow -------------------------------------------------------------------------------------
+// By the title's quality profile ------------------------------------------------------------------
 
-/// A processed title took a profile with a folder of its own: its folder follows. Noted in the
-/// transaction that gives it the profile, and queued by [`wanted`] once nothing is in the way.
+/// The title's folder goes to the one the library keeps for its quality profile, when it lies in
+/// another. A title with a folder of its own stays there, and so does one whose folder for the
+/// profile is on another mount: no folder moves between mounts. `file`: one of the title's files,
+/// else the library's record names one.
+pub(crate) async fn follow_profile(
+    conn: &mut PgConnection,
+    library: &str,
+    (kind, tmdb, title): (&str, i64, &str),
+    file: Option<&str>,
+    actor: &str,
+) -> Result<(), sqlx::Error> {
+    let Some(library) = defined::read(conn, library).await? else {
+        return Ok(());
+    };
+    let destinations = &library.definition.destinations;
+    if !own::by_profile(destinations) || library.definition.choices.mode != Mode::Native {
+        return Ok(());
+    }
+    let mine = own::of(conn, &library.id, kind, &[tmdb]).await?.pop();
+    if mine
+        .as_ref()
+        .is_some_and(|o| o.folder(destinations).is_some())
+    {
+        return Ok(());
+    }
+    let known: Option<String> = match file {
+        Some(file) => Some(file.to_string()),
+        None => sqlx::query_scalar(
+            "SELECT f.path FROM library_files f JOIN library_folders l USING (library_id, folder)
+                 WHERE f.library_id=$1 AND l.tmdb_id=$2 ORDER BY f.path LIMIT 1",
+        )
+        .bind(&library.id)
+        .bind(tmdb)
+        .fetch_optional(&mut *conn)
+        .await?,
+    };
+    let Some(file) = known else {
+        return Ok(());
+    };
+    let profile = mine.as_ref().and_then(|o| o.profile.as_deref()).or(library
+        .definition
+        .choices
+        .profile
+        .as_deref());
+    let Some(to) = own::belongs(destinations, profile, &file)
+        .filter(|d| file.starts_with(&format!("{}/", d.root.trim_end_matches('/'))))
+    else {
+        return Ok(());
+    };
+    let to = (to.root.clone(), to.relative.clone());
+    wish(conn, &library, (kind, tmdb, title), &file, &to, actor).await
+}
+
+/// A title took a profile with a folder of its own: its folder follows. Noted in the transaction
+/// that gives it the profile, and queued by [`wanted`] once nothing is in the way.
 pub(crate) async fn wish(
     conn: &mut PgConnection,
     library: &DefinedLibrary,
@@ -290,7 +343,7 @@ pub(crate) async fn wish(
     insert(conn, None, of, title, &change_of(folder), actor).await
 }
 
-/// Queue the moves flows asked for. One that still cannot go after a day is dropped, and so is
+/// Queue the moves noted by [`wish`]. One that still cannot go after a day is dropped, and so is
 /// every one while the worker may not move folders: none waits for that switch.
 pub(super) async fn wanted(deps: &ImportDeps) -> Result<(), sqlx::Error> {
     let allowed = deps.socket.is_some() && deps.access.allows(PLACEMENT, MOVE_FOLDERS);

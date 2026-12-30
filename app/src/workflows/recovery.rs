@@ -59,10 +59,10 @@ async fn next(s: &impl Runtime, f: &Failure) -> AppResult<Next> {
     let Some(library) = library else {
         return Ok(Next::Skipped("The library no longer exists".to_string()));
     };
-    let episode = match (f.kind.as_str(), f.season, f.episodes.as_slice()) {
+    let scope = match (f.kind.as_str(), f.season, f.episodes.as_slice()) {
         ("movie", _, _) => None,
-        ("show", Some(season), [number]) => Some((season, *number)),
-        _ => return Ok(Next::Skipped("Not a movie or one episode".to_string())),
+        ("show", Some(season), numbers @ [_, ..]) => Some((season, numbers)),
+        _ => return Ok(Next::Skipped("Not a movie or an episode".to_string())),
     };
     let caller = searcher();
     let retry = failed::retry_of(s.pool(), f, &caller.actor()).await?;
@@ -72,7 +72,7 @@ async fn next(s: &impl Runtime, f: &Failure) -> AppResult<Next> {
         library,
         f.tmdb_id,
         f.edition.clone(),
-        episode,
+        scope,
         retry,
     )
     .await?;

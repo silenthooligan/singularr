@@ -392,6 +392,10 @@ fn a_setting_the_native_form_cannot_express_keeps_the_step_runner() {
             json!({"kind": "audio", "codec": "copy", "never_above_source": true}),
         ),
         (
+            "dubs",
+            json!({"kind": "audio", "codec": "copy", "dubs": "drop"}),
+        ),
+        (
             "keep_text",
             json!({"kind": "subtitles", "keep_text": ["eng"]}),
         ),

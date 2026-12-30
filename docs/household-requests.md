@@ -153,6 +153,8 @@ To approve a standard request for a particular ready library, use `POST /api/v1/
 
 ### Choose separate HD and 4K libraries
 
+One library can also take both. [Keep a folder for its 4K profile](profiles.md#keep-a-folder-for-a-quality-profile), and it is offered for HD and for 4K. A 4K request gives the title that profile, moves its folder and looks for a 4K release. The library keeps one file of a title, so its 4K file also counts for a viewer who asks for HD.
+
 1. In the owner workspace, check your storage and refresh the download client. A client can report its download path without proving Singularr sees the same files. Confirm the completed download mapping on a test item. The request worker refreshes observations for configured routes when the stored evidence expires.
 2. As the owner, use `GET /api/v1/storage/preflight` followed by `GET /api/v1/requests/targets`. Resolve each item in `problems`. Confirm the intended library, profile and Plex section. The target list uses recorded evidence and never starts a search.
 3. Read `GET /api/v1/requests/targets/bindings`. Movies and shows each have an HD and a 4K choice. All four are empty after an upgrade. Copy the current binding revision and the chosen library's ID, revision and profile hash. Only the signed-in owner may read or change these settings.

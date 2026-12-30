@@ -640,6 +640,44 @@ fn copied_audio_is_left_for_the_join_with_the_original_first() {
 }
 
 #[test]
+fn copied_audio_leaves_the_dubs_beside_the_original_behind() {
+    let settings = json!({"codec": "copy", "default": "original", "dubs": "drop"});
+    // Untagged, the original a second time and another dub.
+    let mut source = film();
+    for (index, tag) in [(6, "und"), (7, "jpn"), (8, "fre")] {
+        source["streams"].as_array_mut().unwrap().push(
+            json!({"index": index, "codec_type": "audio", "codec_name": "aac", "channels": 2,
+                   "duration": "100", "tags": {"language": tag}}),
+        );
+    }
+    let done = world(source.clone()).walk(ask(0, one("audio", settings.clone())));
+    let measured = &evidence(&done)["measured"];
+    assert_eq!(measured["product"]["source"], json!([2, 6, 7, 3]));
+    assert_eq!(
+        measured["dropped"],
+        json!([{"index": 1, "why": "a dub in eng"}, {"index": 8, "why": "a dub in fra"}])
+    );
+    assert_eq!(measured["product"]["props"]["2"]["default"], true);
+    // Of two tracks of the original, the one the file plays first still does.
+    source["streams"][7]["disposition"] = json!({"default": 1});
+    let done = world(source.clone()).walk(ask(0, one("audio", settings.clone())));
+    let props = &evidence(&done)["measured"]["product"]["props"];
+    assert_eq!(
+        (&props["7"]["default"], &props["2"]["default"]),
+        (&json!(true), &json!(false))
+    );
+    // Not one track goes where none is tagged as the original, or it is not known.
+    for original in [json!("kor"), Value::Null] {
+        let mut a = ask(0, one("audio", settings.clone()));
+        a.run["title"] = json!({"original_language": original});
+        let done = world(source.clone()).walk(a);
+        let measured = &evidence(&done)["measured"];
+        assert_eq!(measured["product"]["source"], json!([1, 2, 6, 7, 8, 3]));
+        assert_eq!(measured["dropped"], json!([]));
+    }
+}
+
+#[test]
 fn copied_audio_gains_one_compatibility_track_beside_the_one_that_plays_first() {
     let settings =
         json!({"codec": "copy", "compat": {"codec": "ac3", "channels": "5.1", "kbps": 640}});
@@ -739,6 +777,72 @@ fn the_join_copies_what_no_step_made() {
             .iter()
             .any(|a| matches!(a, Act::Run { by_file: true, .. }))
     );
+}
+
+#[test]
+fn a_file_with_nothing_to_change_is_not_written_again() {
+    let mut source = film();
+    source["streams"].as_array_mut().unwrap().truncate(5);
+    source["streams"][2]["disposition"] = json!({"default": 1});
+    source["streams"][1]["disposition"] = json!({});
+    // The steps of a flow that strips, over what each of them took from the source.
+    let strips = |audio: Value, subtitles: Value| {
+        joining(&[
+            (
+                "video",
+                json!({"codec": "copy"}),
+                json!({"kind": "video", "source": [0]}),
+            ),
+            (
+                "audio",
+                json!({"codec": "copy", "dubs": "drop"}),
+                json!({"kind": "audio", "source": audio, "props": {
+                    "1": {"default": false}, "2": {"default": true}, "3": {"default": false}}}),
+            ),
+            (
+                "subtitles",
+                json!({"drop_bitmap": true, "flag_forced": true}),
+                json!({"kind": "subtitles", "source": [4], "props": {"4": subtitles}}),
+            ),
+        ])
+    };
+    let as_it_is = || strips(json!([1, 2, 3]), json!({"default": false, "forced": false}));
+    let mut w = world(source.clone());
+    let done = w.walk(as_it_is());
+    let result = done.result.unwrap();
+    assert_eq!(
+        (&result["ok"], &result["not_needed"], &result["reason"]),
+        (&json!(true), &json!(true), &json!("Nothing to change"))
+    );
+    assert!(!w.acts.iter().any(|a| matches!(a, Act::Take { .. })));
+    // A track fewer, a flag more, another name or another container: it is written.
+    let mut renamed = as_it_is();
+    renamed.run["output"] = json!({"name": "Night Harbor (2019) [HEVC]"});
+    let mut other = source.clone();
+    other["format"]["format_name"] = json!("mov,mp4,m4a,3gp,3g2,mj2");
+    // A flow that asks for no choice of tracks wants the file written anew.
+    let plain = joining(&[(
+        "video",
+        json!({"codec": "copy"}),
+        json!({"kind": "video", "source": [0]}),
+    )]);
+    for (source, a) in [
+        (
+            source.clone(),
+            strips(json!([2, 3]), json!({"default": false, "forced": false})),
+        ),
+        (
+            source.clone(),
+            strips(json!([1, 2, 3]), json!({"default": false, "forced": true})),
+        ),
+        (source.clone(), renamed),
+        (other, as_it_is()),
+        (source, plain),
+    ] {
+        let mut w = world(source);
+        let done = w.walk(a);
+        assert!(done.ok && w.acts.iter().any(|a| matches!(a, Act::Take { .. })));
+    }
 }
 
 #[test]

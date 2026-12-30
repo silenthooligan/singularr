@@ -1,10 +1,10 @@
 //! What one title has of its own in a Native library: a quality profile in place of the library's,
 //! and the folder its new title folder is made in. Kept beside the choices (0144) and used by every
-//! search, grab and import of the title in that library. Nothing is searched or moved by it: the
-//! library's schedule reads the title again.
+//! search, grab and import of the title in that library. The library's schedule reads the title
+//! again, and its folder goes to the one the library keeps for its profile, where it keeps one.
 use super::*;
 use crate::api::library_configuration::native_lanes;
-use crate::import::destination_path;
+use crate::import::{changes::folder, destination_path};
 
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -29,8 +29,8 @@ pub(super) fn choices(s: &AppState, kind: TitleKind) -> Vec<ProfileChoice> {
 }
 
 /// Give a title a quality profile, or a folder, of its own in one Native library, or let it follow
-/// the library again. Every later search, grab and import of the title there uses it; its files stay
-/// where they are. The same request again writes and journals nothing.
+/// the library again. Every later search, grab and import of the title there uses it. Its files stay
+/// where they are, unless the library keeps a folder for that profile. The same request again writes and journals nothing.
 #[utoipa::path(put, path = "/api/v1/titles/{id}/profile", tag = "acquire",
     params(("id" = String, Path, description = "movie or show and TMDB ID")),
     request_body = TitleProfile,
@@ -145,6 +145,8 @@ pub(super) async fn title_profile_put(
             .event(label),
         )
         .await?;
+        let of = (kind.as_str(), tmdb, title.as_str());
+        folder::follow_profile(tx.conn(), &library.id, of, None, &actor).await?;
     }
     tx.commit().await?;
     let reads = Reads {

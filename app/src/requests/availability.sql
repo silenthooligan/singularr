@@ -18,7 +18,7 @@ WITH scopes AS MATERIALIZED (
 ), observed AS MATERIALIZED (
     SELECT s.id,s.season,s.revision,
            coalesce(array_agg(DISTINCT e.number ORDER BY e.number)
-             FILTER (WHERE e.number IS NOT NULL AND p.is_4k=s.is_4k),'{}') AS parts
+             FILTER (WHERE e.number IS NOT NULL AND p.is_4k>=s.is_4k),'{}') AS parts
       FROM scopes s
       LEFT JOIN request_plex_parts p ON p.library=s.library_id AND p.kind=s.kind
            AND p.tmdb_id=s.tmdb_id AND (s.season=-1 OR p.season_number=s.season)

@@ -1,10 +1,10 @@
 //! The shared grab. Recheck the exact search and file evidence before committing the act.
 use super::Runtime;
-use super::search::target;
+use super::search::{Whole, season_now, target};
 use crate::acquire::failed;
 use crate::acquire::grabs::{
-    self, GRAB, Grab, KEPT_HOURS, LINK_GONE, LibraryRef, NEEDS_CATEGORY, NOT_OFFERED, ReleaseRef,
-    TitleRef, VERDICT_MINUTES, scope_of,
+    self, GRAB, Grab, KEPT_HOURS, LINK_GONE, LibraryRef, NEEDS_CATEGORY, NOT_OFFERED, Part,
+    ReleaseRef, TitleRef, VERDICT_MINUTES, scope_of,
     store::{Searched as SearchedFor, SearchedOffer},
 };
 use crate::acquire::native::{Results, Verdict};
@@ -208,6 +208,8 @@ pub(crate) struct Offered<'a> {
     pub tmdb: i64,
     pub episode: Option<(i32, i32)>,
     pub monitoring: Option<&'a EpisodeEvidence>,
+    /// How the search looked at the episode's season, when it did.
+    pub whole: Option<&'a Whole>,
     pub edition: Option<String>,
     /// The library as the grab read it: Native, at the revision the search was made under.
     pub library: &'a DefinedLibrary,
@@ -263,6 +265,7 @@ pub(crate) async fn take(
         tmdb,
         episode,
         monitoring,
+        whole,
         edition,
         library,
         lane,
@@ -340,6 +343,28 @@ pub(crate) async fn take(
             "Verdict out of date. Search again.",
         )));
     }
+    // A release of several episodes was judged for each: they stand as they did.
+    if let Some(seen) = &tie.season_held {
+        let (Some(whole), Some((season, _))) = (whole, episode) else {
+            return Ok(Taken::Refused(conflict(
+                "Search again",
+                "Verdict out of date. Search again.",
+            )));
+        };
+        let (title, tags) = ((tmdb, title_id), &wanted.tags);
+        let now = season_now(s, library, title, season, &editions.list, tags, whole).await?;
+        if now.fingerprint() != *seen {
+            return Ok(Taken::Refused(conflict(
+                "Search again",
+                "The season changed. Search again.",
+            )));
+        }
+    }
+    let episodes = if tie.episodes.is_empty() {
+        episodes
+    } else {
+        tie.episodes.clone()
+    };
     // A key grabs only a release its search accepted; the owner another one only on purpose.
     if tie.verdict != Verdict::Accepted.as_str() {
         if matches!(caller, Caller::Key { .. }) {
@@ -429,6 +454,10 @@ pub(crate) async fn take(
             year: wanted.year,
         },
         season,
+        asked: (episodes.len() > 1)
+            .then_some(episode)
+            .flatten()
+            .map(|(_, n)| n),
         episodes,
         edition,
         cut,
@@ -539,12 +568,19 @@ pub(crate) async fn take(
                     protocol: Some(&release.protocol),
                     info_hash: release.info_hash.as_deref(),
                 };
-                if failed::refuses(tx.conn(), &g.open_key(), &offered).await? {
+                if failed::refuses(tx.conn(), &g.part(), &offered).await? {
                     return Ok(Taken::Refused(conflict(
                         "Search again",
                         "Verdict out of date. Search again.",
                     )));
                 }
+            }
+            // Another grab may be bringing one of its episodes under a scope of its own.
+            if let Some(open) = grabs::store::open_of(tx.conn(), &g.part(), Some(act.id)).await? {
+                return Ok(Taken::Refused(
+                    Rejection::new(Reason::Open, "Grab open", "Another grab brings it.")
+                        .with_act(open),
+                ));
             }
             // Replays keep their original act. A new act must still have the
             // exact library and policy used to assess it, even after waiting
@@ -726,6 +762,8 @@ pub(super) struct Searched<'a> {
     pub episode: Option<(i32, i32)>,
     /// A movie's cut ([`grabs::cut_of`]): its scope.
     pub cut: Option<&'a str>,
+    /// What the library held of the season, when its other episodes were judged too.
+    pub season_held: Option<String>,
 }
 
 /// The protocol of each offer, from the link kept for it (an offer without one cannot be
@@ -773,6 +811,11 @@ pub(super) async fn options(
             verdict: Verdict::of(&o.candidate).as_str(),
             policy: &o.candidate.basis.policy,
             held: &o.candidate.basis.held,
+            episodes: &o.candidate.episodes,
+            season_held: searched
+                .season_held
+                .as_deref()
+                .filter(|_| !o.candidate.identity.covers.is_empty()),
         })
         .collect();
     let tie = SearchedFor {
@@ -812,17 +855,19 @@ pub(super) async fn options(
             }
         }
     };
-    let key = grabs::open_key_of(
+    let part = Part::of(
         searched.library,
         searched.kind,
         searched.tmdb,
-        season,
-        &episodes,
+        searched.episode,
         searched.cut,
     );
     let open = {
         let mut conn = s.pool().acquire().await?;
-        outbox::store::open_by_key(&mut conn, &key).await?
+        match grabs::store::open_of(&mut conn, &part, None).await? {
+            Some(act) => outbox::store::get(&mut *conn, act).await?,
+            None => None,
+        }
     };
     let open = open.and_then(|act| {
         let g = Grab::of(&act)?;

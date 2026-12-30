@@ -179,6 +179,8 @@ Open **Downloads → Wanted**. **Automatic search** lists each library Singularr
 | Hours between repeats | The shortest wait before the live source is asked for the same title again. Titles out for up to three days repeat after 6 hours, and up to two weeks after 24 hours, unless your setting is shorter. |
 | Search for | Missing titles alone, or upgrades too: held movies and episodes below the cutoff quality or the cutoff score of the library's quality profile. A profile with no cutoff looks for its best quality only. A file whose quality is not in the profile counts when its resolution is below every quality in it. Missing titles always go first. Protected titles are never searched for upgrades. |
 
+When a season has aired and the library lacks two or more of its episodes, releases of the whole season are judged too. The best one is taken once and brings every episode the library lacks. Episodes it already has stay as they are, unless the release is better and may replace them. While a season is still running, its episodes are looked for one at a time.
+
 A search never replaces a file. A better file waits until you confirm it, or the library [replaces it automatically](#replace-files-automatically). A title already in the queue, sent within a day or just imported is skipped. So is a release that was taken before and refused, failed or removed at import. Searches stop while integration sync is off, after a restore until you resume the workspace, and for an archived library. Choosing **Off** also stops a search that is on its way before it sends anything.
 
 Scripts can read `GET /api/v1/acquire/schedules` and `GET /api/v1/acquire/schedules/{library}/results`, and save with `PUT /api/v1/acquire/schedules/{library}` and the revision last read. An API key needs the `files` grant for them.
@@ -228,6 +230,15 @@ In a library Singularr manages, open the title and choose **Rename, move or dele
 **Downloads → Wanted → Deleted files** lists every deletion a library still keeps.
 
 Scripts can read `GET /api/v1/acquire/libraries/{library}/files` and send the files with their `review` to `POST /api/v1/acquire/libraries/{library}/files/changes`, with the owner's session or a key with the `files` grant. `POST /api/v1/acquire/file-changes/{id}/undo` takes a change back.
+
+### Keep a folder for a quality profile
+
+One library can hold HD and 4K titles in separate folders. In **Settings → Libraries**, open the library and give each folder its **Titles**: any quality profile, or one of them.
+
+- A new title is made in the folder of its profile. Without one, it goes to a folder for any profile.
+- When a title takes another profile, its folder moves. Switch on **Move a title's folder to another folder of its library** under the placement worker for that.
+- A title with a folder chosen for it alone stays there.
+- A folder kept for a 4K profile lets the library take [4K requests](household-requests.md#choose-separate-hd-and-4k-libraries) beside HD ones.
 
 ### Move a title to another folder
 

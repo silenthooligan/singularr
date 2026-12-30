@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use singularr_core::flow::{Audio, AudioCodec, AudioDefault, CompatCodec, Languages, Tracks};
+use singularr_core::tracks::{dub, spoken};
 
 use crate::media::{Media, Stream, language};
 use crate::step::{Go, Keep, Step, Tool, failed, from, span, words};
@@ -179,6 +180,11 @@ fn choose<'m>(
         return Ok(out);
     }
     if s.languages.is_none() && s.codec == Some(AudioCodec::Copy) {
+        let main = if s.dubs == Some(Tracks::Drop) {
+            without_dubs(&mut out, main, original)
+        } else {
+            main
+        };
         out.chosen = main
             .into_iter()
             .map(|t| Chosen {
@@ -223,6 +229,33 @@ fn choose<'m>(
     by_language(&mut out, &main, s, original, heard);
     out.chosen.extend(aside);
     Ok(out)
+}
+
+/// The tracks less those in other languages than the original's. All of them where the original is not
+/// known, or no track is tagged with it: a file is not left without sound for a tag.
+fn without_dubs<'m>(
+    out: &mut Choice<'m>,
+    main: Vec<&'m Stream>,
+    original: Option<&str>,
+) -> Vec<&'m Stream> {
+    let Some(original) = original else {
+        out.notes
+            .push("the original language is not known: every track stays".to_string());
+        return main;
+    };
+    let name = spoken(original);
+    if name.is_none() || !main.iter().any(|t| spoken(&t.language()) == name) {
+        out.notes
+            .push(format!("no track is tagged {original}: every track stays"));
+        return main;
+    }
+    let (dubs, kept): (Vec<&Stream>, Vec<&Stream>) =
+        main.into_iter().partition(|t| dub(&t.language(), original));
+    out.dropped.extend(
+        dubs.iter()
+            .map(|t| (t.index, format!("a dub in {}", t.language()))),
+    );
+    kept
 }
 
 /// The best track of the original language, and of each language named beside it. Speech that names no
@@ -569,10 +602,13 @@ fn copied(step: &mut Step<'_>, chosen: &[Chosen<'_>], s: &Audio, original: Optio
             .iter()
             .find(|c| c.role == Role::Original)
             .or_else(|| {
+                let of_original =
+                    |c: &&Chosen<'_>| c.role == Role::Kept && Some(c.language.as_str()) == original;
                 chosen
                     .iter()
-                    .filter(|c| c.role == Role::Kept)
-                    .find(|c| Some(c.language.as_str()) == original)
+                    .filter(of_original)
+                    .find(|c| c.stream.flag("default"))
+                    .or_else(|| chosen.iter().find(of_original))
             })
             .map(|c| c.stream.index)
     } else {

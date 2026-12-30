@@ -4,7 +4,8 @@
    folder of the library or of another library of a read kind (`others`: their names and folders). A destination of a
    movie or show library linked to a media server section names its server folder: the folder as Plex sees it, one of the section's
    locations or a folder below one (the destination's own path by default when Plex lists it). Without one, Plex is
-   asked to scan the whole section. */
+   asked to scan the whole section. A destination of a library Singularr manages can be kept for one quality profile
+   (`setProfiles`): its titles live there. */
 (() => {
   'use strict';
   const {html, $, fmt, icon} = MQ;
@@ -21,7 +22,7 @@
     return a === b || a === '/' || b === '/' || b.startsWith(a + '/') || a.startsWith(b + '/');
   };
   MQ.libraryFolders = (host, mediaKind, initial, others = [], required = false) => {
-    let kind = mediaKind, chosen = initial.map(d => ({...d})), folder = null, seq = 0, mounts = null, locations = [];
+    let kind = mediaKind, chosen = initial.map(d => ({...d})), folder = null, seq = 0, mounts = null, locations = [], profiles = [];
     const selections = new Map();
     const pathOf = d => d.relative ? d.root.replace(/\/$/, '') + '/' + d.relative : d.root;
     /* Why the folder in view cannot be added: it overlaps a chosen folder, or a folder of another library. */
@@ -72,12 +73,17 @@
     }
     function drawSelected() {
       const plex = imports(kind) && locations.length;
+      /* One folder takes every title: the choice comes with a second. */
+      const kept = d => imports(kind) && profiles.length && (chosen.length > 1 || d.profile);
       selected.innerHTML = String(html`${chosen.map((d,i) => html`<li><code>${pathOf(d)}</code>${outside(d) ? html`<span class="tone-warn" title="Outside the mount">Unavailable</span>` : ''}
         ${plex ? html`<label class="mq-field"><span>Server folder</span><select class="mq-input" data-plex-folder="${i}" aria-label="Server folder for ${pathOf(d)}">
           <option value="">Whole section</option>${plexChoices(d).map(f => html`<option value="${f}">${f}</option>`)}</select></label>` : ''}
+        ${kept(d) ? html`<label class="mq-field"><span>Titles</span><select class="mq-input" data-folder-profile="${i}" aria-label="Titles for ${pathOf(d)}">
+          <option value="">Any quality profile</option>${profiles.map(p => html`<option value="${p.id}">${p.label}</option>`)}${d.profile && !profiles.some(p => p.id === d.profile) ? html`<option value="${d.profile}">Unavailable profile</option>` : ''}</select></label>` : ''}
         ${i ? html`<button class="mq-btn mq-btn--sm" type="button" data-up="${i}" aria-label="Move ${pathOf(d)} earlier">Move up</button>` : ''}
         <button class="mq-btn mq-btn--sm" type="button" data-remove="${i}" aria-label="Remove ${pathOf(d)}">Remove</button></li>`)}`);
       for (const select of selected.querySelectorAll('[data-plex-folder]')) select.value = chosen[Number(select.dataset.plexFolder)].plexFolder || '';
+      for (const select of selected.querySelectorAll('[data-folder-profile]')) select.value = chosen[Number(select.dataset.folderProfile)].profile || '';
       selected.hidden = !chosen.length;
       updatePick();
     }
@@ -160,6 +166,8 @@
       orderNote.textContent = 'Added at position ' + chosen.length + '.';
     });
     selected.addEventListener('change', event => {
+      const titles = event.target.closest('[data-folder-profile]');
+      if (titles) { chosen[Number(titles.dataset.folderProfile)].profile = titles.value || undefined; return; }
       const select = event.target.closest('[data-plex-folder]');
       if (!select) return;
       /* An empty string is a choice: the whole section, kept over the default. */
@@ -185,7 +193,13 @@
     drawSelected();
     browse();
     return {
-      value: () => chosen.map(({root, relative, plexFolder}) => (plexFolder && imports(kind) && locations.length ? {root, relative, plexFolder} : {root, relative})),
+      value: () => chosen.map(({root, relative, plexFolder, profile}) => ({root, relative,
+        ...(plexFolder && imports(kind) && locations.length ? {plexFolder} : {}), ...(profile && imports(kind) && profiles.length ? {profile} : {})})),
+      /* The quality profiles a folder can be kept for: id and label; none while Singularr does not manage the library. */
+      setProfiles(next) {
+        profiles = next || [];
+        drawSelected();
+      },
       /* The folders of the linked media server section as Plex sees them; none without a section. */
       setLocations(next) {
         locations = (next || []).filter(l => typeof l === 'string' && l.startsWith('/'));

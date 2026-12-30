@@ -482,6 +482,7 @@ pub(super) async fn found(fx: &Fx, offers: Vec<IndexerOffer>) {
         inner: Arc::new(Offers(offers, "fixture-feed".into())),
     };
     let query = IndexerQuery {
+        season: false,
         indexer: 1,
         text: "fixture".into(),
         title: "fixture".into(),

@@ -259,7 +259,11 @@ pub fn audio_settings(a: &Audio, out: &mut Vec<Setting>) {
             push(out, p, field, yes(v));
         }
     }
-    for (field, v) in [("commentary", a.commentary), ("lossless", a.lossless)] {
+    for (field, v) in [
+        ("commentary", a.commentary),
+        ("dubs", a.dubs),
+        ("lossless", a.lossless),
+    ] {
         if let Some(v) = v {
             push(out, p, field, v.id());
         }
@@ -583,7 +587,8 @@ fn hdr_format(h: HdrFormat) -> &'static str {
     }
 }
 
-fn audio_codec(a: release::AudioCodec) -> &'static str {
+/// An audio codec as the page names it.
+pub fn audio_codec(a: release::AudioCodec) -> &'static str {
     use release::AudioCodec as A;
     match a {
         A::TrueHd => "TrueHD",

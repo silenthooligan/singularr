@@ -1481,6 +1481,7 @@
             if (desktop) $('#lc-profile-label',form).textContent = connected ? 'Mapped quality profile' : 'Default quality profile';
             const profiles = connected ? available.managers.find(m => m.id === manager.value)?.profiles || [] : available.nativeProfiles;
             populate(profile, profiles.map(id => ({id, label: profName(id)})), preferred, 'Choose a profile');
+            folderPicker?.setProfiles(mode.value === 'native' ? available.nativeProfiles.map(id => ({id, label: profName(id)})) : []);
             const description = {
               discovery: current.discoveredManager ? 'Discovery currently matches ' + intName(current.discoveredManager) + '.' : 'Discovery has no matching manager for this section.',
               catalog: FOLDER_KINDS.includes(kind) ? '' : 'Organize this library without assigning a manager.',

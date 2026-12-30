@@ -25,6 +25,7 @@ pub mod airing;
 pub mod captions;
 pub mod convention;
 pub mod decision;
+pub mod dialogue;
 pub mod edition;
 pub mod flow;
 pub mod guide;
@@ -35,6 +36,7 @@ pub mod profile;
 pub mod release;
 pub mod subtitle;
 pub mod timing;
+pub mod tracks;
 pub mod translation;
 pub mod units;
 

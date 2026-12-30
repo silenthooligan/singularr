@@ -125,6 +125,38 @@ pub struct MediaInfo {
 }
 
 impl MediaInfo {
+    /// The codec of one audio track, as a manager or a probe names it: `EAC3 Atmos`, `truehd`.
+    pub fn audio(codec: &str) -> Option<AudioCodec> {
+        let a = codec.trim().to_ascii_lowercase();
+        if a.contains("truehd") || a == "mlp" {
+            Some(AudioCodec::TrueHd)
+        } else if a.contains("dts-x") || a.contains("dts:x") || a.contains("dts x") {
+            Some(AudioCodec::DtsX)
+        } else if a.contains("dts-hd ma") || a.contains("dts-ma") {
+            Some(AudioCodec::DtsHdMa)
+        } else if a.contains("dts-hd") {
+            Some(AudioCodec::DtsHdHra)
+        } else if a.contains("dts") {
+            Some(AudioCodec::Dts)
+        } else if a.contains("eac3") || a.contains("e-ac-3") {
+            Some(AudioCodec::Eac3)
+        } else if a.contains("ac3") || a.contains("ac-3") {
+            Some(AudioCodec::Ac3)
+        } else if a.contains("aac") {
+            Some(AudioCodec::Aac)
+        } else if a.contains("opus") {
+            Some(AudioCodec::Opus)
+        } else if a.contains("flac") {
+            Some(AudioCodec::Flac)
+        } else if a.contains("pcm") {
+            Some(AudioCodec::Pcm)
+        } else if a.contains("mp3") {
+            Some(AudioCodec::Mp3)
+        } else {
+            None
+        }
+    }
+
     /// Build from the media info strings the arrs report: video codec (`x265`), dynamic range
     /// (`DV HDR10`, empty for SDR), audio codec (`EAC3 Atmos`), channels (`5.1`) and frame size
     /// (`1920x800`). An empty string or `None` leaves that field unknown, except the dynamic
@@ -168,34 +200,7 @@ impl MediaInfo {
                 })
             })
             .collect();
-        let a = audio_codec.to_ascii_lowercase();
-        let audio = if a.contains("truehd") {
-            Some(AudioCodec::TrueHd)
-        } else if a.contains("dts-x") || a.contains("dts:x") || a.contains("dts x") {
-            Some(AudioCodec::DtsX)
-        } else if a.contains("dts-hd ma") || a.contains("dts-ma") {
-            Some(AudioCodec::DtsHdMa)
-        } else if a.contains("dts-hd") {
-            Some(AudioCodec::DtsHdHra)
-        } else if a.contains("dts") {
-            Some(AudioCodec::Dts)
-        } else if a.contains("eac3") || a.contains("e-ac-3") {
-            Some(AudioCodec::Eac3)
-        } else if a.contains("ac3") || a.contains("ac-3") {
-            Some(AudioCodec::Ac3)
-        } else if a.contains("aac") {
-            Some(AudioCodec::Aac)
-        } else if a.contains("opus") {
-            Some(AudioCodec::Opus)
-        } else if a.contains("flac") {
-            Some(AudioCodec::Flac)
-        } else if a.contains("pcm") {
-            Some(AudioCodec::Pcm)
-        } else if a.contains("mp3") {
-            Some(AudioCodec::Mp3)
-        } else {
-            None
-        };
+        let audio = MediaInfo::audio(audio_codec);
         let resolution = frame_size.split_once('x').and_then(|(w, h)| {
             let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
             // Width decides: a 1920x800 frame is a cropped 1080p picture.
@@ -216,7 +221,7 @@ impl MediaInfo {
             audio_channels: audio_channels
                 .filter(|c| *c > 0.0)
                 .map(|c| format!("{c:.1}")),
-            atmos: audio.map(|_| a.contains("atmos")),
+            atmos: audio.map(|_| audio_codec.to_ascii_lowercase().contains("atmos")),
         }
     }
 }

@@ -2,6 +2,7 @@ use super::*;
 
 fn query(movie: bool) -> IndexerQuery {
     IndexerQuery {
+        season: false,
         indexer: 1,
         text: "North Road S01E02".into(),
         title: "North Road".into(),
@@ -31,6 +32,10 @@ fn queries_follow_advertised_ids_categories_and_limits() {
     );
     let params = c.params(&query(false), true).unwrap();
     assert!(params.contains(&("tvdbid", "35".into())) && params.contains(&("ep", "2".into())));
+    let mut q = query(false);
+    q.season = true;
+    let params = c.params(&q, true).unwrap();
+    assert!(params.contains(&("season", "1".into())) && !params.iter().any(|p| p.0 == "ep"));
     let mut q = query(false);
     q.tvdb = None;
     assert!(c.params(&q, true).is_none());

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
 use singularr_core::flow::{Subtitles, TextTracks};
+use singularr_core::tracks::{self, LEAST_CUES, MOST_CUES};
 
 use crate::media::{Media, Stream, language};
 use crate::step::{Go, Keep, Step, Tool, from, span, words};
@@ -24,15 +25,11 @@ pub(crate) const NOT_CARRIED: [&str; 2] = ["eia_608", "eia_708"];
 /// Text a check for a forced track reads.
 const READABLE: [&str; 5] = ["subrip", "srt", "mov_text", "webvtt", "text"];
 
-/// A forced track has at most this share of the full one's cues,
-const MOST_CUES: f64 = 0.92;
-/// at least this share of its cues stand in the full one too,
+/// At least this share of a forced track's cues stand in the full one too,
 const LEAST_SHARED: f64 = 0.95;
-/// at least this share of what only the full one has is speech (else the full one is the track for
-/// the hard of hearing, and the other one is full),
+/// and at least this share of what only the full one has is speech (else the full one is the track
+/// for the hard of hearing, and the other one is full).
 const LEAST_SPEECH: f64 = 0.70;
-/// and it has this many cues.
-const LEAST_CUES: usize = 5;
 
 struct Kept<'m> {
     source: &'m Stream,
@@ -98,12 +95,6 @@ fn choose<'m>(media: &'m Media, s: &Subtitles) -> (Vec<Kept<'m>>, Vec<(&'m Strea
     (kept, dropped)
 }
 
-/// A name has one of these as a word of its own.
-fn says(name: &str, list: &[&str]) -> bool {
-    name.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|w| list.iter().any(|l| w.eq_ignore_ascii_case(l)))
-}
-
 /// The text with everything from `open` to the next `close` taken out.
 fn without(text: &str, open: char, close: char) -> String {
     let mut out = String::with_capacity(text.len());
@@ -165,18 +156,18 @@ struct Track<'t> {
 /// The unflagged forced track among the tracks of one language, and why it is that one, or why
 /// none is.
 fn forced(
-    tracks: &[Track<'_>],
+    all: &[Track<'_>],
     texts: &BTreeMap<i64, Vec<(String, String)>>,
 ) -> (Option<i64>, String) {
-    if tracks.iter().any(|t| t.forced) {
+    if all.iter().any(|t| t.forced) {
         return (None, "one is flagged".to_string());
     }
-    if let Some(t) = tracks.iter().find(|t| says(t.name, &["forced"])) {
+    if let Some(t) = all.iter().find(|t| tracks::forced(t.name)) {
         return (Some(t.id), format!("its name is {}", t.name));
     }
     let none: Vec<(String, String)> = Vec::new();
     let of = |t: &Track<'_>| texts.get(&t.id).unwrap_or(&none);
-    let plain: Vec<&Track<'_>> = tracks.iter().filter(|t| !t.sdh).collect();
+    let plain: Vec<&Track<'_>> = all.iter().filter(|t| !t.sdh).collect();
     if plain.len() < 2 {
         return (None, "one full track".to_string());
     }
@@ -268,21 +259,21 @@ fn flag(step: &mut Step<'_>, kept: &mut [Kept<'_>]) -> Go<()> {
                 id: t.index,
                 name,
                 forced: t.flag("forced"),
-                sdh: t.flag("hearing_impaired") || says(name, &["sdh", "cc", "hi", "hearing"]),
+                sdh: t.flag("hearing_impaired") || tracks::hearing(name),
             });
         }
     }
-    groups.retain(|_, g| g.len() > 1 || g.iter().any(|t| says(t.name, &["forced"])));
+    groups.retain(|_, g| g.len() > 1 || g.iter().any(|t| tracks::forced(t.name)));
     let ids: Vec<i64> = groups
         .values()
-        .filter(|g| !g.iter().any(|t| t.forced || says(t.name, &["forced"])))
+        .filter(|g| !g.iter().any(|t| t.forced || tracks::forced(t.name)))
         .flatten()
         .map(|t| t.id)
         .collect();
     let texts = read(step, &ids)?;
     let mut found = Vec::new();
-    for (language, tracks) in &groups {
-        match forced(tracks, &texts) {
+    for (language, of) in &groups {
+        match forced(of, &texts) {
             (Some(id), why) => {
                 step.note(format!("{language}: stream {id} flagged forced ({why})"));
                 found.push(id);

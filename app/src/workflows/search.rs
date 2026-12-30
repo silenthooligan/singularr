@@ -7,8 +7,10 @@ use crate::{
     acquire::{
         eligibility::{self, Block},
         explanation,
+        grabs::Part,
         native::{self, DecisionView, Judge, ResultsView, Target},
-        wanted::holding,
+        schedule,
+        wanted::{Chosen, aired, holding, show_holding},
     },
     catalog::{defined::DefinedLibrary, model::TitleKind, own, store},
     core::error::{AppError, AppResult},
@@ -16,15 +18,17 @@ use crate::{
 };
 use serde::Serialize;
 use singularr_core::{
-    decision::{Holding, Profile},
+    decision::{Holding, Profile, Season, Slot},
     edition::EditionList,
     policy::{Lane, Policy, evaluate},
 };
 use sqlx::PgPool;
+use std::sync::Arc;
 use utoipa::ToSchema;
 
 /// Identity and scope of one owner or key initiated search. A season without
-/// an episode is a batch and only makes sense for an automatic search.
+/// an episode is a batch for an automatic search; in the list it is the releases of the season,
+/// judged for one episode of it.
 pub struct Search {
     pub title: String,
     pub library: String,
@@ -69,7 +73,10 @@ pub struct NativeSearch {
     profile: String,
     policy_hash: String,
     season: Option<i32>,
+    /// The episode the offers were judged for. In a season's list, the one a grab names.
     episode: Option<i32>,
+    /// The list is of the season's releases, whatever episodes they bring.
+    whole_season: bool,
     edition: Option<String>,
     current: Current,
     /// The automatic choice: the offer it takes, or a hold and its reason.
@@ -94,6 +101,87 @@ pub(super) struct Found {
     pub results: native::Results,
 }
 
+/// How the search for an episode looks at the rest of its season: a release that brings other
+/// episodes too may be taken for those the library lacks.
+#[derive(Clone, Default)]
+pub(crate) struct Whole {
+    /// The choices that say which others are wanted. None: every one that has aired.
+    pub choices: Option<Arc<Vec<store::MonitoringRow>>>,
+    /// Those held may be replaced by better files of it.
+    pub better: bool,
+    /// The live source is asked for the season, not for the one episode.
+    pub ask: bool,
+}
+
+impl Whole {
+    /// The list of a season's releases, opened by a person.
+    pub(crate) fn listed() -> Whole {
+        Whole {
+            choices: None,
+            better: true,
+            ask: true,
+        }
+    }
+}
+
+/// A season as the library sees it now: what has aired, what it wants and what it holds. An
+/// episode another grab or import is bringing is not wanted from this one.
+pub(super) async fn season_now(
+    s: &impl Runtime,
+    library: &DefinedLibrary,
+    (tmdb, title_id): (i64, Option<i64>),
+    season: i32,
+    editions: &EditionList,
+    tags: &[String],
+    whole: &Whole,
+) -> AppResult<Season> {
+    let record = s.metadata().records(s.pool()).season(tmdb, season).await?;
+    let held = show_holding(s.pool(), library, title_id, editions, tags).await?;
+    let coming = schedule::coming(s.pool(), &library.id, tmdb, season).await?;
+    let chosen = whole.choices.as_ref().map(|rows| Chosen::of(rows.iter()));
+    let now = chrono::Utc::now();
+    Ok(Season {
+        episodes: record
+            .episodes
+            .iter()
+            .filter(|e| e.number > 0)
+            .map(|e| {
+                let slot = Slot {
+                    aired: aired(e.air_date.as_deref(), now),
+                    wanted: !coming.contains(&e.number)
+                        && chosen.as_ref().is_none_or(|c| c.episode(season, e.number)),
+                    held: held.episode(season, e.number),
+                };
+                (e.number, slot)
+            })
+            .collect(),
+        better: whole.better,
+    })
+}
+
+/// The episode a season's list is judged for: the first that aired and is not held, else the
+/// first that aired.
+async fn season_anchor(
+    s: &impl Runtime,
+    library: &DefinedLibrary,
+    tmdb: i64,
+    season: i32,
+) -> AppResult<i32> {
+    let (wanted, title_id) = target(s, TitleKind::Show, tmdb, None, None).await?;
+    let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
+        .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
+    let title = (tmdb, title_id);
+    let tags = &wanted.tags;
+    let whole = Whole::listed();
+    let now = season_now(s, library, title, season, &editions.list, tags, &whole).await?;
+    let aired = || now.episodes.iter().filter(|(_, slot)| slot.aired);
+    aired()
+        .find(|(_, slot)| matches!(slot.held, Holding::Nothing))
+        .or_else(|| aired().next())
+        .map(|(n, _)| *n)
+        .ok_or_else(|| AppError::bad_request("No episode of this season has aired."))
+}
+
 /// What a search names as its source.
 pub(super) const SOURCES: &str =
     "Choose collected, direct, prowlarr or jackett as the indexer source.";
@@ -103,7 +191,8 @@ pub(super) const SOURCES: &str =
 /// the scope refused (`acquire::failed::refuse`). The interactive list and the automatic search
 /// (`native_auto`) both search through it. `source`: `collected`, `direct` or the type of an
 /// indexer manager; `asked`: which of a manager's indexers, those set for interactive search (the
-/// list) or for automatic search.
+/// list) or for automatic search; `whole`: a release that brings other episodes of the season too
+/// may be taken.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn discover(
     s: &impl Runtime,
@@ -116,6 +205,7 @@ pub(super) async fn discover(
     edition: Option<String>,
     source: &str,
     asked: native::Asked,
+    whole: Option<&Whole>,
 ) -> AppResult<Found> {
     let (mut wanted, title_id) = target(s, kind, tmdb, episode, edition).await?;
     let records = s.metadata().records(s.pool());
@@ -123,6 +213,12 @@ pub(super) async fn discover(
     let (editions, _) = crate::policy::load_editions(&s.config().editions_path)
         .map_err(|_| AppError::Internal("The edition list could not be read.".into()))?;
     let editions = editions.list;
+    if let (Some(whole), Some((season, _))) = (whole, episode) {
+        let title = (tmdb, title_id);
+        let tags = &wanted.tags;
+        let now = season_now(s, library, title, season, &editions, tags, whole).await?;
+        wanted.season = Some(now);
+    }
     let held = holding(
         s.pool(),
         library,
@@ -172,7 +268,7 @@ pub(super) async fn discover(
         let mut results = if source == "collected" {
             crate::acquire::inbox::scored(s.pool(), &judge).await?
         } else {
-            native::lookup(&sources, &judge, asked).await
+            native::lookup(&sources, &judge, asked, whole.is_some_and(|w| w.ask)).await
         };
         for (id, name, reason) in unavailable {
             results.report(&id, None, name, reason);
@@ -198,20 +294,9 @@ pub(super) async fn discover(
     }
     // A release that failed in its download client for this scope is refused for it
     // (`acquire::failed`), here and so in the automatic search.
-    let (season, episodes) = match episode {
-        Some((season, number)) => (Some(season), vec![number]),
-        None => (None, Vec::new()),
-    };
     let cut = crate::acquire::grabs::cut_of(&editions, wanted.edition.as_deref());
-    let open_key = crate::acquire::grabs::open_key_of(
-        &library.id,
-        kind.as_str(),
-        tmdb,
-        season,
-        &episodes,
-        cut.as_deref(),
-    );
-    crate::acquire::failed::refuse(s.pool(), &mut results, &open_key).await?;
+    let part = Part::of(&library.id, kind.as_str(), tmdb, episode, cut.as_deref());
+    crate::acquire::failed::refuse(s.pool(), &mut results, &part).await?;
     if source != "collected" {
         native::limit_live(&mut results);
     }
@@ -286,6 +371,7 @@ pub(crate) async fn target(
             imdb: imdb.and_then(|id| id.trim_start_matches("tt").parse().ok()),
             language,
             episode,
+            season: None,
             edition,
             tags,
         },
@@ -348,17 +434,22 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
         .ok()
         .filter(|n| *n > 0)
         .ok_or_else(|| AppError::bad_request("Invalid TMDB ID."))?;
-    let (kind, episode) = match (k, q.season, q.episode) {
+    let (kind, mut episode) = match (k, q.season, q.episode) {
         ("movie", None, None) => (TitleKind::Movie, None),
         ("show", Some(season), Some(ep)) if season >= 0 && ep > 0 && q.edition.is_none() => {
             (TitleKind::Show, Some((season, ep)))
         }
+        ("show", Some(season), None) if season >= 0 && q.edition.is_none() => {
+            (TitleKind::Show, None)
+        }
         _ => {
             return Err(AppError::bad_request(
-                "Choose a movie or one episode of a show.",
+                "Choose a movie, one episode or one season of a show.",
             ));
         }
     };
+    // Without an episode: the season's releases.
+    let whole = (kind == TitleKind::Show && episode.is_none()).then(Whole::listed);
     let edition = q
         .edition
         .map(|e| e.trim().to_owned())
@@ -388,6 +479,9 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
             return Ok(Discovery::Busy);
         }
     };
+    if let (Some(_), Some(season)) = (&whole, q.season) {
+        episode = Some((season, season_anchor(s, &library, tmdb, season).await?));
+    }
     let Found {
         wanted,
         title_id,
@@ -405,6 +499,7 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
         edition.clone(),
         q.source.as_deref().unwrap_or("collected"),
         native::Asked::Interactive,
+        whole.as_ref(),
     )
     .await?;
     let now = read().await?.filter(|l| !l.archived);
@@ -468,6 +563,7 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
             category: library.definition.download_category.as_deref(),
             episode,
             cut: cut.as_deref(),
+            season_held: wanted.season.as_ref().map(Season::fingerprint),
         },
         &mut results,
     )
@@ -487,7 +583,8 @@ pub async fn interactive(s: &impl Runtime, caller: &Caller, q: Search) -> AppRes
         profile: lane.label.clone(),
         policy_hash: policy.hash.clone(),
         season: q.season,
-        episode: q.episode,
+        episode: episode.map(|(_, number)| number),
+        whole_season: whole.is_some(),
         edition,
         current: current(&held, &policy.policy, lane),
         decision,

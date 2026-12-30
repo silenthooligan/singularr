@@ -27,7 +27,7 @@ use super::processing::{
 use super::processing_flows::needs_access;
 use super::routes::{ApiJson, ApiPath};
 use super::state::AppState;
-use crate::catalog::store as catalog_store;
+use crate::catalog::{own, store as catalog_store};
 use crate::core::auth::Caller;
 use crate::core::error::{AppError, AppResult};
 use crate::core::model::{Area, Need, SINGULARR};
@@ -371,12 +371,13 @@ async fn read_copy(
 }
 
 /// The profile a flow's `after` names, for a movie of a library Singularr manages, with the folder
-/// the controller's `profile_roots` gives it when the library has that folder. None: the library's
-/// kind has no such profile.
+/// the library keeps for that profile, or else the one the controller's `profile_roots` gives it
+/// when the library has that folder. None: the library's kind has no such profile.
 async fn follow_of(
     state: &AppState,
     installed: &Installed,
     file: &LibraryFile,
+    path: &str,
     asked: &str,
 ) -> AppResult<Option<Follow>> {
     let active = state.policy.current();
@@ -395,15 +396,18 @@ async fn follow_of(
             .get(asked)
             .or_else(|| c.profile_roots.get(&lane.label))
     });
-    let folder = match root {
-        Some(root) => {
-            let mut conn = state.pool.acquire().await?;
-            crate::catalog::defined::read(&mut conn, &file.library)
-                .await?
-                .and_then(|library| folder_at(&library, root))
-        }
-        None => None,
+    let library = {
+        let mut conn = state.pool.acquire().await?;
+        crate::catalog::defined::read(&mut conn, &file.library).await?
     };
+    let folder = library.and_then(|library| {
+        let destinations = &library.definition.destinations;
+        if own::by_profile(destinations) {
+            return own::belongs(destinations, Some(&lane.id), path)
+                .map(|d| (d.root.clone(), d.relative.clone()));
+        }
+        root.and_then(|root| folder_at(&library, root))
+    });
     Ok(Some(Follow {
         profile: lane.id.clone(),
         label: lane.label.clone(),
@@ -1023,7 +1027,7 @@ async fn plan_read(
         && read.kind == Kind::Movie
         && let Some(next) = plan.output.after.first()
     {
-        match follow_of(state, &installed, file, &next.profile).await? {
+        match follow_of(state, &installed, file, path, &next.profile).await? {
             Some(found) => file.after = Some(found),
             None => no_profile = Some(format!("No quality profile {}", next.profile)),
         }

@@ -306,6 +306,7 @@ fn normalize(d: &mut LibraryDefinition) -> AppResult<()> {
             .take()
             .map(|p| library_folders::trimmed(p.trim()).to_owned())
             .filter(|p| !p.is_empty());
+        x.profile = x.profile.take().filter(|p| !p.is_empty());
     }
     for (i, x) in d.destinations.iter().enumerate() {
         if !folders::valid_relative(&x.relative)
@@ -389,6 +390,16 @@ async fn validate(
         library_configuration::options(s, &d.kind)
     };
     library_configuration::validate(&mut d.choices, &options)?;
+    if d.choices.mode == Mode::Native
+        && d.destinations
+            .iter()
+            .filter_map(|x| x.profile.as_ref())
+            .any(|p| !options.native_profiles.contains(p))
+    {
+        return Err(AppError::bad_request(
+            "Choose an available quality profile for each folder, or any profile.",
+        ));
+    }
     let mount = mount(s, &d.kind)?;
     let mount = &mount;
     let checks=d.destinations.iter().filter(|x| !previous.iter().any(|p| same_folder(p, x))).map(|x|async move {

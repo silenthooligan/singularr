@@ -584,6 +584,57 @@ async fn a_season_pack_grabbed_for_one_episode_imports_that_episode_alone() {
     fx.db.drop_db().await;
 }
 
+/// A season release: each episode it was taken for is placed by its own file. One that belongs to
+/// another season, or that no name tells, waits for nobody.
+#[tokio::test]
+async fn a_season_release_imports_every_episode_it_was_taken_for() {
+    let Some(fx) = fixture("import_season").await else {
+        return;
+    };
+    library(&fx, "series", "show", "Series", true).await;
+    let names = [
+        "Fixture.Show.S01E01.1080p.WEB-DL.DDP5.1.H.264-GRP.mkv",
+        "Fixture.Show.S01E02.1080p.WEB-DL.DDP5.1.H.264-GRP.mkv",
+        "Fixture.Show.S02E01.1080p.WEB-DL.DDP5.1.H.264-GRP.mkv",
+        "Fixture.Show.Making.Of.1080p.WEB-DL.DDP5.1.H.264-GRP.mkv",
+    ];
+    for name in names {
+        video(&fx.downloads.join(SHOW).join(name));
+    }
+    let g = Grab {
+        library: "series",
+        kind: "show",
+        tmdb: 4343,
+        title: "Fixture Show",
+        year: 2001,
+        season: Some(1),
+        episodes: vec![1, 2, 3],
+        edition: None,
+        release: SHOW,
+        hash: "CCCC1",
+    };
+    grab(&fx, &g, "confirmed", true).await;
+    download(&fx, "CCCC1", &fx.content(SHOW), 1.0).await;
+    settle(&fx.deps).await;
+    let (row, files) = only(fx.pool()).await;
+    assert_eq!(row.state, "named", "{row:?} {files:?}");
+    let told: Vec<(&str, Vec<i32>, Option<&str>)> = names
+        .iter()
+        .map(|n| {
+            let f = file(&files, n);
+            (f.state.as_str(), f.episodes.clone(), f.reason.as_deref())
+        })
+        .collect();
+    assert_eq!(told[0], ("named", vec![1], None));
+    assert_eq!(told[1], ("named", vec![2], None));
+    assert_eq!((told[2].0, told[2].2), ("skipped", Some("Not requested")));
+    assert_eq!(
+        (told[3].0, told[3].2),
+        ("skipped", Some("Episode unconfirmed"))
+    );
+    fx.db.drop_db().await;
+}
+
 #[tokio::test]
 async fn samples_extras_subtitles_and_other_files_are_set_aside() {
     let Some(fx) = fixture("import_aside").await else {
@@ -844,7 +895,7 @@ async fn a_cut_other_than_the_grab_s_needs_a_match() {
 }
 
 #[tokio::test]
-async fn a_feature_shorter_than_its_record_needs_a_match() {
+async fn a_feature_far_shorter_than_its_record_is_refused_and_then_waits_for_a_match() {
     let Some(fx) = fixture("import_short").await else {
         return;
     };
@@ -853,8 +904,32 @@ async fn a_feature_shorter_than_its_record_needs_a_match() {
     // The record says 100 minutes: a second is not this movie.
     let mut g = film("films", "KKKK1");
     g.tmdb = 4244;
-    grab(&fx, &g, "confirmed", true).await;
+    let act = grab(&fx, &g, "confirmed", true).await;
+    sqlx::query("UPDATE acts SET open_key = 'films|movie-4244' WHERE id = $1")
+        .bind(act)
+        .execute(fx.pool())
+        .await
+        .unwrap();
     download(&fx, "KKKK1", &fx.content(FILM), 1.0).await;
+    settle(&fx.deps).await;
+    let (row, files) = only(fx.pool()).await;
+    assert_eq!(
+        (row.state.as_str(), row.closed_why.as_deref()),
+        ("refused", Some("Running time too short: 0 of 100 minutes"))
+    );
+    assert_eq!(
+        file(&files, &format!("{FILM}.mkv")).state,
+        "refused",
+        "another film under the same name"
+    );
+    // Its release is recorded as failed, so another one is looked for.
+    let failed = singularr::acquire::failed::refused(fx.pool(), &fx.deps.journal, "qbittorrent");
+    assert_eq!(failed.await.unwrap(), 1);
+    // The owner had it read again: they say what it is.
+    let app = routes::router(fx.st.clone());
+    let path = format!("/api/v1/imports/{}/retry", row.id);
+    let (status, _, answer) = call(&app, "POST", &path, OWNER, None).await;
+    assert!(status.is_success(), "{answer}");
     settle(&fx.deps).await;
     let (row, files) = only(fx.pool()).await;
     assert_eq!(

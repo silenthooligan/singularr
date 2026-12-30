@@ -187,54 +187,79 @@ async fn reports_are_personal_owner_resolved_and_publish_once_even_if_intake_is_
     portal.close(fx.t).await;
 }
 
+/// A library keeps one file of a title. An HD request stays available when that file becomes 4K; a
+/// 4K request is retired when only an HD file is left, and comes back with the 4K one. A file whose
+/// dimensions are not known settles nothing.
 #[tokio::test]
-async fn a_wrong_quality_cannot_restore_hd_and_missing_dimensions_never_retire_it() {
-    let Some(fx) = monitoring::setup("availability_hd").await else {
-        return;
-    };
-    let portal = Portal::open(&fx.t).await;
-    let pool = &fx.t.pool;
-    title(pool, "movie", 603, None, "Fixture Film").await;
-    file(
-        pool,
-        603,
-        "s1",
-        9603,
-        None,
-        "Fixture.Film.1999.1080p.WEB-DL.x265-GRP",
-    )
-    .await;
-    readable(pool, 603, &[9603]).await;
-    let token = portal.viewer(pool, 5001, "First Viewer", false).await;
-    let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
-    approve(&fx.app, id).await;
-    pass(&fx.st).await;
-    assert_eq!(portal.both(&fx.app, &token, id).await, "available");
-    for (at, resolution, transitions) in [
-        (1, "1920x1080", 0),
-        (2, "", 0),
-        (3, "unknown", 0),
-        (4, "3840x2160", 0),
-        (5, "3840x2160", 1),
-        (6, "4096x2160", 0),
-        (7, "1920x1080", 1),
-    ] {
-        sqlx::query("UPDATE copies SET media_info=jsonb_build_object('resolution',$1::text) WHERE engine_file_id=9603")
-            .bind(resolution).execute(pool).await.unwrap();
-        assert_eq!(
-            observe(&fx, at, "s1").await,
-            transitions,
-            "observation {at}"
-        );
-        assert_eq!(
-            portal.both(&fx.app, &token, id).await,
-            if (5..=6).contains(&at) {
-                "removed"
-            } else {
-                "available"
-            }
-        );
+async fn hd_does_not_stand_for_4k_and_missing_dimensions_never_retire_a_request() {
+    for four_k in [false, true] {
+        let name = if four_k {
+            "availability_4k"
+        } else {
+            "availability_hd"
+        };
+        let Some(fx) = monitoring::setup(name).await else {
+            return;
+        };
+        let portal = Portal::open(&fx.t).await;
+        let pool = &fx.t.pool;
+        title(pool, "movie", 603, None, "Fixture Film").await;
+        file(pool, 603, "s1", 9603, None, "Fixture.Film.1999.WEB-DL-GRP").await;
+        readable(pool, 603, &[9603]).await;
+        let measured = async |resolution: &str| {
+            sqlx::query("UPDATE copies SET media_info=jsonb_build_object('resolution',$1::text) WHERE engine_file_id=9603")
+                .bind(resolution).execute(pool).await.unwrap();
+        };
+        let (own, other, third) = if four_k {
+            ("3840x2160", "1920x1080", "1280x720")
+        } else {
+            ("1920x1080", "3840x2160", "4096x2160")
+        };
+        measured(own).await;
+        let token = portal.viewer(pool, 5001, "First Viewer", false).await;
+        let id = portal.ask(&fx.st, &token, "movie", 603, &[], None).await;
+        approve(&fx.app, id).await;
+        if four_k {
+            sqlx::query(
+                "UPDATE request_intents SET is_4k=true,target_library='films',target_revision=1,
+                     target_library_revision=(SELECT revision FROM defined_libraries WHERE id='films'),
+                     target_profile_hash='fixture' WHERE id=$1",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        pass(&fx.st).await;
+        assert_eq!(portal.both(&fx.app, &token, id).await, "available");
+        // Two complete readings in a row retire it; one that has it again brings it back.
+        let retired = i64::from(four_k);
+        for (at, resolution, transitions) in [
+            (1, own, 0),
+            (2, "", 0),
+            (3, "unknown", 0),
+            (4, other, 0),
+            (5, other, retired),
+            (6, third, 0),
+            (7, own, retired),
+        ] {
+            measured(resolution).await;
+            assert_eq!(
+                i64::try_from(observe(&fx, at, "s1").await).unwrap(),
+                transitions,
+                "4K: {four_k}, observation {at}"
+            );
+            assert_eq!(
+                portal.both(&fx.app, &token, id).await,
+                if four_k && (5..=6).contains(&at) {
+                    "removed"
+                } else {
+                    "available"
+                },
+                "4K: {four_k}, observation {at}"
+            );
+        }
+        assert!(bodies(pool, "search_decided").await.is_empty());
+        portal.close(fx.t).await;
     }
-    assert!(bodies(pool, "search_decided").await.is_empty());
-    portal.close(fx.t).await;
 }

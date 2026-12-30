@@ -32,6 +32,8 @@ mod request_availability;
 mod request_updates;
 #[path = "scheduled_search.rs"]
 mod scheduled_search;
+#[path = "season_releases.rs"]
+mod season_releases;
 #[path = "seerr_migration.rs"]
 mod seerr_migration;
 #[path = "withdrawals.rs"]

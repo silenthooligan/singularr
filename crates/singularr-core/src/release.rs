@@ -270,6 +270,9 @@ pub struct ParsedRelease {
     pub title: Option<String>,
     pub year: Option<u16>,
     pub season: Option<u16>,
+    /// The last season of a release that holds several: `S01-S04`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_season: Option<u16>,
     pub episodes: Vec<u16>,
     pub resolution: Option<Resolution>,
     pub source: Option<Source>,

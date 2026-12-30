@@ -27,6 +27,10 @@ pub struct LibraryDestination {
     /// the folder below it. Absent: Plex is asked to scan the whole section.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plex_folder: Option<String>,
+    /// The quality profile whose titles live in this folder, by its id. Absent: the folder takes
+    /// any title that has no folder kept for its profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

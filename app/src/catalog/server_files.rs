@@ -233,6 +233,21 @@ pub fn media_info(f: &ServerFile) -> Option<Value> {
             .map(|l| Value::from(l.join("/"))),
     );
     put(
+        "mainAudioLanguages",
+        f.main_audio_languages
+            .as_ref()
+            .map(|l| Value::from(languages(l).join("/"))),
+    );
+    put(
+        "mainAudio",
+        f.main_audio.as_ref().map(|all| {
+            all.iter()
+                .filter_map(|(codec, profile)| audio_name(Some(codec), profile.as_deref()))
+                .collect()
+        }),
+    );
+    put("unmarkedForced", f.unmarked_forced.map(Value::from));
+    put(
         "defaultAudioLanguage",
         f.default_audio_language
             .as_deref()

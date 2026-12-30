@@ -60,6 +60,10 @@ The title or the exact episode must be the one of the file. Each offer then gets
 
 The best one at or above the minimum is taken. Otherwise nothing is, and the list says why. A high score is a good sign for the timing and no proof of it. The sound decides that.
 
+### Descriptions for the hard of hearing
+
+A subtitle for full dialogue is written without them: sounds in brackets, music notes and the names of speakers in capitals are taken out, and lines with nothing else go. To keep them, choose SDH for the language. A subtitle made up mostly of descriptions stays as it is.
+
 ### Timing
 
 Before a found subtitle is written, Singularr compares when its lines appear with when somebody speaks in the video. The list and **File details** show the result:

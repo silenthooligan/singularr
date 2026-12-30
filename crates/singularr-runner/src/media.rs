@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use singularr_core::flow::languages;
+use singularr_core::tracks;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -50,15 +51,6 @@ pub(crate) struct Stream {
 const PICTURES: [&str; 7] = ["mjpeg", "png", "bmp", "gif", "tiff", "webp", "jpegxl"];
 /// The transfers of HDR.
 const HDR: [&str; 2] = ["smpte2084", "arib-std-b67"];
-/// What a title says of a track that is not the film's own sound.
-const ASIDE: [&str; 6] = [
-    "commentary",
-    "director",
-    "descriptive",
-    "description",
-    "narration",
-    "sdh",
-];
 
 fn number(text: &Option<String>) -> Option<f64> {
     text.as_deref()?
@@ -242,12 +234,8 @@ impl Stream {
             "{} {}",
             self.title(),
             self.tag("handler_name").unwrap_or_default()
-        )
-        .to_lowercase();
-        self.flag("comment")
-            || self.flag("visual_impaired")
-            || self.flag("descriptions")
-            || ASIDE.iter().any(|w| said.contains(w))
+        );
+        tracks::ASIDE_FLAGS.iter().any(|f| self.flag(f)) || tracks::aside(&said)
     }
 
     /// It carries Dolby Vision, and its profile where that is said.

@@ -386,17 +386,61 @@ fn left(s: &Stream) -> String {
     )
 }
 
+/// Whether the output would be the source again: a step was asked to leave out or to mark tracks, and
+/// it found none to. A flow that asks for nothing of the kind wants the file written anew.
+fn same(step: &Step<'_>, media: &Media, parts: &Parts, name: &str) -> bool {
+    let asked = step
+        .earlier(&[StepKind::Audio, StepKind::Subtitles])
+        .iter()
+        .any(|(_, _, entry)| {
+            entry["settings"]
+                .as_object()
+                .is_some_and(|s| s.keys().any(|k| k != "codec"))
+        });
+    let there: Vec<i64> = media
+        .streams
+        .iter()
+        .filter(|s| !s.cover() && KINDS.iter().any(|(_, ours)| s.is(ours)))
+        .map(|s| s.index)
+        .collect();
+    let taken: Vec<&(i64, Value)> = parts.source.iter().flat_map(|(_, list)| list).collect();
+    let as_it_is = |(i, set): &(i64, Value)| {
+        media
+            .streams
+            .iter()
+            .find(|s| s.index == *i)
+            .is_some_and(|s| {
+                ["default", "forced"]
+                    .iter()
+                    .all(|f| set[*f].as_bool().is_none_or(|on| on == s.flag(f)))
+                    && set["language"].as_str().is_none_or(|l| l == s.language())
+            })
+    };
+    asked
+        && name == step.ask.file
+        && media.matroska()
+        && parts.made.is_empty()
+        && taken.len() == there.len()
+        && there.iter().all(|i| taken.iter().any(|(t, _)| t == i))
+        && taken.into_iter().all(as_it_is)
+}
+
 pub(crate) fn join(step: &mut Step<'_>) -> Go<()> {
     let media = step.source()?;
     let ids = identify(step)?.map(|i| numbers(&i, &media));
     let (mut parts, again) = gather(step, &media, ids.as_ref())?;
+    let name = name(step)?;
+    if same(step, &media, &parts, &name) {
+        step.note("the file has every track as the flow wants it");
+        step.not_needed = Some("Nothing to change".to_string());
+        return Ok(());
+    }
     if ids.is_none() {
         step.note(
             "mkvmerge cannot read the source: the output has no chapters or attachments of it",
         );
     }
     let title = title(&media, &step.ask.file);
-    let name = name(step)?;
     let kept = kept_audio(step);
     let reference = reference(&media, kept.as_deref());
     let source = step.source_path();

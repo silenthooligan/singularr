@@ -2098,6 +2098,18 @@ async fn a_plex_folder_outside_the_section_s_folders_is_refused_at_save() {
             "{second:?}: {problem}"
         );
     }
+    // A folder is kept for a quality profile that exists.
+    let mut kept = destination(&root, "Films", None);
+    kept["profile"] = json!("no-such-profile");
+    let (status, _, problem) =
+        create("native-films-kept", definition("Films", vec![kept], None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert!(
+        problem
+            .to_string()
+            .contains("quality profile for each folder"),
+        "{problem}"
+    );
     let (status, _, created) = create("plex-folder-2", films(Some("/plexdata/films/"))).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let stored: Value = sqlx::query_scalar(

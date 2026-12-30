@@ -157,7 +157,8 @@ fn named(item: &Item) -> String {
 
 /// What a title brings from its manager: the quality profile the owner matched its manager's with,
 /// where it is not the library's own, and the library folder its folder lies in, where that is not
-/// the first. Every other title follows the library.
+/// the first. Every other title follows the library, and so does the folder of each where the
+/// library keeps folders for its profiles.
 fn brought(target: &DefinedLibrary, item: &Item, profiles: &BTreeMap<String, String>) -> Own {
     let definition = &target.definition;
     let profile = item
@@ -165,7 +166,8 @@ fn brought(target: &DefinedLibrary, item: &Item, profiles: &BTreeMap<String, Str
         .as_ref()
         .and_then(|name| profiles.get(name))
         .filter(|id| Some(*id) != definition.choices.profile.as_ref());
-    let folder = item.path.as_deref().and_then(|path| {
+    let followed = own::by_profile(&definition.destinations);
+    let folder = item.path.as_deref().filter(|_| !followed).and_then(|path| {
         definition
             .destinations
             .iter()
