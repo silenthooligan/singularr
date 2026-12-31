@@ -7,4 +7,4 @@
 *.pdf binary
 *.zip binary
 # The pinned guide files are stored byte for byte: a test compares each with its git blob id upstream.
-third_party/trash-guides/** -text
+app/third_party/trash-guides/** -text

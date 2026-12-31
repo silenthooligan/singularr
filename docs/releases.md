@@ -19,6 +19,9 @@ Use these headings, and only those that apply:
 
 Settings, routes and internal changes belong in the documentation.
 
+`python3 .github/scripts/badges.py` writes the README's badges for the newest version of the changelog.
+`.github/scripts/test_badges.py` fails while the version in the badge is another one.
+
 ## Release lines
 
 A release tag names a commit of `main`, or, for a patch of an older line, a commit of
@@ -82,7 +85,7 @@ is a pre-release and moves no channel.
 
 ## Dependency audit
 
-cargo-deny (`tools/deps-audit.sh`, rules in `deny.toml`) is a job of every release beside the CI, and
+cargo-deny (`app/tools/deps-audit.sh`, rules in `app/deny.toml`) is a job of every release beside the CI, and
 no image is pushed until it passes. It also runs every morning and on each change of the dependencies
 on `main` (`.github/workflows/audit.yml`).
 
@@ -96,6 +99,8 @@ A patch of an older line comes from the branch `maintenance/X.Y`:
   state of `main`, moved together: `.github/workflows/release.yml`, `docker.yml`, `audit.yml`,
   `ci.yml` and `.github/scripts/`. A `release.yml` without the `workflow_call` of `audit.yml` does not
   load, and `release_channels.py` has no command line of its own.
+- Up to 0.4 the code stands at the top of the repository. Such a line takes its release files from
+  `v0.4.4`, not from `main`: the ones of `main` name the paths under `app/`.
 - The branch is pushed before its tag: the first job refuses a commit on neither line.
 - The audit runs on `main` by itself. On the line it is started by hand before the tag (`audit.yml`,
   Run workflow, the branch); a lockfile with an advisory stops the release at its `audit` job.

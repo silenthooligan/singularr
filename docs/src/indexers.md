@@ -1,1 +1,1 @@
-{{#include ../../web/docs/indexers.html:chapter}}
+{{#include ../../app/web/docs/indexers.html:chapter}}

@@ -24,7 +24,7 @@
 # Singularr Requests, the viewer portal, is optional and served by the same container on a port
 # of its own (SINGULARR_REQUESTS_PORT, 7302). Set its address and a password for its database
 # role in .env (SINGULARR_REQUESTS_PUBLIC_URL, SINGULARR_REQUESTS_DB_PASSWORD): Singularr creates
-# that role at its start (deploy/requests-role.sql lists its grants), gives it the grants again
+# that role at its start (app/deploy/requests-role.sql lists its grants), gives it the grants again
 # at each start, and the site reads the database as that role, never as Singularr's own login.
 # Point the address at the port with a TLS proxy. Nothing answers on the port until the site has
 # its address and its password.
@@ -49,7 +49,7 @@ services:
   singularr:
     <<: *hardening
     image: ghcr.io/silenthooligan/singularr:${SINGULARR_VERSION:-beta}
-    build: .
+    build: ./app
     depends_on:
       db:
         condition: service_healthy

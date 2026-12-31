@@ -15,8 +15,8 @@ name: docker
 on:
   pull_request:
     paths:
-      - Dockerfile
-      - .dockerignore
+      - app/Dockerfile
+      - app/.dockerignore
       - .github/workflows/docker.yml
   workflow_call:
     inputs:
@@ -90,7 +90,7 @@ jobs:
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
+          context: app
           target: runtime
           platforms: linux/${{ matrix.arch }}
           labels: |
@@ -105,7 +105,7 @@ jobs:
       - name: Start, health and smoke check
         env:
           SMOKE_IMAGE: ${{ inputs.publish && format('{0}@{1}', env.IMAGE_NAME, steps.build.outputs.digest) || format('singularr-verify:{0}', github.sha) }}
-        run: bash tools/smoke.sh
+        run: bash app/tools/smoke.sh
       - name: Scan the image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:

@@ -1,10 +1,10 @@
 name: audit
 
-# cargo-deny over Cargo.lock under deny.toml: security advisories, licenses, version requirements
-# and sources (tools/deps-audit.sh). Runs every morning, by hand, when the dependencies or the
+# cargo-deny over app/Cargo.lock under app/deny.toml: security advisories, licenses, version requirements
+# and sources (app/tools/deps-audit.sh). Runs every morning, by hand, when the dependencies or the
 # rules change, and as a job of every release (release.yml), which pushes no image until it passes.
 # An advisory published overnight fails the morning run: the fix is a dependency update or an entry
-# in deny.toml with its reason.
+# in app/deny.toml with its reason.
 
 on:
   schedule:
@@ -14,19 +14,17 @@ on:
   push:
     branches: [main]
     paths:
-      - Cargo.lock
-      - Cargo.toml
-      - '**/Cargo.toml'
-      - deny.toml
-      - tools/deps-audit.sh
+      - app/Cargo.lock
+      - 'app/**/Cargo.toml'
+      - app/deny.toml
+      - app/tools/deps-audit.sh
       - .github/workflows/audit.yml
   pull_request:
     paths:
-      - Cargo.lock
-      - Cargo.toml
-      - '**/Cargo.toml'
-      - deny.toml
-      - tools/deps-audit.sh
+      - app/Cargo.lock
+      - 'app/**/Cargo.toml'
+      - app/deny.toml
+      - app/tools/deps-audit.sh
       - .github/workflows/audit.yml
 
 permissions:
@@ -46,4 +44,4 @@ jobs:
       - name: The toolchain of rust-toolchain.toml
         run: rustup toolchain install nightly --profile minimal
       - name: cargo-deny
-        run: bash tools/deps-audit.sh
+        run: bash app/tools/deps-audit.sh

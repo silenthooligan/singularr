@@ -1,1 +1,1 @@
-{{#include ../../web/docs/managed-libraries.html:chapter}}
+{{#include ../../app/web/docs/managed-libraries.html:chapter}}

@@ -285,7 +285,7 @@ JSON array. These files can contain secrets. Never upload them to Singularr,
 attach them to an issue, or put them in a shared folder.
 
 ```sh
-python tools/prepare_seerr_import.py --settings settings.json --users users-1.json users-2.json --output preview.json
+python app/tools/prepare_seerr_import.py --settings settings.json --users users-1.json users-2.json --output preview.json
 ```
 
 The helper works offline and requires a new output path. Only the reduced

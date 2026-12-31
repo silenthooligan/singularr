@@ -10,7 +10,7 @@ name: FFmpeg corresponding source
 # by its own download step at its pin. FFmpeg at its commit and FFmpeg-Builds itself (its scripts
 # and patches) come with them. MANIFEST.txt names each archive's origin, revision, SHA-256 and license. SHA256SUMS checks them.
 # ffmpeg-NOTICES.txt holds the license files of every library the build links. The repository's
-# third_party/ffmpeg/NOTICES.txt is a copy of it.
+# app/third_party/ffmpeg/NOTICES.txt is a copy of it.
 
 on:
   workflow_dispatch:
@@ -66,14 +66,14 @@ jobs:
           cat ../enabled.txt
       - name: Each stage's source at its pin, fetched by its own download step
         run: |
-          # third_party/ffmpeg/dl_stage.sh in the base image, as FFmpeg-Builds' download.sh runs a
+          # app/third_party/ffmpeg/dl_stage.sh in the base image, as FFmpeg-Builds' download.sh runs a
           # stage's ffbuild_dockerdl: one tar.xz per stage, its commands beside it.
           set -euo pipefail
           mkdir -p out
           docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD/ffbuilds/scripts.d:/scripts.d:ro" \
             -v "$PWD/ffbuilds/util/dl_functions.sh:/dl_functions.sh:ro" \
-            -v "$PWD/third_party/ffmpeg/dl_stage.sh:/dl_stage.sh:ro" \
+            -v "$PWD/app/third_party/ffmpeg/dl_stage.sh:/dl_stage.sh:ro" \
             -v "$PWD/enabled.txt:/enabled.txt:ro" \
             -v "$PWD/out:/out" \
             "$BASE_IMAGE" bash -c 'set -e
@@ -107,7 +107,7 @@ jobs:
       - name: MANIFEST.txt, ffmpeg-NOTICES.txt and SHA256SUMS
         run: |
           set -euo pipefail
-          python3 -I third_party/ffmpeg/sources.py ffbuilds enabled.txt builds out
+          python3 -I app/third_party/ffmpeg/sources.py ffbuilds enabled.txt builds out
           cd out
           sha256sum -- *.tar.xz MANIFEST.txt ffmpeg-NOTICES.txt > SHA256SUMS
           ls -la

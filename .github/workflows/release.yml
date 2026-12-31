@@ -70,7 +70,7 @@ jobs:
           set -eu
           tag="${GITHUB_REF_NAME#v}"
           echo "$tag" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "v$tag is no release tag"; exit 1; }
-          crate="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          crate="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)"
           if [ "$tag" != "$crate" ]; then echo "tag v$tag but Cargo.toml says ${crate:-nothing}"; exit 1; fi
           # A section is its heading alone, or its heading and a word in parentheses: ## 0.2.0 (beta).
           has() { awk -v v="## $1" '$0 == v || index($0, v " ") == 1 { found = 1 } END { exit !found }' CHANGELOG.md; }
