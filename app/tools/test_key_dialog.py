@@ -1,5 +1,5 @@
-"""Exercise the live API key dialog against a fixture HTTP API. Run from the repo root
-with python tools/test_key_dialog.py after installing Playwright and its Chromium.
+"""Exercise the live API key dialog against a fixture HTTP API. Run
+python tools/test_key_dialog.py after installing Playwright and its Chromium.
 """
 from functools import partial
 from pathlib import Path
@@ -55,7 +55,7 @@ def check(browser):
             route.fulfill(json=replies.get(path, {}))
 
     page.route("**/api/v1/**", api)
-    with QuietServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(Path("web")))) as server:
+    with QuietServer(("127.0.0.1", 0), partial(QuietFiles, directory=str(Path(__file__).resolve().parents[1] / "web"))) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
             page.goto(f"http://127.0.0.1:{server.server_port}/settings.html#tab=api")

@@ -178,6 +178,11 @@ check() { # name, expected status, needle or "", curl args...
 }
 
 check "healthz" 200 "ok" "$BASE/healthz"
+# The server answers before Singularr Requests has started, and says that it is not ready yet.
+for _ in $(seq 1 20); do
+  if req -fsS -o /dev/null "$BASE/readyz" 2>/dev/null; then break; fi
+  sleep 0.5
+done
 check "readyz" 200 "ready" "$BASE/readyz"
 check "metrics, engine gauge" 200 "singularr_engine_up" "$BASE/metrics"
 check "metrics, http requests" 200 "axum_http_requests_total" "$BASE/metrics"
