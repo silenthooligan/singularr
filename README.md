@@ -202,8 +202,10 @@ Processing is optional. If you want it, open **Processing** and choose **Setup a
 - Radarr has separate permissions for folder changes, import edits, recycling a movie file and marking a grab failed. A processed import can replace media. Review Radarr's recycling settings and keep a tested backup before granting access.
 - Replacing a file through the Singularr placement worker requires owner confirmation for the same movie cut or exact episode. The worker keeps the original for recovery. Recording exports and replacement have separate permissions.
 - A result can be uncertain after a service timeout. Check the journal and the external service before retrying an action.
-- Singularr Requests runs as its own process with its own database role. It reads only the views made
-  for it and has no integration secrets.
+- Singularr Requests is served on a port of its own, with its own routes and its own database role.
+  It reads only the views made for it. Served by the same container, it shares a process with the
+  integrations' keys; run as a process of its own, it holds none
+  ([configuration](docs/configuration.md#singularr-requests)).
 - Only the owner can see player addresses in Playback. API keys cannot read them and Singularr
   Requests cannot reach them. No address is written to the log or sent anywhere to be placed.
 

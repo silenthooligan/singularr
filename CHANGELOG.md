@@ -5,6 +5,10 @@ change settings or behavior.
 
 ## Unreleased
 
+### Before upgrading
+
+- Singularr Requests moved into the main container. Take the new `docker-compose.yml`, drop `--profile requests` from your commands and start once with `docker compose up -d --remove-orphans`: the old `requests` container holds the portal's port until it is removed. The portal's address, port and password stay as they are.
+
 ### Your files and data
 
 - Automatic search, the search for subtitles, automatic replacement, the removal of watched or unplayed titles and the removal of replaced files are off until you turn them on, library by library. Renaming, deleting, moving, replacing with a processed file and writing subtitles each need a new switch of the placement worker.
@@ -14,6 +18,7 @@ change settings or behavior.
 
 ### New
 
+- Singularr serves Singularr Requests itself: one container, with the portal on a port of its own that holds the portal's routes alone and reads the database as the portal's own role. The portal can still run as a process of its own (`SINGULARR_FACE=requests`).
 - Singularr reads the folders and files of the libraries it manages itself. A media server is optional: Plex, Jellyfin or Emby play the files and say what was watched. Folders without a title and damaged files are listed at the library.
 - A processing rule can work **Through the library**: it takes the files already there, a few at a time, and starts the next one when one is done. A title that gets a tag later is found too.
 - A processing rule can ask for files where a dub plays first although the original language is there, and for files with image subtitles

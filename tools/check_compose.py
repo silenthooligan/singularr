@@ -12,26 +12,45 @@ from urllib.parse import urlsplit
 
 # Only this host reaches the workspace: a sign-in proxy in front of it carries the edge token.
 WORKSPACE_PORTS = [("127.0.0.1", "7300", 3000)]
+# Singularr Requests has a port of its own in the same container (3001), which holds the site's
+# routes alone: the one port published to every address of the host.
+SITE_PORTS = [(None, "7302", 3001)]
 
 
-def workspace_ports(cfg):
-    """The workspace's published ports in `docker compose config --format json` output."""
+def container_ports(cfg):
+    """Every port the Singularr container publishes in `docker compose config --format json`
+    output: the address of the host, the port there, the port in the container."""
     return [(p.get("host_ip"), str(p.get("published")), p.get("target"))
             for p in cfg["services"]["singularr"].get("ports", [])]
 
 
+def published(cfg):
+    """What breaks the two rules above, or None. The container's port 3000 is the workspace, and
+    it publishes nothing beside that and the site's port."""
+    ports = container_ports(cfg)
+    workspace = [p for p in ports if p[2] == 3000]
+    beside = [p for p in ports if p[2] != 3000]
+    if workspace != WORKSPACE_PORTS:
+        return f"the workspace is published as {workspace}, not {WORKSPACE_PORTS} alone"
+    if beside != SITE_PORTS:
+        return f"beside the workspace the container publishes {beside}, not {SITE_PORTS} alone"
+    return None
+
+
 def published_only():
-    """`--published`: only the rule above, on a configuration read from stdin."""
-    ports = workspace_ports(json.load(sys.stdin))
-    if ports != WORKSPACE_PORTS:
-        sys.exit(f"the workspace is published as {ports}, not {WORKSPACE_PORTS} alone")
-    print("The workspace is published on 127.0.0.1:7300 alone")
+    """`--published`: only the rules above, on a configuration read from stdin."""
+    broken = published(json.load(sys.stdin))
+    if broken:
+        sys.exit(broken)
+    print("The workspace is published on 127.0.0.1:7300 alone, and Singularr Requests on 7302")
 
 
 def backups_volume(cfg):
     """What breaks the backups rule in `docker compose config --format json` output, or None.
     `singularrd backup` writes to /backups on a read-only root: the workspace mounts the project's
-    own volume `backups` there. The portal mounts neither the backups nor the data folder."""
+    own volume `backups` there. The standard file has one container for the workspace and the
+    portal. A portal run as a service of its own (`requests`) mounts neither the backups nor the
+    data folder."""
     if not any(m.get("type") == "volume" and m.get("source") == "backups" and m.get("target") == "/backups"
                for m in cfg["services"]["singularr"].get("volumes", [])):
         return "the workspace mounts no volume backups at /backups"
@@ -52,7 +71,7 @@ def backups_only():
     broken = backups_volume(json.load(sys.stdin))
     if broken:
         sys.exit(broken)
-    print("Backups go to the project's volume at /backups, which the portal does not mount")
+    print("Backups go to the project's volume at /backups, which no portal service of its own mounts")
 
 
 def smoke_vpn(source, folder, env):
@@ -89,6 +108,57 @@ def smoke_vpn(source, folder, env):
     print("Optional feed gateway fails closed without a VPN and rejects unknown routes and operations")
 
 
+def standard(cfg, project):
+    """The standard installation, in `docker compose -p <project> config --format json` output."""
+    assert not {"acquisition-vpn", "acquisition-feeds"}.intersection(cfg["services"])
+    services = cfg["services"]
+    # One container serves the workspace and Singularr Requests: the standard file has no portal
+    # service of its own.
+    assert "requests" not in services, sorted(services)
+    broken = published(cfg)
+    assert broken is None, broken
+    app = services["singularr"]["environment"]
+    assert app["SINGULARR_CONNECTION_KEY"] == "a" * 64
+    broken = backups_volume(cfg)
+    assert broken is None, broken
+    url = urlsplit(app["DATABASE_URL"])
+    assert (url.hostname, url.port, url.path) == ("db", 5432, "/singularr")
+    # The portal signs in to that same database as its own role: the role's password reaches the
+    # container, the role is not Singularr's own login, and no address from the shell or .env
+    # moves the portal's login elsewhere.
+    assert app["SINGULARR_REQUESTS_DB_PASSWORD"] == "portalcheck"
+    assert app["SINGULARR_REQUESTS_DATABASE_URL"] == ""
+    assert app.get("SINGULARR_REQUESTS_DB_ROLE", "singularr_requests") != url.username
+    assert app["SINGULARR_SEARCH_URL"] == "http://meilisearch:7700"
+    assert app["SINGULARR_SEARCH_KEY"] == services["meilisearch"]["environment"]["MEILI_MASTER_KEY"]
+    assert app["SINGULARR_SEARCH_PREFIX"] == "singularr_"
+    for service, volume in (("db", "db"), ("meilisearch", "search")):
+        assert not services[service].get("ports")
+        assert any(m["type"] == "volume" and m["source"] == volume for m in services[service]["volumes"])
+        assert cfg["volumes"][volume]["name"] == f"{project}_{volume}"
+        assert not cfg["volumes"][volume].get("external")
+    assert cfg["networks"]["default"]["name"] == f"{project}_default"
+
+
+def with_vpn(cfg):
+    """The standard installation with the optional acquisition VPN file, in the same output."""
+    services=cfg["services"]
+    vpn,feeds=services["acquisition-vpn"],services["acquisition-feeds"]
+    assert feeds["network_mode"]=="service:acquisition-vpn"
+    assert feeds["depends_on"]["acquisition-vpn"]["condition"]=="service_healthy"
+    assert feeds["depends_on"]["acquisition-vpn"]["restart"]
+    assert services["singularr"]["networks"]["default"]["gw_priority"]==1
+    assert set(services["singularr"]["networks"])=={"default","acquisition"}
+    assert set(vpn["networks"])=={"acquisition"}
+    assert not vpn.get("ports") and not feeds.get("ports")
+    assert all("acquisition" not in services[name]["networks"] for name in ("db","meilisearch"))
+    mounts={m["target"]:m for m in vpn["volumes"] + feeds["volumes"]}
+    assert mounts["/gluetun/wireguard/wg0.conf"]["read_only"]
+    assert mounts["/etc/nginx/feeds.map"]["read_only"]
+    assert all(m["bind"].get("create_host_path") is False or "create_host_path" not in m["bind"] for m in mounts.values())
+    assert "VPN_DNS" in feeds["command"][0]
+
+
 def main():
     source = Path(__file__).resolve().parents[1]
     example = (source / ".env.example").read_text(encoding="utf-8").splitlines()
@@ -105,52 +175,10 @@ def main():
                "SINGULARR_SEARCH_KEY": "unused", "SINGULARR_SEARCH_PREFIX": "unused",
                "SINGULARR_REQUESTS_DATABASE_URL": "unused"}
         for project in ("singularr-check-a", "singularr-check-b"):
-            output = subprocess.check_output(
-                ["docker", "compose", "-p", project, "--profile", "requests",
-                 "config", "--format", "json"], cwd=folder, env=env)
-            cfg = json.loads(output)
-            assert not {"acquisition-vpn", "acquisition-feeds"}.intersection(cfg["services"])
-            services = cfg["services"]
-            published = workspace_ports(cfg)
-            assert published == WORKSPACE_PORTS, published
-            app = services["singularr"]["environment"]
-            portal = services["requests"]["environment"]
-            assert app["SINGULARR_CONNECTION_KEY"] == "a" * 64
-            assert "SINGULARR_CONNECTION_KEY" not in portal
-            assert all(v.get("target") != "/data" for v in services["requests"].get("volumes", []))
-            broken = backups_volume(cfg)
-            assert broken is None, broken
-            for dsn in (app["DATABASE_URL"], portal["SINGULARR_REQUESTS_DATABASE_URL"]):
-                url = urlsplit(dsn)
-                assert (url.hostname, url.port, url.path) == ("db", 5432, "/singularr")
-            assert urlsplit(app["DATABASE_URL"]).username != urlsplit(portal["SINGULARR_REQUESTS_DATABASE_URL"]).username
-            assert app["SINGULARR_SEARCH_URL"] == "http://meilisearch:7700"
-            assert app["SINGULARR_SEARCH_KEY"] == services["meilisearch"]["environment"]["MEILI_MASTER_KEY"]
-            assert app["SINGULARR_SEARCH_PREFIX"] == "singularr_"
-            assert "SINGULARR_SEARCH_KEY" not in portal
-            for service, volume in (("db", "db"), ("meilisearch", "search")):
-                assert not services[service].get("ports")
-                assert any(m["type"] == "volume" and m["source"] == volume for m in services[service]["volumes"])
-                assert cfg["volumes"][volume]["name"] == f"{project}_{volume}"
-                assert not cfg["volumes"][volume].get("external")
-            assert cfg["networks"]["default"]["name"] == f"{project}_default"
-        cfg=json.loads(subprocess.check_output(["docker", "compose", "-f", "docker-compose.yml",
-            "-f", "compose.acquisition-vpn.yml", "--profile", "requests", "config", "--format", "json"], cwd=folder, env=env))
-        services=cfg["services"]
-        vpn,feeds=services["acquisition-vpn"],services["acquisition-feeds"]
-        assert feeds["network_mode"]=="service:acquisition-vpn"
-        assert feeds["depends_on"]["acquisition-vpn"]["condition"]=="service_healthy"
-        assert feeds["depends_on"]["acquisition-vpn"]["restart"]
-        assert services["singularr"]["networks"]["default"]["gw_priority"]==1
-        assert set(services["singularr"]["networks"])=={"default","acquisition"}
-        assert set(vpn["networks"])=={"acquisition"}
-        assert not vpn.get("ports") and not feeds.get("ports")
-        assert all("acquisition" not in services[name]["networks"] for name in ("db","meilisearch","requests"))
-        mounts={m["target"]:m for m in vpn["volumes"] + feeds["volumes"]}
-        assert mounts["/gluetun/wireguard/wg0.conf"]["read_only"]
-        assert mounts["/etc/nginx/feeds.map"]["read_only"]
-        assert all(m["bind"].get("create_host_path") is False or "create_host_path" not in m["bind"] for m in mounts.values())
-        assert "VPN_DNS" in feeds["command"][0]
+            standard(json.loads(subprocess.check_output(
+                ["docker", "compose", "-p", project, "config", "--format", "json"], cwd=folder, env=env)), project)
+        with_vpn(json.loads(subprocess.check_output(["docker", "compose", "-f", "docker-compose.yml",
+            "-f", "compose.acquisition-vpn.yml", "config", "--format", "json"], cwd=folder, env=env)))
         if "--smoke-vpn" in sys.argv:
             smoke_vpn(source,folder,env)
     print("Default package and opt-in acquisition VPN networking verified")

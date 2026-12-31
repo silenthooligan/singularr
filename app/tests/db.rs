@@ -230,6 +230,8 @@ mod requests_portal;
 mod requests_recovery;
 #[path = "db_cases/requests_speed.rs"]
 mod requests_speed;
+#[path = "db_cases/requests_within.rs"]
+mod requests_within;
 #[path = "db_cases/restore_hold.rs"]
 mod restore_hold;
 #[path = "db_cases/rollbacks.rs"]

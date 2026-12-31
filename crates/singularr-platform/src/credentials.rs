@@ -30,11 +30,36 @@ pub struct CredentialKey {
     /// from the connection key's bytes ([`MANIFEST_KEY_INFO`]). A key for another purpose than
     /// the credentials' AEAD, so a manifest's seal opens nothing and a credential signs nothing.
     manifest: hmac::Key,
+    /// The request site's session secret when the deployment gives none: 32 bytes derived with
+    /// HKDF-SHA256 from the connection key's bytes ([`REQUESTS_SESSION_INFO`]). A secret for
+    /// that one purpose: it opens no credential and seals no manifest.
+    requests_session: [u8; 32],
 }
 
 /// HKDF's salt and info for the manifest's key. A new purpose takes a new info.
 const MANIFEST_KEY_SALT: &[u8] = b"singularr/connection-key/v1";
 const MANIFEST_KEY_INFO: &[u8] = b"singularr/backup-manifest/v1";
+
+/// HKDF's info for the request site's session secret, under the same salt.
+const REQUESTS_SESSION_INFO: &[u8] = b"singularr/requests-session/v1";
+
+/// 32 bytes of HKDF output.
+struct Bytes32;
+
+impl hkdf::KeyType for Bytes32 {
+    fn len(&self) -> usize {
+        32
+    }
+}
+
+fn requests_session(bytes: &[u8; 32]) -> [u8; 32] {
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, MANIFEST_KEY_SALT).extract(bytes);
+    let mut out = [0u8; 32];
+    prk.expand(&[REQUESTS_SESSION_INFO], Bytes32)
+        .and_then(|okm| okm.fill(&mut out))
+        .expect("HKDF-SHA256 gives 32 bytes");
+    out
+}
 
 fn manifest_key(bytes: &[u8; 32]) -> hmac::Key {
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, MANIFEST_KEY_SALT).extract(bytes);
@@ -73,7 +98,15 @@ impl CredentialKey {
         Ok(Self {
             aead: LessSafeKey::new(key),
             manifest: manifest_key(&bytes),
+            requests_session: requests_session(&bytes),
         })
+    }
+
+    /// The request site's session secret when the deployment gives none
+    /// (`SINGULARR_REQUESTS_SESSION_SECRET`): 64 hex characters, the same for one connection
+    /// key, so a sign-in a person started outlasts a restart.
+    pub fn requests_session_secret(&self) -> String {
+        hex::encode(self.requests_session)
     }
 
     /// A backup's manifest sealed: HMAC-SHA256 of its bytes under the manifest's key.
@@ -297,6 +330,26 @@ mod tests {
         // The seal is no credential: a value sealed under the key does not open as a manifest.
         let sealed = one.seal(b"singularr/plex/v1", b"manifest").unwrap();
         assert!(!one.opens_manifest(b"manifest", &sealed[sealed.len() - 16..]));
+    }
+
+    /// The request site's session secret is HKDF-SHA256 of the connection key under an info of
+    /// its own: the same at every start, another for another key, and neither the key nor the
+    /// manifest's. The expected value is computed apart (Python's hmac and hashlib).
+    #[test]
+    fn the_request_site_s_session_secret_is_derived_from_the_key_and_pinned() {
+        let dir = Path::new(".");
+        let one = CredentialKey::load(dir, Some("11".repeat(32).as_str()), false).unwrap();
+        let again = CredentialKey::load(dir, Some("11".repeat(32).as_str()), false).unwrap();
+        let other = CredentialKey::load(dir, Some("22".repeat(32).as_str()), false).unwrap();
+        let secret = one.requests_session_secret();
+        assert_eq!(
+            secret,
+            "ee8e491b41aa459dac546d44cdad487db94f2e0f06922e001baea5e48b8de557"
+        );
+        assert_eq!(secret, again.requests_session_secret());
+        assert_ne!(secret, other.requests_session_secret());
+        assert_ne!(secret, "11".repeat(32));
+        assert_ne!(secret, hex::encode(one.seal_manifest(b"")));
     }
 
     #[test]
