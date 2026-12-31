@@ -68,6 +68,12 @@
     {"key": "server", "label": "Server", "type": "url", "required": true, "secret": false, "placeholder": "https://gotify.example.com", "destination": true},
     {"key": "token", "label": "Application token", "type": "secret", "required": true, "secret": true}
    ]
+  },
+  {
+   "type": "push",
+   "label": "Device",
+   "fields": [],
+   "device": true
   }
  ],
  "groups": [

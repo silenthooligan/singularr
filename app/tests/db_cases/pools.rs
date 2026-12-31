@@ -50,7 +50,7 @@ async fn the_ceiling_the_start_reports_is_the_sum_of_its_pools() {
     .await
     .unwrap();
 
-    let reported = pools::opened(&main, Some(&fenced), Some(&runtime), Some(&permits));
+    let reported = pools::opened(&main, Some(&fenced), Some(&runtime), Some(&permits), None);
     let each: u32 = [&main, &fenced, &runtime, &permits]
         .iter()
         .map(|p| p.options().get_max_connections())

@@ -11,8 +11,23 @@ async fn submit(app: &axum::Router, body: &Value, expected: StatusCode) -> Value
     value
 }
 
+/// Radarr's movie folder and file formats in Singularr's tokens (`fixtures/radarr_naming.json`).
+const RADARR_FOLDER: &str = "{Clean Title} ({Year}) {tmdb-{TmdbId}}";
+
 async fn installation(db: &TestDb) -> (axum::Router, Arc<Recorded>, String) {
     let transport = Recorded::new();
+    // How each manager names files: a confirmed move saves it for the kinds not saved yet.
+    for (manager, naming) in [
+        (RADARR, include_str!("../fixtures/radarr_naming.json")),
+        (SONARR, include_str!("../fixtures/sonarr_naming.json")),
+    ] {
+        transport.answer(
+            Method::Get,
+            &format!("{manager}/api/v3/config/naming"),
+            200,
+            naming,
+        );
+    }
     let state = state_on(
         &db.pool,
         Journal::new(),
@@ -640,4 +655,124 @@ async fn a_move_carries_the_profile_and_the_folder_and_restore_returns_them() {
     undo["importerPaused"] = json!(true);
     submit(&app, &undo, StatusCode::OK).await;
     assert_eq!(own().await, [(510, uhd(), None)]);
+}
+
+/// How the saved model names files, by kind's key.
+async fn naming_saved(pool: &PgPool) -> Vec<(String, String, Option<String>)> {
+    singularr::policy::saved::latest(pool)
+        .await
+        .unwrap()
+        .map(|s| s.model.naming)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.kind.key().to_string(), c.template, c.preset))
+        .collect()
+}
+
+/// What Singularr brings into the library after a move is named as the manager named it (#776):
+/// the review says whose naming it is and saves nothing, the confirmed move saves it, and a
+/// later review has nothing left to say.
+#[tokio::test]
+async fn a_confirmed_move_saves_how_the_manager_names_files() {
+    let Some(db) = TestDb::new("watch_naming").await else {
+        return;
+    };
+    let (app, transport, _) = installation(&db).await;
+    transport.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/movie"),
+        200,
+        &json!([{"id":10,"tmdbId":510,"monitored":true},{"id":20,"tmdbId":511,"monitored":false}])
+            .to_string(),
+    );
+    let mut body = json!({"target":"films","manager":"radarr","titles":[10]});
+    let preview = submit(&app, &body, StatusCode::OK).await;
+    assert_eq!(preview["naming"], "Radarr", "{preview}");
+    assert!(naming_saved(&db.pool).await.is_empty());
+    body["confirm"] = preview["revision"].clone();
+    body["importerPaused"] = json!(true);
+    submit(&app, &body, StatusCode::OK).await;
+    let saved = naming_saved(&db.pool).await;
+    let kinds: Vec<&str> = saved.iter().map(|(k, _, _)| k.as_str()).collect();
+    assert_eq!(kinds, ["movieFolder", "movieFile"], "{saved:?}");
+    assert_eq!(saved[0].1, RADARR_FOLDER);
+    assert!(
+        saved[1].1.starts_with("{Clean Title} {(Year)} "),
+        "{saved:?}"
+    );
+    assert!(
+        saved
+            .iter()
+            .all(|(_, _, preset)| preset.as_deref() == Some("from-radarr"))
+    );
+    let last = singularr::policy::saved::latest(&db.pool)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (last.action.as_str(), last.subject.as_str()),
+        ("naming_adopted", "naming:movies")
+    );
+    assert!(last.saved_by.starts_with("user:"), "{}", last.saved_by);
+    // The next review of the same library: the side is saved, nothing more to say or to save.
+    let next = submit(
+        &app,
+        &json!({"target":"films","manager":"radarr","titles":[20]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(next["naming"].is_null(), "{next}");
+    assert_eq!(
+        singularr::policy::saved::latest(&db.pool)
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        last.version
+    );
+}
+
+/// A manager that does not say how it names files stops the review and the confirmed move
+/// alike: no title moves and nothing is saved.
+#[tokio::test]
+async fn a_manager_that_does_not_say_how_it_names_files_stops_the_move() {
+    let Some(db) = TestDb::new("watch_unnamed").await else {
+        return;
+    };
+    let (app, transport, _) = installation(&db).await;
+    transport.answer(
+        Method::Get,
+        &format!("{RADARR}/api/v3/movie"),
+        200,
+        &json!([{"id":10,"tmdbId":510,"monitored":true}]).to_string(),
+    );
+    let mut body = json!({"target":"films","manager":"radarr","titles":[10]});
+    let preview = submit(&app, &body, StatusCode::OK).await;
+    // Radarr stops answering after the review.
+    transport.fail(
+        Method::Get,
+        &format!("{RADARR}/api/v3/config/naming"),
+        "timed out",
+    );
+    let stopped = submit(&app, &body, StatusCode::BAD_GATEWAY).await;
+    assert_eq!(
+        stopped["detail"],
+        "Radarr did not say how it names files. Try again."
+    );
+    body["confirm"] = preview["revision"].clone();
+    body["importerPaused"] = json!(true);
+    submit(&app, &body, StatusCode::BAD_GATEWAY).await;
+    assert!(naming_saved(&db.pool).await.is_empty());
+    let moved: i64 = sqlx::query_scalar("SELECT count(*) FROM monitoring_transfers")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(moved, 0);
+    // The one choice the installation started with is as it was.
+    let choices: Vec<(i64, bool)> =
+        sqlx::query_as("SELECT tmdb_id,monitored FROM native_monitoring ORDER BY tmdb_id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(choices, [(510, false)]);
 }

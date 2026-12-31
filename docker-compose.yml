@@ -19,11 +19,19 @@
 # sign-in off. For a proxy on another host, set SINGULARR_BIND to the address the proxy reaches this
 # host on.
 #
-# Singularr Requests, the viewer portal, is optional:
-#   docker compose --profile requests up -d
-# It runs as its own database role and holds no integration secret. With
-# SINGULARR_REQUESTS_DB_PASSWORD in .env, Singularr creates that role at its start
-# (deploy/requests-role.sql lists its grants) and gives it the grants again at each start.
+# Singularr Requests, the viewer portal, is optional and served by the same container on a port
+# of its own (SINGULARR_REQUESTS_PORT, 7302). Set its address and a password for its database
+# role in .env (SINGULARR_REQUESTS_PUBLIC_URL, SINGULARR_REQUESTS_DB_PASSWORD): Singularr creates
+# that role at its start (deploy/requests-role.sql lists its grants), gives it the grants again
+# at each start, and the site reads the database as that role, never as Singularr's own login.
+# Point the address at the port with a TLS proxy. Nothing answers on the port until the site has
+# its address and its password.
+# Coming from the layout with a `requests` service: take this file, drop `--profile requests`
+# from your commands, and start once with
+#   docker compose up -d --remove-orphans
+# which removes the old `requests` container: it holds the port until then. The port, the address
+# and the password stay as they are. The site can still run as a process of its own
+# (SINGULARR_FACE=requests, docs/configuration.md).
 
 x-hardening: &hardening
   restart: unless-stopped
@@ -55,8 +63,15 @@ services:
       SINGULARR_SEARCH_URL: http://meilisearch:7700
       SINGULARR_SEARCH_KEY: ${MEILI_MASTER_KEY:?set MEILI_MASTER_KEY in .env}
       SINGULARR_SEARCH_PREFIX: singularr_
+      # Singularr Requests signs in to this project's database as its own role
+      # (SINGULARR_REQUESTS_DB_ROLE, SINGULARR_REQUESTS_DB_PASSWORD). An address for it in .env
+      # does not move it.
+      SINGULARR_REQUESTS_DATABASE_URL: ""
     ports:
       - "${SINGULARR_BIND:-127.0.0.1}:${SINGULARR_PORT:-7300}:3000"
+      # Singularr Requests, the viewer portal: its own port in the container (3001), which holds
+      # the site's routes alone. The workspace does not answer there.
+      - "${SINGULARR_REQUESTS_PORT:-7302}:3001"
     volumes:
       # Keep this volume with the database backup. The owner service stores its local
       # connection encryption key and downloaded location database here (uid 10001).
@@ -67,29 +82,6 @@ services:
       # Optional, read only: the music and home video folders Singularr scans and serves covers from.
       # - /path/to/music:/media/music:ro
       # - /path/to/home-videos:/media/homemovies:ro
-
-  requests:
-    <<: *hardening
-    image: ghcr.io/silenthooligan/singularr:${SINGULARR_VERSION:-beta}
-    profiles: [requests]
-    depends_on:
-      db:
-        condition: service_healthy
-      # Singularr creates the portal's role before it answers.
-      singularr:
-        condition: service_healthy
-    environment:
-      SINGULARR_FACE: requests
-      # The password goes into this address as it is: letters and digits only.
-      SINGULARR_REQUESTS_DATABASE_URL: postgres://${SINGULARR_REQUESTS_DB_ROLE:-singularr_requests}:${SINGULARR_REQUESTS_DB_PASSWORD:-}@db:5432/singularr
-      SINGULARR_REQUESTS_SESSION_SECRET: ${SINGULARR_REQUESTS_SESSION_SECRET:-}
-      SINGULARR_REQUESTS_PUBLIC_URL: ${SINGULARR_REQUESTS_PUBLIC_URL:-}
-      SINGULARR_REQUESTS_TRUSTED_PROXY_IPS: ${SINGULARR_REQUESTS_TRUSTED_PROXY_IPS:-}
-      SINGULARR_TMDB_TOKEN: ${SINGULARR_TMDB_TOKEN:-}
-      SINGULARR_WATCH_REGION: ${SINGULARR_WATCH_REGION:-US}
-      TZ: ${TZ:-UTC}
-    ports:
-      - "${SINGULARR_REQUESTS_PORT:-7302}:3000"
 
   # The search index: built from Singularr's own tables. A lost volume is rebuilt at the next
   # index pass. No usage data leaves it (MEILI_NO_ANALYTICS). A newer Meilisearch refuses the data

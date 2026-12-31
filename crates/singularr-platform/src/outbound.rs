@@ -103,6 +103,12 @@ fn request(client: &reqwest::Client, url: Url, req: &OutRequest) -> reqwest::Req
             let (kind, bytes) = multipart(parts);
             builder.header("content-type", kind).body(bytes)
         }
+        Body::Bytes {
+            content_type,
+            bytes,
+        } => builder
+            .header("content-type", *content_type)
+            .body(bytes.clone()),
     };
     builder
 }

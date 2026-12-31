@@ -367,10 +367,13 @@ async fn record_outcome(
                 "intent_id": intent.id,
                 "is_4k":intent.is_4k,
                 "site": intent.site,
+                // Decided and fulfilled here. Any other goes on to Seerr, whose read tells it.
+                "native": intent.seerr_user_id.is_none(),
                 "requested_by": intent.requested_by,
                 "kind": intent.kind,
                 "tmdb_id": intent.tmdb_id,
                 "title": intent.title,
+                "year": intent.year,
                 "seasons": intent.seasons,
                 "episode_number": intent.episode_number,
                 "gate": outcome["gate"]["result"],

@@ -214,6 +214,9 @@ pub struct ArrNaming {
     pub episode_file: Option<String>,
     /// Its colon replacement as it says it: `smart` (Radarr), `4` (Sonarr).
     pub colon: Option<String>,
+    /// Whether it replaces the characters a file system refuses. `false`: it leaves them out,
+    /// a colon too, whatever its colon replacement says.
+    pub replace_illegal: Option<bool>,
 }
 
 /// What an interactive search is for: a movie, one episode, or one season of a series.

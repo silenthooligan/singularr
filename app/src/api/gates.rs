@@ -874,6 +874,8 @@ pub const OWNER_ONLY: &[(&str, &str)] = &[
     ("put", "/requests/viewers/policy"),
     ("put", "/requests/viewers/{plex_account_id}"),
     ("post", "/notifications/deliveries/{id}/replay"),
+    ("get", "/notifications/devices/key"),
+    ("post", "/notifications/devices"),
     ("post", "/requests/removals"),
     ("post", "/manager-folders/{id}/browse"),
     ("post", "/manager-folders/{id}/save"),
@@ -1212,6 +1214,9 @@ pub fn decide(caller: &Caller, method: &str, path: Option<&str>) -> Result<(), A
         if path == "/notifications/deliveries/{id}/replay" {
             return replay_owner(caller);
         }
+        if path.starts_with("/notifications/devices") {
+            return device_owner(caller);
+        }
         if path == "/requests/cutover" {
             return caller.owner_only("Request cutover");
         }
@@ -1319,6 +1324,9 @@ pub fn grant_line(method: &str, path: &str) -> String {
     }
     if path == "/notifications/deliveries/{id}/replay" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. Replay preserves the signed delivery ID.".into();
+    }
+    if path.starts_with("/notifications/devices") && OWNER_ONLY.contains(&(method, path)) {
+        return "**Grant:** the owner's alone. A device is turned on from its own browser.".into();
     }
     if path == "/requests/removals" && OWNER_ONLY.contains(&(method, path)) {
         return "**Grant:** the owner's alone. A removed account's portal sessions end with it."
@@ -1515,6 +1523,12 @@ pub fn annotate(doc: &mut utoipa::openapi::OpenApi) {
             );
         }
     }
+}
+
+pub(super) fn device_owner(caller: &Caller) -> Result<(), AppError> {
+    caller.owner_only("Devices").map_err(|_| {
+        AppError::Forbidden("Only the owner can turn notifications on for a device.".to_string())
+    })
 }
 
 pub(super) fn replay_owner(caller: &Caller) -> Result<(), AppError> {

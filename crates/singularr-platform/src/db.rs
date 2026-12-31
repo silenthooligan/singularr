@@ -45,20 +45,46 @@ fn unread_parameter(url: &str) -> Option<String> {
 /// read is refused by the parameter's name before the driver sees it, and its value is never
 /// passed on or printed.
 pub async fn connect(url: &str, max_connections: u32) -> Result<PgPool, sqlx::Error> {
-    if let Some(name) = unread_parameter(url) {
-        return Err(sqlx::Error::Configuration(
+    read_whole(url)?;
+    pool_options(max_connections).connect(url).await
+}
+
+/// [`connect`] for a login that need not answer yet: the pool connects at its first use, so a
+/// process starts while the login is still being made or mended, and uses it once it works.
+pub fn connect_lazy(url: &str, max_connections: u32) -> Result<PgPool, sqlx::Error> {
+    read_whole(url)?;
+    pool_options(max_connections).connect_lazy(url)
+}
+
+/// A pool to the database of `base` as another login of it, connecting at its first use: the
+/// request site's role inside the full process, which has the owner's address and the role's
+/// name and password.
+pub fn connect_lazy_as(base: &PgPool, user: &str, password: &str, max_connections: u32) -> PgPool {
+    let options = (*base.connect_options())
+        .clone()
+        .username(user)
+        .password(password);
+    pool_options(max_connections).connect_lazy_with(options)
+}
+
+fn pool_options(max_connections: u32) -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(Duration::from_secs(10))
+}
+
+/// Refuses an address whose query holds a parameter the driver does not read.
+fn read_whole(url: &str) -> Result<(), sqlx::Error> {
+    match unread_parameter(url) {
+        Some(name) => Err(sqlx::Error::Configuration(
             format!(
                 "the database address {} holds the parameter {name:?}, which the driver does not read; remove it from the address",
                 super::config::redact_url(url)
             )
             .into(),
-        ));
+        )),
+        None => Ok(()),
     }
-    PgPoolOptions::new()
-        .max_connections(max_connections)
-        .acquire_timeout(Duration::from_secs(10))
-        .connect(url)
-        .await
 }
 
 /// How long a start waits for the migration lock another session holds, and each migration's

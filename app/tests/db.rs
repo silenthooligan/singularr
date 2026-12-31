@@ -138,6 +138,8 @@ mod movie_browse_index;
 mod movie_browse_worker;
 #[path = "db_cases/music_and_search.rs"]
 mod music_and_search;
+#[path = "db_cases/naming_settled.rs"]
+mod naming_settled;
 #[path = "db_cases/native_auto_search.rs"]
 mod native_auto_search;
 #[path = "db_cases/native_catalog.rs"]
@@ -214,6 +216,8 @@ mod processing_trials_down;
 mod processing_triggers_down;
 #[path = "db_cases/processing_worker.rs"]
 mod processing_worker;
+#[path = "db_cases/push_key.rs"]
+mod push_key;
 #[path = "db_cases/release_inbox.rs"]
 mod release_inbox;
 #[path = "db_cases/request_policies.rs"]
@@ -228,6 +232,8 @@ mod requests_portal;
 mod requests_recovery;
 #[path = "db_cases/requests_speed.rs"]
 mod requests_speed;
+#[path = "db_cases/requests_within.rs"]
+mod requests_within;
 #[path = "db_cases/restore_hold.rs"]
 mod restore_hold;
 #[path = "db_cases/rollbacks.rs"]

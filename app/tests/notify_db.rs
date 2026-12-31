@@ -901,9 +901,21 @@ use tower::ServiceExt;
 /// The application state over a test database: no integration but the bridge, a way out over
 /// recorded answers, a recorded mailer.
 fn app_state(pool: &PgPool, journal: Journal, out: &Outbound, mails: Arc<Mails>) -> AppState {
+    app_state_in(pool, journal, out, mails, "/nonexistent")
+}
+
+/// The same with a folder of its own for the installation's key.
+fn app_state_in(
+    pool: &PgPool,
+    journal: Journal,
+    out: &Outbound,
+    mails: Arc<Mails>,
+    data: &str,
+) -> AppState {
     let env = BTreeMap::from([
         ("DATABASE_URL", "postgres://x@127.0.0.1:1/x"),
         ("SINGULARR_OWNER_EMAILS", "owner@example.com"),
+        ("SINGULARR_DATA_DIR", data),
     ]);
     let config = Config::from(&env).unwrap();
     AppState::new(Inner {
@@ -927,7 +939,8 @@ fn app_state(pool: &PgPool, journal: Journal, out: &Outbound, mails: Arc<Mails>)
         search: Arc::new(singularr::search::Search::new(pool.clone(), &config, out)),
         // Listening where no test sends but the one that checks it is refused.
         notify: Notifier::new(pool.clone(), journal.clone(), out.clone(), mails)
-            .listening("203.0.113.50:3000".parse().unwrap()),
+            .listening("203.0.113.50:3000".parse().unwrap())
+            .sealing(singularr::engines::feeds::Sealer::of(&config)),
         config,
         pool: pool.clone(),
         journal,
@@ -1774,7 +1787,7 @@ async fn the_routes_are_the_owner_s_and_never_show_a_secret() {
     // A reader sees the types, the events and the channels.
     let (status, view) = call(&app, "GET", "/api/v1/notifications", &read, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(view["types"].as_array().unwrap().len(), 8);
+    assert_eq!(view["types"].as_array().unwrap().len(), 9);
     assert_eq!(view["events"].as_array().unwrap().len(), EVENTS.len());
     assert_eq!(view["groups"].as_array().unwrap().len(), 5);
     assert_eq!(view["channels"], json!([]));
@@ -1798,6 +1811,10 @@ async fn the_routes_are_the_owner_s_and_never_show_a_secret() {
             .filter(|f| f["required"] == true && f.get("default").is_none())
             .map(|f| format!("settings.{}", f["key"].as_str().unwrap()))
             .collect();
+        if ty["device"] == true {
+            // A device is turned on from its own browser, by no form.
+            wanted.push("type".to_string());
+        }
         wanted.sort();
         let mut got: Vec<String> = refused["errors"]
             .as_object()
@@ -2177,5 +2194,7 @@ async fn a_round_gives_back_the_attempts_a_dropped_round_left_sending() {
 
 #[path = "notify_cases/destinations.rs"]
 mod destinations;
+#[path = "notify_cases/devices.rs"]
+mod devices;
 #[path = "db_cases/rollbacks.rs"]
 mod rollbacks;

@@ -12,6 +12,7 @@
     guide_import: 'TRaSH Guides added', seeded: 'Started from the policy file', imported: 'Policy file imported', restored: 'Restored',
     profile_saved: 'Quality profile saved', profile_deleted: 'Quality profile deleted', list_saved: 'List saved',
     list_deleted: 'List deleted', rule_saved: 'Advanced rule saved', rule_deleted: 'Advanced rule deleted', naming_saved: 'Naming saved',
+    naming_adopted: 'Naming taken from the manager',
   };
 
   MQ.page({

@@ -56,6 +56,7 @@ pub const SEALED: &[&str] = &[
     "owner_account.totp_key_sealed",
     "owner_account.totp_pending_sealed",
     "plex_connection.sealed_token",
+    "push_signing_key.sealed",
     "release_links.sealed",
     "service_connections.sealed",
 ];
@@ -71,6 +72,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "integration_actions",
             "manager_connections",
             "service_connections",
+            "push_signing_key",
         ],
     ),
     ("Keys and grants", &["api_keys"]),
@@ -1437,6 +1439,13 @@ pub(crate) async fn open_sealed(
                 crate::engines::connection::token_context(&installation, &endpoint, revision);
             sealed.push((context, token));
         }
+    }
+    if store::has_table(conn, "push_signing_key").await?
+        && let Some((installation, public_key, value)) =
+            crate::notify::push_key::saved(&mut *conn).await?
+    {
+        let context = crate::notify::push_key::context(&installation, &public_key);
+        sealed.push((context, value));
     }
     if store::has_table(conn, "native_indexers").await? {
         for (id, revision, protocol, endpoint, value) in store::indexer_keys(conn).await? {

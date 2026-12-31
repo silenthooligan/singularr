@@ -399,15 +399,18 @@ pub async fn read(
     tmdb: i64,
     season: Option<i32>,
 ) -> AppResult<LibraryFiles> {
-    Ok(look(deps, library, kind, tmdb, season).await?.view)
+    Ok(look(deps, library, kind, tmdb, season, None).await?.view)
 }
 
+/// `renames`: the actor of a rename about to be queued. The naming conventions of the title's
+/// side are saved before its files are named (`policy::conventions`); a review saves nothing.
 async fn look(
     deps: &ImportDeps,
     id: &str,
     kind: TitleKind,
     tmdb: i64,
     season: Option<i32>,
+    renames: Option<&str>,
 ) -> AppResult<Looked> {
     let library = {
         let mut conn = deps.pool.acquire().await?;
@@ -563,16 +566,20 @@ async fn look(
     looked.view.seasons = seasons.into_iter().collect();
     let row = as_import(&looked.library, kind, tmdb, &known, season.filter(|_| show));
     let names: Option<(Title, Record)> = title_of(deps, &row).await?.ok();
-    let templates = conventions(&deps.pool).await?;
-    let ctx = names.as_ref().map(|(title, record)| name::Context {
-        row: &row,
-        title,
-        record,
-        conventions: &templates,
-        editions: &deps.editions,
-        destinations: &looked.library.definition.destinations,
-        found: &found,
-    });
+    // A manager that does not say how it names files: the files are listed, none with a new name.
+    let templates = conventions(deps, show, renames).await?;
+    let ctx = match (&names, &templates) {
+        (Some((title, record)), Ok(templates)) => Some(name::Context {
+            row: &row,
+            title,
+            record,
+            conventions: templates,
+            editions: &deps.editions,
+            destinations: &looked.library.definition.destinations,
+            found: &found,
+        }),
+        _ => None,
+    };
     let full = |below: &str| format!("{}/{below}", folder.root);
     let mut listed = 0;
     let mut files = Vec::new();
@@ -598,6 +605,8 @@ async fn look(
         f.cut_label = (!show && cut.marked).then(|| cut.label.clone());
         let proposed = if show && (its.is_none() || f.episodes.is_empty()) {
             Err(NO_EPISODE.to_string())
+        } else if let Err(wait) = &templates {
+            Err(wait.reason.clone())
         } else {
             proposal(&f, &title, ctx.as_ref())
         };
@@ -965,7 +974,8 @@ pub async fn ask(
     if named.is_empty() || ask.files.len() > FILES || named.len() != ask.files.len() {
         return Err(AppError::bad_request("Choose 1 to 500 files, each once."));
     }
-    let looked = look(deps, library, kind, ask.tmdb, ask.season).await?;
+    let renames = (!delete).then_some(actor);
+    let looked = look(deps, library, kind, ask.tmdb, ask.season, renames).await?;
     if !(if delete {
         looked.view.can_delete
     } else {

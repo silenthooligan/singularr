@@ -52,7 +52,7 @@ fn signing_credentials_are_optional_distinct_and_write_only() {
 
 #[test]
 fn every_type_describes_its_fields_and_its_secrets_are_write_only() {
-    assert_eq!(ChannelType::ALL.len(), 8);
+    assert_eq!(ChannelType::ALL.len(), 9);
     for kind in ChannelType::ALL {
         assert_eq!(ChannelType::parse(kind.as_str()), Some(kind));
         assert_eq!(
@@ -118,6 +118,29 @@ fn journal_kinds_map_to_events() {
             None,
         ),
         ("request_status_changed", json!({"to": "approved"}), None),
+        // A request of the portal: new when it stays here, approved out of its own first word.
+        (
+            "request_intent_shadowed",
+            json!({"native": true}),
+            Some("request.created"),
+        ),
+        ("request_intent_shadowed", json!({"native": false}), None),
+        ("request_intent_shadowed", none.clone(), None),
+        (
+            "request_status_changed",
+            json!({"from": "requested", "to": "approved"}),
+            Some("request.approved"),
+        ),
+        (
+            "request_status_changed",
+            json!({"from": "failed", "to": "approved"}),
+            None,
+        ),
+        (
+            "request_status_changed",
+            json!({"from": "requested", "to": "available"}),
+            Some("request.available"),
+        ),
         (
             "request_status_changed",
             json!({"to": "declined"}),
@@ -488,6 +511,7 @@ fn a_stored_secret_stays_with_the_destination_it_was_saved_for() {
             ("telegram", vec![]),
             ("pushover", vec![]),
             ("gotify", vec!["server"]),
+            ("push", vec!["endpoint"]),
         ]
     );
     let check = |kind, sent: Value, stored: Option<&Checked>| {

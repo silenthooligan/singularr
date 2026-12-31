@@ -1404,6 +1404,9 @@ pub fn summary(e: &Event, names: &Names) -> String {
                 format!("Changed: {}", and(&what))
             }
         }
+        "notification_channel_removed" if b["gone"] == true => {
+            "Removed: notifications were turned off on the device".to_string()
+        }
         "notification_channel_removed" => "Deleted".to_string(),
         "notification_delivery_requeued" => "Queued a webhook replay".to_string(),
         "notification_channel_tested" => {

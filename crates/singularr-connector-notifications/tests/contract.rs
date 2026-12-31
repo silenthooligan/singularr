@@ -3,9 +3,9 @@ use serde_json::{Value, json};
 use singularr_connector_notifications::{ChannelType, Draft, test_notice};
 
 #[test]
-fn panel_order_and_the_eight_formats_are_stable() {
+fn panel_order_and_the_nine_formats_are_stable() {
     let expected = [
-        "slack", "discord", "email", "webhook", "ntfy", "telegram", "pushover", "gotify",
+        "slack", "discord", "email", "webhook", "ntfy", "telegram", "pushover", "gotify", "push",
     ];
     assert_eq!(ChannelType::ALL.map(ChannelType::as_str), expected);
     for (kind, id) in ChannelType::ALL.into_iter().zip(expected) {
@@ -26,6 +26,24 @@ fn panel_order_and_the_eight_formats_are_stable() {
             };
             assert!(subject.contains("Desk <1>") && text.contains("Desk <1>"));
             assert!(html.contains("Desk &lt;1&gt;") && !html.contains("Desk <1>"));
+            continue;
+        }
+        if kind == ChannelType::Push {
+            let Draft::Push {
+                title,
+                body,
+                path,
+                urgent,
+            } = draft
+            else {
+                panic!("a device's notice expected")
+            };
+            assert_eq!(title, "Test message: Desk <1>");
+            assert!(body.contains("Type: Device"));
+            assert_eq!(
+                (path.as_str(), urgent),
+                ("settings#tab=notifications", false)
+            );
             continue;
         }
         let Draft::Post(body) = draft else {
@@ -54,7 +72,7 @@ fn panel_order_and_the_eight_formats_are_stable() {
             ChannelType::Telegram => assert_eq!(body["parse_mode"], "HTML"),
             ChannelType::Pushover => assert_eq!(body["html"], 1),
             ChannelType::Gotify => assert!(body["message"].is_string()),
-            ChannelType::Email => unreachable!(),
+            ChannelType::Email | ChannelType::Push => unreachable!(),
         }
     }
 }

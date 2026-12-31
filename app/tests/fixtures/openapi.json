@@ -11304,7 +11304,7 @@
         "operationId": "naming_get",
         "responses": {
           "200": {
-            "description": "`{editable, version, conventions: [{kind, label, template, preset, rev}], tokens: [{token, label, kinds}], presets: [{id, label, templates, dropped, readAt}]}`. A manager's preset has `readAt` when its naming is an answer older than a minute: the manager did not answer now",
+            "description": "`{editable, version, conventions: [{kind, label, template, preset, rev, colon}], tokens: [{token, label, kinds}], presets: [{id, label, templates, dropped, colon, colonUnmatched, readAt}]}`. `colon` is what a colon in a title becomes: smart, delete, dash, spaceDash or spaceDashSpace. A manager's preset has its own `colon` (`colonUnmatched` when the manager writes a text of its own, which smart stands in for), and `readAt` when its naming is an answer older than a minute: the manager did not answer now. Singularr's presets have no `colon`: they keep the convention's",
             "content": {
               "application/json": {
                 "schema": {
@@ -11335,7 +11335,7 @@
         "operationId": "naming_presets",
         "responses": {
           "200": {
-            "description": "`{presets: [{id, label, templates: {movieFolder, movieFile, seriesFolder, seasonFolder, episodeFile}, dropped, readAt}]}`; `readAt` as in `GET /api/v1/naming`",
+            "description": "`{presets: [{id, label, templates: {movieFolder, movieFile, seriesFolder, seasonFolder, episodeFile}, dropped, colon, colonUnmatched, readAt}]}`; `colon`, `colonUnmatched` and `readAt` as in `GET /api/v1/naming`",
             "content": {
               "application/json": {
                 "schema": {
@@ -11376,7 +11376,7 @@
         },
         "responses": {
           "200": {
-            "description": "`{kind, template, unknown, source, items: [{title, titleId, current, result, matches}], mismatches: {count, checked, total, next, items}, formats}`. `source` is `library`, or `samples` when the library holds no name of the kind: the items are then the product's sample titles, with `current`, `titleId` and `matches` null. `count` of the `checked` names differ; `total` is the library's names of the kind (null for a part, with `after`); `next` is the `after` of the next part (null at the end, and for the sample). `formats`, when the template names custom formats: `{read, unread: [{id, name}], old: [{id, name, readAt}]}`: the managers that never said which formats they name, and those whose formats are an answer older than a minute (they did not answer now)",
+            "description": "`{kind, template, colon, unknown, source, items: [{title, titleId, current, result, matches}], mismatches: {count, checked, total, next, items}, formats}`. `colon` is the rule the names were written by. `source` is `library`, or `samples` when the library holds no name of the kind: the items are then the product's sample titles, with `current`, `titleId` and `matches` null. `count` of the `checked` names differ; `total` is the library's names of the kind (null for a part, with `after`); `next` is the `after` of the next part (null at the end, and for the sample). `formats`, when the template names custom formats: `{read, unread: [{id, name}], old: [{id, name, readAt}]}`: the managers that never said which formats they name, and those whose formats are an answer older than a minute (they did not answer now)",
             "content": {
               "application/json": {
                 "schema": {
@@ -11386,7 +11386,7 @@
             }
           },
           "400": {
-            "description": "a template over `TEMPLATE_MAX` characters",
+            "description": "a template over `TEMPLATE_MAX` characters, or a `colon` that is no rule",
             "content": {
               "application/json": {
                 "schema": {
@@ -11441,7 +11441,7 @@
         "tags": [
           "policy"
         ],
-        "summary": "Save the template of one kind of name. A new version of the saved model; the policy in force\ndoes not change. The managers are asked afresh (at most once in `ASK_EVERY`): the kinds the\nsaved model names not yet are saved as they name them. A manager that does not answer in time\nis taken at its last answer, however old (the page says its age); a save that needs one that\nhas never answered is refused (503).",
+        "summary": "Save the template of one kind of name, and its colon rule when one is named. A new version\nof the saved model; the policy in force does not change. The managers are asked afresh (at\nmost once in `ASK_EVERY`): the kinds the\nsaved model names not yet are saved as they name them. A manager that does not answer in time\nis taken at its last answer, however old (the page says its age); a save that needs one that\nhas never answered is refused (503).",
         "description": "**Grant:** `settings`, or `settings` narrowed to `singularr: naming`.",
         "operationId": "naming_put",
         "parameters": [
@@ -11467,7 +11467,7 @@
         },
         "responses": {
           "200": {
-            "description": "The convention as saved, with `version`",
+            "description": "The convention as saved, with `version`. A manager's preset is kept as the convention's `preset` only with the manager's own colon rule",
             "content": {
               "application/json": {
                 "schema": {
@@ -11477,6 +11477,7 @@
             }
           },
           "400": {
+            "description": "a template no name can be written from, or a `colon` that is no rule",
             "content": {
               "application/json": {
                 "schema": {
@@ -11975,6 +11976,123 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/notifications/devices": {
+      "post": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "Turn a device's notices on, from its own browser: `endpoint` and `keys` are its push\nsubscription's. The device becomes a channel of the type `push`: its events are changed, it\nis tested and it is removed as any other. 200 for a device that is on already: it keeps its\nname and its events.",
+        "description": "**Grant:** the owner's alone. A device is turned on from its own browser.",
+        "operationId": "add_device",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "It was on already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelView"
+                }
+              }
+            }
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelView"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Nothing was saved: why, by key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChannelRefused"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/notifications/devices/key": {
+      "get": {
+        "tags": [
+          "notifications"
+        ],
+        "summary": "The key a browser subscribes a device with. The installation has one, made when it is first\nasked for.",
+        "description": "**Grant:** the owner's alone. A device is turned on from its own browser.",
+        "operationId": "device_key",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceKeyView"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
             "content": {
               "application/json": {
                 "schema": {
@@ -31705,6 +31823,72 @@
           }
         }
       },
+      "DeviceInput": {
+        "type": "object",
+        "description": "A device to send notices to: what the browser's push subscription holds, and a name.",
+        "required": [
+          "endpoint",
+          "keys",
+          "name",
+          "origin"
+        ],
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "description": "The address its push service gave it (`PushSubscription.endpoint`)."
+          },
+          "events": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The events it is told about. Left out: what waits for someone and what broke. A device\nthat is on already keeps its own."
+          },
+          "keys": {
+            "$ref": "#/components/schemas/DeviceKeysInput"
+          },
+          "name": {
+            "type": "string",
+            "description": "`Chrome on Windows`."
+          },
+          "origin": {
+            "type": "string",
+            "description": "The address of the page it is turned on from (`location.origin`)."
+          }
+        }
+      },
+      "DeviceKeyView": {
+        "type": "object",
+        "description": "What a browser subscribes a device with.",
+        "required": [
+          "publicKey"
+        ],
+        "properties": {
+          "publicKey": {
+            "type": "string",
+            "description": "The installation's public push key (`applicationServerKey`): 65 bytes in base64url."
+          }
+        }
+      },
+      "DeviceKeysInput": {
+        "type": "object",
+        "description": "The keys of a browser's subscription, as it writes them (base64url).",
+        "required": [
+          "p256dh",
+          "auth"
+        ],
+        "properties": {
+          "auth": {
+            "type": "string"
+          },
+          "p256dh": {
+            "type": "string"
+          }
+        }
+      },
       "DiffCounts": {
         "type": "object",
         "description": "How many copies differ from the arr's reading, by kind of difference.",
@@ -43666,6 +43850,13 @@
             "format": "int64",
             "description": "Check the whole library a part at a time: the names after this cursor, in their order (0\nfor the first part, then the last part's `mismatches.next`). Left out: a sample."
           },
+          "colon": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The colon rule to write the names by: smart, delete, dash, spaceDash or spaceDashSpace.\nLeft out: the saved convention's rule, else the manager's as last read, else smart."
+          },
           "fresh": {
             "type": "boolean",
             "description": "Ask the managers for their custom formats now, not from what is kept (Retry)."
@@ -43701,6 +43892,13 @@
           "template"
         ],
         "properties": {
+          "colon": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What a colon in a title becomes: smart, delete, dash, spaceDash or spaceDashSpace. Left\nout: the convention's rule stays."
+          },
           "preset": {
             "type": [
               "string",
@@ -62686,6 +62884,10 @@
           "fields"
         ],
         "properties": {
+          "device": {
+            "type": "boolean",
+            "description": "Turned on from the device itself (`POST /api/v1/notifications/devices`), by no form."
+          },
           "fields": {
             "type": "array",
             "items": {
@@ -62697,7 +62899,7 @@
           },
           "type": {
             "type": "string",
-            "description": "`slack`, `discord`, `email`, `webhook`, `ntfy`, `telegram`, `pushover`, `gotify`."
+            "description": "`slack`, `discord`, `email`, `webhook`, `ntfy`, `telegram`, `pushover`, `gotify`, `push`."
           }
         }
       },
@@ -64411,7 +64613,7 @@
     },
     {
       "name": "notifications",
-      "description": "Channels (Slack, Discord, email, webhooks, ntfy, Telegram, Pushover, Gotify), the events they subscribe to, and what was sent to them"
+      "description": "Channels (Slack, Discord, email, webhooks, ntfy, Telegram, Pushover, Gotify, devices), the events they subscribe to, and what was sent to them"
     },
     {
       "name": "stats",

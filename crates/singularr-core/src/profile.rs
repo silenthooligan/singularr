@@ -678,6 +678,93 @@ pub enum NameKind {
     EpisodeFile,
 }
 
+/// What a colon in a title becomes in a name: the managers' colon replacement, by their own
+/// names for it. A name never holds a colon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Colon {
+    /// `: ` becomes ` - `, a colon alone `-`.
+    #[default]
+    Smart,
+    /// Left out.
+    Delete,
+    /// `-`.
+    Dash,
+    /// ` -`.
+    SpaceDash,
+    /// ` - `.
+    SpaceDashSpace,
+}
+
+impl Colon {
+    pub const ALL: [Colon; 5] = [
+        Colon::Smart,
+        Colon::Delete,
+        Colon::Dash,
+        Colon::SpaceDash,
+        Colon::SpaceDashSpace,
+    ];
+
+    /// Its name in the saved model and the API: Radarr's own word for it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Colon::Smart => "smart",
+            Colon::Delete => "delete",
+            Colon::Dash => "dash",
+            Colon::SpaceDash => "spaceDash",
+            Colon::SpaceDashSpace => "spaceDashSpace",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Colon> {
+        Colon::ALL.into_iter().find(|c| c.id() == id)
+    }
+
+    /// A manager's own word for its rule: Radarr's name, Sonarr's number. `None` for one that
+    /// has no match here, Sonarr's own replacement text (5) among them.
+    pub fn from_manager(said: &str) -> Option<Colon> {
+        match said.trim() {
+            "0" => Some(Colon::Delete),
+            "1" => Some(Colon::Dash),
+            "2" => Some(Colon::SpaceDash),
+            "3" => Some(Colon::SpaceDashSpace),
+            "4" => Some(Colon::Smart),
+            word => Colon::ALL
+                .into_iter()
+                .find(|c| c.id().eq_ignore_ascii_case(word)),
+        }
+    }
+
+    pub fn is_smart(&self) -> bool {
+        *self == Colon::Smart
+    }
+
+    /// A value with its colons written by this rule.
+    pub fn write(self, value: &str) -> String {
+        match self {
+            Colon::Smart => value.replace(": ", " - ").replace(':', "-"),
+            Colon::Delete => value.replace(':', ""),
+            Colon::Dash => value.replace(':', "-"),
+            Colon::SpaceDash => value.replace(':', " -"),
+            Colon::SpaceDashSpace => value.replace(':', " - "),
+        }
+    }
+}
+
+impl Serialize for Colon {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.id())
+    }
+}
+
+/// A rule this version does not know (a model saved by a later one) reads as smart: the model
+/// stays readable, and the name stays without a colon.
+impl<'de> Deserialize<'de> for Colon {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Colon, D::Error> {
+        let id = String::deserialize(d)?;
+        Ok(Colon::from_id(&id).unwrap_or_default())
+    }
+}
+
 /// One naming convention: a template for one kind of name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -689,6 +776,10 @@ pub struct Convention {
     pub preset: Option<String>,
     #[serde(default)]
     pub rev: u32,
+    /// What a colon in a value becomes. A model saved before the rule has none: smart, the
+    /// one rule there was.
+    #[serde(default, skip_serializing_if = "Colon::is_smart")]
+    pub colon: Colon,
 }
 
 /// Everything a person edits: lists, advanced rules, profiles, the protections the policy

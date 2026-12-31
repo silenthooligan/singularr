@@ -182,15 +182,28 @@ pub fn same_edition(cut: Option<&str>, shown: Option<&str>) -> bool {
     norm(cut) == norm(shown)
 }
 
-/// The edition a placed movie file's name gives Plex: its cut's label as the name carries it
-/// (`convention::clean`: `:` becomes `-`, `/` `+`, and so on), unless the cut is the default
-/// edition, which the name leaves out (`name::facts_of`) and Plex shows as none.
-fn named_edition(f: &FileRow, default: &str) -> Option<String> {
+/// Whether Plex's edition title is the cut's label as a file's name carries it: none for none,
+/// else the label cleaned as a part of a name (`convention::clean_as`: `/` becomes `+`, and so
+/// on). A colon is written by the convention's rule, and the file may have been named under
+/// another rule than the one in force now, so the label as any rule writes it is the same
+/// edition.
+pub fn same_named_edition(label: Option<&str>, shown: Option<&str>) -> bool {
+    match label {
+        None => same_edition(None, shown),
+        Some(label) => singularr_core::profile::Colon::ALL.iter().any(|rule| {
+            let named = singularr_core::convention::clean_as(label, *rule);
+            same_edition(Some(&named), shown)
+        }),
+    }
+}
+
+/// The cut's label a placed movie file's name carries, unless the cut is the default edition,
+/// which the name leaves out (`name::facts_of`) and Plex shows as none.
+fn edition_label<'a>(f: &'a FileRow, default: &str) -> Option<&'a str> {
     f.cut
         .as_deref()
         .filter(|cut| *cut != default)
         .and(f.cut_label.as_deref())
-        .map(singularr_core::convention::clean)
 }
 
 /// The folder of a placed file as the workspace placed it.
@@ -414,7 +427,7 @@ pub(super) async fn placed(
             }) => {
                 if !row.show()
                     && server.names_editions()
-                    && !same_edition(named_edition(f, &default).as_deref(), shown.as_deref())
+                    && !same_named_edition(edition_label(f, &default), shown.as_deref())
                 {
                     edition = true;
                     continue;
@@ -1043,5 +1056,18 @@ mod tests {
         assert!(!same_edition(Some("Director's Cut"), None));
         assert!(!same_edition(None, Some("Extended")));
         assert!(!same_edition(Some("Director's Cut"), Some("Extended")));
+        // A label with a colon is the same edition however the name's colon rule wrote it (#778).
+        let label = Some("Final Cut: Remastered");
+        for shown in [
+            "Final Cut - Remastered",
+            "Final Cut Remastered",
+            "final cut- remastered",
+        ] {
+            assert!(same_named_edition(label, Some(shown)), "{shown}");
+        }
+        assert!(!same_named_edition(label, Some("Final Cut")));
+        assert!(!same_named_edition(label, None));
+        assert!(same_named_edition(None, Some(" ")));
+        assert!(same_named_edition(Some("A/B"), Some("a+b")));
     }
 }

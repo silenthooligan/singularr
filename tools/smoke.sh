@@ -10,13 +10,14 @@
 # volume at /data. The doctor's write must land in that volume. With an image it also starts the
 # same image without a proxy, where the owner signs in with a password: the first owner with the
 # setup code the start printed, the returning owner, sign-out, and the recovery with
-# `singularrd reset-password`. And it starts the
-# same image as Singularr Requests (SINGULARR_FACE=requests) on the role of
-# deploy/requests-role.sql. The full process creates that role at its start. Its password reaches
-# the database as a SCRAM verifier: no statement the database logs holds it. The check then sees
-# that the portal serves its pages, knows no owner route and
-# refuses to start with an engine key. Everything it starts is stopped and removed when the
-# script ends.
+# `singularrd reset-password`. The image serves Singularr Requests itself, on a port of its own
+# (3001), as the role of deploy/requests-role.sql: the full process creates that role at its
+# start, and its password reaches the database as a SCRAM verifier, so no statement the database
+# logs holds it. The check sees that the site serves its pages there and knows no owner route,
+# and that the workspace's port knows none of the site's. Then it starts the same image as
+# Singularr Requests alone (SINGULARR_FACE=requests), a process of its own on the same role, with
+# the same checks, and sees it refuse to start with an engine key. Everything it starts is
+# stopped and removed when the script ends.
 #
 #   SMOKE_IMAGE=<image> tools/smoke.sh
 #       the image as built: a throwaway PostgreSQL container and the image on a network of
@@ -112,6 +113,7 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
     --read-only --tmpfs /tmp:size=64m -v "$DATA:/data" \
     -e DATABASE_URL="postgres://singularr:$PASS@$ID-pg:5432/singularr" \
     -e SINGULARR_REQUESTS_DB_PASSWORD="$FACE_PASS" \
+    -e SINGULARR_REQUESTS_PUBLIC_URL=https://requests.example.org \
     -e SINGULARR_OWNER_EMAILS=owner@example.com -e SINGULARR_TRUSTED_PROXY_IPS=127.0.0.1 \
     -e SINGULARR_EDGE_TOKEN="$TOKEN" -e SINGULARR_SYNC_ENABLED=false -e RUST_LOG=info \
     -e RADARR_URL=http://127.0.0.1:9 -e SONARR_URL=http://127.0.0.1:9 \
@@ -227,6 +229,17 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
       echo "ok    doctor, $what: ${line#*: }"
     else
       echo "FAIL  doctor, $what: $(grep -E "^[A-Z]+ +$what: " <<<"$doctor_out" || echo "no line")"; fail=1
+    fi
+  done
+  # The request site this process serves: the doctor says where, lists the proxies it believes
+  # (the workspace's, since the site has none of its own here) and signs in as the site does.
+  for said in "Request site: Served by this process on 0.0.0.0:3001 for https://requests.example.org" \
+      "Request site proxies: 127.0.0.1" \
+      "Request site: Its database login reads its views and makes its inserts, and no more"; do
+    if grep -qE "^OK +${said//./\\.}" <<<"$doctor_out"; then
+      echo "ok    doctor, $said"
+    else
+      echo "FAIL  doctor, no line: $said; it said: $(grep -E "^[A-Z]+ +Request site" <<<"$doctor_out" || echo "nothing of the request site")"; fail=1
     fi
   done
   # What the process wrote is in the volume: another container that mounts it read-only finds
@@ -553,7 +566,42 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   fi
 fi
 
-# Singularr Requests, the same image as the public face (image mode only).
+# Singularr Requests (image mode only): served by the full process on its own port, then by the
+# same image as a process of its own.
+site_check() { # label, curl container, name, expected status, needle or "", curl args...
+  local label="$1" box="$2" name="$3" want="$4" needle="$5"; shift 5
+  local body status
+  body="$(docker exec "$box" curl -sS -o - -w '\n%{http_code}' "$@" || true)"
+  status="${body##*$'\n'}"
+  body="${body%$'\n'*}"
+  if [ "$status" != "$want" ]; then
+    echo "FAIL  $label $name: status $status, wanted $want"; fail=1; return
+  fi
+  if [ -n "$needle" ] && ! grep -qF -- "$needle" <<<"$body"; then
+    echo "FAIL  $label $name: the answer does not contain: $needle"; fail=1; return
+  fi
+  echo "ok    $label $name"
+}
+# What the site answers, and what it does not: the same list for both ways of serving it.
+site_checks() { # label, curl container, the site's address there
+  local label="$1" box="$2" F="$3"
+  local -a c=(site_check "$label" "$box")
+  "${c[@]}" "healthz" 200 "ok" "$F/healthz"
+  "${c[@]}" "readyz, the views are readable" 200 "ready" "$F/readyz"
+  "${c[@]}" "discover, not signed in" 303 "" "$F/"
+  "${c[@]}" "sign-in page" 200 "Sign in with Plex" "$F/signin"
+  "${c[@]}" "stylesheet with the tokens" 200 "--mq-accent" "$F/assets/requests.css"
+  "${c[@]}" "no owner api, even as the owner" 404 "" "${OWNER[@]}" "$F/api/v1/whoami"
+  "${c[@]}" "no owner Plex connection" 404 "" "${OWNER[@]}" "$F/api/v1/integrations/plex/connection"
+  "${c[@]}" "no owner wizard state" 404 "" "${OWNER[@]}" "$F/api/v1/setup"
+  "${c[@]}" "no owner pages" 404 "" "${OWNER[@]}" "$F/settings"
+  "${c[@]}" "no metrics" 404 "" "$F/metrics"
+  "${c[@]}" "no api reference" 404 "" "$F/api/docs"
+  "${c[@]}" "no server functions" 404 "" -X POST "${OWNER[@]}" "$F/sfn/shell"
+  # A form is read only from a signed-in viewer: without a session it goes to the sign-in,
+  # 4K or not (that 4K is refused, the database test of the portal holds).
+  "${c[@]}" "a form without a session goes to the sign-in" 303 "" -X POST -H "sec-fetch-site: same-origin" -d "is4k=true" "$F/movie/603/request"
+}
 if [ -n "${SMOKE_IMAGE:-}" ]; then
   FACE_SECRET="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   # The role the file creates (an installation may keep an older name). The full process
@@ -575,6 +623,18 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   else
     echo "FAIL  the portal role's password is no SCRAM-SHA-256 verifier: $stored"; fail=1
   fi
+  # The full process serves the site on its own port. No session secret was given: it is the
+  # one derived from the installation's key. The start says where the site listens.
+  site_line="Singularr Requests is listening on http://0.0.0.0:3001 for https://requests.example.org"
+  if grep -qF -- "$site_line" <<<"$app_log"; then
+    echo "ok    site the full process serves it: $site_line"
+  else
+    echo "FAIL  the full process's log has no line: $site_line"; fail=1
+  fi
+  site_checks site "$ID-curl" "http://127.0.0.1:3001"
+  # The two ports stay apart the other way too: the workspace's port does not serve the site's
+  # stylesheet, a route the site alone has.
+  check "site its stylesheet is not on the workspace's port" 404 "" "$BASE/assets/requests.css"
   face_env=(-e SINGULARR_FACE=requests
     -e SINGULARR_REQUESTS_DATABASE_URL="postgres://$FACE_ROLE:$FACE_PASS@$ID-pg:5432/singularr"
     -e SINGULARR_REQUESTS_SESSION_SECRET="$FACE_SECRET"
@@ -599,36 +659,7 @@ if [ -n "${SMOKE_IMAGE:-}" ]; then
   if [ "$face_up" != 1 ]; then
     echo "FAIL  the request face did not come up; its log:"; docker logs "$FACE" 2>&1 | tail -20; fail=1
   else
-    face_check() { # name, expected status, needle or "", curl args...
-      local name="$1" want="$2" needle="$3"; shift 3
-      local body status
-      body="$(docker exec "$ID-face-curl" curl -sS -o - -w '\n%{http_code}' "$@" || true)"
-      status="${body##*$'\n'}"
-      body="${body%$'\n'*}"
-      if [ "$status" != "$want" ]; then
-        echo "FAIL  face $name: status $status, wanted $want"; fail=1; return
-      fi
-      if [ -n "$needle" ] && ! grep -qF -- "$needle" <<<"$body"; then
-        echo "FAIL  face $name: the answer does not contain: $needle"; fail=1; return
-      fi
-      echo "ok    face $name"
-    }
-    F="http://127.0.0.1:3000"
-    face_check "healthz" 200 "ok" "$F/healthz"
-    face_check "readyz, the views are readable" 200 "ready" "$F/readyz"
-    face_check "discover, not signed in" 303 "" "$F/"
-    face_check "sign-in page" 200 "Sign in with Plex" "$F/signin"
-    face_check "stylesheet with the tokens" 200 "--mq-accent" "$F/assets/requests.css"
-    face_check "no owner api, even as the owner" 404 "" "${OWNER[@]}" "$F/api/v1/whoami"
-    face_check "no owner Plex connection" 404 "" "${OWNER[@]}" "$F/api/v1/integrations/plex/connection"
-    face_check "no owner wizard state" 404 "" "${OWNER[@]}" "$F/api/v1/setup"
-    face_check "no owner pages" 404 "" "${OWNER[@]}" "$F/settings"
-    face_check "no metrics" 404 "" "$F/metrics"
-    face_check "no api reference" 404 "" "$F/api/docs"
-    face_check "no server functions" 404 "" -X POST "${OWNER[@]}" "$F/sfn/shell"
-    # A form is read only from a signed-in viewer: without a session it goes to the sign-in,
-    # 4K or not (that 4K is refused, the database test of the portal holds).
-    face_check "a form without a session goes to the sign-in" 303 "" -X POST -H "sec-fetch-site: same-origin" -d "is4k=true" "$F/movie/603/request"
+    site_checks face "$ID-face-curl" "http://127.0.0.1:3000"
     face_state="$(wait_healthy "$FACE")"
     if [ "$face_state" = healthy ]; then
       echo "ok    face Docker reports the container healthy"
@@ -776,6 +807,10 @@ fi
 # The most connections the server holds, printed at the start of its owner runtime (#250): the
 # default install without a Plex server, from the pools the start opened (lifecycle::pools).
 app_pools="database pools: main 10, fenced 10, authority 1, runtime 16; at most 37 connections"
+# With an image the server serves Singularr Requests itself: the site's pool, at its default.
+if [ -n "${SMOKE_IMAGE:-}" ]; then
+  app_pools="database pools: main 10, fenced 10, authority 1, runtime 16, requests 5; at most 42 connections"
+fi
 if grep -qF -- "$app_pools" "$LOG"; then
   echo "ok    pool line: $app_pools"
 else

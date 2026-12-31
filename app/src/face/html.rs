@@ -136,7 +136,7 @@ fn document(title: &str, nav: &str, main: &str, signin: bool) -> String {
 <link rel="icon" href="/brand/favicon.ico" sizes="48x48">
 <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
-<link rel="manifest" href="/manifest.webmanifest">
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
 <link rel="stylesheet" href="/assets/requests.css?v=signin-280">
 </head>
 <body>

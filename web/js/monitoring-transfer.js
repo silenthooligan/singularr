@@ -57,6 +57,8 @@
         .map(([what,n])=>html`<li><strong>${many(n,'title')}</strong> · ${what}</li>`)}</ul></section>`:'';
     };
     const text = (v, empty) => v===true?'On':v===false?'Off':empty;
+    // The manager whose naming Singularr saves as its own with the first confirmed move.
+    const named = manager => html`<p data-naming>New files are named as ${manager} names them. Change it in Rules, Naming.</p>`;
     const key = row => [row.tmdb,row.season,row.episode].join('/');
     async function review(action) {
       const restore = !!action.restore, finalize=!!action.finalize;
@@ -93,6 +95,7 @@
         })}
         </tbody></table></div>
         ${finalize?'':keeps(plan.own||[])}
+        ${!restore&&plan.naming?named(plan.naming):''}
         <p>Files, manager settings, lists, exclusions, naming and history stay in place. No search or download starts here.</p>
         <label class="mt-ack"><input type="checkbox" data-paused> ${finalize?'I understand that this recovery option will be removed.':'I checked both queues and paused competing automation and imports.'}</label>
         <div class="mq-row"><button type="button" class="mq-btn" data-back>Back</button>
@@ -164,7 +167,7 @@
         batches.push({titles,size:titles.length});
       }
       const plans = [], left = [], notes = [], bare = [], own = [], chosen = profiles();
-      let on = 0, off = 0, destination = library.name, profile = '';
+      let on = 0, off = 0, destination = library.name, profile = '', naming = '';
       const read = await each('Reading '+type,'titles',batches,async batch=>{
         const {ok,data} = await ask({manager,titles:batch.titles,partial:true,profiles:chosen}).then(r=>({...r,data:r.data||{}}));
         if (!ok) return data.detail || 'Could not read monitoring. Try again.';
@@ -186,6 +189,7 @@
         });
         destination = data.destination;
         profile = data.profile;
+        naming = data.naming || naming;
         plans.push({sources,revision:data.revision,size:sources.length});
         return '';
       });
@@ -205,6 +209,7 @@
         ${count?keeps(own):''}
         ${left.length?html`<section data-left><h4>${many(left.length,'title')} staying with ${type}</h4>${plainList(left,'Reason')}</section>`:''}
         ${notes.length?html`<section data-notes><h4>Changes to know about</h4>${plainList(notes,'Change')}</section>`:''}
+        ${count&&naming?named(naming):''}
         <p>Files, manager settings, lists, exclusions, naming and history stay in place. No search or download starts here.</p>
         ${count?html`<label class="mt-ack"><input type="checkbox" data-paused> I checked both queues and paused competing automation and imports.</label>`:''}
         <div class="mq-row"><button type="button" class="mq-btn" data-back>Back</button>

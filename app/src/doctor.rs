@@ -6,7 +6,8 @@
 
 use singularr::catalog::folders;
 use singularr::core::config::{
-    Config, FACE_PROXIES_VAR, Face, Integration, ProcessEnv, RequestsFaceConfig, redact_url,
+    Config, FACE_PROXIES_VAR, Face, Integration, ProcessEnv, RequestsFaceConfig, RequestsSite,
+    redact_url,
 };
 use singularr::core::identity::Edge;
 use singularr::core::outbound::Outbound;
@@ -301,6 +302,67 @@ async fn portal_role(report: &mut Report, pool: &sqlx::PgPool, config: &Config) 
     }
 }
 
+/// The request site inside this process: whether it is served, where, and whether its database
+/// login reads what the site needs.
+async fn request_site(report: &mut Report, pool: &sqlx::PgPool, config: &Config) {
+    let what = "Request site";
+    let site = match &config.requests_site {
+        RequestsSite::Off => {
+            report.line(
+                Level::Ok,
+                what,
+                "Not served (it has no address, or SINGULARR_REQUESTS_LISTEN is off)",
+                None,
+            );
+            return;
+        }
+        RequestsSite::NoLogin => {
+            report.line(
+                Level::Ok,
+                what,
+                "Not served by this process: it has an address and no database login here. Set SINGULARR_REQUESTS_DB_PASSWORD to serve it from this process (Singularr then makes and keeps the site's role)",
+                None,
+            );
+            return;
+        }
+        RequestsSite::Here(site) => site,
+    };
+    report.line(
+        Level::Ok,
+        what,
+        &format!(
+            "Served by this process on {} for {}",
+            site.listen,
+            redact_url(&site.public_url)
+        ),
+        None,
+    );
+    // The proxies the site believes for a visitor's address: its own list, or the workspace's
+    // when it has none.
+    proxies(
+        report,
+        "Request site proxies",
+        FACE_PROXIES_VAR,
+        &site.trusted_proxies,
+        "each peer is a client of its own, and every visitor behind an unlisted proxy is one",
+    );
+    match singularr::face::within::pool(site, pool) {
+        Ok(as_role) => {
+            match requests_store::face_ready(&as_role).await {
+                Ok(()) => report.line(
+                    Level::Ok,
+                    what,
+                    "Its database login reads its views and makes its inserts, and no more",
+                    None,
+                ),
+                Err(e) => report.line(Level::Fail, what, e.words(), None),
+            }
+            as_role.close().await;
+        }
+        Err(words) => report.line(Level::Fail, what, &words, None),
+    }
+}
+
 /// `singularrd doctor` in the portal's container (`SINGULARR_FACE=requests`): its configuration,
 /// its proxies, its database login and that login's grants, as its start and `/readyz` check them.
 async fn run_portal() -> ExitCode {
@@ -485,6 +547,7 @@ pub async fn run() -> ExitCode {
                 Err(words) => report.line(Level::Fail, "Database login", &words, None),
             }
             portal_role(&mut report, &pool, &config).await;
+            request_site(&mut report, &pool, &config).await;
             match db::pending_migrations(&pool).await {
                 Ok(pending) if pending.is_empty() => {
                     report.line(Level::Ok, "Migrations", "All applied", None)

@@ -736,6 +736,231 @@ pub struct PortalRoleConfig {
     pub password: Option<String>,
 }
 
+/// The variable that says where the request site listens inside the full process, or `off`.
+pub const REQUESTS_LISTEN_VAR: &str = "SINGULARR_REQUESTS_LISTEN";
+
+/// Where the request site listens inside the full process when [`REQUESTS_LISTEN_VAR`] is not
+/// set.
+pub const REQUESTS_LISTEN: &str = "0.0.0.0:3001";
+
+/// The request site inside the full process: the routes of Singularr Requests on a port of their
+/// own, so one container serves the workspace and the site. The address a visitor comes by
+/// decides at the proxy in front which port they reach; no header chooses between the two here.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RequestsSite {
+    /// The site has no address (`SINGULARR_REQUESTS_PUBLIC_URL`), or [`REQUESTS_LISTEN_VAR`] is
+    /// `off`.
+    Off,
+    /// The site has an address and this process no database login for it
+    /// (`SINGULARR_REQUESTS_DB_PASSWORD`, `SINGULARR_REQUESTS_DATABASE_URL`): a process of its own
+    /// serves it (`SINGULARR_FACE=requests`), or none does.
+    NoLogin,
+    /// This process serves it.
+    Here(SiteConfig),
+}
+
+/// What the request site inside the full process is served with.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SiteConfig {
+    /// Where it listens ([`REQUESTS_LISTEN_VAR`], [`REQUESTS_LISTEN`] when it is not set).
+    pub listen: std::net::SocketAddr,
+    /// Its public origin (`SINGULARR_REQUESTS_PUBLIC_URL`), no path.
+    pub public_url: String,
+    pub login: SiteLogin,
+    /// `SINGULARR_REQUESTS_SESSION_SECRET`. Unset, the secret derived from the installation's
+    /// key.
+    pub session_secret: Option<String>,
+    /// `SINGULARR_REQUESTS_TRUSTED_PROXY_IPS`. Unset, the workspace's proxies
+    /// (`SINGULARR_TRUSTED_PROXY_IPS`): one proxy in front of both is the common setup. On the
+    /// site a listed proxy names the client its limits count, and nobody's identity.
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+    pub db_max_connections: u32,
+}
+
+/// The request site's database login inside the full process. Never the owner's: the site reads
+/// its views and makes its inserts as the role of `deploy/requests-role.sql`, here too.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SiteLogin {
+    /// `SINGULARR_REQUESTS_DATABASE_URL`, as given.
+    Url(String),
+    /// The portal's role at the database of `DATABASE_URL`, with
+    /// `SINGULARR_REQUESTS_DB_PASSWORD`: the role the full process keeps at each start. `role`
+    /// unset: the role the script names.
+    Role {
+        role: Option<String>,
+        password: String,
+    },
+}
+
+/// No password is shown.
+impl fmt::Debug for SiteLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SiteLogin::Url(url) => write!(f, "Url({})", redact_url(url)),
+            SiteLogin::Role { role, .. } => write!(f, "Role({role:?})"),
+        }
+    }
+}
+
+/// No secret is shown.
+impl fmt::Debug for SiteConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SiteConfig")
+            .field("listen", &self.listen)
+            .field("public_url", &self.public_url)
+            .field("login", &self.login)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "set"),
+            )
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("db_max_connections", &self.db_max_connections)
+            .finish()
+    }
+}
+
+impl SiteConfig {
+    /// The site's configuration as its routes take it, with the session secret to use. Its
+    /// database address is the given one, or empty with the role's login: the pool is made from
+    /// [`SiteLogin`].
+    pub fn face(&self, config: &Config, session_secret: String) -> RequestsFaceConfig {
+        RequestsFaceConfig {
+            watch_region: config.watch_region.clone(),
+            database_url: match &self.login {
+                SiteLogin::Url(url) => url.clone(),
+                SiteLogin::Role { .. } => String::new(),
+            },
+            session_secret,
+            tmdb_token: config.tmdb_token.clone(),
+            public_url: self.public_url.clone(),
+            db_max_connections: self.db_max_connections,
+            http_timeout: config.bootstrap.http_timeout,
+            trusted_proxies: self.trusted_proxies.clone(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// The request site's public origin: `https://` and a host with no path, or a local `http://`
+/// address. `Err`: what is wrong with the one given.
+fn site_origin(given: &str) -> Result<String, String> {
+    let public_url = given.trim_end_matches('/').to_string();
+    let local = ["http://localhost", "http://127.0.0.1"]
+        .iter()
+        .any(|p| public_url == *p || public_url.starts_with(&format!("{p}:")));
+    let host = public_url
+        .strip_prefix("https://")
+        .filter(|h| !h.is_empty() && !h.contains(['/', '?', '#', '@', ' ']));
+    if host.is_none() && !local {
+        return Err(format!(
+            "`{public_url}` is not an https:// origin without a path"
+        ));
+    }
+    Ok(public_url)
+}
+
+/// The proxies in front of the request site ([`FACE_PROXIES_VAR`]); an entry that is no address
+/// is a warning. `None`: the variable is not set.
+fn site_proxies(env: &dyn Env, warnings: &mut Vec<String>) -> Option<Vec<std::net::IpAddr>> {
+    let listed = set(env, FACE_PROXIES_VAR)?;
+    for entry in listed.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        if entry.parse::<std::net::IpAddr>().is_err() {
+            warnings.push(format!(
+                "{FACE_PROXIES_VAR} holds `{entry}`, which is no address: it is left out"
+            ));
+        }
+    }
+    Some(singularr_platform::identity::parse_trusted(&listed))
+}
+
+/// The most connections the request site's pool holds (`SINGULARR_REQUESTS_DB_MAX_CONNECTIONS`).
+fn site_db_max(env: &dyn Env) -> u32 {
+    set(env, "SINGULARR_REQUESTS_DB_MAX_CONNECTIONS")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(5)
+        .clamp(2, 10)
+}
+
+/// The request site inside the full process ([`RequestsSite`]). `public_url`: the site's
+/// address as the workspace has it; `owner_proxies`: `SINGULARR_TRUSTED_PROXY_IPS` as written.
+/// A value written in an upgrade's old settings never stops the start: the site is then not
+/// served here, with a warning. [`REQUESTS_LISTEN_VAR`] is new with the site and must be an
+/// address or `off`.
+fn requests_site(
+    env: &dyn Env,
+    public_url: Option<&str>,
+    role: &PortalRoleConfig,
+    owner_proxies: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<RequestsSite, ConfigError> {
+    let listen = set(env, REQUESTS_LISTEN_VAR);
+    if listen
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("off"))
+    {
+        return Ok(RequestsSite::Off);
+    }
+    let listen = listen
+        .as_deref()
+        .unwrap_or(REQUESTS_LISTEN)
+        .parse::<std::net::SocketAddr>()
+        .map_err(|e| {
+            ConfigError::Invalid(
+                REQUESTS_LISTEN_VAR,
+                format!("it is not an address such as {REQUESTS_LISTEN}, or off: {e}"),
+            )
+        })?;
+    let Some(public_url) = public_url else {
+        if set(env, REQUESTS_LISTEN_VAR).is_some() {
+            warnings.push(format!(
+                "{REQUESTS_LISTEN_VAR} is set and the request site has no address (SINGULARR_REQUESTS_PUBLIC_URL): it is not served"
+            ));
+        }
+        return Ok(RequestsSite::Off);
+    };
+    let public_url = match site_origin(public_url) {
+        Ok(origin) => origin,
+        Err(why) => {
+            warnings.push(format!(
+                "SINGULARR_REQUESTS_PUBLIC_URL: {why}. The request site is not served by this process"
+            ));
+            return Ok(RequestsSite::Off);
+        }
+    };
+    let login = match (
+        set(env, "SINGULARR_REQUESTS_DATABASE_URL"),
+        role.password.as_ref(),
+    ) {
+        (Some(url), _) => SiteLogin::Url(url),
+        (None, Some(password)) => SiteLogin::Role {
+            role: role.role.clone(),
+            password: password.clone(),
+        },
+        (None, None) => return Ok(RequestsSite::NoLogin),
+    };
+    let session_secret = match set(env, "SINGULARR_REQUESTS_SESSION_SECRET") {
+        Some(given) if given.chars().count() < 32 => {
+            warnings.push(
+                "SINGULARR_REQUESTS_SESSION_SECRET is shorter than 32 characters: the secret derived from the installation's key is used instead"
+                    .to_string(),
+            );
+            None
+        }
+        given => given,
+    };
+    let trusted_proxies = site_proxies(env, warnings).unwrap_or_else(|| {
+        singularr_platform::identity::parse_trusted(owner_proxies.unwrap_or_default())
+    });
+    Ok(RequestsSite::Here(SiteConfig {
+        listen,
+        public_url,
+        login,
+        session_secret,
+        trusted_proxies,
+        db_max_connections: site_db_max(env),
+    }))
+}
+
 #[derive(Clone)]
 pub struct Config {
     /// The platform's part: the database, the instance file, the owners and the edge, the time
@@ -813,6 +1038,8 @@ pub struct Config {
     pub geoip: GeoIpConfig,
     pub guides: GuidesConfig,
     pub portal_role: PortalRoleConfig,
+    /// The request site inside this process.
+    pub requests_site: RequestsSite,
     pub sync: SyncConfig,
     /// Names of variables whose value was unusable, with the reason. Printed at startup.
     pub warnings: Vec<String>,
@@ -1096,32 +1323,13 @@ impl RequestsFaceConfig {
                 "it must be at least 32 characters (openssl rand -hex 32)".to_string(),
             ));
         }
-        let public_url = set(env, "SINGULARR_REQUESTS_PUBLIC_URL")
-            .ok_or(ConfigError::Missing("SINGULARR_REQUESTS_PUBLIC_URL"))?
-            .trim_end_matches('/')
-            .to_string();
-        let local = ["http://localhost", "http://127.0.0.1"]
-            .iter()
-            .any(|p| public_url == *p || public_url.starts_with(&format!("{p}:")));
-        let host = public_url
-            .strip_prefix("https://")
-            .filter(|h| !h.is_empty() && !h.contains(['/', '?', '#', '@', ' ']));
-        if host.is_none() && !local {
-            return Err(ConfigError::Invalid(
-                "SINGULARR_REQUESTS_PUBLIC_URL",
-                format!("`{public_url}` is not an https:// origin without a path"),
-            ));
-        }
+        let public_url = site_origin(
+            &set(env, "SINGULARR_REQUESTS_PUBLIC_URL")
+                .ok_or(ConfigError::Missing("SINGULARR_REQUESTS_PUBLIC_URL"))?,
+        )
+        .map_err(|why| ConfigError::Invalid("SINGULARR_REQUESTS_PUBLIC_URL", why))?;
         let mut warnings = Vec::new();
-        let listed = set(env, FACE_PROXIES_VAR).unwrap_or_default();
-        let trusted_proxies = singularr_platform::identity::parse_trusted(&listed);
-        for entry in listed.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            if entry.parse::<std::net::IpAddr>().is_err() {
-                warnings.push(format!(
-                    "{FACE_PROXIES_VAR} holds `{entry}`, which is no address: it is left out"
-                ));
-            }
-        }
+        let trusted_proxies = site_proxies(env, &mut warnings).unwrap_or_default();
         let http_timeout = seconds(env, "SINGULARR_HTTP_TIMEOUT_SECS", 15, 5, &mut warnings);
         Ok(RequestsFaceConfig {
             database_url,
@@ -1129,10 +1337,7 @@ impl RequestsFaceConfig {
             watch_region: watch_region(env),
             tmdb_token: set(env, "SINGULARR_TMDB_TOKEN"),
             public_url,
-            db_max_connections: set(env, "SINGULARR_REQUESTS_DB_MAX_CONNECTIONS")
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(5)
-                .clamp(2, 10),
+            db_max_connections: site_db_max(env),
             http_timeout,
             trusted_proxies,
             warnings,
@@ -2090,6 +2295,13 @@ impl Config {
         let whisper = whisper(env, &mut warnings);
         let ai = ai(env, &mut warnings);
         let own_access = own_access(env, &mut warnings);
+        let requests_site = requests_site(
+            env,
+            workspace.portal_url.as_deref(),
+            &portal_role,
+            bootstrap.trusted_proxies.as_deref(),
+            &mut warnings,
+        )?;
 
         Ok(Config {
             bootstrap,
@@ -2142,6 +2354,7 @@ impl Config {
             geoip,
             guides,
             portal_role,
+            requests_site,
             sync,
             warnings,
         })
@@ -2215,6 +2428,20 @@ impl fmt::Display for Config {
             f,
             "  SINGULARR_REQUESTS_DB_PASSWORD {}",
             secret(&self.portal_role.password)
+        )?;
+        writeln!(
+            f,
+            "  {REQUESTS_LISTEN_VAR}      {}",
+            match &self.requests_site {
+                RequestsSite::Off => "off (the request site is not served)".to_string(),
+                RequestsSite::NoLogin =>
+                    "not served by this process (it has no database login for the site)".to_string(),
+                RequestsSite::Here(site) => format!(
+                    "{} (the request site, for {})",
+                    site.listen,
+                    redact_url(&site.public_url)
+                ),
+            }
         )?;
         writeln!(f, "  SINGULARR_POLICY               {}", self.policy_path)?;
         writeln!(f, "  SINGULARR_EDITIONS             {}", self.editions_path)?;

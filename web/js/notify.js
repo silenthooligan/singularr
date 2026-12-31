@@ -3,7 +3,8 @@
    (GET /api/v1/notifications), so every form is drawn from that answer and a new type needs no
    change here. Secrets are write-only: a form shows whether one is set and sends it only when a new
    one is typed. A saved secret goes only to the destination it was saved for: once a destination
-   setting of a saved channel changes, each saved secret is asked for again. The demo draws an empty
+   setting of a saved channel changes, each saved secret is asked for again. A device turns itself on
+   from its own browser (js/device.js), so no form adds one. The demo draws an empty
    list with the types and events of data/notify.json and sends nothing.
 
    MQ.notify = { panel(slot) -> open(id), add() } */
@@ -19,6 +20,8 @@
 
   let data = null;
   let host = null;
+  /* This device (js/device.js): whether it is on, and which channel is its own. */
+  let here = null;
 
   const mono = label => html`<span class="st-mono">${fmt.initials(label).slice(0, 2)}</span>`;
   const typeOf = id => (data?.types || []).find(t => t.type === id);
@@ -36,6 +39,7 @@
     host = slot;
     try {
       data = await load();
+      here = await MQ.device.state(data.channels);
     } catch (e) {
       const restore = document.activeElement === $('[data-nt-log]', slot);
       slot.innerHTML = String(MQ.callout("Couldn't load Notifications", '', 'bad', html`<button type="button" class="mq-btn mq-btn--sm" data-nt-retry data-tip="${String(e.message || e)}">${icon('refresh', 'mq-icon--sm')}Retry</button>`));
@@ -155,14 +159,64 @@
     });
   }
 
+  /* This device: on or off, and why it cannot be. */
+  function drawDevice(el) {
+    const off = MQ.live ? '' : MQ.off();
+    const c = here.channel;
+    const state = here.blocked ? MQ.stateDot('failed', 'Blocked') : here.why ? '' : c?.state === 'failing' ? MQ.stateDot('failed', 'Failed') : here.on ? MQ.stateDot('ok', 'On') : MQ.stateDot('declined', 'Off');
+    const button = (key, label, cls = '') => html`<button type="button" class="mq-btn ${cls}" data-nt-here="${key}"${off}>${label}</button>`;
+    el.innerHTML = String(html`<div class="mq-panel nt-device">
+      ${icon('bell')}<div class="nt-device-words"><b>Notifications on this device</b><small>${here.why || here.name}</small></div>${state}
+      <div class="nt-device-actions">${MQ.device.install.offered() ? button('install', 'Install app') : ''}${here.why ? '' : here.on ? html`${button('test', 'Test')}${button('off', 'Turn off')}` : button('on', 'Turn on')}</div></div>`);
+  }
+
+  const HERE = {
+    async on() {
+      const why = await MQ.device.turnOn();
+      if (why === null) return;
+      if (why) MQ.toast(html`Not turned on <span class="muted">${why}</span>`, 'bad');
+      else MQ.toast('Notifications turned on', 'ok');
+    },
+    async off() {
+      const why = await MQ.device.turnOff(here.channel);
+      if (why) MQ.toast(html`Not turned off <span class="muted">${why}</span>`, 'bad');
+      else MQ.toast('Notifications turned off', 'ok');
+    },
+    async test() {
+      const r = await MQ.send('POST', `/notifications/channels/${encodeURIComponent(here.channel.id)}/test`);
+      const t = r.data || {};
+      if (r.ok && t.ok) MQ.toast('Test sent', 'ok');
+      else MQ.toast(html`Test failed <span class="muted">${r.ok ? t.detail || `Status ${t.status}` : problem(r)}</span>`, 'bad');
+    },
+    install: () => MQ.device.install.ask(),
+  };
+
+  async function onDevice(e) {
+    const b = e.target.closest('[data-nt-here]');
+    if (!b || b.disabled || b.getAttribute('aria-disabled') === 'true') return;
+    const el = e.currentTarget;
+    for (const x of $$('[data-nt-here]', el)) x.disabled = true;
+    await HERE[b.dataset.ntHere]();
+    await refresh();
+    /* The button that was pressed is gone: the next one takes its place for the keyboard. */
+    if (document.activeElement === document.body) $('[data-nt-here]', host)?.focus();
+  }
+
+  addEventListener('mq:installable', () => {
+    const el = host && $('[data-nt-device]', host);
+    if (el && here) drawDevice(el);
+  });
+
   function draw(slot) {
     const channels = data.channels || [];
-    slot.innerHTML = String(html`<div data-nt-channels></div><div class="nt-log" data-nt-log></div>`);
+    slot.innerHTML = String(html`<div data-nt-device></div><div data-nt-channels></div><div class="nt-log" data-nt-log></div>`);
+    drawDevice($('[data-nt-device]', slot));
+    $('[data-nt-device]', slot).addEventListener('click', onDevice);
     MQ.table($('[data-nt-channels]', slot), {
       id: 'nt-channels', rows: channels, toolbar: 'mini', title: 'Channels', pageSize: 0, sticky: false, api: 'GET /api/v1/notifications',
       empty: { title: 'No channels', icon: 'bell' },
       columns: [
-        { key: 'name', label: 'Channel', always: true, m: 'main', width: '28%', render: c => html`<span class="st-int">${mono(c.typeLabel || c.type)}<span class="mq-cell-two"><b>${c.name}</b><small>${MQ.join([c.typeLabel, c.destination], ' · ')}</small></span></span>` },
+        { key: 'name', label: 'Channel', always: true, m: 'main', width: '28%', render: c => html`<span class="st-int">${mono(c.typeLabel || c.type)}<span class="mq-cell-two"><b>${c.name}</b><small>${MQ.join([c.typeLabel, c.destination, MQ.device.mine(c) ? 'This device' : ''], ' · ')}</small></span></span>` },
         { key: 'events', label: 'Events', m: 'sub', value: c => (c.events || []).length, render: subscriptions },
         { key: 'state', label: 'State', m: 'side', width: '120px', value: c => ORDER[c.state] ?? 9, render: stateOf },
         { key: 'last', label: 'Last delivery', m: 'hide', width: '140px', value: c => c.lastDelivery?.finishedAt || c.lastDelivery?.at || '', render: lastOf },
@@ -351,7 +405,9 @@
   async function test(el, f, type, channel, btn, dirty) {
     busy(btn, true);
     const v = f.read(el);
-    const r = channel && !dirty
+    /* A device's address is its browser's: what the form changes is never where a test goes. */
+    const saved = channel && (!dirty || type.device);
+    const r = saved
       ? await MQ.send('POST', `/notifications/channels/${encodeURIComponent(channel.id)}/test`)
       : await MQ.send('POST', '/notifications/test', { type: type.type, name: v.name, settings: v.settings, ...(channel ? { channel: channel.id } : {}) });
     busy(btn, false);
@@ -361,7 +417,7 @@
     const t = r.data || {};
     const words = t.detail || (t.status ? `Status ${t.status}` : '');
     result(el, t.ok ? MQ.callout('Test accepted', words, 'ok') : MQ.callout('Not accepted', words, 'bad'));
-    if (channel && !dirty) refresh();
+    if (saved) refresh();
   }
 
   async function save(el, f, type, channel, btn, done) {
@@ -410,7 +466,7 @@
     }
     const dlg = MQ.dialog({
       title: 'Add channel', wide: true,
-      body: html`<div class="st-catalog"><div class="st-cat-group">${(data.types || []).map(t => html`<button type="button" class="st-cat" data-nt-type="${t.type}">${mono(t.label)}<span><b>${t.label}</b></span></button>`)}</div></div>`,
+      body: html`<div class="st-catalog"><div class="st-cat-group">${(data.types || []).filter(t => !t.device).map(t => html`<button type="button" class="st-cat" data-nt-type="${t.type}">${mono(t.label)}<span><b>${t.label}</b></span></button>`)}</div></div>`,
       foot: html`<span class="mq-spacer"></span><button type="button" class="mq-btn" data-close>Cancel</button>`,
     });
     dlg.el.addEventListener('click', e => {
@@ -474,6 +530,7 @@
       e.currentTarget.disabled = true;
       const r = await MQ.send('DELETE', `/notifications/channels/${encodeURIComponent(channel.id)}`);
       if (!r.ok) { e.currentTarget.disabled = false; $('[data-nt-err="delete"]', dlg.el).textContent = problem(r); return; }
+      if (MQ.device.mine(channel)) await MQ.device.forget();
       dlg.close();
       close();
       MQ.toast('Channel deleted', 'ok');

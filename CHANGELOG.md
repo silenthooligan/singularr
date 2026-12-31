@@ -5,6 +5,10 @@ change settings or behavior.
 
 ## Unreleased
 
+### Before upgrading
+
+- Singularr Requests moved into the main container. Take the new `docker-compose.yml`, drop `--profile requests` from your commands and start once with `docker compose up -d --remove-orphans`: the old `requests` container holds the portal's port until it is removed. The portal's address, port and password stay as they are.
+
 ### Your files and data
 
 - Automatic search, the search for subtitles, automatic replacement, the removal of watched or unplayed titles and the removal of replaced files are off until you turn them on, library by library. Renaming, deleting, moving, replacing with a processed file and writing subtitles each need a new switch of the placement worker.
@@ -14,6 +18,7 @@ change settings or behavior.
 
 ### New
 
+- Singularr serves Singularr Requests itself: one container, with the portal on a port of its own that holds the portal's routes alone and reads the database as the portal's own role. The portal can still run as a process of its own (`SINGULARR_FACE=requests`).
 - Singularr reads the folders and files of the libraries it manages itself. A media server is optional: Plex, Jellyfin or Emby play the files and say what was watched. Folders without a title and damaged files are listed at the library.
 - A processing rule can work **Through the library**: it takes the files already there, a few at a time, and starts the next one when one is done. A title that gets a tag later is found too.
 - A processing rule can ask for files where a dub plays first although the original language is there, and for files with image subtitles
@@ -24,6 +29,7 @@ change settings or behavior.
 - **Automations** lists everything Singularr does by itself on one page: what is on, on trial or off, what it did lately and what needs attention. A rule on request shows the call that starts it from another tool.
 - **Step runner**: one plugin for Tdarr, downloaded from **Processing → Flows**, makes the steps Tdarr's own plugins cannot, such as a bitrate cap, a choice by probe, Opus, and tracks by language. It needs no other container.
 - Singularr sends downloads to Transmission, Deluge and NZBGet, as it does to qBittorrent and SABnzbd. Download cleanup works with Transmission and Deluge too.
+- A library Singularr manages names its files as your Radarr or Sonarr does, colons included, and saves that the first time. Disconnecting the manager later changes no name. **Rules → Naming** shows each template's colon rule.
 - A library can take its imports as hard links instead of copies. A torrent that is still shared then takes its space once on every file system.
 - A download client may name its folders by other paths than Singularr. The first finished download shows where they are, with nothing to set up.
 - Finished downloads of Transmission, Deluge and NZBGet can be imported by hand
@@ -32,6 +38,7 @@ change settings or behavior.
 - A torrent from Prowlarr or Jackett that nobody shares is not taken.
 - Releases are found by every name TMDB lists for a title, however they write its accents, `&` or part number. An episode needs no year unless another known show has the same name.
 - **Wanted**, **History** and the start page include the libraries Singularr manages, also on a phone and without Radarr or Sonarr
+- **Notifications on this device** sends Singularr's notifications straight to a phone, tablet or computer, without Slack or another service. Turn each one on under **Settings → Notifications**. An iPhone or iPad needs Singularr on its Home Screen first. Messages are encrypted for the device.
 - Notifications tell what Singularr itself imported, upgraded or deleted, once per download, and which download needs a hand. **Download failed** is new in a channel's events.
 - The automatic search uses its daily searches for missing titles and files below the cutoff quality. A better score alone comes from new releases.
 - What a trial of the automatic search chose is asked for at once when the search is turned on, within the daily limit

@@ -600,6 +600,75 @@ async fn request_updates_signed_channel_has_only_the_ordered_scoped_projection()
     portal.close(fx.t).await;
 }
 
+/// Without Seerr nothing else tells the owner that a request waits (#773): a request that stays
+/// here is told as created and approved, once each, with who asked and what for.
+#[tokio::test]
+async fn a_request_of_the_portal_is_told_to_the_owners_channels() {
+    let Some(fx) = monitoring::setup("portal_told").await else {
+        return;
+    };
+    let pool = &fx.t.pool;
+    let portal = Portal::open(&fx.t).await;
+    let n = &fx.st.notify;
+    let channel = n
+        .create(
+            &serde_json::from_value(json!({"type": "webhook", "name": "Requests",
+                "settings": {"url": "https://hooks.example.com/requests"},
+                "events": ["request.created", "request.approved", "request.declined"]}))
+            .unwrap(),
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    let describe = singularr::api::notifications::Describer::new(
+        pool.clone(),
+        &fx.st.config,
+        fx.st.settings.clone(),
+    );
+    let told = async |after: i64| -> Vec<Value> {
+        n.dispatch(&describe).await.unwrap();
+        sqlx::query_scalar(
+            "SELECT jsonb_build_array(id, notice->>'event', notice->'title'->>'id', notice->'facts')
+             FROM notification_deliveries WHERE channel_id = $1 AND id > $2 ORDER BY id",
+        )
+        .bind(channel.id)
+        .bind(after)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    let asks = portal.viewer(pool, 5001, "First Viewer", false).await;
+    let show = portal.ask(&fx.st, &asks, "show", 1396, &[1, 2], None).await;
+    let created = told(0).await;
+    assert_eq!(created.len(), 1, "{created:?}");
+    assert_eq!(created[0][1], "request.created");
+    assert_eq!(created[0][2], "show-1396");
+    assert_eq!(
+        created[0][3],
+        json!([{"label": "Requested by", "value": "First Viewer"},
+               {"label": "Seasons", "value": "1 and 2"}])
+    );
+    approve(&fx.app, show).await;
+    let approved = told(created[0][0].as_i64().unwrap()).await;
+    assert_eq!(approved.len(), 1, "{approved:?}");
+    assert_eq!(approved[0][1], "request.approved");
+    assert_eq!(approved[0][3], created[0][3]);
+    // One that goes on to Seerr is told by the read of Seerr, not here.
+    let last = approved[0][0].as_i64().unwrap();
+    rs::insert_intent(&portal.face, &asks, &asked("movie", 604, &[], None))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE request_intents SET seerr_user_id = 9005 WHERE tmdb_id = 604")
+        .execute(pool)
+        .await
+        .unwrap();
+    intents::process_new(pool, &fx.st.journal, &request_rules())
+        .await
+        .unwrap();
+    assert_eq!(told(last).await, Vec::<Value>::new());
+    portal.close(fx.t).await;
+}
+
 #[tokio::test]
 async fn request_updates_repurposed_channels_and_obsolete_replays_cannot_send() {
     let Some(fx) = monitoring::setup("private_repurpose").await else {

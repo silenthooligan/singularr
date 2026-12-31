@@ -8,6 +8,7 @@ use sqlx::PgPool;
 
 /// A pool over another login: Singularr Requests' role (`deploy/requests-role.sql`).
 pub use singularr_platform::db::connect as connect_url;
+pub use singularr_platform::db::{connect_lazy, connect_lazy_as};
 
 /// The migrations in `app/migrations`, embedded at build time.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");

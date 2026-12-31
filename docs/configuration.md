@@ -315,14 +315,15 @@ A Radarr or Sonarr connection with its required address and credentials selects 
 |---|---|---|
 | `POSTGRES_PASSWORD` | required | Password for the database created by Compose. Generate it with `openssl rand -hex 32` to get a value that can be inserted directly into the connection URL. Singularr connects to the `db` service and applies migrations at startup. |
 | `SINGULARR_DB_MAX_CONNECTIONS` | 10 | the size of two of the server's pools, `main` and `fenced`. Every pool and the most connections the server holds: Database connections, below |
-| `SINGULARR_REQUESTS_DB_PASSWORD` | unset | the password of the portal's database role, letters and digits only: the compose file puts it into the portal's database address as it is (`openssl rand -hex 32`). Set, each start creates the role when it is missing and gives it the grants of `deploy/requests-role.sql` again. The password reaches PostgreSQL as a SCRAM-SHA-256 verifier. No statement holds the password itself. Creating the role needs CREATEROLE (the compose file's database user has it). Without it the start logs one warning naming the script and goes on. Unset, the role is left as it is |
-| `SINGULARR_REQUESTS_DB_ROLE` | `singularr_requests` | the portal role's name: lowercase letters, digits and `_`. The compose file uses it in the portal's database address too. An existing role is taken only when it looks like a portal role: it logs in, holds no power and no membership, has no member but Singularr's login, and owns neither the database nor anything in the schema `public`. Otherwise the start logs one warning and leaves it alone |
+| `SINGULARR_REQUESTS_DB_PASSWORD` | unset | the password of the portal's database role, letters and digits only (`openssl rand -hex 32`). Set, each start creates the role when it is missing and gives it the grants of `deploy/requests-role.sql` again, and with the portal's address (`SINGULARR_REQUESTS_PUBLIC_URL`) the server serves the portal itself, signed in to its database as that role ([Singularr Requests](#singularr-requests)). The password reaches PostgreSQL as a SCRAM-SHA-256 verifier. No statement holds the password itself. Creating the role needs CREATEROLE (the compose file's database user has it). Without it the start logs one warning naming the script and goes on. Unset, the role is left as it is |
+| `SINGULARR_REQUESTS_DB_ROLE` | `singularr_requests` | the portal role's name: lowercase letters, digits and `_`. The server signs the portal in as this role. An existing role is taken only when it looks like a portal role: it logs in, holds no power and no membership, has no member but Singularr's login, and owns neither the database nor anything in the schema `public`. Otherwise the start logs one warning and leaves it alone |
 | `SINGULARR_LISTEN` | `0.0.0.0:3000` | the address the server listens on |
+| `SINGULARR_REQUESTS_LISTEN` | `0.0.0.0:3001` | the address the server serves Singularr Requests on: a port of its own, with the portal's routes alone. `off`: this process does not serve the portal. The compose file publishes it as `SINGULARR_REQUESTS_PORT` (7302). A value that is neither an address nor `off` stops the start |
 | `SINGULARR_HOME_NETWORKS` | unset | the home's own networks beyond the private ranges, separated by commas: a global IPv6 prefix such as `2001:db8:5:6::/64`, a public IPv4 address or range of the home's own. A notification destination there counts as one on the home network (Notifications, below). A network that cannot be read stops the start; `singularrd doctor` names it |
-| `SINGULARR_FACE` | `owner` | `requests` starts Singularr Requests, the viewer portal (below) |
+| `SINGULARR_FACE` | `owner` | `requests` starts Singularr Requests alone, as a process of its own ([below](#singularr-requests)). The server serves the portal itself without it |
 | `SINGULARR_WORKSPACE_NAME`, `SINGULARR_PORTAL_NAME` | `Singularr`, `Singularr Requests` | the names shown in the workspace and the portal |
 | `SINGULARR_OWNER_URL` | unset | the workspace's public address, linked for the owner on the portal |
-| `SINGULARR_REQUESTS_PUBLIC_URL` | unset | the portal's public address, linked from the workspace |
+| `SINGULARR_REQUESTS_PUBLIC_URL` | unset | the portal's public address: linked from the workspace, and the address the server serves the portal for. An `https://` origin without a path. An address saved in Settings alone links the portal and serves nothing |
 | `SINGULARR_SIGN_OUT_URL` | unset | the target of the workspace's Sign out (the sign-in proxy's sign-out address) |
 | `SINGULARR_INSTANCE` | unset | an instance file (`singularr.toml`) with workspace names and integrations beyond the environment's (below) |
 | `SINGULARR_DATA_DIR` | `/data` | the owner data folder. It contains the local connection encryption key when generated, the downloaded location database and the media tools' scratch files (`scratch`). The compose file mounts the volume `data` there. The image creates `/data` owned by uid 10001: a new volume starts out writable. `singularrd doctor` writes a file there and removes it (`Data folder`). No [queue root](#check-file-health-with-stock-tdarr) lies inside it on its own volume or holds it; a volume mounted below it is apart |
@@ -333,8 +334,9 @@ A Radarr or Sonarr connection with its required address and credentials selects 
 
 The image's health check is the binary's own: `singularrd health` asks `/readyz` at
 `SINGULARR_LISTEN`. It exits 0 when the server is ready, else 1. Singularr is ready when the database
-answers and the migrations are applied. Singularr Requests (`SINGULARR_FACE=requests`) is ready when
-its database role can read its views. The call goes straight to the listen address: a proxy set in
+answers and the migrations are applied, and, while it serves Singularr Requests, when the portal's
+database role can read its views. Singularr Requests as a process of its own
+(`SINGULARR_FACE=requests`) is ready when its database role can read its views. The call goes straight to the listen address: a proxy set in
 the environment (`HTTP_PROXY`, `ALL_PROXY`) does not carry it. The image holds no curl.
 `docker exec <container> /app/singularrd health` asks the same.
 
@@ -355,8 +357,9 @@ database pools: main 10, fenced 10, authority 1, runtime 16; at most 37 connecti
 ```
 
 The server's `/metrics` carries one gauge for each pool of the server, 0 for a pool not open now:
-`singularr_db_pool_max_connections{pool="main"}`. Singularr Requests serves no `/metrics`: its start
-prints its line, `database pools: requests 5; at most 5 connections` at the default.
+`singularr_db_pool_max_connections{pool="main"}`. Singularr Requests serves no `/metrics`. Served by
+the server, its pool is the server's `requests` pool, in the server's line and gauge. As a process of
+its own, its start prints its line, `database pools: requests 5; at most 5 connections` at the default.
 
 | Pool | Most connections | Serves |
 |---|---|---|
@@ -365,7 +368,7 @@ prints its line, `database pools: requests 5; at most 5 connections` at the defa
 | `authority` | 1 | the session that holds the workspace's authority over its data |
 | `runtime` | 16 | the job runtime: its listener, its tick, its reaper, and 13 connections its workers take turns on. An integration adds workers and no connections |
 | `plex-permits` | 16 | with a Plex server: one for each call to Plex at once |
-| `requests` | 5 | `SINGULARR_REQUESTS_DB_MAX_CONNECTIONS`, in Singularr Requests' own process, which has no gauge |
+| `requests` | 5 | `SINGULARR_REQUESTS_DB_MAX_CONNECTIONS`: the request site's own pool, as its own database role. In the server's process when it serves the site, or in Singularr Requests' own process, which has no gauge |
 
 The server holds 2 x `SINGULARR_DB_MAX_CONNECTIONS` + 17, and 16 more with a Plex server: 37 at the
 defaults, 53 with a Plex server; with Singularr Requests 42 and 58. Integrations added later do not
@@ -863,7 +866,27 @@ shows on the library editor with where it comes from.
 
 ## Singularr Requests
 
-The portal (`SINGULARR_FACE=requests`) runs as its own process with its own database role. It refuses
+The server serves the portal itself, in the same container, on a port of its own
+(`SINGULARR_REQUESTS_LISTEN`, published by the compose file as `SINGULARR_REQUESTS_PORT`). It starts
+once it has its address (`SINGULARR_REQUESTS_PUBLIC_URL`) and its database login
+(`SINGULARR_REQUESTS_DB_PASSWORD`). Point the address at that port with a TLS proxy. Until then
+nothing answers on the port.
+
+What the port keeps apart from the workspace:
+
+- It holds the portal's routes alone. No page or API of the workspace answers there, and none of
+  the portal's answers on the workspace's port.
+- A visitor is known by the portal's own session cookie. A proxy's sign-in headers, the edge token
+  and API keys are not read there.
+- The portal reads the database through a pool of its own, as the role of
+  `deploy/requests-role.sql`, never as Singularr's own login. A login that may do more than that
+  role is refused: the portal answers that it is not ready and its log says why.
+- It reaches TMDB and plex.tv only.
+
+What one container does not keep apart: the process that answers the portal's visitors holds the
+integrations' keys in its memory. To keep them out of that process, run the portal as a process of
+its own: a second container of the same image with `SINGULARR_FACE=requests` and the settings below,
+and `SINGULARR_REQUESTS_LISTEN=off` for the server. That process refuses
 to start when a setting of the full process is present: `DATABASE_URL`, `SINGULARR_INSTANCE`,
 `SINGULARR_TVDB_KEY`, `SINGULARR_SEARCH_KEY`, `SINGULARR_EDGE_TOKEN`, `SINGULARR_OWNER_EMAILS`, or any
 variable whose name ends `_API_KEY`, `_TOKEN` or `_PASS` (every integration secret does) other than
@@ -871,9 +894,9 @@ variable whose name ends `_API_KEY`, `_TOKEN` or `_PASS` (every integration secr
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `SINGULARR_REQUESTS_DATABASE_URL` | required | the login of the role `singularr_requests`. Singularr creates the role when `SINGULARR_REQUESTS_DB_PASSWORD` is set (above). The compose file builds this address from that password. Without it, run `deploy/requests-role.sql` as a role that may create roles and give the role its password with psql's `\password singularr_requests`, and run the script again after every upgrade: the portal does not start while its role lacks a grant of the version. Run it as `postgres` to take the advisory locks, temporary tables, large objects and, on a database made before PostgreSQL 15, new tables in `public` from every login of the database but Singularr's. After that only the login that owns Singularr's tables, a login that is a member of that role, or a superuser may run Singularr: another login is told so at the start |
-| `SINGULARR_REQUESTS_TRUSTED_PROXY_IPS` | unset | the addresses of the proxies in front of the portal, comma separated. Behind one of them the sign-in limits count the address it added last to `X-Forwarded-For`. Any other peer counts as itself and its `X-Forwarded-For` is not read. A proxy in front of the portal must be listed: behind a proxy that is not, every visitor counts as one, with one allowance of sign-ins for all (five starts every ten minutes) and 32 connections for all, so one person who starts sign-ins can keep everyone else from signing in. The portal names such a proxy in its log once. Each listed proxy must append the client's address to `X-Forwarded-For` (or set the header to it), and should keep its idle connections to the portal under 150 s, the time the portal waits for a kept-alive connection's next request. `singularrd doctor` in the portal's container shows the list |
-| `SINGULARR_REQUESTS_SESSION_SECRET` | required | at least 32 characters. Signs the Plex sign-in cookie |
-| `SINGULARR_REQUESTS_PUBLIC_URL` | required | the portal's own address. Plex returns the sign-in to it |
+| `SINGULARR_REQUESTS_DATABASE_URL` | required for a process of its own | the login of the role `singularr_requests`. Singularr creates the role when `SINGULARR_REQUESTS_DB_PASSWORD` is set (above). The server needs no address for the portal it serves: it signs the portal in as that role with that password, in its own database, and the compose file keeps this setting empty for it. Without that password, run `deploy/requests-role.sql` as a role that may create roles and give the role its password with psql's `\password singularr_requests`, and run the script again after every upgrade: the portal does not start while its role lacks a grant of the version. Run it as `postgres` to take the advisory locks, temporary tables, large objects and, on a database made before PostgreSQL 15, new tables in `public` from every login of the database but Singularr's. After that only the login that owns Singularr's tables, a login that is a member of that role, or a superuser may run Singularr: another login is told so at the start |
+| `SINGULARR_REQUESTS_TRUSTED_PROXY_IPS` | unset | the addresses of the proxies in front of the portal, comma separated. Behind one of them the sign-in limits count the address it added last to `X-Forwarded-For`. Any other peer counts as itself and its `X-Forwarded-For` is not read. A proxy in front of the portal must be listed: behind a proxy that is not, every visitor counts as one, with one allowance of sign-ins for all (five starts every ten minutes) and 32 connections for all, so one person who starts sign-ins can keep everyone else from signing in. The portal names such a proxy in its log once. Each listed proxy must append the client's address to `X-Forwarded-For` (or set the header to it), and should keep its idle connections to the portal under 150 s, the time the portal waits for a kept-alive connection's next request. Unset, the portal the server serves believes the workspace's proxies (`SINGULARR_TRUSTED_PROXY_IPS`). `singularrd doctor` shows the list |
+| `SINGULARR_REQUESTS_SESSION_SECRET` | required for a process of its own | at least 32 characters. Signs the Plex sign-in cookie. Unset for the portal the server serves, the secret is derived from the installation's connection key, and so is one shorter than 32 characters, with a warning. A changed secret signs every viewer out |
+| `SINGULARR_REQUESTS_PUBLIC_URL` | required | the portal's own address. Plex returns the sign-in to it, and a change must come from it |
 | `SINGULARR_TMDB_TOKEN` | unset | for search and title pages |
 | `SINGULARR_REQUESTS_DB_MAX_CONNECTIONS` | 5 | pool size |

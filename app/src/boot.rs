@@ -3,7 +3,7 @@
 
 use axum::Router;
 use singularr::api::state::{AppState, ConnectionUpdates, Inner};
-use singularr::core::config::{Config, Face, ProcessEnv, RequestsFaceConfig};
+use singularr::core::config::{Config, Face, ProcessEnv, RequestsFaceConfig, RequestsSite};
 use singularr::core::identity::{self, Edge};
 use singularr::core::journal::Journal;
 use singularr::core::outbound::{Allowlist, Outbound};
@@ -124,6 +124,112 @@ async fn serve_requests() -> Result<(), String> {
     http::serve(listener, app, limits, http::shutdown_signal())
         .await
         .map_err(|e| format!("the server stopped: {e}"))
+}
+
+/// The request site inside this process, as its start left it (`face::within`).
+#[derive(Clone)]
+enum SiteState {
+    /// Not served by this process.
+    Off,
+    /// It is to be served and its start has not ended.
+    Starting,
+    /// It is to be served and is not: the words the start said.
+    Failed(String),
+    /// Served: its pool, which the readiness asks.
+    Serving(sqlx::PgPool),
+}
+
+impl SiteState {
+    /// Whether Singularr with this site is ready: a site this process is to serve counts. A
+    /// site that is not served, or whose role cannot read what it needs, is not ready.
+    async fn ready(&self) -> Result<(), String> {
+        match self {
+            SiteState::Off => Ok(()),
+            SiteState::Starting => Err("The request site is starting.".to_string()),
+            SiteState::Failed(words) => Err(format!("request site: {words}")),
+            SiteState::Serving(pool) => singularr::requests::store::face_ready(pool)
+                .await
+                .map_err(|e| format!("request site: {}", e.words())),
+        }
+    }
+}
+
+/// Start the request site on its own port, when this process is to serve it. A site that cannot
+/// be started is an error in the log, once: Singularr itself starts, and is not ready until the
+/// site is mended and Singularr starts again. `stop` ends it with Singularr.
+async fn start_requests_site(
+    config: &Config,
+    pool: &sqlx::PgPool,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> (SiteState, Option<tokio::task::JoinHandle<()>>) {
+    let site = match &config.requests_site {
+        RequestsSite::Off => return (SiteState::Off, None),
+        RequestsSite::NoLogin => {
+            tracing::info!(
+                "The request site has an address and this process no database login for it: it is not served here. Set SINGULARR_REQUESTS_DB_PASSWORD (Singularr then makes and keeps the site's role) to serve it from this process."
+            );
+            return (SiteState::Off, None);
+        }
+        RequestsSite::Here(site) => site,
+    };
+    let failed = |words: String| {
+        tracing::error!("{words}");
+        (SiteState::Failed(words), None)
+    };
+    let key = KeyPlace {
+        dir: std::path::PathBuf::from(&config.geoip.data_dir),
+        deployment: config.connection_key.clone(),
+    };
+    let within = match singularr::face::within::build(config, site, pool, &key) {
+        Ok(within) => within,
+        Err(words) => return failed(words),
+    };
+    let listener = match tokio::net::TcpListener::bind(&within.listen).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            return failed(format!(
+                "The request site cannot listen on {}: {e}. Set SINGULARR_REQUESTS_LISTEN to a free address, or to off.",
+                within.listen
+            ));
+        }
+    };
+    // The site's own check, as it makes it alone. It is served either way: its pages and its
+    // /readyz say what is wrong until the role is mended, and need no restart after.
+    match within.check().await {
+        Ok(()) => match singularr::requests::store::face_has_public_powers(&within.pool).await {
+            Ok(true) => tracing::warn!(
+                "The request site's database role can still take advisory locks, make temporary tables or large objects in this database. Run deploy/requests-role.sql as a superuser (postgres) to take them from every login but the owner."
+            ),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "what the request site's role may do in the database was not read")
+            }
+        },
+        Err(e) => {
+            tracing::error!(error = %e, "the request site's start check failed: {}", e.words())
+        }
+    }
+    for (origin, rule) in within.allow.hosts() {
+        tracing::info!(target: "singularr::outbound", origin = %origin, label = %rule.label, read_only = rule.read_only, "outbound allowlist of the request site");
+    }
+    log_limits(&within.limits);
+    tracing::info!(
+        "Singularr Requests is listening on http://{} for {}",
+        within.listen,
+        within.public_url
+    );
+    let site_pool = within.pool.clone();
+    let task = tokio::spawn(async move {
+        let mut stop = stop;
+        let served = http::serve(listener, within.app, within.limits, async move {
+            let _ = stop.wait_for(|s| *s).await;
+        })
+        .await;
+        if let Err(e) = served {
+            tracing::error!(error = %e, "the request site stopped");
+        }
+    });
+    (SiteState::Serving(site_pool), Some(task))
 }
 
 async fn serve_owner() -> Result<(), String> {
@@ -249,10 +355,19 @@ async fn serve_owner() -> Result<(), String> {
     let live = current.clone();
     let database_ready = db::ready_check(pool.clone());
     let control = pool.clone();
+    // The request site this process serves counts for its readiness.
+    let site = Arc::new(tokio::sync::RwLock::new(
+        match &updates.bootstrap.requests_site {
+            RequestsSite::Here(_) => SiteState::Starting,
+            RequestsSite::Off | RequestsSite::NoLogin => SiteState::Off,
+        },
+    ));
+    let site_now = site.clone();
     let ready: http::ReadyCheck = Arc::new(move || {
         let live = live.clone();
         let database_ready = database_ready.clone();
         let control = control.clone();
+        let site_now = site_now.clone();
         Box::pin(async move {
             let authority = {
                 let live = live.read().await;
@@ -266,7 +381,9 @@ async fn serve_owner() -> Result<(), String> {
             {
                 return Err("The workspace is reconnecting to the database.".into());
             }
-            database_ready().await
+            database_ready().await?;
+            let site = site_now.read().await.clone();
+            site.ready().await
         })
     });
     let app = front::router_with(current.clone(), edge, sign_in.clone(), ready, &metrics);
@@ -281,6 +398,10 @@ async fn serve_owner() -> Result<(), String> {
     let mut serving = tokio::spawn(http::serve(listener, app, limits, async move {
         let _ = stop.wait_for(|s| *s).await;
     }));
+    // The request site, on a port of its own, after the owner's listener has its address.
+    let (site_state, mut site_serving) =
+        start_requests_site(&updates.bootstrap, &pool, stopping.subscribe()).await;
+    *site.write().await = site_state;
     let mut shutdown = std::pin::pin!(http::shutdown_signal());
     let mut installed = Some(initial);
     let mut check = tokio::time::interval(std::time::Duration::from_secs(4));
@@ -377,6 +498,13 @@ async fn serve_owner() -> Result<(), String> {
         .is_err()
     {
         serving.abort();
+    }
+    if let Some(site_serving) = &mut site_serving
+        && tokio::time::timeout(std::time::Duration::from_secs(3), &mut *site_serving)
+            .await
+            .is_err()
+    {
+        site_serving.abort();
     }
     Ok(())
 }
@@ -974,6 +1102,7 @@ async fn owner_generation(
     .listening(listen_address()?)
     .home_networks(home)
     .test_limit(singularr::notify::service::TESTS_PER_MINUTE)
+    .sealing(singularr::engines::feeds::Sealer::of(&config))
     .proxy_set(proxy);
     let channels = notify
         .load()
@@ -1057,6 +1186,7 @@ async fn owner_generation(
         fenced.as_ref(),
         runtime.as_ref(),
         permits.as_ref(),
+        singularr::lifecycle::pools::site_pool(&updates.bootstrap),
     )
     .report();
 

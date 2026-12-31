@@ -673,6 +673,7 @@ async fn how_a_manager_names_files_is_read_with_gets() {
         Some("{Movie CleanTitle} ({Release Year}) {tmdb-{TmdbId}}")
     );
     assert_eq!(naming.colon.as_deref(), Some("smart"));
+    assert_eq!(naming.replace_illegal, Some(true));
     assert_eq!(
         radarr.named_formats().await.unwrap().unwrap(),
         ["IMAX Enhanced", "Hybrid"]
@@ -696,6 +697,7 @@ async fn how_a_manager_names_files_is_read_with_gets() {
         Some("{Series TitleYear} {tvdb-{TvdbId}}")
     );
     assert_eq!(naming.colon.as_deref(), Some("4"));
+    assert_eq!(naming.replace_illegal, Some(true));
     assert!(naming.movie_file.is_none());
     assert!(
         sonarr.named_formats().await.is_err(),

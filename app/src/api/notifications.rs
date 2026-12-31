@@ -22,6 +22,7 @@ use crate::core::http::Problem;
 use crate::core::model::Event;
 use crate::core::schema::ProblemDoc;
 use crate::notify::address::Scope;
+use crate::notify::device::DeviceInput;
 use crate::notify::message;
 use crate::notify::model::{
     self, Card, ChannelType, EVENTS, Fact, GROUPS, KINDS, Notice, label_of,
@@ -87,11 +88,22 @@ pub struct OptionView {
 /// A type of channel with the fields its form is drawn from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TypeView {
-    /// `slack`, `discord`, `email`, `webhook`, `ntfy`, `telegram`, `pushover`, `gotify`.
+    /// `slack`, `discord`, `email`, `webhook`, `ntfy`, `telegram`, `pushover`, `gotify`, `push`.
     #[serde(rename = "type")]
     pub kind: String,
     pub label: String,
     pub fields: Vec<FieldView>,
+    /// Turned on from the device itself (`POST /api/v1/notifications/devices`), by no form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device: bool,
+}
+
+/// What a browser subscribes a device with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceKeyView {
+    /// The installation's public push key (`applicationServerKey`): 65 bytes in base64url.
+    pub public_key: String,
 }
 
 /// A group of events, or a kind a channel may narrow to.
@@ -266,9 +278,11 @@ fn type_view(kind: ChannelType) -> TypeView {
     TypeView {
         kind: kind.as_str().to_string(),
         label: kind.label().to_string(),
+        device: kind.is_device(),
         fields: kind
             .fields()
             .iter()
+            .filter(|_| !kind.is_device())
             .map(|f| FieldView {
                 key: f.key.to_string(),
                 label: f.label.to_string(),
@@ -494,6 +508,47 @@ async fn create(
     }
 }
 
+/// The key a browser subscribes a device with. The installation has one, made when it is first
+/// asked for.
+#[utoipa::path(get, path = "/api/v1/notifications/devices/key", tag = "notifications",
+    responses((status = 200, body = DeviceKeyView), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn device_key(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> AppResult<Json<DeviceKeyView>> {
+    super::gates::device_owner(&caller)?;
+    Ok(Json(DeviceKeyView {
+        public_key: state.notify.push_public_key().await?,
+    }))
+}
+
+/// Turn a device's notices on, from its own browser: `endpoint` and `keys` are its push
+/// subscription's. The device becomes a channel of the type `push`: its events are changed, it
+/// is tested and it is removed as any other. 200 for a device that is on already: it keeps its
+/// name and its events.
+#[utoipa::path(post, path = "/api/v1/notifications/devices", tag = "notifications", request_body = DeviceInput,
+    responses((status = 201, body = ChannelView), (status = 200, description = "It was on already", body = ChannelView),
+        (status = 422, description = "Nothing was saved: why, by key", body = ChannelRefused),
+        (status = 400, body = ProblemDoc), (status = 403, body = ProblemDoc), (status = 401, body = ProblemDoc)))]
+async fn add_device(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(input): ApiJson<DeviceInput>,
+) -> Result<Response, AppError> {
+    super::gates::device_owner(&caller)?;
+    match state.notify.add_device(&input, &caller.actor()).await {
+        Ok((row, new)) => {
+            let status = if new {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            Ok((status, Json(one(&state, &row, &caller).await?)).into_response())
+        }
+        Err(e) => refused(e),
+    }
+}
+
 /// Change a channel: what the body leaves out stays. In `settings`, a field left out stays, a
 /// secret given as empty text stays, and `null` empties a field. Disabled, it is sent nothing,
 /// and enabled again, nothing from while it was off.
@@ -632,6 +687,8 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/notifications", get(overview))
         .route("/notifications/channels", post(create))
+        .route("/notifications/devices", post(add_device))
+        .route("/notifications/devices/key", get(device_key))
         .route("/notifications/channels/{id}", patch(change).delete(remove))
         .route("/notifications/channels/{id}/test", post(test_saved))
         .route("/notifications/test", post(test_unsaved))
@@ -641,9 +698,9 @@ pub fn router() -> Router<AppState> {
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(overview, create, change, remove, test_saved, test_unsaved, deliveries, replay),
+    paths(overview, create, device_key, add_device, change, remove, test_saved, test_unsaved, deliveries, replay),
     components(schemas(WebhookDocument)),
-    tags((name = "notifications", description = "Channels (Slack, Discord, email, webhooks, ntfy, Telegram, Pushover, Gotify), the events they subscribe to, and what was sent to them"))
+    tags((name = "notifications", description = "Channels (Slack, Discord, email, webhooks, ntfy, Telegram, Pushover, Gotify, devices), the events they subscribe to, and what was sent to them"))
 )]
 struct NotificationsDoc;
 
@@ -808,7 +865,7 @@ mod tests {
     #[test]
     fn every_type_s_form_and_every_event_are_described() {
         let (types, groups, events, kinds) = catalog();
-        assert_eq!(types.len(), 8);
+        assert_eq!(types.len(), 9);
         let email = types.iter().find(|t| t.kind == "email").unwrap();
         let port = email.fields.iter().find(|f| f.key == "port").unwrap();
         assert_eq!(
@@ -819,6 +876,10 @@ mod tests {
         assert!(password.secret && password.kind == "secret" && !password.required);
         let security = email.fields.iter().find(|f| f.key == "security").unwrap();
         assert_eq!(security.options.len(), 3);
+        // A device is turned on from its own browser: no form asks for its address.
+        let device = types.iter().find(|t| t.kind == "push").unwrap();
+        assert!(device.device && device.fields.is_empty());
+        assert_eq!(types.iter().filter(|t| t.device).count(), 1);
         assert_eq!(groups.len(), 5);
         assert_eq!(events.len(), EVENTS.len());
         assert_eq!(kinds.len(), 2);

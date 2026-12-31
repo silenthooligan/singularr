@@ -166,11 +166,15 @@ fn matches_still(deps: &ImportDeps, row: &ImportRow, file: &FileRow, title: &Tit
     })
 }
 
+/// `saves`: the actor of a replacement about to be queued. The naming conventions of the
+/// import's side are saved before its target is named (`policy::conventions`); a review and the
+/// check before the worker is called save nothing.
 async fn check(
     deps: &ImportDeps,
     row: &ImportRow,
     files: &[FileRow],
     file: &FileRow,
+    saves: Option<&str>,
 ) -> AppResult<(UpgradeReview, Named, AssessedTitle)> {
     authority(deps, row).await?;
     let decision = file.decided().ok_or_else(changed)?;
@@ -249,7 +253,9 @@ async fn check(
     {
         return Err(changed());
     }
-    let templates = conventions(&deps.pool).await?;
+    let templates = conventions(deps, row.show(), saves)
+        .await?
+        .map_err(|w| AppError::bad_request(w.reason))?;
     let ctx = name::Context {
         row,
         title: &title,
@@ -349,7 +355,8 @@ pub async fn review(
     {
         return Err(changed());
     }
-    let (mut preview, named, _) = check(deps, &row, &files, file).await?;
+    let saves = ask.confirm.as_ref().map(|_| actor);
+    let (mut preview, named, _) = check(deps, &row, &files, file, saves).await?;
     let Some(confirm) = ask.confirm else {
         return Ok(preview);
     };
@@ -473,7 +480,7 @@ pub(super) async fn before_send(
     {
         return Err(changed());
     }
-    let (mut fresh, named, assessed) = check(deps, &row, &files, file).await?;
+    let (mut fresh, named, assessed) = check(deps, &row, &files, file, None).await?;
     fresh.revision = prior.revision;
     if fresh != prior || file.named() != Some(named) {
         return Err(changed());

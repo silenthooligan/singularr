@@ -17,13 +17,15 @@
 //! - `plex-permits`, 16 with a Plex server: a connection for each call to the Plex server at once
 //!   (`plex_runtime::permits`). A process guards one Plex server, so a second adds none.
 //!
-//! Singularr Requests, a process of its own: `requests`, `SINGULARR_REQUESTS_DB_MAX_CONNECTIONS`.
+//! The request site: `requests`, `SINGULARR_REQUESTS_DB_MAX_CONNECTIONS`. A pool of the owner
+//! process when it serves the site itself (`face::within`), opened once and kept over the owner
+//! runtime's generations; the one pool of Singularr Requests run as a process of its own.
 //!
 //! Outside the pools: a start that keeps the portal's role opens two connections for a moment and
 //! closes them before the owner runtime starts (`requests::role`), and `singularrd doctor` is a
 //! process of its own.
 
-use crate::core::config::{Config, IntegrationType, MediaServerKind};
+use crate::core::config::{Config, IntegrationType, MediaServerKind, RequestsSite};
 use crate::core::observe;
 use crate::engines::service::EngineSet;
 use crate::lifecycle::jobs;
@@ -31,6 +33,9 @@ use sqlx::PgPool;
 
 /// The pools of the owner process, by name, in the order the start reports them.
 pub const OWNER: [&str; 5] = ["main", "fenced", "authority", "runtime", "plex-permits"];
+
+/// The request site's pool, in the owner process that serves the site and in Singularr Requests.
+pub const REQUESTS: &str = "requests";
 
 /// One pool and the most connections it opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,16 +61,20 @@ impl Ceiling {
             .with("fenced", each)
             .with("authority", 1)
             .with("runtime", jobs::connections(sync));
-        if has_plex(config) {
+        let ceiling = if has_plex(config) {
             ceiling.with("plex-permits", plex_permits())
         } else {
             ceiling
+        };
+        match site_pool(config) {
+            Some(max) => ceiling.with(REQUESTS, max),
+            None => ceiling,
         }
     }
 
     /// What Singularr Requests opens: its one pool.
     pub fn requests(db_max_connections: u32) -> Ceiling {
-        Ceiling::default().with("requests", db_max_connections)
+        Ceiling::default().with(REQUESTS, db_max_connections)
     }
 
     /// A pool, by the most connections it opens.
@@ -107,7 +116,7 @@ impl Ceiling {
         for p in &self.pools {
             observe::gauge_labeled(observe::DB_POOL_MAX, "pool", p.name, i64::from(p.max));
         }
-        for name in OWNER {
+        for name in OWNER.into_iter().chain([REQUESTS]) {
             if self.pools.iter().all(|p| p.name != name) {
                 observe::gauge_labeled(observe::DB_POOL_MAX, "pool", name, 0);
             }
@@ -125,12 +134,14 @@ pub fn stopped() {
 
 /// What one generation of the owner process opened, beside the start's own pool (`main`): the
 /// owner runtime's pool and its authority's session, the job runtime's pool and the Plex
-/// permits', each when it was opened. The start reports this.
+/// permits', each when it was opened, and the request site's pool when this process serves the
+/// site (`site`: the most it opens). The start reports this.
 pub fn opened(
     main: &PgPool,
     fenced: Option<&PgPool>,
     runtime: Option<&PgPool>,
     permits: Option<&PgPool>,
+    site: Option<u32>,
 ) -> Ceiling {
     let mut ceiling = Ceiling::default().pool("main", main);
     if let Some(fenced) = fenced {
@@ -142,7 +153,18 @@ pub fn opened(
     if let Some(permits) = permits {
         ceiling = ceiling.pool("plex-permits", permits);
     }
+    if let Some(site) = site {
+        ceiling = ceiling.with(REQUESTS, site);
+    }
     ceiling
+}
+
+/// The most connections of the request site's pool, when this process serves the site.
+pub fn site_pool(config: &Config) -> Option<u32> {
+    match &config.requests_site {
+        RequestsSite::Here(site) => Some(site.db_max_connections),
+        RequestsSite::Off | RequestsSite::NoLogin => None,
+    }
 }
 
 /// The start guards the first Plex server of the configuration (`boot`, `plex_id`).
@@ -235,6 +257,25 @@ mod tests {
         assert_eq!(
             Ceiling::requests(5).line(),
             "requests 5; at most 5 connections"
+        );
+        // The owner process that serves the request site holds the site's pool too.
+        let site = [
+            PLEX[0],
+            PLEX[1],
+            (
+                "SINGULARR_REQUESTS_PUBLIC_URL",
+                "https://requests.example.org",
+            ),
+            ("SINGULARR_REQUESTS_DB_PASSWORD", "test-only"),
+        ];
+        assert_eq!(
+            Ceiling::owner(&config(&site), None).line(),
+            "main 10, fenced 10, authority 1, runtime 16, plex-permits 16, requests 5; at most 58 connections"
+        );
+        // An address without a database login for the site: another process serves it.
+        assert_eq!(
+            Ceiling::owner(&config(&site[..3]), None),
+            Ceiling::owner(&config(&PLEX), None)
         );
     }
 

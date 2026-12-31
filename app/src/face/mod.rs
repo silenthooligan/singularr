@@ -8,6 +8,9 @@
 //! start when the full process's secrets are present). It reaches TMDB and plex.tv only
 //! (`Allowlist::for_requests_face`).
 //!
+//! The full process serves the same routes itself on a port of their own (`within`), so one
+//! container is enough; what stays apart then, and what does not, is said there.
+//!
 //! People sign in with Plex (`plex`) using an account admitted by the owner or through Seerr. A request
 //! is an intent: a row in `request_intents`, which the full process picks up
 //! (`requests::intents`). Only the full process can send an authorized request to Seerr.
@@ -20,3 +23,4 @@ pub mod plex;
 pub mod routes;
 pub mod session;
 mod watchlist;
+pub mod within;

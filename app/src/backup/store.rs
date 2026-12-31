@@ -502,6 +502,10 @@ pub async fn release_links(conn: &mut PgConnection) -> Result<Vec<ReleaseLink>, 
 // the roles an earlier role script gave it: after a load with no grant there is none to take.
 const PRIVILEGES: &[(i64, &[&str])] = &[
     (
+        162,
+        &[r#"REVOKE ALL ON TABLE push_signing_key FROM PUBLIC;"#],
+    ),
+    (
         159,
         &[r#"REVOKE ALL ON TABLE service_connections FROM PUBLIC;"#],
     ),
@@ -725,6 +729,7 @@ const CLOSED_RELATIONS: &[&str] = &[
     "native_decisions",
     "manager_connections",
     "service_connections",
+    "push_signing_key",
     "plex_connection",
     "episode_fulfillments",
     "episode_fulfillment_facts",

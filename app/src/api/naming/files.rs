@@ -13,7 +13,7 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use singularr_core::convention;
-use singularr_core::profile::NameKind;
+use singularr_core::profile::{Colon, NameKind};
 use std::collections::{BTreeSet, HashMap};
 
 /// All names in the same directory compete, including names on files the
@@ -50,6 +50,7 @@ fn directory(
 struct Rule<'a> {
     kind: NameKind,
     template: &'a str,
+    colon: Colon,
     needs_year: bool,
     needs_formats: bool,
     unknown: bool,
@@ -84,7 +85,7 @@ fn proposal(row: &RenameFile, rule: &Rule<'_>) -> Result<String, &'static str> {
         // The catalog title describes the first episode only.
         facts.episode_title = None;
     }
-    let mut stem = render_name(kind, rule.template, &facts);
+    let mut stem = render_name(kind, rule.template, rule.colon, &facts);
     if kind == NameKind::EpisodeFile {
         let (Some(season), Some(first)) = (f.season_number, f.episode_numbers.first()) else {
             return Err("Season or episode missing");
@@ -126,11 +127,13 @@ fn items(
     scanned: &[ScannedFile],
     kind: NameKind,
     template: &str,
+    colon: Colon,
     partial: bool,
 ) -> Vec<Value> {
     let rule = Rule {
         kind,
         template,
+        colon,
         needs_year: convention::uses_token(template, "Year"),
         needs_formats: convention::uses_token(template, "Custom Formats"),
         unknown: !convention::unknown_tokens(template).is_empty(),
@@ -247,6 +250,7 @@ pub(super) async fn preview(
         .as_ref()
         .and_then(|s| s.model.naming.iter().find(|c| c.kind == kind));
     let template = saved.map_or_else(|| convention::PRESETS[0].template(kind), |c| &c.template);
+    let colon = saved.map_or(Colon::Smart, |c| c.colon);
     let mut files = store::title_file_inventory(&state.pool, title_id, PASS + 1).await?;
     let mut scanned = if files.len() <= super::PART {
         store::scanned_files_of_title(&state.pool, title_id, PASS + 1 - files.len() as i64).await?
@@ -256,7 +260,7 @@ pub(super) async fn preview(
     let partial = files.len() + scanned.len() > super::PART;
     files.truncate(super::PART);
     scanned.truncate(super::PART - files.len());
-    let mut rows = items(&files, &scanned, kind, template, partial);
+    let mut rows = items(&files, &scanned, kind, template, colon, partial);
     rows.extend(scanned.iter().map(|row| {
         json!({
             "copyId": null,

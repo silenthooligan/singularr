@@ -8,6 +8,8 @@
 //! policy in force so a save puts a new one in force at once, and compares two policies over
 //! the stored copies.
 
+#[cfg(feature = "ssr")]
+pub mod conventions;
 pub mod model;
 
 #[cfg(feature = "ssr")]
